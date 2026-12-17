@@ -48,6 +48,9 @@ pub struct Project {
     pub id: String, pub name: String, pub root: String, pub color: String,
     #[serde(default)] pub tabs: Vec<Tab>, #[serde(default)] pub active: Option<String>,
     #[serde(default)] pub expanded: HashMap<String, bool>,
+    /// (0.11.0) on a Tern Server where another person works: new sessions get their own copy (a worktree) or not;
+    /// asked once per project
+    #[serde(rename = "ownCopy", default, skip_serializing_if = "Option::is_none")] pub own_copy: Option<bool>,
     #[serde(default)] pub sessions: Vec<Session>, #[serde(rename = "activeSession", default)] pub active_session: Option<String>,
     #[serde(default)] pub terms: Vec<TermTab>, #[serde(rename = "activeTerm", default)] pub active_term: Option<String>,
     #[serde(default = "split1")] pub split: String, #[serde(default)] pub panes: Vec<String>,
@@ -159,8 +162,8 @@ pub struct Settings {
     /// database connections shown in every project
     /// Macs connected to before (Connect to a Mac lists them)
     #[serde(rename = "remoteMacs", default)] pub remote_macs: Vec<RemoteMac>,
-    /// Sounds for git moments (copies in ~/.tern/native/sounds; empty = silent)
-    #[serde(default)] pub sounds: Sounds,
+    /// (0.11.0) quitting with a codespace running was said once (codespaces keep running after Tern quits)
+    #[serde(rename = "csQuitTold", default, skip_serializing_if = "std::ops::Not::not")] pub cs_quit_told: bool,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub last_ms: u64,
@@ -182,16 +185,13 @@ pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub l
     /// the name of one of this person's keys
     #[serde(default, skip_serializing_if = "String::is_empty")] pub claude: String,
     /// (0.8.4) its key kept on that server (its runs go on after a restart), not only in its memory
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub keep_key: bool }
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub keep_key: bool,
+    /// (0.11.0) a codespace seen running since (ms; 0 not running): the globe's row says how long it has run
+    #[serde(rename = "upMs", default, skip_serializing_if = "is_zero64")] pub up_ms: u64,
+    /// (0.11.0) a codespace GitHub stops is started again at once while this device needs it (Start again; off by default)
+    #[serde(rename = "csAgain", default, skip_serializing_if = "std::ops::Not::not")] pub cs_again: bool }
 fn is_zero(n: &u32) -> bool { *n == 0 }
 fn is_zero64(n: &u64) -> bool { *n == 0 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct Sounds { #[serde(default)] pub push: String, #[serde(default)] pub tag: String, #[serde(default)] pub mr: String }
-impl Sounds {
-    pub fn get(&self, ev: super::gitsound::GitEv) -> &str { match ev { super::gitsound::GitEv::Push => &self.push, super::gitsound::GitEv::Tag => &self.tag, super::gitsound::GitEv::Mr => &self.mr } }
-    pub fn set(&mut self, ev: super::gitsound::GitEv, v: String) { match ev { super::gitsound::GitEv::Push => self.push = v, super::gitsound::GitEv::Tag => self.tag = v, super::gitsound::GitEv::Mr => self.mr = v } }
-    pub fn any(&self) -> bool { !(self.push.is_empty() && self.tag.is_empty() && self.mr.is_empty()) }
-}
 fn off() -> String { "off".into() }
 fn yes() -> bool { true } fn zoom11() -> f32 { 1.1 } fn auto() -> String { "auto".into() } fn warm() -> u64 { 5 } fn chat14() -> f32 { 14.0 } fn sans() -> String { "sans".into() }
 impl Default for Settings {
@@ -328,6 +328,17 @@ impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active
 
 #[cfg(test)]
 mod state_file_tests {
+    /// (0.11.0) The git sounds are gone: a saved state from before still opens, its other settings kept, and the old
+    /// "sounds" part is dropped on the next save.
+    #[test]
+    fn a_state_with_the_old_sounds_still_opens() {
+        let mut v = serde_json::to_value(super::Saved::default()).unwrap();
+        v["settings"]["sounds"] = serde_json::json!({"push": "/x/bomb.mp3", "tag": "", "mr": ""});
+        v["settings"]["theme"] = serde_json::json!("light");
+        let s: super::Saved = serde_json::from_value(v).expect("an old state opens");
+        assert_eq!(s.settings.theme, "light");
+        assert!(serde_json::to_value(&s).unwrap()["settings"].get("sounds").is_none());
+    }
     /// (0.10.0) tern_run of a worktree session runs in its own worktree (it ran in the main checkout and tested code it
     /// never changed); a session in the project runs in the project's folder.
     #[test]

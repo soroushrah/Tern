@@ -101,7 +101,7 @@ impl Workspace {
                 .child(ghost(t).id("rv-edit").relative().child(probe("rv-edit")).when(edit, |d| d.bg(t.sel_soft)).when(cur.is_none(), |d| d.opacity(0.5)).child(if edit { "Done editing" } else { "Edit file" }).on_click(cx.listener(|w, _, _, cx| { if let Some(u) = w.review_ui.as_mut() { u.edit = !u.edit; } cx.notify(); })))
                 .child(ghost(t).id("rv-reject").when(cur.is_none(), |d| d.opacity(0.5)).child("Reject file").on_click(cx.listener(|w, _, _, cx| w.review_file_act("reject", cx))))
                 .child(ghost(t).id("rv-stage").when(cur.is_none(), |d| d.opacity(0.5)).child("Stage file").on_click(cx.listener(|w, _, _, cx| w.review_file_act("stage", cx))))
-                .child(primary(t).id("rv-commit").when(list.is_empty(), |d| d.opacity(0.5)).child("Commit all…").on_click(cx.listener(|w, _, window, cx| w.open_overlay("commit", window, cx)))))
+                .child(primary(t).id("rv-commit").when(list.is_empty(), |d| d.opacity(0.5)).child("Commit…").on_click(cx.listener(|w, _, window, cx| w.open_overlay("commit", window, cx)))))
             .when_some(wt, |d, sid| { let (s1, s2) = (sid.clone(), sid.clone()); let merged = self.sess(&sid).and_then(|s| s.wt.as_ref().map(|w| w.merged)).unwrap_or(false);
                 d.child(ghost(t).id("rv-discard").text_color(t.red).child("Discard").on_click(cx.listener(move |w, _, _, cx| { w.center = Center::Editor; w.review = None; w.wt_discard(&s1, cx); })))
                  .child(primary(t).id("rv-merge").when(merged, |d| d.opacity(0.5)).child(if merged { "Merged" } else { "Merge" }).on_click(cx.listener(move |w, _, _, cx| { w.wt_merge_then(&s2, cx, |w, _, cx| { w.review_nonce += 1; cx.notify(); }); w.review_nonce += 1; cx.notify(); }))) });

@@ -1,11 +1,11 @@
 # Settings
 
-Settings is a popup with its sections on the left, in groups (0.10.0): General, Claude, Editor, Snippets, Shortcuts, Languages, Files, Sounds; MACHINES: My machines, Network, Sharing; TOOLS: Installed tools, Runtimes; then Updates. A project's own choices (where it runs, its Claude account, network, databases) are in its Project Settings (right-click its tab → Project Settings…, the account chip, Project → Project Settings…, ⌘;); Settings holds the defaults. Every option applies at once (text fields save on Enter or when leaving the field) and is kept in Tern's state file. This topic lists every option with its exact label, choices, default and effect.
+Settings is a popup with its sections on the left, in groups (0.10.0): General, Claude, Editor, Snippets, Shortcuts, Languages, Files (0.11.0: Sounds removed); MACHINES: My machines, Network, Sharing; TOOLS: Installed tools, Runtimes; then Updates. A project's own choices (where it runs, its Claude account, network, databases) are in its Project Settings (right-click its tab → Project Settings…, the account chip, Project → Project Settings…, ⌘;); Settings holds the defaults. Every option applies at once (text fields save on Enter or when leaving the field) and is kept in Tern's state file. This topic lists every option with its exact label, choices, default and effect.
 
 ## Opening Settings
 
 - The gear at the bottom of the rail, "Settings" (default ⌘,), Tern menu → "Settings…", clicking the status-bar language item (when its server is not missing), or Find Action.
-- Claude opens it with tern_open `{"view": "settings"}` or a section directly: `settings:general`, `settings:editor`, `settings:files`, `settings:runtimes`, `settings:claude`, `settings:remote`, `settings:sounds`, `settings:lsp`, `settings:keymap` (Shortcuts), `settings:updates`; or tern_action ShowSettings. Claude cannot change settings itself; it tells the user which option to change (or the user asks Claude to open the right section).
+- Claude opens it with tern_open `{"view": "settings"}` or a section directly: `settings:general`, `settings:editor`, `settings:files`, `settings:runtimes`, `settings:claude`, `settings:remote`, `settings:lsp`, `settings:keymap` (Shortcuts), `settings:updates`; or tern_action ShowSettings. Claude cannot change settings itself; it tells the user which option to change (or the user asks Claude to open the right section).
 - Esc or a click outside closes it.
 
 ## General
@@ -73,7 +73,7 @@ Defaults for Claude sessions (topic claude has the details):
 
 ## Sharing
 
-(0.10.1: was "Sharing"; 0.10.0: was "Remote access"; the Claude account on each machine moved to My machines.)
+(0.10.1: was "Sharing"; 0.10.0: was "Remote access"; the Claude account on each machine moved to My machines, and in 0.11.0 to Settings → Claude.)
 
 Lets other machines open this device's folders (topic remote). Only the first Tern window serves remote access; in another window this section says: "This is Tern window N. Remote access is served by your first Tern window: turn it on and copy the ID there. This window can still connect to other machines (the globe), with an ID of its own: each asks to allow it once."
 - "Your ID": "Give it to the device you work from." "Copy" copies it ("ID copied"). "New ID…" asks again with "Keep it" / "Make a new ID" (red); a new ID means the old one stops working and everyone must be let in again ("New ID made: the old one no longer works").
@@ -81,13 +81,6 @@ Lets other machines open this device's folders (topic remote). Only the first Te
 - "Password": a box ("New password") with "Set" / "Change" and, when set, "Remove". At least 6 characters ("Use at least 6 characters"). Set: "The ID and the password let a device in." (5 wrong tries turn it off for 15 minutes, longer each time). None: "None: you are asked each time." (Allow / Deny). Toasts "Password set" / "No password: you are asked about each new device".
 - "Reach other networks": On / Off (default On). "Through n0's free relay; it never sees content." n0's free service finds the other machine by its ID and passes the encrypted connection along until the two connect directly. Off: only machines on this network can be reached, and Tern never contacts n0. A change applies when Tern restarts ("Applies when Tern restarts.").
 - "Allowed": each device or machine let in before, with "ID <short id>" and " · connected now" when connected, and "Remove" ("Removed: it must be let in again"). "None yet" when empty.
-
-## Sounds
-
-Git sounds (topic git). Each row shows the chosen sound's name or "None", "▶" to play it, "✕" to remove it, and "Choose…" to pick a file (mp3, m4a, wav, aiff, aif, aac, caf):
-- "Push": "When a push is sent" (by Claude, Tern's terminal or any other app).
-- "New tag": "when a tag is made here (tags that come with a fetch or pull stay silent)".
-- "Pull request" (0.10.0: was "Merge request"): when Claude opens a pull or merge request (gh pr create, glab mr create).
 
 ## Languages
 
@@ -178,8 +171,16 @@ Settings → Claude starts with **Account**:
   token `sk-ant-oat…` from `claude setup-token`, which uses that claude.ai plan and gets no claude.ai connectors such
   as Microsoft 365 or Gmail, nor Remote Control), Paste, Add. Kept in the Keychain. Each person uses their own.
 - (0.9.10) "Make a token from it" → "Make token": runs `claude setup-token` in a terminal tab (your browser opens; approve it); Tern saves the token it prints as "This device's account (token)" (read twice to be sure it is whole; never shown or logged), to choose for other machines or projects (a token gets no claude.ai connectors).
-- "Projects here use": "This device's sign-in" or one of the keys/tokens (unless a project chooses its own).
-- Projects with their own account, each with "Use the default".
+- (0.11.0) **Who uses which account**: one table for every place, each with its own choice:
+  - "This device": "This device's sign-in" or one of the keys/tokens (projects here, unless a project chooses its own);
+  - "New machines": "Its own sign-in" or one of the keys/tokens (the default for machines);
+  - one row per machine: "Default (<what it is now>)", "Its own sign-in" (on a server you do not own, only when its
+    owner set a company key), each key/token, and "Keep after restart" (the key stays on that machine so its runs and
+    automations go on after it restarts);
+  - "Projects with their own choice" (here or on another machine), each with "Use the default". A project's own choice
+    wins over the table; it is set in its Project Settings.
+  - After a change, a machine with sessions still running on the account before asks "Restart them on …?" (Not now /
+    Restart them).
 A project chooses its own in its Project Settings → Account (0.10.0; right-click its tab → "Project Settings…", the account chip, Project → Project Settings…, ⌘;) (or Find Action "Project Claude Account… (this
 project's Claude account)", or a tap on the account chip in the Claude panel): "Same as all projects (…)", "This device's
 sign-in", or a key/token; Save restarts its Claude sessions. The key goes only to that project's Claude sessions and
@@ -187,7 +188,7 @@ automations (Tern's shell wrapper takes it away from the commands Claude runs; 0
 which forced every session to the "default" permission mode), never to its terminals. A
 project whose own `.claude/settings*.json` sets an account (env ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN /
 ANTHROPIC_AUTH_TOKEN, or apiKeyHelper) keeps it: Tern says so and does not set one. A chosen key that is no longer on
-this Mac: the session does not start ("…It does not start on another account by itself."). Other machines' accounts are in Settings → My machines → "Claude account on each" (0.9.10: every machine,
+this Mac: the session does not start ("…It does not start on another account by itself."). Other machines' accounts are in the same table (0.11.0; before: Settings → My machines; 0.9.10: every machine,
 a Mac running Tern as well as a Tern Server or a codespace; "Default for other machines" and each machine: "Its own
 sign-in" or one of your keys/tokens; that machine stays signed in as it is for its own work; before 0.9.10 only Tern
 Servers got your key, so on update other Macs keep their own sign-in until you choose). A token goes as a token.
@@ -202,10 +203,10 @@ sessions that run on their project's own key.
 
 ## My machines
 
-(0.10.0) The machines you work on (Macs with Tern, Tern Servers, codespaces): "Connect to a machine…", and
-"Claude account on each": "Machines use" (its own sign-in, or one of your keys or tokens) and, per machine, Default / Its
-own sign-in / a key or token, and "Keep after restart" (the key stays on that machine so its runs and automations go on
-after it restarts). "Your keys and tokens…" opens Settings → Claude.
+(0.10.0) The machines you work on (Macs with Tern, Tern Servers, codespaces), one row each with "server · connected" /
+"codespace · not connected"…, **Team…** on a connected Tern Server (topic server, "People and the team"), **Connect** on
+one not connected, and "Connect to a machine…". (0.11.0: which Claude account each machine uses moved to Settings →
+Claude, "Who uses which account".)
 
 ## Project Settings
 

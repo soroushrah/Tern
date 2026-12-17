@@ -118,9 +118,13 @@ impl Workspace {
         let mut ctl = div().flex().flex_wrap().items_center().gap(px(6.))
             .child(chip("acct-def-mac".into(), "This device's sign-in".into(), local.is_empty()).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.claude_local.clear(); let p = w.acct_default_users(); w.acct_changed(p, cx); })));
         for (i, name) in keys.iter().enumerate() { let n2 = name.clone(); ctl = ctl.child(chip(format!("acct-def-{i}"), name.clone(), &local == name).on_click(cx.listener(move |w, _, _, cx| { w.saved.settings.claude_local = n2.clone(); let p = w.acct_default_users(); w.acct_changed(p, cx); }))); }
-        out.push(row("Projects here use", String::new(), ctl.into_any_element()).into_any_element());
-        // projects with their own account
-        let own: Vec<(String, String, String)> = self.saved.projects.iter().filter(|p| p.claude_key.is_some() && !crate::core::remote::is_remote(&p.root)).map(|p| (p.id.clone(), p.name.clone(), self.acct_of(p))).collect();
+        // (0.11.0) one Account table: this device, new machines, each machine; then projects with their own choice
+        out.push(div().pt(px(14.)).pb(px(2.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Who uses which account").into_any_element());
+        out.push(row("This device", String::new(), ctl.into_any_element()).into_any_element());
+        out.extend(self.acct_machines(t, cx));
+        // projects with their own account (here or on another machine): their own choice wins
+        let own: Vec<(String, String, String)> = self.saved.projects.iter().filter(|p| p.claude_key.is_some()).map(|p| (p.id.clone(), p.name.clone(), self.acct_of(p))).collect();
+        if !own.is_empty() { out.push(div().pt(px(10.)).pb(px(2.)).text_size(px(12.5)).text_color(t.fa).child("Projects with their own choice").into_any_element()); }
         for (pid, name, words) in own { let p2 = pid.clone();
             out.push(row(&name, words, b(format!("acct-reset-{pid}"), "Use the default").on_click(cx.listener(move |w, _, _, cx| { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == p2) { p.claude_key = None; } w.acct_changed(vec![p2.clone()], cx); })).into_any_element()).into_any_element()); }
         out

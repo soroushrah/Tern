@@ -37,6 +37,8 @@ pub struct AgentsState {
     pub more: Option<String>,
     pub asked: std::collections::HashSet<String>,
     pub confirm_delete: Option<String>,
+    /// (0.11.0) the open automation's folder as its machine says (id, files, approved, running, last lines), and when read
+    pub folder: Option<(String, serde_json::Value, u64)>,
     pub helpers_open: bool,
     /// (0.8.0) the New task box, the project it starts in (else the one shown), and "own worktree"
     pub task: Option<Entity<InputState>>,

@@ -30,12 +30,12 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 - New session ("+", ⌘⌥N, `/clear`, `/new`): titled "Session N"; mode, model, effort and engine come from Settings → Claude. It takes a free pane or replaces the active one. `/clear` does not wipe anything: the old session stays as a tab (its `[name]` argument is ignored).
 - Switch: click a tab (it goes into the active pane and its unread dot clears), or click inside a pane.
 - Tabs: status dot, ⎇ for worktree sessions, title, clay "•" when a turn finished while the session was not visible, × (on the active tab; on an inactive one when the mouse is over it: tap a tab to select it, then ×), a bottom border in the session's color. A tab shown in a pane but not active has a faint clay underline. Drag a tab onto another to reorder.
-- Right-click a tab: "Rename…", "Fork conversation", "Close", "Close other sessions" (when there is more than one).
-- Rename: double-click the tab, "Rename…", or `/rename <name>` (`/rename` alone opens "Rename session"). Enter or clicking away saves, Esc cancels; 40 characters at most. A new session is auto-titled from the first 32 characters of its first message (worktree sessions keep their branch name).
+- Right-click a tab: "Rename…", "Fork conversation", (0.11.0, your own session on a Tern Server) "Let others type" / "Stop letting others type", "Close", "Close other sessions" (when there is more than one).
+- Rename: double-click the tab, "Rename…", or `/rename <name>` (0.11.0: the name is Claude Code's name too: written into its transcript as its own /rename does, so `claude --resume` shows it; on a Tern Server too) (`/rename` alone opens "Rename session"). Enter or clicking away saves, Esc cancels; 40 characters at most. A new session is auto-titled from the first 32 characters of its first message (worktree sessions keep their branch name).
 - Color: `/color` alone cycles six colors; `/color <name>` sets red, orange, yellow, green, blue, purple (or violet), pink, cyan (or teal) or gray (or grey); `/color #hex` sets any color.
 - Close: ends that Claude process. Chat sessions are otherwise never ended for being idle (a background shell or agent would die with them). Settings → Claude "Keep Claude warm" (2 / 5 / 10 / 30 minutes) only times out Tern's small helper Claude processes (titles, prompt improving).
 - Warm start: focusing an idle session's message box starts Claude early, so MCP servers are connected by the first send.
-- After an app restart, the last 200 messages of each session come back, slimmed (tool inputs dropped, results cut to 1,500 characters, thinking to 4,000, pasted images dropped); busy sessions come back idle; the Claude conversation itself resumes on the next message. Drafts are kept per session.
+- (0.11.0) After an app restart, each session on this device shows its whole conversation again from Claude Code's own transcript (the same one `claude --resume` and VS Code read; taken only when it ends with the same message, else the kept copy stays). Before that, or without a transcript: the last 200 messages of each session come back, slimmed (tool inputs dropped, results cut to 1,500 characters, thinking to 4,000, pasted images dropped); busy sessions come back idle; the Claude conversation itself resumes on the next message. Drafts are kept per session.
 - "Claude stopped unexpectedly. Send another message to resume the conversation.": the process died mid-turn. Queued messages it had not read are re-sent.
 
 ## History, resume, fork, rewind, edit
@@ -189,13 +189,11 @@ Claude Code's own Artifact tools (the claude-artifacts server: publish pages and
 - `/remote-control` (`/rc`): lets the Claude app on a phone or the web continue this session; "Turn on for this session" / "Turn off". Its on/off state is not remembered by Tern.
 - `/btw` (`/side`, "Side question"): ask about the conversation without adding to it or interrupting Claude.
 
-## Sounds
-
-Tern's git sounds (Settings → Sounds: push, tag, merge request) also play when Claude pushes or opens a pull or merge request, from Claude Code's own events and from the Bash commands Claude runs. There is no sound for a finished turn; that is a macOS notification when Tern is in the background.
+There is no sound for a finished turn; that is a macOS notification when Tern is in the background. When Claude opens a pull or merge request, the chat shows "Claude opened pull request #7" with its link. (0.11.0: Tern's git sounds were removed.)
 
 ## Remote projects
 
-For a project on another Mac, Claude runs on that Mac (its `claude`, Stream engine), in that folder, and keeps running when this Mac disconnects; reconnecting fetches what was missed. History, rewind, checkpoints, `!` commands, the @ file list (ranked there: only the top rows come) and the project's / commands come from that Mac (the / commands load a moment later). Database and Docker tools are served by the Tern installed there, with the connections kept there. Tern's window tools (tern_view, tern_open…) still answer from this Mac's window, with that Mac's paths. Worktree sessions are not available. See topic "remote".
+For a project on another Mac, Claude runs on that Mac (its `claude`, Stream engine), in that folder, and keeps running when this Mac disconnects; reconnecting fetches what was missed. History, rewind, checkpoints, `!` commands, the @ file list (ranked there: only the top rows come) and the project's / commands come from that Mac (the / commands load a moment later). Database and Docker tools are served by the Tern installed there, with the connections kept there. Tern's window tools (tern_view, tern_open…) still answer from this Mac's window, with that Mac's paths. Worktree sessions are not available. See topic "remote". (0.11.0) On a Tern Server shared by a team, another person's session is watched: its message box is one line, "<person>'s session", with Fork and Ask to join; your own session's menu has "Let others type" (topic server, "People and the team").
 
 ## Tern's tools for Claude
 

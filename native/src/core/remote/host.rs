@@ -44,11 +44,15 @@ const HELLO_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(t
 /// Peers not let in yet, at once (more are refused until those finish).
 const KNOCKING_MAX: usize = 8;
 static KNOCKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// (0.11.0) When a terminal here last printed (an update waits while terminals work).
+static TERM_OUT: AtomicU64 = AtomicU64::new(0);
+/// (0.11.0) When this server restarts for an update (ms; 0 none): every device says it 5 minutes before.
+pub static RESTART_AT: AtomicU64 = AtomicU64::new(0);
 /// What a guest reads when it asked for something this Tern does not know.
 pub fn unknown_text(kind: &str) -> String { format!("Tern on the other machine does not know \"{}\" (update both to the same version)", kind.chars().take(60).collect::<String>()) }
 /// The settings as they are on disk now: kept, and any connected device no longer on the list is disconnected (it was
 /// removed by `tern-server remove`, whoever read the list first).
-fn apply_cfg(inner: &Inner, fresh: HostCfg) {
+pub(crate) fn apply_cfg(inner: &Inner, fresh: HostCfg) {
     *inner.cfg.lock().unwrap() = fresh.clone();
     // a device no longer let in: its key is forgotten too
     inner.keys.lock().unwrap().retain(|id, _| fresh.is_trusted(id));
@@ -125,6 +129,8 @@ pub struct RegEntry {
     #[serde(default)] pub account: String,
     /// (0.8.3) more arguments for its Claude (a run: only its automation's MCP servers, the sandbox)
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub extra: Vec<String>,
+    /// (0.11.0) its person let others type in it ("Let others type")
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub shared: bool,
 }
 const REG_MAX: usize = 500;
 fn reg_path(dir: &std::path::Path) -> PathBuf { dir.join("sessions.json") }
@@ -132,7 +138,7 @@ pub fn reg_load(dir: &std::path::Path) -> Vec<RegEntry> {
     let Ok(t) = std::fs::read_to_string(reg_path(dir)) else { return vec![] };
     match serde_json::from_str(&t) { Ok(v) => v, Err(_) => { let _ = std::fs::rename(reg_path(dir), dir.join("sessions.json.bad")); vec![] } }
 }
-fn reg_edit(inner: &Inner, f: impl FnOnce(&mut Vec<RegEntry>)) {
+pub(crate) fn reg_edit(inner: &Inner, f: impl FnOnce(&mut Vec<RegEntry>)) {
     let _one = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut v = reg_load(&inner.dir);
     let before = v.clone();
@@ -166,7 +172,7 @@ fn wt_merged(root: &str, w: &crate::core::store::Worktree) -> Option<bool> {
 }
 /// The sessions of a project (in its folder, its subfolders, or its worktrees), newest first, with what each is doing
 /// now.
-fn sessions_of(inner: &Inner, root: &str) -> serde_json::Value {
+fn sessions_of(inner: &Inner, root: &str, guest: &str) -> serde_json::Value {
     let root = root.trim_end_matches('/');
     let under = |c: &str| !root.is_empty() && (c == root || c.starts_with(&format!("{root}/")));
     let mut reg: Vec<RegEntry> = reg_load(&inner.dir).into_iter().filter(|e| under(&e.cwd) || (!e.project.is_empty() && e.project.trim_end_matches('/') == root)).collect();
@@ -181,6 +187,12 @@ fn sessions_of(inner: &Inner, root: &str) -> serde_json::Value {
         j["busy"] = s.is_some_and(|s| s.busy).into();
         j["waiting"] = s.is_some_and(|s| !s.waiting.is_empty()).into();
         j["devices"] = s.map(|s| s.sinks.len()).unwrap_or(0).into();
+        // (0.11.0) whose it is, and whether this device may type in it (else it watches)
+        j["person"] = { let p = person_of(inner, &e.by_id); if p.is_empty() { e.by.clone() } else { p } }.into();
+        j["mine"] = (e.by_id.is_empty() || inner.cfg.lock().unwrap().same_person(guest, &e.by_id)).into();
+        j["can_type"] = may_drive_sess(inner, guest, &e.sid).is_ok().into();
+        j["shared"] = e.shared.into();
+        if j["mine"] == true { let a = join_asks(&e.sid); if !a.is_empty() { j["asks"] = a.into(); } }
         j
     }).collect())
 }
@@ -272,7 +284,7 @@ impl Host {
         { let i = h.inner.clone(); std::thread::spawn(move || super::serverauto::reconcile(&i)); }
         // the automations of its projects: every 20 s (schedules, watchers, files, waits); a panic in one round never
         // stops the next
-        { let w = Arc::downgrade(&h.inner); std::thread::spawn(move || loop { std::thread::sleep(std::time::Duration::from_secs(if cfg!(test) { 2 } else { 20 })); let Some(i) = w.upgrade() else { break }; let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| watch_disk(&i))); if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::serverauto::tick(&i))).is_err() { eprintln!("tern: an automation round failed; the next one goes on"); } }); }
+        { let w = Arc::downgrade(&h.inner); std::thread::spawn(move || loop { std::thread::sleep(std::time::Duration::from_secs(if cfg!(test) { 2 } else { 20 })); let Some(i) = w.upgrade() else { break }; let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| watch_disk(&i))); let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::serverpeople::tick(&i))); if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::serverauto::tick(&i))).is_err() { eprintln!("tern: an automation round failed; the next one goes on"); } }); }
         let h2 = h.clone();
         super::rt().spawn(async move {
             while let Some(inc) = h2.ep.accept().await {
@@ -303,6 +315,8 @@ impl Host {
         for (_, (_, gid, conn)) in self.inner.guests.lock().unwrap().iter() { if gid == id { conn.close(1u32.into(), b"removed"); } }
     }
     /// A guest's Claude is in a turn here (an update waits for it).
+    /// (0.11.0) A terminal printed in the last 2 minutes (a build, a dev server's output): an update waits for it.
+    pub fn terminals_busy(&self) -> bool { now_ms().saturating_sub(TERM_OUT.load(Ordering::Relaxed)) < 120_000 }
     pub fn busy(&self) -> bool { self.inner.sess.lock().unwrap().iter().any(|(k, s)| !s.done && (s.busy || k.starts_with("srv/"))) || super::serverteam::busy(&self.inner) || super::serverauto::busy() || super::serverruns::busy(&self.inner) }
     /// When the server starts: the team's unfinished work (see serverteam::reconcile).
     pub fn reconcile_team(&self) { let i = self.inner.clone(); let before = super::serverteam::working_at_start(&i); std::thread::spawn(move || super::serverteam::reconcile(&i, &before)); }
@@ -319,13 +333,16 @@ async fn serve(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
     inner.guests.lock().unwrap().insert(no, (name.clone(), guest.clone(), conn.clone()));
     inner.peer_caps.lock().unwrap().insert(no, caps);
     (inner.ui)(HostEv::Joined { name: name.clone(), id: guest.clone() });
+    { let (i, g) = (inner.clone(), guest.clone()); std::thread::spawn(move || super::serverpeople::log(&i, &g, "connected", "")); }
     // extra streams: pages loaded through this Mac (only for a Mac that was let in, like everything else here)
     let c2 = conn.clone();
     let (i2, g2) = (inner.clone(), guest.clone());
     let tunnels = tokio::spawn(async move { while let Ok((s, r)) = c2.accept_bi().await {
         // (0.9.6) any address for an owner (or members the owner let use the network); else this machine's localhost only
         let any = is_owner(&i2, &g2) || i2.cfg.lock().unwrap().net_members;
-        tokio::spawn(tunnel_in(s, r, any)); } });
+        // (0.11.0) a viewer has no network through the server
+        if is_viewer(&i2, &g2) { continue }
+        tokio::spawn(tunnel_in(s, r, any, i2.clone(), g2.clone())); } });
     // one writer: replies and session output go out in order
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let writer = tokio::spawn(async move { while let Some(m) = rx.recv().await {
@@ -356,6 +373,7 @@ async fn serve(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
     // gone: its sessions keep running, their output is kept for when it comes back
     for s in inner.sess.lock().unwrap().values_mut() { s.sinks.retain(|(n, _)| *n != no); }
     inner.guests.lock().unwrap().remove(&no);
+    { let (i, g) = (inner.clone(), guest.clone()); std::thread::spawn(move || super::serverpeople::log(&i, &g, "disconnected", "")); }
     inner.peer_caps.lock().unwrap().remove(&no);
     writer.abort(); tunnels.abort();
     (inner.ui)(HostEv::Left { name, id: guest });
@@ -386,6 +404,8 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
         if !still { let _ = write_msg(send, &Msg::Denied { why: PAIR_HOW.into() }).await; return None }
         write_msg(send, &welcome(home)).await.ok()?; return Some((name, caps))
     }
+    // (0.11.0) suspended, or its access ended: said plainly (a pairing code does not let it in again)
+    if inner.cfg.lock().unwrap().server && HostCfg::load_in(&inner.dir).is_known(guest) { let _ = write_msg(send, &Msg::Denied { why: "Your access to this server is paused or has ended. Ask its owner.".into() }).await; return None }
     let nonce = auth::random_hex(16);
     // a Tern Server: a pairing code or nothing (no one is there to ask; a password is not used)
     if inner.cfg.lock().unwrap().server {
@@ -395,7 +415,8 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
         let hash = hex::decode(&pc.hash).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
         if let (Some(proof), Some(hash)) = (proof, hash) {
             if auth::check(&hash, &nonce, guest, &inner.me, &proof) {
-                { let fresh = HostCfg::edit_in(&inner.dir, |c| c.trust(guest, &name, now_ms())); apply_cfg(inner, fresh); }
+                { let fresh = HostCfg::edit_in(&inner.dir, |c| c.trust_as(guest, &name, now_ms(), &pc.person)); apply_cfg(inner, fresh); }
+                super::serverpeople::log(inner, guest, "paired", &name);
                 (inner.ui)(HostEv::Paired { name: name.clone(), id: guest.to_string() });
                 write_msg(send, &welcome(home)).await.ok()?; return Some((name, caps))
             }
@@ -452,6 +473,8 @@ fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 's
 async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSender<Msg>, op: Op) -> Result<serde_json::Value, String> {
     use crate::core::fsx;
     use serde_json::json;
+    // (0.11.0) a viewer reads and watches only
+    if is_viewer(inner, guest) && !viewer_may(&op) { return Err(VIEWER_NO.into()) }
     Ok(match op {
         Op::Ping => json!("pong"),
         Op::ListDir { path } => { let v = blocking(move || fsx::list_dir(std::path::Path::new(&path))).await?; json!(v.into_iter().map(|e| json!([e.name, e.path, e.is_dir])).collect::<Vec<_>>()) }
@@ -481,6 +504,20 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             // (0.8.x) a run's or a reviewer's session, whoever starts it: never skips permissions, none of Tern's own tools,
             // and its mode stays the machine's (a device cannot turn it to bypass for the machine's next start either)
             let known = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid);
+            // (0.11.0) another person's session that is not running: not started again on your account (fork it);
+            // a running one is joined (watched)
+            let running_now = inner.sess.lock().unwrap().get(&sid).is_some_and(|s| !s.done);
+            if known.is_some() && !running_now { may_drive_sess(inner, guest, &sid)?; }
+            if !running_now && !is_owner(inner, guest) && !sid.contains('~') {
+                let team = inner.cfg.lock().unwrap().team.clone();
+                if !team.members_skip && opts.as_ref().is_some_and(|o| o.mode == "bypassPermissions") { return Err("The server's owner turned off \"skip permissions\" for members: choose another mode".into()) }
+                if team.max_sessions > 0 {
+                    let me = person_of(inner, guest);
+                    let reg = reg_load(&inner.dir);
+                    let mine = { let m = inner.sess.lock().unwrap(); reg.iter().filter(|e| m.get(&e.sid).is_some_and(|s| !s.done) && person_of(inner, &e.by_id) == me).count() as u32 };
+                    if mine >= team.max_sessions { return Err(format!("limit:You have {mine} sessions running (the owner's limit is {}): stop one first", team.max_sessions)) }
+                }
+            }
             let run_role = |r: &str| r == "run" || r == "review";
             if known.as_ref().is_some_and(|e| run_role(&e.role)) || opts.as_ref().is_some_and(|o| run_role(&o.role)) {
                 let Some(o) = opts.as_mut() else { return Err("A run's session starts the machine's way".into()) };
@@ -508,7 +545,10 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
                 let choice = if !o.acct.trim().is_empty() { Some(ProjAcct { key: o.acct.trim().to_string(), label: o.acct_label.clone(), own: false, ..Default::default() }) } else if o.acct_own { Some(ProjAcct { own: true, ..Default::default() }) } else { None };
                 set_proj_acct(inner, guest, &proj, choice);
             }
-            let cred = cred_for_project(inner, guest, &proj)?;
+            // (0.11.0) a session restarted by another person (the owner, or anyone when it is shared) stays its person's,
+            // on their account: nobody's session changes hands or account quietly
+            let cred_dev = known.as_ref().map(|e| e.by_id.clone()).filter(|b| !b.is_empty() && inner.cfg.lock().unwrap().server && !inner.cfg.lock().unwrap().same_person(guest, b)).unwrap_or_else(|| guest.to_string());
+            let cred = cred_for_project(inner, &cred_dev, &proj)?;
             let account = match &cred { Cred::Key(_, who) => who.clone(), Cred::Login => "the server's login".to_string() };
             spawn_claude(inner, &sid, &sid, &args, &cwd, &model, no, tx, base, &cred, &proj)?;
             let epoch = inner.sess.lock().unwrap().get_mut(&sid).map(|s| { s.last_writer = Some(no); s.epoch }).unwrap_or(0);
@@ -524,13 +564,27 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let tr: String = tr.chars().filter(|c| !c.is_control()).take(200).collect();
             reg_edit(inner, |v| match v.iter_mut().find(|e| e.sid == sid) {
                 // (what the machine already has stays: a start only fills in what it lacks, as sess_note does)
-                Some(e) => { if !tp.is_empty() && e.project.is_empty() { e.project = tp.clone(); } if !tt.is_empty() && e.title.is_empty() { e.title = tt.clone(); } if !tr.is_empty() && e.role.is_empty() { e.role = tr.clone(); } e.cwd = cwd.clone(); e.last = now; e.by_id = guest.to_string(); e.account = account.clone(); if !model.is_empty() { e.model = model.clone(); } if !effort.is_empty() { e.effort = effort.clone(); } if !mode.is_empty() { e.mode = mode.clone(); } if !resume.is_empty() { e.claude_id = resume.clone(); } }
-                None => v.push(RegEntry { sid: sid.clone(), cwd: cwd.clone(), model: model.clone(), effort, mode, claude_id: resume, last: now, by, by_id: guest.to_string(), account: account.clone(), project: tp.clone(), title: tt.clone(), role: tr.clone(), ..Default::default() }),
+                Some(e) => { if !tp.is_empty() && e.project.is_empty() { e.project = tp.clone(); } if !tt.is_empty() && e.title.is_empty() { e.title = tt.clone(); } if !tr.is_empty() && e.role.is_empty() { e.role = tr.clone(); } e.cwd = cwd.clone(); e.last = now; if cred_dev == guest { e.by_id = guest.to_string(); } e.account = account.clone(); if !model.is_empty() { e.model = model.clone(); } if !effort.is_empty() { e.effort = effort.clone(); } if !mode.is_empty() { e.mode = mode.clone(); } if !resume.is_empty() { e.claude_id = resume.clone(); } }
+                None => v.push(RegEntry { sid: sid.clone(), cwd: cwd.clone(), model: model.clone(), effort: effort.clone(), mode: mode.clone(), claude_id: resume, last: now, by, by_id: guest.to_string(), account: account.clone(), project: tp.clone(), title: tt.clone(), role: tr.clone(), ..Default::default() }),
             });
+            { let (i, g, t) = (inner.clone(), guest.to_string(), format!("{} · {} · {}", if tp.is_empty() { cwd.clone() } else { tp.clone() }, account, if mode.is_empty() { "manual".to_string() } else { mode.clone() })); std::thread::spawn(move || super::serverpeople::log(&i, &g, "session-started", &t)); }
             json!({ "started": true, "epoch": epoch })
         }
         Op::Send { sid, line } => {
             let key = skey(inner, guest, &sid);
+            // (0.11.0) typing and answering its questions: its person, the owner, or anyone when shared
+            if key == sid { may_drive_sess(inner, guest, &sid)?; }
+            // (0.11.0) the activity log: a message written into another person's session (not what it said)
+            if key == sid && line.contains("\"type\":\"user\"") { if let Some(e) = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid) { if !e.by_id.is_empty() && !inner.cfg.lock().unwrap().same_person(guest, &e.by_id) { let (i, g, t) = (inner.clone(), guest.to_string(), format!("{}'s session {}", person_of(inner, &e.by_id), if e.title.is_empty() { sid.clone() } else { e.title.clone() })); std::thread::spawn(move || super::serverpeople::log(&i, &g, "wrote-in", &t)); } } }
+            // (0.11.0) the owner's spending cap on the company key, for a new turn
+            if key == sid && line.contains("\"type\":\"user\"") && !is_owner(inner, guest) {
+                let cap = inner.cfg.lock().unwrap().team.cap_cents;
+                if cap > 0 && reg_load(&inner.dir).iter().any(|e| e.sid == sid && e.account == "the company key") {
+                    let me = person_of(inner, guest);
+                    let spent = company_spend_cents(inner, &me);
+                    if spent >= cap { return Err(format!("cap:Your spending on the company key this month reached the owner's cap (${:.2}). Use your own key, or ask the owner.", cap as f64 / 100.0)) }
+                }
+            }
             if key == sid && line.contains("\"type\":\"user\"") && !is_owner(inner, guest) && uses_owner_login(inner, &sid) { return Err("This session runs on the server owner's Claude login: as a member you can watch it, not write to it. Start a session of your own (it runs on your key or the company key).".into()) }
             let mut m = inner.sess.lock().unwrap();
             let s = m.get_mut(&key).filter(|s| !s.done).ok_or("not-running")?;
@@ -548,7 +602,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             if let Some(e) = echo { s.next += 1; let seq = s.next; let ev = SessEv::Line(e); fan_out(s, &sid, seq, &ev, Some(no)); keep(s, seq, ev); }
             json!(true)
         }
-        Op::Call { f, args } if f == "sessions" => sessions_of(inner, args["root"].as_str().unwrap_or("")),
+        Op::Call { f, args } if f == "sessions" => sessions_of(inner, args["root"].as_str().unwrap_or(""), guest),
         // this device's own Claude API key (kept in memory only; "" forgets it)
         // a session's conversation as this machine has it (0.7.0): any client shows it as it is, nothing to rebuild
         Op::Call { f, args } if f == "conversation" => {
@@ -561,7 +615,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         // Claude's browser on this server (0.7.1): owners turn it on or off from a device; the install runs here
         Op::Call { f, args } if f == "browser_set" => {
             if !inner.cfg.lock().unwrap().server { return Err("Claude's browser is a Tern Server's setting".into()) }
-            if !is_owner(inner, guest) { return Err("Only the server's owner can change Claude's browser".into()) }
+            if !is_owner(inner, guest) && !inner.cfg.lock().unwrap().team.members_switches { return Err("Only the server's owner can change Claude's browser".into()) }
             let on = args["on"].as_bool().unwrap_or(true);
             // installing takes a minute or more: it goes on here, and every project's people hear when it is ready
             if on && !crate::core::browser::installed() {
@@ -592,7 +646,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             if a.by != guest && !is_owner(inner, guest) { return Err("Only who made it (or the machine's owner) sees its secret".into()) }
             json!(a.when.secret)
         }
-        Op::Call { f, args } if f == "auto2_save" => { let a: super::serverauto2::Auto2 = serde_json::from_value(args["automation"].clone()).map_err(|e| format!("Not an automation: {e}"))?; json!(super::serverauto2::save(inner, a, guest, args["person"] == true)?) }
+        Op::Call { f, args } if f == "auto2_save" => { let a: super::serverauto2::Auto2 = serde_json::from_value(args["automation"].clone()).map_err(|e| format!("Not an automation: {e}"))?; { let saved = super::serverauto2::save(inner, a, guest, args["person"] == true)?; let mut v = json!(saved); if let Some(c) = super::serverauto2::cost_words(&saved) { v["cost"] = c.into(); } v } }
         Op::Call { f, args } if f == "auto2_delete" => { super::serverauto2::delete(inner, args["id"].as_str().unwrap_or(""), guest)?; json!(true) }
         Op::Call { f, args } if f == "auto2_run" => {
             let a = super::serverauto2::get(inner, args["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
@@ -607,8 +661,20 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, .. } if f == "tools" => json!(blocking(|| Ok::<_, String>(crate::core::tools::check())).await?),
         // (0.9.6) whether members may use this machine's network (any address): read by anyone, set by an owner
         Op::Call { f, args } if f == "net_members" => {
-            if let Some(on) = args["on"].as_bool() { if !is_owner(inner, guest) { return Err("Only the machine's owner decides who may use its network".into()) } let fresh = HostCfg::edit_in(&inner.dir, |c| c.net_members = on); apply_cfg(inner, fresh); }
+            if let Some(on) = args["on"].as_bool() { if !is_owner(inner, guest) && !inner.cfg.lock().unwrap().team.members_switches { return Err("Only the machine's owner decides who may use its network".into()) } let fresh = HostCfg::edit_in(&inner.dir, |c| c.net_members = on); apply_cfg(inner, fresh); }
             json!({ "on": inner.cfg.lock().unwrap().net_members, "owner": is_owner(inner, guest) })
+        }
+        // (0.11.0) an automation's folder: its files, its programs' last lines; written by Claude (or the person's editor),
+        // approved only by a person (never through Claude's tool: the device says who taps)
+        Op::Call { f, args } if f == "auto2_folder" => {
+            let id = args["id"].as_str().unwrap_or("").to_string();
+            let a = super::serverauto2::get(inner, &id).ok_or("No such automation")?;
+            match args["op"].as_str().unwrap_or("list") {
+                "read" => { let rel = args["path"].as_str().unwrap_or(""); if rel.is_empty() || rel.split('/').any(|c| c == ".." || c.is_empty()) { return Err("A path inside its folder".into()) } json!(std::fs::read_to_string(super::serverauto2::folder(inner, &id).join(rel)).map_err(|e| e.to_string())?) }
+                "write" => json!(super::serverauto2::folder_write(inner, &id, args["path"].as_str().unwrap_or(""), args["text"].as_str().unwrap_or(""), guest)?),
+                "approve" => { if args["by_person"] != true { return Err("Approving is the person's (Agents → the automation → Approve)".into()) } json!(super::serverauto2::approve(inner, &id, guest)?) }
+                _ => json!({ "folder": super::serverauto2::folder(inner, &id).to_string_lossy(), "files": super::serverauto2::folder_list(inner, &id).into_iter().map(|(p, n)| json!({ "path": p, "size": n })).collect::<Vec<_>>(), "approved": super::serverauto2::approved_now(inner, &a), "running": super::serverprocs::running(&id), "last": super::serverprocs::last_lines(&id) }),
+            }
         }
         Op::Call { f, args } if f == "auto2_set_on" => json!(super::serverauto2::set_on(inner, args["id"].as_str().unwrap_or(""), args["on"] == true, guest)?),
         Op::Call { f, args } if f == "auto2_pause" => { if !is_owner(inner, guest) { return Err("Only the machine's owner stops every automation".into()) } super::serverauto2::pause(inner, args["on"] == true); json!(true) }
@@ -749,7 +815,12 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             json!({ "owner": is_owner(inner, guest), "company": company_key().is_some() })
         }
         // who used how much, this month and before (an estimate from Claude Code: the Console has the real figures)
-        Op::Call { f, .. } if f == "usage" => std::fs::read_to_string(inner.dir.join("usage.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({})),
+        Op::Call { f, .. } if f == "usage" => {
+            let mut v: serde_json::Value = std::fs::read_to_string(inner.dir.join("usage.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+            // (0.11.0) a member sees their own; the owner sees everyone's
+            if !is_owner(inner, guest) { let c = inner.cfg.lock().unwrap(); if let Some(o) = v.as_object_mut() { for m in o.values_mut() { if let Some(rows) = m.as_object_mut() { rows.retain(|k, _| c.same_person(guest, k.split('|').next().unwrap_or(""))); } } } }
+            v
+        }
         // the project's team on this machine (0.6.5): what devices show, and what they do with it
         Op::Call { f, args } if f == "team_state" => json!(super::serverteam::load(inner, args["root"].as_str().unwrap_or(""))),
         Op::Call { f, args } if f == "team_send" => {
@@ -813,9 +884,19 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             json!(super::serverauto::save(inner, args["root"].as_str().unwrap_or(""), a, guest)?)
         }
         Op::Call { f, args } if f == "auto_act" => {
-            let (i2, a2) = (inner.clone(), args.clone());
+            let (i2, a2, g2) = (inner.clone(), args.clone(), guest.to_string());
             json!(blocking(move || { let (r, id, rid) = (a2["root"].as_str().unwrap_or(""), a2["id"].as_str().unwrap_or(""), a2["run"].as_str().unwrap_or(""));
-                match a2["op"].as_str().unwrap_or("") {
+                let op = a2["op"].as_str().unwrap_or("");
+                // (0.11.0) an automation is changed by who made it (their person) or the owner; Pause all by a member
+                // pauses only their own automations
+                if op != "pause" { if let Some(x) = super::serverauto::load(&i2, r).automations.iter().find(|x| x.id == id) { if !may_change_auto(&i2, &g2, &x.by_id) { return Err("Only who made it (or the server's owner) changes it".into()) } } }
+                if op == "pause" && !is_owner(&i2, &g2) {
+                    let on = a2["paused"].as_bool().unwrap_or(true);
+                    let mine: Vec<String> = super::serverauto::load(&i2, r).automations.iter().filter(|x| may_change_auto(&i2, &g2, &x.by_id) && !x.by_id.is_empty()).map(|x| x.id.clone()).collect();
+                    for id in &mine { super::serverauto::set_on(&i2, r, id, !on); }
+                    return Ok(format!("{} of your automations {}", mine.len(), if on { "paused" } else { "on again" }))
+                }
+                match op {
                     "delete" => Ok(super::serverauto::delete(&i2, r, id).to_string()),
                     "on" => { if let Some(why) = super::serverauto::load(&i2, r).automations.iter().find(|x| x.id == id).and_then(crate::core::automation::consent_needed) { return Err(why) } Ok(super::serverauto::set_on(&i2, r, id, true).to_string()) }
                     // (0.9.5) the person's Allow, from a device (Claude's tool has no way to it)
@@ -849,13 +930,25 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, args } if f == "srv_tab_close" => { let tid = args["tid"].as_str().unwrap_or("").to_string(); inner.tabs.lock().unwrap().retain(|t| t.tid != tid); if let Some(mut s) = inner.sess.lock().unwrap().remove(&srv_key(&tid)) { if !s.done { end_terminal(&mut s); } } json!(true) }
         Op::Call { f, args } if f == "sess_note" => {
             let sid = args["sid"].as_str().unwrap_or("").to_string();
+            may_drive_sess(inner, guest, &sid)?;
+            // (0.11.0) "Let others type": only its person or the owner
+            if let Some(on) = args["shared"].as_bool() {
+                let mine = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).is_some_and(|e| e.by_id.is_empty() || is_owner(inner, guest) || inner.cfg.lock().unwrap().same_person(guest, &e.by_id));
+                if !mine { return Err("Only the session's person (or the owner) can share it".into()) }
+                reg_touch(inner, &sid, |e| e.shared = on);
+                let (i, g, t) = (inner.clone(), guest.to_string(), sid.clone()); std::thread::spawn(move || super::serverpeople::log(&i, &g, if on { "session-shared" } else { "session-unshared" }, &t));
+            }
+            if !is_owner(inner, guest) && !inner.cfg.lock().unwrap().team.members_skip && args["mode"].as_str() == Some("bypassPermissions") { return Err("The server's owner turned off \"skip permissions\" for members".into()) }
             let txt = |k: &str| args[k].as_str().map(|t| t.chars().filter(|c| !c.is_control()).take(200).collect::<String>());
+            // (0.11.0) a new name is Claude Code's name too (in its transcript here)
+            if let Some(t) = txt("title").filter(|t| !t.trim().is_empty()) { if let Some(e) = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid && e.title != t && !e.claude_id.is_empty()) { let (c, id) = (e.cwd.clone(), e.claude_id.clone()); std::thread::spawn(move || crate::core::files::claude_title(&c, &id, &t)); } }
             reg_touch(inner, &sid, |e| { if let Some(t) = txt("title") { e.title = t; } if let Some(t) = txt("mode") { if !((e.role == "run" || e.role == "review") && t == "bypassPermissions") { e.mode = t; } } if let Some(t) = txt("effort") { e.effort = t; } if let Some(t) = txt("role").filter(|_| !(e.role == "run" || e.role == "review")) { e.role = t; } if let Some(t) = args["project"].as_str() { e.project = t.trim_end_matches('/').to_string(); } if let Some(t) = txt("claude_id") { if !t.is_empty() { e.claude_id = t; } } });
             json!(true)
         }
         Op::Call { f, args } if f == "sess_forget" => {
             let sid = args["sid"].as_str().unwrap_or("").to_string();
             if sid.contains('/') { return Err("not a session".into()) }
+            may_drive_sess(inner, guest, &sid)?;
             // closed: its tasks are cancelled (whoever asked hears it), before it leaves the list
             if let Some(root) = super::serverteam::root_of(inner, &sid) { let (i, r, s2) = (inner.clone(), root, sid.clone()); blocking(move || Ok(super::serverteam::cancel(&i, &r, &s2, None, "Its session was closed"))).await?; }
             reg_edit(inner, |v| v.retain(|e| e.sid != sid));
@@ -867,7 +960,10 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, .. } if f == "update" => {
             // a Tern Server updates itself (tern-server update); a Mac's window updates its app
             if !inner.cfg.lock().unwrap().server && crate::core::update::running_app().is_none() { return Err("The other machine runs a development build of Tern: it cannot update itself".into()) }
+            // (0.11.0) on a Tern Server, the owner (members only when the owner allows it)
+            { let c = inner.cfg.lock().unwrap(); if c.server && !c.is_owner(guest) && !c.team.members_update { return Err("Only the server's owner can update or restart it".into()) } }
             let name = inner.guests.lock().unwrap().get(&no).map(|g| g.0.clone()).unwrap_or_default();
+            { let (i, g) = (inner.clone(), guest.to_string()); std::thread::spawn(move || super::serverpeople::log(&i, &g, "update", "")); }
             (inner.ui)(HostEv::UpdateWanted { name }); json!("started")
         }
         // (0.8.2) Find / Replace in Files: a device's searches and undos are its own
@@ -877,9 +973,61 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let pids: Vec<Option<u32>> = args["tids"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).map(|t| inner.sess.lock().unwrap().get(&format!("{guest}/proc:{t}")).filter(|x| !x.done).map(|x| x.pid)).collect();
             blocking(move || Ok(json!(pids.into_iter().map(|p| p.and_then(crate::core::lsp_recipes::rss_kb)).collect::<Vec<_>>()))).await?
         }
+        // (0.11.0) Docker Auto is machine-wide: the owner's (members when the owner allows it)
+        Op::Call { f, args } if f == "dbstore" && args["op"] == "dk_allow" && !is_owner(inner, guest) && !inner.cfg.lock().unwrap().team.members_switches => return Err("Only the server's owner can change Docker's Auto".into()),
+        // (0.11.0) Ask to join another person's session; its person answers (Let them type = shared)
+        Op::Call { f, args } if f == "join_ask" || f == "join_answer" => {
+            let sid = args["sid"].as_str().unwrap_or("").to_string();
+            let e = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).ok_or("No such session here")?;
+            if f == "join_ask" {
+                if is_viewer(inner, guest) { return Err(VIEWER_NO.into()) }
+                let me = person_of(inner, guest);
+                { let mut g = JOIN_ASKS.lock().unwrap_or_else(|e| e.into_inner()); let v = g.get_or_insert_with(HashMap::new).entry(sid.clone()).or_default(); if !v.contains(&me) { v.push(me.clone()); } }
+                let (i, g2, t) = (inner.clone(), guest.to_string(), sid.clone()); std::thread::spawn(move || super::serverpeople::log(&i, &g2, "asked-to-join", &t));
+                json!(true)
+            } else {
+                let mine = e.by_id.is_empty() || is_owner(inner, guest) || inner.cfg.lock().unwrap().same_person(guest, &e.by_id);
+                if !mine { return Err("Only the session's person answers".into()) }
+                if let Some(m) = JOIN_ASKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.remove(&sid); }
+                if args["yes"] == true { reg_touch(inner, &sid, |e| e.shared = true); let (i, g2, t) = (inner.clone(), guest.to_string(), sid.clone()); std::thread::spawn(move || super::serverpeople::log(&i, &g2, "session-shared", &t)); }
+                json!(true)
+            }
+        }
+        // (0.11.0) Commit: every changed file with a tick; files another person's session changed in its last turn start
+        // unticked, with their name
+        Op::Call { f, args } if f == "commit_plan" => {
+            let root = args["root"].as_str().unwrap_or("").to_string();
+            if root.is_empty() || !root.starts_with('/') || root.split('/').any(|c| c == "..") { return Err("Not a project folder".into()) }
+            let mut v = blocking({ let r = root.clone(); move || crate::core::files::commit_plan_here(&r) }).await?;
+            let theirs: Vec<(String, String)> = { let m = inner.sess.lock().unwrap(); let reg = reg_load(&inner.dir); let c = inner.cfg.lock().unwrap();
+                reg.iter().filter(|e| !e.by_id.is_empty() && !c.same_person(guest, &e.by_id)).filter_map(|e| m.get(&e.sid).map(|s| (s.touched.clone(), c.person_of(&e.by_id)))).flat_map(|(t, p)| t.into_iter().map(move |f| (f, p.clone()))).collect() };
+            for f in v.iter_mut() { if let Some((_, p)) = theirs.iter().find(|(t, _)| *t == f.path) { f.ticked = false; f.by = p.clone(); } }
+            json!(v)
+        }
+        Op::Call { f, args } if f == "commit_files" => {
+            let (root, msg, amend) = (args["root"].as_str().unwrap_or("").to_string(), args["msg"].as_str().unwrap_or("").to_string(), args["amend"] == true);
+            if root.is_empty() || !root.starts_with('/') || root.split('/').any(|c| c == "..") { return Err("Not a project folder".into()) }
+            let files: Vec<String> = args["files"].as_array().cloned().unwrap_or_default().iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+            blocking(move || crate::core::files::commit_files_here(&root, &msg, &files, amend)).await?;
+            json!(true)
+        }
+        // (0.11.0) database changes waiting for Commit on a shared connection are whose made them: the Commit / Roll back
+        // bar says so, and only that person or the owner commits or rolls them back
+        Op::Call { f, args } if f == "db" && inner.cfg.lock().unwrap().server => {
+            let conn = args["cfg"]["id"].as_str().unwrap_or("").to_string();
+            let op = args["req"]["op"].as_str().unwrap_or("").to_string();
+            db_tx_guard(inner, guest, &conn, &op)?;
+            let a2 = args.clone();
+            let mut v = blocking(move || call("db", &a2)).await?;
+            db_tx_after(inner, guest, &conn, &op, &mut v);
+            v
+        }
+        Op::Call { f, args } if f == "team" || f == "team_set" => { let (i2, g) = (inner.clone(), guest.to_string()); blocking(move || super::serverpeople::call(&i2, &g, &f, &args)).await? }
         Op::Call { f, args } => { let g = guest.to_string(); let _ = g; blocking(move || call(&f, &args)).await? }
         Op::PtyOpen { tid, cwd, cmd, rows, cols, task_env, java_home, android_home } => {
             forget_ended(inner);
+            // (0.11.0) the activity log: a terminal opened (never what is typed in it)
+            if !tid.starts_with("pty:srv-") { let (i, g, t) = (inner.clone(), guest.to_string(), cwd.clone()); std::thread::spawn(move || super::serverpeople::log(&i, &g, "terminal", &t)); }
             // a tab this machine opened itself: shown with all its output so far (running or ended)
             if let Some(plain) = tid.strip_prefix("pty:").filter(|t| t.starts_with("srv-")) {
                 let mut m = inner.sess.lock().unwrap();
@@ -922,6 +1070,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         Op::Stop { sid } => {
             let key = skey(inner, guest, &sid);
+            if key == sid { may_drive_sess(inner, guest, &sid)?; let (i, g, t) = (inner.clone(), guest.to_string(), sid.clone()); std::thread::spawn(move || super::serverpeople::log(&i, &g, "session-stopped", &t)); }
             // (not told to the device that asked: it knows, and may be starting it again already)
             end_session(inner, &key, &sid, Some(no));
             json!(true)
@@ -1081,7 +1230,7 @@ pub(crate) fn load_proj_accts(inner: &Inner) {
     let v: HashMap<String, HashMap<String, ProjAcct>> = std::fs::read(proj_accts_path(inner)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     *inner.proj_accts.lock().unwrap() = v;
 }
-fn save_proj_accts(inner: &Inner) {
+pub(crate) fn save_proj_accts(inner: &Inner) {
     let v: HashMap<String, HashMap<String, ProjAcct>> = inner.proj_accts.lock().unwrap().iter().map(|(d, m)| (d.clone(), m.iter().map(|(r, a)| (r.clone(), ProjAcct { key: if a.keep { a.key.clone() } else { String::new() }, ..a.clone() })).collect())).collect();
     super::auth::write_private(&proj_accts_path(inner), &serde_json::to_string(&v).unwrap_or_default());
 }
@@ -1176,6 +1325,64 @@ pub(crate) fn cred_pairs(inner: &Inner, device: &str, root: &str) -> Result<(Vec
 /// A command in a terminal tab of this machine (an automation's Run task step): its title.
 pub(crate) fn run_tab(inner: &Arc<Inner>, root: &str, title: &str, cmd: &str) -> Result<String, String> { srv_run(inner, root, title, cmd).map(|t| t.title) }
 pub(crate) fn is_owner(inner: &Inner, device: &str) -> bool { let c = inner.cfg.lock().unwrap(); !c.server || c.is_owner(device) }
+/// (0.11.0) The person a device belongs to (its name when it has no person; "" the machine itself).
+pub(crate) fn person_of(inner: &Inner, device: &str) -> String { inner.cfg.lock().unwrap().person_of(device) }
+/// (0.11.0) A viewer on a Tern Server: opens, reads and watches; changes nothing.
+pub(crate) fn is_viewer(inner: &Inner, device: &str) -> bool { let c = inner.cfg.lock().unwrap(); c.server && c.is_viewer(device) }
+pub const VIEWER_NO: &str = "You can open and watch here (viewer). Ask the server's owner to make you a member to change things.";
+/// (0.11.0) What a viewer may ask: reading files, git state, sessions and their conversations.
+fn viewer_may(op: &Op) -> bool {
+    match op {
+        Op::Ping | Op::ListDir { .. } | Op::Read { .. } | Op::GitStatus { .. } | Op::GitBranch { .. } | Op::GitShowHead { .. } | Op::Patch { .. } | Op::Attach { .. } => true,
+        Op::Call { f, .. } => ["sessions", "conversation", "machine", "my_zone", "usage", "team_state", "history", "transcript", "files", "index", "search_text", "outline", "health", "fs_changes", "proc_rss", "auto2_list", "agents_list", "auto_state", "srv_tabs", "tools", "team", "my_account"].contains(&f.as_str()),
+        _ => false,
+    }
+}
+/// (0.11.0) Whether a device may change an automation made by `maker`: the same person, or the owner (and anyone on a
+/// Mac's own host, as before).
+pub(crate) fn may_change_auto(inner: &Inner, device: &str, maker: &str) -> bool {
+    let c = inner.cfg.lock().unwrap();
+    !c.server || maker.is_empty() || c.is_owner(device) || (!c.is_viewer(device) && c.same_person(device, maker))
+}
+/// (0.11.0) Whether a device may type into, stop, rename or close a session: the person who started it, the server's
+/// owner, or anyone when its person turned on "Let others type". Watching needs nothing.
+pub(crate) fn may_drive_sess(inner: &Inner, device: &str, sid: &str) -> Result<(), String> {
+    let c = inner.cfg.lock().unwrap();
+    if !c.server { return Ok(()) }
+    if c.is_viewer(device) { return Err(VIEWER_NO.into()) }
+    if c.is_owner(device) { return Ok(()) }
+    let Some(e) = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid) else { return Ok(()) };
+    if e.by_id.is_empty() || e.shared || c.same_person(device, &e.by_id) { return Ok(()) }
+    let who = { let p = c.person_of(&e.by_id); if p.is_empty() { e.by.clone() } else { p } };
+    Err(format!("not-yours:{who}'s session: you can watch it. Ask to join, or fork it to go on with it on your own account."))
+}
+/// (0.11.0) Database changes waiting for Commit on a shared connection belong to who made them (connection → device).
+static TX_BY: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+/// Another person's changes wait on this connection: until they commit or roll back, only they (or the owner) run
+/// statements, commit, roll back, cancel or disconnect it (anything else would go into their transaction or drop it).
+pub(crate) fn db_tx_guard(inner: &Inner, guest: &str, conn: &str, op: &str) -> Result<(), String> {
+    let by = TX_BY.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(conn).cloned());
+    let Some(d) = by else { return Ok(()) };
+    if is_owner(inner, guest) || inner.cfg.lock().unwrap().same_person(guest, &d) { return Ok(()) }
+    if matches!(op, "Commit" | "Run" | "ClaudeRun" | "Cancel" | "Disconnect") { return Err(format!("{}'s changes wait for Commit on this connection: only they (or the owner) change, commit or roll them back until then", person_of(inner, &d))) }
+    Ok(())
+}
+/// After a database request: whose waiting changes they are (said to everyone else in the answer).
+pub(crate) fn db_tx_after(inner: &Inner, guest: &str, conn: &str, op: &str, v: &mut serde_json::Value) {
+    let mut g = TX_BY.lock().unwrap_or_else(|e| e.into_inner()); let m = g.get_or_insert_with(HashMap::new);
+    match op { "Run" | "ClaudeRun" => { m.entry(conn.to_string()).or_insert_with(|| guest.to_string()); } "Commit" | "Disconnect" => { m.remove(conn); } _ => {} }
+    if v["tx"]["pending"].as_u64() == Some(0) { m.remove(conn); }
+    if let (Some(d), true) = (m.get(conn).cloned(), v.is_object()) { if !inner.cfg.lock().unwrap().same_person(guest, &d) { v["by"] = person_of(inner, &d).into(); } }
+}
+/// (0.11.0) "Ask to join": who asked to type in a session (sid → people), until its person answers.
+static JOIN_ASKS: Mutex<Option<HashMap<String, Vec<String>>>> = Mutex::new(None);
+fn join_asks(sid: &str) -> Vec<String> { JOIN_ASKS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(sid).cloned()).unwrap_or_default() }
+/// (0.11.0) A person's spending this month on the company key (US cents).
+pub(crate) fn company_spend_cents(inner: &Inner, person: &str) -> u64 {
+    let v: serde_json::Value = std::fs::read_to_string(inner.dir.join("usage.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::json!({}));
+    let c = inner.cfg.lock().unwrap();
+    v[chrono_month()].as_object().map(|o| o.iter().filter(|(k, e)| e["account"] == "the company key" && { let d = k.split('|').next().unwrap_or(""); c.person_of(d) == person }).map(|(_, e)| e["cost"].as_f64().unwrap_or(0.0)).sum::<f64>()).map(|d| (d * 100.0).round() as u64).unwrap_or(0)
+}
 /// Whether a device is still let in here.
 /// The TCP port webhooks come in on (a Tern Server's setting; 47491).
 pub(crate) fn hook_port(_inner: &Inner) -> u16 { crate::core::server::hook_port() }
@@ -1302,6 +1509,40 @@ pub(crate) fn sess_state(inner: &Inner, sid: &str) -> (bool, bool, bool) { inner
 /// The answer of its last turn, and the files that turn changed.
 pub(crate) fn last_turn(inner: &Inner, sid: &str) -> (String, Vec<String>) { inner.sess.lock().unwrap().get(sid).map(|s| (s.convo.as_ref().map(|c| crate::core::team::last_answer(&c.msgs)).unwrap_or_default(), s.touched.clone())).unwrap_or_default() }
 pub(crate) fn dir_of(inner: &Inner) -> &std::path::Path { &inner.dir }
+pub(crate) fn my_id(inner: &Inner) -> String { inner.me.clone() }
+/// (0.11.0) The settings changed as they are on disk now, and applied (devices no longer let in are disconnected).
+pub(crate) fn edit_cfg(inner: &Inner, f: impl FnOnce(&mut HostCfg)) -> HostCfg { let fresh = HostCfg::edit_in(&inner.dir, f); apply_cfg(inner, fresh.clone()); fresh }
+pub(crate) fn cfg_now(inner: &Inner) -> HostCfg { inner.cfg.lock().unwrap().clone() }
+/// (0.11.0) The machine's sessions started by these devices: (sid, running).
+pub(crate) fn sessions_by(inner: &Inner, devices: &[String]) -> Vec<(String, bool)> {
+    let m = inner.sess.lock().unwrap();
+    reg_load(&inner.dir).into_iter().filter(|e| devices.contains(&e.by_id)).map(|e| { let r = m.get(&e.sid).is_some_and(|s| !s.done); (e.sid, r) }).collect()
+}
+/// (0.11.0) The machine's running Claude sessions, and whether each is in use now (a turn, a question, or a device
+/// showing it).
+pub(crate) fn sessions_in_use(inner: &Inner) -> Vec<(String, bool)> {
+    let reg: std::collections::HashSet<String> = reg_load(&inner.dir).into_iter().map(|e| e.sid).collect();
+    inner.sess.lock().unwrap().iter().filter(|(k, s)| !k.contains('/') && !s.done && s.pty.is_none() && reg.contains(*k)).map(|(k, s)| (k.clone(), s.busy || !s.sinks.is_empty() || !s.waiting.is_empty())).collect()
+}
+/// (0.11.0) Stop a running session of the machine (every device showing it hears it ended).
+pub(crate) fn stop_session(inner: &Arc<Inner>, sid: &str) { end_session(inner, sid, sid, None); }
+/// (0.11.0) Sessions of these devices now belong to another device (a person removed gave their work to someone).
+pub(crate) fn give_sessions(inner: &Inner, from: &[String], to: &str, to_name: &str) { reg_edit(inner, |v| for e in v.iter_mut().filter(|e| from.contains(&e.by_id)) { e.by_id = to.to_string(); e.by = to_name.to_string(); }); }
+/// (0.11.0) Everything this machine keeps for a device that was taken out: its key (memory and kept), its project
+/// accounts, its time zone. Its usage history stays.
+pub(crate) fn forget_device_data(inner: &Inner, device: &str) {
+    inner.keys.lock().unwrap().remove(device);
+    inner.key_names.lock().unwrap().remove(device);
+    keep_key(inner, device, None);
+    if inner.proj_accts.lock().unwrap().remove(device).is_some() { save_proj_accts(inner); }
+    let p = inner.dir.join("zones.json");
+    if let Some(mut v) = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) { if let Some(o) = v.as_object_mut() { if o.remove(device).is_some() { let _ = std::fs::write(&p, v.to_string()); } } }
+}
+/// (0.11.0) What this machine keeps for a device (said before removing it): a key kept, project accounts.
+pub(crate) fn device_data(inner: &Inner, device: &str) -> (bool, usize) {
+    let kept = std::fs::read(kept_keys_path(inner)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|v| v[device].is_object()) || inner.keys.lock().unwrap().contains_key(device);
+    (kept, inner.proj_accts.lock().unwrap().get(device).map(|m| m.len()).unwrap_or(0))
+}
 /// What a session's Claude cost so far (Claude Code's own estimate).
 /// Whether a device is connected now.
 pub(crate) fn connected(inner: &Inner, device: &str) -> bool { inner.guests.lock().unwrap().values().any(|(_, i, _)| i == device) }
@@ -1311,7 +1552,7 @@ pub(crate) fn load_kept_keys(inner: &Inner) {
     let v: serde_json::Value = std::fs::read(kept_keys_path(inner)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     if let Some(o) = v.as_object() { for (dev, x) in o { if let Some(k) = x["key"].as_str() { inner.keys.lock().unwrap().insert(dev.clone(), k.to_string()); inner.key_names.lock().unwrap().insert(dev.clone(), x["label"].as_str().unwrap_or("").to_string()); } } }
 }
-fn keep_key(inner: &Inner, device: &str, key: Option<(&str, &str)>) {
+pub(crate) fn keep_key(inner: &Inner, device: &str, key: Option<(&str, &str)>) {
     let p = kept_keys_path(inner);
     let mut v: serde_json::Value = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(serde_json::json!({}));
     match key { Some((k, l)) => { v[device] = serde_json::json!({ "key": k, "label": l }); } None => { if let Some(o) = v.as_object_mut() { o.remove(device); } } }
@@ -1450,7 +1691,7 @@ async fn no_window(inner: &Arc<Inner>, cwd: &str, tool: &str, a: &serde_json::Va
             }
         }
         "tern_sessions" => {
-            let v = sessions_of(inner, &root);
+            let v = sessions_of(inner, &root, "");
             let list: Vec<String> = v.as_array().into_iter().flatten().map(|e| format!("{} · {} · {}{} · {}{}", e["sid"].as_str().unwrap_or(""), if e["title"].as_str().unwrap_or("").is_empty() { "(no name yet)" } else { e["title"].as_str().unwrap_or("") },
                 if e["waiting"] == true { "waiting for the user" } else if e["busy"] == true { "working" } else if e["running"] == true { "free" } else { "not running (starts at its next message)" },
                 e["model"].as_str().filter(|m| !m.is_empty()).map(|m| format!(" · {m}")).unwrap_or_default(), e["cwd"].as_str().unwrap_or(""),
@@ -1672,7 +1913,7 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
     std::thread::spawn(move || {
         use base64::Engine;
         let mut buf = [0u8; 16384];
-        while let Ok(n) = reader.read(&mut buf) { if n == 0 { break } p2(SessEv::Bytes(base64::engine::general_purpose::STANDARD.encode(&buf[..n]))); }
+        while let Ok(n) = reader.read(&mut buf) { if n == 0 { break } TERM_OUT.store(now_ms(), Ordering::Relaxed); p2(SessEv::Bytes(base64::engine::general_purpose::STANDARD.encode(&buf[..n]))); }
     });
     std::thread::spawn(move || {
         let code = child.wait().ok().map(|s| s.exit_code() as i32).unwrap_or(-1);
@@ -1693,7 +1934,7 @@ pub fn machine_load(inner: &Inner) -> serde_json::Value {
     let (disk_free, disk_total) = disk_of(&home);
     let states: Vec<(bool, bool)> = reg_load(&inner.dir).iter().map(|e| { let (r, b, _) = sess_state(inner, &e.sid); (r, b) }).collect();
     let (claude, busy) = (states.iter().filter(|s| s.0).count(), states.iter().filter(|s| s.1).count());
-    serde_json::json!({ "load": (load * 100.0).round() / 100.0, "cpus": cpus, "mem_total_gb": gb(mem_total), "mem_free_gb": gb(mem_avail), "disk_free_gb": gb(disk_free), "disk_total_gb": gb(disk_total), "disk_low": disk_low(disk_free, disk_total), "server": inner.cfg.lock().unwrap().server, "browser": crate::core::browser::enabled(), "browser_missing": crate::core::browser::missing(), "disk_path": home, "sessions": claude, "working": busy, "tabs": inner.tabs.lock().unwrap().len() })
+    serde_json::json!({ "restart_at": RESTART_AT.load(Ordering::Relaxed), "load": (load * 100.0).round() / 100.0, "cpus": cpus, "mem_total_gb": gb(mem_total), "mem_free_gb": gb(mem_avail), "disk_free_gb": gb(disk_free), "disk_total_gb": gb(disk_total), "disk_low": disk_low(disk_free, disk_total), "server": inner.cfg.lock().unwrap().server, "browser": crate::core::browser::enabled(), "browser_missing": crate::core::browser::missing(), "disk_path": home, "sessions": claude, "working": busy, "tabs": inner.tabs.lock().unwrap().len() })
 }
 /// Whether a disk is almost full: under 1 GB, under 5%, or under 5 GB when that is also under 15% (a small disk
 /// half empty is not almost full). One rule: the machine says it, the window shows it.
@@ -1940,8 +2181,15 @@ impl Write for SeesInit {
 /// This machine's own localhost (what a member may always reach: their projects' dev servers).
 pub(crate) fn tunnel_local_only(host: &str) -> bool { matches!(host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1" | "localhost.tern") }
 /// An extra stream from a guest: connect to the address it names (on this Mac's network), then pass bytes both ways.
-async fn tunnel_in(mut send: iroh::endpoint::SendStream, mut recv: iroh::endpoint::RecvStream, any: bool) {
+async fn tunnel_in(mut send: iroh::endpoint::SendStream, mut recv: iroh::endpoint::RecvStream, any: bool, inner: Arc<Inner>, guest: String) {
     let Ok(Msg::Tunnel { host, port }) = read_msg(&mut recv).await else { return };
+    // (0.11.0) the activity log: an address reached through the server (once an hour per device and address)
+    if !tunnel_local_only(&host) && any {
+        static SEEN: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+        let k = format!("{guest}|{host}:{port}"); let now = now_ms();
+        let new = { let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner()); let m = g.get_or_insert_with(HashMap::new); let fresh = m.get(&k).is_none_or(|t| now > t + 3_600_000); if fresh { m.insert(k, now); } fresh };
+        if new { let (i, g, t) = (inner.clone(), guest.clone(), format!("{host}:{port}")); std::thread::spawn(move || super::serverpeople::log(&i, &g, "network", &t)); }
+    }
     if !any && !tunnel_local_only(&host) { let _ = write_msg(&mut send, &Msg::TunnelErr { why: "The owner of this machine has not let members use its network (Settings → Remote on that machine)".into() }).await; let _ = send.finish(); return }
     let tcp = match tokio::time::timeout(std::time::Duration::from_secs(10), tokio::net::TcpStream::connect((host.as_str(), port))).await {
         Ok(Ok(t)) => t,
@@ -1957,6 +2205,15 @@ async fn tunnel_in(mut send: iroh::endpoint::SendStream, mut recv: iroh::endpoin
 
 #[cfg(test)]
 mod limits_tests {
+    /// (0.11.0) A machine about to restart for an update says when, so every device tells its person before.
+    #[test]
+    fn a_restart_for_an_update_is_said_before() {
+        let at = super::now_ms() + 300_000;
+        let v = super::super::rt().block_on(async { let (h, _, _) = a_host("restart-at").await; super::RESTART_AT.store(at, std::sync::atomic::Ordering::Relaxed); super::machine_load(&h.inner_arc()) });
+        super::RESTART_AT.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(v["restart_at"].as_u64(), Some(at));
+    }
+
     use super::*;
     fn sess(small: bool) -> HostSess { HostSess { cwd: String::new(), busy: false, pid: 0, stdin: None, pty: None, log: VecDeque::new(), next: 0, sinks: vec![], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), convo: None, touched: vec![], bytes: 0, small_log: small, ended: None } }
     #[test]

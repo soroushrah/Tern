@@ -126,21 +126,27 @@ impl Workspace {
                 let op = a["op"].as_str().unwrap_or("list").to_string();
                 let (f, args) = match op.as_str() {
                     "list" => ("auto2_list", serde_json::json!({})),
+                    // (0.11.0) command connectors are retired for new ones (an MCP server, or programs in an automation's folder)
+                    "connector_save" if a["connector"]["kind"] == "command" && a["connector"]["id"].as_str().is_none_or(|i| i.is_empty()) => return reply(Err("Command connectors are retired: use an MCP server (kind mcp), or write the program into the automation's folder (folder_write) and use a check or a monitor".into())),
                     "connector_save" => ("conn_save", serde_json::json!({ "connector": a["connector"] })),
                     "connector_try" => ("conn_try", serde_json::json!({ "id": a["id"] })),
                     "save" => { let mut au = a["automation"].clone(); if au["root"].as_str().is_none_or(|r| r.is_empty()) { au["root"] = Value::String(host_root.clone()); } ("auto2_save", serde_json::json!({ "automation": au, "person": false })) }
                     "run" => ("auto2_run", serde_json::json!({ "id": a["id"] })),
+                    // (0.11.0) the automation's own folder: Claude writes and reads it; approving is the person's
+                    "folder_write" => ("auto2_folder", serde_json::json!({ "op": "write", "id": a["id"], "path": a["path"], "text": a["text"] })),
+                    "folder_read" => ("auto2_folder", serde_json::json!({ "op": "read", "id": a["id"], "path": a["path"] })),
+                    "folder_list" => ("auto2_folder", serde_json::json!({ "op": "list", "id": a["id"] })),
                     "delete" => ("auto2_delete", serde_json::json!({ "id": a["id"] })),
                     // (0.8.x) runs: what works, waits or is ready there; a task on the path (plan, work, checks, review)
                     "runs" => ("agents_list", serde_json::json!({})),
                     "task" => { let text = a["text"].as_str().unwrap_or("").trim().to_string(); if text.is_empty() { return reply(Err("Say what the run should do (text)".into())) } ("agents_task", serde_json::json!({ "root": host_root.clone(), "title": a["title"].as_str().unwrap_or(""), "text": text, "worktree": true })) }
-                    o => return reply(Err(format!("Unknown op {o}: list, connector_save, connector_try, save, run, delete, runs, task"))),
+                    o => return reply(Err(format!("Unknown op {o}: list, save, folder_write, folder_list, folder_read, run, delete, runs, task, connector_save, connector_try"))),
                 };
                 let root = crate::core::remote::join(&mid, "/");
                 cx.spawn(async move |w, cx| {
                     let r = cx.background_executor().spawn(async move { crate::core::remote::call(&root, f, args) }).await;
                     let _ = w.update(cx, |w, cx| { w.agents2_tick(cx); w.agents_runs_tick(cx); });
-                    crate::core::db::mcp::web_reply(n, r.map(|v| { let mut t = serde_json::to_string_pretty(&v).unwrap_or_default(); if op == "save" { t.push_str("\n\nSaved Off: the user turns it On in Agents (its page), after looking at it."); } if op == "connector_save" { t.push_str("\n\nIts secrets are set by the user in Agents → Connectors on that machine (hidden; you never see them)."); } t }));
+                    crate::core::db::mcp::web_reply(n, r.map(|v| { let mut t = serde_json::to_string_pretty(&v).unwrap_or_default(); if op == "save" { t.push_str("\n\nSaved Off: the user turns it On in Agents (its page), after looking at it."); if let Some(c) = v["cost"].as_str() { t.push_str(&format!(" Tell the user what it costs before they turn it on: {c}")); } if v["when"]["kind"] == "check" || v["when"]["kind"] == "monitor" { t.push_str(" Write its program with folder_write; it runs after the user approves its folder (its page → Approve)."); } } if op == "connector_save" { t.push_str("\n\nIts secrets are set by the user in Agents → Connectors on that machine (hidden; you never see them)."); } t }));
                 }).detach();
             }
             "tern_inbox" => {
@@ -224,10 +230,12 @@ impl Workspace {
                 let cif = a["ci_fix_tries"].as_u64().map(|n| n.min(20) as u32);
                 if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == pid) { if a["checks"].is_array() { q.checks = list.clone(); } if let Some(n) = fix { q.checks_fix = n; } if let Some(n) = lim { q.checks_limit = n; } if let Some(n) = cif { q.ci_fix = n; } }
                 let (list, fixn, cin) = self.saved.projects.iter().find(|q| q.id == pid).map(|q| (q.checks.clone(), q.checks_fix, q.ci_fix)).unwrap_or_default();
+                // (0.11.0) as a Claude Code hook too, when asked (or taken out)
+                let hook_words = match a["as_hooks"].as_bool() { Some(on) => match self.saved.projects.iter().find(|q| q.id == pid).map(|q| q.root.clone()).filter(|r| !crate::core::remote::is_remote(r)) { Some(root) => match crate::core::team::write_check_hooks(&root, if on { &list } else { &[] }) { Ok(w) => format!("\n{w}"), Err(e) => format!("\nNot written as a hook: {e}") }, None => String::new() }, None => String::new() };
                 let ci_line = if cin > 0 { format!(" CI failing on a pull request from the Inbox goes back to be fixed and the fix is pushed, up to {cin} time(s).") } else { String::new() };
                 self.persist(); cx.notify();
                 let limn = self.saved.projects.iter().find(|q| q.id == pid).map(|q| if q.checks_limit == 0 { 10 } else { q.checks_limit }).unwrap_or(10);
-                reply(Ok(if list.is_empty() { "No checks: Tern runs none.".into() } else { format!("Tern now runs on finished work (each command at most {limn} min, with CI=1): {}{}", list.join("; "), if fixn > 0 { format!(". When they fail, the work goes back with their output, up to {fixn} time(s)") } else { String::new() }) } + &ci_line))
+                reply(Ok({ let t: String = if list.is_empty() { "No checks: Tern runs none.".into() } else { format!("Tern now runs on finished work (each command at most {limn} min, with CI=1): {}{}", list.join("; "), if fixn > 0 { format!(". When they fail, the work goes back with their output, up to {fixn} time(s)") } else { String::new() }) } + &ci_line; format!("{t}{hook_words}") }))
             }
             _ => reply(Err(format!("Unknown tool {tool}"))),
         }

@@ -16,10 +16,10 @@ thread_local! {
 }
 /// A popup's height limit: its own size, but never taller than the window allows.
 /// Settings' categories (left), in order.
-pub const SETTINGS_TABS: [(&str, &str); 14] = [("general", "General"), ("claude", "Claude"), ("editor", "Editor"), ("snippets", "Snippets"), ("keymap", "Shortcuts"), ("lsp", "Languages"), ("files", "Files"), ("sounds", "Sounds"),
+pub const SETTINGS_TABS: [(&str, &str); 13] = [("general", "General"), ("claude", "Claude"), ("editor", "Editor"), ("snippets", "Snippets"), ("keymap", "Shortcuts"), ("lsp", "Languages"), ("files", "Files"),
     ("machines", "My machines"), ("network", "Network"), ("remote", "Sharing"), ("tools", "Installed tools"), ("runtimes", "Runtimes"), ("updates", "Updates")];
 /// (0.10.0) The sidebar's groups (a newcomer found one flat list of 13): a heading, then its categories.
-pub const SETTINGS_GROUPS: [(&str, &[&str]); 4] = [("", &["general", "claude", "editor", "snippets", "keymap", "lsp", "files", "sounds"]),
+pub const SETTINGS_GROUPS: [(&str, &[&str]); 4] = [("", &["general", "claude", "editor", "snippets", "keymap", "lsp", "files"]),
     ("Machines", &["machines", "network", "remote"]), ("Tools", &["tools", "runtimes"]), ("", &["updates"])];
 pub(crate) fn ov_max(h: f32) -> gpui_kit::Pixels { px(h).min(OV_MAX.with(|m| m.get())) }
 
@@ -58,13 +58,16 @@ impl Workspace {
         let tasks = vec![]; let _ = &root;
         self.overlay = Some(Overlay { kind: kind.to_string(), input, tab: tab.to_string(), sel: if kind == "switcher" { self.saved.projects.iter().position(|p| Some(&p.id) == self.saved.active_id.as_ref()).unwrap_or(0) } else { 0 }, hits: vec![], sr: Default::default(), include: false, tasks, focus, fixed: false, scope: None, inputs: Default::default(), _subs: subs });
         if kind == "search" { self.search_start(cx); }
+        // (0.11.0) Commit: its files, read where the project is
+        if kind == "commit" { self.commit_files = None; self.commit_amend = false; if let Some(root) = self.project().map(|p| p.root.clone()) {
+            cx.spawn(async move |w, cx| { let r = cx.background_executor().spawn(async move { crate::core::files::commit_plan(&root) }).await; let _ = w.update(cx, |w, cx| { match r { Ok(v) => w.commit_files = Some(v), Err(e) => { w.commit_files = Some(vec![]); w.flash(&e.chars().take(120).collect::<String>(), cx); } } cx.notify(); }); }).detach(); } }
         cx.notify();
     }
     pub fn run_action(&mut self, a: &str, window: &mut Window, cx: &mut Context<Self>) {
         match a {
             "save" => self.save_active(cx), "search" => self.open_overlay("search", window, cx), "text" => self.open_overlay("text", window, cx), "switch" => self.open_overlay("switcher", window, cx),
             "claude" => self.show_claude = !self.show_claude, "term" => self.show_term = !self.show_term, "tree" => { self.saved.show_tree = !self.saved.show_tree; self.persist(); }
-            "session" => { self.new_session(cx); } "commit" => self.open_overlay("commit", window, cx), "settings" => self.open_overlay("settings", window, cx),
+            "session" => { self.new_session_ui(cx); } "commit" => self.open_overlay("commit", window, cx), "settings" => self.open_overlay("settings", window, cx),
             "review" => { self.center = crate::ui::shell::Center::Review; self.review = None; } "run" => self.open_overlay("run", window, cx), "updates" => self.check_updates(true, cx), _ => {}
         }
         cx.notify();
@@ -107,7 +110,11 @@ impl Workspace {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let msg = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
         if msg.is_empty() { return }
-        let r = crate::core::files::commit(&root, &msg);
+        // (0.11.0) only the ticked files (new ones added first), or the last commit changed (Amend)
+        // a rename goes whole: its old path with it
+        let files: Vec<String> = self.commit_files.as_ref().map(|v| v.iter().filter(|f| f.ticked).flat_map(|f| std::iter::once(f.path.clone()).chain((!f.orig.is_empty()).then(|| f.orig.clone()))).collect()).unwrap_or_default();
+        if files.is_empty() && !self.commit_amend { self.flash("Tick at least one file", cx); return }
+        let r = crate::core::files::commit_files(&root, &msg, &files, self.commit_amend);
         match r { Ok(_) => { self.overlay = None; self.refresh_git(); self.review_nonce += 1; self.flash("Committed", cx); } Err(e) => self.flash(&e.chars().take(120).collect::<String>(), cx) }
     }
     /// The cursor to a line (1-based) of an open file; a file of another machine on its way: there when it comes.
@@ -140,11 +147,34 @@ impl Workspace {
                     .into_any_element()
             }
             "commit" => {
-                let n = self.project().map(|p| p.git.len()).unwrap_or(0); let inp = o.input.clone().unwrap();
-                modal(520.).child(div().h(px(52.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child(format!("Commit {n} changed files")))
-                    .child(div().p(px(16.)).flex().flex_col().gap(px(12.)).child(Input::new(&inp))
-                        .child(div().flex().gap(px(8.)).justify_end().child(ghost(t).id("cm-cancel").child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.overlay = None; cx.notify(); })))
-                            .child(primary(t).id("cm-go").child("Commit all").on_click(cx.listener(|w, _, _, cx| w.do_commit(cx))))))
+                let inp = o.input.clone().unwrap();
+                let files = self.commit_files.clone();
+                let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
+                let n = files.as_ref().map(|v| v.iter().filter(|f| f.ticked).count()).unwrap_or(0);
+                let amend = self.commit_amend;
+                let tick = |on: bool| div().size(px(15.)).flex_none().rounded(px(4.)).border_1().border_color(if on { t.clay } else { t.bd2 }).when(on, |d| d.bg(t.clay).child(icon("check", 11., t.on_clay)));
+                let mut list = div().id("cm-list").max_h(px(260.)).overflow_y_scroll().flex().flex_col();
+                match &files {
+                    None => list = list.child(div().py(px(6.)).text_color(t.mu).child("Reading the changes…")),
+                    Some(v) if v.is_empty() => list = list.child(div().py(px(6.)).text_color(t.mu).child("Nothing changed")),
+                    Some(v) => for (i, f) in v.iter().enumerate() {
+                        let rel = f.path.strip_prefix(&format!("{}/", root.trim_end_matches('/'))).unwrap_or(&f.path).to_string();
+                        let word = match f.code.as_str() { "?" => "new", "A" => "added", "D" => "deleted", "R" => "renamed", _ => "" };
+                        list = list.child(div().id(SharedString::from(format!("cm-f-{i}"))).relative().child(probe(format!("cm-f-{i}"))).cursor_pointer().h(px(28.)).flex().items_center().gap(px(8.)).px(px(4.)).rounded(px(6.)).hover(|s| s.bg(t.hover))
+                            .child(tick(f.ticked)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).child(rel))
+                            .when(!word.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(t.fa).child(word)))
+                            .when(!f.by.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(t.amber).child(f.by.clone())))
+                            .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.commit_files.as_mut().and_then(|v| v.get_mut(i)) { x.ticked = !x.ticked; } cx.notify(); })));
+                    }
+                }
+                modal(560.).child(div().h(px(52.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child("Commit"))
+                    .child(div().p(px(16.)).flex().flex_col().gap(px(12.)).child(list).child(Input::new(&inp))
+                        .child(div().flex().items_center().gap(px(8.))
+                            .child(div().id("cm-amend").relative().child(probe("cm-amend")).cursor_pointer().flex().items_center().gap(px(6.)).text_size(px(13.)).child(tick(amend)).child("Amend")
+                                .on_click(cx.listener(|w, _, _, cx| { w.commit_amend = !w.commit_amend; cx.notify(); })))
+                            .child(div().flex_1())
+                            .child(ghost(t).id("cm-cancel").child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.overlay = None; cx.notify(); })))
+                            .child(primary(t).id("cm-go").relative().child(probe("cm-go")).flex().items_center().child(if amend && n == 0 { "Amend".to_string() } else { format!("Commit {n} file{}", if n == 1 { "" } else { "s" }) }).on_click(cx.listener(|w, _, _, cx| w.do_commit(cx))))))
                     .into_any_element()
             }
             "run" => self.run_picker_view(t, cx),
@@ -181,7 +211,6 @@ impl Workspace {
         inp
     }
     fn settings_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        use crate::core::gitsound::GitEv;
         let st = self.saved.settings.clone();
         let sec = self.overlay.as_ref().map(|o| o.tab.clone()).filter(|t| SETTINGS_TABS.iter().any(|x| x.0 == t)).unwrap_or("general".into());
         let jdk = self.setting_input("jdk", "auto-detected", st.java_home.clone(), |w, v| w.saved.settings.java_home = v, window, cx);
@@ -281,15 +310,6 @@ impl Workspace {
                 .when(sec == "general", |d| d.child(row("Run tasks in the background", "Tasks and automations go on when Tern is closed", seg!("engine", [(false, "On"), (true, "Off")], st.engine_off, |w: &mut Workspace, v: bool| { w.saved.settings.engine_off = v; w.engine_switched(); }).into_any_element())))
                 .when(sec == "remote", |d| d.children(self.remote_settings(t, false, window, cx)))
                 .when(sec == "machines", |d| d.children(self.remote_settings(t, true, window, cx)))
-                .when(sec == "sounds", |d| d.children([(GitEv::Push, "Push", "When a push is sent"), (GitEv::Tag, "New tag", "When a tag is made here"), (GitEv::Mr, "Pull request", "When Claude opens a pull or merge request")].into_iter().map(|(ev, label, hint)| {
-                    let file = st.sounds.get(ev).to_string(); let k = ev.key(); let f2 = file.clone();
-                    let btn = |id: String, txt: &str| div().id(SharedString::from(id.clone())).cursor_pointer().relative().child(probe(id)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(txt.to_string());
-                    row(label, hint, div().flex().items_center().gap(px(6.))
-                        .child(div().relative().child(probe(format!("snd-name-{k}"))).max_w(px(180.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).text_color(if file.is_empty() { t.fa } else { t.mu }).child(if file.is_empty() { "None".to_string() } else { crate::core::gitsound::label(ev, &file) }))
-                        .when(!file.is_empty(), |d| d.child(btn(format!("snd-play-{k}"), "▶").on_click(move |_, _, _| crate::core::gitsound::play_now(&f2)))
-                            .child(btn(format!("snd-off-{k}"), "✕").on_click(cx.listener(move |w, _, _, cx| { crate::core::gitsound::forget(ev); w.saved.settings.sounds.set(ev, String::new()); w.persist(); cx.notify(); }))))
-                        .child(btn(format!("snd-pick-{k}"), "Choose…").on_click(cx.listener(move |w, _, _, cx| w.pick_sound(ev, cx)))).into_any_element())
-                })))
                 .when(sec == "lsp", |d| d.child(div().pb(px(6.)).text_size(px(12.5)).text_color(t.fa).child(if remote_root { "Code help per language, on the project's machine. Installed on first use." } else { "Code help per language (completion, go to definition, errors). Installed on first use." })))
                 .children(helpers)
                 .when(sec == "keymap", |d| d.child(self.shortcuts_view(t, window, cx)))

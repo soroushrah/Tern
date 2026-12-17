@@ -106,6 +106,14 @@ pub struct Workspace {
     pub cs_claude_ask: Option<(u64, serde_json::Value, std::time::Instant)>,
     /// (0.7.4) GitHub stops a connected codespace soon: (codespace, its name in Tern, when)
     pub cs_stop_note: Option<(String, String, u64)>,
+    /// (0.11.0) Stop a codespace from the globe's menu: asked once (codespace, its name)
+    pub cs_stop_ask: Option<(String, String)>,
+    /// (0.11.0) a Tern Server's Team page
+    pub team_dlg: Option<crate::ui::teamui::TeamDlg>,
+    /// (0.11.0) "<person> is working here": own copy or the same folder (project id, who)
+    pub copy_ask: Option<(String, String)>,
+    /// (0.11.0) the commit dialog's files (None: being read) and Amend
+    pub commit_files: Option<Vec<crate::core::files::CommitFile>>, pub commit_amend: bool,
     pub retheme: bool,
     pub last_shift: u64,
     /// a panel edge being dragged: (which, mouse start, size start)
@@ -216,20 +224,8 @@ impl Workspace {
         }
         // Claude's database tools ask this Tern (a local socket)
         if std::env::var("TERN_NO_ENGINE").is_err() { crate::core::db::mcp::listen(); crate::core::automation::listen_hooks(crate::core::automation::HOOK_PORT); }
-        // sounds for git moments: pushes and new tags in the open projects, whoever made them (nothing is read while no sound is chosen)
-        let watches = std::sync::Arc::new(std::sync::Mutex::new(crate::core::gitsound::Watches::default()));
-        cx.spawn(async move |w, cx| {
-            loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(1000)).await;
-                let Ok((roots, sounds)) = w.read_with(cx, |w, _| (w.saved.projects.iter().map(|p| p.root.clone()).collect::<Vec<_>>(), w.saved.settings.sounds.clone())) else { break };
-                // only the checks whose sound is on (merge requests are heard from Claude's commands, not here)
-                let (push, tag) = (!sounds.push.is_empty(), !sounds.tag.is_empty());
-                if !push && !tag { watches.lock().unwrap().poll(&[], false, false); continue }
-                let ws = watches.clone();
-                let evs = cx.background_executor().spawn(async move { ws.lock().unwrap().poll(&roots, push, tag) }).await;
-                for e in evs { crate::core::gitsound::play(e, sounds.get(e)); }
-            }
-        }).detach();
+        // (0.11.0) every conversation shown whole again, from Claude Code's own transcripts
+        { let w2 = cx.entity().downgrade(); cx.spawn(async move |_, cx| { let _ = w2.update(cx, |w, cx| w.restore_from_transcripts(cx)); }).detach(); }
         // developer aid: TERN_OPEN_SCREEN=usage opens that chat screen in the active session (screenshots, checks)
         if let Ok(sc) = std::env::var("TERN_OPEN_SCREEN") {
             cx.spawn_in(window, async move |w, cx| {
@@ -287,7 +283,7 @@ impl Workspace {
         let mut w = Workspace { pkg: Default::default(), dbg: Default::default(), editx: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
+            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, cs_stop_ask: None, team_dlg: None, copy_ask: None, commit_files: None, commit_amend: false, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
         w.search_settings_changed();
         // database connections: this Mac's store
         w.db_refresh_store();
@@ -547,6 +543,9 @@ impl Workspace {
         if pending > 0 { lines.push(format!("{pending} database change{} not committed: rolled back.", if pending == 1 { " is" } else { "s are" })); }
         let remote = self.remote_unsaved(cx);
         if remote > 0 { lines.push(format!("{remote} file{} not saved on the other machine yet: {} lost if you quit now.", if remote == 1 { " is" } else { "s are" }, if remote == 1 { "it is" } else { "they are" })); }
+        // (0.11.0) codespaces keep running after Tern quits (as VS Code does), until GitHub's idle stop
+        let cs = self.running_codespaces();
+        if !cs.is_empty() { lines.push(format!("{} keep{} running on GitHub (billed by the hour) until {} idle stop.", cs.join(", "), if cs.len() == 1 { "s" } else { "" }, if cs.len() == 1 { "its" } else { "their" })); }
         if lines.is_empty() { lines.push("Your sessions, files and layout are kept for next time.".into()); }
         let danger = working > 0 || pending > 0 || remote > 0;
         Some(div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().key_context("Overlay")
@@ -834,13 +833,6 @@ impl Workspace {
             if let Ok(Ok(Some(paths))) = rx.await { if let Some(p) = paths.first() { let root = p.to_string_lossy().to_string(); let _ = w.update(cx, |w, cx| { add_project(&mut w.saved, &root); w.refresh_project(); w.persist(); cx.notify(); }); } }
         }).detach();
     }
-    /// Settings → Sounds → Choose…: a sound file for a git moment, kept as a copy.
-    pub fn pick_sound(&mut self, ev: crate::core::gitsound::GitEv, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose".into()) });
-        cx.spawn(async move |w, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await { if let Some(p) = paths.first().cloned() { let _ = w.update(cx, |w, cx| set_sound(w, ev, &p, cx)); } }
-        }).detach();
-    }
     pub fn close_project_pub(&mut self, id: &str) { self.close_project(id) }
     fn close_project(&mut self, id: &str) {
         // the last project of a remote Mac: its connection ends too
@@ -943,7 +935,7 @@ pub fn add_project(s: &mut Saved, root: &str) {
     let id = store::uid();
     let name = folder_name(&root);
     let color = store::COLORS[s.projects.len() % store::COLORS.len()].to_string();
-    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), editor_split: None, bookmarks: vec![], java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0, net: None, claude_key: None });
+    s.projects.push(Project { own_copy: None, id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), editor_split: None, bookmarks: vec![], java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0, net: None, claude_key: None });
     s.active_id = Some(id);
 }
 
@@ -1050,6 +1042,8 @@ impl Render for Workspace {
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(item("sm-rename", "Rename…", false).on_click(cx.listener(move |w, _, window, cx| w.start_rename(&s1, window, cx))))
                 .child(item("sm-fork", "Fork conversation", false).on_click(cx.listener(move |w, _, _, cx| { w.chat.sess_menu = None; w.fork_session(&s2, cx); cx.notify(); })))
+                // (0.11.0) this device's own session on a Tern Server: others may type in it, or not
+                .when_some(self.own_server_session(&sid), |d, shared| { let s5 = sid.clone(); d.child(item("sm-share", if shared { "Stop letting others type" } else { "Let others type" }, false).on_click(cx.listener(move |w, _, _, cx| { w.chat.sess_menu = None; w.set_shared(&s5, !shared, cx); }))) })
                 .child(div().h(px(1.)).my(px(4.)).bg(t.bd))
                 .child(item("sm-close", "Close", false).on_click(cx.listener(move |w, _, _, cx| { w.chat.sess_menu = None; w.close_session(&s3, cx); })))
                 .when(n > 1, |d| d.child(item("sm-others", "Close other sessions", false).on_click(cx.listener(move |w, _, _, cx| { w.chat.sess_menu = None; w.close_other_sessions(&s4, cx); }))))
@@ -1083,7 +1077,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &crate::ui::overlays::Switcher, window, cx| w.open_overlay("switcher", window, cx)))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::Settings, window, cx| w.open_overlay("settings", window, cx)))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::Commit, window, cx| w.open_overlay("commit", window, cx)))
-            .on_action(cx.listener(|w, _: &crate::ui::overlays::NewSession, _, cx| { w.new_session(cx); }))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::NewSession, _, cx| { w.new_session_ui(cx); }))
             .on_action(cx.listener(|w, a: &crate::ui::actions::RunAction, window, cx| w.run_keymap_action(&a.id.clone(), window, cx)))
             // the browser commands (menu bar and keys)
             .on_action(cx.listener(|w, _: &crate::ui::webpanel::NewTab, window, cx| w.web_menu(&crate::ui::webpanel::WebCmd::NewTab, window, cx)))
@@ -1124,6 +1118,9 @@ impl Render for Workspace {
             .children(self.gh_signin_card(&t, cx))
             // the stop notice under Claude's question (a question Claude waits on stays on top)
             .children(self.cs_stop_card(&t, cx))
+            .children(self.cs_stop_ask_card(&t, cx))
+            .children(self.team_view(&t, window, cx))
+            .children(self.copy_ask_card(&t, cx))
             .children(self.cs_claude_card(&t, cx))
             .children(self.remote_menu(&t, cx))
             .children(self.db_overlays(&t, cx))
@@ -1141,11 +1138,3 @@ impl Render for Workspace {
 
 #[allow(dead_code)] fn _unused(_: MouseButton, _: &App) {}
 
-/// Keep a chosen sound and play it once, so you hear what you picked.
-pub fn set_sound(w: &mut Workspace, ev: crate::core::gitsound::GitEv, p: &std::path::Path, cx: &mut Context<Workspace>) {
-    match crate::core::gitsound::keep(ev, p) {
-        Ok(f) => { crate::core::gitsound::play_now(&f); w.saved.settings.sounds.set(ev, f); w.persist(); }
-        Err(e) => w.flash(&e, cx),
-    }
-    cx.notify();
-}

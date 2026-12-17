@@ -1,6 +1,6 @@
 # Git, review and commit
 
-Tern shows the project's git state everywhere (branch, changed-file count, colored names in the tree), shows change bars in the editor's gutter as you type (with Revert and Stage for one change), annotates a file with git blame, keeps a Local History of every file (with or without git), has a Review view of every change as a diff where the user can revert selected lines, reject or stage a file, edit beside the diff and commit all, and can play sounds when a push, a new tag or a pull / merge request happens. There is no branch switcher, pull / push button or commit-history view in Tern: those are done in a terminal tab or by asking Claude.
+Tern shows the project's git state everywhere (branch, changed-file count, colored names in the tree), shows change bars in the editor's gutter as you type (with Revert and Stage for one change), annotates a file with git blame, keeps a Local History of every file (with or without git), has a Review view of every change as a diff where the user can revert selected lines, reject or stage a file, edit beside the diff and commit the files ticked (0.11.0; new files start unticked). There is no branch switcher, pull / push button or commit-history view in Tern: those are done in a terminal tab or by asking Claude.
 
 ## Where git state shows
 
@@ -58,31 +58,28 @@ As in JetBrains, Tern keeps versions of every file of a project, git or not, on 
 - "Edit file" / "Done editing": opens the focused file in an editor at the right (45 % of the width) to fix it while looking at the diff; the diff updates as it saves.
 - "Reject file": puts the focused file back to HEAD; an untracked (new) file is deleted. Toast "Reverted <name>". There is no undo for this except git itself.
 - "Stage file": `git add` on the focused file ("Staged <name>"). The Review still compares with HEAD, so staged changes stay listed.
-- "Commit all…": opens the commit dialog.
+- "Commit…" (0.11.0: was "Commit all…"): opens the commit dialog.
 
 ## Commit
 
-- The dialog "Commit N changed files" with a "Commit message" box, "Cancel" and "Commit all" (Enter). It runs `git add -A` then `git commit -m <message>`: every change, including untracked files, is committed. An empty message does nothing. Toast "Committed" or the git error (first 120 characters).
-- Open it from Review's "Commit all…", or Claude with tern_open `{"view": "commit"}` (it only opens the dialog; the user types the message). There is no default shortcut for it.
-- There is no partial commit, amend or push in Tern's UI: use a terminal tab or ask Claude (Claude runs git through its Bash tool).
+- (0.11.0, as JetBrains, GitHub Desktop and Fork) The dialog "Commit" lists every changed file with a tick, its path
+  and "new" / "added" / "deleted" / "renamed". Tracked changes start ticked; **new (untracked) files start unticked**
+  (a stray file or a secret is never committed by accident); when something is staged ("Stage file", "Stage this
+  change"), the staged files are what is ticked. Tap a row to tick or untick it. On a Tern Server shared by a team, a
+  file another person's session changed in its last turn starts unticked with their name beside it (amber).
+- A "Commit message" box, **Amend** (changes the last commit: its message, and the ticked files added to it),
+  "Cancel" and "Commit N files" ("Amend" when nothing is ticked and Amend is on). Enter commits. It adds the ticked
+  files (new ones too) and commits only them (`git commit --only -- <files>`); unticked changes stay as they are. An
+  empty message does nothing; nothing ticked: "Tick at least one file". Toast "Committed" or the git error.
+- Open it from Review's "Commit…", or Claude with tern_open `{"view": "commit"}` (it only opens the dialog; the user
+  types the message). There is no default shortcut for it.
+- There is no push in Tern's UI: use a terminal tab or ask Claude (Claude runs git through its Bash tool).
 
 ## Worktree sessions
 
 "New Claude Session in a Git Worktree" (default ⌘⌥W) starts a Claude session in its own git worktree and branch. Its Review shows "Discard" (red: removes the worktree and its branch and closes the session; toast "Worktree discarded") and "Merge" ("Merged" when done) instead of the file actions. Details: topic claude.
 
-## Git sounds
-
-Settings → Sounds has three rows, each with the chosen sound's name or "None", "▶" (play), "✕" (remove) and "Choose…":
-- "Push": "When a push is sent" (by Claude, Tern's terminal or any other app).
-- "New tag": "when a tag is made here (tags that come with a fetch or pull stay silent)".
-- "Merge request": "when Claude opens a pull or merge request (gh pr create, glab mr create)".
-
-Details:
-- "Choose…" accepts mp3, m4a, wav, aiff, aif, aac or caf; Tern keeps its own copy in `~/.tern/native/sounds/` and plays it once.
-- Pushes and tags are noticed by watching the open local projects' repositories (and git repositories nested up to 5 folders deep, skipping node_modules, vendor, target, dist, build, .git, .next, Pods, .gradle) once a second: a push shows up in the remote-branch logs, a tag as a new tag file. Tags arriving with a fetch or pull, and tags packed by git, stay silent.
-- Claude's own successful Bash commands also count: `git push` (not when it says "Everything up-to-date"), `git tag <name>` (not listing, deleting or verifying), `gh pr create`, `glab mr create`, and a push with `-o merge_request.create`. Claude Code's own "pushed" and "pull request created" events play the Push and Merge request sounds too.
-- Each sound plays at most once per 5 seconds. Nothing is watched while no push / tag sound is set, and turning one on does not play for past events.
-- Repositories of projects on another Mac are not watched, but Claude's commands in their sessions still play sounds here (they are read from the chat).
+(0.11.0: the git sounds and Settings → Sounds were removed; the chat still says when Claude opens a pull request.)
 
 ## What Claude can do
 

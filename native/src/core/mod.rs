@@ -21,7 +21,6 @@ pub mod claude_health;
 pub mod claude_keys;
 pub mod cli_check;
 #[cfg(feature = "ui")] pub mod live_stream;
-pub mod gitsound;
 pub mod remote;
 pub mod trust;
 pub mod awake;

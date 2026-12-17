@@ -115,6 +115,10 @@ bug is reported and fixed, add it to the list in the same change.
 - **No fixed "Mac" in on-screen text (UX rule).** Tern runs on Linux servers and will run on other devices: labels,
   menus and messages never say "Mac" as a fixed word ("Share this Mac", "This Mac's ID"). Use the generic word for the
   device in front of the user, or the machine's real name.
+- **Nothing made for one app; automations as free as the Claude CLI.** An app the owner names (Teams, ClickUp…) is an
+  example: no per-app cards, steps, code or texts. Agents and automations get general building blocks (any interval,
+  programs that keep running, tools), and their limits are the person's settings, never walls: what a person can ask
+  the Claude CLI to build, an automation can do. Never narrow a request silently.
 - **Show, don't explain (UX rule).** Good UI is understood at a glance from short, plain labels (1–4 words). Never fix
   confusion by adding sentences: fix the structure instead (grouping, categories, a popup for a setup, a good default).
   A help line only where a newcomer would truly be stuck, and short. Judge a screen by a newcomer's eyes (screenshot +

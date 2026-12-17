@@ -310,7 +310,10 @@ impl Disk {
         }
     }
     fn keep(&mut self, p: &str, now: std::time::Instant) {
-        if snapshot_here(p, None, "Changed on disk", "").unwrap_or(false) { self.kept.insert(p.to_string(), now); }
+        // (0.11.0) read once the file stops changing: a program still writing it (a truncate, then the text) is never
+        // kept half written or empty
+        let Some(text) = stable_text(p) else { return };
+        if snapshot_here(p, Some(&text), "Changed on disk", "").unwrap_or(false) { self.kept.insert(p.to_string(), now); }
         if self.kept.len() > 10_000 { let every = disk_every(); self.kept.retain(|_, t| now.duration_since(*t) < every); }
     }
     /// The files whose period ended: kept as they are now.
@@ -320,6 +323,21 @@ impl Disk {
         for p in ready { self.waiting.remove(&p); if Path::new(&p).is_file() { self.keep(&p, now); } }
     }
     fn wait(&self) -> std::time::Duration { self.waiting.values().map(|(t, _)| t.saturating_duration_since(std::time::Instant::now())).min().unwrap_or(std::time::Duration::from_secs(3600)) }
+}
+/// A file's text once it holds still: read, and read again while its size or time changes (5 tries, 30 ms apart).
+fn stable_text(p: &str) -> Option<String> {
+    let stamp = || std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+    let mut before = stamp()?;
+    for _ in 0..5 {
+        let text = std::fs::read_to_string(p).ok()?;
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let after = stamp()?;
+        // an empty file is often one being written (emptied first): it must hold still longer
+        if after == before && after.0 == text.len() as u64 && !text.is_empty() { return Some(text) }
+        if after == before && text.is_empty() { std::thread::sleep(std::time::Duration::from_millis(300)); if stamp()? == after { return Some(text) } }
+        before = after;
+    }
+    std::fs::read_to_string(p).ok()
 }
 fn queue(j: Job) {
     let mut g = TX.lock().unwrap();
@@ -444,6 +462,21 @@ mod tests {
         assert!(!left.is_empty() && left.len() < 5, "{}", left.len());
         assert!(left[0].time == now, "the newest stays");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// (0.11.0) A file another program is still writing (emptied, then written) is read once it holds still, never
+    /// kept empty or half written (this test failed in CI on a busy runner before).
+    #[test]
+    fn a_file_still_being_written_is_read_once_it_holds_still() {
+        let d = proj("still"); let f = d.join("c.txt");
+        std::fs::write(&f, "old\n").unwrap();
+        let f2 = f.clone();
+        let w = std::thread::spawn(move || { use std::io::Write; let mut h = std::fs::File::create(&f2).unwrap(); std::thread::sleep(std::time::Duration::from_millis(60)); h.write_all(b"full text\n").unwrap(); });
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let got = stable_text(&f.to_string_lossy());
+        w.join().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(got.as_deref(), Some("full text\n"));
     }
 
     #[test]

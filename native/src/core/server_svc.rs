@@ -152,6 +152,13 @@ fn xml(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace
 pub fn build_name() -> String { format!("linux-{}", std::env::consts::ARCH) }
 /// The newest Tern Server: checked against its SHA-256 and put in place of this program; then restarted (the service
 /// starts the new one; `interactive` says what happens). Err when there is nothing to do or it failed.
+/// (0.11.0) Whether a newer Tern Server is out (read only; nothing downloaded).
+pub fn update_available() -> bool {
+    if cfg!(target_os = "macos") { return false }
+    let url = std::env::var("TERN_UPDATE_URL").unwrap_or_else(|_| "https://github.com/soroushrah/Tern/releases/latest/download/latest.json".into());
+    crate::core::http::get(&url, &[]).ok().filter(|r| (200..300).contains(&r.status)).and_then(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+        .and_then(|v| v["version"].as_str().map(str::to_string)).is_some_and(|v| crate::core::update::newer(&v, crate::core::update::current()))
+}
 pub fn update(interactive: bool) -> Result<(), String> {
     if cfg!(target_os = "macos") { return Err("On macOS, Tern Server is part of the Tern app: it updates with it (Tern → Check for Updates…).".into()) }
     let url = std::env::var("TERN_UPDATE_URL").unwrap_or_else(|_| "https://github.com/soroushrah/Tern/releases/latest/download/latest.json".into());

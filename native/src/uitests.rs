@@ -1575,37 +1575,6 @@ fn a_message_sent_while_claude_works_is_queued_and_can_be_taken_back(cx: &mut Te
     assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.queued.len()), 1, "kept: Claude has it");
 }
 
-/// Settings → Sounds: a chosen file is kept as a copy and named by its original; ✕ makes that moment silent again.
-#[gpui_kit::test]
-fn a_sound_can_be_chosen_for_a_git_moment_and_removed(cx: &mut TestAppContext) {
-    use crate::core::gitsound::GitEv;
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
-    frame(cx, h);
-    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
-    frame(cx, h); click(cx, h, "set-tab-sounds");
-    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("snd-pick-tag")), "a Choose… button for tags");
-    assert!(!crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("snd-off-tag")), "nothing chosen: nothing to remove");
-    let src = std::env::temp_dir().join(format!("tern-snd-{}", std::process::id())); std::fs::create_dir_all(&src).unwrap();
-    let mp3 = src.join("bomb.mp3"); std::fs::write(&mp3, b"ID3 not really a sound").unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| crate::ui::shell::set_sound(w, GitEv::Tag, &mp3, cx)));
-    let kept = cx.read(|cx| ws.read(cx).saved.settings.sounds.tag.clone());
-    assert!(kept.ends_with("tag-bomb.mp3") && std::path::Path::new(&kept).exists(), "kept as a copy: {kept}");
-    assert_eq!(crate::core::gitsound::label(GitEv::Tag, &kept), "bomb.mp3");
-    std::fs::remove_file(&mp3).unwrap();
-    assert!(std::path::Path::new(&kept).exists(), "the copy stays when the original goes");
-    // a file Tern cannot play is refused
-    let txt = src.join("notes.txt"); std::fs::write(&txt, "x").unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| crate::ui::shell::set_sound(w, GitEv::Push, &txt, cx)));
-    assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.sounds.push.clone()), "", "a .txt is not a sound");
-    frame(cx, h);
-    // scroll the settings until the row is in view (the window is 900 high)
-    let spot = { let b = crate::ui::kit::PROBES.with(|p| p.borrow().get("set-body").copied()).unwrap(); point(b.origin.x + px(40.), b.origin.y + px(80.)) };
-    for _ in 0..40 { let y = crate::ui::kit::PROBES.with(|p| p.borrow().get("snd-off-tag").copied()).unwrap().origin.y; if y > px(150.) && y < px(700.) { break } wheel(cx, h, spot, -120.); }
-    click(cx, h, "snd-off-tag");
-    assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.sounds.tag.clone()), "", "✕: silent again");
-    assert!(!std::path::Path::new(&kept).exists(), "and the copy is gone");
-    let _ = std::fs::remove_dir_all(src);
-}
 
 /// Two projects open: clicking the other project's tab shows its files (they were never read when Tern started with
 /// the first one active, and the tree stayed empty).
@@ -6488,6 +6457,320 @@ fn a_device_is_forgotten_from_the_codespaces_dialog(cx: &mut TestAppContext) {
     assert!(calls.contains("DELETE https://api.github.com/user/codespaces/secrets/TERN_TRUST_0123456789ABCDEF"), "{calls}");
 }
 
+/// (0.11.0) The Team page of a Tern Server, as its owner: the people with their roles; a role changed; Remove says what
+/// it stops first and is undone; Add a person makes a pairing string for them. My machines opens it (Team…).
+#[gpui_kit::test]
+fn the_team_page_changes_roles_removes_and_adds_people(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("team-ui", "/usr/bin/false");
+    let me = crate::core::remote::my_id();
+    let ann = "a".repeat(64);
+    home.host.update(|c| { c.server = true; c.trusted = vec![
+        crate::core::remote::auth::Trusted { id: me.clone(), name: "This laptop".into(), added_ms: 1, last_ms: 1, role: "owner".into(), person: "Boss".into(), ..Default::default() },
+        crate::core::remote::auth::Trusted { id: ann.clone(), name: "Ann's laptop".into(), added_ms: 2, last_ms: 2, role: "member".into(), person: "Ann".into(), ..Default::default() }]; });
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    st["settings"]["remoteMacs"] = json!([{ "id": home.id, "name": "Office server", "server": true }]);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    // Settings → My machines → Team…
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "set-tab-machines"); frame(cx, h);
+    click(cx, h, "rm-team-0");
+    wait_for(cx, h, "the people", |cx| cx.read(|cx| ws.read(cx).team_dlg.as_ref().is_some_and(|d| d.data.is_some())));
+    frame(cx, h);
+    let people = drawn("tm-title") && drawn("tm-p-0") && drawn("tm-p-1");
+    let cfg = || crate::core::remote::host::cfg_now(&home.host.inner_arc());
+    click(cx, h, "tm-role-1-viewer");
+    wait_for(cx, h, "Ann a viewer", |_| cfg().is_viewer(&ann));
+    // Remove…: what it stops first; Undo brings her back
+    click(cx, h, "tm-rm-1");
+    wait_for(cx, h, "what it stops", |cx| cx.read(|cx| ws.read(cx).team_dlg.as_ref().and_then(|d| d.removing.as_ref()).is_some_and(|r| !r.1.is_empty())));
+    frame(cx, h);
+    let asked = drawn("tm-removing") && cfg().is_known(&ann);
+    click(cx, h, "tm-rm-yes");
+    wait_for(cx, h, "removed", |_| !cfg().is_known(&ann));
+    wait_for(cx, h, "Undo shown", |cx| cx.read(|cx| ws.read(cx).team_dlg.as_ref().and_then(|d| d.data.clone()).is_some_and(|v| v["removed"].as_array().is_some_and(|r| !r.is_empty()))));
+    frame(cx, h);
+    click(cx, h, "tm-undo-0");
+    wait_for(cx, h, "back", |_| cfg().is_known(&ann));
+    // Add a person: a pairing string for them
+    let inp = cx.read(|cx| ws.read(cx).team_dlg.as_ref().and_then(|d| d.add.clone())).unwrap();
+    cx.update_window(h, |_, window, cx| inp.update(cx, |s, cx| s.set_value("Cleo", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "tm-add");
+    wait_for(cx, h, "a pairing string", |cx| cx.read(|cx| ws.read(cx).team_dlg.as_ref().is_some_and(|d| d.pairing.is_some())));
+    let ps = cx.read(|cx| ws.read(cx).team_dlg.as_ref().and_then(|d| d.pairing.clone())).unwrap();
+    let pc = crate::core::remote::auth::pair_code(&crate::core::remote::host::dir_of(&home.host.inner_arc()), crate::core::claude::now_ms());
+    assert!(people, "the people are listed");
+    assert!(asked, "asked first, with what it stops");
+    assert!(ps.starts_with("tern-pair:") && ps.contains(&home.id), "{ps}");
+    assert_eq!(pc.map(|p| p.person), Some("Cleo".to_string()), "the code is for Cleo");
+}
+
+/// (0.11.0) After a restart a conversation shows whole again from Claude Code's own transcript (Tern kept only its last
+/// messages, slimmed); a transcript that ends with another message is not taken.
+#[gpui_kit::test]
+fn a_restart_shows_the_whole_conversation_from_claude_codes_transcript(cx: &mut TestAppContext) {
+    let root = uitest_proj(); let _ = std::fs::create_dir_all(&root);
+    let dir = crate::backend::extras::project_dir(&root.to_string_lossy(), &crate::backend::extras::claude_home());
+    std::fs::create_dir_all(&dir).unwrap();
+    let line = |role: &str, text: &str| json!({"type": role, "message": {"role": role, "content": [{"type": "text", "text": text}]}}).to_string();
+    let t = [line("user", "first question"), line("assistant", "first answer"), line("user", "second question"), line("assistant", "second answer"), line("user", "last question"), line("assistant", "last answer")].join("\n");
+    std::fs::write(dir.join("c-whole.jsonl"), &t).unwrap();
+    std::fs::write(dir.join("c-other.jsonl"), [line("user", "something else"), line("assistant", "x")].join("\n")).unwrap();
+    let mut st = state(json!([{"kind":"user","text":"last question"},{"kind":"text","text":"last answer"}]), json!({"cliId": "c-whole"}));
+    let mut other = st["projects"][0]["sessions"][0].clone();
+    other["id"] = json!("s2"); other["cliId"] = json!("c-other");
+    st["projects"][0]["sessions"].as_array_mut().unwrap().push(other);
+    let (h, ws) = open(cx, st);
+    wait_for(cx, h, "the whole conversation", |cx| cx.read(|cx| ws.read(cx).sess("s").is_some_and(|s| s.convo.msgs.len() >= 6)));
+    let first = cx.read(|cx| ws.read(cx).sess("s").map(|s| s.convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::User { text, .. } if text == "first question")))).unwrap();
+    let kept = cx.read(|cx| ws.read(cx).sess("s2").map(|s| s.convo.msgs.len())).unwrap();
+    let _ = std::fs::remove_file(dir.join("c-whole.jsonl")); let _ = std::fs::remove_file(dir.join("c-other.jsonl"));
+    assert!(first, "its first message is back");
+    assert_eq!(kept, 2, "another conversation's transcript is not taken");
+}
+
+/// (0.11.0) A name given in Tern is Claude Code's too: the custom-title line its own /rename writes goes into the
+/// conversation's transcript, so `claude --resume` shows the same name.
+#[gpui_kit::test]
+fn a_rename_in_tern_is_claude_codes_name_too(cx: &mut TestAppContext) {
+    let root = uitest_proj(); let _ = std::fs::create_dir_all(&root);
+    let dir = crate::backend::extras::project_dir(&root.to_string_lossy(), &crate::backend::extras::claude_home());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("c-name.jsonl"), json!({"type": "user", "message": {"role": "user", "content": "hi"}}).to_string() + "\n").unwrap();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"cliId": "c-name"})));
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, _| w.rename_session("s", "Login bug")));
+    let mut t = String::new();
+    for _ in 0..100 { t = std::fs::read_to_string(dir.join("c-name.jsonl")).unwrap_or_default(); if t.contains("custom-title") { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+    let _ = std::fs::remove_file(dir.join("c-name.jsonl"));
+    let last: serde_json::Value = serde_json::from_str(t.lines().last().unwrap_or("{}")).unwrap();
+    assert_eq!(last, json!({"type": "custom-title", "customTitle": "Login bug", "sessionId": "c-name"}));
+}
+
+/// (0.11.0) Commit ticks each file, as JetBrains and GitHub Desktop do: a changed tracked file is ticked, a new file is
+/// not (a stray file is never committed by accident); only the ticked files are committed; Amend changes the last
+/// commit.
+#[gpui_kit::test]
+fn commit_takes_only_the_ticked_files_and_new_ones_start_unticked(cx: &mut TestAppContext) {
+    let d = std::env::temp_dir().join(format!("tern-commit-ticks-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+    let git = |a: &[&str]| { let o = std::process::Command::new("git").args(a).current_dir(&d).env("GIT_AUTHOR_NAME", "T").env("GIT_AUTHOR_EMAIL", "t@example.com").env("GIT_COMMITTER_NAME", "T").env("GIT_COMMITTER_EMAIL", "t@example.com").output().unwrap(); String::from_utf8_lossy(&o.stdout).to_string() };
+    git(&["init", "-q", "-b", "main"]); git(&["config", "user.email", "t@example.com"]); git(&["config", "user.name", "T"]);
+    std::fs::write(d.join("app.rs"), "one\n").unwrap(); git(&["add", "."]); git(&["commit", "-q", "-m", "first"]);
+    std::fs::write(d.join("old.rs"), "x\n").unwrap(); git(&["add", "."]); git(&["commit", "-q", "-m", "two"]);
+    git(&["mv", "old.rs", "new.rs"]);
+    std::fs::write(d.join("app.rs"), "two\n").unwrap(); std::fs::write(d.join(".env.local"), "SECRET=1\n").unwrap();
+    // (git mv stages the rename: staged files are what is ticked, so the change is staged too)
+    git(&["add", "app.rs"]);
+    let root = d.to_string_lossy().to_string();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.project_mut().unwrap().root = root.clone(); w.open_overlay("commit", window, cx); })).unwrap();
+    wait_for(cx, h, "the files", |cx| cx.read(|cx| ws.read(cx).commit_files.is_some()));
+    frame(cx, h);
+    let files = cx.read(|cx| ws.read(cx).commit_files.clone()).unwrap();
+    let ticked = |name: &str| files.iter().find(|f| f.path.ends_with(name)).map(|f| f.ticked);
+    let rows = drawn("cm-f-0") && drawn("cm-f-1") && drawn("cm-amend");
+    let inp = cx.read(|cx| ws.read(cx).overlay.as_ref().and_then(|o| o.input.clone())).unwrap();
+    cx.update_window(h, |_, window, cx| inp.update(cx, |s, cx| s.set_value("Change app", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "cm-go"); frame(cx, h);
+    let last = git(&["show", "--name-only", "--format=%s", "HEAD"]);
+    let left = git(&["status", "--porcelain"]);
+    // Amend: the last commit's message changes, nothing else
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("commit", window, cx))).unwrap();
+    wait_for(cx, h, "the files again", |cx| cx.read(|cx| ws.read(cx).commit_files.is_some()));
+    frame(cx, h); click(cx, h, "cm-amend");
+    let inp = cx.read(|cx| ws.read(cx).overlay.as_ref().and_then(|o| o.input.clone())).unwrap();
+    cx.update_window(h, |_, window, cx| inp.update(cx, |s, cx| s.set_value("Change app (amended)", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "cm-go"); frame(cx, h);
+    let count = git(&["rev-list", "--count", "HEAD"]); let msg = git(&["log", "-1", "--format=%s"]);
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(rows, "a row per file and Amend");
+    assert_eq!(ticked("app.rs"), Some(true), "a changed tracked file starts ticked");
+    assert_eq!(ticked(".env.local"), Some(false), "a new file starts unticked");
+    assert!(last.contains("Change app") && last.contains("app.rs") && !last.contains(".env.local"), "only the ticked file: {last}");
+    assert!(last.contains("new.rs") && !left.contains("old.rs"), "a rename goes whole (nothing of it left behind): {last} / {left}");
+    assert!(left.contains("?? .env.local"), "the new file is left as it was: {left}");
+    assert_eq!(count.trim(), "3", "Amend makes no new commit");
+    assert_eq!(msg.trim(), "Change app (amended)");
+}
+
+/// (0.11.0) A new session where another person works on a Tern Server: asked once per project, "<person> is working
+/// here" with My own copy (first) and Same folder; the choice is kept, and the next new session is not asked again.
+#[gpui_kit::test]
+fn a_new_session_where_someone_works_asks_once_for_an_own_copy(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let root = format!("tern://{}/home/ann/shop", "c".repeat(64));
+    let other: crate::core::remote::RemoteSession = serde_json::from_value(json!({ "sid": "s-boss", "cwd": "/home/ann/shop", "person": "Boss", "mine": false, "can_type": false, "running": true })).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        let p = w.project_mut().unwrap(); p.root = root.clone();
+        let mut s = p.sessions[0].clone(); s.id = "s-boss".into(); p.sessions.push(s);
+        w.remote.access.insert("s-boss".into(), other.clone()); cx.notify();
+    }));
+    frame(cx, h);
+    let before = cx.read(|cx| ws.read(cx).project().map(|p| p.sessions.len()).unwrap_or(0));
+    click(cx, h, "new-session"); frame(cx, h);
+    let asked = drawn("copy-ask") && drawn("copy-own") && drawn("copy-same");
+    let none_yet = cx.read(|cx| ws.read(cx).project().map(|p| p.sessions.len()).unwrap_or(0)) == before;
+    click(cx, h, "copy-same"); frame(cx, h);
+    let kept = cx.read(|cx| ws.read(cx).project().and_then(|p| p.own_copy));
+    let after = cx.read(|cx| ws.read(cx).project().map(|p| p.sessions.len()).unwrap_or(0));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear());
+    click(cx, h, "new-session"); frame(cx, h);
+    let again = drawn("copy-ask");
+    assert!(asked && none_yet, "asked before anything is made");
+    assert_eq!(kept, Some(false), "the choice is kept for the project");
+    assert_eq!(after, before + 1, "Same folder: a session in the project's folder");
+    assert!(!again, "asked once");
+}
+
+/// (0.11.0) Another person's session on a Tern Server is watched: the message box is one line, "<person>'s session",
+/// with Fork and Ask to join; Ask to join tells the server.
+#[gpui_kit::test]
+fn another_persons_session_is_watched_with_ask_to_join(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("watch-ui", "/usr/bin/false");
+    let me = crate::core::remote::my_id();
+    let boss = "b".repeat(64);
+    home.host.update(|c| { c.server = true; c.trusted = vec![
+        crate::core::remote::auth::Trusted { id: boss.clone(), name: "Boss's Mac".into(), added_ms: 1, last_ms: 1, role: "owner".into(), person: "Boss".into(), ..Default::default() },
+        crate::core::remote::auth::Trusted { id: me.clone(), name: "This laptop".into(), added_ms: 2, last_ms: 2, role: "member".into(), person: "Ann".into(), ..Default::default() }]; });
+    let hdir = crate::core::remote::host::dir_of(&home.host.inner_arc()).to_path_buf();
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
+    let root_h = shop.to_string_lossy().to_string();
+    std::fs::write(hdir.join("sessions.json"), serde_json::to_string(&json!([{ "sid": "s-boss", "cwd": root_h, "title": "Boss's work", "claude_id": "c-1", "by": "Boss's Mac", "by_id": boss, "project": root_h, "last": 5 }])).unwrap()).unwrap();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let root = crate::core::remote::join(&home.id, &root_h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.remote_open_folder(&root, cx)));
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote.synced.clear(); w.remote_sessions_sync(&root, cx); }));
+    wait_for(cx, h, "the session", |cx| cx.read(|cx| ws.read(cx).remote.access.contains_key("s-boss")));
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.root == root) { p.active_session = Some("s-boss".into()); } cx.notify(); }));
+    for _ in 0..5 { frame(cx, h); }
+    let watched = drawn("watch-s-boss") && drawn("watch-join-s-boss") && drawn("watch-fork-s-boss");
+    let who = cx.read(|cx| ws.read(cx).watch_only("s-boss"));
+    click(cx, h, "watch-join-s-boss");
+    let inner = home.host.inner_arc();
+    wait_for(cx, h, "asked on the server", |_| crate::core::remote::host::sessions_by(&inner, &[boss.clone()]).iter().any(|x| x.0 == "s-boss") && std::fs::read_to_string(hdir.join("activity.jsonl")).unwrap_or_default().contains("asked-to-join"));
+    assert!(watched, "watched: one line with Fork and Ask to join");
+    assert_eq!(who.as_deref(), Some("Boss"));
+}
+
+/// (0.11.0) An automation's folder on its machine shows on its page: the files Claude wrote (tap to open), and Approve
+/// while its programs wait; Approve (the person's tap) lets them run.
+#[gpui_kit::test]
+fn an_automations_folder_waits_for_the_persons_approve(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("folder-ui", "/usr/bin/false");
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
+    let inner = home.host.inner_arc();
+    let me = crate::core::remote::my_id();
+    let a = crate::core::remote::serverauto2::save(&inner, serde_json::from_value(json!({"name": "Errors", "root": shop.to_string_lossy(), "what": "Look into it", "mode": "auto", "when": {"kind": "check", "command": "./look.sh", "every_sec": 30}})).unwrap(), &me, true).unwrap();
+    crate::core::remote::serverauto2::folder_write(&inner, &a.id, "look.sh", "#!/bin/sh\necho hello\n", &me).unwrap();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let au = crate::core::remote::serverauto2::get(&inner, &a.id).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.machines.insert(home.id.clone(), crate::ui::agents2::Machine2 { automations: vec![au], ..Default::default() }); w.agents.page = crate::ui::agents::Page::Auto2(home.id.clone(), a.id.clone()); w.open_agents(cx); }));
+    wait_for(cx, h, "its folder", |cx| { frame(cx, h); cx.read(|cx| ws.read(cx).agents.folder.is_some()) });
+    for _ in 0..3 { frame(cx, h); }
+    let shown = drawn("ag2-folder") && drawn("ag2-file-0") && drawn("ag2-approve");
+    let before = crate::core::remote::serverauto2::approved_now(&inner, &crate::core::remote::serverauto2::get(&inner, &a.id).unwrap());
+    click(cx, h, "ag2-approve");
+    wait_for(cx, h, "approved there", |_| crate::core::remote::serverauto2::approved_now(&inner, &crate::core::remote::serverauto2::get(&inner, &a.id).unwrap()));
+    assert!(shown, "its folder, its file and Approve");
+    assert!(!before, "not approved before the tap");
+}
+
+/// (0.11.0) Start again: a codespace GitHub stopped that this device still needs (a project of it open) is started
+/// again; one with Start again off, or not needed, is not.
+#[gpui_kit::test]
+fn start_again_starts_a_stopped_codespace_that_is_still_needed(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-v0110-again-{}", std::process::id()));
+    let stopped = |n: &str| json!({"name": n, "display_name": "shop", "repository": {"full_name": "octo/shop"}, "state": "Shutdown", "idle_timeout_minutes": 240});
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user/codespaces/shop-a") r a 200 ;;
+  "GET https://api.github.com/user/codespaces/shop-b") r b 200 ;;
+  "POST https://api.github.com/user/codespaces/shop-a/start") r empty 202 ;;
+  "POST https://api.github.com/user/codespaces/shop-b/start") r empty 202 ;;
+"#, &[("a", stopped("shop-a")), ("b", stopped("shop-b"))]);
+    gh_on(Some(&gh), true);
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    let (ida, idb) = ("1".repeat(64), "2".repeat(64));
+    st["settings"]["remoteMacs"] = json!([{ "id": ida, "name": "shop a", "server": true, "codespace": "shop-a", "csAgain": true }, { "id": idb, "name": "shop b", "server": true, "codespace": "shop-b", "csAgain": false }]);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    // a project of each is open
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        let mut p = w.saved.projects[0].clone(); p.id = "pa".into(); p.root = crate::core::remote::join(&ida, "/workspaces/shop"); p.sessions.clear(); w.saved.projects.push(p);
+        let mut q = w.saved.projects[0].clone(); q.id = "pb".into(); q.root = crate::core::remote::join(&idb, "/workspaces/shop"); q.sessions.clear(); w.saved.projects.push(q);
+        w.cs_stop_tick(cx);
+    }));
+    wait_for(cx, h, "started again", |_| std::fs::read_to_string(d.join("calls")).unwrap_or_default().contains("POST https://api.github.com/user/codespaces/shop-a/start"));
+    for _ in 0..10 { frame(cx, h); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    // a second tick within 5 minutes tries nothing more
+    cx.update(|cx| ws.update(cx, |w, cx| w.cs_stop_tick(cx)));
+    for _ in 0..10 { frame(cx, h); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+    gh_on(None, false); let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(calls.matches("shop-a/start").count(), 1, "once: {calls}");
+    assert!(!calls.contains("shop-b"), "Start again off: nothing asked: {calls}");
+}
+
+/// (0.11.0) A running codespace has Stop in the globe's menu, asked once; it stops on GitHub. Quitting Tern with it
+/// running asks nothing beyond the first time: that once, the quit card says it keeps running (billed by the hour).
+#[gpui_kit::test]
+fn a_codespace_stops_from_the_globe_and_quitting_says_it_runs_on(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-v0110-csstop-{}", std::process::id()));
+    let gh = fake_github(&d, r#"
+  "POST https://api.github.com/user/codespaces/shop-s/stop") r empty 202 ;;
+  "GET https://api.github.com/user/codespaces") r list 200 ;;
+"#, &[("list", json!({"codespaces": [], "total_count": 0}))]);
+    gh_on(Some(&gh), true);
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let id = "e".repeat(64);
+    let online = crate::core::remote::client::LinkState::Online { host: "codespace".into(), home: "/home/codespace".into(), version: "0.11.0".into(), via: "relay".into(), rtt: 40 };
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        w.saved.settings.remote_macs.push(crate::core::store::RemoteMac { id: id.clone(), name: "shop".into(), server: true, codespace: "shop-s".into(), idle_min: 240, ..Default::default() });
+        w.remote.states.insert(id.clone(), online.clone());
+        w.cs_stop_tick(cx);
+        w.remote.menu = true; cx.notify();
+    }));
+    frame(cx, h);
+    let up = cx.read(|cx| ws.read(cx).saved.settings.remote_macs[0].up_ms) > 0;
+    // quitting the first time: the card says it keeps running; the second time nothing is asked for it
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote.menu = false; w.quit_or_ask(cx); }));
+    frame(cx, h);
+    let asked_once = cx.read(|cx| ws.read(cx).quit_ask) && cx.read(|cx| ws.read(cx).saved.settings.cs_quit_told);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.quit_ask = false; w.remote.menu = true; cx.notify(); }));
+    frame(cx, h);
+    assert!(drawn("rmac-csstop-0"), "Stop on the codespace's row");
+    click(cx, h, "rmac-csstop-0");
+    frame(cx, h);
+    let card = drawn("cs-stopask") && drawn("cs-stopask-cancel");
+    let not_yet = !std::fs::read_to_string(d.join("calls")).unwrap_or_default().contains("/stop");
+    click(cx, h, "cs-stopask-yes");
+    wait_for(cx, h, "the stop sent to GitHub", |_| std::fs::read_to_string(d.join("calls")).unwrap_or_default().contains("POST https://api.github.com/user/codespaces/shop-s/stop"));
+    let up_after = cx.read(|cx| ws.read(cx).saved.settings.remote_macs[0].up_ms);
+    gh_on(None, false); let _ = std::fs::remove_dir_all(&d);
+    assert!(up, "its running time is counted from when it was seen running");
+    assert!(asked_once, "the first quit says it keeps running");
+    assert!(card && not_yet, "asked once before anything is stopped");
+    assert_eq!(up_after, 0, "stopped: no running time");
+}
+
 /// The stop notice (R12): a connected codespace GitHub stops within ten minutes is said once, with its time, after
 /// GitHub is asked; a use GitHub saw since (its own editor) moves the time and nothing is said.
 #[gpui_kit::test]
@@ -7210,7 +7493,7 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, st);
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
-    frame(cx, h); click(cx, h, "set-tab-machines"); frame(cx, h);
+    frame(cx, h); click(cx, h, "set-tab-claude"); frame(cx, h);
     // the server rows are far down Settings → Remote: scrolled to before each tap
     let tap = |cx: &mut TestAppContext, name: &str| {
         let win = cx.update_window(h, |_, window, _| window.viewport_size()).unwrap();
@@ -7229,7 +7512,7 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
         let (kn, ki) = cx.read(|cx| { let r = &ws.read(cx).remote; (r.key_name_input.clone().unwrap(), r.key_input.clone().unwrap()) });
         cx.update_window(h, |_, window, cx| { kn.update(cx, |s, cx| s.set_value(name.to_string(), window, cx)); ki.update(cx, |s, cx| s.set_value(key.to_string(), window, cx)); }).unwrap();
         frame(cx, h); tap(cx, "acct-add"); frame(cx, h);
-        click(cx, h, "set-tab-machines"); frame(cx, h);
+        click(cx, h, "set-tab-claude"); frame(cx, h);
     };
     add(cx, "Personal UI", "sk-ant-ui-personal");
     add(cx, "Work client UI", "sk-ant-ui-work");
@@ -7238,6 +7521,10 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
     assert_eq!(eff(cx), vec![("Home server".into(), Some("Personal UI".into())), ("Work server".into(), Some("Personal UI".into())), ("Client server".into(), Some("Personal UI".into()))]);
     // (0.9.10) every machine is listed, a Mac running Tern too; it kept its own sign-in on the update (nothing changes by itself)
     assert!(drawn("rm-srv-3-def"), "a Mac running Tern is listed too");
+    // (0.11.0) one Account table on the Claude page; My machines keeps only the machines (nothing about accounts)
+    click(cx, h, "set-tab-machines"); crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    assert!(!drawn("rm-srv-3-def") && !drawn("rm-kdef-off") && drawn("rm-add-machine"), "no account rows left in My machines");
+    click(cx, h, "set-tab-claude"); frame(cx, h);
     assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.remote_macs.iter().find(|m| !m.server).map(|m| m.claude.clone())).as_deref(), Some("off"), "its own sign-in, as before 0.9.10");
     // Work server off; Client server on the other key
     tap(cx, "rm-srv-1-off"); frame(cx, h);
@@ -7254,7 +7541,7 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
     assert_eq!(eff(cx)[2], ("Client server".into(), Some("Work client UI".into())), "still on its key");
     assert!(cx.read(|cx| ws.read(cx).saved.settings.claude_keys.iter().any(|k| k == "Work client UI")), "not removed while Client server uses it");
     // once nothing uses it, it goes
-    click(cx, h, "set-tab-machines"); frame(cx, h);
+    click(cx, h, "set-tab-claude"); frame(cx, h);
     tap(cx, "rm-srv-2-off"); frame(cx, h);
     click(cx, h, "set-tab-claude"); frame(cx, h);
     tap(cx, "acct-key-del-1"); frame(cx, h);
@@ -7271,7 +7558,7 @@ fn settings_offer_to_restart_sessions_on_the_new_account(cx: &mut TestAppContext
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.remote.restart_asks = vec![("e".repeat(64), "Work server".into(), "your key \"Work client\"".into(), 2)]; w.open_overlay("settings", window, cx); })).unwrap();
-    frame(cx, h); click(cx, h, "set-tab-machines"); frame(cx, h);
+    frame(cx, h); click(cx, h, "set-tab-claude"); frame(cx, h);
     assert!(drawn("rm-restart-0") && drawn("rm-restart-yes-0") && drawn("rm-restart-no-0"), "the question and its two answers");
     click(cx, h, "rm-restart-no-0");
     crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
@@ -7367,9 +7654,12 @@ fn a_machines_automations_and_what_waits_are_shown(cx: &mut TestAppContext) {
     assert!(drawn("ag2-limits") && drawn("ag2-once-3") && drawn("ag2-sandbox"), "this machine's limits: runs at once, the reviewer, the sandbox");
     assert!(drawn("ag2-notify") && drawn("ag2-tell-c1"), "Tell me while I am away, through a connector");
     click(cx, h, "ag2-conn-new"); frame(cx, h);
-    assert!(drawn("ag2-kind-command") && drawn("ag2-kind-mcp"), "a connector is a program or an MCP server");
+    // (0.11.0) command connectors are retired: an MCP server or a web address
+    assert!(drawn("ag2-kind-mcp") && drawn("ag2-kind-web") && !drawn("ag2-kind-command"), "a connector is an MCP server or a web address");
     click(cx, h, &format!("ag2-new-{mid}")); frame(cx, h);
-    assert!(drawn("ag2-when-connector") && drawn("ag2-when-look") && drawn("ag2-conn-c1") && drawn("ag2-reply-send") && drawn("ag2-ask-deny") && drawn("ag2-save"), "the form");
+    assert!(drawn("ag2-when-connector") && drawn("ag2-when-look") && drawn("ag2-conn-c1") && drawn("ag2-reply-send") && drawn("ag2-save"), "the form");
+    // (0.11.0) programs (a check, a monitor), Claude Code's own modes, the path's parts as choices
+    assert!(drawn("ag2-when-check") && drawn("ag2-when-monitor") && drawn("ag2-mode-manual") && drawn("ag2-mode-auto") && drawn("ag2-mode-bypassPermissions") && drawn("ag2-path-plan") && drawn("ag2-path-review") && drawn("ag2-path-worktree") && drawn("ag2-path-tools"), "the 0.11.0 choices");
     assert!(drawn("ag2-tpl-change") && drawn("ag2-tpl-answer"), "Change code or Answer a message");
     // a run that reached its budget waits under Needs you with Go on and Stop
     let r: crate::core::remote::serverruns::RunRec = serde_json::from_value(json!({"id": "r2-b", "root": "/srv/shop", "title": "Big refactor", "text": "x", "stage": "work", "status": "needs", "note": "Reached $5.00 for this run: go on, or stop"})).unwrap();

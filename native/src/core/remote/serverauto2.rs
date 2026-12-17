@@ -102,10 +102,16 @@ pub struct Card {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct When {
-    /// "connector", "web", "time" or "hand"
+    /// "connector", "web", "time", "hand", "look", (0.11.0) "check" (a program of its folder run every so often: each
+    /// line it prints is a card; no Claude, no cost) or "monitor" (a program of its folder that keeps running: each line
+    /// it prints is a card, at once)
     pub kind: String,
     #[serde(default)] pub connector: String,
     #[serde(default)] pub every_min: u32,
+    /// (0.11.0) any interval, in seconds (wins over every_min): as often as the person says
+    #[serde(default, skip_serializing_if = "is_zero")] pub every_sec: u32,
+    /// (0.11.0) "check" / "monitor": the command, run in the automation's folder (`sh -c`)
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub command: String,
     /// a time: "HH:MM" (this machine's zone) and days ("mon"…); empty days: every day
     #[serde(default)] pub at: String,
     #[serde(default)] pub days: Vec<String>,
@@ -168,6 +174,96 @@ pub struct Auto2 {
     #[serde(default)] pub mark: String,
     #[serde(default)] pub last_error: String,
     #[serde(default)] pub created: u64,
+    /// (0.11.0) what its runs' Claude may do, as Claude Code's own modes: "manual" (Ask: the person's answer, under
+    /// Needs you), "acceptEdits", "auto" (Claude Code's classifier), "bypassPermissions" (Everything); "" as before
+    /// 0.11.0 (the run path's own)
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub mode: String,
+    /// (0.11.0) its run path, each a choice (off unless chosen): a plan first, a second Claude reviewing, its own
+    /// worktree; Tern's own tools for its Claude (as a chat has them)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub plan: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub review: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub worktree: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub tern_tools: bool,
+    /// (0.11.0) its folder's programs as the person approved them (a signature of the files; data/ is not counted):
+    /// a program runs only while the folder is as approved
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub approved: String,
+    /// (0.11.0) variables its programs get as environment variables (by name; their values stay in Tern)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub vars: Vec<String>,
+    /// (0.11.0) Keep ready: one Claude session kept started and reused, so an answer takes seconds, not a cold start
+    /// (an idle Claude costs nothing; it uses memory); the machine keeps which one
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub keep_ready: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub ready_sid: String,
+}
+fn is_zero(n: &u32) -> bool { *n == 0 }
+fn t_now() -> u64 { crate::core::team::now() }
+impl Auto2 {
+    /// (0.11.0) Its interval in ms: seconds when given, else minutes (1 at least, as before).
+    pub fn every_ms(&self) -> u64 { if self.when.every_sec > 0 { self.when.every_sec as u64 * 1000 } else { self.when.every_min.max(1) as u64 * 60_000 } }
+    /// (0.11.0) Made the 0.11.0 way (Claude Code's modes, the path's parts as choices).
+    pub fn new_style(&self) -> bool { !self.mode.is_empty() }
+}
+/// (0.11.0) What an automation that calls Claude on its own will cost a day, in words, said before it is saved:
+/// how many times a day, and the most it can spend (its daily budget). None: it calls Claude only when something
+/// happens (a check, a monitor, a web call, a card) or by hand.
+pub fn cost_words(a: &Auto2) -> Option<String> {
+    let per_day = match a.when.kind.as_str() { "look" => 86_400_000 / a.every_ms().max(1), "time" if a.when.at.is_empty() => 86_400_000 / a.every_ms().max(1), _ => return None };
+    let what = if a.when.kind == "look" { "Claude looks" } else { "a run starts" };
+    Some(format!("About {per_day} times a day {what}; it spends at most ${:.2} a day (its daily budget), then waits for the next day.", a.day_usd))
+}
+/// (0.11.0) An automation's own folder: whatever Claude writes for it (programs, config, data). Its programs run there.
+pub fn folder(inner: &Inner, id: &str) -> std::path::PathBuf { base(inner).join("automations").join(id) }
+/// (0.11.0) A signature of the folder's files (paths and contents), data/ left out (programs keep their state there).
+pub fn folder_sig(dir: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    let mut files: Vec<std::path::PathBuf> = vec![];
+    fn walk(d: &std::path::Path, top: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path(); let rel = p.strip_prefix(top).unwrap_or(&p).to_path_buf();
+            if rel.components().next().is_some_and(|c| c.as_os_str() == "data") { continue }
+            if p.is_dir() { walk(&p, top, out) } else { out.push(p) }
+        }
+    }
+    walk(dir, dir, &mut files);
+    if files.is_empty() { return String::new() }
+    files.sort();
+    let mut h = Sha256::new();
+    for f in files { h.update(f.strip_prefix(dir).unwrap_or(&f).to_string_lossy().as_bytes()); h.update(b"\0"); h.update(std::fs::read(&f).unwrap_or_default()); h.update(b"\0"); }
+    hex::encode(h.finalize())
+}
+/// (0.11.0) The folder's programs may run: approved as they are now.
+pub fn approved_now(inner: &Inner, a: &Auto2) -> bool { !a.approved.is_empty() && approval_sig(inner, a) == a.approved }
+/// (0.11.0) What an approval covers: the folder's files (not data/), the command that starts its program, and the
+/// variables it gets: a change to any of them needs the person's approval again.
+fn approval_sig(inner: &Inner, a: &Auto2) -> String { let f = folder_sig(&folder(inner, &a.id)); if f.is_empty() { return f } use sha2::{Digest, Sha256}; hex::encode(Sha256::digest(format!("{f}|{}|{}", a.when.command, a.vars.join(",")).as_bytes())) }
+/// (0.11.0) A person approves the folder's programs as they are now (shown to them first); never Claude.
+pub fn approve(inner: &Inner, id: &str, by: &str) -> Result<Auto2, String> {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut a = get(inner, id).ok_or("No such automation")?;
+    if a.by != by && !host::is_owner(inner, by) { return Err("Only who made it (or the machine's owner) approves it".into()) }
+    a.approved = approval_sig(inner, &a);
+    if a.approved.is_empty() { return Err("Its folder has no files yet".into()) }
+    a.last_error.clear();
+    put(inner, &a);
+    Ok(a)
+}
+/// (0.11.0) Claude writes a file of an automation's folder (its programs need a new approval after a change).
+pub fn folder_write(inner: &Inner, id: &str, path: &str, text: &str, by: &str) -> Result<String, String> {
+    let a = get(inner, id).ok_or("No such automation")?;
+    if a.by != by && !host::is_owner(inner, by) { return Err("Only who made it (or the machine's owner) changes it".into()) }
+    let rel = std::path::Path::new(path.trim_start_matches('/'));
+    if path.trim().is_empty() || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) { return Err("A path inside its folder (no .. or leading /)".into()) }
+    let p = folder(inner, id).join(rel);
+    if let Some(d) = p.parent() { private_dir(d); }
+    std::fs::write(&p, text).map_err(|e| e.to_string())?;
+    { use std::os::unix::fs::PermissionsExt; let exec = text.starts_with("#!"); let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(if exec { 0o700 } else { 0o600 })); }
+    Ok(if approved_now(inner, &a) { "Written".into() } else { "Written. Its programs run after the person approves them (Agents → the automation → Approve).".into() })
+}
+/// (0.11.0) The folder's files: (path, size).
+pub fn folder_list(inner: &Inner, id: &str) -> Vec<(String, u64)> {
+    let dir = folder(inner, id);
+    let mut v = vec![];
+    fn walk(d: &std::path::Path, top: &std::path::Path, out: &mut Vec<(String, u64)>) { for e in std::fs::read_dir(d).into_iter().flatten().flatten() { let p = e.path(); if p.is_dir() { walk(&p, top, out) } else { out.push((p.strip_prefix(top).unwrap_or(&p).to_string_lossy().to_string(), e.metadata().map(|m| m.len()).unwrap_or(0))) } } }
+    walk(&dir, &dir, &mut v); v.sort(); v
 }
 fn ten() -> u32 { 10 }
 fn twenty() -> f64 { 20.0 }
@@ -357,9 +453,17 @@ pub fn save(inner: &Inner, mut a: Auto2, by: &str, person: bool) -> Result<Auto2
         "look" => { if !connectors(inner).iter().any(|c| c.id == a.when.connector && c.kind == "mcp") { return Err("Let Claude look needs one of the MCP connectors".into()) } if a.look.trim().is_empty() { return Err("Say what Claude should look for".into()) } if a.when.every_min == 0 { a.when.every_min = 10; } }
         "time" => { if !a.when.at.is_empty() && !crate::core::automation::valid_at(&a.when.at) { return Err(format!("\"{}\" is not a time of the day (HH:MM)", a.when.at)) } if a.when.at.is_empty() && a.when.every_min == 0 { return Err("Say when: a time (HH:MM) or every N minutes".into()) } }
         "hand" => {}
-        k => return Err(format!("When is a connector's cards, Let Claude look, a web address, a time or by hand, not \"{k}\"")),
+        // (0.11.0) a program of its folder: run every so often (any interval, seconds too), or kept running (a monitor)
+        "check" | "monitor" if a.when.command.contains("data/") => return Err("Its program lives in its folder, not under data/ (data/ is for what programs keep, and is not part of what the person approves)".into()),
+        "check" => { if a.when.command.trim().is_empty() { return Err("Say which program of its folder to run (command)".into()) } if a.when.every_sec == 0 && a.when.every_min == 0 { return Err("Say how often (every_sec or every_min)".into()) } }
+        "monitor" => { if a.when.command.trim().is_empty() { return Err("Say which program of its folder keeps running (command)".into()) } }
+        k => return Err(format!("When is a connector's cards, Let Claude look, a web address, a time, by hand, a check (a program, every so often) or a monitor (a program that keeps running), not \"{k}\"")),
     }
     if !matches!(a.on_ask.as_str(), "ask" | "deny") { a.on_ask = "ask".into(); }
+    // (0.11.0) Claude Code's own permission modes ("default" is Ask)
+    if a.mode == "default" { a.mode = "manual".into(); }
+    if !matches!(a.mode.as_str(), "" | "manual" | "acceptEdits" | "auto" | "bypassPermissions") { return Err(format!("\"{}\" is not a mode: manual (Ask), acceptEdits, auto or bypassPermissions (Everything)", a.mode)) }
+    for v in &a.vars { if !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || v.is_empty() { return Err(format!("\"{v}\" is not a variable name")) } }
     for id in &a.mcp { if !connectors(inner).iter().any(|c| &c.id == id && c.kind == "mcp") { return Err(format!("{id} is not one of the MCP connectors")) } }
     for r in &a.then_rules() { if !matches!(r.as_str(), "send" | "ask" | "never") { return Err(format!("\"{r}\" is not send, ask or never")) } }
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -369,6 +473,10 @@ pub fn save(inner: &Inner, mut a: Auto2, by: &str, person: bool) -> Result<Auto2
         Some(old) => { if old.by != by && !host::is_owner(inner, by) { return Err("Only who made it (or the machine's owner) changes it".into()) } a.by = old.by; if !person { a.on = false; } a.last_check = old.last_check; a.mark = old.mark; a.created = old.created; if a.when.kind == "web" && old.when.kind == "web" { a.when.token = old.when.token.clone(); if a.when.secret.is_empty() { a.when.secret = old.when.secret.clone(); } } }
         None => { a.by = by.into(); if !person { a.on = false; } }
     }
+    // (0.11.0) approval is the person's (Approve), never a save's: kept as it was
+    a.approved = get(inner, &a.id).map(|o| o.approved).unwrap_or_default();
+    a.ready_sid = get(inner, &a.id).map(|o| o.ready_sid).unwrap_or_default();
+    if a.mode == "bypassPermissions" && a.on { everything_ok(inner, &a.by)?; }
     a.per_hour = a.per_hour.clamp(1, 120);
     put(inner, &a);
     Ok(a)
@@ -379,18 +487,39 @@ pub fn set_on(inner: &Inner, id: &str, on: bool, by: &str) -> Result<Auto2, Stri
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut a = get(inner, id).ok_or("No such automation")?;
     if a.by != by && !host::is_owner(inner, by) { return Err("Only who made it (or the machine's owner) changes it".into()) }
+    if on && a.mode == "bypassPermissions" { everything_ok(inner, by)?; }
     a.on = on;
     put(inner, &a);
     Ok(a)
 }
+/// (0.11.0) "Everything" (skip permissions) for an automation: its person's choice on their own machine; on a shared
+/// Tern Server only the owner, or members when the owner allows it (Team → "Members may set an automation to
+/// Everything").
+fn everything_ok(inner: &Inner, by: &str) -> Result<(), String> {
+    let c = host::cfg_now(inner);
+    if !c.server || c.is_owner(by) || c.team.members_everything { Ok(()) } else { Err("On this server only its owner allows \"Everything\" for members' automations (Team → Members may set an automation to Everything)".into()) }
+}
 impl Auto2 { fn then_rules(&self) -> Vec<String> { vec![self.then.reply.clone(), self.then.set_rule.clone(), self.then.send_rule.clone()] } }
+/// (0.11.0) A removed person's automation: given to another device (it goes on, on that person's account), or
+/// turned off.
+pub fn set_by_on(inner: &Inner, id: &str, to: Option<&str>) {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut a) = get(inner, id) else { return };
+    match to { Some(d) => a.by = d.to_string(), None => a.on = false }
+    put(inner, &a);
+}
+/// (0.11.0) Turned on again by the machine (a suspended person resumed).
+pub fn set_on_by_owner(inner: &Inner, id: &str, on: bool) {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mut a) = get(inner, id) { a.on = on; put(inner, &a); }
+}
 pub fn delete(inner: &Inner, id: &str, by: &str) -> Result<(), String> {
     let a = get(inner, id).ok_or("No such automation")?;
     if a.by != by && !host::is_owner(inner, by) { return Err("Only who made it (or the machine's owner) deletes it".into()) }
     std::fs::remove_file(apath(inner, id)).map_err(|e| e.to_string())
 }
 pub fn paused(inner: &Inner) -> bool { base(inner).join("paused").exists() }
-pub fn pause(inner: &Inner, on: bool) { let p = base(inner).join("paused"); if on { let _ = std::fs::create_dir_all(base(inner)); let _ = std::fs::write(p, b"1"); } else { let _ = std::fs::remove_file(p); } }
+pub fn pause(inner: &Inner, on: bool) { let p = base(inner).join("paused"); if on { super::serverprocs::stop_all(inner); let _ = std::fs::create_dir_all(base(inner)); let _ = std::fs::write(p, b"1"); } else { let _ = std::fs::remove_file(p); } }
 
 /// Whether a card passes the automation's rules (its fields; no model call).
 pub fn passes(rules: &[Rule], c: &Card) -> bool {
@@ -444,7 +573,10 @@ fn start_run(inner: &Arc<Inner>, a: &Auto2, c: &Card) {
     let text = format!("{}\n\n{}", a.what.trim(), crate::core::automation::card_block(&item));
     let title = if c.title.is_empty() { a.name.clone() } else { c.title.clone() };
     let extra = run_args(inner, a);
-    if let Ok(r) = runs::task_with(inner, &a.root, &title, &text, &a.by, a.template != "answer", "", &a.id, serde_json::to_value(c).unwrap_or_default(), extra) { if a.template == "answer" { runs::set_template(inner, &r.id, "answer"); } }
+    // (0.11.0) its path as chosen (a worktree only when asked for)
+    let worktree = if a.new_style() { a.worktree } else { a.template != "answer" };
+    let made = runs::task_with_path(inner, &a.root, &title, &text, &a.by, worktree && !a.keep_ready, "", &a.id, serde_json::to_value(c).unwrap_or_default(), extra, a.new_style().then(|| runs::Path { mode: a.mode.clone(), plan: a.plan, review: a.review, tern_tools: a.tern_tools, keep: a.keep_ready }));
+    if let Ok(r) = made { if a.template == "answer" { runs::set_template(inner, &r.id, "answer"); } }
 }
 /// A server's name in Claude's tool names (mcp__<name>__<tool>).
 pub fn slug(name: &str) -> String { let s: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect(); s.trim_matches('_').chars().take(30).collect() }
@@ -529,6 +661,7 @@ fn use_pass(agents: &std::path::Path, id: &str, t: &str, once: bool) -> bool {
 /// Count what a look cost into its automation's day.
 fn add_look_cost(inner: &Inner, id: &str, cost: f64) { if cost <= 0.0 { return } let day = now() - now() % 86_400_000; update(inner, id, |a| { if a.look_cost.0 != day { a.look_cost = (day, 0.0); } a.look_cost.1 += cost; }); }
 /// Change an automation as it is now (re-read under the lock): a look that took a minute never writes back an old copy.
+pub fn update_pub(inner: &Inner, id: &str, f: impl FnOnce(&mut Auto2)) { update(inner, id, f) }
 fn update(inner: &Inner, id: &str, f: impl FnOnce(&mut Auto2)) { let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner()); if let Some(mut a) = get(inner, id) { f(&mut a); put(inner, &a); } }
 /// A card held back (the hour's limit, the day's budget): kept, and taken first at the next look (never lost).
 static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -657,7 +790,7 @@ pub fn tick(inner: &Arc<Inner>) {
         // (0.8.x) cards held back last time (the hour's limit, the day's budget) are taken first
         for c in take_held(inner, &a.id) { take(inner, &a, &c, false); }
         match a.when.kind.as_str() {
-            "connector" if t.saturating_sub(a.last_check) >= a.when.every_min.max(1) as u64 * 60_000 => {
+            "connector" if t.saturating_sub(a.last_check) >= a.every_ms() => {
                 let first = a.last_check == 0;
                 a.last_check = t; update(inner, &a.id, |x| x.last_check = t);
                 let Some(c) = connectors(inner).into_iter().find(|x| x.id == a.when.connector) else { update(inner, &a.id, |x| x.last_error = "Its connector is gone".into()); continue };
@@ -666,7 +799,7 @@ pub fn tick(inner: &Arc<Inner>) {
                     Err(e) => { update(inner, &a.id, |x| x.last_error = e); }
                 }
             }
-            "look" if t.saturating_sub(a.last_check) >= a.when.every_min.max(1) as u64 * 60_000 => {
+            "look" if t.saturating_sub(a.last_check) >= a.every_ms() => {
                 let first = a.last_check == 0;
                 a.last_check = t; update(inner, &a.id, |x| x.last_check = t);
                 let Some(c) = connectors(inner).into_iter().find(|x| x.id == a.when.connector && x.kind == "mcp") else { update(inner, &a.id, |x| x.last_error = "Its MCP connector is gone".into()); continue };
@@ -683,7 +816,7 @@ pub fn tick(inner: &Arc<Inner>) {
                 }
             }
             "time" => {
-                let due = if a.when.at.is_empty() { t.saturating_sub(a.last_check) >= a.when.every_min.max(1) as u64 * 60_000 } else {
+                let due = if a.when.at.is_empty() { t.saturating_sub(a.last_check) >= a.every_ms() } else {
                     let z = jiff::tz::TimeZone::system(); let now_z = jiff::Timestamp::from_millisecond(t as i64).map(|x| x.to_zoned(z)).ok();
                     now_z.is_some_and(|n| { let hm = format!("{:02}:{:02}", n.hour(), n.minute()); let day = n.strftime("%a").to_string().to_lowercase(); let today = n.strftime("%Y-%m-%d").to_string();
                         hm >= a.when.at && (a.when.days.is_empty() || a.when.days.iter().any(|d| day.starts_with(&d.to_lowercase()))) && a.mark != today })
@@ -697,6 +830,19 @@ pub fn tick(inner: &Arc<Inner>) {
             }
             _ => {}
         }
+    }
+    // (0.11.0) Keep ready: its session started before anything comes (and again after it stopped)
+    static TRIED: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
+    for a in automations(inner).into_iter().filter(|a| a.on && a.keep_ready && a.new_style() && !paused(inner)) {
+        if !a.ready_sid.is_empty() && host::sess_state(inner, &a.ready_sid).0 { continue }
+        // one try in 5 minutes (a start that fails never piles up sessions); its one session is started again, never a new one
+        { let mut g = TRIED.lock().unwrap_or_else(|e| e.into_inner()); let m = g.get_or_insert_with(Default::default); if m.get(&a.id).is_some_and(|t| t + 5 * 60_000 > t_now()) { continue } m.insert(a.id.clone(), t_now()); }
+        let role = if a.tern_tools || a.mode == "bypassPermissions" { "automation" } else { "run" };
+        let known = (!a.ready_sid.is_empty() && host::reg_load(host::dir_of(inner)).iter().any(|e| e.sid == a.ready_sid)).then(|| a.ready_sid.clone());
+        let sid = match known { Some(s) => s, None => match super::serverteam::new_session(inner, &a.root, &format!("{} (ready)", a.name), "", "", &a.mode, role, &a.by, None, false) { Ok(s) => s, Err(e) => { update(inner, &a.id, |x| x.last_error = format!("Keep ready: {e}")); continue } } };
+        let mut extra = run_args(inner, &a); let b = runs::limits(inner).run_usd; if b > 0.0 { extra.extend(["--max-budget-usd".to_string(), format!("{b:.2}")]); }
+        host::reg_set_extra(inner, &sid, &extra);
+        match host::start_session(inner, &sid) { Ok(_) => update(inner, &a.id, |x| { x.ready_sid = sid.clone(); if x.last_error.starts_with("Keep ready") { x.last_error.clear(); } }), Err(e) => update(inner, &a.id, |x| { x.ready_sid = sid.clone(); x.last_error = format!("Keep ready: {e}"); }) }
     }
     results(inner);
 }
@@ -726,7 +872,14 @@ pub fn start_beat(inner: Arc<Inner>) {
     if ON.swap(true, std::sync::atomic::Ordering::SeqCst) { return }
     // (0.8.1) the connectors' secrets of before become variables; the connectors of before stay approved as they are
     super::vars::migrate(&base(&inner)); approve_old(&inner);
-    std::thread::spawn(move || loop { tick(&inner); std::thread::sleep(std::time::Duration::from_secs(15)); });
+    std::thread::spawn(move || loop {
+        tick(&inner);
+        // (0.11.0) the programs of checks and monitors, started and stopped with their automations
+        super::serverprocs::ensure(&inner);
+        // (0.11.0) as often as the shortest interval asks (seconds), 15 s at most
+        let short = automations(&inner).iter().filter(|a| a.on && a.when.every_sec > 0 && matches!(a.when.kind.as_str(), "connector" | "look" | "time")).map(|a| a.when.every_sec).min().unwrap_or(15).clamp(1, 15);
+        std::thread::sleep(std::time::Duration::from_secs(short as u64));
+    });
 }
 /// The destination's `agents/` folder (variables live there).
 pub fn agents_dir(inner: &Inner) -> std::path::PathBuf { base(inner) }
@@ -775,14 +928,114 @@ mod tests {
 mod review_v2 {
     use super::*;
     /// A machine of its own (no device connected) in a temporary folder, with a project folder in it.
-    fn machine(name: &str, f: impl FnOnce(Arc<Inner>, String)) {
+    fn machine(name: &str, f: impl FnOnce(Arc<Inner>, String)) { machine_with(name, "/usr/bin/false", f) }
+    fn machine_with(name: &str, claude: &str, f: impl FnOnce(Arc<Inner>, String)) {
+        let claude = claude.to_string();
         crate::core::remote::rt().block_on(async {
             let dir = std::env::temp_dir().join(format!("tern-rv2-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(dir.join("shop")).unwrap();
             let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(iroh::SecretKey::generate()).relay_mode(iroh::RelayMode::Disabled).alpns(vec![crate::core::remote::ALPN.to_vec()]).bind().await.unwrap();
-            let h = host::Host::start(ep, dir.clone(), "/usr/bin/false".into(), "Home".into(), |_| {});
+            let h = host::Host::start(ep, dir.clone(), claude.clone(), "Home".into(), |_| {});
             f(h.inner_arc(), dir.join("shop").to_string_lossy().to_string());
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    /// (0.11.0) A check: a program of the automation's folder, every second here; each line it prints is a card that
+    /// becomes a run (once each). Nothing runs until a person approves the folder; a change needs approval again.
+    #[test]
+    fn a_check_runs_its_program_every_second_once_approved() {
+        machine("check", |inner, root| {
+            let a = save(&inner, Auto2 { name: "Errors".into(), root: root.clone(), what: "Look into it".into(), mode: "acceptEdits".into(), when: When { kind: "check".into(), command: "./look.sh".into(), every_sec: 1, ..Default::default() }, per_hour: 100, ..Default::default() }, "dev", true).unwrap();
+            folder_write(&inner, &a.id, "look.sh", "#!/bin/sh\nn=$(cat data/n 2>/dev/null || echo 0); n=$((n+1)); echo $n > data/n\necho \"{\\\"id\\\": \\\"e$n\\\", \\\"title\\\": \\\"Error $n\\\"}\"\n", "dev").unwrap();
+            set_on(&inner, &a.id, true, "dev").unwrap();
+            super::super::serverprocs::ensure(&inner);
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let before = runs::all(&inner).len();
+            let why = get(&inner, &a.id).unwrap().last_error;
+            approve(&inner, &a.id, "dev").unwrap();
+            super::super::serverprocs::ensure(&inner);
+            let mut n = 0; for _ in 0..80 { n = runs::all(&inner).iter().filter(|r| r.automation == a.id).count(); if n >= 2 { break } std::thread::sleep(std::time::Duration::from_millis(100)); }
+            let r = runs::all(&inner).into_iter().find(|r| r.automation == a.id);
+            // its program changed: stopped until approved again
+            folder_write(&inner, &a.id, "look.sh", "#!/bin/sh\necho changed\n", "dev").unwrap();
+            super::super::serverprocs::ensure(&inner);
+            let stopped = !super::super::serverprocs::running(&a.id);
+            set_on(&inner, &a.id, false, "dev").unwrap(); super::super::serverprocs::ensure(&inner);
+            assert_eq!(before, 0, "nothing ran before it was approved");
+            assert!(why.contains("approval"), "{why}");
+            assert!(n >= 2, "a card each second: {n}");
+            let r = r.unwrap();
+            assert_eq!(r.mode, "acceptEdits", "the run takes the automation's mode");
+            assert!(!r.worktree, "no worktree unless chosen");
+            assert!(stopped, "changed since approved: stopped");
+            // the approval covers the command too: another command needs approval again; a program under data/ never runs
+            approve(&inner, &a.id, "dev").unwrap();
+            let mut b = get(&inner, &a.id).unwrap(); b.when.command = "./other.sh".into();
+            let b = save(&inner, b, "dev", true).unwrap();
+            assert!(!approved_now(&inner, &b), "a new command needs a new approval");
+            let mut c = get(&inner, &a.id).unwrap(); c.when.command = "sh data/x.sh".into();
+            assert!(save(&inner, c, "dev", true).is_err_and(|e| e.contains("data/")), "no program under data/");
+        });
+    }
+    /// (0.11.0) A monitor keeps its program running: each line is a card at once; it is started again after it stops,
+    /// and after 5 quick stops in 10 minutes it is turned off with why. Pause all stops it.
+    #[test]
+    fn a_monitor_keeps_running_and_gives_up_after_five_quick_stops() {
+        assert_eq!(super::super::serverprocs::restart_after(1).0, std::time::Duration::from_secs(2));
+        assert_eq!(super::super::serverprocs::restart_after(4).0, std::time::Duration::from_secs(16));
+        assert!(super::super::serverprocs::restart_after(5).1, "the fifth quick stop gives up");
+        assert_eq!(super::super::serverprocs::restart_after(12).0, std::time::Duration::ZERO);
+        machine("monitor", |inner, root| {
+            let a = save(&inner, Auto2 { name: "Chat".into(), root: root.clone(), what: "Answer".into(), mode: "manual".into(), when: When { kind: "monitor".into(), command: "./watch.sh".into(), ..Default::default() }, per_hour: 100, ..Default::default() }, "dev", true).unwrap();
+            folder_write(&inner, &a.id, "watch.sh", "#!/bin/sh\necho 'first message'\nsleep 30\n", "dev").unwrap();
+            approve(&inner, &a.id, "dev").unwrap();
+            set_on(&inner, &a.id, true, "dev").unwrap();
+            super::super::serverprocs::ensure(&inner);
+            let mut got = false; for _ in 0..60 { got = runs::all(&inner).iter().any(|r| r.automation == a.id && r.title == "first message"); if got { break } std::thread::sleep(std::time::Duration::from_millis(100)); }
+            let alive = super::super::serverprocs::running(&a.id);
+            pause(&inner, true); super::super::serverprocs::ensure(&inner);
+            let paused_stops = !super::super::serverprocs::running(&a.id);
+            pause(&inner, false);
+            assert!(got, "its line became a run at once: {:?} {:?} {:?}", super::super::serverprocs::last_lines(&a.id), runs::all(&inner).iter().map(|r| (r.title.clone(), r.automation.clone())).collect::<Vec<_>>(), get(&inner, &a.id).map(|x| x.last_error));
+            assert!(alive, "it keeps running");
+            assert!(paused_stops, "Pause all stops it");
+        });
+    }
+    /// (0.11.0) Keep ready: the automation's session is started before anything comes, and a card's run uses it
+    /// (no cold start); it stays started after. What a Claude look or a timed run costs a day is said before saving.
+    #[test]
+    fn keep_ready_starts_a_session_first_and_the_run_uses_it() {
+        let fake = crate::core::remote::testkit::fake_claude("keepready");
+        machine_with("keepready", &fake.to_string_lossy(), |inner, root| {
+            let a = save(&inner, Auto2 { name: "Answer".into(), root: root.clone(), what: "Answer it".into(), mode: "acceptEdits".into(), keep_ready: true, when: When { kind: "hand".into(), ..Default::default() }, per_hour: 100, ..Default::default() }, "dev", true).unwrap();
+            set_on(&inner, &a.id, true, "dev").unwrap();
+            tick(&inner);
+            let ready = get(&inner, &a.id).unwrap().ready_sid;
+            let started = !ready.is_empty() && host::sess_state(&inner, &ready).0;
+            take(&inner, &get(&inner, &a.id).unwrap(), &Card { id: "m1".into(), title: "A question".into(), text: "?".into(), ..Default::default() }, false);
+            let mut sid = String::new(); for _ in 0..60 { if let Some(r) = runs::all(&inner).into_iter().find(|r| r.automation == a.id && !r.sid.is_empty()) { sid = r.sid; break } std::thread::sleep(std::time::Duration::from_millis(100)); }
+            for r in runs::all(&inner) { let _ = host::end_session(&inner, &r.sid, &r.sid, None); }
+            host::end_session(&inner, &ready, &ready, None);
+            // it stopped: ticks within 5 minutes start nothing, and never make another entry
+            tick(&inner); tick(&inner);
+            let readies = host::reg_load(host::dir_of(&inner)).iter().filter(|e| e.title.ends_with("(ready)")).count();
+            assert_eq!(readies, 1, "one ready session, never piled up");
+            assert!(started, "a ready session is started first");
+            assert_eq!(sid, ready, "the run uses it");
+        });
+        let look = Auto2 { when: When { kind: "look".into(), every_sec: 10, ..Default::default() }, day_usd: 20.0, ..Default::default() };
+        assert_eq!(cost_words(&look).unwrap(), "About 8640 times a day Claude looks; it spends at most $20.00 a day (its daily budget), then waits for the next day.");
+        assert!(cost_words(&Auto2 { when: When { kind: "check".into(), every_sec: 1, ..Default::default() }, ..Default::default() }).is_none(), "a check costs nothing");
+    }
+
+    /// (0.11.0) Variables written ${NAME} (as .mcp.json) are filled in like {{NAME}}; ${NAME:-default} is never missing.
+    #[test]
+    fn dollar_variables_fill_in_like_the_others() {
+        let v = vec![super::super::vars::Var { name: "TOKEN".into(), value: "t-1".into(), ..Default::default() }];
+        assert_eq!(super::super::vars::expand(&v, "", "Bearer ${TOKEN} {{TOKEN}}").unwrap(), "Bearer t-1 t-1");
+        assert_eq!(super::super::vars::expand(&v, "", "${REGION:-eu}").unwrap(), "eu");
+        assert_eq!(super::super::vars::expand(&v, "", "${HOME}/x").unwrap(), "${HOME}/x", "one Tern has no variable for is left as it was");
+        assert_eq!(super::super::vars::refs("${A} ${B:-x} {{C}}"), vec!["C".to_string()]);
     }
 
     /// Defect: an MCP connector's tool names are not checked, and run_args joins them with commas into one

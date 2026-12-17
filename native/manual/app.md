@@ -1,6 +1,6 @@
 # The app
 
-How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, Project, View, History, Bookmarks), quitting, updates, the `tern` command for opening folders from a shell, setting up Claude Code (install, update, sign in, folder trust), keeping the Mac awake, more windows, importing data from the earlier Tern, the files Tern keeps, and environment variables. Git sounds are in topic git; Settings in topic settings.
+How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, Project, View, History, Bookmarks), quitting, updates, the `tern` command for opening folders from a shell, setting up Claude Code (install, update, sign in, folder trust), keeping the Mac awake, more windows, importing data from the earlier Tern, the files Tern keeps, and environment variables. Settings in topic settings.
 
 ## The menu bar
 
@@ -15,7 +15,7 @@ How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, Pr
 
 ## Quitting
 
-- The red window button asks "Quit Tern?" (it lists Claude sessions that are working and uncommitted database changes; Cancel / Quit).
+- The red window button asks "Quit Tern?" (it lists Claude sessions that are working, uncommitted database changes and, 0.11.0, codespaces that keep running on GitHub; Cancel / Quit).
 - ⌘Q (Tern menu → "Quit Tern") while Claude works in any session asks the same "Quit Tern?" question. Otherwise it quits at once, unless database changes are not committed: then the Databases view opens with "N changes not committed" / "Quitting rolls them back. Commit them first to keep them." and "Quit and roll back".
 - On quit: an update download is paused (it resumes next time), unsaved files are saved if auto-save is on, and projects, sessions and layout are kept for next time. Claude conversations continue on the next message after restart; running terminal tasks end.
 
@@ -68,7 +68,7 @@ If the state file ever cannot be read, it is kept as `state.unreadable-<time>.js
 
 ## Files Tern keeps
 
-- `~/.tern/native/state.json`: projects, sessions, settings, layout (`state-N.json` for other windows; `instance-N.pid`; `sounds/` for git sound copies).
+- `~/.tern/native/state.json`: projects, sessions, settings, layout (`state-N.json` for other windows; `instance-N.pid`).
 - `~/.tern/native/history/`: Local History (0.9.1): compressed versions of the projects' files, per project, 30 days and 100 MB per project at most (topic git). On a Tern Server or another Mac the history of its projects is kept there.
 - `~/.tern/servers`: language servers Tern installed.
 - `~/.tern/updates/<version>/`: downloaded updates.
@@ -80,7 +80,7 @@ If the state file ever cannot be read, it is kept as `state.unreadable-<time>.js
 
 - `TERN_NATIVE_STATE=<file>`: use another state file.
 - `TERN_CLAUDE_BIN=<path>`: which `claude` to run.
-- `TERN_NO_ENGINE=1`: test mode without Claude, language servers, sounds, caffeinate or update checks.
+- `TERN_NO_ENGINE=1`: test mode without Claude, language servers, caffeinate or update checks.
 - `TERN_UPDATE_FEED=<url>`: another update feed (also enables checks in development builds); `TERN_AUTO_UPDATE`: install an update as soon as it is found.
 - `TERN_EDITORS_HOME=<folder>`: where "Where do you come from?" looks for other editors (tests; default the home folder).
 - `TERN_OPEN_SCREEN=<screen>`: open a screen at start (settings, settings:<section>, search, run, switcher, commit, remote, docker, web:<url>, db…).

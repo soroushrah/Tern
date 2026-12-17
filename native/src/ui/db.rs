@@ -31,6 +31,8 @@ pub struct DbState {
     pub active: Option<String>,
     /// manual commit: (a transaction is open, changes waiting)
     pub tx: HashMap<String, (bool, u32)>,
+    /// (0.11.0) on a Tern Server: changes waiting on a connection that are another person's (their name)
+    pub tx_by: HashMap<String, String>,
     pub dlg: Option<ConnDlg>,
     pub search: Option<Entity<InputState>>,
     pub confirm: Option<Confirm>,
@@ -300,6 +302,8 @@ impl Workspace {
         if working && !self.db.quit_ok { self.ask_quit(cx); return }
         // saves not yet written on another machine: the same question (they are lost otherwise)
         if self.remote_unsaved(cx) > 0 && !self.db.quit_ok { self.ask_quit(cx); return }
+        // (0.11.0) a codespace running: said the first time only (it keeps running after Tern quits)
+        if !self.saved.settings.cs_quit_told && !self.db.quit_ok && !self.running_codespaces().is_empty() { self.saved.settings.cs_quit_told = true; self.persist(); self.ask_quit(cx); return }
         let n = self.db_pending();
         if n == 0 || self.db.quit_ok { cx.quit(); return }
         self.center = crate::ui::shell::Center::Database;
@@ -457,7 +461,7 @@ impl Workspace {
             ["touched", tab, _] => { if let Some(c) = self.db.confirm.as_mut().filter(|c| c.tab == *tab) { c.body = match r.ok().and_then(|v| v.as_u64()) { Some(n) => format!("This changes every row of the table: {n} row{}.", if n == 1 { "" } else { "s" }), None => "This changes every row of the table.".into() }; } }
             ["test"] => { if let Some(d) = self.db.dlg.as_mut() { d.testing = false; d.test = Some(r.map(|v| { let n = v["databases"].as_array().map(|a| a.len()).unwrap_or(0); format!("Connected · {n} database{}", if n == 1 { "" } else { "s" }) })); } }
             ["explain", tab] => { if let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == *tab) { t.msg = Some(match r { Ok(v) => (plan_summary(v.as_str().unwrap_or("")), false), Err(e) => (e, true) }); } }
-            ["txs", conn] => { if let Ok(v) = r { if let (Some(o), Some(p)) = (v["tx"]["open"].as_bool(), v["tx"]["pending"].as_u64()) { self.db.tx.insert(conn.to_string(), (o, p as u32)); if p > 0 { self.flash(&format!("Claude changed data: {p} change{} wait for your Commit (Databases, under the connection)", if p == 1 { "" } else { "s" }), cx); } } } }
+            ["txs", conn] => { if let Ok(v) = r { match v["by"].as_str() { Some(b) => { self.db.tx_by.insert(conn.to_string(), b.to_string()); } None => { self.db.tx_by.remove(*conn); } } if let (Some(o), Some(p)) = (v["tx"]["open"].as_bool(), v["tx"]["pending"].as_u64()) { self.db.tx.insert(conn.to_string(), (o, p as u32)); if p > 0 { self.flash(&format!("Claude changed data: {p} change{} wait for your Commit (Databases, under the connection)", if p == 1 { "" } else { "s" }), cx); } } } }
             // a remote project's connections, from the other Mac
             ["store", mac] => { if let Ok(s) = r.and_then(|v| serde_json::from_value::<DbStore>(v).map_err(|e| e.to_string())) { self.db.remote_store.insert(mac.to_string(), s); } }
             ["cancel", _] => {}
@@ -622,7 +626,7 @@ impl Workspace {
                 let (k1, k2) = (c.id.clone(), c.id.clone());
                 let mini = |idn: String, label: &str, strong: bool| div().id(SharedString::from(idn.clone())).relative().child(probe(idn)).flex_none().cursor_pointer().h(px(22.)).px(px(8.)).flex().items_center().rounded(px(6.)).text_size(px(12.)).when(strong, |d| d.bg(t.clay).text_color(t.on_clay).font_weight(FontWeight::SEMIBOLD)).when(!strong, |d| d.bg(t.chip).hover(|s| s.bg(t.hover))).child(label.to_string());
                 list = list.child(div().ml(px(22.)).mr(px(4.)).my(px(2.)).px(px(8.)).py(px(5.)).rounded(px(7.)).bg(t.amber.opacity(0.12)).flex().flex_wrap().items_center().gap(px(6.)).text_size(px(12.))
-                    .child(div().flex_1().min_w(px(90.)).text_color(t.amber).child(format!("{} change{} waiting", tx.1, if tx.1 == 1 { "" } else { "s" })))
+                    .child(div().flex_1().min_w(px(90.)).text_color(t.amber).child(format!("{} change{} waiting{}", tx.1, if tx.1 == 1 { "" } else { "s" }, self.db.tx_by.get(&c.id).map(|b| format!(" · {b}'s")).unwrap_or_default())))
                     .child(mini(format!("dbc-rb-{ci}"), "Roll back", false).on_click(cx.listener(move |w, _, _, cx| w.db_commit(&k1, false, cx))))
                     .child(mini(format!("dbc-commit-{ci}"), "Commit", true).on_click(cx.listener(move |w, _, _, cx| w.db_commit(&k2, true, cx)))));
             }

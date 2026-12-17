@@ -599,12 +599,15 @@ pub async fn tool(inner: &Arc<Inner>, sid: &str, tool: &str, a: &serde_json::Val
         }
         "tern_project_checks" => {
             let cmds: Option<Vec<String>> = a["commands"].as_array().or(a["checks"].as_array()).map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).filter(|x| !x.trim().is_empty()).collect());
+            let hooks = a["as_hooks"].as_bool();
             let r = edit(inner, &root, |st| {
                 if let Some(c) = cmds { st.checks = c; }
                 if let Some(n) = a["fix_tries"].as_u64() { st.checks_fix = n.min(10) as u32; }
                 if let Some(n) = a["time_limit_min"].as_u64() { st.checks_limit = n.clamp(1, 120) as u32; }
                 format!("Checks: {} · fix rounds {} · time limit {} min", if st.checks.is_empty() { "none".into() } else { st.checks.join(", ") }, st.checks_fix, if st.checks_limit == 0 { 10 } else { st.checks_limit })
             });
+            // (0.11.0) as a Claude Code hook too, when asked (or taken out)
+            let r = match hooks { Some(on) => { let list = if on { load(inner, &root).checks } else { vec![] }; match crate::core::team::write_check_hooks(&root, &list) { Ok(w) => format!("{r}\n{w}"), Err(e) => return Some(Err(e)) } } None => r };
             Ok(r)
         }
         "tern_task_cancel" => {

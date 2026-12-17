@@ -10,6 +10,8 @@
 //! A remote project's paths are `tern://<ID><path on that Mac>`.
 pub mod proto;
 pub mod serverteam;
+pub mod serverpeople;
+pub mod serverprocs;
 pub mod serverruns;
 pub mod serverauto2;
 pub mod serverauto;
@@ -861,7 +863,12 @@ pub struct RemoteSession {
     #[serde(default)] pub by: String, #[serde(default)] pub role: String, #[serde(default)] pub project: String,
     #[serde(default)] pub wt: Option<crate::core::store::Worktree>,
     #[serde(default)] pub running: bool, #[serde(default)] pub busy: bool, #[serde(default)] pub waiting: bool, #[serde(default)] pub devices: u64,
+    /// (0.11.0) whose it is, whether this device may type in it (else it watches), shared, and who asked to join (its
+    /// person sees them); an older server sends none: everyone types, as before
+    #[serde(default)] pub person: String, #[serde(default = "yes")] pub mine: bool, #[serde(default = "yes")] pub can_type: bool,
+    #[serde(default)] pub shared: bool, #[serde(default)] pub asks: Vec<String>,
 }
+fn yes() -> bool { true }
 /// The sessions the machine keeps for a folder of it (tern://…) and its subfolders. Older Terns keep none: empty.
 pub fn sessions(root: &str) -> Result<Vec<RemoteSession>, String> {
     match call_as::<Vec<RemoteSession>>(root, "sessions", serde_json::json!({ "root": root })) {
@@ -2414,7 +2421,7 @@ while read l; do :; done
             let root = p.hdir.to_string_lossy().to_string();
             // a Tern Server with an owner (another device) and this device as a member
             let me = p.gep.id().to_string();
-            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: "owner-device".into(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: me.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: "owner-device".into(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into(), ..Default::default() }, super::auth::Trusted { id: me.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into(), ..Default::default() }]; });
             let ev: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
             let a = link(&p, None, ev.clone());
             until(&a, |s| s.online()).await;
@@ -2592,7 +2599,7 @@ while read l; do :; done
             let me = p.gep.id().to_string();
             let srv = p.hdir.join("home"); std::fs::create_dir_all(srv.join(".claude")).unwrap();
             *crate::core::serversetup::TEST_HOME.lock().unwrap() = Some(srv.clone());
-            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: "owner-device".into(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: me.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: "owner-device".into(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into(), ..Default::default() }, super::auth::Trusted { id: me.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into(), ..Default::default() }]; });
             let a = link(&p, None, Default::default());
             until(&a, |s| s.online()).await;
             let as_member = a.call(Op::Call { f: "claude_setup_put".into(), args: serde_json::json!({ "files": [["CLAUDE.md", "mine", 420, false]] }) }).await;
@@ -5021,6 +5028,155 @@ done
     /// starts. It does not hold for (1) a message the member writes into a session the owner started (sessions belong
     /// to the machine: any device sends), nor (2) a task the member's session hands a session the owner started: the
     /// machine starts it with the credential of the device that started it first, the server's own login.
+    /// (0.11.0) Sessions have an owner: a member and a viewer watch the owner's session but cannot type, stop, rename
+    /// or close it; "Let others type" lets the member type; a viewer cannot start one, open a terminal or write a file;
+    /// only the owner updates; a member sees only their own usage; the owner reads the activity log (never content).
+    #[test]
+    fn people_0110_sessions_have_an_owner_and_a_viewer_only_watches() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let bin = rv65_claude("p0110-own-bin");
+            let p = pair("p0110-own", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap(); let root = proj.to_string_lossy().to_string();
+            let (odir, vdir) = (tmp("p0110-own-o"), tmp("p0110-own-v"));
+            let (oep, vep) = (endpoint(&odir).await, endpoint(&vdir).await);
+            let (owner, member, viewer) = (oep.id().to_string(), p.gep.id().to_string(), vep.id().to_string());
+            let tr = |id: &str, name: &str, role: &str| super::auth::Trusted { id: id.into(), name: name.into(), added_ms: 1, last_ms: 1, role: role.into(), ..Default::default() };
+            p.host.update(|c| { c.server = true; c.trusted = vec![tr(&owner, "Owner", "owner"), tr(&member, "Ann", "member"), tr(&viewer, "Lead", "viewer")]; });
+            let ev: RvEvs = Default::default();
+            let e2 = ev.clone(); let o = Link::open(oep.clone(), local(&p.hep), "Owner".into(), None, move |s, e| e2.lock().unwrap().push((s, e)));
+            let e3 = ev.clone(); let v = Link::open(vep.clone(), local(&p.hep), "Lead".into(), None, move |s, e| e3.lock().unwrap().push((s, e)));
+            let a = link(&p, None, ev.clone());
+            until(&o, |s| s.online()).await; until(&a, |s| s.online()).await; until(&v, |s| s.online()).await;
+            let user = |t: &str| serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":t}]}}).to_string();
+            o.start("s-own", vec![], root.clone(), String::new()).await.unwrap();
+            let list = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
+            let row = list.as_array().unwrap().iter().find(|e| e["sid"] == "s-own").cloned().unwrap();
+            let typed = a.send("s-own", user("from the member")).await;
+            let stopped = a.call(Op::Stop { sid: "s-own".into() }).await;
+            let renamed = a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": "s-own", "title": "mine now" }) }).await;
+            let closed = a.call(Op::Call { f: "sess_forget".into(), args: serde_json::json!({ "sid": "s-own" }) }).await;
+            let share_by_member = a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": "s-own", "shared": true }) }).await;
+            // the viewer
+            let v_read = v.call(Op::ListDir { path: root.clone() }).await;
+            let v_watch = v.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await;
+            let v_start = v.start("s-v", vec![], root.clone(), String::new()).await;
+            let v_write = v.call(Op::Write { path: proj.join("x.txt").to_string_lossy().to_string(), text: "x".into(), base: None }).await;
+            let v_term = v.call(Op::PtyOpen { tid: "t1".into(), cwd: root.clone(), cmd: None, rows: 24, cols: 80, task_env: false, java_home: String::new(), android_home: String::new() }).await;
+            let v_send = v.send("s-own", user("viewer")).await;
+            // only the owner updates; usage is one's own
+            let m_update = a.call(Op::Call { f: "update".into(), args: serde_json::json!({}) }).await;
+            // Ann's own session (her key): Lead, made a member, watches it until Ann lets others type
+            p.host.update(|c| { if let Some(t) = c.trusted.iter_mut().find(|t| t.id == viewer) { t.role = "member".into(); } });
+            a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-test-ANN1" }) }).await.unwrap();
+            a.start("s-ann", vec![], root.clone(), String::new()).await.unwrap();
+            let lead_before = v.send("s-ann", user("lead before")).await;
+            a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": "s-ann", "shared": true }) }).await.unwrap();
+            let typed_shared = v.send("s-ann", user("now shared")).await;
+            // the owner restarts Ann's stopped session: it stays Ann's, on her key (nobody's session changes hands)
+            o.call(Op::Stop { sid: "s-ann".into() }).await.unwrap();
+            o.start("s-ann", vec![], root.clone(), String::new()).await.unwrap();
+            let still_ann = super::host::reg_load(&p.hdir).into_iter().find(|e| e.sid == "s-ann").map(|e| (e.by_id, e.account)).unwrap_or_default();
+            // members may not skip permissions (the owner's setting): a restart is refused too
+            o.call(Op::Call { f: "team_set".into(), args: serde_json::json!({ "op": "settings", "team": { "members_skip": false } }) }).await.unwrap();
+            a.call(Op::Stop { sid: "s-ann".into() }).await.unwrap();
+            let skip = a.start_typed("s-ann", vec![], root.clone(), String::new(), Some(super::proto::StartSpec { mode: "bypassPermissions".into(), ..Default::default() })).await;
+            // database changes waiting are their person's: another member cannot run into them, commit or drop them
+            let inner = p.host.inner_arc();
+            super::host::db_tx_after(&inner, &member, "c1", "Run", &mut serde_json::json!({"tx": {"open": true, "pending": 2}}));
+            let lead_runs = super::host::db_tx_guard(&inner, &viewer, "c1", "Run");
+            let lead_drops = super::host::db_tx_guard(&inner, &viewer, "c1", "Disconnect");
+            let ann_commits = super::host::db_tx_guard(&inner, &member, "c1", "Commit");
+            let owner_commits = super::host::db_tx_guard(&inner, &owner, "c1", "Commit");
+            super::host::db_tx_after(&inner, &member, "c1", "Commit", &mut serde_json::json!({"tx": {"open": false, "pending": 0}}));
+            let lead_after = super::host::db_tx_guard(&inner, &viewer, "c1", "Run");
+            let m_team_set = a.call(Op::Call { f: "team_set".into(), args: serde_json::json!({ "op": "role", "person": "Ann", "role": "owner" }) }).await;
+            let m_activity = a.call(Op::Call { f: "team".into(), args: serde_json::json!({ "op": "activity" }) }).await;
+            let act = o.call(Op::Call { f: "team".into(), args: serde_json::json!({ "op": "activity" }) }).await.unwrap();
+            let team = o.call(Op::Call { f: "team".into(), args: serde_json::json!({}) }).await.unwrap();
+            let acts: Vec<String> = act.as_array().unwrap().iter().map(|x| format!("{}:{}", x["person"].as_str().unwrap_or(""), x["action"].as_str().unwrap_or(""))).collect();
+            let all = std::fs::read_to_string(p.hdir.join("activity.jsonl")).unwrap_or_default();
+            for l in [&o, &a, &v] { l.close(); }
+            assert_eq!(row["person"], "Owner", "{row}"); assert_eq!(row["can_type"], false, "{row}"); assert_eq!(row["mine"], false, "{row}");
+            for (what, r) in [("type", &typed.map(|_| serde_json::Value::Null)), ("stop", &stopped), ("rename", &renamed), ("close", &closed)] { assert!(r.as_ref().is_err_and(|e| e.contains("Owner's session")), "the member cannot {what} it: {r:?}"); }
+            assert!(share_by_member.is_err(), "only its person shares it");
+            assert!(lead_before.as_ref().is_err_and(|e| e.contains("Laptop's session")), "not shared: another member only watches: {lead_before:?}");
+            assert!(typed_shared.is_ok(), "shared: another member types: {typed_shared:?}");
+            assert_eq!(still_ann.0, member, "restarted by the owner, it is still Ann's");
+            assert!(still_ann.1.contains("key"), "on Ann's key: {}", still_ann.1);
+            assert!(skip.is_err_and(|e| e.contains("skip permissions")), "a restart cannot skip permissions when the owner said no");
+            assert!(lead_runs.is_err_and(|e| e.contains("Laptop's changes")) && lead_drops.is_err(), "another member cannot run into or drop them");
+            assert!(ann_commits.is_ok() && owner_commits.is_ok(), "their person and the owner may");
+            assert!(lead_after.is_ok(), "committed: the connection is free again");
+            assert!(v_read.is_ok() && v_watch.is_ok(), "a viewer reads and watches");
+            for (what, r) in [("start", v_start.map(|_| serde_json::Value::Null)), ("write", v_write), ("open a terminal", v_term), ("type", v_send.map(|_| serde_json::Value::Null))] { assert!(r.as_ref().is_err_and(|e| e.contains("viewer")), "a viewer cannot {what}: {r:?}"); }
+            assert!(m_update.is_err_and(|e| e.contains("owner")), "only the owner updates");
+            assert!(m_team_set.is_err() && m_activity.is_err(), "people and the log are the owner's");
+            assert!(acts.iter().any(|a| a == "Owner:session-started") && acts.iter().any(|a| a == "Lead:wrote-in") && acts.iter().any(|a| a == "Laptop:session-shared"), "{acts:?}");
+            assert!(!all.contains("from the member") && !all.contains("now shared"), "never what was written: {all}");
+            assert_eq!(team["people"].as_array().map(|p| p.len()), Some(3), "{team}");
+        });
+    }
+
+    /// (0.11.0) People: a suspended person is disconnected and told why when they come back; Remove gives their sessions
+    /// to someone, deletes their saved key, and is undone within 20 days; access ending on a date suspends.
+    #[test]
+    fn people_0110_suspend_remove_give_undo_and_access_end() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let bin = rv65_claude("p0110-rm-bin");
+            let p = pair("p0110-rm", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap(); let root = proj.to_string_lossy().to_string();
+            let odir = tmp("p0110-rm-o"); let oep = endpoint(&odir).await;
+            let (owner, member) = (oep.id().to_string(), p.gep.id().to_string());
+            let tr = |id: &str, name: &str, role: &str, person: &str| super::auth::Trusted { id: id.into(), name: name.into(), added_ms: 1, last_ms: 1, role: role.into(), person: person.into(), ..Default::default() };
+            p.host.update(|c| { c.server = true; c.trusted = vec![tr(&owner, "Mac", "owner", "Boss"), tr(&member, "Laptop", "member", "Ann")]; });
+            let ev: RvEvs = Default::default();
+            let e2 = ev.clone(); let o = Link::open(oep.clone(), local(&p.hep), "Mac".into(), None, move |s, e| e2.lock().unwrap().push((s, e)));
+            let a = link(&p, None, ev.clone());
+            until(&o, |s| s.online()).await; until(&a, |s| s.online()).await;
+            a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-test-ANN1", "keep": true }) }).await.unwrap();
+            a.start("s-ann", vec![], root.clone(), String::new()).await.unwrap();
+            let team = |args: serde_json::Value| { let o = o.clone(); async move { o.call(Op::Call { f: "team_set".into(), args }).await } };
+            let pv = team(serde_json::json!({ "op": "preview", "person": "Ann" })).await.unwrap();
+            // suspended: disconnected, its session stopped, told why when it comes back
+            team(serde_json::json!({ "op": "suspend", "person": "Ann", "on": true })).await.unwrap();
+            let gone = { let mut g = false; for _ in 0..100 { if !a.state().online() { g = true; break } tokio::time::sleep(Duration::from_millis(50)).await; } g };
+            let running = p.host.inner_arc().clone();
+            let ann_running = super::host::sessions_by(&running, &[member.clone()]).iter().any(|x| x.1);
+            a.retry(None);
+            let mut why = String::new();
+            for _ in 0..100 { if let LinkState::Denied(w) = a.state() { why = w; break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            team(serde_json::json!({ "op": "suspend", "person": "Ann", "on": false })).await.unwrap();
+            // removed, her work given to Boss: her session is Boss's, her kept key is gone; Undo brings her back
+            team(serde_json::json!({ "op": "remove", "person": "Ann", "give_to": "Boss" })).await.unwrap();
+            let reg = super::host::reg_load(&p.hdir);
+            let given = reg.iter().find(|e| e.sid == "s-ann").map(|e| e.by_id.clone()).unwrap_or_default();
+            let key_left = std::fs::read_to_string(p.hdir.join("agents/keys.json")).unwrap_or_default().contains("ANN1");
+            let t1 = o.call(Op::Call { f: "team".into(), args: serde_json::json!({}) }).await.unwrap();
+            team(serde_json::json!({ "op": "undo", "person": "Ann" })).await.unwrap();
+            let back = p.host.inner_arc().clone();
+            let back_in = super::host::cfg_now(&back).is_trusted(&member);
+            // access ends on a date: from then suspended
+            team(serde_json::json!({ "op": "ends", "device": member, "at_ms": super::auth::now_ms() - 1000 })).await.unwrap();
+            super::serverpeople::tick(&back);
+            let ended = super::host::cfg_now(&back).trusted.iter().find(|t| t.id == member).is_some_and(|t| t.suspended);
+            // the last owner cannot be removed or made a member
+            let last = team(serde_json::json!({ "op": "role", "person": "Boss", "role": "member" })).await;
+            o.close(); a.close();
+            assert!(pv["words"].as_str().unwrap_or("").contains("1 saved key"), "{pv}");
+            assert!(gone, "suspended: disconnected at once");
+            assert!(!ann_running, "her session stopped");
+            assert!(why.contains("paused or has ended"), "told why: {why:?}");
+            assert_eq!(given, owner, "her session is Boss's now");
+            assert!(!key_left, "her kept key is deleted");
+            assert!(t1["removed"].as_array().is_some_and(|r| r.iter().any(|x| x["person"] == "Ann" && x["days_left"].as_u64().is_some_and(|d| d >= 19))), "{t1}");
+            assert!(back_in, "Undo brings her back");
+            assert!(ended, "access ended: suspended");
+            assert!(last.is_err_and(|e| e.contains("needs an owner")), "the server keeps an owner");
+        });
+    }
+
     #[test]
     fn review_065_a_member_does_not_work_on_the_owners_login_in_the_owners_sessions() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -5030,7 +5186,7 @@ done
             let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap(); let root = proj.to_string_lossy().to_string();
             let odir = tmp("rv65-own-o"); let oep = endpoint(&odir).await;
             let (owner, member) = (oep.id().to_string(), p.gep.id().to_string());
-            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into(), ..Default::default() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into(), ..Default::default() }]; });
             let (eo, ea): (RvEvs, RvEvs) = Default::default();
             let e2 = eo.clone();
             let o = Link::open(oep.clone(), local(&p.hep), "Owner".into(), None, move |s, e| e2.lock().unwrap().push((s, e)));
@@ -5076,7 +5232,7 @@ done
             let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap(); let root = proj.to_string_lossy().to_string();
             let odir = tmp("rv65-gone-o"); let oep = endpoint(&odir).await;
             let (owner, member) = (oep.id().to_string(), p.gep.id().to_string());
-            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into(), ..Default::default() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into(), ..Default::default() }]; });
             let o = Link::open(oep.clone(), local(&p.hep), "Owner".into(), None, |_, _| {});
             until(&o, |s| s.online()).await;
             let a = link(&p, None, Default::default());
@@ -5113,7 +5269,7 @@ done
             let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap(); let root = proj.to_string_lossy().to_string();
             let odir = tmp("rv65-nokey-o"); let oep = endpoint(&odir).await;
             let (owner, member) = (oep.id().to_string(), p.gep.id().to_string());
-            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into(), ..Default::default() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into(), ..Default::default() }]; });
             let eo: RvEvs = Default::default(); let e2 = eo.clone();
             let o = Link::open(oep.clone(), local(&p.hep), "Owner".into(), None, move |s, e| e2.lock().unwrap().push((s, e)));
             until(&o, |s| s.online()).await;
@@ -5239,7 +5395,7 @@ done
             let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap(); let root = proj.to_string_lossy().to_string();
             let odir = tmp("rc65-rkey-o"); let oep = endpoint(&odir).await;
             let (owner, member) = (oep.id().to_string(), p.gep.id().to_string());
-            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into(), ..Default::default() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into(), ..Default::default() }]; });
             let o = Link::open(oep.clone(), local(&p.hep), "Owner".into(), None, |_, _| {});
             until(&o, |s| s.online()).await;
             let a = link(&p, None, Default::default());
@@ -5280,7 +5436,7 @@ done
             let (p, a, _ev, root, bin) = rv65("rc65-ownkey").await;
             let me = p.gep.id().to_string();
             // a Tern Server whose only device is its owner; w1 and m1 run on the server's own login
-            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: me.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }]; });
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: me.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into(), ..Default::default() }]; });
             // the owner adds a key of their own, and starts a new manager (on that key)
             a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-test-OWN1" }) }).await.unwrap();
             a.start("m2", vec![], root.clone(), String::new()).await.unwrap();
@@ -5307,7 +5463,7 @@ done
             let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap(); let root = proj.to_string_lossy().to_string();
             let odir = tmp("rc65-back-o"); let oep = endpoint(&odir).await;
             let (owner, member) = (oep.id().to_string(), p.gep.id().to_string());
-            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into(), ..Default::default() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into(), ..Default::default() }]; });
             let o = Link::open(oep.clone(), local(&p.hep), "Owner".into(), None, |_, _| {});
             until(&o, |s| s.online()).await;
             let a = link(&p, None, Default::default());
@@ -5451,7 +5607,7 @@ done
             let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap(); let root = proj.to_string_lossy().to_string();
             let odir = tmp("fc65-toolback-o"); let oep = endpoint(&odir).await;
             let (owner, member) = (oep.id().to_string(), p.gep.id().to_string());
-            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into(), ..Default::default() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into(), ..Default::default() }]; });
             let o = Link::open(oep.clone(), local(&p.hep), "Owner".into(), None, |_, _| {});
             until(&o, |s| s.online()).await;
             let a = link(&p, None, Default::default());
@@ -5496,7 +5652,7 @@ done
             let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap(); let root = proj.to_string_lossy().to_string();
             let odir = tmp("fc65-named-o"); let oep = endpoint(&odir).await;
             let (owner, member) = (oep.id().to_string(), p.gep.id().to_string());
-            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into(), ..Default::default() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into(), ..Default::default() }]; });
             let o = Link::open(oep.clone(), local(&p.hep), "Owner".into(), None, |_, _| {});
             until(&o, |s| s.online()).await;
             let a = link(&p, None, Default::default());
@@ -5917,7 +6073,7 @@ done
             let (p, a, root, bin) = rv66("rv66-gone").await;
             let ndir = tmp("rv66-gone-n"); let nep = endpoint(&ndir).await;
             let (old, new) = (p.gep.id().to_string(), nep.id().to_string());
-            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: old.clone(), name: "Old laptop".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: new.clone(), name: "New laptop".into(), added_ms: 2, last_ms: 2, role: "owner".into() }]; });
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: old.clone(), name: "Old laptop".into(), added_ms: 1, last_ms: 1, role: "owner".into(), ..Default::default() }, super::auth::Trusted { id: new.clone(), name: "New laptop".into(), added_ms: 2, last_ms: 2, role: "owner".into(), ..Default::default() }]; });
             let id = rv66_save(&a, &root, serde_json::json!({ "id": "", "name": "Triage", "enabled": false, "trigger": { "kind": "manual" }, "steps": [{ "kind": "session", "title": "Triage bot" }, { "kind": "send", "text": "Look at {{item.title}}" }, { "kind": "wait_report", "minutes": 5 }] })).await;
             // the old laptop is removed; the owner goes on from the new one
             p.host.remove(&old);
@@ -5941,7 +6097,7 @@ done
             let (p, a, root, bin) = rv66("rv66-reuse").await;
             let ndir = tmp("rv66-reuse-n"); let nep = endpoint(&ndir).await;
             let (old, new) = (p.gep.id().to_string(), nep.id().to_string());
-            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: old.clone(), name: "Old laptop".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: new.clone(), name: "New laptop".into(), added_ms: 2, last_ms: 2, role: "owner".into() }]; });
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: old.clone(), name: "Old laptop".into(), added_ms: 1, last_ms: 1, role: "owner".into(), ..Default::default() }, super::auth::Trusted { id: new.clone(), name: "New laptop".into(), added_ms: 2, last_ms: 2, role: "owner".into(), ..Default::default() }]; });
             let id = rv66_save(&a, &root, serde_json::json!({ "id": "", "name": "Triage", "enabled": false, "trigger": { "kind": "manual" }, "steps": [{ "kind": "session", "title": "Triage bot", "reuse": true }, { "kind": "send", "text": "Look at {{item.title}}" }, { "kind": "wait_report", "minutes": 5 }] })).await;
             // a first run from the old laptop makes the session (on its account)
             rv66_act(&a, &root, &id, "run", serde_json::json!({ "item": { "title": "Bug 1" } })).await.unwrap();
@@ -5974,7 +6130,7 @@ done
             let (p, a, root, bin) = rv66("rv66-mem").await;
             let odir = tmp("rv66-mem-o"); let oep = endpoint(&odir).await;
             let (owner, member) = (oep.id().to_string(), p.gep.id().to_string());
-            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into(), ..Default::default() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into(), ..Default::default() }]; });
             // Ann (a member, no key of her own, no company key) saves an automation that names the owner's device
             let saved = a.call(Op::Call { f: "auto_save".into(), args: serde_json::json!({ "root": root, "automation": { "id": "", "name": "Anns", "by_id": owner, "enabled": false, "trigger": { "kind": "manual" }, "steps": [{ "kind": "session", "title": "Anns worker" }, { "kind": "send", "text": "Do what Ann wants" }, { "kind": "wait_report", "minutes": 5 }] } }) }).await;
             let before = rv65_log(&bin, "starts.log").lines().count();
@@ -6151,7 +6307,7 @@ done
         fn hand(root: &str) -> a2::Auto2 { serde_json::from_value(serde_json::json!({ "name": "By hand", "on": true, "root": root, "what": "Fix this card.", "when": { "kind": "hand" } })).unwrap() }
         fn as_member(p: &Pair) -> String {
             let me = p.gep.id().to_string();
-            p.host.update(|c| { c.server = true; c.trusted = vec![super::super::auth::Trusted { id: "owner-device".into(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::super::auth::Trusted { id: me.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::super::auth::Trusted { id: "owner-device".into(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into(), ..Default::default() }, super::super::auth::Trusted { id: me.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into(), ..Default::default() }]; });
             me
         }
 
