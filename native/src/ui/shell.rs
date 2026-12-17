@@ -114,7 +114,13 @@ pub struct Workspace {
     pub copy_ask: Option<(String, String)>,
     /// (0.11.0) the commit dialog's files (None: being read) and Amend
     pub commit_files: Option<Vec<crate::core::files::CommitFile>>, pub commit_amend: bool,
+    /// (0.11.1) Settings' search box (and its subscription)
+    pub set_search: Option<(gpui_kit::Entity<gpui_component::input::InputState>, gpui_kit::Subscription)>,
     pub retheme: bool,
+    /// (0.11.1) the device's appearance is light (the theme "System" follows it)
+    pub sys_light: bool,
+    /// (0.11.1) queued messages being taken back (their text, kept until Claude Code answers)
+    pub taking_back: std::collections::HashMap<String, crate::core::session::Queued>,
     pub last_shift: u64,
     /// a panel edge being dragged: (which, mouse start, size start)
     pub resizing: Option<(&'static str, f32, f32)>,
@@ -164,7 +170,11 @@ impl Workspace {
         use futures::StreamExt;
         let mut saved = store::load();
         crate::ui::kit::set_zoom(saved.settings.ui_zoom);
-        crate::ui::ctheme::apply(&if saved.settings.theme == "light" { Theme::light() } else { Theme::dark() }, cx);
+        if saved.settings.term_font > 0 { crate::ui::chat::cliterm::set_font_size(saved.settings.term_font); }
+        let sys_light = matches!(window.appearance(), gpui_kit::WindowAppearance::Light | gpui_kit::WindowAppearance::VibrantLight);
+        crate::ui::ctheme::apply(&if saved.settings.theme == "light" || (saved.settings.theme == "system" && sys_light) { Theme::light() } else { Theme::dark() }, cx);
+        // (0.11.1) "System": follows the device's light and dark as it changes
+        cx.observe_window_appearance(window, |w: &mut Workspace, window, cx| { let l = matches!(window.appearance(), gpui_kit::WindowAppearance::Light | gpui_kit::WindowAppearance::VibrantLight); if l != w.sys_light { w.sys_light = l; if w.saved.settings.theme == "system" { w.retheme = true; } cx.notify(); } }).detach();
         if let Some(root) = open { add_project(&mut saved, &root); }
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let (term_tx, mut term_rx) = futures::channel::mpsc::unbounded();
@@ -207,7 +217,7 @@ impl Workspace {
             let mut n = 0u64;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await; n += 1;
-                let Ok(snapshot) = w.update(cx, |w, cx| { if n % 20 == 0 { w.auto_tick(cx); } if n % 5 == 0 { w.remote_sessions_tick(cx); } if n % 4 == 0 { w.agents_runs_tick(cx); } if n % 30 == 7 { w.agents2_bg_tick(cx); } if n % 60 == 1 { w.engine_tick(cx); } if n % 3 == 1 { w.vars_tick(cx); } if n % 5 == 2 { w.engine_sessions_tick(cx); } if n % 30 == 0 { w.cs_stop_tick(cx); } if n % 30 == 0 { w.reap_idle(); } if n % 2 == 0 && w.db_refresh_store() { cx.notify(); } if n % 3 == 0 { w.db_sync_saved(cx); } if n % 15 == 0 && matches!(w.center, Center::Database | Center::Web) { w.db_ask_remote_store(false); } if w.center == Center::Docker { w.dk_refresh(false); } if w.chat.dirty { w.chat.dirty = false; Some(crate::ui::chat::logic::slim_saved(&w.saved)) } else { None } }) else { break };
+                let Ok(snapshot) = w.update(cx, |w, cx| { if n % 20 == 0 { w.auto_tick(cx); } if n % 5 == 0 { w.remote_sessions_tick(cx); } if n % 4 == 0 { w.agents_runs_tick(cx); } if n % 30 == 7 { w.agents2_bg_tick(cx); } if n % 60 == 1 { w.engine_tick(cx); } if n % 3 == 1 { w.vars_tick(cx); } if n % 5 == 2 { w.engine_sessions_tick(cx); } if n % 30 == 0 { w.cs_stop_tick(cx); } if n % 15 == 4 && w.terms_snapshot() { w.persist(); } if n % 30 == 0 { w.reap_idle(); } if n % 2 == 0 && w.db_refresh_store() { cx.notify(); } if n % 3 == 0 { w.db_sync_saved(cx); } if n % 15 == 0 && matches!(w.center, Center::Database | Center::Web) { w.db_ask_remote_store(false); } if w.center == Center::Docker { w.dk_refresh(false); } if w.chat.dirty { w.chat.dirty = false; Some(crate::ui::chat::logic::slim_saved(&w.saved)) } else { None } }) else { break };
                 if let Some(s) = snapshot { let f = file.clone(); cx.background_executor().spawn(async move { store::save_to(&f, &s) }).await; }
             }
         }).detach();
@@ -283,7 +293,7 @@ impl Workspace {
         let mut w = Workspace { pkg: Default::default(), dbg: Default::default(), editx: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, cs_stop_ask: None, team_dlg: None, copy_ask: None, commit_files: None, commit_amend: false, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
+            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, cs_stop_ask: None, team_dlg: None, copy_ask: None, commit_files: None, commit_amend: false, set_search: None, retheme: false, taking_back: Default::default(), sys_light, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
         w.search_settings_changed();
         // database connections: this Mac's store
         w.db_refresh_store();
@@ -314,7 +324,9 @@ impl Workspace {
         cx.set_global(WsHandle(cx.weak_entity()));
         // ⌘Q / Quit Tern: write the sessions and layout before the process ends
         cx.on_app_quit(|w: &mut Workspace, cx| { crate::core::update::cancel(); crate::ui::viewer::close_quick_look(); // never leave a download or a Quick Look window behind
- if w.saved.settings.auto_save { w.flush_saves(cx); } w.db_sync_saved(cx); store::save(&crate::ui::chat::logic::slim_saved(&w.saved)); async {} }).detach();
+ if w.saved.settings.auto_save { w.flush_saves(cx); } w.db_sync_saved(cx); w.terms_snapshot(); store::save(&crate::ui::chat::logic::slim_saved(&w.saved)); async {} }).detach();
+        // (0.11.1) the shell tabs kept last time
+        w.restore_terms(cx);
         w
     }
     /// After a mouse-up: if text is selected in the editor or a terminal, offer Ask Claude next to it.
@@ -528,7 +540,9 @@ impl Workspace {
         }
         self.persist(); cx.notify();
     }
-    pub fn theme(&self) -> Theme { if self.saved.settings.theme == "light" { Theme::light() } else { Theme::dark() } }
+    pub fn theme(&self) -> Theme { if self.light() { Theme::light() } else { Theme::dark() } }
+    /// (0.11.1) Light now: chosen, or "System" while the device's appearance is light.
+    pub fn light(&self) -> bool { self.saved.settings.theme == "light" || (self.saved.settings.theme == "system" && self.sys_light) }
     pub fn project(&self) -> Option<&Project> { let id = self.saved.active_id.as_ref()?; self.saved.projects.iter().find(|p| &p.id == id) }
     pub fn persist(&mut self) { self.chat.dirty = true; }
     /// The red X: quit Tern, after asking (what is still going on is said: Claude working, database changes not committed).
@@ -971,7 +985,7 @@ impl Render for Workspace {
         if self.reload_pending { self.reload_pending = false; self.editors.reload_clean(window, cx);
             // files of another Mac: asked for again (shown when they come, unless edited here)
             for p in self.editors.docs.keys().filter(|p| crate::core::remote::is_remote(p)).cloned().collect::<Vec<_>>() { if !self.editors.is_dirty(&p, cx) { crate::core::remote::read_async(&p); } } }
-        crate::ui::chat::rows::DARK.with(|d| d.set(self.saved.settings.theme != "light")); crate::ui::chat::rows::md_new_frame();
+        crate::ui::chat::rows::DARK.with(|d| d.set(!self.light())); crate::ui::chat::rows::md_new_frame();
         if self.saved.layout.claude_open != self.show_claude { self.saved.layout.claude_open = self.show_claude; self.persist(); }
         if self.retheme { self.retheme = false; crate::ui::kit::set_zoom(self.saved.settings.ui_zoom); crate::ui::ctheme::apply(&self.theme(), cx); for u in self.panes_ui.values_mut() { u.ui_ver += 1; } }
         if let Some(f) = self.focus_later.take() { f.update(cx, |s, cx| s.focus(window, cx)); }

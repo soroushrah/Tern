@@ -39,6 +39,8 @@ pub struct Overlay { pub kind: String, pub input: Option<Entity<InputState>>, pu
 
 impl Workspace {
     pub fn open_overlay(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // (0.11.1) Settings opens on what was asked for, never on a search left from before
+        if kind == "settings" { if let Some((i, _)) = self.set_search.as_ref() { let i = i.clone(); i.update(cx, |s, cx| s.set_value("", window, cx)); } }
         let Some(root) = self.project().map(|p| p.root.clone()).or_else(|| (kind == "settings" || kind == "switcher" || kind == "remote" || kind == "dbconn" || kind == "dkserver" || kind == "webbm").then(String::new)) else { return };
         let (kind, tab) = match kind { "classes" | "files" | "symbols" | "text" | "actions" | "recent" => ("search", kind), k => (k, "all") };
         // (what had the keyboard: Find Action's Edit commands go there)
@@ -213,6 +215,14 @@ impl Workspace {
     fn settings_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let st = self.saved.settings.clone();
         let sec = self.overlay.as_ref().map(|o| o.tab.clone()).filter(|t| SETTINGS_TABS.iter().any(|x| x.0 == t)).unwrap_or("general".into());
+        // (0.11.1) the search box (made once; typing redraws), and what it finds
+        if self.set_search.is_none() { let i = cx.new(|cx| InputState::new(window, cx).placeholder("Search")); let sub = cx.subscribe(&i, |_: &mut Workspace, _, ev: &InputEvent, cx| { if let InputEvent::Change = ev { cx.notify(); } }); self.set_search = Some((i, sub)); }
+        let search = self.set_search.as_ref().map(|x| x.0.clone()).unwrap();
+        let query = search.read(cx).value().to_string();
+        let searching = !query.trim().is_empty();
+        let found = if searching { crate::core::manual::settings_find(&crate::core::manual::settings_index(&SETTINGS_TABS), &query) } else { vec![] };
+        // while searching no section shows (only what was found)
+        let sec = if searching { String::new() } else { sec };
         let jdk = self.setting_input("jdk", "auto-detected", st.java_home.clone(), |w, v| w.saved.settings.java_home = v, window, cx);
         let sdk = self.setting_input("sdk", "auto-detected", st.android_home.clone(), |w, v| w.saved.settings.android_home = v, window, cx);
         // (0.8.5) Settings → Runtimes: the project's runtimes (ui/pkgui.rs), then what all projects of this Mac use
@@ -249,16 +259,27 @@ impl Workspace {
             .child(div().h(px(52.)).flex().items_center().px(px(20.)).border_b_1().border_color(t.bd).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child("Settings")).child(kbd(t, "esc")))
             .child(div().flex_1().min_h_0().flex()
                 // the categories: one is shown at a time
-                .child(div().w(px(176.)).flex_none().border_r_1().border_color(t.bd).p(px(8.)).flex().flex_col().gap(px(2.)).children(SETTINGS_GROUPS.iter().flat_map(|(group, ids)| {
+                .child(div().w(px(176.)).flex_none().border_r_1().border_color(t.bd).p(px(8.)).flex().flex_col().gap(px(2.))
+                    // (0.11.1) a search of every option, as macOS System Settings has
+                    .child(div().relative().child(probe("set-search")).pb(px(6.)).child(Input::new(&search).small()))
+                    .children(SETTINGS_GROUPS.iter().flat_map(|(group, ids)| {
                     let head = (!group.is_empty()).then(|| div().mt(px(10.)).px(px(10.)).pb(px(2.)).text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(group.to_uppercase()).into_any_element());
                     head.into_iter().chain(ids.iter().filter_map(|id| SETTINGS_TABS.iter().find(|x| x.0 == *id)).map(|(id, title)| { let on = sec == *id; let id2 = id.to_string();
                     div().id(SharedString::from(format!("set-tab-{id}"))).relative().child(probe(format!("set-tab-{id}"))).cursor_pointer().h(px(30.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(13.5))
                         .when(on, |d| d.bg(t.sel).text_color(t.tx).font_weight(FontWeight::MEDIUM)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
-                        .child(title.to_string()).on_click(cx.listener(move |w, _, _, cx| { if id2 == "keymap" { w.keys.sc_found = None; } if let Some(o) = w.overlay.as_mut() { o.tab = id2.clone(); } cx.notify(); })).into_any_element() })).collect::<Vec<_>>() })))
+                        .child(title.to_string()).on_click(cx.listener(move |w, _, window, cx| { if id2 == "keymap" { w.keys.sc_found = None; } if let Some(o) = w.overlay.as_mut() { o.tab = id2.clone(); } if let Some((i, _)) = w.set_search.as_ref() { let i = i.clone(); i.update(cx, |s, cx| s.set_value("", window, cx)); } cx.notify(); })).into_any_element() })).collect::<Vec<_>>() })))
             .child(div().id("set-body").relative().child(probe("set-body")).flex_1().min_w_0().min_h_0().overflow_y_scroll().overflow_x_hidden().px(px(24.)).pb(px(22.)).pt(px(14.)).flex().flex_col()
+                // (0.11.1) a search typed: the options found, each opening its section (the sections are not shown meanwhile)
+                .when(searching, |d| d.child(div().relative().child(probe("set-found")).flex().flex_col().gap(px(2.))
+                    .child(div().mb(px(6.)).text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(if found.is_empty() { format!("Nothing for \"{}\"", query.trim()) } else { format!("{} found", found.len()) }))
+                    .children(found.iter().enumerate().map(|(i, (label, sid, words))| { let (sid2, title) = (sid.clone(), SETTINGS_TABS.iter().find(|x| x.0 == sid).map(|x| x.1).unwrap_or(""));
+                        div().id(SharedString::from(format!("set-hit-{i}"))).relative().child(probe(format!("set-hit-{i}"))).cursor_pointer().px(px(10.)).py(px(7.)).rounded(px(8.)).hover(|s| s.bg(t.hover)).flex().flex_col().gap(px(2.))
+                            .child(div().flex().gap(px(8.)).child(div().text_size(px(13.5)).text_color(t.tx).child(label.clone())).child(div().text_size(px(12.)).text_color(t.fa).child(title.to_string())))
+                            .when(!words.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(words.clone())))
+                            .on_click(cx.listener(move |w, _, window, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = sid2.clone(); } if let Some((i, _)) = w.set_search.as_ref() { let i = i.clone(); i.update(cx, |s, cx| s.set_value("", window, cx)); } cx.notify(); })) }))))
                 .child(div().mb(px(4.)).text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(SETTINGS_TABS.iter().find(|x| x.0 == sec).map(|x| x.1).unwrap_or("")))
                 .when_some(snips, |d, x| d.child(x))
-                .when(sec == "general", |d| d.child(row("Theme", "", seg!("theme", [("dark".to_string(), "Dark"), ("light".to_string(), "Light")], st.theme.clone(), |w: &mut Workspace, v: String| { w.saved.settings.theme = v; let th = w.theme(); let _ = th; w.retheme = true; }).into_any_element())))
+                .when(sec == "general", |d| d.child(row("Theme", "", seg!("theme", [("system".to_string(), "System"), ("dark".to_string(), "Dark"), ("light".to_string(), "Light")], st.theme.clone(), |w: &mut Workspace, v: String| { w.saved.settings.theme = v; let th = w.theme(); let _ = th; w.retheme = true; }).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Auto-save", "Saves as you type", seg!("autosave", onoff, st.auto_save, |w: &mut Workspace, v: bool| w.saved.settings.auto_save = v).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Copy on select", "Claude chat & terminal, like the Claude Code CLI", seg!("cos", onoff, st.copy_on_select, |w: &mut Workspace, v: bool| w.saved.settings.copy_on_select = v).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Editor font size", "", seg!("fs", [(12.0f32, "12"), (13., "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.font_size, |w: &mut Workspace, v: f32| w.saved.settings.font_size = v).into_any_element())))
@@ -278,6 +299,7 @@ impl Workspace {
                 .when(sec == "runtimes", |d| d.child(row("Parallel builds", "Android and iOS together. Auto: 16 GB or more", seg!("pbuild", [("auto".to_string(), "Auto"), ("on".to_string(), "On"), ("off".to_string(), "Off")], st.parallel_builds.clone(), |w: &mut Workspace, v: String| w.saved.settings.parallel_builds = v).into_any_element())))
                 .when(sec == "runtimes", |d| d.child(row("JDK path", "Empty: found by itself", div().w(px(300.)).max_w_full().child(Input::new(&jdk).small()).into_any_element())))
                 .when(sec == "runtimes", |d| d.child(row("Android SDK path", "Empty: found by itself", div().w(px(300.)).max_w_full().child(Input::new(&sdk).small()).into_any_element())))
+                .when(sec == "general", |d| d.child(row("Terminal font size", "", seg!("termfont", [(11u32, "11"), (12, "12"), (13, "13"), (14, "14"), (15, "15"), (16, "16"), (18, "18")], if st.term_font == 0 { 13 } else { st.term_font }, |w: &mut Workspace, v: u32| { w.saved.settings.term_font = v; crate::ui::chat::cliterm::set_font_size(v); w.retheme = true; }).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Interface size", "scales the whole IDE", seg!("zoom", [(0.95f32, "Small"), (1.1, "Comfortable"), (1.25, "Large"), (1.4, "Extra large")], st.ui_zoom, |w: &mut Workspace, v: f32| { w.saved.settings.ui_zoom = v; w.retheme = true; }).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Chat text size", "", seg!("cs", [(13.0f32, "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.chat_size, |w: &mut Workspace, v: f32| { w.saved.settings.chat_size = v; for u in w.panes_ui.values_mut() { u.ui_ver += 1; } }).into_any_element())))
                 .when(sec == "updates", |d| d.child(row(&format!("Tern {}", crate::core::update::current()), "New versions are checked at launch and every 4 hours; a card offers them, and Tern waits for Claude before restarting",
@@ -357,6 +379,23 @@ impl Workspace {
         if !m.is_empty() { self.flash(&format!("Needs {} — see the hint below", m.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join(", ")), cx); return }
         self.overlay = None; self.run_task(t, None, cx);
     }
+    /// (0.11.1) Add Task…: the project's .vscode/tasks.json, made from a template when there is none (a file there is
+    /// never written over), opened in the editor.
+    pub fn run_add_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let path = format!("{}/.vscode/tasks.json", root.trim_end_matches('/'));
+        self.overlay = None;
+        if crate::core::remote::is_remote(&root) {
+            let (r2, p2) = (root.clone(), path.clone());
+            let host = crate::core::remote::split(&path).map(|x| x.1.to_string()).unwrap_or_default();
+            let missing = crate::core::remote::call(&r2, "text_get", serde_json::json!({ "path": host })).map(|v| v.is_null()).unwrap_or(false);
+            if missing { let _ = crate::core::fsx::write_file(&p2, crate::core::tasks::TASKS_TEMPLATE); }
+        } else if !std::path::Path::new(&path).exists() {
+            if let Err(e) = crate::core::fsx::write_file(&path, crate::core::tasks::TASKS_TEMPLATE) { self.flash(&e, cx); return }
+        }
+        self.open_file(&path, window, cx);
+        cx.notify();
+    }
     fn run_picker_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(p) = self.project().cloned() else { return div().into_any_element() };
         let o = self.overlay.as_ref().unwrap(); let (sel, inp) = (o.sel, o.input.clone().unwrap());
@@ -393,7 +432,10 @@ impl Workspace {
                 .child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows)))
             .when(!miss.is_empty(), |d| d.child(div().px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(13.)).text_color(t.amber).children(miss.iter().map(|(n, f)| div().child(format!("{n} not found. {f}"))))))
             .child(div().flex().items_center().gap(px(16.)).px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
-                .child(div().flex().gap(px(4.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(4.)).child(kbd(t, "⏎")).child("run")).child(div().flex_1())
+                .child(div().flex().gap(px(4.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(4.)).child(kbd(t, "⏎")).child("run"))
+                // (0.11.1) the project's own tasks: .vscode/tasks.json (made from a template when there is none), opened
+                .child(div().id("run-add-task").relative().child(probe("run-add-task")).cursor_pointer().text_color(t.blue).child("Add Task…").on_click(cx.listener(|w, _, window, cx| w.run_add_task(window, cx))))
+                .child(div().flex_1())
                 .when(data.as_ref().is_some_and(|d| d.0.capacitor.is_some()) && !scripts.is_empty(), |d| d.child("Web build script").children(scripts.iter().map(|sname| { let on = web.as_deref() == Some(sname.as_str()); let n2 = sname.clone();
                     div().id(SharedString::from(format!("wb-{sname}"))).px(px(8.)).h(px(22.)).flex().items_center().rounded(px(6.)).when(on, |d| d.bg(t.chip).text_color(t.tx)).child(sname.clone()).on_click(cx.listener(move |w, _, _, cx| { if let Some(p) = w.project_mut() { p.web_build = Some(n2.clone()); } w.persist(); cx.notify(); })) }))))
             .into_any_element()

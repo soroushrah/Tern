@@ -190,6 +190,24 @@ impl Workspace {
     /// Nothing to show in the middle: no tab of this project, or the tabs hidden.
     pub fn db_mid_empty(&self) -> bool { self.db.hide_tabs || self.db_visible().is_empty() }
     pub fn open_db(&mut self, cx: &mut Context<Self>) { self.center = crate::ui::shell::Center::Database; cx.notify(); }
+    /// (0.11.1) Connections the project names elsewhere that are not here yet (local projects; read when asked, cheap).
+    fn db_found_list(&self) -> Vec<(String, DbConn)> {
+        let Some(p) = self.project().filter(|p| !crate::core::remote::is_remote(&p.root)) else { return vec![] };
+        let have = self.db_conns();
+        crate::core::db::found::found_cached(&p.root).into_iter().filter(|(_, c)| !have.iter().any(|h| h.host == c.host && h.port == c.port && h.database == c.database && h.user == c.user)).collect()
+    }
+    fn db_found_new(&self) -> Option<usize> { let n = self.db_found_list().len(); (n > 0).then_some(n) }
+    /// Bring them in, in this project (each with its source in the name's place it came from); their passwords are typed
+    /// once, in each one's ⋯ (Keychain).
+    pub fn db_import(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let list = self.db_found_list();
+        let n = list.len();
+        for (_, c) in list { self.db_store_edit(false, serde_json::json!({"op": "put", "conn": c, "folder": root.clone()})); }
+        self.persist();
+        self.flash(&format!("Imported {n} connection{}: type each one's password once (⋯)", if n == 1 { "" } else { "s" }), cx);
+        cx.notify();
+    }
 
     pub fn db_toggle_conn_pub(&mut self, id: &str, cx: &mut Context<Self>) { self.db_toggle_conn(id, cx) }
     fn db_toggle_conn(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -523,6 +541,8 @@ impl Workspace {
             let (t1, t2, t3, t4) = (tab.clone(), tab.clone(), tab.clone(), tab.clone());
             v.push(popup_at(gpui_kit::point((at.x - px(12.)).max(px(8.)), at.y + px(14.)), pop(at).w(px(220.))
                 .child(it("dbm-cell", "Copy value").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t1, "cell", r, c, cx))))
+                // (0.11.1) a table's cell set to NULL (as DBeaver, DataGrip and TablePlus have it): an edit waiting for Submit
+                .when(self.db.tabs.iter().any(|x| x.id == tab && matches!(x.kind, TabKind::Table { .. })), |d| { let t5 = tab.clone(); d.child(it("dbm-null", "Set to NULL").on_click(cx.listener(move |w, _, _, cx| { if let Some(t) = w.db.tabs.iter_mut().find(|t| t.id == t5) { t.edits.insert((r, c), None); t.editing = None; } w.db.menu = None; cx.notify(); }))) })
                 .child(it("dbm-row", "Copy row").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t2, "row", r, c, cx))))
                 .child(it("dbm-csv", "Copy all rows as CSV").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t3, "csv", r, c, cx))))
                 // (0.9.1) the downloads folder of Settings → Files (or asked where, when it says so)
@@ -656,8 +676,18 @@ impl Workspace {
                 .when(!conns.is_empty(), |d| d.child(div().id("db-new-sql").relative().child(probe("db-new-sql")).flex_none().cursor_pointer().h(px(26.)).px(px(9.)).flex().items_center().gap(px(4.)).rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(icon("term", 12., t.on_clay)).child("SQL")
                     .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("New SQL console").build(window, cx))
                     .on_click(cx.listener(|w, _, window, cx| w.db_new_console(window, cx)))))
+                // (0.11.1) connections the project names elsewhere (.env, DataGrip, DBeaver), brought in at once
+                .when_some(self.db_found_new(), |d, n| d.child(div().id("db-import").relative().child(probe("db-import")).flex_none().cursor_pointer().h(px(26.)).px(px(9.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).hover(|s| s.bg(t.hover)).child(format!("Import ({n})"))
+                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("From .env, DataGrip or DBeaver (passwords are typed once here)").build(window, cx))
+                    .on_click(cx.listener(|w, _, _, cx| w.db_import(cx)))))
                 .child(div().id("db-add").relative().child(probe("db-add")).flex_none().cursor_pointer().h(px(26.)).px(px(9.)).flex().items_center().gap(px(4.)).rounded(px(7.)).bg(t.chip).text_size(px(12.5)).hover(|s| s.bg(t.hover)).child(icon("plus", 12., t.mu)).child("Add")
                     .on_click(cx.listener(|w, _, window, cx| w.db_open_dialog(None, window, cx)))))
+            // (0.11.1) a project folder that moved: the connections kept for its old path (gone, same name) are offered,
+            // never moved by themselves (another project of that name, or a disk not mounted now, must not take them)
+            .when_some(self.project().filter(|p| !crate::core::remote::is_remote(&p.root)).and_then(|p| self.db.store.moved_from(&p.root).map(|o| (o, p.root.clone()))), |d, (old, root)| d.child(div().relative().child(probe("db-moved")).mx(px(8.)).my(px(6.)).p(px(8.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.)).text_size(px(12.5))
+                .child(div().text_color(t.mu).child(format!("Connections kept for {old} (that folder is gone)")))
+                .child(div().flex().child(div().id("db-moved-yes").relative().child(probe("db-moved-yes")).cursor_pointer().h(px(24.)).px(px(9.)).flex().items_center().rounded(px(6.)).bg(t.chip).hover(|s| s.bg(t.hover)).child("Bring them here")
+                    .on_click(cx.listener(move |w, _, _, cx| { let (o2, r2) = (old.clone(), root.clone()); let _ = crate::core::db::store::update_at(&w.db.store_path, |st| st.rekey(&o2, &r2)); w.db_refresh_store(); w.flash("Its connections, consoles and bookmarks are here now", cx); cx.notify(); }))))))
             .when_some(self.db.search.clone(), |d, s| d.child(div().px(px(10.)).py(px(8.)).border_b_1().border_color(t.bd).child(Input::new(&s).small())))
             .child(div().id("db-list").flex_1().min_h_0().overflow_y_scroll().p(px(6.)).child(list))
             .children({ let saved = self.db_saved_queries(); (!saved.is_empty()).then(|| div().flex_none().max_h(px(220.)).flex().flex_col().border_t_1().border_color(t.bd)
@@ -1008,6 +1038,28 @@ impl Workspace {
         n.update(cx, |s, cx| s.set_value("Hook test", window, cx)); h.update(cx, |s, cx| s.set_value("127.0.0.1", window, cx)); p.update(cx, |s, cx| s.set_value("33099", window, cx)); pw.update(cx, |s, cx| s.set_value("tern-test-pw", window, cx)); db.update(cx, |s, cx| s.set_value("shop", window, cx));
         self.db_dlg_save(cx);
     }
+    /// (0.11.1) Where a connection is kept, in words: on which machine, for which project or every project.
+    #[cfg(test)] pub fn db_kept_words_pub(&self, global: bool, from_here: bool) -> String { self.db_kept_words(global, from_here) }
+    fn db_kept_words(&self, global: bool, from_here: bool) -> String {
+        let Some(p) = self.project() else { return String::new() };
+        let remote = crate::core::remote::is_remote(&p.root);
+        let mine = global && from_here;
+        let machine = if remote && !mine { self.machine_name(&p.root) } else { "this device".to_string() };
+        format!("Kept on {machine} · {}", if global { "every project".to_string() } else { format!("project {}", p.name) })
+    }
+    /// (0.11.1) A copy of a connection kept on another machine, kept on this device for every project here (its
+    /// password is not copied: it is typed again here, it stays in that machine's Keychain).
+    fn db_dlg_copy_here(&mut self, cx: &mut Context<Self>) {
+        let Some(mut cfg) = self.db_dlg_conn(cx) else { return };
+        cfg.id = format!("db{}", crate::core::store::uid());
+        cfg.global = true; cfg.from_here = true;
+        if !cfg.name.ends_with(" (copy)") { cfg.name = format!("{} (copy)", cfg.name); }
+        let name = cfg.name.clone();
+        self.db_store_edit(false, serde_json::json!({"op": "put", "conn": cfg, "folder": Value::Null}));
+        self.db.dlg = None; self.overlay = None; self.persist();
+        self.flash(&format!("Copied to this device as \"{name}\" (every project here): type its password once in it"), cx);
+        cx.notify();
+    }
     fn db_dlg_save(&mut self, cx: &mut Context<Self>) {
         let Some(cfg) = self.db_dlg_conn(cx) else { return };
         if cfg.host.is_empty() { self.flash("A host is needed", cx); return }
@@ -1076,6 +1128,14 @@ impl Workspace {
         div().w(fit_w(640.)).max_h(crate::ui::overlays::ov_max(680.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().h(px(50.)).flex_none().flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("database", 16., t.blue)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(if editing { "Edit connection" } else { "Add a database connection" })).child(kbd(t, "esc")))
             .child(div().id("dbdlg-body").flex_1().min_h_0().overflow_y_scroll().px(px(18.)).py(px(10.)).flex().flex_col()
+                // (0.11.1) where it opens, first (it decides how it can reach the database below); a choice, not a switch
+                .when(remote_project, |d| d.child(line("Opens on", { let pick = |id: &str, label: String, on: bool| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).cursor_pointer().h(px(26.)).px(px(10.)).flex().items_center().rounded(px(7.)).text_size(px(12.5)).when(on, |d| d.bg(t.clay).text_color(t.on_clay)).when(!on, |d| d.bg(t.chip).hover(|s| s.bg(t.hover)));
+                    div().flex().flex_wrap().gap(px(6.))
+                        .child(pick("dbopen-there", there.clone(), !from_here).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.from_here = false; d.via.clear(); } cx.notify(); })))
+                        .child(pick("dbopen-here", "This device".into(), from_here).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.from_here = true; } cx.notify(); })))
+                        .into_any_element() })))
+                // (0.11.1) where it is kept
+                .child(div().relative().child(probe("dbdlg-kept")).pl(px(140.)).pb(px(6.)).text_size(px(12.)).text_color(t.fa).child(self.db_kept_words(global, from_here)))
                 .child(line("Database", seg!("dbe", [(Engine::Mariadb, "MariaDB", true), (Engine::Mysql, "MySQL", true), (Engine::Postgres, "PostgreSQL", true), (Engine::Oracle, "Oracle", true)], engine, |d: &mut ConnDlg, v| d.engine = v)))
                 .when(engine == Engine::Oracle, |d| d.child(div().pl(px(140.)).pb(px(4.)).text_size(px(12.)).text_color(t.fa).child(if remote_project && !from_here { format!("Oracle uses Oracle's free Instant Client: the first connection downloads it on {there} (49 MB from oracle.com, checked to be signed by Oracle).") } else if crate::core::db::ora::client_installed() { "Oracle's Instant Client is ready here.".to_string() } else { format!("Oracle uses Oracle's free Instant Client: the first connection downloads it (49 MB from oracle.com, checked to be signed by Oracle) into {}.", crate::core::db::ora::client_dir().display()) })))
                 .child(line("Name", Input::new(&name).small().into_any_element()))
@@ -1127,10 +1187,12 @@ impl Workspace {
                         .child(div().pt(px(2.)).text_size(px(12.)).text_color(t.fa).child(if matches!(env, Env::Staging | Env::Prod) || commit == Some(false) { "Ask: Claude Code asks you each time. Auto: no question. Here Claude's changes still wait for your Commit." } else { "Ask: Claude Code asks you each time. Auto: no question, the change is saved at once." })) })
                 .child(div().mt(px(8.)).flex().flex_wrap().gap(px(16.)).py(px(4.))
                     .child(div().flex().items_center().gap(px(8.)).child(sw("dbglobal", global).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.global = !d.global; } cx.notify(); }))).child(div().text_size(px(13.)).child("Show in every project")))
-                    .when(remote_project, |d| d.child(div().flex().items_center().gap(px(8.)).child(sw("dbhere", from_here).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.from_here = !d.from_here; } cx.notify(); }))).child(div().text_size(px(13.)).child(if from_here { "Connect from: this device".to_string() } else { format!("Connect from: {there}") }))))))
+                    ))
             .child(div().flex_none().flex().flex_wrap().items_center().gap(px(8.)).px(px(16.)).py(px(10.)).border_t_1().border_color(t.bd)
                 .child(div().relative().child(probe("dbdlg-test-result")).flex_1().min_w(px(160.)).text_size(px(12.5)).text_color(match &test { Some(Ok(_)) => t.green, Some(Err(_)) => t.red, None => t.fa }).child(if testing { "Testing…".to_string() } else { match &test { Some(Ok(s)) => s.clone(), Some(Err(e)) => e.clone(), None => String::new() } }))
                 .when(editing, |d| d.child(div().id("dbdlg-delete").relative().child(probe("dbdlg-delete")).child(ghost(t).text_color(t.red).child("Remove")).on_click(cx.listener(|w, _, _, cx| w.db_dlg_delete(cx)))))
+                // (0.11.1) a connection kept on another machine: a copy kept on this device (its password is typed again here)
+                .when(editing && remote_project && !(global && from_here), |d| d.child(div().id("dbdlg-copy").relative().child(probe("dbdlg-copy")).child(ghost(t).child("Copy to this device")).on_click(cx.listener(|w, _, _, cx| w.db_dlg_copy_here(cx)))))
                 .child(div().id("dbdlg-test").relative().child(probe("dbdlg-test")).child(ghost(t).child("Test")).on_click(cx.listener(|w, _, _, cx| w.db_dlg_test(cx))))
                 .child(div().id("dbdlg-save").relative().child(probe("dbdlg-save")).child(primary(t).child("Save")).on_click(cx.listener(|w, _, _, cx| w.db_dlg_save(cx)))))
             .into_any_element()

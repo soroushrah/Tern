@@ -67,6 +67,27 @@ impl Workspace {
         });
         Ok(Pty { writer, master: Some(pair.master), child: Some(child), remote: None })
     }
+    /// (0.11.1) The shell tabs of projects on this device as they are now (kept with the projects: opened again at the
+    /// next start, in their folder, with their name). Commands and tasks are not run again; projects on other machines
+    /// keep their terminals there.
+    pub fn terms_snapshot(&mut self) -> bool {
+        let local: std::collections::HashSet<String> = self.saved.projects.iter().filter(|p| !crate::core::remote::is_remote(&p.root)).map(|p| p.id.clone()).collect();
+        // their screens are not kept: a token or a password shown there would land in Tern's files (only the Keychain
+        // holds secrets)
+        let v: Vec<crate::core::store::SavedTerm> = self.terms.iter().filter(|t| t.cmd.is_none() && local.contains(&t.proj)).map(|t| crate::core::store::SavedTerm { proj: t.proj.clone(), title: t.title.clone(), cwd: t.cwd.clone(), text: String::new() }).collect();
+        if v == self.saved.terms { return false }
+        self.saved.terms = v; true
+    }
+    /// (0.11.1) At start: the shell tabs kept last time, each a new shell in its folder, with its last screen above it.
+    pub fn restore_terms(&mut self, cx: &mut Context<Self>) {
+        for s in self.saved.terms.clone() {
+            if !self.saved.projects.iter().any(|p| p.id == s.proj && !crate::core::remote::is_remote(&p.root)) || !std::path::Path::new(&s.cwd).is_dir() { continue }
+            let id = format!("t{}", crate::core::store::uid());
+            let mut surf = TermSurface::new(cx);
+            if !s.text.trim().is_empty() { surf.parser.process(format!("{}\r\n\x1b[2m── restored ──\x1b[0m\r\n", s.text.replace('\n', "\r\n")).as_bytes()); }
+            self.terms.push(TermTab { id, proj: s.proj.clone(), title: s.title.clone(), cmd: None, cwd: s.cwd.clone(), surf, pty: None, run: None, heavy: false, after: None, env: vec![], url: None });
+        }
+    }
     pub fn open_term(&mut self, cx: &mut Context<Self>) {
         let Some((root, proj)) = self.project().map(|p| (p.root.clone(), p.id.clone())) else { return };
         let n = self.terms.iter().filter(|t| t.cmd.is_none() && t.proj == proj).count() + 1;

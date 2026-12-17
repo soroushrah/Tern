@@ -24,7 +24,7 @@ pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     ("GotoPreviousError", "Previous Error", &["shift+f2"]), ("ActivateProjectToolWindow", "Toggle Project Panel", &["meta+1"]), ("ActivateTerminalToolWindow", "Toggle Terminal", &["alt+f12"]),
     ("Tern.SendToClaude", "Send Selection to Claude", &["meta+alt+k"]), ("Tern.AgentMode", "Agent Mode: hide the file tree, give Claude the room", &["meta+alt+a"]),
     ("Tern.NewWorktreeSession", "New Claude Session in a Git Worktree", &["meta+alt+w"]), ("Tern.Run", "Run Tasks (scripts, Capacitor, builds)…", &["ctrl+r"]),
-    ("Tern.ToggleClaude", "Toggle Claude Panel", &["meta+`", "meta+2"]), ("Tern.Agents", "Show Agents", &["meta+3"]), ("Tern.Inbox", "Agents Inbox", &["meta+alt+i"]), ("Synchronize", "Reload All from Disk", &["meta+alt+y"]), ("Tern.NewSession", "New Claude Session", &["meta+alt+n"]), ("Tern.SwitchProject", "Switch Project", &["meta+alt+p"]), ("Tern.ProjectSettings", "Project Settings… (where it runs, its Claude account, network, databases)", &["meta+;"]), ("Tern.ProjectNetwork", "Project Network… (this project's network)", &[]), ("Tern.ProjectAccount", "Project Claude Account… (this project's Claude account)", &[]), ("SelectOpenedFileInProjectView", "Select Opened File (in the file tree)", &[]), ("Tern.NextProject", "Next Project", &["ctrl+meta+right"]), ("Tern.PreviousProject", "Previous Project", &["ctrl+meta+left"]),
+    ("Tern.ToggleClaude", "Toggle Claude Panel", &["meta+`", "meta+2"]), ("Tern.Agents", "Show Agents", &["meta+3"]), ("Tern.Inbox", "Agents Inbox", &["meta+alt+i"]), ("Synchronize", "Reload All from Disk", &["meta+alt+y"]), ("Tern.NewSession", "New Claude Session", &["meta+alt+n"]), ("Tern.NewFile", "New File…", &["meta+n"]), ("Tern.Minimize", "Minimize", &[]), ("Tern.ZoomIn", "Zoom In", &[]), ("Tern.ZoomOut", "Zoom Out", &[]), ("Tern.ZoomReset", "Actual Size", &[]), ("Tern.SwitchProject", "Switch Project", &["meta+alt+p"]), ("Tern.ProjectSettings", "Project Settings… (where it runs, its Claude account, network, databases)", &["meta+;"]), ("Tern.ProjectNetwork", "Project Network… (this project's network)", &[]), ("Tern.ProjectAccount", "Project Claude Account… (this project's Claude account)", &[]), ("SelectOpenedFileInProjectView", "Select Opened File (in the file tree)", &[]), ("Tern.NextProject", "Next Project", &["ctrl+meta+right"]), ("Tern.PreviousProject", "Previous Project", &["ctrl+meta+left"]),
     ("Tern.ReviewChanges", "Review Changes", &["meta+alt+d"]), ("Tern.OpenFolder", "Open Folder…", &[]), ("ShowSettings", "Settings", &["meta+,"]), ("Tern.Keymap", "Keyboard Shortcuts", &[]), ("Tern.ToggleTheme", "Toggle Light/Dark Theme", &[]),
     // the Edit menu's commands, also in Find Action (a tap: no menu bar or keys needed); their keys are the menu's
     ("CloseAllEditorsButActive", "Close Other Tabs", &[]),
@@ -92,6 +92,7 @@ const CLASSIC: &[(&str, &[&str])] = &[("FindInPath", &["meta+shift+f", "ctrl+shi
 pub const NEW_INSTALL_PRESET: &str = "vscode";
 
 const VSCODE: &[(&str, &[&str])] = &[
+    ("Tern.ZoomIn", &["meta+="]), ("Tern.ZoomOut", &["meta+-"]), ("Tern.ZoomReset", &["meta+0"]),
     ("GotoFile", &["meta+p"]), ("GotoAction", &["meta+shift+p"]), ("GotoClass", &[]), ("GotoSymbol", &["meta+t"]), ("FileStructurePopup", &["meta+shift+o", "ctrl+alt+f"]), ("ShowIntentionActions", &["meta+."]), ("ActivateProblemsViewToolWindow", &["meta+shift+m"]), ("Tern.OpenFolder", &["meta+o"]),
     ("RecentFiles", &[]), ("ReplaceInPath", &["meta+shift+h"]), ("Replace", &["meta+alt+f"]), ("GotoLine", &["ctrl+g"]),
     ("EditorDuplicate", &["alt+shift+down"]), ("EditorDeleteLine", &["meta+shift+k"]), ("EditorSelectWord", &["ctrl+meta+shift+right"]), ("EditorUnSelectWord", &["ctrl+meta+shift+left"]),
@@ -144,6 +145,7 @@ const SUBLIME: &[(&str, &[&str])] = &[
     ("OptimizeImports", &[]), ("QuickImplementations", &[]), ("EditorToggleCase", &[]), ("Tern.Transpose", &["ctrl+t"]), ("HideAllWindows", &[]), ("ToggleBookmark", &[]), ("ShowBookmarks", &[]),
 ];
 const ZED: &[(&str, &[&str])] = &[
+    ("Tern.ZoomIn", &["meta+="]), ("Tern.ZoomOut", &["meta+-"]), ("Tern.ZoomReset", &["meta+0"]),
     ("GotoFile", &["meta+p"]), ("GotoAction", &["meta+shift+p"]), ("GotoClass", &[]), ("GotoSymbol", &["meta+t"]), ("FileStructurePopup", &["meta+shift+o", "ctrl+alt+f"]), ("ShowIntentionActions", &["meta+."]), ("ActivateProblemsViewToolWindow", &["meta+shift+m"]), ("Tern.OpenFolder", &["meta+o"]),
     ("RecentFiles", &[]), ("ReplaceInPath", &["meta+shift+h"]), ("Replace", &["meta+alt+f"]), ("GotoLine", &["ctrl+g"]),
     ("EditorDuplicate", &["alt+shift+down"]), ("EditorDeleteLine", &["meta+shift+k"]), ("EditorSelectWord", &["ctrl+shift+right"]), ("EditorUnSelectWord", &["ctrl+shift+left"]),

@@ -103,6 +103,8 @@ pub struct Settings {
     #[serde(rename = "chatFont", default = "sans")] pub chat_font: String, #[serde(rename = "vimInput", default)] pub vim_input: bool,
     #[serde(default)] pub chrome: bool,
     #[serde(rename = "uiZoom", default = "zoom11")] pub ui_zoom: f32,
+    /// (0.11.1) the terminal's font size (0: 13)
+    #[serde(rename = "termFont", default, skip_serializing_if = "is_zero_u")] pub term_font: u32,
     #[serde(rename = "buildMode", default = "auto")] pub build_mode: String,
     #[serde(rename = "parallelBuilds", default = "auto")] pub parallel_builds: String,
     #[serde(rename = "javaHome", default)] pub java_home: String,
@@ -191,6 +193,7 @@ pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub l
     /// (0.11.0) a codespace GitHub stops is started again at once while this device needs it (Start again; off by default)
     #[serde(rename = "csAgain", default, skip_serializing_if = "std::ops::Not::not")] pub cs_again: bool }
 fn is_zero(n: &u32) -> bool { *n == 0 }
+fn is_zero_u(n: &u32) -> bool { *n == 0 }
 fn is_zero64(n: &u64) -> bool { *n == 0 }
 fn off() -> String { "off".into() }
 fn yes() -> bool { true } fn zoom11() -> f32 { 1.1 } fn auto() -> String { "auto".into() } fn warm() -> u64 { 5 } fn chat14() -> f32 { 14.0 } fn sans() -> String { "sans".into() }
@@ -210,7 +213,10 @@ pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub
     /// every automation paused at once (Agents → Pause all)
     #[serde(rename = "automationsPaused", default, skip_serializing_if = "std::ops::Not::not")] pub automations_paused: bool,
     /// the user's own automation ideas (Agents → New automation → My ideas)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub ideas: Vec<crate::core::automation::Idea> }
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub ideas: Vec<crate::core::automation::Idea>,
+    /// (0.11.1) the shell tabs of projects on this device, opened again at the next start (as VS Code does): where,
+    /// named what, and what their screen showed
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub terms: Vec<SavedTerm> }
 
 pub fn state_path() -> std::path::PathBuf {
     if let Ok(p) = std::env::var("TERN_NATIVE_STATE") { return p.into() }
@@ -324,7 +330,9 @@ pub fn run_dir(p: &Project, cwd: &str) -> String {
 }
 pub fn uid() -> String { let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0); format!("{:08x}", (n as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 32) }
 
-impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, automations: vec![], automations_paused: false, ideas: vec![] } } }
+impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, automations: vec![], automations_paused: false, ideas: vec![], terms: vec![] } } }
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SavedTerm { pub proj: String, pub title: String, pub cwd: String, #[serde(default)] pub text: String }
 
 #[cfg(test)]
 mod state_file_tests {

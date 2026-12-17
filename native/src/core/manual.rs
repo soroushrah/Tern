@@ -86,6 +86,41 @@ pub fn help(topic: &str, search: &str, keymap: &[Action]) -> String {
     s
 }
 
+/// (0.11.1) Settings' search: every option the Settings topic names, as (its label, the section's id, its words), read
+/// from the manual itself (so it says what the app has). `tabs`: the sections' ids and titles.
+pub fn settings_index(tabs: &[(&str, &str)]) -> Vec<(String, String, String)> {
+    let text = TOPICS.iter().find(|t| t.0 == "settings").map(|t| t.3).unwrap_or("");
+    let mut out = vec![]; let mut sec: Option<String> = None;
+    let id_of = |h: &str| -> Option<String> {
+        let h = h.trim().trim_start_matches("## ").to_lowercase();
+        let h = h.split(" (").next().unwrap_or("").split(" →").next().unwrap_or("").trim().to_string();
+        let alias = match h.as_str() { "tools" => "installed tools", x => x };
+        tabs.iter().find(|(_, title)| title.to_lowercase() == alias).map(|(id, _)| id.to_string())
+    };
+    for l in text.lines() {
+        if l.starts_with("## ") { sec = id_of(l); continue }
+        let Some(s) = sec.as_ref() else { continue };
+        let b = l.trim_start();
+        let Some(rest) = b.strip_prefix("- ") else { continue };
+        let rest = rest.trim_start_matches(|c: char| c == '(' || c.is_ascii_digit() || c == '.' || c == ')' || c == ' ');
+        let Some(q) = rest.strip_prefix('"') else { continue };
+        let Some(end) = q.find('"') else { continue };
+        let label = q[..end].trim().to_string();
+        if label.is_empty() || label.len() > 60 { continue }
+        let words: String = q[end + 1..].chars().take(160).collect();
+        out.push((label, s.clone(), words.trim_start_matches([':', ' ']).to_string()));
+    }
+    out
+}
+/// The options whose label or words have every word of the query (case ignored), labels first.
+pub fn settings_find(index: &[(String, String, String)], q: &str) -> Vec<(String, String, String)> {
+    let words: Vec<String> = q.split_whitespace().map(|w| w.to_lowercase()).collect();
+    if words.is_empty() { return vec![] }
+    let hit = |s: &str| { let s = s.to_lowercase(); words.iter().all(|w| s.contains(w.as_str())) };
+    let mut v: Vec<(String, String, String)> = index.iter().filter(|(l, _, _)| hit(l)).cloned().collect();
+    v.extend(index.iter().filter(|(l, _, w)| !hit(l) && hit(&format!("{l} {w}"))).cloned());
+    v.truncate(40); v
+}
 #[cfg(test)]
 mod tests {
     use super::*;

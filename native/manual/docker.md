@@ -52,6 +52,12 @@ Tern's Docker view shows the containers, images, volumes and networks of several
 
 ## SSH servers
 
+- (0.11.1) **Docker contexts:** the contexts of this device that reach another machine (Docker's own list, `docker
+  context ls`; the local ones are "This device") are places too, subtitled "context · <its address>" (changed with `docker context`, so they have no ⋯ here). A server added
+  with "+ Server" and reached with your own SSH setup (no key file, no password kept in Tern) becomes a Docker context
+  as well (named after it), so `docker --context <name>` in a terminal reaches it the same way; its subtitle ends with
+  "· context <name>". A server with a key file or a password stays as before (Docker contexts cannot keep those); adding one later to a server that had a context reaches it with them from then on.
+
 - "+ Server" or "⋯": dialog "Add a Docker server (over SSH)" / "Edit Docker server". Fields "Name", "Host · port" (a host or a Host alias from ~/.ssh/config; port 22), "User" (empty: from your config), "Password" (password or key passphrase; empty = keys only, or keep the saved one when editing), "Key".
 - Help text: "Tern runs docker on that server through ssh from here: your ~/.ssh/config and keys work, or a password (kept in the Keychain). The server needs Docker, and your user must be allowed to use it."
 - "Test": reads the server with the typed values (a typed password goes to a temporary Keychain item, removed after); green "Docker <version> · N containers" or the error.

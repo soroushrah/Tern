@@ -10,7 +10,17 @@ pub const OLD: &str = "tern-my-claude-api-key";
 /// The name the key of before 0.7.5 gets.
 pub const OLD_NAME: &str = "My key";
 
-pub fn get(name: &str) -> Option<String> { super::db::keychain::get(&item(name)).filter(|k| !k.trim().is_empty()) }
+/// (0.11.1) What the Keychain said, kept in memory (Settings draws its account rows on every frame: a Keychain read each
+/// time made scrolling slow); forgotten on every change made here, and after 30 seconds (a change from elsewhere).
+static CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, (Option<String>, std::time::Instant)>>> = std::sync::Mutex::new(None);
+fn forget_cached() { if let Some(m) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.clear(); } }
+pub fn get(name: &str) -> Option<String> {
+    let k = item(name);
+    if let Some((v, t)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&k).cloned()) { if t.elapsed() < std::time::Duration::from_secs(30) { return v } }
+    let v = super::db::keychain::get(&k).filter(|k| !k.trim().is_empty());
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(k, (v.clone(), std::time::Instant::now()));
+    v
+}
 /// Add (or replace) a key; the first one becomes the default.
 pub fn add(s: &mut Settings, name: &str, key: &str) -> Result<(), String> {
     let name = name.trim();
@@ -19,6 +29,7 @@ pub fn add(s: &mut Settings, name: &str, key: &str) -> Result<(), String> {
     if name == "off" { return Err("Choose another name".into()) }
     let key = key.trim();
     if !key.starts_with("sk-") { return Err("That does not look like a Claude API key (sk-ant-api…) or a token from `claude setup-token` (sk-ant-oat…)".into()) }
+    forget_cached();
     super::db::keychain::set(&item(name), key)?;
     if !s.claude_keys.iter().any(|n| n == name) { s.claude_keys.push(name.to_string()); }
     if s.claude_keys.len() == 1 && s.claude_default.is_empty() { s.claude_default = name.to_string(); }
@@ -39,6 +50,7 @@ pub fn remove(s: &mut Settings, name: &str, projects: &[String]) -> Result<(), S
         for p in o.projects.iter().filter(|p| p.claude_key.as_deref() == Some(name)) { let u = format!("the project {} (another window)", p.name); if !users.contains(&u) { users.push(u); } }
     }
     if !users.is_empty() { return Err(format!("\"{name}\" is used by {}: choose another account for them first (Settings → Claude → Account)", users.join(", "))) }
+    forget_cached();
     let _ = super::db::keychain::set(&item(name), "");
     s.claude_keys.retain(|n| n != name);
     Ok(())
@@ -62,6 +74,7 @@ pub fn move_old(s: &mut Settings) -> bool {
     if s.claude_keys_moved { return false }
     s.claude_keys_moved = true;
     if let Some(k) = super::db::keychain::get(OLD).filter(|k| !k.trim().is_empty()) {
+        forget_cached();
         if super::db::keychain::set(&item(OLD_NAME), &k).is_ok() {
             if !s.claude_keys.iter().any(|n| n == OLD_NAME) { s.claude_keys.push(OLD_NAME.into()); }
             if s.claude_default.is_empty() { s.claude_default = OLD_NAME.into(); }

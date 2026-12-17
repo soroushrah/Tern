@@ -55,6 +55,18 @@ impl DbStore {
         let c = self.conns(&root);
         (root, c)
     }
+    /// (0.11.1) A project folder that moved (renamed, or the repository cloned again elsewhere): its connections, consoles
+    /// and bookmarks were kept under its old path. The one folder kept here that is gone from disk and has the same name
+    /// is it (two or more: not guessed).
+    pub fn moved_from(&self, root: &str) -> Option<String> {
+        let root = norm(root);
+        if self.folders.contains_key(&root) || root == "/" { return None }
+        let name = root.rsplit('/').next().unwrap_or("");
+        let found: Vec<&String> = self.folders.keys().filter(|k| k.starts_with('/') && k.rsplit('/').next() == Some(name) && !std::path::Path::new(k.as_str()).exists()).collect();
+        (found.len() == 1).then(|| found[0].clone())
+    }
+    /// Its connections, consoles and bookmarks follow the folder to its new path.
+    pub fn rekey(&mut self, old: &str, new: &str) { if let Some(f) = self.folders.remove(&norm(old)) { self.folders.insert(norm(new), f); } }
     /// Keep a connection: in a folder, or shown in every project (`folder` None). An earlier copy of it goes away.
     pub fn put(&mut self, folder: Option<&str>, mut c: DbConn) {
         self.remove(&c.id);

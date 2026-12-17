@@ -38,7 +38,16 @@ Tern has a built-in database client for MariaDB, MySQL, PostgreSQL and Oracle, d
   A connection that opens on another machine (a project there) never keeps a machine choice it does not show.
 - "Environment": local / dev / staging / prod. "Commit": "By environment" / "Auto" / "Manual". The line under it shows "Now: auto|manual commit", plus "· Claude's changes always wait for your Commit here" on staging and prod.
 - "WHAT CLAUDE MAY DO HERE": switches "See the schema" (default on) and "Read data" (default off); three-way "Change data" and "Change the schema": "Off" / "Ask" / "Auto" (default Off).
-- "Show in every project": the connection becomes global (listed in every project). Remote projects only: switch "Connect from: <machine name>" / "Connect from: this device".
+- (0.11.1) **Import (N)** in the panel's header (a project on this device): connections the project already names
+  elsewhere and Tern does not have yet: a `DATABASE_URL` (or `…_DATABASE_URL`) in `.env`, `.env.local` or
+  `.env.development` (mysql://, mariadb://, postgres://), DataGrip's `.idea/dataSources.xml`, DBeaver's
+  `.dbeaver/data-sources.json`. A tap brings them all into this project ("Imported N connections: type each one's
+  password once (⋯)"); their passwords are never read from those files.
+- (0.11.1) A project folder that moved (renamed, or the repository cloned again elsewhere): the panel offers
+  "Connections kept for <old path> (that folder is gone)" with **Bring them here** (connections, consoles and
+  bookmarks), for the one kept folder that is gone and has the same name; nothing moves by itself (another project of
+  that name, or a disk not mounted now, never takes them); two such folders: nothing is offered.
+- "Show in every project": the connection becomes global (listed in every project). Remote projects only (0.11.1, first row, a choice): **Opens on** [<the project's machine>] [This device] (was the switch "Connect from: …" at the bottom). Under it, in grey, where the connection is kept: "Kept on Studio · project shop" (or "every project"; a copy made here: "Kept on this device"). "Through <machine>" in Connect shows only for a connection that opens on this device (one that opens on the other machine uses that machine's network or SSH). Editing one kept on another machine: **Copy to this device** keeps a copy here for every project, named "<name> (copy)" (its password is not copied: type it once in the copy).
 - Footer: "Test" (a temporary connection with what is typed, closed after; green "Connected · N database(s)" or the error), "Save" ("A host is needed" if empty; flash "Saved <name>"; the connection is disconnected so it reconnects with the new settings), "Remove" (edit only: deletes the connection, its Keychain passwords and its tabs at once, no question).
 - A per-connection list of tables / "table.column" hidden from Claude exists and is honoured by Claude's tools, but there is no UI to edit it.
 
@@ -62,7 +71,7 @@ Tern has a built-in database client for MariaDB, MySQL, PostgreSQL and Oracle, d
 - Segments "Data" / "Structure" / "DDL".
 - Data: filter box "Filter: a WHERE condition, e.g. status = 'paid'" (raw SQL after WHERE; Enter applies), "Refresh", pager "1–500 of N" with "‹" / "›". Pages of 500 rows; the total is a separate COUNT(*). 30 s time limit per page. Clicking a column header sorts ascending → descending → off.
 - Grid: row numbers, cells up to 300 characters, NULL in italic. Double-click a cell to edit (table tabs only): Enter keeps it, Escape cancels; edited cells are blue; bar "N cell(s) edited" with "Discard" and "Submit".
-- Submit: one `UPDATE … WHERE <primary key> = …` per edited row. A table without a primary key: "This table has no primary key: edit it with an UPDATE in a console". An edited cell cannot be set to NULL (the value is always text). Cell edits run on the connection's own session (in manual mode they wait for Commit, shown as "N changes waiting" under the connection). On a prod connection Submit asks first: "A production database" / "Save N edited row(s) on <name> (prod)?" (plus "They wait in a transaction until you Commit." in manual mode) with "Cancel" and red "Save them".
+- Submit: one `UPDATE … WHERE <primary key> = …` per edited row. A table without a primary key: "This table has no primary key: edit it with an UPDATE in a console". (0.11.1) Right-click a cell → "Set to NULL" (table tabs): an edit waiting for Submit, written as NULL (an edited value typed in the cell is always text). Cell edits run on the connection's own session (in manual mode they wait for Commit, shown as "N changes waiting" under the connection). On a prod connection Submit asks first: "A production database" / "Save N edited row(s) on <name> (prod)?" (plus "They wait in a transaction until you Commit." in manual mode) with "Cancel" and red "Save them".
 - Structure: "COLUMN / TYPE / NULL / KEY / DEFAULT / NOTES", "INDEXES", "FOREIGN KEYS" (click the "→ table.columns" link to open that table).
 - DDL: `SHOW CREATE TABLE` (MariaDB/MySQL), rebuilt from the catalog (PostgreSQL), `DBMS_METADATA.GET_DDL` (Oracle).
 - Right-click a cell (tables and console results): "Copy value", "Copy row" (tab-separated), "Copy all rows as CSV" (the loaded rows), "Export CSV to Downloads" (0.9.1: into the folder of Settings → Files "Downloads go to", the label names it, e.g. "Export CSV to ~/Desktop"; `<tab title>.csv`, a name taken there is never replaced: "<tab title> (2).csv"; with "Ask where to save each download" on the item is "Export CSV…" and a save panel asks; only the rows shown, at most 500). The message "Saved N rows to Downloads: <name>.csv" has "Show in Finder" and "Open".
@@ -100,7 +109,7 @@ Tern has a built-in database client for MariaDB, MySQL, PostgreSQL and Oracle, d
 ## Databases in a remote project
 
 - The project's connections and consoles are kept in the other Mac's databases.json (re-read every 15 s while Databases or Web is shown).
-- By default each request runs on the other Mac: its Keychain password, its ssh and ~/.ssh/config, its network, its Oracle client. "Connect from: this device" runs that connection here instead. Saving a password stores it in the Keychain of the Mac that connects.
+- By default each request runs on the other Mac: its Keychain password, its ssh and ~/.ssh/config, its network, its Oracle client. "Opens on: This device" (0.11.1; was "Connect from: this device") runs that connection here instead; it is still kept on the other machine with the project. Saving a password stores it in the Keychain of the Mac that connects.
 - This Mac's global connections also appear in remote projects and connect from this Mac.
 - Claude runs on the other Mac and sees that Mac's connections for the folder. A "Connect from: this device" connection is refused to it: "<name> opens on the user's device, and you run on another machine: you cannot reach it from here." This Mac's global connections are not visible to it.
 - Saved queries are not listed in remote projects; "Save" still writes the file on the other Mac.

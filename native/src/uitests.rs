@@ -969,7 +969,7 @@ fn the_cli_screen_selects_across_its_scrollback(cx: &mut TestAppContext) {
     }));
     frame(cx, h); frame(cx, h);
     let b = cx.read(|cx| ws.read(cx).cli_surfaces.get("s").and_then(|s| s.bounds.get())).expect("the CLI screen is drawn");
-    let row_y = |r: f32| b.origin.y + px(crate::ui::chat::cliterm::LINE_H * crate::ui::kit::zoom() * (r + 0.5));
+    let row_y = |r: f32| b.origin.y + px(crate::ui::chat::cliterm::LINE_H() * crate::ui::kit::zoom() * (r + 0.5));
     let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); cx.run_until_parked(); };
     let shift = Modifiers { shift: true, ..Default::default() };
     let x = b.origin.x + px(4.);
@@ -1320,7 +1320,7 @@ fn ask_claude_comes_once_after_a_terminal_selection(cx: &mut TestAppContext) {
     }));
     frame(cx, h); frame(cx, h);
     let b = cx.read(|cx| ws.read(cx).terms[0].surf.bounds.get()).expect("the terminal is drawn");
-    let row = |r: f32| b.origin.y + px(crate::ui::chat::cliterm::LINE_H * crate::ui::kit::zoom() * (r + 0.5));
+    let row = |r: f32| b.origin.y + px(crate::ui::chat::cliterm::LINE_H() * crate::ui::kit::zoom() * (r + 0.5));
     let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); cx.run_until_parked(); };
     let m = Modifiers::default();
     let (a, z) = (point(b.origin.x + px(4.), row(1.)), point(b.origin.x + px(120.), row(3.)));
@@ -1572,6 +1572,10 @@ fn a_message_sent_while_claude_works_is_queued_and_can_be_taken_back(cx: &mut Te
     assert!(matches!(last, Some(crate::core::claude::Msg::User { text, .. }) if text == "second thought"), "in the conversation where Claude took it in");
     // Claude Code says it had already read one: it stays, and you are told
     cx.update(|cx| ws.update(cx, |w, cx| { w.sess_mut("s").unwrap().convo.queued.push(crate::core::session::Queued { text: "late".into(), images: vec![], uuid: "u3".into() }); w.taken_back("s", "u3", false, true, cx); }));
+    // (0.11.1) Claude Code's word that it was withdrawn took it out of the queue before the answer came: its text still
+    // comes back to the box (it was lost before)
+    cx.update(|cx| ws.update(cx, |w, cx| { w.set_draft("s", String::new(), cx); w.sess_mut("s").unwrap().convo.queued.push(crate::core::session::Queued { text: "edit me".into(), images: vec![], uuid: "u4".into() }); w.take_back("s", Some("u4".into()), true, cx); w.sess_mut("s").unwrap().convo.queued.retain(|q| q.uuid != "u4"); w.taken_back("s", "u4", true, true, cx); }));
+    assert_eq!(cx.read(|cx| ws.read(cx).draft("s")), "edit me", "back in the box even when the queue no longer had it");
     assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.queued.len()), 1, "kept: Claude has it");
 }
 
@@ -10124,6 +10128,183 @@ fn a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used(cx: &mu
     assert!(r.is_err_and(|e| e.contains("the project")), "never removed while a project uses it");
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.project_mut() { p.claude_key = None; } let _ = crate::core::claude_keys::remove(&mut w.saved.settings, "Work UI 99", &[]); }));
     crate::core::accounts::set_all([]);
+}
+
+/// (0.11.1) Shell tabs come back after a restart (as VS Code's terminals do): in their folder, with their name and what
+/// their screen showed; a project on another machine keeps its own there. The terminal's font size is a setting.
+#[gpui_kit::test]
+fn terminal_tabs_come_back_after_a_restart(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    let root = st["projects"][0]["root"].as_str().unwrap().to_string();
+    st["terms"] = json!([{ "proj": "p", "title": "server", "cwd": root, "text": "$ npm run dev\nready on :3000" }, { "proj": "gone", "title": "x", "cwd": root }]);
+    st["settings"]["termFont"] = json!(15);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let back = cx.read(|cx| ws.read(cx).terms.iter().map(|t| (t.title.clone(), t.cwd.clone(), t.surf.parser.screen().contents())).collect::<Vec<_>>());
+    assert_eq!(back.len(), 1, "only the tabs of projects still here: {back:?}");
+    assert_eq!((back[0].0.as_str(), back[0].1.as_str()), ("server", root.as_str()));
+    assert!(back[0].2.contains("ready on :3000") && back[0].2.contains("restored"), "{}", back[0].2);
+    assert_eq!(crate::ui::chat::cliterm::FONT_SIZE(), 15.0, "the terminal font size setting");
+    crate::ui::chat::cliterm::set_font_size(13);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.open_term(cx); w.terms_snapshot(); }));
+    let kept = cx.read(|cx| ws.read(cx).saved.terms.len());
+    assert_eq!(kept, 2, "a new shell tab is kept too");
+}
+
+/// (0.11.1) Connections the project names elsewhere (a DATABASE_URL in .env) are offered as Import (N) in the Databases
+/// panel and come in without their password; a project folder that moved takes its connections along.
+#[gpui_kit::test]
+fn databases_are_imported_and_follow_a_moved_folder(cx: &mut TestAppContext) {
+    let st = db_state(json!([]));
+    let root = st["projects"][0]["root"].as_str().unwrap().to_string();
+    std::fs::write(std::path::Path::new(&root).join(".env"), "DATABASE_URL=mysql://shop:pw@127.0.0.1:3310/shop\n").unwrap();
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_db(cx)));
+    frame(cx, h);
+    let offered = drawn("db-import");
+    click(cx, h, "db-import"); frame(cx, h);
+    let got = cx.read(|cx| ws.read(cx).db_conns().into_iter().find(|c| c.port == 3310));
+    let _ = std::fs::remove_file(std::path::Path::new(&root).join(".env"));
+    assert!(offered, "Import (1) is offered");
+    let c = got.expect("imported");
+    assert_eq!((c.user.as_str(), c.database.as_str()), ("shop", "shop"));
+    // a folder that moved: the store's entry under its old path follows it
+    let mut store = crate::core::db::store::DbStore::default();
+    store.put(Some("/gone/away/shop"), c.clone());
+    assert_eq!(store.moved_from(&root).as_deref(), if root.rsplit('/').next() == Some("shop") { Some("/gone/away/shop") } else { None });
+    let mut s2 = crate::core::db::store::DbStore::default(); s2.put(Some("/gone/old/proj-x"), c.clone());
+    assert_eq!(s2.moved_from("/new/place/proj-x").as_deref(), Some("/gone/old/proj-x"));
+    s2.rekey("/gone/old/proj-x", "/new/place/proj-x");
+    assert_eq!(s2.conns("/new/place/proj-x").len(), 1, "its connections follow it (when the person says Bring them here)");
+}
+
+/// (0.11.1) A table's cell can be set to NULL from its right-click menu (as DBeaver, DataGrip and TablePlus): an edit
+/// that waits for Submit, written as NULL.
+#[gpui_kit::test]
+fn a_cell_can_be_set_to_null(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, db_state(json!([db_conn("c1", "local")])));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_db(cx); w.db_open_table("c1", "shop", "users", None, window, cx); })).unwrap();
+    let tab = cx.read(|cx| ws.read(cx).db.tabs.iter().find(|t| matches!(t.kind, crate::ui::db::TabKind::Table { .. })).map(|t| t.id.clone())).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.db.menu = Some((tab.clone(), 0, 1, gpui_kit::point(px(300.), px(300.)))); cx.notify(); }));
+    frame(cx, h);
+    assert!(drawn("dbm-null"), "Set to NULL in a table's cell menu");
+    click(cx, h, "dbm-null");
+    let e = cx.read(|cx| ws.read(cx).db.tabs.iter().find(|t| t.id == tab).map(|t| t.edits.get(&(0, 1)).cloned())).unwrap();
+    assert_eq!(e, Some(None), "an edit to NULL waits for Submit");
+}
+
+/// (0.11.1) Theme "System" follows the device's light or dark; Zoom In / Out / Actual Size step the whole window's
+/// size (VS Code's and Zed's presets: ⌘= ⌘- ⌘0; Tern's own keys keep ⌘= ⌘- for folding).
+#[gpui_kit::test]
+fn the_system_theme_follows_the_device_and_zoom_steps(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let light = cx.update(|cx| ws.update(cx, |w, _| { w.saved.settings.theme = "system".into(); w.sys_light = true; let a = w.light(); w.sys_light = false; let b = w.light(); (a, b) }));
+    assert_eq!(light, (true, false), "System: light while the device is light, dark while it is dark");
+    let z = |cx: &mut TestAppContext, id: &str| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action(id, window, cx))).unwrap(); cx.read(|cx| ws.read(cx).saved.settings.ui_zoom) };
+    cx.update(|cx| ws.update(cx, |w, _| w.saved.settings.ui_zoom = 1.1));
+    assert_eq!(z(cx, "Tern.ZoomIn"), 1.25); assert_eq!(z(cx, "Tern.ZoomIn"), 1.4);
+    assert_eq!(z(cx, "Tern.ZoomReset"), 1.1); assert_eq!(z(cx, "Tern.ZoomOut"), 1.0);
+    let vs = crate::core::keymap::preset_table("vscode");
+    assert!(vs.iter().any(|(a, k)| *a == "Tern.ZoomIn" && k.contains(&"meta+=")), "VS Code's ⌘= zooms");
+}
+
+/// (0.11.1) Docker's own contexts on this device are places in the Docker view, beside Tern's servers.
+#[gpui_kit::test]
+fn docker_contexts_are_places(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, _| { w.docker.contexts = vec![("prod".into(), "ssh://deploy@prod.example".into())]; }));
+    let places = cx.read(|cx| ws.read(cx).dk_places());
+    assert!(places.iter().any(|(id, name, sub)| id == "ctx:prod" && name == "prod" && sub == "context · ssh://deploy@prod.example"), "{places:?}");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.center = crate::ui::shell::Center::Docker; cx.notify(); }));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    let i = places.iter().position(|p| p.0 == "ctx:prod").unwrap();
+    assert!(!drawn(&format!("dkp-edit-{i}")), "a Docker context is not edited here (docker context does it)");
+}
+
+/// (0.11.1) Settings has a search box (as System Settings): typing lists the options found, from every section; a tap
+/// opens the section that has it. Find Action lists settings too.
+#[gpui_kit::test]
+fn settings_search_finds_an_option_in_any_section(cx: &mut TestAppContext) {
+    let idx = crate::core::manual::settings_index(&crate::ui::overlays::SETTINGS_TABS);
+    assert!(idx.iter().any(|(l, s, _)| l == "Keep awake" && s == "general"), "the index reads the manual");
+    assert!(idx.len() > 30, "{}", idx.len());
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "set-tab-claude"); frame(cx, h);
+    let inp = cx.read(|cx| ws.read(cx).set_search.as_ref().map(|x| x.0.clone())).unwrap();
+    cx.update_window(h, |_, window, cx| inp.update(cx, |s, cx| s.set_value("awake", window, cx))).unwrap();
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); frame(cx, h);
+    let found = drawn("set-found") && drawn("set-hit-0");
+    click(cx, h, "set-hit-0"); frame(cx, h);
+    let tab = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.tab.clone())).unwrap_or_default();
+    let cleared = inp.read_with(cx, |s, _| s.value().is_empty());
+    assert!(found, "what was found is listed");
+    assert_eq!(tab, "general", "the tap opens its section");
+    assert!(cleared, "and the search is cleared");
+    // a search left typed: Settings opens on what is asked for next time
+    cx.update_window(h, |_, window, cx| inp.update(cx, |s, cx| s.set_value("font", window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.overlay = None; w.open_overlay("settings", window, cx); })).unwrap();
+    assert!(inp.read_with(cx, |s, _| s.value().is_empty()), "opened again: no search left from before");
+    // Find Action
+    cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; cx.notify(); }));
+    let rows = cx.read(|cx| ws.read(cx).action_rows_pub("auto-save"));
+    assert!(rows.iter().any(|r| r.kind == "setting" && r.title.starts_with("Auto-save")), "{:?}", rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
+}
+
+/// (0.11.1) The menu bar of a Mac IDE: File for files and windows (New File…, New Window, Open Folder…), the web page's
+/// items in one Web menu, Window (Minimize, Zoom; macOS lists the windows) and Help (macOS adds its menu search).
+/// File → New File… starts a new file in the folder chosen in the tree.
+#[gpui_kit::test]
+fn the_menu_bar_is_a_mac_ides(cx: &mut TestAppContext) {
+    let menus = crate::app::menus();
+    let names: Vec<String> = menus.iter().map(|m| m.name.to_string()).collect();
+    let items = |n: &str| menus.iter().find(|m| m.name == n).map(|m| m.items.iter().filter_map(|i| if let gpui_kit::MenuItem::Action { name, .. } = i { Some(name.to_string()) } else { None }).collect::<Vec<_>>()).unwrap_or_default();
+    assert!(names.contains(&"Window".to_string()) && names.contains(&"Help".to_string()) && names.contains(&"Web".to_string()), "{names:?}");
+    assert!(!names.contains(&"History".to_string()) && !names.contains(&"Bookmarks".to_string()), "{names:?}");
+    assert_eq!(&items("File")[..3], &["New File…".to_string(), "New Window".to_string(), "Open Folder…".to_string()]);
+    assert!(!items("File").contains(&"New Tab".to_string()), "web tabs are in Web");
+    assert!(items("Window").contains(&"Minimize".to_string()) && items("Help").contains(&"Ask Claude about Tern…".to_string()));
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Tern.NewFile", window, cx))).unwrap();
+    frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).files.edit.is_some()), "a new file's name box in the tree");
+}
+
+/// (0.11.1) In a project on another machine, the connection dialog says first where the connection opens (that machine,
+/// or This device) and where it is kept; "Through <machine>" shows only for one that opens here; Copy to this device
+/// keeps a copy here for every project (its password typed again).
+#[gpui_kit::test]
+fn a_remote_projects_connection_says_where_it_opens_and_is_kept(cx: &mut TestAppContext) {
+    let mut st = db_state(json!([]));
+    let mid = "d".repeat(64);
+    st["settings"]["remoteMacs"] = json!([{"id": mid, "name": "Studio"}, {"id": "m-c", "name": "Mac C"}]);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { let p = w.project_mut().unwrap(); p.root = crate::core::remote::join(&mid, "/home/me/shop"); p.name = "shop".into(); w.open_db(cx); }));
+    frame(cx, h);
+    click(cx, h, "db-add");
+    let first = drawn("dbopen-there") && drawn("dbopen-here") && !drawn("dbvia-m-c");
+    let kept = cx.read(|cx| { let w = ws.read(cx); let d = w.db.dlg.as_ref().unwrap(); w.db_kept_words_pub(d.global, d.from_here) });
+    click(cx, h, "dbopen-here");
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    let route = drawn("dbvia-m-c");
+    // a connection being edited: Copy to this device
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(d) = w.db.dlg.as_mut() { d.editing = Some("dbx".into()); d.from_here = false; } cx.notify(); }));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let n = w.db.dlg.as_ref().unwrap().name.clone(); n.update(cx, |s, cx| s.set_value("Shop DB", window, cx)); let hst = w.db.dlg.as_ref().unwrap().host.clone(); hst.update(cx, |s, cx| s.set_value("127.0.0.1", window, cx)); })).unwrap();
+    frame(cx, h);
+    click(cx, h, "dbdlg-copy");
+    let copy = cx.read(|cx| ws.read(cx).db.store.global.iter().find(|c| c.name == "Shop DB (copy)").cloned());
+    assert!(first, "Opens on first; no route through a machine while it opens there");
+    assert_eq!(kept, "Kept on Studio · project shop");
+    assert!(route, "opening on this device: Through Mac C is offered");
+    let copy = copy.expect("a copy kept here");
+    assert!(copy.global && copy.from_here && copy.id != "dbx", "kept on this device for every project, as a new connection");
 }
 
 /// (0.9.9) A database connection chooses its own way: Directly, Through SSH, or Through a Tern machine.

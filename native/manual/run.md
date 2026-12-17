@@ -22,6 +22,11 @@ To debug a program instead (breakpoints, stepping, variables): the Run menu → 
 - Java: pom.xml (Maven) or build.gradle(.kts) (Gradle), a wrapper (`./mvnw`, `./gradlew`), Spring Boot, Kotlin, the Java version, and Spring profiles from `src/main/resources/application-<profile>.properties|yml|yaml`.
 - Also (listed at the end under Scripts, titled "name (Composer)", "name (Laravel)", "name (Make)", "name (Gradle)"): composer.json scripts, `php artisan serve` / `php artisan test` when `artisan` exists, Makefile targets (`make <target>`), and Gradle wrapper build / test / assembleDebug when not already listed.
 - (0.9.1) Go, Rust and Python, each under its own header (see "Go, Rust and Python" below).
+- (0.11.1) `.vscode/tasks.json` (VS Code's format, comments allowed), under the header "TASKS.JSON", each by its label:
+  shell and process tasks (`command` and `args`), npm tasks (`script`), `options.cwd`, `options.env`, and `dependsOn`
+  (those first); `${workspaceFolder}` is the project. **Add Task…** (at the bottom of the Run list) opens
+  `.vscode/tasks.json`, made from a template (one example task) when the project has none; a file there is never
+  written over. A debug configuration's `preLaunchTask` runs one of them (topic debug).
 
 ## The tasks (titles and ids)
 
