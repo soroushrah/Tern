@@ -332,7 +332,9 @@ fn stable_text(p: &str) -> Option<String> {
         let text = std::fs::read_to_string(p).ok()?;
         std::thread::sleep(std::time::Duration::from_millis(30));
         let after = stamp()?;
-        if after == before && after.0 == text.len() as u64 { return Some(text) }
+        // an empty file is often one being written (emptied first): it must hold still longer
+        if after == before && after.0 == text.len() as u64 && !text.is_empty() { return Some(text) }
+        if after == before && text.is_empty() { std::thread::sleep(std::time::Duration::from_millis(300)); if stamp()? == after { return Some(text) } }
         before = after;
     }
     std::fs::read_to_string(p).ok()
