@@ -14,6 +14,8 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct RemoteState {
+    /// (0.11.0) codespaces Start again tried (name → when), at most once in 5 minutes each
+    pub cs_tried: HashMap<String, u64>,
     /// (0.11.0) sessions of a Tern Server as it lists them for this device: whose, may type, shared, who asks to join
     pub access: HashMap<String, remote::RemoteSession>,
     /// (0.9.6) a project's Network… dialog
@@ -490,6 +492,20 @@ impl Workspace {
             if on && m.up_ms == 0 { m.up_ms = now; up_changed = true; } else if !on && m.up_ms != 0 { m.up_ms = 0; up_changed = true; }
         }
         if up_changed { self.persist(); cx.notify(); }
+        // (0.11.0) Start again: a codespace GitHub stopped, which this device still needs (a project of it open, or a
+        // project's network through it), is started again (at most once in 5 minutes) and reconnected
+        for m in self.saved.settings.remote_macs.clone().into_iter().filter(|m| m.cs_again && !m.codespace.is_empty()) {
+            if self.remote.states.get(&m.id).is_some_and(|s| s.online()) { continue }
+            let needed = self.saved.projects.iter().any(|p| remote::split(&p.root).is_some_and(|(i, _)| i == m.id) || p.net.as_ref().is_some_and(|n| n.machine == m.id)) || self.saved.settings.net_default.as_ref().is_some_and(|n| n.machine == m.id);
+            if !needed || self.remote.cs_tried.get(&m.codespace).is_some_and(|t| now < t + 5 * 60_000) { continue }
+            self.remote.cs_tried.insert(m.codespace.clone(), now);
+            let (name, id, label) = (m.codespace.clone(), m.id.clone(), m.name.clone());
+            cx.spawn(async move |w, cx| {
+                let n2 = name.clone();
+                let r = cx.background_executor().spawn(async move { match crate::core::github::get(&n2) { Ok(c) if c.state == "Shutdown" => crate::core::github::start(&n2).map(|_| true), Ok(_) => Ok(false), Err(e) => Err(e) } }).await;
+                let _ = w.update(cx, |w, cx| { match r { Ok(true) => { w.flash(&format!("GitHub stopped {label}: starting it again"), cx); let _ = remote::link(&id); } Ok(false) => {} Err(e) => w.flash(&format!("{label}: {e}"), cx) } });
+            }).detach();
+        }
         for m in self.saved.settings.remote_macs.clone() {
             if m.codespace.is_empty() || !self.remote.states.get(&m.id).is_some_and(|s| s.online()) { continue }
             // its time not known here, or past (another device started it again): GitHub is asked, every ten minutes
@@ -548,7 +564,7 @@ impl Workspace {
         let clock = crate::core::codespaces::clock(at);
         Some(div().absolute().occlude().top(px(56.)).left_0().right_0().flex().justify_center().px(px(12.))
             .child(div().w_full().max_w(px(460.)).p(px(16.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.amber).shadow_lg().flex().flex_col().gap(px(8.))
-                .child(div().relative().child(probe("cs-stop-note")).font_weight(FontWeight::SEMIBOLD).child(format!("GitHub stops {name} at {clock}")))
+                .child(div().relative().child(probe("cs-stop-note")).font_weight(FontWeight::SEMIBOLD).child(format!("GitHub stops {name} at {clock}{}", if self.saved.settings.remote_macs.iter().any(|m| m.codespace == cs && m.cs_again) { " · Tern starts it again" } else { "" })))
                 .child(div().text_size(px(13.)).text_color(t.mu).child("Unless it sees use in its own editor (VS Code, the codespace's page on GitHub): work through Tern is not counted. Its files are kept; Claude sessions and terminals running there stop. Starting it again now gives it a fresh idle time (what runs there stops now instead)."))
                 .child(div().flex().flex_wrap().justify_end().gap(px(8.))
                     .child(div().id("cs-stop-again").relative().child(probe("cs-stop-again")).child(ghost(t).child("Start it again now")).on_click(cx.listener(move |w, _, window, cx| { w.cs_stop_note = None; w.open_remote(window, cx); w.cs_open(window, cx); w.cs_connect_r(&cs, true, cx); })))
@@ -691,6 +707,9 @@ impl Workspace {
                 // (0.11.0) a running codespace: Stop it (billed by the hour), asked once
                 .when(online && !m.codespace.is_empty(), |d| { let (cs6, n6) = (m.codespace.clone(), m.name.clone()); d.child(div().id(SharedString::from(format!("rmac-csstop-{i}"))).relative().child(probe(format!("rmac-csstop-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).text_color(t.red).hover(|s| s.bg(t.hover)).child("Stop")
                     .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.remote.menu = false; w.cs_stop_ask = Some((cs6.clone(), n6.clone())); cx.notify(); }))) })
+                // (0.11.0) Start again (when GitHub stops it), on or off
+                .when(!m.codespace.is_empty(), |d| { let (id7, again) = (m.id.clone(), m.cs_again); d.child(div().id(SharedString::from(format!("rmac-csagain-{i}"))).relative().child(probe(format!("rmac-csagain-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(if again { t.sel_soft } else { t.chip }).text_size(px(12.)).text_color(if again { t.tx } else { t.mu }).hover(|s| s.bg(t.hover)).child("Start again")
+                    .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id7) { x.cs_again = !again; } w.persist(); w.flash(if again { "Start again: off" } else { "Start again: on (when GitHub stops it and you still use it)" }, cx); cx.notify(); }))) })
                 .when(online, |d| d.child(div().id(SharedString::from(format!("rmac-off-{i}"))).relative().child(probe(format!("rmac-off-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child("Disconnect")
                     .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); remote::disconnect(&id2); w.remote.menu = false; w.flash("Disconnected: Claude and terminals keep running there until you connect again", cx); cx.notify(); }))))
                 .when(!online, |d| d.child(div().id(SharedString::from(format!("rmac-x-{i}"))).relative().child(probe(format!("rmac-x-{i}"))).cursor_pointer().px(px(6.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("✕")

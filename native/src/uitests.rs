@@ -6684,6 +6684,43 @@ fn an_automations_folder_waits_for_the_persons_approve(cx: &mut TestAppContext) 
     assert!(!before, "not approved before the tap");
 }
 
+/// (0.11.0) Start again: a codespace GitHub stopped that this device still needs (a project of it open) is started
+/// again; one with Start again off, or not needed, is not.
+#[gpui_kit::test]
+fn start_again_starts_a_stopped_codespace_that_is_still_needed(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-v0110-again-{}", std::process::id()));
+    let stopped = |n: &str| json!({"name": n, "display_name": "shop", "repository": {"full_name": "octo/shop"}, "state": "Shutdown", "idle_timeout_minutes": 240});
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user/codespaces/shop-a") r a 200 ;;
+  "GET https://api.github.com/user/codespaces/shop-b") r b 200 ;;
+  "POST https://api.github.com/user/codespaces/shop-a/start") r empty 202 ;;
+  "POST https://api.github.com/user/codespaces/shop-b/start") r empty 202 ;;
+"#, &[("a", stopped("shop-a")), ("b", stopped("shop-b"))]);
+    gh_on(Some(&gh), true);
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    let (ida, idb) = ("1".repeat(64), "2".repeat(64));
+    st["settings"]["remoteMacs"] = json!([{ "id": ida, "name": "shop a", "server": true, "codespace": "shop-a", "csAgain": true }, { "id": idb, "name": "shop b", "server": true, "codespace": "shop-b", "csAgain": false }]);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    // a project of each is open
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        let mut p = w.saved.projects[0].clone(); p.id = "pa".into(); p.root = crate::core::remote::join(&ida, "/workspaces/shop"); p.sessions.clear(); w.saved.projects.push(p);
+        let mut q = w.saved.projects[0].clone(); q.id = "pb".into(); q.root = crate::core::remote::join(&idb, "/workspaces/shop"); q.sessions.clear(); w.saved.projects.push(q);
+        w.cs_stop_tick(cx);
+    }));
+    wait_for(cx, h, "started again", |_| std::fs::read_to_string(d.join("calls")).unwrap_or_default().contains("POST https://api.github.com/user/codespaces/shop-a/start"));
+    for _ in 0..10 { frame(cx, h); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    // a second tick within 5 minutes tries nothing more
+    cx.update(|cx| ws.update(cx, |w, cx| w.cs_stop_tick(cx)));
+    for _ in 0..10 { frame(cx, h); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+    gh_on(None, false); let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(calls.matches("shop-a/start").count(), 1, "once: {calls}");
+    assert!(!calls.contains("shop-b"), "Start again off: nothing asked: {calls}");
+}
+
 /// (0.11.0) A running codespace has Stop in the globe's menu, asked once; it stops on GitHub. Quitting Tern with it
 /// running asks nothing beyond the first time: that once, the quit card says it keeps running (billed by the hour).
 #[gpui_kit::test]

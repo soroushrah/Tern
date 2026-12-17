@@ -187,7 +187,9 @@ pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub l
     /// (0.8.4) its key kept on that server (its runs go on after a restart), not only in its memory
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub keep_key: bool,
     /// (0.11.0) a codespace seen running since (ms; 0 not running): the globe's row says how long it has run
-    #[serde(rename = "upMs", default, skip_serializing_if = "is_zero64")] pub up_ms: u64 }
+    #[serde(rename = "upMs", default, skip_serializing_if = "is_zero64")] pub up_ms: u64,
+    /// (0.11.0) a codespace GitHub stops is started again at once while this device needs it (Start again; off by default)
+    #[serde(rename = "csAgain", default, skip_serializing_if = "std::ops::Not::not")] pub cs_again: bool }
 fn is_zero(n: &u32) -> bool { *n == 0 }
 fn is_zero64(n: &u64) -> bool { *n == 0 }
 fn off() -> String { "off".into() }
