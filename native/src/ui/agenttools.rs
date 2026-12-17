@@ -126,15 +126,21 @@ impl Workspace {
                 let op = a["op"].as_str().unwrap_or("list").to_string();
                 let (f, args) = match op.as_str() {
                     "list" => ("auto2_list", serde_json::json!({})),
+                    // (0.11.0) command connectors are retired for new ones (an MCP server, or programs in an automation's folder)
+                    "connector_save" if a["connector"]["kind"] == "command" && a["connector"]["id"].as_str().is_none_or(|i| i.is_empty()) => return reply(Err("Command connectors are retired: use an MCP server (kind mcp), or write the program into the automation's folder (folder_write) and use a check or a monitor".into())),
                     "connector_save" => ("conn_save", serde_json::json!({ "connector": a["connector"] })),
                     "connector_try" => ("conn_try", serde_json::json!({ "id": a["id"] })),
                     "save" => { let mut au = a["automation"].clone(); if au["root"].as_str().is_none_or(|r| r.is_empty()) { au["root"] = Value::String(host_root.clone()); } ("auto2_save", serde_json::json!({ "automation": au, "person": false })) }
                     "run" => ("auto2_run", serde_json::json!({ "id": a["id"] })),
+                    // (0.11.0) the automation's own folder: Claude writes and reads it; approving is the person's
+                    "folder_write" => ("auto2_folder", serde_json::json!({ "op": "write", "id": a["id"], "path": a["path"], "text": a["text"] })),
+                    "folder_read" => ("auto2_folder", serde_json::json!({ "op": "read", "id": a["id"], "path": a["path"] })),
+                    "folder_list" => ("auto2_folder", serde_json::json!({ "op": "list", "id": a["id"] })),
                     "delete" => ("auto2_delete", serde_json::json!({ "id": a["id"] })),
                     // (0.8.x) runs: what works, waits or is ready there; a task on the path (plan, work, checks, review)
                     "runs" => ("agents_list", serde_json::json!({})),
                     "task" => { let text = a["text"].as_str().unwrap_or("").trim().to_string(); if text.is_empty() { return reply(Err("Say what the run should do (text)".into())) } ("agents_task", serde_json::json!({ "root": host_root.clone(), "title": a["title"].as_str().unwrap_or(""), "text": text, "worktree": true })) }
-                    o => return reply(Err(format!("Unknown op {o}: list, connector_save, connector_try, save, run, delete, runs, task"))),
+                    o => return reply(Err(format!("Unknown op {o}: list, save, folder_write, folder_list, folder_read, run, delete, runs, task, connector_save, connector_try"))),
                 };
                 let root = crate::core::remote::join(&mid, "/");
                 cx.spawn(async move |w, cx| {

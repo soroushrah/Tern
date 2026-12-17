@@ -6657,6 +6657,37 @@ fn another_persons_session_is_watched_with_ask_to_join(cx: &mut TestAppContext) 
     assert_eq!(who.as_deref(), Some("Boss"));
 }
 
+/// (0.11.0) An automation's folder on its machine shows on its page: the files Claude wrote (tap to open), and Approve
+/// while its programs wait; Approve (the person's tap) lets them run.
+#[gpui_kit::test]
+fn an_automations_folder_waits_for_the_persons_approve(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("folder-ui", "/usr/bin/false");
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
+    let inner = home.host.inner_arc();
+    let me = crate::core::remote::my_id();
+    let a = crate::core::remote::serverauto2::save(&inner, serde_json::from_value(json!({"name": "Errors", "root": shop.to_string_lossy(), "what": "Look into it", "mode": "auto", "when": {"kind": "check", "command": "./look.sh", "every_sec": 30}})).unwrap(), &me, true).unwrap();
+    crate::core::remote::serverauto2::folder_write(&inner, &a.id, "look.sh", "#!/bin/sh\necho hello\n", &me).unwrap();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let au = crate::core::remote::serverauto2::get(&inner, &a.id).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.machines.insert(home.id.clone(), crate::ui::agents2::Machine2 { automations: vec![au], ..Default::default() }); w.agents.page = crate::ui::agents::Page::Auto2(home.id.clone(), a.id.clone()); w.open_agents(cx); }));
+    wait_for(cx, h, "its folder", |cx| { frame(cx, h); cx.read(|cx| ws.read(cx).agents.folder.is_some()) });
+    for _ in 0..3 { frame(cx, h); }
+    let shown = drawn("ag2-folder") && drawn("ag2-file-0") && drawn("ag2-approve");
+    let before = crate::core::remote::serverauto2::approved_now(&inner, &crate::core::remote::serverauto2::get(&inner, &a.id).unwrap());
+    // (the page is long: scrolled until Approve is in the window)
+    let win = cx.update_window(h, |_, window, _| window.viewport_size()).unwrap();
+    for _ in 0..60 { crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); let Some(b) = probe_at("ag2-approve") else { break }; if b.origin.y + b.size.height < win.height - px(20.) { break } wheel(cx, h, point(b.origin.x, win.height / 2.), -120.); }
+    eprintln!("approve at {:?} window {:?}", probe_at("ag2-approve"), win);
+    click(cx, h, "ag2-approve");
+    wait_for(cx, h, "approved there", |_| crate::core::remote::serverauto2::approved_now(&inner, &crate::core::remote::serverauto2::get(&inner, &a.id).unwrap()));
+    assert!(shown, "its folder, its file and Approve");
+    assert!(!before, "not approved before the tap");
+}
+
 /// (0.11.0) A running codespace has Stop in the globe's menu, asked once; it stops on GitHub. Quitting Tern with it
 /// running asks nothing beyond the first time: that once, the quit card says it keeps running (billed by the hour).
 #[gpui_kit::test]
@@ -7585,9 +7616,12 @@ fn a_machines_automations_and_what_waits_are_shown(cx: &mut TestAppContext) {
     assert!(drawn("ag2-limits") && drawn("ag2-once-3") && drawn("ag2-sandbox"), "this machine's limits: runs at once, the reviewer, the sandbox");
     assert!(drawn("ag2-notify") && drawn("ag2-tell-c1"), "Tell me while I am away, through a connector");
     click(cx, h, "ag2-conn-new"); frame(cx, h);
-    assert!(drawn("ag2-kind-command") && drawn("ag2-kind-mcp"), "a connector is a program or an MCP server");
+    // (0.11.0) command connectors are retired: an MCP server or a web address
+    assert!(drawn("ag2-kind-mcp") && drawn("ag2-kind-web") && !drawn("ag2-kind-command"), "a connector is an MCP server or a web address");
     click(cx, h, &format!("ag2-new-{mid}")); frame(cx, h);
-    assert!(drawn("ag2-when-connector") && drawn("ag2-when-look") && drawn("ag2-conn-c1") && drawn("ag2-reply-send") && drawn("ag2-ask-deny") && drawn("ag2-save"), "the form");
+    assert!(drawn("ag2-when-connector") && drawn("ag2-when-look") && drawn("ag2-conn-c1") && drawn("ag2-reply-send") && drawn("ag2-save"), "the form");
+    // (0.11.0) programs (a check, a monitor), Claude Code's own modes, the path's parts as choices
+    assert!(drawn("ag2-when-check") && drawn("ag2-when-monitor") && drawn("ag2-mode-manual") && drawn("ag2-mode-auto") && drawn("ag2-mode-bypassPermissions") && drawn("ag2-path-plan") && drawn("ag2-path-review") && drawn("ag2-path-worktree") && drawn("ag2-path-tools"), "the 0.11.0 choices");
     assert!(drawn("ag2-tpl-change") && drawn("ag2-tpl-answer"), "Change code or Answer a message");
     // a run that reached its budget waits under Needs you with Go on and Stop
     let r: crate::core::remote::serverruns::RunRec = serde_json::from_value(json!({"id": "r2-b", "root": "/srv/shop", "title": "Big refactor", "text": "x", "stage": "work", "status": "needs", "note": "Reached $5.00 for this run: go on, or stop"})).unwrap();
