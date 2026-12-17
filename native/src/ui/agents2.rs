@@ -50,7 +50,7 @@ pub struct Form2 {
     /// (0.11.0) a check's or a monitor's program (in its folder), what Claude may do (Claude Code's modes), and its path
     pub cmd: Option<Entity<InputState>>,
     pub mode: String,
-    pub plan: bool, pub review: bool, pub worktree: bool, pub tern_tools: bool,
+    pub plan: bool, pub review: bool, pub worktree: bool, pub tern_tools: bool, pub keep_ready: bool,
 }
 
 impl Workspace {
@@ -184,7 +184,7 @@ impl Workspace {
             reads: mk("Tools that only read (list_tasks, get_task), comma separated", window, cx),
             writes: mk("Tools that change something (add_comment, update_task), comma separated", window, cx),
             mcp: vec![], on_ask: "ask".into(), template: "change".into(), rooms: mk("Rooms whose answers go by themselves (empty: every answer asks you first)", window, cx),
-            cmd: mk("Its program, in its folder (./watch.sh)", window, cx), mode: "manual".into(), plan: false, review: false, worktree: false, tern_tools: false });
+            cmd: mk("Its program, in its folder (./watch.sh)", window, cx), mode: "manual".into(), plan: false, review: false, worktree: false, tern_tools: false, keep_ready: false });
         self.agents.page = crate::ui::agents::Page::Form2; cx.notify();
     }
     /// Save the form.
@@ -221,7 +221,7 @@ impl Workspace {
         let secs = |e: &str| { let e = e.trim().to_lowercase(); let num = |s: &str| s.trim().parse::<u32>().ok(); if let Some(x) = e.strip_suffix("sec").or(e.strip_suffix('s')) { num(x) } else if let Some(x) = e.strip_suffix("min").or(e.strip_suffix('m')) { num(x).map(|m| m * 60) } else if let Some(x) = e.strip_suffix('h') { num(x).map(|h| h * 3600) } else { num(&e).map(|m| m * 60) } };
         if matches!(f.when.as_str(), "check" | "look" | "connector") || (f.when == "time" && !extra.contains(':')) { if let Some(sv) = secs(&extra) { when["every_sec"] = json!(sv); } }
         if f.when == "check" || f.when == "monitor" { when["command"] = json!(cmd); }
-        let a = json!({ "name": name, "on": true, "root": host_root, "what": text, "when": when, "only": only, "mode": f.mode, "plan": f.plan, "review": f.review, "worktree": f.worktree, "tern_tools": f.tern_tools, "people": people.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>(), "then": then, "look": look, "mcp": f.mcp, "on_ask": f.on_ask, "template": if f.template == "answer" { "answer" } else { "" }, "rooms": list(&rooms) });
+        let a = json!({ "name": name, "on": true, "root": host_root, "what": text, "when": when, "only": only, "mode": f.mode, "plan": f.plan, "review": f.review, "worktree": f.worktree, "tern_tools": f.tern_tools, "keep_ready": f.keep_ready, "people": people.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>(), "then": then, "look": look, "mcp": f.mcp, "on_ask": f.on_ask, "template": if f.template == "answer" { "answer" } else { "" }, "rooms": list(&rooms) });
         self.agents2_call(&m, "auto2_save", json!({ "automation": a, "person": true }), "Automation saved and on", cx);
         self.agents.form = None; self.agents.page = crate::ui::agents::Page::Overview; cx.notify();
     }
@@ -267,7 +267,7 @@ impl Workspace {
             let mut mdrow = div().flex().flex_wrap().gap(px(6.));
             for (k, l) in [("manual", "Ask me"), ("acceptEdits", "Accept edits"), ("auto", "Auto"), ("bypassPermissions", "Everything")] { let k2 = k.to_string(); mdrow = mdrow.child(chip(format!("ag2-mode-{k}"), l.into(), f.mode == k).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.mode = k2.clone(); } cx.notify(); }))); }
             let mut ptrow = div().flex().flex_wrap().gap(px(6.));
-            for (k, l, on) in [("plan", "Plan first", f.plan), ("review", "A second Claude reviews", f.review), ("worktree", "Its own worktree", f.worktree), ("tools", "Tern's tools", f.tern_tools)] { ptrow = ptrow.child(chip(format!("ag2-path-{k}"), l.into(), on).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { match k { "plan" => f.plan = !f.plan, "review" => f.review = !f.review, "worktree" => f.worktree = !f.worktree, _ => f.tern_tools = !f.tern_tools } } cx.notify(); }))); }
+            for (k, l, on) in [("plan", "Plan first", f.plan), ("review", "A second Claude reviews", f.review), ("worktree", "Its own worktree", f.worktree), ("tools", "Tern's tools", f.tern_tools), ("ready", "Keep ready", f.keep_ready)] { ptrow = ptrow.child(chip(format!("ag2-path-{k}"), l.into(), on).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { match k { "plan" => f.plan = !f.plan, "review" => f.review = !f.review, "worktree" => f.worktree = !f.worktree, "ready" => f.keep_ready = !f.keep_ready, _ => f.tern_tools = !f.tern_tools } } cx.notify(); }))); }
             let program = f.when == "check" || f.when == "monitor";
             let everything = f.mode == "bypassPermissions";
             col = col.child(field("Name", inp(&f.name))).child(field("Kind", trow.into_any_element())).when(answer, |d| d.child(field("Rooms", inp(&f.rooms)))).child(field("When", wrow.into_any_element()))
@@ -278,6 +278,10 @@ impl Workspace {
                 .when(f.when != "hand" && f.when != "time", |d| d.child(field("Only when (optional)", inp(&f.rule))).child(field("People (optional)", inp(&f.people))))
                 .child(field("Where", prow.into_any_element())).child(field("What to do", inp(&f.text)))
                 .child(field("MCP servers its runs may use (only these)", mrow.into_any_element()))
+                // (0.11.0) what it costs a day, before it is saved (a Claude look or a timed run, as often as asked)
+                .children({ let e = f.extra.as_ref().map(|x| x.read(cx).value().trim().to_lowercase()).unwrap_or_default(); let n = |x: &str| x.trim().parse::<u64>().ok();
+                    let sec = if let Some(x) = e.strip_suffix('s') { n(x) } else if let Some(x) = e.strip_suffix('m') { n(x).map(|v| v * 60) } else if let Some(x) = e.strip_suffix('h') { n(x).map(|v| v * 3600) } else if e.contains(':') { None } else { n(&e).map(|v| v * 60) };
+                    sec.filter(|_| f.when == "look" || f.when == "time").filter(|s| *s > 0).map(|s| div().relative().child(probe("ag2-cost")).text_size(px(12.)).text_color(t.amber).child(format!("About {} times a day; at most $20.00 a day (its daily budget).", 86_400 / s)).into_any_element()) })
                 .child(field("What Claude may do", mdrow.into_any_element()))
                 .when(everything, |d| d.child(div().text_size(px(12.)).text_color(t.red).child("Everything: any tool and any command without asking, as the CLI with permissions skipped.")))
                 .child(field("Its path", ptrow.into_any_element()))

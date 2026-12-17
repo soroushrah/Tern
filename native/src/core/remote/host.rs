@@ -637,7 +637,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             if a.by != guest && !is_owner(inner, guest) { return Err("Only who made it (or the machine's owner) sees its secret".into()) }
             json!(a.when.secret)
         }
-        Op::Call { f, args } if f == "auto2_save" => { let a: super::serverauto2::Auto2 = serde_json::from_value(args["automation"].clone()).map_err(|e| format!("Not an automation: {e}"))?; json!(super::serverauto2::save(inner, a, guest, args["person"] == true)?) }
+        Op::Call { f, args } if f == "auto2_save" => { let a: super::serverauto2::Auto2 = serde_json::from_value(args["automation"].clone()).map_err(|e| format!("Not an automation: {e}"))?; { let saved = super::serverauto2::save(inner, a, guest, args["person"] == true)?; let mut v = json!(saved); if let Some(c) = super::serverauto2::cost_words(&saved) { v["cost"] = c.into(); } v } }
         Op::Call { f, args } if f == "auto2_delete" => { super::serverauto2::delete(inner, args["id"].as_str().unwrap_or(""), guest)?; json!(true) }
         Op::Call { f, args } if f == "auto2_run" => {
             let a = super::serverauto2::get(inner, args["id"].as_str().unwrap_or("")).ok_or("No such automation")?;

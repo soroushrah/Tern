@@ -146,7 +146,7 @@ impl Workspace {
                 cx.spawn(async move |w, cx| {
                     let r = cx.background_executor().spawn(async move { crate::core::remote::call(&root, f, args) }).await;
                     let _ = w.update(cx, |w, cx| { w.agents2_tick(cx); w.agents_runs_tick(cx); });
-                    crate::core::db::mcp::web_reply(n, r.map(|v| { let mut t = serde_json::to_string_pretty(&v).unwrap_or_default(); if op == "save" { t.push_str("\n\nSaved Off: the user turns it On in Agents (its page), after looking at it."); } if op == "connector_save" { t.push_str("\n\nIts secrets are set by the user in Agents → Connectors on that machine (hidden; you never see them)."); } t }));
+                    crate::core::db::mcp::web_reply(n, r.map(|v| { let mut t = serde_json::to_string_pretty(&v).unwrap_or_default(); if op == "save" { t.push_str("\n\nSaved Off: the user turns it On in Agents (its page), after looking at it."); if let Some(c) = v["cost"].as_str() { t.push_str(&format!(" Tell the user what it costs before they turn it on: {c}")); } if v["when"]["kind"] == "check" || v["when"]["kind"] == "monitor" { t.push_str(" Write its program with folder_write; it runs after the user approves its folder (its page → Approve)."); } } if op == "connector_save" { t.push_str("\n\nIts secrets are set by the user in Agents → Connectors on that machine (hidden; you never see them)."); } t }));
                 }).detach();
             }
             "tern_inbox" => {

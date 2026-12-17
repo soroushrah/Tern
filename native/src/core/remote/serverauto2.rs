@@ -189,6 +189,10 @@ pub struct Auto2 {
     #[serde(default, skip_serializing_if = "String::is_empty")] pub approved: String,
     /// (0.11.0) variables its programs get as environment variables (by name; their values stay in Tern)
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub vars: Vec<String>,
+    /// (0.11.0) Keep ready: one Claude session kept started and reused, so an answer takes seconds, not a cold start
+    /// (an idle Claude costs nothing; it uses memory); the machine keeps which one
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub keep_ready: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub ready_sid: String,
 }
 fn is_zero(n: &u32) -> bool { *n == 0 }
 impl Auto2 {
@@ -196,6 +200,14 @@ impl Auto2 {
     pub fn every_ms(&self) -> u64 { if self.when.every_sec > 0 { self.when.every_sec as u64 * 1000 } else { self.when.every_min.max(1) as u64 * 60_000 } }
     /// (0.11.0) Made the 0.11.0 way (Claude Code's modes, the path's parts as choices).
     pub fn new_style(&self) -> bool { !self.mode.is_empty() }
+}
+/// (0.11.0) What an automation that calls Claude on its own will cost a day, in words, said before it is saved:
+/// how many times a day, and the most it can spend (its daily budget). None: it calls Claude only when something
+/// happens (a check, a monitor, a web call, a card) or by hand.
+pub fn cost_words(a: &Auto2) -> Option<String> {
+    let per_day = match a.when.kind.as_str() { "look" => 86_400_000 / a.every_ms().max(1), "time" if a.when.at.is_empty() => 86_400_000 / a.every_ms().max(1), _ => return None };
+    let what = if a.when.kind == "look" { "Claude looks" } else { "a run starts" };
+    Some(format!("About {per_day} times a day {what}; it spends at most ${:.2} a day (its daily budget), then waits for the next day.", a.day_usd))
 }
 /// (0.11.0) An automation's own folder: whatever Claude writes for it (programs, config, data). Its programs run there.
 pub fn folder(inner: &Inner, id: &str) -> std::path::PathBuf { base(inner).join("automations").join(id) }
@@ -458,6 +470,7 @@ pub fn save(inner: &Inner, mut a: Auto2, by: &str, person: bool) -> Result<Auto2
     }
     // (0.11.0) approval is the person's (Approve), never a save's: kept as it was
     a.approved = get(inner, &a.id).map(|o| o.approved).unwrap_or_default();
+    a.ready_sid = get(inner, &a.id).map(|o| o.ready_sid).unwrap_or_default();
     if a.mode == "bypassPermissions" && a.on { everything_ok(inner, &a.by)?; }
     a.per_hour = a.per_hour.clamp(1, 120);
     put(inner, &a);
@@ -557,7 +570,7 @@ fn start_run(inner: &Arc<Inner>, a: &Auto2, c: &Card) {
     let extra = run_args(inner, a);
     // (0.11.0) its path as chosen (a worktree only when asked for)
     let worktree = if a.new_style() { a.worktree } else { a.template != "answer" };
-    let made = runs::task_with_path(inner, &a.root, &title, &text, &a.by, worktree, "", &a.id, serde_json::to_value(c).unwrap_or_default(), extra, a.new_style().then(|| (a.mode.clone(), a.plan, a.review, a.tern_tools)));
+    let made = runs::task_with_path(inner, &a.root, &title, &text, &a.by, worktree && !a.keep_ready, "", &a.id, serde_json::to_value(c).unwrap_or_default(), extra, a.new_style().then(|| runs::Path { mode: a.mode.clone(), plan: a.plan, review: a.review, tern_tools: a.tern_tools, keep: a.keep_ready }));
     if let Ok(r) = made { if a.template == "answer" { runs::set_template(inner, &r.id, "answer"); } }
 }
 /// A server's name in Claude's tool names (mcp__<name>__<tool>).
@@ -813,6 +826,16 @@ pub fn tick(inner: &Arc<Inner>) {
             _ => {}
         }
     }
+    // (0.11.0) Keep ready: its session started before anything comes (and again after it stopped)
+    for a in automations(inner).into_iter().filter(|a| a.on && a.keep_ready && a.new_style() && !paused(inner)) {
+        if !a.ready_sid.is_empty() && host::sess_state(inner, &a.ready_sid).0 { continue }
+        let role = if a.tern_tools || a.mode == "bypassPermissions" { "automation" } else { "run" };
+        if let Ok(sid) = super::serverteam::new_session(inner, &a.root, &format!("{} (ready)", a.name), "", "", &a.mode, role, &a.by, None, false) {
+            let mut extra = run_args(inner, &a); let b = runs::limits(inner).run_usd; if b > 0.0 { extra.extend(["--max-budget-usd".to_string(), format!("{b:.2}")]); }
+            host::reg_set_extra(inner, &sid, &extra);
+            if host::start_session(inner, &sid).is_ok() { update(inner, &a.id, |x| x.ready_sid = sid.clone()); }
+        }
+    }
     results(inner);
 }
 /// A web address was called: the automation whose token it is, its secret checked, a repeat or an old one refused; the
@@ -897,11 +920,13 @@ mod tests {
 mod review_v2 {
     use super::*;
     /// A machine of its own (no device connected) in a temporary folder, with a project folder in it.
-    fn machine(name: &str, f: impl FnOnce(Arc<Inner>, String)) {
+    fn machine(name: &str, f: impl FnOnce(Arc<Inner>, String)) { machine_with(name, "/usr/bin/false", f) }
+    fn machine_with(name: &str, claude: &str, f: impl FnOnce(Arc<Inner>, String)) {
+        let claude = claude.to_string();
         crate::core::remote::rt().block_on(async {
             let dir = std::env::temp_dir().join(format!("tern-rv2-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(dir.join("shop")).unwrap();
             let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(iroh::SecretKey::generate()).relay_mode(iroh::RelayMode::Disabled).alpns(vec![crate::core::remote::ALPN.to_vec()]).bind().await.unwrap();
-            let h = host::Host::start(ep, dir.clone(), "/usr/bin/false".into(), "Home".into(), |_| {});
+            let h = host::Host::start(ep, dir.clone(), claude.clone(), "Home".into(), |_| {});
             f(h.inner_arc(), dir.join("shop").to_string_lossy().to_string());
             let _ = std::fs::remove_dir_all(&dir);
         });
@@ -961,6 +986,29 @@ mod review_v2 {
             assert!(paused_stops, "Pause all stops it");
         });
     }
+    /// (0.11.0) Keep ready: the automation's session is started before anything comes, and a card's run uses it
+    /// (no cold start); it stays started after. What a Claude look or a timed run costs a day is said before saving.
+    #[test]
+    fn keep_ready_starts_a_session_first_and_the_run_uses_it() {
+        let fake = crate::core::remote::testkit::fake_claude("keepready");
+        machine_with("keepready", &fake.to_string_lossy(), |inner, root| {
+            let a = save(&inner, Auto2 { name: "Answer".into(), root: root.clone(), what: "Answer it".into(), mode: "acceptEdits".into(), keep_ready: true, when: When { kind: "hand".into(), ..Default::default() }, per_hour: 100, ..Default::default() }, "dev", true).unwrap();
+            set_on(&inner, &a.id, true, "dev").unwrap();
+            tick(&inner);
+            let ready = get(&inner, &a.id).unwrap().ready_sid;
+            let started = !ready.is_empty() && host::sess_state(&inner, &ready).0;
+            take(&inner, &get(&inner, &a.id).unwrap(), &Card { id: "m1".into(), title: "A question".into(), text: "?".into(), ..Default::default() }, false);
+            let mut sid = String::new(); for _ in 0..60 { if let Some(r) = runs::all(&inner).into_iter().find(|r| r.automation == a.id && !r.sid.is_empty()) { sid = r.sid; break } std::thread::sleep(std::time::Duration::from_millis(100)); }
+            for r in runs::all(&inner) { let _ = host::end_session(&inner, &r.sid, &r.sid, None); }
+            host::end_session(&inner, &ready, &ready, None);
+            assert!(started, "a ready session is started first");
+            assert_eq!(sid, ready, "the run uses it");
+        });
+        let look = Auto2 { when: When { kind: "look".into(), every_sec: 10, ..Default::default() }, day_usd: 20.0, ..Default::default() };
+        assert_eq!(cost_words(&look).unwrap(), "About 8640 times a day Claude looks; it spends at most $20.00 a day (its daily budget), then waits for the next day.");
+        assert!(cost_words(&Auto2 { when: When { kind: "check".into(), every_sec: 1, ..Default::default() }, ..Default::default() }).is_none(), "a check costs nothing");
+    }
+
     /// (0.11.0) Variables written ${NAME} (as .mcp.json) are filled in like {{NAME}}; ${NAME:-default} is never missing.
     #[test]
     fn dollar_variables_fill_in_like_the_others() {

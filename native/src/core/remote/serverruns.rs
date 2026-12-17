@@ -72,7 +72,12 @@ pub struct RunRec {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub plan: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub review: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub tern_tools: bool,
+    /// (0.11.0) its automation keeps a session ready: the run uses it, and it stays started afterwards
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub keep: bool,
 }
+/// (0.11.0) An automation's choices for its run.
+#[derive(Clone, Debug, Default)]
+pub struct Path { pub mode: String, pub plan: bool, pub review: bool, pub tern_tools: bool, pub keep: bool }
 use serde_json::Value;
 fn yes() -> bool { true }
 
@@ -165,7 +170,7 @@ pub fn task(inner: &Arc<Inner>, root: &str, title: &str, text: &str, by: &str, w
 pub fn task_with(inner: &Arc<Inner>, root: &str, title: &str, text: &str, by: &str, worktree: bool, model: &str, automation: &str, card: Value, extra: Vec<String>) -> Result<RunRec, String> { task_with_path(inner, root, title, text, by, worktree, model, automation, card, extra, None) }
 /// (0.11.0) The same, with an automation's choices for its run (mode, plan, review, Tern's tools), set before it is taken.
 #[allow(clippy::too_many_arguments)]
-pub fn task_with_path(inner: &Arc<Inner>, root: &str, title: &str, text: &str, by: &str, worktree: bool, model: &str, automation: &str, card: Value, extra: Vec<String>, path: Option<(String, bool, bool, bool)>) -> Result<RunRec, String> {
+pub fn task_with_path(inner: &Arc<Inner>, root: &str, title: &str, text: &str, by: &str, worktree: bool, model: &str, automation: &str, card: Value, extra: Vec<String>, path: Option<Path>) -> Result<RunRec, String> {
     if text.trim().is_empty() { return Err("Say what Claude should do".into()) }
     if !std::path::Path::new(root).is_dir() { return Err(format!("No project folder {root} on this machine")) }
     // its own worktree needs a git repository: a folder without one works in place
@@ -173,7 +178,7 @@ pub fn task_with_path(inner: &Arc<Inner>, root: &str, title: &str, text: &str, b
     let title: String = if title.trim().is_empty() { text.split_whitespace().take(6).collect::<Vec<_>>().join(" ") } else { title.trim().to_string() }.chars().take(60).collect();
     let r = RunRec { id: format!("r2-{}", crate::core::store::uid()), root: root.into(), title, text: text.into(), by: by.into(), stage: "take".into(), status: "queued".into(), created: team_now(), worktree, model: model.into(), note: "Waiting its turn".into(), automation: automation.into(), card, extra, ..Default::default() };
     let mut r = r;
-    if let Some((mode, plan, review, tools)) = path { r.mode = mode; r.plan = plan; r.review = Some(review); r.tern_tools = tools; }
+    if let Some(p) = path { r.mode = p.mode; r.plan = p.plan; r.review = Some(p.review); r.tern_tools = p.tern_tools; r.keep = p.keep; }
     { let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner()); save(inner, &r); }
     let i = inner.clone(); std::thread::spawn(move || step(&i));
     Ok(r)
@@ -254,6 +259,15 @@ pub fn step(inner: &Arc<Inner>) {
                 // automation's (Tern's tools when chosen; skip permissions only when chosen and allowed)
                 let mode = if !r.mode.is_empty() { r.mode.as_str() } else if r.template == "answer" { "plan" } else { "acceptEdits" };
                 let role = if r.mode.is_empty() { "run" } else if r.tern_tools || r.mode == "bypassPermissions" { "automation" } else { "run" };
+                // (0.11.0) Keep ready: its automation's ready session, when it is started and free
+                let ready = if r.keep { super::serverauto2::get(inner, &r.automation).map(|a| a.ready_sid).filter(|s| !s.is_empty() && { let (on, busy, waiting) = host::sess_state(inner, s); on && !busy && !waiting }) } else { None };
+                if let Some(sid) = ready {
+                    match team::send_dev(inner, &r.root, "", &sid, &r.title, &brief(r), &r.by, Some(r.id.clone())) {
+                        Ok(t) => { edit(inner, &r.id, |x| { x.sid = sid.clone(); x.task = t.id.clone(); x.status = "working".into(); x.stage = "work".into(); x.started = now; x.note = "Working (its ready session)".into(); }); }
+                        Err(e) => { edit(inner, &r.id, |x| { x.status = "failed".into(); x.ended = now; x.note = e.clone(); }); }
+                    }
+                    continue
+                }
                 match team::new_session(inner, &r.root, &r.title, &model, "", mode, role, &r.by, None, r.worktree && r.template != "answer") {
                     Ok(sid) => { let mut extra = r.extra.clone();
                         let budget = if r.budget > 0.0 { r.budget } else { l.run_usd };
@@ -375,7 +389,8 @@ impl RunRec { fn minutes_over(&self, l: &Limits, now: u64) -> bool { self.starte
 /// Result: the verdict joins the item's proof; the run is To review (a person decides).
 /// Its Claude processes end (the worker's conversation stays: a Send back resumes it).
 fn end_processes(inner: &Arc<Inner>, r: &RunRec) {
-    for s in [&r.sid, &r.reviewer] { if !s.is_empty() && !host::sess_state(inner, s).1 { host::end_session(inner, s, s, None); } }
+    // (0.11.0) a ready session stays started for the next one
+    for s in [&r.sid, &r.reviewer] { if !s.is_empty() && !(r.keep && *s == r.sid) && !host::sess_state(inner, s).1 { host::end_session(inner, s, s, None); } }
 }
 fn finish(inner: &Arc<Inner>, id: &str, note: &str) {
     let Some(r) = edit(inner, id, |x| { x.stage = "result".into(); x.status = "review".into(); x.ended = team_now(); x.note = note.into(); x.cost = x.cost_now(inner); }) else { return };
