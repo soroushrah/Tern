@@ -110,10 +110,14 @@ pub fn main(args: &[String]) -> i32 {
     if a.first().is_some_and(|c| *c != "run") { unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); } }
     let r = match a.first().copied().unwrap_or("help") {
         "run" => run(),
-        "pair" => pair(),
+        "pair" => pair(a.iter().position(|x| *x == "--for").and_then(|i| a.get(i + 1)).copied().unwrap_or("")),
         "devices" => devices(),
-        "remove" => remove(a.get(1).copied().unwrap_or("")),
+        "remove" => remove(a.get(1).copied().unwrap_or(""), a.iter().position(|x| *x == "--give-to").and_then(|i| a.get(i + 1)).copied().unwrap_or("")),
         "role" => set_role(a.get(1).copied().unwrap_or(""), a.get(2).copied().unwrap_or("")),
+        "person" => people_cmd("person", &a),
+        "suspend" | "resume" | "undo-remove" | "ends" => people_cmd(a[0], &a),
+        "activity" => activity_cmd(a.get(1).copied().unwrap_or("")),
+        "team" => team_cmd(&a),
         "key" => company_key(a.get(1).copied().unwrap_or("status")),
         "usage" => usage(),
         "status" => status(),
@@ -134,11 +138,17 @@ pub fn main(args: &[String]) -> i32 {
 }
 const HELP: &str = "Tern Server: your projects, terminals and Claude Code on this machine, worked on from Tern on your laptop.
 
-  tern-server pair                 let a device in: a one-time pairing string (and QR code), valid 10 minutes
+  tern-server pair [--for <person>] let a device in: a one-time pairing string (and QR code), valid 10 minutes
   tern-server status               running or not, its ID and address, devices, Claude Code
-  tern-server devices              the devices let in
-  tern-server remove <name or ID>  take a device's access away (it is disconnected at once)
-  tern-server role <device> owner|member  owners may use this server's own Claude login; members use their own key or the company key
+  tern-server devices              the people and their devices let in
+  tern-server person <device> <name>  the device belongs to that person (a person's devices share role and sessions)
+  tern-server role <person> owner|member|viewer  owners change the server; members work; viewers open and watch
+  tern-server suspend|resume <person>  pause a person (disconnected, sessions stopped, automations off; nothing deleted)
+  tern-server remove <person or device> [--give-to <person>]  take a person out (undo within 20 days) or one device
+  tern-server undo-remove <person> bring a removed person back (within 20 days)
+  tern-server ends <device> <YYYY-MM-DD|never>  access ends that day (a contractor)
+  tern-server activity [person]    who did what, newest first (never what was written)
+  tern-server team [<setting> <value>]  the owner's settings: cap, sessions, idle, members-skip, members-update, members-switches, members-everything
   tern-server key set|clear|status the company's Claude API key for everyone (asked for, never on the command line)
   tern-server usage                Claude's cost per person this month (Claude Code's estimate)
   tern-server doctor               what this machine has and lacks
@@ -309,10 +319,11 @@ pub fn health_words(h: &crate::core::claude_health::Health) -> String {
 }
 
 /// A pairing string: the ID, a one-time code and where to reach it, for "Connect to a server…" in Tern.
-fn pair() -> Result<(), String> {
+fn pair(person: &str) -> Result<(), String> {
     let cfg = load_cfg();
     let hdir = crate::core::remote::dir();
-    let code = crate::core::remote::auth::new_pair_code(&hdir, now_ms());
+    let code = crate::core::remote::auth::new_pair_code_for(&hdir, now_ms(), person);
+    if !person.trim().is_empty() { println!("For {}: the device paired with it is theirs.\n", person.trim()); }
     let id = crate::core::remote::my_id();
     let addr = cfg.address.clone().map(|a| if a.contains(':') { a } else { format!("{a}:{}", cfg.port) }).or_else(|| public_addr(cfg.port));
     let s = pairing_string(&id, &code, addr.as_deref());
@@ -354,15 +365,24 @@ fn qr(s: &str) -> Option<String> {
 fn devices() -> Result<(), String> {
     let c = crate::core::remote::host_cfg();
     if c.trusted.is_empty() { println!("No device is let in yet: tern-server pair"); return Ok(()) }
-    for t in &c.trusted { println!("{:<28} {}  {:<6}  added {}  last seen {}", t.name, short(&t.id), if t.role == "member" { "member" } else { "owner" }, ago(t.added_ms), if t.last_ms == 0 { "never".into() } else { ago(t.last_ms) }); }
+    for t in &c.trusted { println!("{:<16} {:<24} {}  {:<6}{}  added {}  last seen {}", t.who(), t.name, short(&t.id), if t.role.is_empty() { "owner" } else { t.role.as_str() }, if t.suspended { " (suspended)" } else if t.ends_ms != 0 { " (ends)" } else { "" }, ago(t.added_ms), if t.last_ms == 0 { "never".into() } else { ago(t.last_ms) }); }
     Ok(())
 }
 fn ago(ms: u64) -> String { let s = now_ms().saturating_sub(ms) / 1000; if s < 120 { "just now".into() } else if s < 7200 { format!("{} min ago", s / 60) } else if s < 172800 { format!("{} h ago", s / 3600) } else { format!("{} days ago", s / 86400) } }
+/// (0.11.0) A person by their name, or the person of a device named or given by ID.
+fn person_named(c: &crate::core::remote::auth::HostCfg, who: &str) -> Option<String> {
+    let w = who.trim().to_lowercase();
+    if w.is_empty() { return None }
+    c.trusted.iter().find(|t| t.who().to_lowercase() == w).or_else(|| c.trusted.iter().find(|t| t.name.to_lowercase() == w || t.id.starts_with(&w))).map(|t| t.who().to_string())
+}
+fn device_named(c: &crate::core::remote::auth::HostCfg, who: &str) -> Option<String> { let w = who.trim().to_lowercase(); (!w.is_empty()).then(|| c.trusted.iter().find(|t| t.name.to_lowercase() == w || t.id.starts_with(&w)).map(|t| t.id.clone())).flatten() }
 fn set_role(who: &str, role: &str) -> Result<(), String> {
-    if who.trim().is_empty() || !["owner", "member"].contains(&role) { return Err("tern-server role <name or ID> owner|member (tern-server devices lists them)".into()) }
-    let w = who.to_lowercase(); let mut n = 0;
-    crate::core::remote::auth::HostCfg::edit_in(&crate::core::remote::dir(), |c| { for t in c.trusted.iter_mut().filter(|t| t.name.to_lowercase() == w || t.id.starts_with(&w)) { t.role = role.into(); n += 1; } });
-    if n == 0 { return Err(format!("No device \"{who}\" (tern-server devices lists them)")) }
+    if who.trim().is_empty() || !["owner", "member", "viewer"].contains(&role) { return Err("tern-server role <person or device> owner|member|viewer (tern-server devices lists them)".into()) }
+    let hdir = crate::core::remote::dir();
+    let Some(p) = person_named(&crate::core::remote::auth::HostCfg::load_in(&hdir), who) else { return Err(format!("No person or device \"{who}\" (tern-server devices lists them)")) };
+    let mut r = Ok(()); let mut n = 0;
+    crate::core::remote::auth::HostCfg::edit_in(&hdir, |c| { r = c.set_role(&p, role); n = c.devices_of(&p).len(); });
+    r?;
     println!("{n} device(s) now {role}{}", if role == "member" { ": their sessions use their own Claude API key or the company key, never this server's own login" } else { "" });
     Ok(())
 }
@@ -401,9 +421,21 @@ fn usage() -> Result<(), String> {
     println!("(Claude Code's own estimate; the Anthropic Console has the real figures for API keys)");
     Ok(())
 }
-fn remove(who: &str) -> Result<(), String> {
-    if who.trim().is_empty() { return Err("tern-server remove <name or ID> (tern-server devices lists them)".into()) }
+fn remove(who: &str, give_to: &str) -> Result<(), String> {
+    if who.trim().is_empty() { return Err("tern-server remove <person or device> [--give-to <person>] (tern-server devices lists them)".into()) }
     let hdir = crate::core::remote::dir();
+    // (0.11.0) a person: all their devices, undone within 20 days; their work stops or goes to the person given
+    let c0 = crate::core::remote::auth::HostCfg::load_in(&hdir);
+    if c0.trusted.iter().any(|t| !t.person.is_empty() && t.person.to_lowercase() == who.trim().to_lowercase()) {
+        let p = person_named(&c0, who).unwrap_or_default();
+        let to = if give_to.trim().is_empty() { String::new() } else { person_named(&c0, give_to).ok_or(format!("No person \"{give_to}\""))? };
+        let mut r = Ok(vec![]);
+        crate::core::remote::auth::HostCfg::edit_in(&hdir, |c| r = c.remove_person(&p, &to, now_ms()));
+        let devs = r?;
+        log(&format!("removed person: {p} ({} device{})", devs.len(), if devs.len() == 1 { "" } else { "s" }));
+        println!("Removed {p} ({} device{}). {} Undo within 20 days: tern-server undo-remove {p}", devs.len(), if devs.len() == 1 { "" } else { "s" }, if to.is_empty() { "Their sessions stop and their automations are turned off." } else { "Their sessions and automations go to the person given." });
+        return Ok(())
+    }
     let w = who.to_lowercase();
     let mut n = 0;
     // under the same lock the running server takes for its own changes: never undone by a device connecting meanwhile
@@ -817,4 +849,76 @@ mod recheck_074 {
         assert!(!named_again.iter().any(|x| x.starts_with("bbbb")), "{named_again:?}");
         assert!(paired.iter().any(|x| x.starts_with("bbbb")) && next.iter().any(|x| x.starts_with("bbbb") && x.contains("owner")) && c.gh_removed.is_empty(), "{paired:?} {next:?}");
     }
+}
+
+/// (0.11.0) `person`, `suspend`, `resume`, `undo-remove`, `ends`: written to the server's list; the running server does
+/// the rest (disconnects, stops sessions, turns automations off) within 20 seconds.
+fn people_cmd(cmd: &str, a: &[&str]) -> Result<(), String> {
+    use crate::core::remote::auth::HostCfg;
+    let hdir = crate::core::remote::dir();
+    let c = HostCfg::load_in(&hdir);
+    let arg = |i: usize| a.get(i).copied().unwrap_or("");
+    let mut r: Result<String, String> = Ok(String::new());
+    match cmd {
+        "person" => { let d = device_named(&c, arg(1)).ok_or("tern-server person <device> <name> (tern-server devices lists them)")?; let n = a[2.min(a.len())..].join(" "); HostCfg::edit_in(&hdir, |c| r = c.set_person(&d, &n).map(|_| format!("Now {n}'s device"))); }
+        "suspend" | "resume" => { let p = person_named(&c, arg(1)).ok_or(format!("tern-server {cmd} <person> (tern-server devices lists them)"))?; let on = cmd == "suspend"; HostCfg::edit_in(&hdir, |c| r = c.set_suspended(&p, on).map(|_| if on { format!("{p} suspended: disconnected, sessions stopped, automations off. Nothing deleted (tern-server resume {p}).") } else { format!("{p} can connect again; their automations turn on again.") })); }
+        "undo-remove" => { let p = arg(1).trim().to_string(); HostCfg::edit_in(&hdir, |c| r = c.undo_remove(&p, now_ms()).map(|x| format!("{} is back ({} device{}); automations turned off at removal stay off.", x.person, x.devices.len(), if x.devices.len() == 1 { "" } else { "s" }))); }
+        "ends" => {
+            let d = device_named(&c, arg(1)).ok_or("tern-server ends <device> <YYYY-MM-DD|never>")?;
+            let at = match arg(2) { "never" | "" => 0, day => jiff::civil::Date::strptime("%Y-%m-%d", day).ok().and_then(|d| d.to_zoned(jiff::tz::TimeZone::system()).ok()).map(|z| z.timestamp().as_millisecond() as u64).ok_or("A day as YYYY-MM-DD, or never")? };
+            HostCfg::edit_in(&hdir, |c| r = c.set_ends(&d, at).map(|_| if at == 0 { "Its access never ends".into() } else { format!("Its access ends {}", arg(2)) }));
+        }
+        _ => return Err(HELP.into()),
+    }
+    let said = r?;
+    log(&format!("{cmd}: {}", a[1..].join(" ")));
+    println!("{said}");
+    Ok(())
+}
+/// (0.11.0) The activity log, newest first.
+fn activity_cmd(person: &str) -> Result<(), String> {
+    let t = std::fs::read_to_string(crate::core::remote::dir().join("activity.jsonl")).unwrap_or_default();
+    let mut n = 0;
+    for v in t.lines().rev().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).filter(|v| person.is_empty() || v["person"].as_str().is_some_and(|p| p.eq_ignore_ascii_case(person))).take(200) {
+        let at = v["at"].as_u64().unwrap_or(0);
+        let when = jiff::Timestamp::from_millisecond(at as i64).map(|t| t.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+        println!("{when}  {:<14} {:<18} {:<16} {}", v["person"].as_str().unwrap_or(""), v["device"].as_str().unwrap_or(""), v["action"].as_str().unwrap_or(""), v["target"].as_str().unwrap_or(""));
+        n += 1;
+    }
+    if n == 0 { println!("Nothing recorded yet"); }
+    Ok(())
+}
+/// (0.11.0) The owner's settings for the team.
+fn team_cmd(a: &[&str]) -> Result<(), String> {
+    use crate::core::remote::auth::HostCfg;
+    let hdir = crate::core::remote::dir();
+    if a.len() >= 3 {
+        let (k, v) = (a[1], a[2]);
+        let yes = |v: &str| matches!(v, "on" | "yes" | "true");
+        let num = |v: &str| if matches!(v, "none" | "never" | "off" | "0") { Ok(0.0) } else { v.trim_start_matches('$').parse::<f64>().map_err(|_| format!("Not a number: {v}")) };
+        let mut r = Ok(());
+        let n = num(v);
+        HostCfg::edit_in(&hdir, |c| r = match k {
+            "cap" => n.clone().map(|x| c.team.cap_cents = (x * 100.0).round() as u64),
+            "sessions" => n.clone().map(|x| c.team.max_sessions = x as u32),
+            "idle" => n.clone().map(|x| c.team.idle_min = x as u32),
+            "members-skip" => { c.team.members_skip = yes(v); Ok(()) }
+            "members-update" => { c.team.members_update = yes(v); Ok(()) }
+            "members-switches" => { c.team.members_switches = yes(v); Ok(()) }
+            "members-everything" => { c.team.members_everything = yes(v); Ok(()) }
+            _ => Err(format!("No setting {k} (cap, sessions, idle, members-skip, members-update, members-switches, members-everything)")),
+        });
+        r?;
+        log(&format!("team: {k} {v}"));
+    }
+    let t = HostCfg::load_in(&hdir).team;
+    let on = |b: bool| if b { "on" } else { "off" };
+    println!("cap                 {}  (spending per person per month on the company key)", if t.cap_cents == 0 { "none".into() } else { format!("${:.2}", t.cap_cents as f64 / 100.0) });
+    println!("sessions            {}  (running sessions per person)", if t.max_sessions == 0 { "no limit".into() } else { t.max_sessions.to_string() });
+    println!("idle                {}  (stop sessions idle this many minutes)", if t.idle_min == 0 { "never".into() } else { format!("{} min", t.idle_min) });
+    println!("members-skip        {}  (members may skip permissions)", on(t.members_skip));
+    println!("members-update      {}  (members may update or restart the server)", on(t.members_update));
+    println!("members-switches    {}  (members may change Docker Auto, Claude's browser, members' network)", on(t.members_switches));
+    println!("members-everything  {}  (members may set an automation to Everything)", on(t.members_everything));
+    Ok(())
 }

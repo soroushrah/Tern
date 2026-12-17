@@ -34,7 +34,7 @@ pub fn edit<T>(inner: &Inner, root: &str, f: impl FnOnce(&mut AutoState) -> T) -
     if st != before { for a in st.automations.iter_mut() { a.runs.truncate(30); let n = a.seen.len(); if n > 500 { a.seen.drain(..n - 500); } } if let Ok(t) = serde_json::to_string_pretty(&st) { super::auth::write_private(&file(inner, root), &t); } }
     r
 }
-fn roots(inner: &Inner) -> Vec<String> {
+pub(crate) fn roots(inner: &Inner) -> Vec<String> {
     let dir = host::dir_of(inner).join("auto");
     std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok()).filter_map(|t| serde_json::from_str::<AutoState>(&t).ok()).map(|s| s.root).filter(|r| !r.is_empty()).collect()
 }
@@ -509,8 +509,12 @@ pub fn save(inner: &Inner, root: &str, mut a: Automation, by: &str) -> Result<St
     if let Trigger::Schedule { at: Some(at), .. } = &a.trigger { if !au::valid_at(at) { return Err(format!("\"{at}\" is not a time of the day: use HH:MM, 00:00 to 23:59")) } }
     if !a.tz.is_empty() && jiff::tz::TimeZone::get(&a.tz).is_err() { return Err(format!("\"{}\" is not a time zone this machine knows (use an IANA name such as Europe/Berlin)", a.tz)) }
     if a.id.is_empty() { a.id = format!("au{}", crate::core::store::uid()); }
-    // whose it is: the one saving it, as this machine knows them (never what the device says)
-    a.by_id = by.into(); a.by_owner = host::is_owner(inner, by); a.machine = true;
+    // (0.11.0) an automation someone else made: only its maker's person or the owner changes it, and it stays theirs
+    let old = load(inner, root).automations.into_iter().find(|x| x.id == a.id);
+    if let Some(o) = &old { if !host::may_change_auto(inner, by, &o.by_id) { return Err("Only who made it (or the server's owner) changes it".into()) } }
+    // whose it is: the one who made it (the one saving a new one), as this machine knows them (never what the device says)
+    match old.as_ref().filter(|o| !o.by_id.is_empty()) { Some(o) => { a.by_id = o.by_id.clone(); a.by_owner = o.by_owner; } None => { a.by_id = by.into(); a.by_owner = host::is_owner(inner, by); } }
+    a.machine = true;
     if let Trigger::Webhook { token, .. } = &mut a.trigger { if token.len() < 16 || token.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_') { *token = random_hex(16); } }
     a.project = Some(root.to_string());
     let id = a.id.clone();

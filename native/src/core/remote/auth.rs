@@ -44,8 +44,30 @@ pub fn random_hex(n: usize) -> String { use rand::RngCore; let mut b = vec![0u8;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Trusted { pub id: String, pub name: String, pub added_ms: u64, #[serde(default)] pub last_ms: u64,
-    /// "owner" (changes the machine: its Claude login, keys, devices) or "member"; "" from before 0.6.5 counts as owner
-    #[serde(default, skip_serializing_if = "String::is_empty")] pub role: String }
+    /// "owner" (changes the machine: its Claude login, keys, devices), "member", or (0.11.0) "viewer" (opens and
+    /// watches, changes nothing); "" from before 0.6.5 counts as owner
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub role: String,
+    /// (0.11.0) the person this device belongs to ("" = the device's own name): a person's devices share role, usage,
+    /// limits and sessions
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub person: String,
+    /// (0.11.0) suspended by the owner: not let in, nothing deleted (undone by Resume)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub suspended: bool,
+    /// (0.11.0) access ends then (ms; 0 never): from that time it is suspended
+    #[serde(default, skip_serializing_if = "is_zero")] pub ends_ms: u64 }
+fn is_zero(n: &u64) -> bool { *n == 0 }
+impl Trusted {
+    /// The person's name: their own, or the device's.
+    pub fn who(&self) -> &str { if self.person.is_empty() { &self.name } else { &self.person } }
+    /// Let in now: not suspended and its access has not ended.
+    pub fn active(&self, now: u64) -> bool { !self.suspended && (self.ends_ms == 0 || now < self.ends_ms) }
+}
+/// (0.11.0) A person taken out by the owner, kept 20 days so it can be undone (their devices as they were).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Removed { pub person: String, pub devices: Vec<Trusted>, pub at_ms: u64,
+    /// who their sessions and automations were given to ("" = turned off)
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub gave_to: String }
+pub const UNDO_MS: u64 = 20 * 24 * 3600 * 1000;
+pub fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
 
 /// The host's settings, kept in remote/host.json.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -67,23 +89,53 @@ pub struct HostCfg {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub gh_listed: bool,
     /// devices GitHub let in that were taken out here since: not let in again by GitHub, only by pairing by hand
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub gh_removed: Vec<String>,
+    /// (0.11.0) people removed in the last 20 days (Undo brings them back)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub removed: Vec<Removed>,
+    /// (0.11.0) the owner's settings for the team (the Team page; `tern-server team`)
+    #[serde(default)] pub team: TeamCfg,
 }
+/// (0.11.0) The owner's settings for people on this server. Defaults keep what was before, except who may update.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TeamCfg {
+    /// spending cap per person per month on the company key, in US cents (0 = none)
+    #[serde(default, skip_serializing_if = "is_zero")] pub cap_cents: u64,
+    /// running sessions per person (0 = no limit)
+    #[serde(default, skip_serializing_if = "is_zero32")] pub max_sessions: u32,
+    /// stop sessions idle this many minutes (no turn, nobody watching; 0 = never)
+    #[serde(default, skip_serializing_if = "is_zero32")] pub idle_min: u32,
+    /// members may start or switch a session to "skip permissions"
+    #[serde(default = "yes")] pub members_skip: bool,
+    /// members may update or restart the server (default: the owner only)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub members_update: bool,
+    /// members may change machine-wide switches (Docker Auto, Claude's browser, members' network)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub members_switches: bool,
+    /// members may set an automation to "Everything" (skip permissions)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub members_everything: bool,
+}
+impl Default for TeamCfg { fn default() -> Self { TeamCfg { cap_cents: 0, max_sessions: 0, idle_min: 0, members_skip: true, members_update: false, members_switches: false, members_everything: false } } }
+fn yes() -> bool { true }
+fn is_zero32(n: &u32) -> bool { *n == 0 }
 
 /// A one-time pairing code of a Tern Server (`tern-server pair`), kept in remote/pair.json while it is valid: its
 /// salt and Argon2 hash (never the code), when it ends, and wrong tries (5 end it). The running server reads it at
 /// each knock, so the command that makes it needs no way to talk to the server.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct PairCode { pub salt: String, pub hash: String, pub until_ms: u64, #[serde(default)] pub tries: u32 }
+pub struct PairCode { pub salt: String, pub hash: String, pub until_ms: u64, #[serde(default)] pub tries: u32,
+    /// (0.11.0) `tern-server pair --for Ann`: the device paired with it is Ann's
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub person: String }
 pub const PAIR_MS: u64 = 10 * 60 * 1000;
 /// Letters easy to read and type (no 0/O, 1/I/L): 31 of them, 12 in a code (60 bits; 5 tries).
 const PAIR_ABC: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-pub fn new_pair_code(dir: &Path, now: u64) -> String {
+pub fn new_pair_code(dir: &Path, now: u64) -> String { new_pair_code_for(dir, now, "") }
+/// (0.11.0) A pairing code for a named person (their devices share one role and their sessions).
+pub fn new_pair_code_for(dir: &Path, now: u64, person: &str) -> String {
     use rand::Rng;
     let mut r = rand::thread_rng();
     let raw: String = (0..12).map(|_| PAIR_ABC[r.gen_range(0..PAIR_ABC.len())] as char).collect();
     let code = format!("{}-{}-{}", &raw[0..4], &raw[4..8], &raw[8..12]);
     let salt = random_hex(16);
-    let p = PairCode { hash: hex::encode(hash(&code, salt.as_bytes())), salt, until_ms: now + PAIR_MS, tries: 0 };
+    let person: String = person.chars().filter(|c| !c.is_control()).take(60).collect::<String>().trim().to_string();
+    let p = PairCode { hash: hex::encode(hash(&code, salt.as_bytes())), salt, until_ms: now + PAIR_MS, tries: 0, person };
     write_private(&dir.join("pair.json"), &serde_json::to_string(&p).unwrap_or_default());
     code
 }
@@ -146,17 +198,83 @@ impl HostCfg {
     pub fn pw_hash(&self) -> Option<(String, [u8; 32])> {
         let (salt, h) = self.pw.as_ref()?; let b = hex::decode(h).ok()?; Some((salt.clone(), <[u8; 32]>::try_from(b.as_slice()).ok()?))
     }
-    pub fn is_trusted(&self, id: &str) -> bool { self.trusted.iter().any(|t| t.id == id) }
+    /// Let in now (on the list, not suspended, its access not ended).
+    pub fn is_trusted(&self, id: &str) -> bool { let now = now_ms(); self.trusted.iter().any(|t| t.id == id && t.active(now)) }
+    /// (0.11.0) On the list, let in or not (suspended or ended): told why when it knocks.
+    pub fn is_known(&self, id: &str) -> bool { self.trusted.iter().any(|t| t.id == id) }
     /// May change the machine itself (its Claude login is theirs to use; keys, devices).
-    pub fn is_owner(&self, id: &str) -> bool { self.trusted.iter().find(|t| t.id == id).is_some_and(|t| t.role != "member") }
+    pub fn is_owner(&self, id: &str) -> bool { self.trusted.iter().find(|t| t.id == id).is_some_and(|t| t.role != "member" && t.role != "viewer" && t.active(now_ms())) }
+    /// (0.11.0) A viewer: opens and watches, changes nothing.
+    pub fn is_viewer(&self, id: &str) -> bool { self.trusted.iter().find(|t| t.id == id).is_some_and(|t| t.role == "viewer") }
+    /// (0.11.0) The person a device belongs to ("" not on the list).
+    pub fn person_of(&self, id: &str) -> String { self.trusted.iter().find(|t| t.id == id).map(|t| t.who().to_string()).unwrap_or_default() }
+    /// (0.11.0) Two devices of one person (a device is its own person when it has no name for one).
+    pub fn same_person(&self, a: &str, b: &str) -> bool { a == b || { let (x, y) = (self.person_of(a), self.person_of(b)); !x.is_empty() && x == y } }
+    /// (0.11.0) A person's devices.
+    pub fn devices_of(&self, person: &str) -> Vec<String> { self.trusted.iter().filter(|t| t.who() == person).map(|t| t.id.clone()).collect() }
+    /// (0.11.0) The people here, in the order they came, each with their role.
+    pub fn people(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = vec![];
+        for t in &self.trusted { if !v.iter().any(|x| x.0 == t.who()) { v.push((t.who().to_string(), if t.role.is_empty() { "owner".into() } else { t.role.clone() })); } }
+        v
+    }
+    /// (0.11.0) A device joins a person (named, or merged into one already here): it takes that person's role.
+    pub fn set_person(&mut self, device: &str, person: &str) -> Result<(), String> {
+        let person: String = person.chars().filter(|c| !c.is_control()).take(60).collect::<String>().trim().to_string();
+        if person.is_empty() { return Err("A name is needed".into()) }
+        let role = self.trusted.iter().find(|t| t.who() == person && t.id != device).map(|t| t.role.clone());
+        let t = self.trusted.iter_mut().find(|t| t.id == device).ok_or("No such device")?;
+        t.person = person; if let Some(r) = role { t.role = r; }
+        Ok(())
+    }
+    /// (0.11.0) A person's role, for all their devices; the last owner cannot stop being one.
+    pub fn set_role(&mut self, person: &str, role: &str) -> Result<(), String> {
+        if !["owner", "member", "viewer"].contains(&role) { return Err(format!("Not a role: {role} (owner, member, viewer)")) }
+        if !self.trusted.iter().any(|t| t.who() == person) { return Err(format!("No such person: {person}")) }
+        if role != "owner" && !self.trusted.iter().any(|t| t.who() != person && t.role != "member" && t.role != "viewer") { return Err("The server needs an owner: make someone else owner first".into()) }
+        for t in self.trusted.iter_mut().filter(|t| t.who() == person) { t.role = role.into(); }
+        Ok(())
+    }
+    /// (0.11.0) Suspend or resume a person (all their devices): nothing is deleted.
+    pub fn set_suspended(&mut self, person: &str, on: bool) -> Result<(), String> {
+        if on && !self.trusted.iter().any(|t| t.who() != person && t.role != "member" && t.role != "viewer" && t.active(now_ms())) { return Err("The server needs an owner who can get in: suspend someone else".into()) }
+        let mut any = false;
+        for t in self.trusted.iter_mut().filter(|t| t.who() == person) { t.suspended = on; if !on && t.ends_ms != 0 && t.ends_ms <= now_ms() { t.ends_ms = 0; } any = true; }
+        if any { Ok(()) } else { Err(format!("No such person: {person}")) }
+    }
+    /// (0.11.0) Access ends on a date (ms; 0 never) for a device.
+    pub fn set_ends(&mut self, device: &str, at: u64) -> Result<(), String> { let t = self.trusted.iter_mut().find(|t| t.id == device).ok_or("No such device")?; t.ends_ms = at; Ok(()) }
+    /// (0.11.0) Take a person out (kept 20 days for Undo). Returns their devices.
+    pub fn remove_person(&mut self, person: &str, gave_to: &str, now: u64) -> Result<Vec<String>, String> {
+        if !self.trusted.iter().any(|t| t.who() != person && t.role != "member" && t.role != "viewer") { return Err("The server needs an owner: make someone else owner first".into()) }
+        let devs: Vec<Trusted> = self.trusted.iter().filter(|t| t.who() == person).cloned().collect();
+        if devs.is_empty() { return Err(format!("No such person: {person}")) }
+        self.trusted.retain(|t| t.who() != person);
+        self.removed.retain(|r| r.person != person && now < r.at_ms + UNDO_MS);
+        self.removed.push(Removed { person: person.into(), devices: devs.clone(), at_ms: now, gave_to: gave_to.into() });
+        Ok(devs.into_iter().map(|t| t.id).collect())
+    }
+    /// (0.11.0) Undo a removal within 20 days: their devices come back as they were.
+    pub fn undo_remove(&mut self, person: &str, now: u64) -> Result<Removed, String> {
+        let i = self.removed.iter().position(|r| r.person == person && now < r.at_ms + UNDO_MS).ok_or(format!("Nothing to undo for {person} (removed more than 20 days ago, or not removed)"))?;
+        let r = self.removed.remove(i);
+        for d in &r.devices { if !self.trusted.iter().any(|t| t.id == d.id) { self.trusted.push(d.clone()); } }
+        Ok(r)
+    }
     pub fn trust(&mut self, id: &str, name: &str, now: u64) {
         // let in again by hand (pairing): GitHub may let it in again too
+        self.gh_removed.retain(|x| x != id);
+        self.trust_as(id, name, now, "")
+    }
+    /// (0.11.0) Let in, as a named person's device (a pairing code made `--for` them).
+    pub fn trust_as(&mut self, id: &str, name: &str, now: u64, person: &str) {
         self.gh_removed.retain(|x| x != id);
         if let Some(t) = self.trusted.iter_mut().find(|t| t.id == id) { t.name = name.into(); t.last_ms = now; } else {
             // the first device is the owner; later ones are members (the owner makes another one owner if wanted)
             let role = if self.trusted.is_empty() { "owner" } else { "member" };
             for t in self.trusted.iter_mut() { if t.role.is_empty() { t.role = "owner".into(); } }
-            self.trusted.push(Trusted { id: id.into(), name: name.into(), added_ms: now, last_ms: now, role: role.into() });
+            self.trusted.push(Trusted { id: id.into(), name: name.into(), added_ms: now, last_ms: now, role: role.into(), ..Default::default() });
+            if !person.is_empty() { let _ = self.set_person(id, person); }
         }
     }
 }
@@ -181,6 +299,32 @@ impl Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// (0.11.0) People: a device paired "for" a person is theirs; a device joining a person takes their role; a role is a
+    /// person's (all their devices); the server always keeps an owner who can get in; Remove is undone within 20 days.
+    #[test]
+    fn people_own_devices_and_the_server_keeps_an_owner() {
+        let d = std::env::temp_dir().join(format!("tern-people-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let code = new_pair_code_for(&d, 1_000, "  Ann ");
+        let pc = take_pair_code(&d, 2_000).unwrap(); assert_eq!(pc.person, "Ann"); assert!(!code.is_empty());
+        let mut c = HostCfg::default();
+        c.trust("mac", "Boss's Mac", 1); c.trust_as("laptop", "Laptop", 2, "Ann"); c.trust("tablet", "iPad", 3);
+        assert_eq!(c.person_of("laptop"), "Ann"); assert_eq!(c.person_of("tablet"), "iPad", "no person: the device's own name");
+        assert!(c.is_owner("mac") && !c.is_owner("laptop"));
+        c.set_role("Ann", "viewer").unwrap();
+        c.set_person("tablet", "Ann").unwrap();
+        assert_eq!(c.trusted[2].role, "viewer", "joining a person takes their role");
+        assert!(c.same_person("laptop", "tablet") && !c.same_person("laptop", "mac"));
+        assert_eq!(c.people().len(), 2);
+        assert!(c.set_role("Boss's Mac", "member").is_err(), "the last owner stays one");
+        assert!(c.set_suspended("Boss's Mac", true).is_err(), "the last owner who can get in is not suspended");
+        c.set_suspended("Ann", true).unwrap(); assert!(!c.is_trusted("laptop") && c.is_known("laptop"));
+        c.set_suspended("Ann", false).unwrap(); assert!(c.is_trusted("tablet"));
+        c.set_ends("laptop", now_ms() - 1).unwrap(); assert!(!c.is_trusted("laptop"), "access ended");
+        let gone = c.remove_person("Ann", "", 10_000).unwrap(); assert_eq!(gone.len(), 2); assert!(!c.is_known("laptop"));
+        assert!(c.undo_remove("Ann", 10_000 + UNDO_MS + 1).is_err(), "not after 20 days");
+        c.undo_remove("Ann", 20_000).unwrap(); assert!(c.is_known("laptop") && c.is_known("tablet"));
+        assert!(c.remove_person("Boss's Mac", "", 1).is_err(), "the last owner is not removed");
+    }
     #[test]
     fn the_password_proves_itself_without_being_sent() {
         let mut cfg = HostCfg::default(); cfg.set_password(Some("correct horse"));

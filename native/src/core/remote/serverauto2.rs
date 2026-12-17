@@ -384,6 +384,19 @@ pub fn set_on(inner: &Inner, id: &str, on: bool, by: &str) -> Result<Auto2, Stri
     Ok(a)
 }
 impl Auto2 { fn then_rules(&self) -> Vec<String> { vec![self.then.reply.clone(), self.then.set_rule.clone(), self.then.send_rule.clone()] } }
+/// (0.11.0) A removed person's automation: given to another device (it goes on, on that person's account), or
+/// turned off.
+pub fn set_by_on(inner: &Inner, id: &str, to: Option<&str>) {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut a) = get(inner, id) else { return };
+    match to { Some(d) => a.by = d.to_string(), None => a.on = false }
+    put(inner, &a);
+}
+/// (0.11.0) Turned on again by the machine (a suspended person resumed).
+pub fn set_on_by_owner(inner: &Inner, id: &str, on: bool) {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mut a) = get(inner, id) { a.on = on; put(inner, &a); }
+}
 pub fn delete(inner: &Inner, id: &str, by: &str) -> Result<(), String> {
     let a = get(inner, id).ok_or("No such automation")?;
     if a.by != by && !host::is_owner(inner, by) { return Err("Only who made it (or the machine's owner) deletes it".into()) }
