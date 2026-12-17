@@ -4,7 +4,7 @@ How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, Pr
 
 ## The menu bar
 
-- Tern menu: "About Tern" (toast "Tern <version> · a light IDE with Claude Code built in"), "Check for Updates…", "Settings…", "Keyboard Shortcuts…" (Settings → Shortcuts; ⌘K ⌘S in the VS Code and Zed presets), "Install 'tern' Command…", "New Window", "Keep Mac Awake (on / off)", Services, "Hide Tern" (⌘H), "Hide Others" (⌥⌘H), "Show All", "Quit Tern" (⌘Q).
+- Tern menu: "About Tern" (toast "Tern <version> · a light IDE with Claude Code built in"), "Check for Updates…", "Settings…", "Keyboard Shortcuts…" (Settings → Shortcuts; ⌘K ⌘S in the VS Code and Zed presets), "Install 'tern' Command…", "New Window", "Keep Awake (on / off)", Services, "Hide Tern" (⌘H), "Hide Others" (⌥⌘H), "Show All", "Quit Tern" (⌘Q).
 - File: "New Tab" (⌘T, a new web page tab; opens the Web panel), "Open Location…" (⌘L, the web address bar), "Open Folder…", "Save", "Close Tab" (⌘W: the file tab in the editor, the page tab in the Web panel), "Reopen Closed Tab" (0.9.1; ⌘⇧T in the VS Code, Zed and Sublime Text presets; topic editor).
 - Edit: "Undo", "Redo", "Cut", "Copy", "Paste", "Select All" (they act on whatever has the keyboard: a text box, the editor, or a web page), and the submenu "Find": "Find…" (⌘F: find in the file, in the web page, or in the Claude conversation, depending on what is shown), "Replace…", "Find in Files…", "Replace in Files…", "Select Next Occurrence", "Select All Occurrences".
 - Git (0.9.1): "Review Changes", "Next Change", "Previous Change", "Annotate with Git Blame", "Show Local History" (topic git). Code also has "Insert Live Template…" and "Surround With…" (topic editor).
@@ -42,7 +42,7 @@ How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, Pr
 
 - Tern runs the user's own Claude Code (version 2.1.0 or newer, signed in). It looks for `claude` in `TERN_CLAUDE_BIN`, `~/.local/bin/claude`, /opt/homebrew/bin, /usr/local/bin, then the login shell's PATH. An API key (ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN) or Bedrock / Vertex / Foundry setup counts as signed in.
 - Checked at start, whenever Tern comes back to the front while something is wrong, and after a session fails to start.
-- Not installed: "Claude Code isn't installed" ("Tern's chat runs Claude Code, Anthropic's coding agent, on this Mac. Install it once (about a minute); Tern notices when it's ready.") with "Install Claude Code" (runs the official installer `curl -fsSL https://claude.ai/install.sh | bash` in a terminal tab). Messages stay in the box instead of being sent; this card cannot be dismissed.
+- Not installed: "Claude Code isn't installed" ("Tern's chat runs Claude Code, Anthropic's coding agent. Install it once (about a minute); Tern notices when it's ready.") with "Install Claude Code" (runs the official installer `curl -fsSL https://claude.ai/install.sh | bash` in a terminal tab). Messages stay in the box instead of being sent; this card cannot be dismissed.
 - Too old: "Claude Code X is too old for Tern" / "Tern needs Claude Code 2.1.0 or newer. Updating keeps your sessions and settings." with "Update Claude Code" (`claude update`).
 - Signed out: "Sign in to Claude Code" / "Claude Code is installed but not signed in, so Claude can't answer yet. Signing in opens your browser." with "Sign in" (`claude auth login`).
 - Also "Check again" ("Checking…"), "Instructions" (Claude Code's setup page) and "Not now" (except when not installed). While a fix runs: "Waiting for it to finish in the terminal below…"; Tern rechecks every 3 seconds for up to 10 minutes and says "Claude Code is ready". With no project open the fix cannot run in a terminal tab: "Open a folder first, or run in a terminal: <command>".
@@ -51,9 +51,9 @@ How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, Pr
 
 ## Keeping the Mac awake
 
-- The ☕ in the status bar, Tern menu → "Keep Mac Awake (on / off)", or Settings → General → "Keep this Mac awake" (Off / On / "On, screen may sleep"). Uses macOS `caffeinate` tied to Tern: On keeps display and system awake, "On, screen may sleep" lets the display sleep. Ends when Tern quits.
-- Status bar shows "Awake"; tooltip "This Mac stays awake while Tern is open. Click to let it sleep." (or "Keep this Mac awake while Tern is open" when off). Toasts "This Mac stays awake while Tern is open" / "The Mac sleeps as usual again".
-- While another Mac is connected to this one (remote access), this Mac stays awake by itself (screen may sleep), shown as "Awake · Mac connected". Turning it off then keeps it off until that Mac leaves.
+- The ☕ in the status bar, Tern menu → "Keep Awake (on / off)", or Settings → General → "Keep awake" (0.10.1: was "Keep this Mac awake") (Off / On / "On, screen may sleep"). Uses macOS `caffeinate` tied to Tern: On keeps display and system awake, "On, screen may sleep" lets the display sleep. Ends when Tern quits.
+- Status bar shows "Awake"; tooltip "Kept awake while Tern is open. Click to let it sleep." (or "Keep awake while Tern is open" when off). Toasts "Kept awake while Tern is open" / "Keep awake is off".
+- While another Mac is connected to this one (remote access), this Mac stays awake by itself (screen may sleep), shown as "Awake · connected". Turning it off then keeps it off until that Mac leaves.
 
 ## More windows (New Window)
 

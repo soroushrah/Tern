@@ -177,7 +177,7 @@ pub fn setup_files_ex(home: &std::path::Path) -> (Vec<SetupFile>, Vec<String>) {
             Ok(t) if rel == "settings.json" => {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else { skipped.push("settings.json (not valid JSON)".into()); return };
                 let (v, left) = safe_settings(&v);
-                if !left.is_empty() { skipped.push(format!("from settings.json: {} (keys, logins and this Mac's commands stay here)", left.join(", "))); }
+                if !left.is_empty() { skipped.push(format!("from settings.json: {} (keys, logins and local commands stay here)", left.join(", "))); }
                 out.push((rel, serde_json::to_string_pretty(&v).unwrap_or_default(), mode, false));
             }
             Ok(t) => out.push((rel, t, mode, false)),

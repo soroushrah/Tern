@@ -37,7 +37,7 @@ fn fixture(home: &std::path::Path) -> serde_json::Value {
                       {"id": "i2", "kind": "task", "title": "Upgrade Vue to 3.5", "summary": "Done: 3 files changed, tests pass.", "state": "seen", "created": 1797300000000u64}]},
         {"id": "r", "name": "api", "root": "tern://m-office/home/me/api", "color": "#e0a050", "tabs": [], "sessions": [sess("s2")], "activeSession": "s2", "split": "1", "panes": ["s2"]}],
         "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "claudeEngine": "stream",
-            "remoteMacs": [{"id": "m-office", "name": "Office server", "server": true}, {"id": "m-studio", "name": "Studio Mac"}]},
+            "remoteMacs": [{"id": "m-office", "name": "Office server", "server": true}, {"id": "m-studio", "name": "Studio"}]},
         "automations": [{"id": "a1", "name": "Review new pull requests", "enabled": true, "describe": "Every hour, review new pull requests and put the review in the Inbox.", "trigger": {"kind": "schedule", "every_min": 60}, "steps": [{"kind": "session", "title": "PR reviewer"}], "project": proj.to_string_lossy()},
                         {"id": "a2", "name": "Morning summary", "enabled": false, "describe": "Every weekday at 9:00, summarize yesterday's commits.", "trigger": {"kind": "schedule", "every_min": 0, "at": "09:00"}, "steps": [], "project": proj.to_string_lossy()}],
         "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}, "showTree": true})

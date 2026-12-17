@@ -287,7 +287,7 @@ fn run() -> Result<(), String> {
             let on = crate::core::remote::serverauto2::automations(&inner).iter().any(|a| a.on) && !crate::core::remote::serverauto2::paused(&inner);
             if conn || busy || on { idle_since = now_ms(); }
             if let Some(why) = crate::core::remote::localengine::should_stop(&dir(), conn, busy, on, idle_since, now_ms()) {
-                log(&format!("this Mac's engine stops: {why}"));
+                log(&format!("the background engine stops: {why}"));
                 let _ = std::fs::remove_file(crate::core::remote::localengine::restart_file(&dir()));
                 STOP.store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -318,7 +318,7 @@ fn pair() -> Result<(), String> {
     let s = pairing_string(&id, &code, addr.as_deref());
     println!("Pairing string (valid 10 minutes, for one device):\n\n  {s}\n");
     if let Some(q) = qr(&s) { println!("{q}"); }
-    println!("In Tern on your laptop: the globe in the project tab bar → Connect to a Mac or server… → paste it (or type the ID and the code {code}).");
+    println!("In Tern on your laptop: the globe in the project tab bar → Connect to a machine… → paste it (or type the ID and the code {code}).");
     if running_pid().is_none() { println!("\nTern Server is not running yet: tern-server service install (or tern-server run)."); }
     log("a pairing code was made");
     Ok(())

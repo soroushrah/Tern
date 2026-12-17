@@ -375,7 +375,7 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
     let Ok(Ok(Msg::Hello { name, version, caps, .. })) = tokio::time::timeout(HELLO_WAIT, read_msg_max(recv, MAX_PRE)).await else { return None };
     // as a device calls itself, without anything that could forge a line in a log
     let name: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
-    if version != VERSION { let _ = write_msg(send, &Msg::Denied { why: format!("The other Mac has a different Tern (protocol {version}, here {VERSION}). Update both to the same version.") }).await; return None }
+    if version != VERSION { let _ = write_msg(send, &Msg::Denied { why: format!("The other machine has a different Tern (protocol {version}, here {VERSION}). Update both to the same version.") }).await; return None }
     let welcome = |home: String| Msg::Welcome { home, name: inner.name.clone(), version: crate::core::update::current().to_string(), caps: super::proto::caps() };
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     if inner.cfg.lock().unwrap().is_trusted(guest) {
@@ -415,7 +415,7 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
     if let (Some(proof), Some((_, hash))) = (proof, pw) {
         let now = now_ms();
         let locked = inner.cfg.lock().unwrap().guard.locked(now);
-        if let Some(ms) = locked { let _ = write_msg(send, &Msg::Denied { why: format!("Too many wrong passwords: the password works again in {} min. You can connect without it and be let in on the other Mac.", ms.div_ceil(60_000)) }).await; return None }
+        if let Some(ms) = locked { let _ = write_msg(send, &Msg::Denied { why: format!("Too many wrong passwords: the password works again in {} min. You can connect without it and be let in there.", ms.div_ceil(60_000)) }).await; return None }
         if auth::check(&hash, &nonce, guest, &inner.me, &proof) {
             { let fresh = HostCfg::edit_in(&inner.dir, |c| { c.guard.ok(); c.trust(guest, &name, now); }); apply_cfg(inner, fresh); }
             write_msg(send, &welcome(home)).await.ok()?; return Some((name, caps))
@@ -426,7 +426,7 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
         return None
     }
     // no password given: ask (one question at a time, so nobody can flood the screen)
-    if !inner.asks.lock().unwrap().is_empty() { let _ = write_msg(send, &Msg::Denied { why: "The other Mac is answering another request. Try again in a moment.".into() }).await; return None }
+    if !inner.asks.lock().unwrap().is_empty() { let _ = write_msg(send, &Msg::Denied { why: "The other machine is answering another request. Try again in a moment.".into() }).await; return None }
     let ask = inner.next.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = oneshot::channel();
     inner.asks.lock().unwrap().insert(ask, tx);
@@ -440,7 +440,7 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
     if allowed {
         { let fresh = HostCfg::edit_in(&inner.dir, |c| c.trust(guest, &name, now_ms())); apply_cfg(inner, fresh); }
         write_msg(send, &welcome(home)).await.ok()?; Some((name, caps))
-    } else { let _ = write_msg(send, &Msg::Denied { why: if timed_out { "Nobody clicked Allow on the other Mac within 2 minutes. Try again, or connect with its password.".into() } else { "Not allowed on the other Mac.".into() } }).await; None }
+    } else { let _ = write_msg(send, &Msg::Denied { why: if timed_out { "Nobody clicked Allow there within 2 minutes. Try again, or connect with its password.".into() } else { "Not allowed there.".into() } }).await; None }
 }
 
 fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> impl std::future::Future<Output = Result<T, String>> {
@@ -801,7 +801,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         // only what is missing; never a login. On a shared server only its owners change its Claude.
         Op::Call { f, args } if f == "claude_setup_put" => {
             if !is_owner(inner, guest) { return Err("Only the server's owner can change its Claude setup".into()) }
-            let files: Vec<crate::core::serversetup::SetupFile> = serde_json::from_value(args["files"].clone()).map_err(|_| "No files (update Tern on this Mac)".to_string())?;
+            let files: Vec<crate::core::serversetup::SetupFile> = serde_json::from_value(args["files"].clone()).map_err(|_| "No files (update Tern here)".to_string())?;
             let home = crate::core::serversetup::home().ok_or("No home folder here")?;
             let (added, kept) = blocking(move || crate::core::serversetup::apply_setup(&home, &files)).await?;
             json!({ "added": added, "kept": kept })
@@ -866,7 +866,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         // update this Tern (asked from the other Mac): the window does it, after Claude is done here
         Op::Call { f, .. } if f == "update" => {
             // a Tern Server updates itself (tern-server update); a Mac's window updates its app
-            if !inner.cfg.lock().unwrap().server && crate::core::update::running_app().is_none() { return Err("The other Mac runs a development build of Tern: it cannot update itself".into()) }
+            if !inner.cfg.lock().unwrap().server && crate::core::update::running_app().is_none() { return Err("The other machine runs a development build of Tern: it cannot update itself".into()) }
             let name = inner.guests.lock().unwrap().get(&no).map(|g| g.0.clone()).unwrap_or_default();
             (inner.ui)(HostEv::UpdateWanted { name }); json!("started")
         }
@@ -1650,7 +1650,7 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
     for a in crate::core::runtimes::shell_args(&crate::core::fsx::user_shell(), cmd, &mut env) { c.arg(a); }
     c.cwd(cwd); c.env("TERM", "xterm-256color"); c.env("PATH", crate::backend::extras::full_path());
     for (k, v) in env { c.env(k, v); }
-    let mut child = pair.slave.spawn_command(c).map_err(|e| format!("Could not open a terminal on the other Mac: {e}"))?;
+    let mut child = pair.slave.spawn_command(c).map_err(|e| format!("Could not open a terminal on the other machine: {e}"))?;
     drop(pair.slave);
     let pid = child.process_id().unwrap_or(0);
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
@@ -1880,7 +1880,7 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         f if crate::core::gitlines::HOST_CALLS.contains(&f) => crate::core::gitlines::host_call(a)?,
         f if crate::core::localhistory::HOST_CALLS.contains(&f) => crate::core::localhistory::host_call(a)?,
         f if crate::core::snippets::HOST_CALLS.contains(&f) => crate::core::snippets::host_call(a)?,
-        _ => return Err(format!("Tern on the other Mac does not know \"{f}\" (update both Macs to the same version)")),
+        _ => return Err(format!("Tern on the other machine does not know \"{f}\" (update both to the same version)")),
     })
 }
 

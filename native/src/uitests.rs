@@ -7542,7 +7542,7 @@ fn a_task_of_a_project_on_this_mac_runs_in_this_macs_engine(cx: &mut TestAppCont
     crate::core::remote::localengine::set_id(Some(home.id.clone()));
     let _ = crate::core::remote::link(&home.id);
     wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).engine_online().is_some()));
-    assert_eq!(cx.read(|cx| ws.read(cx).machine_name(&crate::core::remote::join(&home.id, "/"))), "this Mac", "the engine is this Mac, not a server");
+    assert_eq!(cx.read(|cx| ws.read(cx).machine_name(&crate::core::remote::join(&home.id, "/"))), "this device", "the engine is this device, not a server");
     cx.update(|cx| ws.update(cx, |w, cx| { w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
     frame(cx, h);
     assert!(cx.read(|cx| { let w = ws.read(cx); let pid = w.saved.projects[0].id.clone(); w.task_wt_on(&pid) }), "its own worktree by default, as on a server");
@@ -8987,7 +8987,7 @@ fn downloads_go_where_settings_say_never_overwrite_and_say_where(cx: &mut TestAp
     assert_eq!(std::fs::read_to_string(other.join("assets/a.txt")).unwrap(), "a");
     // Find Action: Download to This Mac, for the selected rows
     let notes = format!("{root}/notes.txt");
-    assert!(cx.read(|cx| ws.read(cx).keymap.iter().any(|a| a.id == "Tern.DownloadToMac" && a.title == "Download to This Mac")) && cx.read(|cx| ws.read(cx).keymap.iter().any(|a| a.id == "Tern.DownloadTo")));
+    assert!(cx.read(|cx| ws.read(cx).keymap.iter().any(|a| a.id == "Tern.DownloadToMac" && a.title == "Download Here")) && cx.read(|cx| ws.read(cx).keymap.iter().any(|a| a.id == "Tern.DownloadTo")));
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.files.sel = vec![notes.clone()]; w.run_keymap_action("Tern.DownloadToMac", window, cx); })).unwrap();
     wait_for(cx, h, "notes downloaded", |_| dl.join("notes.txt").exists());
     // "Ask where to save each download": the button asks for a name now

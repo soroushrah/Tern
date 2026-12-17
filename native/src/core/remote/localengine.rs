@@ -53,7 +53,7 @@ pub fn prepare(d: &std::path::Path, me: &str) -> Result<String, String> {
     let id = id_in(d);
     let cfg = d.join("server.json");
     let mut v: serde_json::Value = std::fs::read(&cfg).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| serde_json::json!({}));
-    v["port"] = PORT.into(); v["hook_port"] = HOOK_PORT.into(); v["relays"] = false.into(); v["lan"] = false.into(); v["auto_update"] = false.into(); v["name"] = "This Mac".into();
+    v["port"] = PORT.into(); v["hook_port"] = HOOK_PORT.into(); v["relays"] = false.into(); v["lan"] = false.into(); v["auto_update"] = false.into(); v["name"] = "This device".into();
     super::auth::write_private(&cfg, &serde_json::to_string_pretty(&v).unwrap_or_default());
     // only this Mac's Tern comes in, as its owner: each of its windows has an ID of its own, listed in a file of the
     // engine's folder (0600, in a 0700 folder); a device paired by hand is not kept: nobody else is meant to
@@ -63,7 +63,7 @@ pub fn prepare(d: &std::path::Path, me: &str) -> Result<String, String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     super::auth::HostCfg::edit_in(&remote_dir(d), |c| {
         c.trusted.retain(|t| wins.contains(&t.id));
-        if !c.trusted.iter().any(|t| t.id == me) { c.trust(me, "Tern on this Mac", now); }
+        if !c.trusted.iter().any(|t| t.id == me) { c.trust(me, "Tern window", now); }
         for t in c.trusted.iter_mut() { t.role = "owner".into(); }
         c.enabled = true; c.server = true;
     });
@@ -118,7 +118,7 @@ pub fn off_now(id: &str, roots: &[String]) -> Result<usize, String> {
         return Ok(stopped)
     }
     super::disconnect(id);
-    Err("Tern's engine on this Mac did not answer: its automations may still run. Turn background tasks On, then Off again.".into())
+    Err("The background engine did not answer: its automations may still run. Turn background tasks On, then Off again.".into())
 }
 
 /// The window: make sure this Mac's engine runs (started if not; restarted on this version once it is idle if it runs
@@ -145,7 +145,7 @@ fn start(d: &std::path::Path) -> Result<(), String> {
     // why it could not start (a port taken, …) is kept in its folder
     match std::fs::OpenOptions::new().create(true).append(true).open(d.join("engine.err")) { Ok(f) => { c.stderr(f); } Err(_) => { c.stderr(std::process::Stdio::null()); } }
     unsafe { c.pre_exec(|| { libc::setsid(); Ok(()) }); }
-    let mut child = c.spawn().map_err(|e| format!("Could not start this Mac's engine: {e}"))?;
+    let mut child = c.spawn().map_err(|e| format!("Could not start the background engine: {e}"))?;
     // waited for, so one that ends is not left as a zombie of the window
     std::thread::spawn(move || { let _ = child.wait(); });
     Ok(())

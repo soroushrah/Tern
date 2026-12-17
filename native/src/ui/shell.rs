@@ -610,7 +610,7 @@ impl Workspace {
             .child(div().flex().gap(px(4.)).items_center().children(tabs)
                 .child(iconbtn(t).id("open-folder").hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| w.pick_folder(cx))))
                 // the globe: your Macs (menu), or Connect to a Mac
-                .child(div().relative().child(iconbtn(t).id("connect-mac").relative().child(probe("connect-mac")).hover(|s| s.bg(t.hover)).child(icon("globe", 15., t.mu)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Machines: open a folder on another Mac or server").build(window, cx)).on_click(cx.listener(|w, e: &gpui_kit::ClickEvent, window, cx| { if w.saved.settings.remote_macs.is_empty() { w.open_remote(window, cx); } else { w.remote.menu = !w.remote.menu; if w.remote.menu { w.remote_read_loads(cx); } w.remote.menu_at = Some(e.position()); cx.notify(); } })))))
+                .child(div().relative().child(iconbtn(t).id("connect-mac").relative().child(probe("connect-mac")).hover(|s| s.bg(t.hover)).child(icon("globe", 15., t.mu)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Machines: open a folder on another machine").build(window, cx)).on_click(cx.listener(|w, e: &gpui_kit::ClickEvent, window, cx| { if w.saved.settings.remote_macs.is_empty() { w.open_remote(window, cx); } else { w.remote.menu = !w.remote.menu; if w.remote.menu { w.remote_read_loads(cx); } w.remote.menu_at = Some(e.position()); cx.notify(); } })))))
             .child(div().flex_1().h_full())
             .child(iconbtn(t).id("run").hover(|s| s.bg(t.hover)).child(icon("play", 15., t.green)).on_click(cx.listener(|w, _, window, cx| w.open_overlay("run", window, cx))))
             .child(div().id("search-pill").h(px(32.)).w(px(280.)).rounded(px(10.)).bg(t.island).border_1().border_color(t.bd).text_color(t.mu)
@@ -688,8 +688,8 @@ impl Workspace {
             .children(self.remote_guests_chip(t, cx))
             // ☕: keep this Mac awake, on or off with one click
             .child(div().id("awake").relative().child(probe("awake")).cursor_pointer().flex().items_center().gap(px(5.)).px(px(6.)).h(px(22.)).rounded(px(6.)).when(awake, |d| d.bg(t.amber_soft).text_color(t.amber)).when(!awake, |d| d.text_color(t.fa)).hover(|s| s.text_color(t.tx))
-                .child("☕").when(awake, |d| d.child(if self.remote.awake_auto { "Awake · Mac connected" } else { "Awake" }))
-                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if awake { "This Mac stays awake while Tern is open. Click to let it sleep." } else { "Keep this Mac awake while Tern is open" }).build(window, cx))
+                .child("☕").when(awake, |d| d.child(if self.remote.awake_auto { "Awake · connected" } else { "Awake" }))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if awake { "Kept awake while Tern is open. Click to let it sleep." } else { "Keep awake while Tern is open" }).build(window, cx))
                 .on_click(cx.listener(|w, _, _, cx| w.toggle_awake(cx))))
             .when_some(p.and_then(|p| p.branch.clone()), |d, b| d.child(div().flex().items_center().gap(px(6.)).child(icon("branch", 13., t.mu)).child(b)))
             .when_some(p, |d, p| d.child(if p.git.is_empty() { "clean".to_string() } else { format!("{} changed", p.git.len()) }))
