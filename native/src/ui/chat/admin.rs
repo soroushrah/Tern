@@ -36,11 +36,11 @@ pub fn settings_exists(path: &str) -> bool {
     std::path::Path::new(path).exists()
 }
 /// (object, error, raw text)
+static SETTINGS_KEPT: crate::core::memo::Memo<(Value, Option<String>, String)> = crate::core::memo::Memo::new();
 /// (0.11.3) The screens draw from it every frame: a file here is read again only when it changes (core::memo).
 pub fn read_settings(path: &str) -> (Value, Option<String>, String) {
     if crate::core::remote::is_remote(path) { return read_settings_now(path) }
-    static KEPT: crate::core::memo::Memo<(Value, Option<String>, String)> = crate::core::memo::Memo::new();
-    KEPT.get(path, crate::core::memo::FILES_TTL, &crate::core::memo::stamp(&[path]), || read_settings_now(path))
+    SETTINGS_KEPT.get(path, crate::core::memo::FILES_TTL, &crate::core::memo::stamp(&[path]), || read_settings_now(path))
 }
 fn read_settings_now(path: &str) -> (Value, Option<String>, String) {
     let t = if crate::core::remote::is_remote(path) {
@@ -53,11 +53,15 @@ fn read_settings_now(path: &str) -> (Value, Option<String>, String) {
 /// Raw JSON: the whole file as written (also over a file there that is not valid JSON), only if it did not change
 /// there since it was read.
 pub fn write_settings_whole(path: &str, v: &Value) -> Result<(), String> {
+    SETTINGS_KEPT.forget(path);
     if path.contains("/~/") || crate::core::remote::text_cached(path).is_none() { return Err("Not read from the other machine yet: try again in a moment".into()) }
     crate::core::remote::text_put_async(path, &(serde_json::to_string_pretty(v).unwrap_or_default() + "\n"));
     Ok(())
 }
 pub fn write_settings(path: &str, v: &Value) -> Result<(), String> {
+    // forgotten now and once written (core::memo: a read meanwhile is never kept)
+    struct Again<'a>(&'a str); impl Drop for Again<'_> { fn drop(&mut self) { SETTINGS_KEPT.forget(self.0); } }
+    SETTINGS_KEPT.forget(path); let _again = Again(path);
     if crate::core::remote::is_remote(path) {
         // only a file that was read (never write defaults over one that is still being read)
         let Some(Ok(before)) = (if path.contains("/~/") { None } else { crate::core::remote::text_cached(path) }) else { return Err("Not read from the other machine yet: try again in a moment".into()) };

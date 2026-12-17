@@ -10341,10 +10341,20 @@ fn a_database_connection_goes_through_a_machine_by_its_own_choice(cx: &mut TestA
     click(cx, h, "dbconnect");
     click(cx, h, "dbconnect:m:m-office");
     assert!(cx.read(|cx| ws.read(cx).dd.is_none()), "a pick closes the list");
+    // with SSH on the machine is chosen once, in SSH goes (review of 0.11.3)
+    click(cx, h, "dbconnect"); click(cx, h, "dbconnect:ssh"); click(cx, h, "dbconnect"); clear_probes(); frame(cx, h);
+    assert!(drawn("dbconnect:direct") && !drawn("dbconnect:m:m-office"), "no machine in Connect while SSH is on");
+    click(cx, h, "dbconnect:direct"); click(cx, h, "dbconnect"); click(cx, h, "dbconnect:m:m-office");
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let n = w.db.dlg.as_ref().unwrap().name.clone(); n.update(cx, |s, cx| s.set_value("Office DB", window, cx)); })).unwrap();
     click(cx, h, "dbdlg-save");
     let c = cx.read(|cx| ws.read(cx).db_conns().into_iter().find(|c| c.name == "Office DB")).expect("saved");
     assert_eq!((c.via.as_str(), c.ssh.is_none()), ("m-office", true));
+    // the dialog closed some other way: its list goes with it, never a pick for a screen no longer there
+    click(cx, h, "db-add"); click(cx, h, "dbconnect");
+    assert!(cx.read(|cx| ws.read(cx).dd.is_some()), "the list is open");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.db.dlg = None; cx.notify(); }));
+    frame(cx, h); frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).dd.is_none()), "the list went with its dialog");
 }
 
 /// (0.10.0) A database behind an SSH server only one of your machines reaches: "SSH goes: Through <machine>" (the

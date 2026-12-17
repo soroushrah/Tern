@@ -8,15 +8,18 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-pub struct Memo<V: Clone> { m: Mutex<Option<HashMap<String, (V, Instant, String)>>> }
+/// `forgets` counts them: a value read while it was forgotten (a write going on meanwhile) is used once, never kept.
+pub struct Memo<V: Clone> { m: Mutex<Option<HashMap<String, (V, Instant, String)>>>, forgets: std::sync::atomic::AtomicU64 }
 
 impl<V: Clone> Memo<V> {
-    pub const fn new() -> Self { Memo { m: Mutex::new(None) } }
+    pub const fn new() -> Self { Memo { m: Mutex::new(None), forgets: std::sync::atomic::AtomicU64::new(0) } }
     /// The kept value for `key` while younger than `ttl` and its `stamp` (see `stamp`) is the same; else `f()`, kept.
     pub fn get(&self, key: &str, ttl: Duration, stamp: &str, f: impl FnOnce() -> V) -> V {
         if let Some((v, at, s)) = self.m.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(key))
             && at.elapsed() < ttl && s == stamp { return v.clone() }
+        let before = self.forgets.load(std::sync::atomic::Ordering::SeqCst);
         let v = f();
+        if self.forgets.load(std::sync::atomic::Ordering::SeqCst) != before { return v }
         let mut g = self.m.lock().unwrap_or_else(|e| e.into_inner());
         let m = g.get_or_insert_with(Default::default);
         // a bound: keys that come and go (paths, ids) never pile up
@@ -24,8 +27,8 @@ impl<V: Clone> Memo<V> {
         m.insert(key.to_string(), (v.clone(), Instant::now(), stamp.to_string()));
         v
     }
-    pub fn forget(&self, key: &str) { if let Some(m) = self.m.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.remove(key); } }
-    pub fn clear(&self) { if let Some(m) = self.m.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.clear(); } }
+    pub fn forget(&self, key: &str) { self.forgets.fetch_add(1, std::sync::atomic::Ordering::SeqCst); if let Some(m) = self.m.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.remove(key); } }
+    pub fn clear(&self) { self.forgets.fetch_add(1, std::sync::atomic::Ordering::SeqCst); if let Some(m) = self.m.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.clear(); } }
 }
 
 impl<V: Clone> Default for Memo<V> { fn default() -> Self { Self::new() } }
@@ -65,6 +68,10 @@ mod tests {
         M.forget("b");
         M.get("b", Duration::from_secs(60), "", || { n.fetch_add(1, std::sync::atomic::Ordering::Relaxed); 1.to_string() });
         assert_eq!(n.load(std::sync::atomic::Ordering::Relaxed), 2, "forgotten: read again");
+        // a write going on while it is read (forgotten meanwhile): that read is used once, never kept
+        static W: Memo<u32> = Memo::new();
+        assert_eq!(W.get("k", Duration::from_secs(60), "", || { W.forget("k"); 1 }), 1);
+        assert_eq!(W.get("k", Duration::from_secs(60), "", || 2), 2, "the old value was not kept");
         assert_eq!(stamp(&[d.join("missing")]), "-;");
         let _ = std::fs::remove_dir_all(&d);
     }

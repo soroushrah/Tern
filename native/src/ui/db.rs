@@ -120,6 +120,8 @@ pub struct ConnDlg {
 fn key(conn: &str, db: &str) -> String { format!("{conn}\u{1}{db}") }
 fn env_color(t: &Theme, e: Env) -> gpui_kit::Hsla { match e { Env::Prod => t.red, Env::Staging => t.amber, Env::Dev => t.blue, Env::Local => t.green } }
 
+/// (0.11.3) the saved queries of each project, kept while their folder stays the same (core::memo)
+static QUERIES_KEPT: crate::core::memo::Memo<Vec<(String, String)>> = crate::core::memo::Memo::new();
 impl Workspace {
     /// A project's connections, then the ones shown in every project: kept on this Mac, or for a remote project on the
     /// other Mac (its own, and its global ones), plus this Mac's global ones (they connect from this Mac).
@@ -347,9 +349,8 @@ impl Workspace {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return vec![] };
         if crate::core::remote::is_remote(&root) { return vec![] }
         // (0.11.3) the panel draws from it on every frame: kept while the folder stays the same (core::memo)
-        static KEPT: crate::core::memo::Memo<Vec<(String, String)>> = crate::core::memo::Memo::new();
         let dir = std::path::Path::new(&root).join(".tern/queries");
-        KEPT.get(&root, crate::core::memo::FILES_TTL, &crate::core::memo::stamp(&[&dir]), || {
+        QUERIES_KEPT.get(&root, crate::core::memo::FILES_TTL, &crate::core::memo::stamp(&[&dir]), || {
         let mut v: Vec<(String, String)> = std::fs::read_dir(std::path::Path::new(&root).join(".tern/queries")).into_iter().flatten().flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == "sql")).map(|e| (e.path().file_stem().unwrap_or_default().to_string_lossy().to_string(), e.path().to_string_lossy().to_string())).collect();
         v.sort(); v })
@@ -360,6 +361,7 @@ impl Workspace {
         let slug: String = name.trim().chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect::<String>().trim_matches('-').to_string();
         if slug.is_empty() { return }
         let path = format!("{root}/.tern/queries/{slug}.sql");
+        QUERIES_KEPT.forget(&root);
         match crate::core::fsx::write_file(&path, &ed.read(cx).value()) { Ok(()) => { if let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == tab) { t.title = slug.clone(); } self.flash(&format!("Saved as .tern/queries/{slug}.sql"), cx) } Err(e) => self.flash(&e, cx) }
         self.db.saving = None; cx.notify();
     }
@@ -1126,7 +1128,8 @@ impl Workspace {
         let connect_dd: AnyElement = { let via = self.db.dlg.as_ref().map(|d| d.via.clone()).unwrap_or_default();
             let here = here_conn;
             let mut items = vec![crate::ui::dropdown::item("direct", "Directly"), crate::ui::dropdown::item("ssh", "Through SSH")];
-            if here { for m in &self.saved.settings.remote_macs { items.push(crate::ui::dropdown::item(format!("m:{}", m.id), format!("Through {}", m.name))); } }
+            // (0.10.0) with SSH on, the machine is chosen once: in SSH goes
+            if here && !ssh { for m in &self.saved.settings.remote_macs { items.push(crate::ui::dropdown::item(format!("m:{}", m.id), format!("Through {}", m.name))); } }
             let sel = if ssh { "ssh".to_string() } else if via.is_empty() { "direct".to_string() } else { format!("m:{via}") };
             self.dropdown(t, "dbconnect", &sel, items, "Directly", cx, |w, v, cx| { if let Some(d) = w.db.dlg.as_mut() { match v.as_str() { "direct" => { d.ssh = false; d.via.clear(); } "ssh" => { d.ssh = true; d.via.clear(); } m => { d.ssh = false; d.via = m.trim_start_matches("m:").to_string(); } } } cx.notify(); }) };
         let ssh_dd: Option<AnyElement> = (ssh && here_conn && !self.saved.settings.remote_macs.is_empty()).then(|| { let via = self.db.dlg.as_ref().map(|d| d.via.clone()).unwrap_or_default();

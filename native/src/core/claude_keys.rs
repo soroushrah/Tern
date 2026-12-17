@@ -26,7 +26,8 @@ pub fn add(s: &mut Settings, name: &str, key: &str) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() { return Err("Give the key a name (for example Personal, or the client's name)".into()) }
     if name.chars().count() > 40 { return Err("A shorter name, please (40 letters at most)".into()) }
-    if name == "off" { return Err("Choose another name".into()) }
+    // ("=" is Project Settings' Default in its list)
+    if name == "off" || name == "=" { return Err("Choose another name".into()) }
     let key = key.trim();
     if !key.starts_with("sk-") { return Err("That does not look like a Claude API key (sk-ant-api…) or a token from `claude setup-token` (sk-ant-oat…)".into()) }
     forget_cached();
@@ -137,7 +138,7 @@ mod tests {
         s.claude_default.clear();
         remove(&mut s, "Personal T", &[]).unwrap();
         assert!(s.claude_keys.is_empty() && k(&a, &s).is_none());
-        assert!(add(&mut s, "", "sk-x").is_err() && add(&mut s, "x", "nope").is_err() && add(&mut s, "off", "sk-x").is_err());
+        assert!(add(&mut s, "", "sk-x").is_err() && add(&mut s, "x", "nope").is_err() && add(&mut s, "off", "sk-x").is_err() && add(&mut s, "=", "sk-x").is_err());
     }
     /// (0.10.0) A key that another window's project uses (its own state-2.json), here or on another machine, is not
     /// removed from this window: that project would fail at its next start.
