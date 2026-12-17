@@ -10,8 +10,11 @@ use crate::ui::kit::px;
 use std::cell::Cell;
 use std::rc::Rc;
 
-pub const FONT_SIZE: f32 = 13.0;
-pub const LINE_H: f32 = 18.0;
+/// (0.11.1) The terminal's font size (Settings → General → Terminal font size; 13 by default) and its line height.
+static TERM_FONT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(13);
+pub fn set_font_size(n: u32) { TERM_FONT.store(n.clamp(9, 24), std::sync::atomic::Ordering::Relaxed); }
+#[allow(non_snake_case)] pub fn FONT_SIZE() -> f32 { TERM_FONT.load(std::sync::atomic::Ordering::Relaxed) as f32 }
+#[allow(non_snake_case)] pub fn LINE_H() -> f32 { (FONT_SIZE() * 18.0 / 13.0).round() }
 
 /// One terminal surface: its grid, focus and last measured size.
 /// A point in a terminal's text: (line, column). Lines count from the oldest line kept in the scrollback, so a selection
@@ -62,9 +65,9 @@ pub fn grid(t: &Theme, p: &vt100::Parser, show_cursor: bool, sel: Option<(TextPo
             match runs.last_mut() { Some(l) if l.color == fg && l.background_color == bg && (l.font.weight == gpui_kit::FontWeight::BOLD) == b => l.len += len,
                 _ => runs.push(TextRun { len, font: if b { bold.clone() } else { mono.clone() }, color: fg, background_color: bg, underline: None, strikethrough: None }) }
         }
-        div().h(px(LINE_H)).whitespace_nowrap().child(StyledText::new(text).with_runs(runs))
+        div().h(px(LINE_H())).whitespace_nowrap().child(StyledText::new(text).with_runs(runs))
     });
-    div().font_family(MONO).text_size(px(FONT_SIZE)).line_height(px(LINE_H)).flex().flex_col().children(lines).into_any_element()
+    div().font_family(MONO).text_size(px(FONT_SIZE())).line_height(px(LINE_H())).flex().flex_col().children(lines).into_any_element()
 }
 
 /// The bytes a key sends to a terminal program.
@@ -93,8 +96,8 @@ pub fn fit(surf: &mut TermSurface, window: &mut Window) -> Option<(u16, u16)> {
     let b = surf.bounds.get()?;
     if f32::from(b.size.width) < 50. { return None }
     let fid = window.text_system().resolve_font(&font(MONO));
-    let cw = window.text_system().advance(fid, px(FONT_SIZE), 'm').map(|s| f32::from(s.width)).unwrap_or(7.8);
-    let cols = ((f32::from(b.size.width) / cw).floor() as u16).max(20); let rows = ((f32::from(b.size.height) / (LINE_H * crate::ui::kit::zoom())).floor() as u16).max(5);
+    let cw = window.text_system().advance(fid, px(FONT_SIZE()), 'm').map(|s| f32::from(s.width)).unwrap_or(7.8);
+    let cols = ((f32::from(b.size.width) / cw).floor() as u16).max(20); let rows = ((f32::from(b.size.height) / (LINE_H() * crate::ui::kit::zoom())).floor() as u16).max(5);
     if (rows, cols) != surf.size { surf.size = (rows, cols); surf.parser.set_size(rows, cols); return Some((rows, cols)) }
     None
 }
@@ -102,15 +105,15 @@ pub fn fit(surf: &mut TermSurface, window: &mut Window) -> Option<(u16, u16)> {
 pub fn cell_at(surf: &TermSurface, pos: gpui_kit::Point<Pixels>, window: &mut Window) -> Option<(u16, u16)> {
     let b = surf.bounds.get()?;
     let fid = window.text_system().resolve_font(&font(MONO));
-    let cw = window.text_system().advance(fid, px(FONT_SIZE), 'm').map(|s| f32::from(s.width)).unwrap_or(7.8);
-    let lh = LINE_H * crate::ui::kit::zoom();
+    let cw = window.text_system().advance(fid, px(FONT_SIZE()), 'm').map(|s| f32::from(s.width)).unwrap_or(7.8);
+    let lh = LINE_H() * crate::ui::kit::zoom();
     let x = (f32::from(pos.x) - f32::from(b.origin.x)).max(0.); let y = (f32::from(pos.y) - f32::from(b.origin.y)).max(0.);
     Some((((y / lh) as u16).min(surf.size.0.saturating_sub(1)), (x / cw) as u16))
 }
 /// How far a point is past the top (negative) or bottom (positive) edge of the surface, in lines; 0 inside.
 pub fn past_edge(surf: &TermSurface, pos: gpui_kit::Point<Pixels>) -> f32 {
     let Some(b) = surf.bounds.get() else { return 0. };
-    let lh = LINE_H * crate::ui::kit::zoom(); let (y, top, bottom) = (f32::from(pos.y), f32::from(b.origin.y), f32::from(b.origin.y + b.size.height));
+    let lh = LINE_H() * crate::ui::kit::zoom(); let (y, top, bottom) = (f32::from(pos.y), f32::from(b.origin.y), f32::from(b.origin.y + b.size.height));
     if y < top { (y - top) / lh - 1. } else if y > bottom { (y - bottom) / lh + 1. } else { 0. }
 }
 /// The selected text, line by line.
@@ -161,7 +164,7 @@ pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInter
             if let Some(b) = w.term_key(&k3, &ks, cx) { w.term_send(&k3, &b); }
             cx.notify(); }))
         .on_scroll_wheel(cx.listener(move |w, e: &gpui_kit::ScrollWheelEvent, window, cx| {
-            let lines = match e.delta { gpui_kit::ScrollDelta::Lines(p) => p.y * 3., gpui_kit::ScrollDelta::Pixels(p) => f32::from(p.y) / (LINE_H * crate::ui::kit::zoom()) };
+            let lines = match e.delta { gpui_kit::ScrollDelta::Lines(p) => p.y * 3., gpui_kit::ScrollDelta::Pixels(p) => f32::from(p.y) / (LINE_H() * crate::ui::kit::zoom()) };
             let whole = w.term_surface(&k1).map(|s| scroll_steps(&mut s.scroll_acc, lines)).unwrap_or(lines as i64);
             if whole != 0 {
                 // a program that asked for the mouse (Claude Code's full-screen view) scrolls itself, like in iTerm

@@ -969,7 +969,7 @@ fn the_cli_screen_selects_across_its_scrollback(cx: &mut TestAppContext) {
     }));
     frame(cx, h); frame(cx, h);
     let b = cx.read(|cx| ws.read(cx).cli_surfaces.get("s").and_then(|s| s.bounds.get())).expect("the CLI screen is drawn");
-    let row_y = |r: f32| b.origin.y + px(crate::ui::chat::cliterm::LINE_H * crate::ui::kit::zoom() * (r + 0.5));
+    let row_y = |r: f32| b.origin.y + px(crate::ui::chat::cliterm::LINE_H() * crate::ui::kit::zoom() * (r + 0.5));
     let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); cx.run_until_parked(); };
     let shift = Modifiers { shift: true, ..Default::default() };
     let x = b.origin.x + px(4.);
@@ -1320,7 +1320,7 @@ fn ask_claude_comes_once_after_a_terminal_selection(cx: &mut TestAppContext) {
     }));
     frame(cx, h); frame(cx, h);
     let b = cx.read(|cx| ws.read(cx).terms[0].surf.bounds.get()).expect("the terminal is drawn");
-    let row = |r: f32| b.origin.y + px(crate::ui::chat::cliterm::LINE_H * crate::ui::kit::zoom() * (r + 0.5));
+    let row = |r: f32| b.origin.y + px(crate::ui::chat::cliterm::LINE_H() * crate::ui::kit::zoom() * (r + 0.5));
     let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); cx.run_until_parked(); };
     let m = Modifiers::default();
     let (a, z) = (point(b.origin.x + px(4.), row(1.)), point(b.origin.x + px(120.), row(3.)));
@@ -10128,6 +10128,27 @@ fn a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used(cx: &mu
     assert!(r.is_err_and(|e| e.contains("the project")), "never removed while a project uses it");
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.project_mut() { p.claude_key = None; } let _ = crate::core::claude_keys::remove(&mut w.saved.settings, "Work UI 99", &[]); }));
     crate::core::accounts::set_all([]);
+}
+
+/// (0.11.1) Shell tabs come back after a restart (as VS Code's terminals do): in their folder, with their name and what
+/// their screen showed; a project on another machine keeps its own there. The terminal's font size is a setting.
+#[gpui_kit::test]
+fn terminal_tabs_come_back_after_a_restart(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    let root = st["projects"][0]["root"].as_str().unwrap().to_string();
+    st["terms"] = json!([{ "proj": "p", "title": "server", "cwd": root, "text": "$ npm run dev\nready on :3000" }, { "proj": "gone", "title": "x", "cwd": root }]);
+    st["settings"]["termFont"] = json!(15);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let back = cx.read(|cx| ws.read(cx).terms.iter().map(|t| (t.title.clone(), t.cwd.clone(), t.surf.parser.screen().contents())).collect::<Vec<_>>());
+    assert_eq!(back.len(), 1, "only the tabs of projects still here: {back:?}");
+    assert_eq!((back[0].0.as_str(), back[0].1.as_str()), ("server", root.as_str()));
+    assert!(back[0].2.contains("ready on :3000") && back[0].2.contains("restored"), "{}", back[0].2);
+    assert_eq!(crate::ui::chat::cliterm::FONT_SIZE(), 15.0, "the terminal font size setting");
+    crate::ui::chat::cliterm::set_font_size(13);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.open_term(cx); w.terms_snapshot(); }));
+    let kept = cx.read(|cx| ws.read(cx).saved.terms.len());
+    assert_eq!(kept, 2, "a new shell tab is kept too");
 }
 
 /// (0.11.1) A table's cell can be set to NULL from its right-click menu (as DBeaver, DataGrip and TablePlus): an edit

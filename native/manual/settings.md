@@ -18,6 +18,7 @@ Settings is a popup with its sections on the left, in groups (0.10.0): General, 
 - "Auto-save": On / Off (default On). "Write changes to disk as you type, when switching away and before sending to Claude": saves 0.9 s after typing stops, when Tern's window loses focus, before a message goes to Claude, and on quit. Off: only ⌘S (and closing a tab) saves.
 - "Copy on select": On / Off (default On). "Claude chat & terminal, like the Claude Code CLI": selecting text with the mouse in the chat or a terminal copies it immediately.
 - "Editor font size": 12 / 13 / 14 / 15 / 16 / 18 (default 14). The code editor's font size.
+- (0.11.1) "Terminal font size": 11 / 12 / 13 / 14 / 15 / 16 / 18 (default 13).
 - "Interface size": Small / Comfortable / Large / Extra large (default Comfortable). "scales the whole IDE" (all text and controls).
 - "Chat text size": 13 / 14 / 15 / 16 / 18 (default 14). Text size in the Claude chat. (The chat's font family — sans, serif or mono — is chosen in the chat's own screen, not here.)
 - "Keep awake" (0.10.1: was "Keep this Mac awake"): Off / On / "On, screen may sleep". "While Tern is open, so long Claude work and builds are not cut off by sleep (macOS caffeinate). Also ☕ in the status bar. While another Mac is connected to this one, it stays awake by itself." On keeps display and system awake; "On, screen may sleep" lets the display sleep. Topic app.

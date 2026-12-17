@@ -2,6 +2,13 @@
 
 The terminal panel (bottom of the middle column) holds the project's terminal tabs: login shells, and tabs that run Run tasks, commands Claude starts with tern_run, installers and "Continue in terminal". Tabs show whether their task is running, waiting, finished or failed, offer Stop, Run again and "Ask Claude to fix", and spot the local address a dev server prints so it opens in Tern's Web panel. Each project has its own tabs; in a project on another Mac they run on that Mac. Claude reads terminal tabs with tern_terminal and runs things in new tabs with tern_run.
 
+
+- (0.11.1) **Font size:** Settings → General → "Terminal font size" (11–18, default 13), for every terminal tab and the
+  CLI screen.
+- (0.11.1) **Tabs come back after a restart** (as VS Code's terminals do): the shell tabs of projects on this device open
+  again in their folder, with their name and what their screen showed last, under a dim "── restored ──" line; a new
+  shell starts there. Commands and Run tasks are not run again. Projects on another machine keep their terminals running
+  there (topic remote).
 ## Showing the terminal
 
 - Rail Terminal button, or "Toggle Terminal" (default ⌥F12; the user can change it in Settings → Shortcuts): shows / hides the panel. If the project has no terminal yet, it opens one.
