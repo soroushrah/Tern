@@ -596,8 +596,12 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
   - a **web address**: Tern POSTs {verb, …} there (https, or plain http only to this very machine: localhost,
     127.0.0.1 or [::1]), with the secret
     TOKEN as `Authorization: Bearer` and SECRET as `X-Tern-Secret`.
-- **New automation** (one page): Name; **When** (A connector's cards — from which, every N minutes, 5 by default · A web
-  address is called · A time — HH:MM every day, or every N minutes · Only when I start it); **Only when** (optional:
+- **New automation** (one page): Name; **When** (0.11.0: A program, every so often · A program that keeps running ·
+  A time — HH:MM every day, or every 10s / 5m / 2h · A web address is called · A connector's cards — every 10s / 5m ·
+  Let Claude look · Only when I start it; for a program, "Program (Claude writes it into its folder)"; a Claude look or
+  a timed run shows "About N times a day; at most $20.00 a day (its daily budget)."); **What Claude may do** (Ask me ·
+  Accept edits · Auto · Everything, with one line in red for Everything); **Its path** (Plan first · A second Claude
+  reviews · Its own worktree · Tern's tools · Keep ready); **Only when** (optional:
   "status is To do", "labels has bug": rules on the card's fields, no model); **People** (optional: authors whose cards
   start work by themselves; a card from anyone else waits under Needs you: "From ben@…: start this?" with **Start** /
   **Skip**); **Where** (a project on that machine); **What to do** (the user's own instructions: the only text taken as
