@@ -122,7 +122,7 @@ Codespaces and Coder do). Tern keeps a team safe from accidents and gives the ow
     2 / 4 / 8 ("You have 4 sessions running (the owner's limit is 4): stop one first"), "Stop idle sessions after"
     Never / 30 min / 1 hour / 4 hours (idle = no turn, no question and nobody watching; the conversation stays and goes
     on at the next message), "Members may skip permissions" (No: a member's session cannot start in or switch to skip
-    permissions), "Members may update the server" (default No: only the owner updates or restarts it), "Members may
+    permissions), "Members may update the server" (default No: only the owner updates or restarts it; before an update every connected device is told "<server> restarts in 5 minutes for an update (it waits for running work)", and it still waits for Claude's turns and for terminals that printed in the last 2 minutes), "Members may
     change machine switches" (Docker Auto, Claude's browser, members' network; default No), "Members may set an
     automation to Everything" (default No); **Activity**.
   - The same from the command line: `tern-server team` (shows them), `tern-server team cap 50`, `team sessions 4`,

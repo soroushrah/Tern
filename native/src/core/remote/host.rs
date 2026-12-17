@@ -44,6 +44,10 @@ const HELLO_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(t
 /// Peers not let in yet, at once (more are refused until those finish).
 const KNOCKING_MAX: usize = 8;
 static KNOCKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// (0.11.0) When a terminal here last printed (an update waits while terminals work).
+static TERM_OUT: AtomicU64 = AtomicU64::new(0);
+/// (0.11.0) When this server restarts for an update (ms; 0 none): every device says it 5 minutes before.
+pub static RESTART_AT: AtomicU64 = AtomicU64::new(0);
 /// What a guest reads when it asked for something this Tern does not know.
 pub fn unknown_text(kind: &str) -> String { format!("Tern on the other machine does not know \"{}\" (update both to the same version)", kind.chars().take(60).collect::<String>()) }
 /// The settings as they are on disk now: kept, and any connected device no longer on the list is disconnected (it was
@@ -311,6 +315,8 @@ impl Host {
         for (_, (_, gid, conn)) in self.inner.guests.lock().unwrap().iter() { if gid == id { conn.close(1u32.into(), b"removed"); } }
     }
     /// A guest's Claude is in a turn here (an update waits for it).
+    /// (0.11.0) A terminal printed in the last 2 minutes (a build, a dev server's output): an update waits for it.
+    pub fn terminals_busy(&self) -> bool { now_ms().saturating_sub(TERM_OUT.load(Ordering::Relaxed)) < 120_000 }
     pub fn busy(&self) -> bool { self.inner.sess.lock().unwrap().iter().any(|(k, s)| !s.done && (s.busy || k.starts_with("srv/"))) || super::serverteam::busy(&self.inner) || super::serverauto::busy() || super::serverruns::busy(&self.inner) }
     /// When the server starts: the team's unfinished work (see serverteam::reconcile).
     pub fn reconcile_team(&self) { let i = self.inner.clone(); let before = super::serverteam::working_at_start(&i); std::thread::spawn(move || super::serverteam::reconcile(&i, &before)); }
@@ -1896,7 +1902,7 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
     std::thread::spawn(move || {
         use base64::Engine;
         let mut buf = [0u8; 16384];
-        while let Ok(n) = reader.read(&mut buf) { if n == 0 { break } p2(SessEv::Bytes(base64::engine::general_purpose::STANDARD.encode(&buf[..n]))); }
+        while let Ok(n) = reader.read(&mut buf) { if n == 0 { break } TERM_OUT.store(now_ms(), Ordering::Relaxed); p2(SessEv::Bytes(base64::engine::general_purpose::STANDARD.encode(&buf[..n]))); }
     });
     std::thread::spawn(move || {
         let code = child.wait().ok().map(|s| s.exit_code() as i32).unwrap_or(-1);
@@ -1917,7 +1923,7 @@ pub fn machine_load(inner: &Inner) -> serde_json::Value {
     let (disk_free, disk_total) = disk_of(&home);
     let states: Vec<(bool, bool)> = reg_load(&inner.dir).iter().map(|e| { let (r, b, _) = sess_state(inner, &e.sid); (r, b) }).collect();
     let (claude, busy) = (states.iter().filter(|s| s.0).count(), states.iter().filter(|s| s.1).count());
-    serde_json::json!({ "load": (load * 100.0).round() / 100.0, "cpus": cpus, "mem_total_gb": gb(mem_total), "mem_free_gb": gb(mem_avail), "disk_free_gb": gb(disk_free), "disk_total_gb": gb(disk_total), "disk_low": disk_low(disk_free, disk_total), "server": inner.cfg.lock().unwrap().server, "browser": crate::core::browser::enabled(), "browser_missing": crate::core::browser::missing(), "disk_path": home, "sessions": claude, "working": busy, "tabs": inner.tabs.lock().unwrap().len() })
+    serde_json::json!({ "restart_at": RESTART_AT.load(Ordering::Relaxed), "load": (load * 100.0).round() / 100.0, "cpus": cpus, "mem_total_gb": gb(mem_total), "mem_free_gb": gb(mem_avail), "disk_free_gb": gb(disk_free), "disk_total_gb": gb(disk_total), "disk_low": disk_low(disk_free, disk_total), "server": inner.cfg.lock().unwrap().server, "browser": crate::core::browser::enabled(), "browser_missing": crate::core::browser::missing(), "disk_path": home, "sessions": claude, "working": busy, "tabs": inner.tabs.lock().unwrap().len() })
 }
 /// Whether a disk is almost full: under 1 GB, under 5%, or under 5 GB when that is also under 15% (a small disk
 /// half empty is not almost full). One rule: the machine says it, the window shows it.
@@ -2188,6 +2194,15 @@ async fn tunnel_in(mut send: iroh::endpoint::SendStream, mut recv: iroh::endpoin
 
 #[cfg(test)]
 mod limits_tests {
+    /// (0.11.0) A machine about to restart for an update says when, so every device tells its person before.
+    #[test]
+    fn a_restart_for_an_update_is_said_before() {
+        let at = super::now_ms() + 300_000;
+        let v = super::super::rt().block_on(async { let (h, _, _) = a_host("restart-at").await; super::RESTART_AT.store(at, std::sync::atomic::Ordering::Relaxed); super::machine_load(&h.inner_arc()) });
+        super::RESTART_AT.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(v["restart_at"].as_u64(), Some(at));
+    }
+
     use super::*;
     fn sess(small: bool) -> HostSess { HostSess { cwd: String::new(), busy: false, pid: 0, stdin: None, pty: None, log: VecDeque::new(), next: 0, sinks: vec![], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), convo: None, touched: vec![], bytes: 0, small_log: small, ended: None } }
     #[test]

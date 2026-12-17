@@ -302,7 +302,17 @@ fn run() -> Result<(), String> {
                 STOP.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
-        if !engine && (asked || (load_cfg().auto_update && now_ms().saturating_sub(last_update_look) > 3600_000)) && !host.busy() {
+        // (0.11.0) every device is told 5 minutes before ("restarts in 5 minutes"); it still waits for Claude's turns and
+        // for terminals that work (printed in the last 2 minutes)
+        use std::sync::atomic::Ordering as O;
+        let due = !engine && (asked || (load_cfg().auto_update && now_ms().saturating_sub(last_update_look) > 3600_000));
+        if due && crate::core::remote::host::RESTART_AT.load(O::Relaxed) == 0 {
+            if crate::core::server_svc::update_available() { crate::core::remote::host::RESTART_AT.store(now_ms() + 5 * 60_000, O::Relaxed); log("an update: devices are told it restarts in 5 minutes"); }
+            else { last_update_look = now_ms(); if asked { log("update: up to date"); } UPDATE_WANTED.store(false, O::Relaxed); }
+        }
+        let said = crate::core::remote::host::RESTART_AT.load(O::Relaxed);
+        if said != 0 && now_ms() >= said && !host.busy() && !host.terminals_busy() {
+            crate::core::remote::host::RESTART_AT.store(0, O::Relaxed);
             last_update_look = now_ms(); UPDATE_WANTED.store(false, std::sync::atomic::Ordering::Relaxed);
             if let Err(e) = crate::core::server_svc::update(false) { if asked { log(&format!("update: {e}")); } }
         }

@@ -14,6 +14,8 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct RemoteState {
+    /// (0.11.0) restarts for an update already said (machine:time)
+    pub restart_said: std::collections::HashSet<String>,
     /// (0.11.0) codespaces Start again tried (name → when), at most once in 5 minutes each
     pub cs_tried: HashMap<String, u64>,
     /// (0.11.0) sessions of a Tern Server as it lists them for this device: whose, may type, shared, who asks to join
@@ -652,7 +654,16 @@ impl Workspace {
             cx.spawn(async move |w, cx| {
                 let i2 = id.clone();
                 let r = cx.background_executor().spawn(async move { remote::call(&remote::join(&i2, "/"), "machine", serde_json::json!({})) }).await;
-                if let Ok(v) = r { let _ = w.update(cx, |w, cx| { w.remote.loads.insert(id, v); cx.notify(); }); }
+                if let Ok(v) = r { let _ = w.update(cx, |w, cx| {
+                    // (0.11.0) the machine restarts for an update soon: said once
+                    let at = v["restart_at"].as_u64().unwrap_or(0);
+                    if at > crate::core::claude::now_ms() && w.remote.restart_said.insert(format!("{id}:{at}")) {
+                        let name = w.saved.settings.remote_macs.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| remote::short(&id));
+                        let mins = (at - crate::core::claude::now_ms()).div_ceil(60_000);
+                        let line = format!("{name} restarts in {mins} minute{} for an update (it waits for running work)", if mins == 1 { "" } else { "s" });
+                        if w.window_active { w.flash(&line, cx); } else { crate::core::files::notify(&name, &line); }
+                    }
+                    w.remote.loads.insert(id, v); cx.notify(); }); }
             }).detach();
         }
     }
