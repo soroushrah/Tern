@@ -5073,6 +5073,23 @@ done
             let lead_before = v.send("s-ann", user("lead before")).await;
             a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": "s-ann", "shared": true }) }).await.unwrap();
             let typed_shared = v.send("s-ann", user("now shared")).await;
+            // the owner restarts Ann's stopped session: it stays Ann's, on her key (nobody's session changes hands)
+            o.call(Op::Stop { sid: "s-ann".into() }).await.unwrap();
+            o.start("s-ann", vec![], root.clone(), String::new()).await.unwrap();
+            let still_ann = super::host::reg_load(&p.hdir).into_iter().find(|e| e.sid == "s-ann").map(|e| (e.by_id, e.account)).unwrap_or_default();
+            // members may not skip permissions (the owner's setting): a restart is refused too
+            o.call(Op::Call { f: "team_set".into(), args: serde_json::json!({ "op": "settings", "team": { "members_skip": false } }) }).await.unwrap();
+            a.call(Op::Stop { sid: "s-ann".into() }).await.unwrap();
+            let skip = a.start_typed("s-ann", vec![], root.clone(), String::new(), Some(super::proto::StartSpec { mode: "bypassPermissions".into(), ..Default::default() })).await;
+            // database changes waiting are their person's: another member cannot run into them, commit or drop them
+            let inner = p.host.inner_arc();
+            super::host::db_tx_after(&inner, &member, "c1", "Run", &mut serde_json::json!({"tx": {"open": true, "pending": 2}}));
+            let lead_runs = super::host::db_tx_guard(&inner, &viewer, "c1", "Run");
+            let lead_drops = super::host::db_tx_guard(&inner, &viewer, "c1", "Disconnect");
+            let ann_commits = super::host::db_tx_guard(&inner, &member, "c1", "Commit");
+            let owner_commits = super::host::db_tx_guard(&inner, &owner, "c1", "Commit");
+            super::host::db_tx_after(&inner, &member, "c1", "Commit", &mut serde_json::json!({"tx": {"open": false, "pending": 0}}));
+            let lead_after = super::host::db_tx_guard(&inner, &viewer, "c1", "Run");
             let m_team_set = a.call(Op::Call { f: "team_set".into(), args: serde_json::json!({ "op": "role", "person": "Ann", "role": "owner" }) }).await;
             let m_activity = a.call(Op::Call { f: "team".into(), args: serde_json::json!({ "op": "activity" }) }).await;
             let act = o.call(Op::Call { f: "team".into(), args: serde_json::json!({ "op": "activity" }) }).await.unwrap();
@@ -5085,6 +5102,12 @@ done
             assert!(share_by_member.is_err(), "only its person shares it");
             assert!(lead_before.as_ref().is_err_and(|e| e.contains("Laptop's session")), "not shared: another member only watches: {lead_before:?}");
             assert!(typed_shared.is_ok(), "shared: another member types: {typed_shared:?}");
+            assert_eq!(still_ann.0, member, "restarted by the owner, it is still Ann's");
+            assert!(still_ann.1.contains("key"), "on Ann's key: {}", still_ann.1);
+            assert!(skip.is_err_and(|e| e.contains("skip permissions")), "a restart cannot skip permissions when the owner said no");
+            assert!(lead_runs.is_err_and(|e| e.contains("Laptop's changes")) && lead_drops.is_err(), "another member cannot run into or drop them");
+            assert!(ann_commits.is_ok() && owner_commits.is_ok(), "their person and the owner may");
+            assert!(lead_after.is_ok(), "committed: the connection is free again");
             assert!(v_read.is_ok() && v_watch.is_ok(), "a viewer reads and watches");
             for (what, r) in [("start", v_start.map(|_| serde_json::Value::Null)), ("write", v_write), ("open a terminal", v_term), ("type", v_send.map(|_| serde_json::Value::Null))] { assert!(r.as_ref().is_err_and(|e| e.contains("viewer")), "a viewer cannot {what}: {r:?}"); }
             assert!(m_update.is_err_and(|e| e.contains("owner")), "only the owner updates");

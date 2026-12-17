@@ -195,6 +195,7 @@ pub struct Auto2 {
     #[serde(default, skip_serializing_if = "String::is_empty")] pub ready_sid: String,
 }
 fn is_zero(n: &u32) -> bool { *n == 0 }
+fn t_now() -> u64 { crate::core::team::now() }
 impl Auto2 {
     /// (0.11.0) Its interval in ms: seconds when given, else minutes (1 at least, as before).
     pub fn every_ms(&self) -> u64 { if self.when.every_sec > 0 { self.when.every_sec as u64 * 1000 } else { self.when.every_min.max(1) as u64 * 60_000 } }
@@ -230,13 +231,16 @@ pub fn folder_sig(dir: &std::path::Path) -> String {
     hex::encode(h.finalize())
 }
 /// (0.11.0) The folder's programs may run: approved as they are now.
-pub fn approved_now(inner: &Inner, a: &Auto2) -> bool { !a.approved.is_empty() && folder_sig(&folder(inner, &a.id)) == a.approved }
+pub fn approved_now(inner: &Inner, a: &Auto2) -> bool { !a.approved.is_empty() && approval_sig(inner, a) == a.approved }
+/// (0.11.0) What an approval covers: the folder's files (not data/), the command that starts its program, and the
+/// variables it gets: a change to any of them needs the person's approval again.
+fn approval_sig(inner: &Inner, a: &Auto2) -> String { let f = folder_sig(&folder(inner, &a.id)); if f.is_empty() { return f } use sha2::{Digest, Sha256}; hex::encode(Sha256::digest(format!("{f}|{}|{}", a.when.command, a.vars.join(",")).as_bytes())) }
 /// (0.11.0) A person approves the folder's programs as they are now (shown to them first); never Claude.
 pub fn approve(inner: &Inner, id: &str, by: &str) -> Result<Auto2, String> {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut a = get(inner, id).ok_or("No such automation")?;
     if a.by != by && !host::is_owner(inner, by) { return Err("Only who made it (or the machine's owner) approves it".into()) }
-    a.approved = folder_sig(&folder(inner, &a.id));
+    a.approved = approval_sig(inner, &a);
     if a.approved.is_empty() { return Err("Its folder has no files yet".into()) }
     a.last_error.clear();
     put(inner, &a);
@@ -450,6 +454,7 @@ pub fn save(inner: &Inner, mut a: Auto2, by: &str, person: bool) -> Result<Auto2
         "time" => { if !a.when.at.is_empty() && !crate::core::automation::valid_at(&a.when.at) { return Err(format!("\"{}\" is not a time of the day (HH:MM)", a.when.at)) } if a.when.at.is_empty() && a.when.every_min == 0 { return Err("Say when: a time (HH:MM) or every N minutes".into()) } }
         "hand" => {}
         // (0.11.0) a program of its folder: run every so often (any interval, seconds too), or kept running (a monitor)
+        "check" | "monitor" if a.when.command.contains("data/") => return Err("Its program lives in its folder, not under data/ (data/ is for what programs keep, and is not part of what the person approves)".into()),
         "check" => { if a.when.command.trim().is_empty() { return Err("Say which program of its folder to run (command)".into()) } if a.when.every_sec == 0 && a.when.every_min == 0 { return Err("Say how often (every_sec or every_min)".into()) } }
         "monitor" => { if a.when.command.trim().is_empty() { return Err("Say which program of its folder keeps running (command)".into()) } }
         k => return Err(format!("When is a connector's cards, Let Claude look, a web address, a time, by hand, a check (a program, every so often) or a monitor (a program that keeps running), not \"{k}\"")),
@@ -827,14 +832,17 @@ pub fn tick(inner: &Arc<Inner>) {
         }
     }
     // (0.11.0) Keep ready: its session started before anything comes (and again after it stopped)
+    static TRIED: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
     for a in automations(inner).into_iter().filter(|a| a.on && a.keep_ready && a.new_style() && !paused(inner)) {
         if !a.ready_sid.is_empty() && host::sess_state(inner, &a.ready_sid).0 { continue }
+        // one try in 5 minutes (a start that fails never piles up sessions); its one session is started again, never a new one
+        { let mut g = TRIED.lock().unwrap_or_else(|e| e.into_inner()); let m = g.get_or_insert_with(Default::default); if m.get(&a.id).is_some_and(|t| t + 5 * 60_000 > t_now()) { continue } m.insert(a.id.clone(), t_now()); }
         let role = if a.tern_tools || a.mode == "bypassPermissions" { "automation" } else { "run" };
-        if let Ok(sid) = super::serverteam::new_session(inner, &a.root, &format!("{} (ready)", a.name), "", "", &a.mode, role, &a.by, None, false) {
-            let mut extra = run_args(inner, &a); let b = runs::limits(inner).run_usd; if b > 0.0 { extra.extend(["--max-budget-usd".to_string(), format!("{b:.2}")]); }
-            host::reg_set_extra(inner, &sid, &extra);
-            if host::start_session(inner, &sid).is_ok() { update(inner, &a.id, |x| x.ready_sid = sid.clone()); }
-        }
+        let known = (!a.ready_sid.is_empty() && host::reg_load(host::dir_of(inner)).iter().any(|e| e.sid == a.ready_sid)).then(|| a.ready_sid.clone());
+        let sid = match known { Some(s) => s, None => match super::serverteam::new_session(inner, &a.root, &format!("{} (ready)", a.name), "", "", &a.mode, role, &a.by, None, false) { Ok(s) => s, Err(e) => { update(inner, &a.id, |x| x.last_error = format!("Keep ready: {e}")); continue } } };
+        let mut extra = run_args(inner, &a); let b = runs::limits(inner).run_usd; if b > 0.0 { extra.extend(["--max-budget-usd".to_string(), format!("{b:.2}")]); }
+        host::reg_set_extra(inner, &sid, &extra);
+        match host::start_session(inner, &sid) { Ok(_) => update(inner, &a.id, |x| { x.ready_sid = sid.clone(); if x.last_error.starts_with("Keep ready") { x.last_error.clear(); } }), Err(e) => update(inner, &a.id, |x| { x.ready_sid = sid.clone(); x.last_error = format!("Keep ready: {e}"); }) }
     }
     results(inner);
 }
@@ -960,6 +968,13 @@ mod review_v2 {
             assert_eq!(r.mode, "acceptEdits", "the run takes the automation's mode");
             assert!(!r.worktree, "no worktree unless chosen");
             assert!(stopped, "changed since approved: stopped");
+            // the approval covers the command too: another command needs approval again; a program under data/ never runs
+            approve(&inner, &a.id, "dev").unwrap();
+            let mut b = get(&inner, &a.id).unwrap(); b.when.command = "./other.sh".into();
+            let b = save(&inner, b, "dev", true).unwrap();
+            assert!(!approved_now(&inner, &b), "a new command needs a new approval");
+            let mut c = get(&inner, &a.id).unwrap(); c.when.command = "sh data/x.sh".into();
+            assert!(save(&inner, c, "dev", true).is_err_and(|e| e.contains("data/")), "no program under data/");
         });
     }
     /// (0.11.0) A monitor keeps its program running: each line is a card at once; it is started again after it stops,
@@ -1001,6 +1016,10 @@ mod review_v2 {
             let mut sid = String::new(); for _ in 0..60 { if let Some(r) = runs::all(&inner).into_iter().find(|r| r.automation == a.id && !r.sid.is_empty()) { sid = r.sid; break } std::thread::sleep(std::time::Duration::from_millis(100)); }
             for r in runs::all(&inner) { let _ = host::end_session(&inner, &r.sid, &r.sid, None); }
             host::end_session(&inner, &ready, &ready, None);
+            // it stopped: ticks within 5 minutes start nothing, and never make another entry
+            tick(&inner); tick(&inner);
+            let readies = host::reg_load(host::dir_of(&inner)).iter().filter(|e| e.title.ends_with("(ready)")).count();
+            assert_eq!(readies, 1, "one ready session, never piled up");
             assert!(started, "a ready session is started first");
             assert_eq!(sid, ready, "the run uses it");
         });
@@ -1015,8 +1034,8 @@ mod review_v2 {
         let v = vec![super::super::vars::Var { name: "TOKEN".into(), value: "t-1".into(), ..Default::default() }];
         assert_eq!(super::super::vars::expand(&v, "", "Bearer ${TOKEN} {{TOKEN}}").unwrap(), "Bearer t-1 t-1");
         assert_eq!(super::super::vars::expand(&v, "", "${REGION:-eu}").unwrap(), "eu");
-        assert_eq!(super::super::vars::expand(&v, "", "${MISSING}").unwrap_err(), vec!["MISSING".to_string()]);
-        assert_eq!(super::super::vars::refs("${A} ${B:-x} {{C}}"), vec!["A".to_string(), "C".to_string()]);
+        assert_eq!(super::super::vars::expand(&v, "", "${HOME}/x").unwrap(), "${HOME}/x", "one Tern has no variable for is left as it was");
+        assert_eq!(super::super::vars::refs("${A} ${B:-x} {{C}}"), vec!["C".to_string()]);
     }
 
     /// Defect: an MCP connector's tool names are not checked, and run_args joins them with commas into one

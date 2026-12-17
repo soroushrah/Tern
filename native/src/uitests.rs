@@ -6559,7 +6559,11 @@ fn commit_takes_only_the_ticked_files_and_new_ones_start_unticked(cx: &mut TestA
     let git = |a: &[&str]| { let o = std::process::Command::new("git").args(a).current_dir(&d).env("GIT_AUTHOR_NAME", "T").env("GIT_AUTHOR_EMAIL", "t@example.com").env("GIT_COMMITTER_NAME", "T").env("GIT_COMMITTER_EMAIL", "t@example.com").output().unwrap(); String::from_utf8_lossy(&o.stdout).to_string() };
     git(&["init", "-q", "-b", "main"]); git(&["config", "user.email", "t@example.com"]); git(&["config", "user.name", "T"]);
     std::fs::write(d.join("app.rs"), "one\n").unwrap(); git(&["add", "."]); git(&["commit", "-q", "-m", "first"]);
+    std::fs::write(d.join("old.rs"), "x\n").unwrap(); git(&["add", "."]); git(&["commit", "-q", "-m", "two"]);
+    git(&["mv", "old.rs", "new.rs"]);
     std::fs::write(d.join("app.rs"), "two\n").unwrap(); std::fs::write(d.join(".env.local"), "SECRET=1\n").unwrap();
+    // (git mv stages the rename: staged files are what is ticked, so the change is staged too)
+    git(&["add", "app.rs"]);
     let root = d.to_string_lossy().to_string();
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     frame(cx, h);
@@ -6587,8 +6591,9 @@ fn commit_takes_only_the_ticked_files_and_new_ones_start_unticked(cx: &mut TestA
     assert_eq!(ticked("app.rs"), Some(true), "a changed tracked file starts ticked");
     assert_eq!(ticked(".env.local"), Some(false), "a new file starts unticked");
     assert!(last.contains("Change app") && last.contains("app.rs") && !last.contains(".env.local"), "only the ticked file: {last}");
+    assert!(last.contains("new.rs") && !left.contains("old.rs"), "a rename goes whole (nothing of it left behind): {last} / {left}");
     assert!(left.contains("?? .env.local"), "the new file is left as it was: {left}");
-    assert_eq!(count.trim(), "2", "Amend makes no new commit");
+    assert_eq!(count.trim(), "3", "Amend makes no new commit");
     assert_eq!(msg.trim(), "Change app (amended)");
 }
 

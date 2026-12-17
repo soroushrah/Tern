@@ -311,7 +311,8 @@ fn run() -> Result<(), String> {
             else { last_update_look = now_ms(); if asked { log("update: up to date"); } UPDATE_WANTED.store(false, O::Relaxed); }
         }
         let said = crate::core::remote::host::RESTART_AT.load(O::Relaxed);
-        if said != 0 && now_ms() >= said && !host.busy() && !host.terminals_busy() {
+        // (terminals that keep printing, a dev server's log, hold it 30 minutes at most; Claude's turns always finish)
+        if said != 0 && now_ms() >= said && !host.busy() && (!host.terminals_busy() || now_ms() >= said + 30 * 60_000) {
             crate::core::remote::host::RESTART_AT.store(0, O::Relaxed);
             last_update_look = now_ms(); UPDATE_WANTED.store(false, std::sync::atomic::Ordering::Relaxed);
             if let Err(e) = crate::core::server_svc::update(false) { if asked { log(&format!("update: {e}")); } }

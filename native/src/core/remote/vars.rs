@@ -157,7 +157,8 @@ fn dollar_refs(s: &str) -> Vec<(String, String, Option<String>)> {
 pub fn value_of(vars: &[Var], name: &str) -> Option<String> { find(vars, "", name).map(|v| v.value.clone()).filter(|v| !v.is_empty()) }
 /// The `{{NAME}}` references in a text (and, 0.11.0, `${NAME}`; one with a default is never missing).
 pub fn refs(s: &str) -> Vec<String> {
-    let mut out: Vec<String> = dollar_refs(s).into_iter().filter(|x| x.2.is_none()).map(|x| x.1).fold(vec![], |mut v, n| { if !v.contains(&n) { v.push(n) } v });
+    // (0.11.0) a ${NAME} Tern has no variable for is left as it is (Claude Code fills it from the environment, as before)
+    let mut out: Vec<String> = vec![];
     let mut rest = s;
     while let Some(i) = rest.find("{{") {
         let after = &rest[i + 2..];
@@ -180,6 +181,7 @@ pub fn expand(vars: &[Var], root: &str, s: &str) -> Result<String, Vec<String>> 
     // (0.11.0) ${NAME} and ${NAME:-default} first (a missing one with a default takes its default)
     let mut s2 = s.to_string();
     for (whole, n, d) in dollar_refs(s) {
+        // one Tern has: filled in; else left for Claude Code to fill from the environment (with its default, if any)
         match (find(vars, root, &n).filter(|v| !v.value.is_empty()), d) { (Some(v), _) => s2 = s2.replace(&whole, &v.value), (None, Some(d)) => s2 = s2.replace(&whole, &d), (None, None) => {} }
     }
     let s = s2.as_str();

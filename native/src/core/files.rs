@@ -116,14 +116,16 @@ pub fn claude_title(cwd: &str, id: &str, title: &str) {
 }
 /// (0.11.0) A changed file in the commit dialog: ticked or not, and who changed it when that is another person.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq)]
-pub struct CommitFile { pub path: String, pub code: String, pub ticked: bool, #[serde(default)] pub by: String }
+pub struct CommitFile { pub path: String, pub code: String, pub ticked: bool, #[serde(default)] pub by: String,
+    /// a rename's old path (committed with it, so the rename is whole)
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub orig: String }
 /// (0.11.0) What Commit offers, as JetBrains, GitHub Desktop and Fork do: every changed file with a tick. New
 /// (untracked) files start unticked; when something is staged, the staged files are what is ticked.
 pub fn commit_plan(root: &str) -> Result<Vec<CommitFile>, String> {
     if super::remote::is_remote(root) {
         let v: Vec<CommitFile> = super::remote::call_as(root, "commit_plan", serde_json::json!({"root": super::remote::split(root).map(|x| x.1).unwrap_or(root)}))?;
         let id = super::remote::split(root).map(|x| x.0.to_string()).unwrap_or_default();
-        return Ok(v.into_iter().map(|f| CommitFile { path: super::remote::join(&id, &f.path), ..f }).collect())
+        return Ok(v.into_iter().map(|f| CommitFile { path: super::remote::join(&id, &f.path), orig: if f.orig.is_empty() { String::new() } else { super::remote::join(&id, &f.orig) }, ..f }).collect())
     }
     commit_plan_here(root)
 }
@@ -137,10 +139,10 @@ pub fn commit_plan_here(root: &str) -> Result<Vec<CommitFile>, String> {
         if p.len() < 4 { continue }
         let (xy, path) = (&p[..2], &p[3..]);
         let (x, y) = (xy.chars().next().unwrap_or(' '), xy.chars().nth(1).unwrap_or(' '));
-        if x == 'R' || x == 'C' { parts.next(); }
+        let orig = if x == 'R' || x == 'C' { parts.next().map(|o| base.join(o).to_string_lossy().to_string()).unwrap_or_default() } else { String::new() };
         let code = if xy == "??" { "?" } else if x == 'A' || y == 'A' { "A" } else if x == 'D' || y == 'D' { "D" } else if x == 'R' { "R" } else { "M" };
         let staged = x != ' ' && x != '?';
-        out.push((CommitFile { path: base.join(path).to_string_lossy().to_string(), code: code.into(), ticked: code != "?", by: String::new() }, staged));
+        out.push((CommitFile { path: base.join(path).to_string_lossy().to_string(), code: code.into(), ticked: code != "?", by: String::new(), orig: if x == 'R' { orig } else { String::new() } }, staged));
     }
     if out.iter().any(|(_, s)| *s) { for (f, s) in out.iter_mut() { f.ticked = *s; } }
     Ok(out.into_iter().map(|x| x.0).collect())
@@ -156,7 +158,8 @@ pub fn commit_files(root: &str, msg: &str, files: &[String], amend: bool) -> Res
 pub fn commit_files_here(root: &str, msg: &str, files: &[String], amend: bool) -> Result<(), String> {
     if files.is_empty() && !amend { return Err("Tick at least one file".into()) }
     if files.iter().any(|f| f.split('/').any(|c| c == "..")) { return Err("Not a file of this project".into()) }
-    if !files.is_empty() { let mut a = vec!["add", "-A", "--"]; a.extend(files.iter().map(|s| s.as_str())); super::fsx::git(root, &a)?; }
+    // added first (new files too); a rename's old path is in neither the folder nor the index: nothing to add for it
+    if !files.is_empty() { let there: Vec<&str> = files.iter().map(|s| s.as_str()).filter(|f| std::path::Path::new(root).join(f).exists() || std::path::Path::new(f).exists()).collect(); if !there.is_empty() { let mut a = vec!["add", "-A", "--"]; a.extend(there); super::fsx::git(root, &a)?; } }
     let mut c = vec!["commit", "-m", msg];
     if amend { c.push("--amend"); }
     if !files.is_empty() { c.push("--only"); c.push("--"); c.extend(files.iter().map(|s| s.as_str())); }

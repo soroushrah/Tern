@@ -67,7 +67,7 @@ impl Workspace {
         match a {
             "save" => self.save_active(cx), "search" => self.open_overlay("search", window, cx), "text" => self.open_overlay("text", window, cx), "switch" => self.open_overlay("switcher", window, cx),
             "claude" => self.show_claude = !self.show_claude, "term" => self.show_term = !self.show_term, "tree" => { self.saved.show_tree = !self.saved.show_tree; self.persist(); }
-            "session" => { self.new_session(cx); } "commit" => self.open_overlay("commit", window, cx), "settings" => self.open_overlay("settings", window, cx),
+            "session" => { self.new_session_ui(cx); } "commit" => self.open_overlay("commit", window, cx), "settings" => self.open_overlay("settings", window, cx),
             "review" => { self.center = crate::ui::shell::Center::Review; self.review = None; } "run" => self.open_overlay("run", window, cx), "updates" => self.check_updates(true, cx), _ => {}
         }
         cx.notify();
@@ -111,7 +111,8 @@ impl Workspace {
         let msg = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
         if msg.is_empty() { return }
         // (0.11.0) only the ticked files (new ones added first), or the last commit changed (Amend)
-        let files: Vec<String> = self.commit_files.as_ref().map(|v| v.iter().filter(|f| f.ticked).map(|f| f.path.clone()).collect()).unwrap_or_default();
+        // a rename goes whole: its old path with it
+        let files: Vec<String> = self.commit_files.as_ref().map(|v| v.iter().filter(|f| f.ticked).flat_map(|f| std::iter::once(f.path.clone()).chain((!f.orig.is_empty()).then(|| f.orig.clone()))).collect()).unwrap_or_default();
         if files.is_empty() && !self.commit_amend { self.flash("Tick at least one file", cx); return }
         let r = crate::core::files::commit_files(&root, &msg, &files, self.commit_amend);
         match r { Ok(_) => { self.overlay = None; self.refresh_git(); self.review_nonce += 1; self.flash("Committed", cx); } Err(e) => self.flash(&e.chars().take(120).collect::<String>(), cx) }

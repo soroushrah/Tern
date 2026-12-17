@@ -139,7 +139,8 @@ pub fn reconcile(inner: &Arc<Inner>) {
         }
     }
     if kept != before { if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); } super::auth::write_private(&p, &kept.to_string()); }
-    for r in c.removed.iter().filter(|r| now < r.at_ms + super::auth::UNDO_MS) {
+    let mut finished: Vec<String> = vec![];
+    for r in c.removed.iter().filter(|r| now < r.at_ms + super::auth::UNDO_MS && !r.done) {
         let devs: Vec<String> = r.devices.iter().map(|t| t.id.clone()).filter(|d| !c.is_known(d)).collect();
         if devs.is_empty() { continue }
         let to = (!r.gave_to.is_empty()).then(|| c.trusted.iter().filter(|t| t.who() == r.gave_to).max_by_key(|t| t.last_ms).map(|t| (t.id.clone(), t.who().to_string()))).flatten();
@@ -149,7 +150,9 @@ pub fn reconcile(inner: &Arc<Inner>) {
             None => { for (sid, running) in host::sessions_by(inner, &devs) { if running { host::stop_session(inner, &sid); } } set_automations(inner, &list, None); }
         }
         for d in &devs { if host::device_data(inner, d) != (false, 0) { host::forget_device_data(inner, d); } }
+        finished.push(r.person.clone());
     }
+    if !finished.is_empty() { host::edit_cfg(inner, |c| for r in c.removed.iter_mut().filter(|r| finished.contains(&r.person)) { r.done = true; }); }
 }
 pub fn tick(inner: &Arc<Inner>) { reconcile(inner); idle_stop(inner); }
 /// (0.11.0) The owner's "Stop idle sessions after": a session with no turn and nobody watching that long stops; its
@@ -194,7 +197,9 @@ pub fn log(inner: &Inner, device: &str, action: &str, target: &str) {
 /// Kept 90 days; past 20 MB the older half goes.
 fn trim(p: &std::path::Path) {
     let Ok(md) = std::fs::metadata(p) else { return };
-    let old = std::fs::read_to_string(p).ok().and_then(|t| t.lines().next().and_then(|l| serde_json::from_str::<Value>(l).ok())).and_then(|v| v["at"].as_u64()).is_some_and(|a| a + KEEP_MS < now_ms());
+    // its first line only (the oldest), not the whole file
+    let first = std::fs::File::open(p).ok().and_then(|f| { use std::io::BufRead; std::io::BufReader::new(f).lines().next().and_then(Result::ok) });
+    let old = first.and_then(|l| serde_json::from_str::<Value>(&l).ok()).and_then(|v| v["at"].as_u64()).is_some_and(|a| a + KEEP_MS < now_ms());
     if md.len() < LOG_MAX && !old { return }
     let Ok(t) = std::fs::read_to_string(p) else { return };
     let lines: Vec<&str> = t.lines().collect();

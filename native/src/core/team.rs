@@ -187,14 +187,17 @@ pub fn write_check_hooks(root: &str, checks: &[String]) -> Result<String, String
     let mut keep: Vec<serde_json::Value> = stop.into_iter().filter(|g| !g["hooks"].as_array().is_some_and(|h| h.iter().any(|x| x["command"].as_str().is_some_and(|c| c.contains(MARK))))).collect();
     if !checks.is_empty() {
         let all = checks.iter().map(|c| format!("{{ {}; }}", c.trim())).collect::<Vec<_>>().join(" && ");
-        let cmd = format!("{MARK}\nin=$(cat); case \"$in\" in *'\"stop_hook_active\":true'*) exit 0;; esac; ( {all} ) >/tmp/tern-checks-$$.log 2>&1 || {{ echo 'A project check failed: fix it before you finish.' >&2; tail -n 40 /tmp/tern-checks-$$.log >&2; rm -f /tmp/tern-checks-$$.log; exit 2; }}; rm -f /tmp/tern-checks-$$.log");
+        let cmd = format!("{MARK}\nin=$(cat); case \"$in\" in *'\"stop_hook_active\":true'*) exit 0;; esac; log=$(mktemp) || exit 0; ( {all} ) >\"$log\" 2>&1 || {{ echo 'A project check failed: fix it before you finish.' >&2; tail -n 40 \"$log\" >&2; rm -f \"$log\"; exit 2; }}; rm -f \"$log\"");
         keep.push(serde_json::json!({ "hooks": [{ "type": "command", "command": cmd, "timeout": 600 }] }));
     }
     if !v["hooks"].is_object() { v["hooks"] = serde_json::json!({}); }
     if keep.is_empty() { if let Some(h) = v["hooks"].as_object_mut() { h.remove("Stop"); } } else { v["hooks"]["Stop"] = serde_json::Value::Array(keep); }
     if v["hooks"].as_object().is_some_and(|h| h.is_empty()) { if let Some(o) = v.as_object_mut() { o.remove("hooks"); } }
     if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
-    std::fs::write(&p, serde_json::to_string_pretty(&v).unwrap_or_default() + "\n").map_err(|e| e.to_string())?;
+    // written whole or not at all (a temporary file, then renamed)
+    let tmp = p.with_extension(format!("json.tern-{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap_or_default() + "\n").map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &p).map_err(|e| { let _ = std::fs::remove_file(&tmp); e.to_string() })?;
     Ok(if checks.is_empty() { format!("No checks: Tern's hook taken out of {}", p.display()) } else { format!("Also a Claude Code Stop hook in {} (it acts in the CLI and VS Code too)", p.display()) })
 }
 

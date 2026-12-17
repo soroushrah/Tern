@@ -212,7 +212,8 @@ databases panel work there. Nothing to install on the device (no `gh`): the same
 - (0.11.0) **Start again** (a switch on the codespace's row in the globe's menu; off by default): when GitHub stops it
   (its idle time, or its 12-hour limit) while this device still needs it (a project of it is open, or a project's
   network goes through it), Tern starts it again at once ("GitHub stopped <name>: starting it again") and reconnects
-  (at most once in 5 minutes). What ran there at that moment stopped; conversations stay. The stop notice then says
+  (at most once in 5 minutes). What ran there at that moment stopped; conversations stay. A codespace you stopped
+  yourself (Stop) stays stopped until you connect to it again. The stop notice then says
   "… · Tern starts it again". There is no "keep it running": GitHub counts use only through its own editor's
   connections, and Tern does not invent activity; a codespace stops at its idle time, and after 12 hours always.
 - (0.11.0) Quitting Tern never stops a codespace (as VS Code): it keeps running until GitHub's idle stop. The first

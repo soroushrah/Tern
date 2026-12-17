@@ -65,7 +65,9 @@ impl Trusted {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Removed { pub person: String, pub devices: Vec<Trusted>, pub at_ms: u64,
     /// who their sessions and automations were given to ("" = turned off)
-    #[serde(default, skip_serializing_if = "String::is_empty")] pub gave_to: String }
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub gave_to: String,
+    /// (0.11.0) its work was stopped or given (once: what the owner turns on again afterwards stays on)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub done: bool }
 pub const UNDO_MS: u64 = 20 * 24 * 3600 * 1000;
 pub fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
 
@@ -251,7 +253,7 @@ impl HostCfg {
         if devs.is_empty() { return Err(format!("No such person: {person}")) }
         self.trusted.retain(|t| t.who() != person);
         self.removed.retain(|r| r.person != person && now < r.at_ms + UNDO_MS);
-        self.removed.push(Removed { person: person.into(), devices: devs.clone(), at_ms: now, gave_to: gave_to.into() });
+        self.removed.push(Removed { person: person.into(), devices: devs.clone(), at_ms: now, gave_to: gave_to.into(), done: false });
         Ok(devs.into_iter().map(|t| t.id).collect())
     }
     /// (0.11.0) Undo a removal within 20 days: their devices come back as they were.

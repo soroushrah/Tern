@@ -14,6 +14,8 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct RemoteState {
+    /// (0.11.0) when the machines were last asked how they are
+    pub loads_at: u64,
     /// (0.11.0) restarts for an update already said (machine:time)
     pub restart_said: std::collections::HashSet<String>,
     /// (0.11.0) codespaces Start again tried (name → when), at most once in 5 minutes each
@@ -491,9 +493,12 @@ impl Workspace {
         let mut up_changed = false;
         for m in self.saved.settings.remote_macs.iter_mut().filter(|m| !m.codespace.is_empty()) {
             let on = self.remote.states.get(&m.id).is_some_and(|s| s.online());
-            if on && m.up_ms == 0 { m.up_ms = now; up_changed = true; } else if !on && m.up_ms != 0 { m.up_ms = 0; up_changed = true; }
+            if on && m.up_ms == 0 { m.up_ms = now; up_changed = true; self.remote.cs_tried.remove(&m.codespace); } else if !on && m.up_ms != 0 { m.up_ms = 0; up_changed = true; }
         }
         if up_changed { self.persist(); cx.notify(); }
+        // (0.11.0) every minute the connected machines say how they are (a restart for an update is told to everyone,
+        // not only when the globe's menu opens)
+        if now.saturating_sub(self.remote.loads_at) >= 60_000 { self.remote.loads_at = now; self.remote_read_loads(cx); }
         // (0.11.0) Start again: a codespace GitHub stopped, which this device still needs (a project of it open, or a
         // project's network through it), is started again (at most once in 5 minutes) and reconnected
         for m in self.saved.settings.remote_macs.clone().into_iter().filter(|m| m.cs_again && !m.codespace.is_empty()) {
@@ -557,6 +562,8 @@ impl Workspace {
     /// Stop a codespace on GitHub; this device disconnects from it first.
     pub fn cs_stop_now(&mut self, codespace: &str, cx: &mut Context<Self>) {
         if let Some(m) = self.saved.settings.remote_macs.iter_mut().find(|m| m.codespace == codespace) { remote::disconnect(&m.id); m.up_ms = 0; }
+        // stopped by the person: Start again leaves it stopped until it is connected again
+        self.remote.cs_tried.insert(codespace.to_string(), u64::MAX / 2);
         self.persist();
         self.cs_stop(codespace, cx);
     }

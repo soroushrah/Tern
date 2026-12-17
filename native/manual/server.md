@@ -100,7 +100,8 @@ Codespaces and Coder do). Tern keeps a team safe from accidents and gives the ow
   shows that person "<name> asks to type here" with **No** / **Let them type**; their session's ⋯ / right-click menu
   has **Let others type** (and "Stop letting others type"). A session on the owner's own Claude login is never typed
   in by a member, shared or not (one person's subscription is not shared). A not-running session of another person is
-  not started again on your account: Fork it.
+  not started again on your account: Fork it. One restarted by the owner (or by anyone while it is shared) stays its
+  person's, on their account. "Members may skip permissions" Off also holds when a session is started again.
 - **Your own copy:** in a project where another person's session is running, a new session (+ or ⌘T) asks once for
   that project "<person> is working here" with **My own copy** (first: a git worktree and branch of its own on the
   server, so a branch switch or a commit never mixes your work with theirs; merged back with Review & merge or a pull
@@ -122,7 +123,7 @@ Codespaces and Coder do). Tern keeps a team safe from accidents and gives the ow
     2 / 4 / 8 ("You have 4 sessions running (the owner's limit is 4): stop one first"), "Stop idle sessions after"
     Never / 30 min / 1 hour / 4 hours (idle = no turn, no question and nobody watching; the conversation stays and goes
     on at the next message), "Members may skip permissions" (No: a member's session cannot start in or switch to skip
-    permissions), "Members may update the server" (default No: only the owner updates or restarts it; before an update every connected device is told "<server> restarts in 5 minutes for an update (it waits for running work)", and it still waits for Claude's turns and for terminals that printed in the last 2 minutes), "Members may
+    permissions), "Members may update the server" (default No: only the owner updates or restarts it; before an update every connected device is told "<server> restarts in 5 minutes for an update (it waits for running work)", and it still waits for Claude's turns, and for terminals that printed in the last 2 minutes for 30 minutes at most), "Members may
     change machine switches" (Docker Auto, Claude's browser, members' network; default No), "Members may set an
     automation to Everything" (default No); **Activity**.
   - The same from the command line: `tern-server team` (shows them), `tern-server team cap 50`, `team sessions 4`,

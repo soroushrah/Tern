@@ -119,7 +119,7 @@ impl Workspace {
             "Tern.SendToClaude" => { if let Some(r) = self.selection_ref(cx) { self.ask_claude(r, window, cx); } }
             "Tern.AgentMode" => { let enter = self.saved.show_tree || !self.show_claude; self.saved.show_tree = !enter; self.show_claude = true; self.saved.layout.claude_max = enter; self.persist(); }
             "Tern.NewWorktreeSession" => { self.new_worktree_session(cx); self.show_claude = true; }
-            "Tern.Run" => self.open_overlay("run", window, cx), "Tern.NewSession" => { self.new_session(cx); } "Tern.SwitchProject" => self.open_overlay("switcher", window, cx),
+            "Tern.Run" => self.open_overlay("run", window, cx), "Tern.NewSession" => { self.new_session_ui(cx); } "Tern.SwitchProject" => self.open_overlay("switcher", window, cx),
             "Tern.ReviewChanges" => { self.center = if self.center == Center::Review { Center::Editor } else { Center::Review }; self.review = None; }
             "ReformatCode" => self.reformat(window, cx),
             "ShowSettings" => self.open_overlay("settings", window, cx),

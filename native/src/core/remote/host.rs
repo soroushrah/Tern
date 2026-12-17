@@ -508,7 +508,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             // a running one is joined (watched)
             let running_now = inner.sess.lock().unwrap().get(&sid).is_some_and(|s| !s.done);
             if known.is_some() && !running_now { may_drive_sess(inner, guest, &sid)?; }
-            if known.is_none() && !is_owner(inner, guest) && !sid.contains('~') {
+            if !running_now && !is_owner(inner, guest) && !sid.contains('~') {
                 let team = inner.cfg.lock().unwrap().team.clone();
                 if !team.members_skip && opts.as_ref().is_some_and(|o| o.mode == "bypassPermissions") { return Err("The server's owner turned off \"skip permissions\" for members: choose another mode".into()) }
                 if team.max_sessions > 0 {
@@ -545,7 +545,10 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
                 let choice = if !o.acct.trim().is_empty() { Some(ProjAcct { key: o.acct.trim().to_string(), label: o.acct_label.clone(), own: false, ..Default::default() }) } else if o.acct_own { Some(ProjAcct { own: true, ..Default::default() }) } else { None };
                 set_proj_acct(inner, guest, &proj, choice);
             }
-            let cred = cred_for_project(inner, guest, &proj)?;
+            // (0.11.0) a session restarted by another person (the owner, or anyone when it is shared) stays its person's,
+            // on their account: nobody's session changes hands or account quietly
+            let cred_dev = known.as_ref().map(|e| e.by_id.clone()).filter(|b| !b.is_empty() && inner.cfg.lock().unwrap().server && !inner.cfg.lock().unwrap().same_person(guest, b)).unwrap_or_else(|| guest.to_string());
+            let cred = cred_for_project(inner, &cred_dev, &proj)?;
             let account = match &cred { Cred::Key(_, who) => who.clone(), Cred::Login => "the server's login".to_string() };
             spawn_claude(inner, &sid, &sid, &args, &cwd, &model, no, tx, base, &cred, &proj)?;
             let epoch = inner.sess.lock().unwrap().get_mut(&sid).map(|s| { s.last_writer = Some(no); s.epoch }).unwrap_or(0);
@@ -561,7 +564,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let tr: String = tr.chars().filter(|c| !c.is_control()).take(200).collect();
             reg_edit(inner, |v| match v.iter_mut().find(|e| e.sid == sid) {
                 // (what the machine already has stays: a start only fills in what it lacks, as sess_note does)
-                Some(e) => { if !tp.is_empty() && e.project.is_empty() { e.project = tp.clone(); } if !tt.is_empty() && e.title.is_empty() { e.title = tt.clone(); } if !tr.is_empty() && e.role.is_empty() { e.role = tr.clone(); } e.cwd = cwd.clone(); e.last = now; e.by_id = guest.to_string(); e.account = account.clone(); if !model.is_empty() { e.model = model.clone(); } if !effort.is_empty() { e.effort = effort.clone(); } if !mode.is_empty() { e.mode = mode.clone(); } if !resume.is_empty() { e.claude_id = resume.clone(); } }
+                Some(e) => { if !tp.is_empty() && e.project.is_empty() { e.project = tp.clone(); } if !tt.is_empty() && e.title.is_empty() { e.title = tt.clone(); } if !tr.is_empty() && e.role.is_empty() { e.role = tr.clone(); } e.cwd = cwd.clone(); e.last = now; if cred_dev == guest { e.by_id = guest.to_string(); } e.account = account.clone(); if !model.is_empty() { e.model = model.clone(); } if !effort.is_empty() { e.effort = effort.clone(); } if !mode.is_empty() { e.mode = mode.clone(); } if !resume.is_empty() { e.claude_id = resume.clone(); } }
                 None => v.push(RegEntry { sid: sid.clone(), cwd: cwd.clone(), model: model.clone(), effort: effort.clone(), mode: mode.clone(), claude_id: resume, last: now, by, by_id: guest.to_string(), account: account.clone(), project: tp.clone(), title: tt.clone(), role: tr.clone(), ..Default::default() }),
             });
             { let (i, g, t) = (inner.clone(), guest.to_string(), format!("{} · {} · {}", if tp.is_empty() { cwd.clone() } else { tp.clone() }, account, if mode.is_empty() { "manual".to_string() } else { mode.clone() })); std::thread::spawn(move || super::serverpeople::log(&i, &g, "session-started", &t)); }
@@ -1011,22 +1014,12 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         // (0.11.0) database changes waiting for Commit on a shared connection are whose made them: the Commit / Roll back
         // bar says so, and only that person or the owner commits or rolls them back
         Op::Call { f, args } if f == "db" && inner.cfg.lock().unwrap().server => {
-            static TX_BY: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
             let conn = args["cfg"]["id"].as_str().unwrap_or("").to_string();
-            let op = args["req"]["op"].as_str().or_else(|| args["req"].as_object().and_then(|o| o.keys().next().map(|k| k.as_str()))).unwrap_or("").to_string();
-            let by = TX_BY.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&conn).cloned());
-            let mine = by.as_ref().is_none_or(|d| is_owner(inner, guest) || inner.cfg.lock().unwrap().same_person(guest, d));
-            if op == "Commit" && !mine { return Err(format!("{}'s changes wait for Commit on this connection: only they (or the owner) commit or roll them back", person_of(inner, by.as_deref().unwrap_or("")))) }
+            let op = args["req"]["op"].as_str().unwrap_or("").to_string();
+            db_tx_guard(inner, guest, &conn, &op)?;
             let a2 = args.clone();
             let mut v = blocking(move || call("db", &a2)).await?;
-            let mut g = TX_BY.lock().unwrap_or_else(|e| e.into_inner()); let m = g.get_or_insert_with(HashMap::new);
-            match op.as_str() {
-                "Run" | "ClaudeRun" => { m.entry(conn.clone()).or_insert_with(|| guest.to_string()); }
-                "Commit" | "Disconnect" => { m.remove(&conn); }
-                _ => {}
-            }
-            if v["tx"]["pending"].as_u64() == Some(0) { m.remove(&conn); }
-            if let (Some(d), true) = (m.get(&conn).cloned(), v.is_object()) { if !inner.cfg.lock().unwrap().same_person(guest, &d) { v["by"] = person_of(inner, &d).into(); } }
+            db_tx_after(inner, guest, &conn, &op, &mut v);
             v
         }
         Op::Call { f, args } if f == "team" || f == "team_set" => { let (i2, g) = (inner.clone(), guest.to_string()); blocking(move || super::serverpeople::call(&i2, &g, &f, &args)).await? }
@@ -1362,6 +1355,24 @@ pub(crate) fn may_drive_sess(inner: &Inner, device: &str, sid: &str) -> Result<(
     if e.by_id.is_empty() || e.shared || c.same_person(device, &e.by_id) { return Ok(()) }
     let who = { let p = c.person_of(&e.by_id); if p.is_empty() { e.by.clone() } else { p } };
     Err(format!("not-yours:{who}'s session: you can watch it. Ask to join, or fork it to go on with it on your own account."))
+}
+/// (0.11.0) Database changes waiting for Commit on a shared connection belong to who made them (connection → device).
+static TX_BY: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+/// Another person's changes wait on this connection: until they commit or roll back, only they (or the owner) run
+/// statements, commit, roll back, cancel or disconnect it (anything else would go into their transaction or drop it).
+pub(crate) fn db_tx_guard(inner: &Inner, guest: &str, conn: &str, op: &str) -> Result<(), String> {
+    let by = TX_BY.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(conn).cloned());
+    let Some(d) = by else { return Ok(()) };
+    if is_owner(inner, guest) || inner.cfg.lock().unwrap().same_person(guest, &d) { return Ok(()) }
+    if matches!(op, "Commit" | "Run" | "ClaudeRun" | "Cancel" | "Disconnect") { return Err(format!("{}'s changes wait for Commit on this connection: only they (or the owner) change, commit or roll them back until then", person_of(inner, &d))) }
+    Ok(())
+}
+/// After a database request: whose waiting changes they are (said to everyone else in the answer).
+pub(crate) fn db_tx_after(inner: &Inner, guest: &str, conn: &str, op: &str, v: &mut serde_json::Value) {
+    let mut g = TX_BY.lock().unwrap_or_else(|e| e.into_inner()); let m = g.get_or_insert_with(HashMap::new);
+    match op { "Run" | "ClaudeRun" => { m.entry(conn.to_string()).or_insert_with(|| guest.to_string()); } "Commit" | "Disconnect" => { m.remove(conn); } _ => {} }
+    if v["tx"]["pending"].as_u64() == Some(0) { m.remove(conn); }
+    if let (Some(d), true) = (m.get(conn).cloned(), v.is_object()) { if !inner.cfg.lock().unwrap().same_person(guest, &d) { v["by"] = person_of(inner, &d).into(); } }
 }
 /// (0.11.0) "Ask to join": who asked to type in a session (sid → people), until its person answers.
 static JOIN_ASKS: Mutex<Option<HashMap<String, Vec<String>>>> = Mutex::new(None);
