@@ -1,8 +1,9 @@
 //! Certificates in the web panel. WebKit refuses a page whose certificate it does not trust (a white page in the
 //! panel), and wry leaves that question to WebKit. Tern answers it the way a developer needs:
-//! - your own machines (localhost, 127.0.0.1, ::1, *.local / *.test / *.localhost, private network addresses, and the
-//!   other Mac's localhost through Tern) are loaded even with a self-signed certificate;
-//! - any other site with a certificate that is not trusted is asked about first, like Safari's "visit this website";
+//! - (0.11.1, as browsers do) this device's own addresses (localhost, *.localhost, 127.0.0.1, ::1, and the other
+//!   machine's localhost through Tern) are loaded even with a self-signed certificate;
+//! - any other address with a certificate that is not trusted, the local network's too (192.168…, *.local, *.test), is
+//!   asked about first, like Safari's "visit this website";
 //!   what you allow is remembered until Tern quits.
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{msg_send, sel};
@@ -14,14 +15,13 @@ static ALLOWED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 /// Hosts refused since the panel last looked (it shows the question).
 static REFUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// A host on this Mac, the other Mac, or the local network (a dev server's own certificate is fine there).
+/// (0.11.1) This device itself (or the other machine's localhost through Tern): a dev server's own certificate is fine
+/// there, as browsers allow on localhost only; the local network's addresses are asked about like any other.
 pub fn is_local(host: &str) -> bool {
     let h = host.trim_start_matches('[').trim_end_matches(']').to_lowercase();
     if ["localhost", "localhost.tern", "::1", "0.0.0.0"].contains(&h.as_str()) { return true }
-    if [".local", ".test", ".localhost", ".internal", ".lan", ".home.arpa"].iter().any(|s| h.ends_with(s)) { return true }
-    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
-        return match ip { std::net::IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_link_local(), std::net::IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80 }
-    }
+    if h.ends_with(".localhost") { return true }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() { return ip.is_loopback() }
     false
 }
 pub fn allow(host: &str) { ALLOWED.lock().unwrap().get_or_insert_with(HashSet::new).insert(host.to_lowercase()); }
@@ -78,8 +78,9 @@ mod tests {
     use super::*;
     #[test]
     fn own_machines_are_local_other_sites_are_not() {
-        for h in ["localhost", "LOCALHOST", "127.0.0.1", "::1", "[::1]", "192.168.1.20", "10.0.0.5", "172.16.3.4", "myapp.test", "mac.local", "localhost.tern", "api.localhost"] { assert!(is_local(h), "{h}"); }
-        for h in ["google.com", "8.8.8.8", "172.32.0.1", "localhost.evil.com", "example.local.com"] { assert!(!is_local(h), "{h}"); }
+        for h in ["localhost", "LOCALHOST", "127.0.0.1", "127.0.0.2", "::1", "[::1]", "localhost.tern", "api.localhost"] { assert!(is_local(h), "{h}"); }
+        // (0.11.1) the local network is asked about, as browsers do
+        for h in ["google.com", "8.8.8.8", "172.32.0.1", "localhost.evil.com", "example.local.com", "192.168.1.20", "10.0.0.5", "172.16.3.4", "myapp.test", "mac.local", "box.lan"] { assert!(!is_local(h), "{h}"); }
         assert!(!allowed("self-signed.example.org"));
         allow("Self-Signed.example.org");
         assert!(allowed("self-signed.example.org"), "allowed once, remembered");

@@ -66,7 +66,7 @@ The Web panel shows web pages inside Tern (native macOS WebKit, Safari's engine)
 
 ## Certificates
 
-- Your own machines load even with a self-signed or otherwise untrusted certificate: localhost, 127.0.0.1 (any loopback), ::1, 0.0.0.0, names ending in .local, .test, .localhost, .internal, .lan or .home.arpa, private network addresses (10.*, 172.16–31.*, 192.168.*, link-local 169.254.*, IPv6 fc00::/7 and fe80::/10), and the other Mac's localhost (localhost.tern).
+- (0.11.1, as browsers do) Only this device itself loads with a self-signed or otherwise untrusted certificate without a question: localhost, names ending in .localhost, 127.0.0.1 (any loopback), ::1, 0.0.0.0, and the other machine's localhost through Tern. Addresses of the local network (192.168…, 10…, 172.16…, names ending in .local, .test, .lan, .internal) are asked about like any other site (below); before 0.11.1 they loaded without a question.
 - Any other site whose certificate this Mac does not trust is not loaded; a card asks "This connection is not private": "<host>'s certificate is not trusted (self-signed, expired, or for another name). Someone could be pretending to be this site. Visit it only if you know it, for example a server of your own." and "Your own machines (localhost, .local, .test, private network addresses) always load. What you allow here is remembered until Tern quits."
 - "Go back" closes the card (the page stays unloaded). "Visit this website" allows that host and reloads its tabs; it is remembered until Tern quits.
 - Certificates the Mac trusts load as usual, without a question.
