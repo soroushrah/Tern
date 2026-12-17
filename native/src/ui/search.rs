@@ -526,7 +526,11 @@ impl Workspace {
                 Self::search_row(&tt, i, r, sel, rep, off, hit, cx)
             }).collect()
         })).h(px(list_h)).px(px(8.)).py(px(6.));
-        let (c_on, w_on, r_on, _) = opts();
+        let (c_on, w_on, r_on, mask_now) = opts();
+        // (the mask as its box holds it: that is what the search uses)
+        let mask_now = s.mask.as_ref().map(|m| m.read(cx).value().to_string()).unwrap_or(mask_now);
+        // (0.10.1) filters kept from an earlier search (they stay until Tern restarts): said when nothing is found
+        let filters: Vec<String> = [(c_on, "Aa".to_string()), (w_on, "W".to_string()), (r_on, ".*".to_string()), (!mask_now.trim().is_empty(), mask_now.trim().to_string())].into_iter().filter(|x| x.0).map(|x| x.1).collect();
         let chip = |id: &'static str, label: &'static str, tip: &'static str, on: bool| div().id(id).relative().child(probe(id)).cursor_pointer().h(px(24.)).px(px(8.)).flex().items_center().rounded(px(6.)).text_size(px(12.5)).font_family(MONO)
             .when(on, |d| d.bg(t.blue.opacity(0.22)).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover))).child(label)
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx));
@@ -560,7 +564,12 @@ impl Workspace {
             .when_some(note, |d, nt| d.child(div().px(px(16.)).py(px(6.)).text_size(px(12.5)).text_color(t.amber).child(nt)))
             .child(match empty {
                 Some(e) => div().id("sr-empty").relative().child(probe("sr-empty")).p(px(14.)).min_h(px(48.)).flex().items_center().gap(px(8.)).text_color(if empty_err { t.red } else { t.mu })
-                    .when(e.starts_with("Searching") || e.starts_with("Indexing"), |d| d.child(spin(13., t.mu))).child(e).into_any_element(),
+                    .when(e.starts_with("Searching") || e.starts_with("Indexing"), |d| d.child(spin(13., t.mu)))
+                    .child(e.clone())
+                    .when(is_text && !fixed && e == "No results" && !filters.is_empty(), |d| d.child(div().relative().child(probe("find-filters")).text_color(t.amber).child(format!("with {}", filters.join(" · "))))
+                        .child(div().id("find-clear").relative().child(probe("find-clear")).cursor_pointer().h(px(24.)).px(px(8.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_color(t.tx).text_size(px(12.5)).child("Clear")
+                            .on_click(cx.listener(|w, _, window, cx| { set_opts(|o| { o.0 = false; o.1 = false; o.2 = false; o.3.clear(); }); if let Some(m) = w.overlay.as_ref().and_then(|o| o.sr.mask.clone()) { m.update(cx, |s, cx| s.set_value("", window, cx)); } w.find_later(cx); }))))
+                    .into_any_element(),
                 None => list.into_any_element(),
             })
             .child(div().flex().flex_wrap().items_center().gap(px(16.)).px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)

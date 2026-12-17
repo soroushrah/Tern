@@ -9973,3 +9973,23 @@ fn a_menu_opened_at_the_bottom_stays_inside_the_window(cx: &mut TestAppContext) 
     assert!(items.len() >= 8, "the menu is drawn: {:?}", items.iter().map(|x| &x.0).collect::<Vec<_>>());
     for (k, b) in &items { assert!(b.origin.y >= px(0.) && b.origin.y + b.size.height <= px(1000.), "{k} is inside the window: {b:?}"); }
 }
+
+/// (0.10.1) A filter left on from an earlier search (a file mask, whole words…) hid every result with only "No results"
+/// to show for it: the popup now says which filters are on, and Clear takes them off and searches again.
+#[gpui_kit::test]
+fn find_in_files_says_which_filters_hide_the_results(cx: &mut TestAppContext) {
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, st) = sx_project("findfilter", &[("src/s.php", "<?php // needle\n")], &[]);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("FindInPath", window, cx))).unwrap(); frame(cx, h);
+    // a mask from before: only JavaScript files
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { if let Some(m) = w.overlay.as_ref().and_then(|o| o.sr.mask.clone()) { m.update(cx, |s, cx| s.set_value("*.js", window, cx)); } })).unwrap(); frame(cx, h);
+    input(cx, h, "needle");
+    sx_wait(cx, h, &ws, "the search", |w, _| w.overlay.as_ref().is_some_and(|o| o.sr.done && !o.sr.searching));
+    clear_probes(); frame(cx, h);
+    let (nhits, mask) = cx.read(|cx| { let o = ws.read(cx).overlay.as_ref().unwrap(); (o.sr.hits.len(), o.sr.mask.as_ref().map(|m| m.read(cx).value().to_string())) });
+    assert!(nhits == 0 && probe_at("find-filters").is_some() && probe_at("find-clear").is_some(), "nothing found, and the popup says the mask is on: hits {nhits}, mask {mask:?}, notice {:?}, empty {:?}", probe_at("find-filters").is_some(), probe_at("sr-empty").is_some());
+    click(cx, h, "find-clear");
+    sx_wait(cx, h, &ws, "the search again", |w, _| w.overlay.as_ref().is_some_and(|o| o.sr.done && o.sr.hits.len() == 1));
+    let _ = std::fs::remove_dir_all(&root);
+}
