@@ -139,9 +139,26 @@ pub fn remove(agents: &Path, name: &str, scope: &str, by: &str) -> Result<(), St
     Ok(())
 }
 
-/// The `{{NAME}}` references in a text.
-pub fn refs(s: &str) -> Vec<String> {
+/// (0.11.0) The `${NAME}` and `${NAME:-default}` references in a text, as `.mcp.json` and shells write them: (the
+/// whole reference, the name, its default).
+fn dollar_refs(s: &str) -> Vec<(String, String, Option<String>)> {
     let mut out = vec![]; let mut rest = s;
+    while let Some(i) = rest.find("${") {
+        let after = &rest[i + 2..];
+        let Some(j) = after.find('}') else { break };
+        let inner = &after[..j];
+        let (n, d) = match inner.split_once(":-") { Some((n, d)) => (n.trim(), Some(d.to_string())), None => (inner.trim(), None) };
+        if !n.is_empty() && n.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') { out.push((format!("${{{inner}}}"), n.to_string(), d)); }
+        rest = &after[j + 1..];
+    }
+    out
+}
+/// (0.11.0) A variable's value by name (a program of an automation gets the ones it names).
+pub fn value_of(vars: &[Var], name: &str) -> Option<String> { find(vars, "", name).map(|v| v.value.clone()).filter(|v| !v.is_empty()) }
+/// The `{{NAME}}` references in a text (and, 0.11.0, `${NAME}`; one with a default is never missing).
+pub fn refs(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = dollar_refs(s).into_iter().filter(|x| x.2.is_none()).map(|x| x.1).fold(vec![], |mut v, n| { if !v.contains(&n) { v.push(n) } v });
+    let mut rest = s;
     while let Some(i) = rest.find("{{") {
         let after = &rest[i + 2..];
         let Some(j) = after.find("}}") else { break };
@@ -160,6 +177,12 @@ pub fn refs_json(v: &Value) -> Vec<String> {
 /// Fill in the references for a program that starts now (its use is written down): the text, or which names are not
 /// set.
 pub fn expand(vars: &[Var], root: &str, s: &str) -> Result<String, Vec<String>> {
+    // (0.11.0) ${NAME} and ${NAME:-default} first (a missing one with a default takes its default)
+    let mut s2 = s.to_string();
+    for (whole, n, d) in dollar_refs(s) {
+        match (find(vars, root, &n).filter(|v| !v.value.is_empty()), d) { (Some(v), _) => s2 = s2.replace(&whole, &v.value), (None, Some(d)) => s2 = s2.replace(&whole, &d), (None, None) => {} }
+    }
+    let s = s2.as_str();
     let mut out = s.to_string(); let mut missing = vec![];
     for n in refs(s) { if find(vars, root, &n).filter(|v| !v.value.is_empty()).is_none() { missing.push(n) } }
     if !missing.is_empty() { return Err(missing) }

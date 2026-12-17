@@ -655,6 +655,18 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             if let Some(on) = args["on"].as_bool() { if !is_owner(inner, guest) && !inner.cfg.lock().unwrap().team.members_switches { return Err("Only the machine's owner decides who may use its network".into()) } let fresh = HostCfg::edit_in(&inner.dir, |c| c.net_members = on); apply_cfg(inner, fresh); }
             json!({ "on": inner.cfg.lock().unwrap().net_members, "owner": is_owner(inner, guest) })
         }
+        // (0.11.0) an automation's folder: its files, its programs' last lines; written by Claude (or the person's editor),
+        // approved only by a person (never through Claude's tool: the device says who taps)
+        Op::Call { f, args } if f == "auto2_folder" => {
+            let id = args["id"].as_str().unwrap_or("").to_string();
+            let a = super::serverauto2::get(inner, &id).ok_or("No such automation")?;
+            match args["op"].as_str().unwrap_or("list") {
+                "read" => { let rel = args["path"].as_str().unwrap_or(""); if rel.is_empty() || rel.split('/').any(|c| c == ".." || c.is_empty()) { return Err("A path inside its folder".into()) } json!(std::fs::read_to_string(super::serverauto2::folder(inner, &id).join(rel)).map_err(|e| e.to_string())?) }
+                "write" => json!(super::serverauto2::folder_write(inner, &id, args["path"].as_str().unwrap_or(""), args["text"].as_str().unwrap_or(""), guest)?),
+                "approve" => { if args["by_person"] != true { return Err("Approving is the person's (Agents → the automation → Approve)".into()) } json!(super::serverauto2::approve(inner, &id, guest)?) }
+                _ => json!({ "folder": super::serverauto2::folder(inner, &id).to_string_lossy(), "files": super::serverauto2::folder_list(inner, &id).into_iter().map(|(p, n)| json!({ "path": p, "size": n })).collect::<Vec<_>>(), "approved": super::serverauto2::approved_now(inner, &a), "running": super::serverprocs::running(&id), "last": super::serverprocs::last_lines(&id) }),
+            }
+        }
         Op::Call { f, args } if f == "auto2_set_on" => json!(super::serverauto2::set_on(inner, args["id"].as_str().unwrap_or(""), args["on"] == true, guest)?),
         Op::Call { f, args } if f == "auto2_pause" => { if !is_owner(inner, guest) { return Err("Only the machine's owner stops every automation".into()) } super::serverauto2::pause(inner, args["on"] == true); json!(true) }
         Op::Call { f, args } if f == "conn_save" => { let c: super::serverauto2::Connector = serde_json::from_value(args["connector"].clone()).map_err(|e| format!("Not a connector: {e}"))?; json!(super::serverauto2::conn_save_as(inner, c, guest, args["person"] == true)?) }

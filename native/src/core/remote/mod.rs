@@ -11,6 +11,7 @@
 pub mod proto;
 pub mod serverteam;
 pub mod serverpeople;
+pub mod serverprocs;
 pub mod serverruns;
 pub mod serverauto2;
 pub mod serverauto;
