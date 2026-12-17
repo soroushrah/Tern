@@ -6508,6 +6508,78 @@ fn the_team_page_changes_roles_removes_and_adds_people(cx: &mut TestAppContext) 
     assert_eq!(pc.map(|p| p.person), Some("Cleo".to_string()), "the code is for Cleo");
 }
 
+/// (0.11.0) Commit ticks each file, as JetBrains and GitHub Desktop do: a changed tracked file is ticked, a new file is
+/// not (a stray file is never committed by accident); only the ticked files are committed; Amend changes the last
+/// commit.
+#[gpui_kit::test]
+fn commit_takes_only_the_ticked_files_and_new_ones_start_unticked(cx: &mut TestAppContext) {
+    let d = std::env::temp_dir().join(format!("tern-commit-ticks-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+    let git = |a: &[&str]| { let o = std::process::Command::new("git").args(a).current_dir(&d).env("GIT_AUTHOR_NAME", "T").env("GIT_AUTHOR_EMAIL", "t@example.com").env("GIT_COMMITTER_NAME", "T").env("GIT_COMMITTER_EMAIL", "t@example.com").output().unwrap(); String::from_utf8_lossy(&o.stdout).to_string() };
+    git(&["init", "-q", "-b", "main"]); git(&["config", "user.email", "t@example.com"]); git(&["config", "user.name", "T"]);
+    std::fs::write(d.join("app.rs"), "one\n").unwrap(); git(&["add", "."]); git(&["commit", "-q", "-m", "first"]);
+    std::fs::write(d.join("app.rs"), "two\n").unwrap(); std::fs::write(d.join(".env.local"), "SECRET=1\n").unwrap();
+    let root = d.to_string_lossy().to_string();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.project_mut().unwrap().root = root.clone(); w.open_overlay("commit", window, cx); })).unwrap();
+    wait_for(cx, h, "the files", |cx| cx.read(|cx| ws.read(cx).commit_files.is_some()));
+    frame(cx, h);
+    let files = cx.read(|cx| ws.read(cx).commit_files.clone()).unwrap();
+    let ticked = |name: &str| files.iter().find(|f| f.path.ends_with(name)).map(|f| f.ticked);
+    let rows = drawn("cm-f-0") && drawn("cm-f-1") && drawn("cm-amend");
+    let inp = cx.read(|cx| ws.read(cx).overlay.as_ref().and_then(|o| o.input.clone())).unwrap();
+    cx.update_window(h, |_, window, cx| inp.update(cx, |s, cx| s.set_value("Change app", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "cm-go"); frame(cx, h);
+    let last = git(&["show", "--name-only", "--format=%s", "HEAD"]);
+    let left = git(&["status", "--porcelain"]);
+    // Amend: the last commit's message changes, nothing else
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("commit", window, cx))).unwrap();
+    wait_for(cx, h, "the files again", |cx| cx.read(|cx| ws.read(cx).commit_files.is_some()));
+    frame(cx, h); click(cx, h, "cm-amend");
+    let inp = cx.read(|cx| ws.read(cx).overlay.as_ref().and_then(|o| o.input.clone())).unwrap();
+    cx.update_window(h, |_, window, cx| inp.update(cx, |s, cx| s.set_value("Change app (amended)", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "cm-go"); frame(cx, h);
+    let count = git(&["rev-list", "--count", "HEAD"]); let msg = git(&["log", "-1", "--format=%s"]);
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(rows, "a row per file and Amend");
+    assert_eq!(ticked("app.rs"), Some(true), "a changed tracked file starts ticked");
+    assert_eq!(ticked(".env.local"), Some(false), "a new file starts unticked");
+    assert!(last.contains("Change app") && last.contains("app.rs") && !last.contains(".env.local"), "only the ticked file: {last}");
+    assert!(left.contains("?? .env.local"), "the new file is left as it was: {left}");
+    assert_eq!(count.trim(), "2", "Amend makes no new commit");
+    assert_eq!(msg.trim(), "Change app (amended)");
+}
+
+/// (0.11.0) A new session where another person works on a Tern Server: asked once per project, "<person> is working
+/// here" with My own copy (first) and Same folder; the choice is kept, and the next new session is not asked again.
+#[gpui_kit::test]
+fn a_new_session_where_someone_works_asks_once_for_an_own_copy(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let root = format!("tern://{}/home/ann/shop", "c".repeat(64));
+    let other: crate::core::remote::RemoteSession = serde_json::from_value(json!({ "sid": "s-boss", "cwd": "/home/ann/shop", "person": "Boss", "mine": false, "can_type": false, "running": true })).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        let p = w.project_mut().unwrap(); p.root = root.clone();
+        let mut s = p.sessions[0].clone(); s.id = "s-boss".into(); p.sessions.push(s);
+        w.remote.access.insert("s-boss".into(), other.clone()); cx.notify();
+    }));
+    frame(cx, h);
+    let before = cx.read(|cx| ws.read(cx).project().map(|p| p.sessions.len()).unwrap_or(0));
+    click(cx, h, "new-session"); frame(cx, h);
+    let asked = drawn("copy-ask") && drawn("copy-own") && drawn("copy-same");
+    let none_yet = cx.read(|cx| ws.read(cx).project().map(|p| p.sessions.len()).unwrap_or(0)) == before;
+    click(cx, h, "copy-same"); frame(cx, h);
+    let kept = cx.read(|cx| ws.read(cx).project().and_then(|p| p.own_copy));
+    let after = cx.read(|cx| ws.read(cx).project().map(|p| p.sessions.len()).unwrap_or(0));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear());
+    click(cx, h, "new-session"); frame(cx, h);
+    let again = drawn("copy-ask");
+    assert!(asked && none_yet, "asked before anything is made");
+    assert_eq!(kept, Some(false), "the choice is kept for the project");
+    assert_eq!(after, before + 1, "Same folder: a session in the project's folder");
+    assert!(!again, "asked once");
+}
+
 /// (0.11.0) Another person's session on a Tern Server is watched: the message box is one line, "<person>'s session",
 /// with Fork and Ask to join; Ask to join tells the server.
 #[gpui_kit::test]

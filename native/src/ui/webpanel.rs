@@ -279,7 +279,7 @@ impl Workspace {
     /// unload pages beyond the few kept alive.
     pub fn web_sync(&mut self) {
         if let Some(h) = crate::core::webtrust::take_refused().into_iter().last() { if !crate::core::webtrust::allowed(&h) { self.web.cert = Some(h); } }
-        let over = self.web.cert.is_some() || self.gh_signin.is_some() || self.cs_claude_ask.is_some() || self.cs_stop_note.is_some() || self.cs_stop_ask.is_some() || self.team_dlg.is_some() || self.overlay.is_some() || self.choice.is_some() || self.popup.is_some() || self.db.confirm.is_some() || self.docker.confirm.is_some() || self.quit_ask
+        let over = self.web.cert.is_some() || self.gh_signin.is_some() || self.cs_claude_ask.is_some() || self.cs_stop_note.is_some() || self.cs_stop_ask.is_some() || self.team_dlg.is_some() || self.copy_ask.is_some() || self.overlay.is_some() || self.choice.is_some() || self.popup.is_some() || self.db.confirm.is_some() || self.docker.confirm.is_some() || self.quit_ask
             || self.remote.menu || self.remote.ask.is_some() || self.files.menu.is_some() || self.files.ask.is_some() || self.files.mover.is_some() || self.files.ai_new.is_some() || self.db.picker.is_some() || self.db.menu.is_some() || self.chat.sess_menu.is_some() || self.ask_pop.is_some()  || self.upd.card;
         let show = (self.center == crate::ui::shell::Center::Web && !self.web.hide_tabs && !over).then(|| self.web_shown()).flatten();
         if show != self.web.shown {

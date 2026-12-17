@@ -1668,3 +1668,39 @@ impl Workspace {
         cx.notify();
     }
 }
+
+impl Workspace {
+    /// (0.11.0) Another person working in this project on a Tern Server now (a session of theirs running): their name.
+    pub fn other_at_work(&self, p: &crate::core::store::Project) -> Option<String> {
+        if !remote::is_remote(&p.root) { return None }
+        p.sessions.iter().filter_map(|s| self.remote.access.get(&s.id)).find(|a| !a.mine && (a.running || a.busy)).map(|a| a.person.clone())
+    }
+    /// A new session (the + of the Claude panel, ⌘T): where another person works here, its own copy (a worktree) when
+    /// chosen; asked once per project.
+    pub fn new_session_ui(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.project().cloned() else { self.new_session(cx); return };
+        match (self.other_at_work(&p), p.own_copy) {
+            (Some(who), None) => { self.copy_ask = Some((p.id.clone(), who)); cx.notify(); }
+            (Some(_), Some(true)) => self.new_worktree_session(cx),
+            _ => { self.new_session(cx); }
+        }
+    }
+    pub fn copy_ask_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (pid, who) = self.copy_ask.clone()?;
+        let pick = move |own: bool| { let pid = pid.clone(); move |w: &mut Workspace, _: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut Context<Workspace>| {
+            w.copy_ask = None;
+            if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == pid) { p.own_copy = Some(own); }
+            w.persist();
+            if own { w.new_worktree_session(cx); } else { w.new_session(cx); }
+            cx.notify();
+        } };
+        Some(div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().key_context("Overlay")
+            .child(div().w(px(400.)).max_w(gpui_kit::relative(0.9)).p(px(18.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().flex().flex_col().gap(px(10.))
+                .child(div().relative().child(probe("copy-ask")).font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(format!("{who} is working here")))
+                .child(div().text_size(px(13.)).text_color(t.mu).child("Your own copy keeps your work apart (its own branch)."))
+                .child(div().flex().justify_end().gap(px(8.)).pt(px(4.))
+                    .child(div().id("copy-same").relative().child(probe("copy-same")).child(ghost(t).flex().items_center().child("Same folder")).on_click(cx.listener(pick(false))))
+                    .child(div().id("copy-own").relative().child(probe("copy-own")).child(primary(t).flex().items_center().child("My own copy")).on_click(cx.listener(pick(true))))))
+            .into_any_element())
+    }
+}

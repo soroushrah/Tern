@@ -48,6 +48,9 @@ pub struct Project {
     pub id: String, pub name: String, pub root: String, pub color: String,
     #[serde(default)] pub tabs: Vec<Tab>, #[serde(default)] pub active: Option<String>,
     #[serde(default)] pub expanded: HashMap<String, bool>,
+    /// (0.11.0) on a Tern Server where another person works: new sessions get their own copy (a worktree) or not;
+    /// asked once per project
+    #[serde(rename = "ownCopy", default, skip_serializing_if = "Option::is_none")] pub own_copy: Option<bool>,
     #[serde(default)] pub sessions: Vec<Session>, #[serde(rename = "activeSession", default)] pub active_session: Option<String>,
     #[serde(default)] pub terms: Vec<TermTab>, #[serde(rename = "activeTerm", default)] pub active_term: Option<String>,
     #[serde(default = "split1")] pub split: String, #[serde(default)] pub panes: Vec<String>,

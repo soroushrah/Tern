@@ -970,6 +970,45 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
                 json!(true)
             }
         }
+        // (0.11.0) Commit: every changed file with a tick; files another person's session changed in its last turn start
+        // unticked, with their name
+        Op::Call { f, args } if f == "commit_plan" => {
+            let root = args["root"].as_str().unwrap_or("").to_string();
+            if root.is_empty() || !root.starts_with('/') || root.split('/').any(|c| c == "..") { return Err("Not a project folder".into()) }
+            let mut v = blocking({ let r = root.clone(); move || crate::core::files::commit_plan_here(&r) }).await?;
+            let theirs: Vec<(String, String)> = { let m = inner.sess.lock().unwrap(); let reg = reg_load(&inner.dir); let c = inner.cfg.lock().unwrap();
+                reg.iter().filter(|e| !e.by_id.is_empty() && !c.same_person(guest, &e.by_id)).filter_map(|e| m.get(&e.sid).map(|s| (s.touched.clone(), c.person_of(&e.by_id)))).flat_map(|(t, p)| t.into_iter().map(move |f| (f, p.clone()))).collect() };
+            for f in v.iter_mut() { if let Some((_, p)) = theirs.iter().find(|(t, _)| *t == f.path) { f.ticked = false; f.by = p.clone(); } }
+            json!(v)
+        }
+        Op::Call { f, args } if f == "commit_files" => {
+            let (root, msg, amend) = (args["root"].as_str().unwrap_or("").to_string(), args["msg"].as_str().unwrap_or("").to_string(), args["amend"] == true);
+            if root.is_empty() || !root.starts_with('/') || root.split('/').any(|c| c == "..") { return Err("Not a project folder".into()) }
+            let files: Vec<String> = args["files"].as_array().cloned().unwrap_or_default().iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+            blocking(move || crate::core::files::commit_files_here(&root, &msg, &files, amend)).await?;
+            json!(true)
+        }
+        // (0.11.0) database changes waiting for Commit on a shared connection are whose made them: the Commit / Roll back
+        // bar says so, and only that person or the owner commits or rolls them back
+        Op::Call { f, args } if f == "db" && inner.cfg.lock().unwrap().server => {
+            static TX_BY: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+            let conn = args["cfg"]["id"].as_str().unwrap_or("").to_string();
+            let op = args["req"]["op"].as_str().or_else(|| args["req"].as_object().and_then(|o| o.keys().next().map(|k| k.as_str()))).unwrap_or("").to_string();
+            let by = TX_BY.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&conn).cloned());
+            let mine = by.as_ref().is_none_or(|d| is_owner(inner, guest) || inner.cfg.lock().unwrap().same_person(guest, d));
+            if op == "Commit" && !mine { return Err(format!("{}'s changes wait for Commit on this connection: only they (or the owner) commit or roll them back", person_of(inner, by.as_deref().unwrap_or("")))) }
+            let a2 = args.clone();
+            let mut v = blocking(move || call("db", &a2)).await?;
+            let mut g = TX_BY.lock().unwrap_or_else(|e| e.into_inner()); let m = g.get_or_insert_with(HashMap::new);
+            match op.as_str() {
+                "Run" | "ClaudeRun" => { m.entry(conn.clone()).or_insert_with(|| guest.to_string()); }
+                "Commit" | "Disconnect" => { m.remove(&conn); }
+                _ => {}
+            }
+            if v["tx"]["pending"].as_u64() == Some(0) { m.remove(&conn); }
+            if let (Some(d), true) = (m.get(&conn).cloned(), v.is_object()) { if !inner.cfg.lock().unwrap().same_person(guest, &d) { v["by"] = person_of(inner, &d).into(); } }
+            v
+        }
         Op::Call { f, args } if f == "team" || f == "team_set" => { let (i2, g) = (inner.clone(), guest.to_string()); blocking(move || super::serverpeople::call(&i2, &g, &f, &args)).await? }
         Op::Call { f, args } => { let g = guest.to_string(); let _ = g; blocking(move || call(&f, &args)).await? }
         Op::PtyOpen { tid, cwd, cmd, rows, cols, task_env, java_home, android_home } => {

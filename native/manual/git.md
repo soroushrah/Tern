@@ -1,6 +1,6 @@
 # Git, review and commit
 
-Tern shows the project's git state everywhere (branch, changed-file count, colored names in the tree), shows change bars in the editor's gutter as you type (with Revert and Stage for one change), annotates a file with git blame, keeps a Local History of every file (with or without git), has a Review view of every change as a diff where the user can revert selected lines, reject or stage a file, edit beside the diff and commit all. There is no branch switcher, pull / push button or commit-history view in Tern: those are done in a terminal tab or by asking Claude.
+Tern shows the project's git state everywhere (branch, changed-file count, colored names in the tree), shows change bars in the editor's gutter as you type (with Revert and Stage for one change), annotates a file with git blame, keeps a Local History of every file (with or without git), has a Review view of every change as a diff where the user can revert selected lines, reject or stage a file, edit beside the diff and commit the files ticked (0.11.0; new files start unticked). There is no branch switcher, pull / push button or commit-history view in Tern: those are done in a terminal tab or by asking Claude.
 
 ## Where git state shows
 
@@ -58,13 +58,22 @@ As in JetBrains, Tern keeps versions of every file of a project, git or not, on 
 - "Edit file" / "Done editing": opens the focused file in an editor at the right (45 % of the width) to fix it while looking at the diff; the diff updates as it saves.
 - "Reject file": puts the focused file back to HEAD; an untracked (new) file is deleted. Toast "Reverted <name>". There is no undo for this except git itself.
 - "Stage file": `git add` on the focused file ("Staged <name>"). The Review still compares with HEAD, so staged changes stay listed.
-- "Commit all…": opens the commit dialog.
+- "Commit…" (0.11.0: was "Commit all…"): opens the commit dialog.
 
 ## Commit
 
-- The dialog "Commit N changed files" with a "Commit message" box, "Cancel" and "Commit all" (Enter). It runs `git add -A` then `git commit -m <message>`: every change, including untracked files, is committed. An empty message does nothing. Toast "Committed" or the git error (first 120 characters).
-- Open it from Review's "Commit all…", or Claude with tern_open `{"view": "commit"}` (it only opens the dialog; the user types the message). There is no default shortcut for it.
-- There is no partial commit, amend or push in Tern's UI: use a terminal tab or ask Claude (Claude runs git through its Bash tool).
+- (0.11.0, as JetBrains, GitHub Desktop and Fork) The dialog "Commit" lists every changed file with a tick, its path
+  and "new" / "added" / "deleted" / "renamed". Tracked changes start ticked; **new (untracked) files start unticked**
+  (a stray file or a secret is never committed by accident); when something is staged ("Stage file", "Stage this
+  change"), the staged files are what is ticked. Tap a row to tick or untick it. On a Tern Server shared by a team, a
+  file another person's session changed in its last turn starts unticked with their name beside it (amber).
+- A "Commit message" box, **Amend** (changes the last commit: its message, and the ticked files added to it),
+  "Cancel" and "Commit N files" ("Amend" when nothing is ticked and Amend is on). Enter commits. It adds the ticked
+  files (new ones too) and commits only them (`git commit --only -- <files>`); unticked changes stay as they are. An
+  empty message does nothing; nothing ticked: "Tick at least one file". Toast "Committed" or the git error.
+- Open it from Review's "Commit…", or Claude with tern_open `{"view": "commit"}` (it only opens the dialog; the user
+  types the message). There is no default shortcut for it.
+- There is no push in Tern's UI: use a terminal tab or ask Claude (Claude runs git through its Bash tool).
 
 ## Worktree sessions
 

@@ -110,6 +110,10 @@ pub struct Workspace {
     pub cs_stop_ask: Option<(String, String)>,
     /// (0.11.0) a Tern Server's Team page
     pub team_dlg: Option<crate::ui::teamui::TeamDlg>,
+    /// (0.11.0) "<person> is working here": own copy or the same folder (project id, who)
+    pub copy_ask: Option<(String, String)>,
+    /// (0.11.0) the commit dialog's files (None: being read) and Amend
+    pub commit_files: Option<Vec<crate::core::files::CommitFile>>, pub commit_amend: bool,
     pub retheme: bool,
     pub last_shift: u64,
     /// a panel edge being dragged: (which, mouse start, size start)
@@ -277,7 +281,7 @@ impl Workspace {
         let mut w = Workspace { pkg: Default::default(), dbg: Default::default(), editx: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, cs_stop_ask: None, team_dlg: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
+            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, cs_stop_ask: None, team_dlg: None, copy_ask: None, commit_files: None, commit_amend: false, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
         w.search_settings_changed();
         // database connections: this Mac's store
         w.db_refresh_store();
@@ -929,7 +933,7 @@ pub fn add_project(s: &mut Saved, root: &str) {
     let id = store::uid();
     let name = folder_name(&root);
     let color = store::COLORS[s.projects.len() % store::COLORS.len()].to_string();
-    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), editor_split: None, bookmarks: vec![], java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0, net: None, claude_key: None });
+    s.projects.push(Project { own_copy: None, id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), editor_split: None, bookmarks: vec![], java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0, net: None, claude_key: None });
     s.active_id = Some(id);
 }
 
@@ -1071,7 +1075,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &crate::ui::overlays::Switcher, window, cx| w.open_overlay("switcher", window, cx)))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::Settings, window, cx| w.open_overlay("settings", window, cx)))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::Commit, window, cx| w.open_overlay("commit", window, cx)))
-            .on_action(cx.listener(|w, _: &crate::ui::overlays::NewSession, _, cx| { w.new_session(cx); }))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::NewSession, _, cx| { w.new_session_ui(cx); }))
             .on_action(cx.listener(|w, a: &crate::ui::actions::RunAction, window, cx| w.run_keymap_action(&a.id.clone(), window, cx)))
             // the browser commands (menu bar and keys)
             .on_action(cx.listener(|w, _: &crate::ui::webpanel::NewTab, window, cx| w.web_menu(&crate::ui::webpanel::WebCmd::NewTab, window, cx)))
@@ -1114,6 +1118,7 @@ impl Render for Workspace {
             .children(self.cs_stop_card(&t, cx))
             .children(self.cs_stop_ask_card(&t, cx))
             .children(self.team_view(&t, window, cx))
+            .children(self.copy_ask_card(&t, cx))
             .children(self.cs_claude_card(&t, cx))
             .children(self.remote_menu(&t, cx))
             .children(self.db_overlays(&t, cx))

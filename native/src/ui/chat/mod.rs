@@ -634,7 +634,7 @@ impl Workspace {
         let can_max = self.saved.layout.claude_dock == "side" && !p.tabs.is_empty(); let max = self.saved.layout.claude_max; let side = self.saved.layout.claude_dock == "side";
         let head = div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd)
             .child(div().id("stabs").flex().items_center().gap(px(4.)).min_w_0().overflow_x_scroll().children(tabs)
-                .child(iconbtn(t).id("new-session").relative().child(probe("new-session")).hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.new_session(cx); })))
+                .child(iconbtn(t).id("new-session").relative().child(probe("new-session")).hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.new_session_ui(cx); })))
                 .child(iconbtn(t).id("new-wt").hover(|s| s.bg(t.hover)).text_color(t.green).child("⎇").on_click(cx.listener(|w, _, _, cx| w.new_worktree_session(cx)))))
             .child(div().flex_1())
             // (0.9.9) the Claude account this project's sessions use (always shown: a wrong account is a hidden one); a tap chooses
@@ -669,7 +669,7 @@ impl Workspace {
     fn pane(&mut self, t: &Theme, p: &crate::core::store::Project, sid: Option<String>, index: usize, multi: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(sid) = sid else {
             return div().flex_1().flex().items_center().justify_center().text_color(t.fa).child(div().flex().flex_col().items_center().gap(px(6.)).child(div().mb(px(8.)).child(claude_mark(44., None))).child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child("Claude"))
-                .child(div().child(format!("Start a session. Each session is its own Claude Code process in {}.", p.name))).child(primary(t).id("new-sess-big").mt(px(14.)).child("New session").on_click(cx.listener(|w, _, _, cx| { w.new_session(cx); })))).into_any_element();
+                .child(div().child(format!("Start a session. Each session is its own Claude Code process in {}.", p.name))).child(primary(t).id("new-sess-big").mt(px(14.)).child("New session").on_click(cx.listener(|w, _, _, cx| { w.new_session_ui(cx); })))).into_any_element();
         };
         self.ensure_pane(&sid, window, cx);
         let Some(s) = self.sess(&sid).cloned() else { return div().into_any_element() };

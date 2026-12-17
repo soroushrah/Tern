@@ -58,6 +58,9 @@ impl Workspace {
         let tasks = vec![]; let _ = &root;
         self.overlay = Some(Overlay { kind: kind.to_string(), input, tab: tab.to_string(), sel: if kind == "switcher" { self.saved.projects.iter().position(|p| Some(&p.id) == self.saved.active_id.as_ref()).unwrap_or(0) } else { 0 }, hits: vec![], sr: Default::default(), include: false, tasks, focus, fixed: false, scope: None, inputs: Default::default(), _subs: subs });
         if kind == "search" { self.search_start(cx); }
+        // (0.11.0) Commit: its files, read where the project is
+        if kind == "commit" { self.commit_files = None; self.commit_amend = false; if let Some(root) = self.project().map(|p| p.root.clone()) {
+            cx.spawn(async move |w, cx| { let r = cx.background_executor().spawn(async move { crate::core::files::commit_plan(&root) }).await; let _ = w.update(cx, |w, cx| { match r { Ok(v) => w.commit_files = Some(v), Err(e) => { w.commit_files = Some(vec![]); w.flash(&e.chars().take(120).collect::<String>(), cx); } } cx.notify(); }); }).detach(); } }
         cx.notify();
     }
     pub fn run_action(&mut self, a: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -107,7 +110,10 @@ impl Workspace {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let msg = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
         if msg.is_empty() { return }
-        let r = crate::core::files::commit(&root, &msg);
+        // (0.11.0) only the ticked files (new ones added first), or the last commit changed (Amend)
+        let files: Vec<String> = self.commit_files.as_ref().map(|v| v.iter().filter(|f| f.ticked).map(|f| f.path.clone()).collect()).unwrap_or_default();
+        if files.is_empty() && !self.commit_amend { self.flash("Tick at least one file", cx); return }
+        let r = crate::core::files::commit_files(&root, &msg, &files, self.commit_amend);
         match r { Ok(_) => { self.overlay = None; self.refresh_git(); self.review_nonce += 1; self.flash("Committed", cx); } Err(e) => self.flash(&e.chars().take(120).collect::<String>(), cx) }
     }
     /// The cursor to a line (1-based) of an open file; a file of another machine on its way: there when it comes.
@@ -140,11 +146,34 @@ impl Workspace {
                     .into_any_element()
             }
             "commit" => {
-                let n = self.project().map(|p| p.git.len()).unwrap_or(0); let inp = o.input.clone().unwrap();
-                modal(520.).child(div().h(px(52.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child(format!("Commit {n} changed files")))
-                    .child(div().p(px(16.)).flex().flex_col().gap(px(12.)).child(Input::new(&inp))
-                        .child(div().flex().gap(px(8.)).justify_end().child(ghost(t).id("cm-cancel").child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.overlay = None; cx.notify(); })))
-                            .child(primary(t).id("cm-go").child("Commit all").on_click(cx.listener(|w, _, _, cx| w.do_commit(cx))))))
+                let inp = o.input.clone().unwrap();
+                let files = self.commit_files.clone();
+                let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
+                let n = files.as_ref().map(|v| v.iter().filter(|f| f.ticked).count()).unwrap_or(0);
+                let amend = self.commit_amend;
+                let tick = |on: bool| div().size(px(15.)).flex_none().rounded(px(4.)).border_1().border_color(if on { t.clay } else { t.bd2 }).when(on, |d| d.bg(t.clay).child(icon("check", 11., t.on_clay)));
+                let mut list = div().id("cm-list").max_h(px(260.)).overflow_y_scroll().flex().flex_col();
+                match &files {
+                    None => list = list.child(div().py(px(6.)).text_color(t.mu).child("Reading the changes…")),
+                    Some(v) if v.is_empty() => list = list.child(div().py(px(6.)).text_color(t.mu).child("Nothing changed")),
+                    Some(v) => for (i, f) in v.iter().enumerate() {
+                        let rel = f.path.strip_prefix(&format!("{}/", root.trim_end_matches('/'))).unwrap_or(&f.path).to_string();
+                        let word = match f.code.as_str() { "?" => "new", "A" => "added", "D" => "deleted", "R" => "renamed", _ => "" };
+                        list = list.child(div().id(SharedString::from(format!("cm-f-{i}"))).relative().child(probe(format!("cm-f-{i}"))).cursor_pointer().h(px(28.)).flex().items_center().gap(px(8.)).px(px(4.)).rounded(px(6.)).hover(|s| s.bg(t.hover))
+                            .child(tick(f.ticked)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).child(rel))
+                            .when(!word.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(t.fa).child(word)))
+                            .when(!f.by.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(t.amber).child(f.by.clone())))
+                            .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.commit_files.as_mut().and_then(|v| v.get_mut(i)) { x.ticked = !x.ticked; } cx.notify(); })));
+                    }
+                }
+                modal(560.).child(div().h(px(52.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child("Commit"))
+                    .child(div().p(px(16.)).flex().flex_col().gap(px(12.)).child(list).child(Input::new(&inp))
+                        .child(div().flex().items_center().gap(px(8.))
+                            .child(div().id("cm-amend").relative().child(probe("cm-amend")).cursor_pointer().flex().items_center().gap(px(6.)).text_size(px(13.)).child(tick(amend)).child("Amend")
+                                .on_click(cx.listener(|w, _, _, cx| { w.commit_amend = !w.commit_amend; cx.notify(); })))
+                            .child(div().flex_1())
+                            .child(ghost(t).id("cm-cancel").child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.overlay = None; cx.notify(); })))
+                            .child(primary(t).id("cm-go").relative().child(probe("cm-go")).flex().items_center().child(if amend && n == 0 { "Amend".to_string() } else { format!("Commit {n} file{}", if n == 1 { "" } else { "s" }) }).on_click(cx.listener(|w, _, _, cx| w.do_commit(cx))))))
                     .into_any_element()
             }
             "run" => self.run_picker_view(t, cx),

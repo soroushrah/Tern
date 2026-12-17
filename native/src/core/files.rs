@@ -103,6 +103,54 @@ pub fn checkpoint_files(cwd: String, before: String, after: Option<String>) -> R
     if super::remote::is_remote(&cwd) { return super::remote::call_as(&cwd, "checkpoint_files", serde_json::json!({"cwd": cwd, "before": before, "after": after})) }
     agents::checkpoint_files(cwd, before, after)
 }
+/// (0.11.0) A changed file in the commit dialog: ticked or not, and who changed it when that is another person.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct CommitFile { pub path: String, pub code: String, pub ticked: bool, #[serde(default)] pub by: String }
+/// (0.11.0) What Commit offers, as JetBrains, GitHub Desktop and Fork do: every changed file with a tick. New
+/// (untracked) files start unticked; when something is staged, the staged files are what is ticked.
+pub fn commit_plan(root: &str) -> Result<Vec<CommitFile>, String> {
+    if super::remote::is_remote(root) {
+        let v: Vec<CommitFile> = super::remote::call_as(root, "commit_plan", serde_json::json!({"root": super::remote::split(root).map(|x| x.1).unwrap_or(root)}))?;
+        let id = super::remote::split(root).map(|x| x.0.to_string()).unwrap_or_default();
+        return Ok(v.into_iter().map(|f| CommitFile { path: super::remote::join(&id, &f.path), ..f }).collect())
+    }
+    commit_plan_here(root)
+}
+pub fn commit_plan_here(root: &str) -> Result<Vec<CommitFile>, String> {
+    let raw = super::fsx::git(root, &["status", "--porcelain=v1", "-z", "-uall"])?;
+    let top = super::fsx::git(root, &["rev-parse", "--show-toplevel"]).unwrap_or_default();
+    let base = if top.trim().is_empty() { std::path::PathBuf::from(root) } else { std::path::PathBuf::from(top.trim()) };
+    let mut out: Vec<(CommitFile, bool)> = vec![];
+    let mut parts = raw.split('\0').filter(|s| !s.is_empty());
+    while let Some(p) = parts.next() {
+        if p.len() < 4 { continue }
+        let (xy, path) = (&p[..2], &p[3..]);
+        let (x, y) = (xy.chars().next().unwrap_or(' '), xy.chars().nth(1).unwrap_or(' '));
+        if x == 'R' || x == 'C' { parts.next(); }
+        let code = if xy == "??" { "?" } else if x == 'A' || y == 'A' { "A" } else if x == 'D' || y == 'D' { "D" } else if x == 'R' { "R" } else { "M" };
+        let staged = x != ' ' && x != '?';
+        out.push((CommitFile { path: base.join(path).to_string_lossy().to_string(), code: code.into(), ticked: code != "?", by: String::new() }, staged));
+    }
+    if out.iter().any(|(_, s)| *s) { for (f, s) in out.iter_mut() { f.ticked = *s; } }
+    Ok(out.into_iter().map(|x| x.0).collect())
+}
+/// (0.11.0) Commit only these files (new ones added first); with `amend`, the last commit is changed instead.
+pub fn commit_files(root: &str, msg: &str, files: &[String], amend: bool) -> Result<(), String> {
+    if super::remote::is_remote(root) {
+        let host = |p: &str| super::remote::split(p).map(|x| x.1.to_string()).unwrap_or(p.to_string());
+        return super::remote::call(root, "commit_files", serde_json::json!({"root": host(root), "msg": msg, "files": files.iter().map(|f| host(f)).collect::<Vec<_>>(), "amend": amend})).map(|_| ())
+    }
+    commit_files_here(root, msg, files, amend)
+}
+pub fn commit_files_here(root: &str, msg: &str, files: &[String], amend: bool) -> Result<(), String> {
+    if files.is_empty() && !amend { return Err("Tick at least one file".into()) }
+    if files.iter().any(|f| f.split('/').any(|c| c == "..")) { return Err("Not a file of this project".into()) }
+    if !files.is_empty() { let mut a = vec!["add", "-A", "--"]; a.extend(files.iter().map(|s| s.as_str())); super::fsx::git(root, &a)?; }
+    let mut c = vec!["commit", "-m", msg];
+    if amend { c.push("--amend"); }
+    if !files.is_empty() { c.push("--only"); c.push("--"); c.extend(files.iter().map(|s| s.as_str())); }
+    super::fsx::git(root, &c).map(|_| ())
+}
 pub fn commit(root: &str, msg: &str) -> Result<(), String> {
     if super::remote::is_remote(root) { return super::remote::call(root, "commit", serde_json::json!({"root": root, "msg": msg})).map(|_| ()) }
     super::fsx::git(root, &["add", "-A"]).and_then(|_| super::fsx::git(root, &["commit", "-m", msg])).map(|_| ())
