@@ -223,9 +223,22 @@ impl Workspace {
         if let Some(it) = run { crate::ui::shell::with_ws(cx, move |w, window, cx| w.search_run(it, window, cx)); }
         working
     }
-    fn action_rows(&self, q: &str, n: usize) -> Vec<Row> {
+    fn action_rows_only(&self, q: &str, n: usize) -> Vec<Row> {
         let names: Vec<&str> = self.keymap.iter().map(|a| a.title).collect();
         findex::rank_names(q, &names, n).into_iter().filter_map(|i| self.keymap.get(i)).map(|a| Row { kind: "action", title: a.title.into(), sub: String::new(), action: Some(a.id), keys: a.keys.first().map(|k| crate::core::keymap::label(k)).unwrap_or_default(), ..Default::default() }).collect()
+    }
+    /// The actions, then (0.11.1) the settings found (as JetBrains' Find Action lists options): each opens its section.
+    #[cfg(test)] pub fn action_rows_pub(&self, q: &str) -> Vec<Row> { self.action_rows(q, 1000) }
+    fn action_rows(&self, q: &str, n: usize) -> Vec<Row> {
+        let mut v = self.action_rows_only(q, n);
+        if q.trim().chars().count() >= 2 {
+            let tabs = crate::ui::overlays::SETTINGS_TABS;
+            for (label, sid, _) in crate::core::manual::settings_find(&crate::core::manual::settings_index(&tabs), q).into_iter().take(if n > 6 { 40 } else { 3 }) {
+                let title = tabs.iter().find(|x| x.0 == sid).map(|x| x.1).unwrap_or("");
+                v.push(Row { kind: "setting", title: format!("{label} (Settings)"), sub: title.to_string(), path: Some(sid), ..Default::default() });
+            }
+        }
+        v
     }
 
     /// How many rows the popup shows (for the arrow keys).
@@ -248,6 +261,8 @@ impl Workspace {
         self.overlay = None;
         match it.kind {
             "action" => { if let Some(a) = it.action { self.run_keymap_action(a, window, cx); } }
+            // (0.11.1) a setting: Settings at its section
+            "setting" => { if let Some(sid) = it.path.clone() { self.open_overlay("settings", window, cx); if let Some(o) = self.overlay.as_mut() { o.tab = sid; } } }
             "text" => { if let (Some(p), Some(l)) = (&it.path, it.line) { self.open_hit(p, l, it.col.unwrap_or(1), it.len, it.end, window, cx); } }
             "fixed" => { if let (Some(p), Some(l)) = (&it.path, it.line) { self.jump_to(p, Jump::At(l as usize, it.col.unwrap_or(1).saturating_sub(1)), window, cx); } }
             "sym" => { if let (Some(p), Some(l)) = (&it.path, it.line) { self.jump_to(p, Jump::At(l as usize, 0), window, cx); } }

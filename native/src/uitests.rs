@@ -10126,6 +10126,33 @@ fn a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used(cx: &mu
     crate::core::accounts::set_all([]);
 }
 
+/// (0.11.1) Settings has a search box (as System Settings): typing lists the options found, from every section; a tap
+/// opens the section that has it. Find Action lists settings too.
+#[gpui_kit::test]
+fn settings_search_finds_an_option_in_any_section(cx: &mut TestAppContext) {
+    let idx = crate::core::manual::settings_index(&crate::ui::overlays::SETTINGS_TABS);
+    assert!(idx.iter().any(|(l, s, _)| l == "Keep awake" && s == "general"), "the index reads the manual");
+    assert!(idx.len() > 30, "{}", idx.len());
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "set-tab-claude"); frame(cx, h);
+    let inp = cx.read(|cx| ws.read(cx).set_search.as_ref().map(|x| x.0.clone())).unwrap();
+    cx.update_window(h, |_, window, cx| inp.update(cx, |s, cx| s.set_value("awake", window, cx))).unwrap();
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); frame(cx, h);
+    let found = drawn("set-found") && drawn("set-hit-0");
+    click(cx, h, "set-hit-0"); frame(cx, h);
+    let tab = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.tab.clone())).unwrap_or_default();
+    let cleared = inp.read_with(cx, |s, _| s.value().is_empty());
+    assert!(found, "what was found is listed");
+    assert_eq!(tab, "general", "the tap opens its section");
+    assert!(cleared, "and the search is cleared");
+    // Find Action
+    cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; cx.notify(); }));
+    let rows = cx.read(|cx| ws.read(cx).action_rows_pub("auto-save"));
+    assert!(rows.iter().any(|r| r.kind == "setting" && r.title.starts_with("Auto-save")), "{:?}", rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
+}
+
 /// (0.11.1) The menu bar of a Mac IDE: File for files and windows (New File…, New Window, Open Folder…), the web page's
 /// items in one Web menu, Window (Minimize, Zoom; macOS lists the windows) and Help (macOS adds its menu search).
 /// File → New File… starts a new file in the folder chosen in the tree.

@@ -4,6 +4,10 @@ Settings is a popup with its sections on the left, in groups (0.10.0): General, 
 
 ## Opening Settings
 
+- (0.11.1) A **Search** box at the top of the sections (as macOS System Settings): typing lists every option whose name
+  or description has the words ("N found", or "Nothing for \"…\""), each with its section; a tap opens that section
+  and clears the search. Find Action lists the same options too, as "<option> (Settings)".
+
 - The gear at the bottom of the rail, "Settings" (default ⌘,), Tern menu → "Settings…", clicking the status-bar language item (when its server is not missing), or Find Action.
 - Claude opens it with tern_open `{"view": "settings"}` or a section directly: `settings:general`, `settings:editor`, `settings:files`, `settings:runtimes`, `settings:claude`, `settings:remote`, `settings:lsp`, `settings:keymap` (Shortcuts), `settings:updates`; or tern_action ShowSettings. Claude cannot change settings itself; it tells the user which option to change (or the user asks Claude to open the right section).
 - Esc or a click outside closes it.
