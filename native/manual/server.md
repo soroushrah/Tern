@@ -101,6 +101,10 @@ Codespaces and Coder do). Tern keeps a team safe from accidents and gives the ow
   has **Let others type** (and "Stop letting others type"). A session on the owner's own Claude login is never typed
   in by a member, shared or not (one person's subscription is not shared). A not-running session of another person is
   not started again on your account: Fork it.
+- **Your own copy:** in a project where another person's session is running, a new session (+ or ⌘T) asks once for
+  that project "<person> is working here" with **My own copy** (first: a git worktree and branch of its own on the
+  server, so a branch switch or a commit never mixes your work with theirs; merged back with Review & merge or a pull
+  request) and **Same folder**. The choice is kept for the project.
 - **Old-style automations** of a project: changed, paused, run or deleted by who made them (their person) or the owner;
   a member's "Pause all" pauses only their own automations. A save keeps it its maker's.
 - **Usage:** a member sees their own; the owner sees everyone's (with each person's company-key spending this month).
