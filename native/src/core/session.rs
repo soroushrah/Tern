@@ -27,7 +27,8 @@ pub struct Convo {
     #[serde(skip_serializing_if = "Option::is_none")] pub window: Option<u64>,
     pub usage: Usage,
     pub cost: f64,
-    #[serde(rename = "lastTotal", skip)] pub last_total: f64,
+    /// (0.11.1) kept: a session that runs on (on another machine, or after a reconnect) is never charged its running total again
+    #[serde(rename = "lastTotal", default, skip_serializing_if = "is_zero_f")] pub last_total: f64,
     #[serde(skip_serializing_if = "Option::is_none")] pub todos: Option<Vec<Todo>>,
     #[serde(skip)] pub tasks: Vec<BgTask>,
     #[serde(skip)] pub suggestion: Option<String>,
@@ -329,6 +330,17 @@ fn settle(list: &mut Vec<Msg>) {
 
 #[cfg(test)]
 mod tests {
+    /// (0.11.1) The last running total Claude Code said is kept with the session: after Tern opens again on a session
+    /// that ran on (another machine), its next turn is charged only what that turn added.
+    #[test]
+    fn the_running_total_is_kept_across_a_reopen() {
+        let mut c = super::Convo::default();
+        super::reduce(&mut c, crate::core::claude::Ev::Result { error: false, interrupted: false, text: String::new(), cost: 40.0, ms: 0, turns: 1, usage: Default::default(), windows: Default::default(), denials: vec![], model: None }, 1);
+        let mut back: super::Convo = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+        super::reduce(&mut back, crate::core::claude::Ev::Result { error: false, interrupted: false, text: String::new(), cost: 41.5, ms: 0, turns: 1, usage: Default::default(), windows: Default::default(), denials: vec![], model: None }, 2);
+        assert!((back.cost - 41.5).abs() < 1e-9, "the second turn adds 1.50, not 41.50 again: {}", back.cost);
+    }
+
     use super::*;
     fn feed(s: &mut Convo, lines: &[&str]) { let mut t = 1000; for l in lines { for e in parse(l, "/p") { t += 10; reduce(s, e, t); } } }
 
@@ -482,3 +494,5 @@ mod tests {
         assert!(answer.as_deref().is_some_and(|t| t.starts_with("BANANA") && t.contains("FINISHED")), "Claude's answer is shown after it: {answer:?}\n{:#?}", s.msgs);
     }
 }
+
+fn is_zero_f(n: &f64) -> bool { *n == 0.0 }
