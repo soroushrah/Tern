@@ -615,7 +615,7 @@ impl Workspace {
             .child(iconbtn(t).id("run").hover(|s| s.bg(t.hover)).child(icon("play", 15., t.green)).on_click(cx.listener(|w, _, window, cx| w.open_overlay("run", window, cx))))
             .child(div().id("search-pill").h(px(32.)).w(px(280.)).rounded(px(10.)).bg(t.island).border_1().border_color(t.bd).text_color(t.mu)
                 .flex().items_center().gap(px(8.)).pl(px(12.)).pr(px(8.)).text_size(px(14.))
-                .child(icon("search", 15., t.mu)).child(div().flex_1().child("Search everywhere")).child(kbd(t, "⇧⇧")).on_click(cx.listener(|w, _, window, cx| w.open_overlay("search", window, cx))))
+                .child(icon("search", 15., t.mu)).child(div().flex_1().child("Search everywhere")).child(kbd(t, &self.search_keys_label())).on_click(cx.listener(|w, _, window, cx| w.open_overlay("search", window, cx))))
             .into_any_element()
     }
 

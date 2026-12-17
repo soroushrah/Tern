@@ -7837,6 +7837,10 @@ fn sx_mods(cx: &mut TestAppContext, h: AnyWindowHandle, shift: bool) {
     cx.update_window(h, |_, window, cx| { window.dispatch_event(gpui_kit::PlatformInput::ModifiersChanged(gpui_kit::ModifiersChangedEvent { modifiers: gpui_kit::Modifiers { shift, ..Default::default() }, capslock: Default::default() }), cx); }).unwrap();
     cx.run_until_parked();
 }
+fn sx_mods_cmd(cx: &mut TestAppContext, h: AnyWindowHandle, shift: bool) {
+    cx.update_window(h, |_, window, cx| { window.dispatch_event(gpui_kit::PlatformInput::ModifiersChanged(gpui_kit::ModifiersChangedEvent { modifiers: gpui_kit::Modifiers { shift, platform: true, ..Default::default() }, capslock: Default::default() }), cx); }).unwrap();
+    cx.run_until_parked();
+}
 
 /// Audit 2026-12 bug 8: ⇧⇧ opened Search Everywhere while typing two capitals with separate Shift presses (`IO`, `PDO`)
 /// in the editor or the terminal (only the time between two Shift presses was looked at).
@@ -7848,9 +7852,13 @@ fn sx_search_everywhere_opens_only_on_a_lone_double_shift(cx: &mut TestAppContex
     let typing = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.kind.clone()));
     sx_mods(cx, h, true); sx_mods(cx, h, false); sx_mods(cx, h, true); sx_mods(cx, h, false);
     let lone = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.kind.clone()));
+    // (0.10.2) the default is ⌘ held + Shift twice: a lone Shift twice (it fired while typing) does nothing now
+    sx_mods_cmd(cx, h, false); sx_mods_cmd(cx, h, true); sx_mods_cmd(cx, h, false); sx_mods_cmd(cx, h, true); sx_mods_cmd(cx, h, false); sx_mods(cx, h, false);
+    let with_cmd = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.kind.clone()));
     let _ = std::fs::remove_file(&path);
     assert_eq!(typing, None, "typing two capitals opened Search Everywhere");
-    assert_eq!(lone.as_deref(), Some("search"), "a lone Shift twice opens it");
+    assert_eq!(lone, None, "(0.10.2) a lone Shift twice no longer opens it");
+    assert_eq!(with_cmd.as_deref(), Some("search"), "⌘ held + Shift twice opens it");
 }
 
 /// Audit 2026-12 bug 11: Find in Files was ⌃⇧F; ⌘⇧F (PhpStorm's and VS Code's key) in the editor opened the file's own
