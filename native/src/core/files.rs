@@ -103,6 +103,17 @@ pub fn checkpoint_files(cwd: String, before: String, after: Option<String>) -> R
     if super::remote::is_remote(&cwd) { return super::remote::call_as(&cwd, "checkpoint_files", serde_json::json!({"cwd": cwd, "before": before, "after": after})) }
     agents::checkpoint_files(cwd, before, after)
 }
+/// (0.11.0) A name given in Tern is Claude Code's name too: the line Claude Code's own /rename writes in the
+/// conversation's transcript ({"type":"custom-title"…}), so `claude --resume`, VS Code and Tern show the same name.
+/// Only into a transcript that is there (this machine's).
+pub fn claude_title(cwd: &str, id: &str, title: &str) {
+    if super::remote::is_remote(cwd) || id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return }
+    let p = crate::backend::extras::project_dir(cwd, &crate::backend::extras::claude_home()).join(format!("{id}.jsonl"));
+    if !p.is_file() { return }
+    let line = serde_json::json!({"type": "custom-title", "customTitle": title, "sessionId": id}).to_string();
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&p) { let _ = writeln!(f, "{line}"); }
+}
 /// (0.11.0) A changed file in the commit dialog: ticked or not, and who changed it when that is another person.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct CommitFile { pub path: String, pub code: String, pub ticked: bool, #[serde(default)] pub by: String }

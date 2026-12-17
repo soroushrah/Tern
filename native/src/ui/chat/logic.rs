@@ -309,6 +309,21 @@ impl Workspace {
             _ => {}
         }
     }
+    /// (0.11.0) After a restart, each session on this device shows its whole conversation again from Claude Code's own
+    /// transcript (the one source, as the CLI and VS Code read it), not only the last messages Tern kept. Taken only when
+    /// the transcript ends with the same message the kept copy does (never another conversation).
+    pub fn restore_from_transcripts(&mut self, cx: &mut Context<Self>) {
+        let list: Vec<(String, String, String, Option<String>)> = self.saved.projects.iter().flat_map(|p| p.sessions.iter().map(move |s| (p, s)))
+            .filter(|(p, s)| !crate::core::remote::is_remote(&cwd_of(p, Some(s))) && s.convo.cli_id.is_some())
+            .map(|(p, s)| (s.id.clone(), cwd_of(p, Some(s)), s.convo.cli_id.clone().unwrap_or_default(), last_user(&s.convo.msgs))).collect();
+        if list.is_empty() { return }
+        cx.spawn(async move |w, cx| {
+            let got = cx.background_executor().spawn(async move {
+                list.into_iter().filter_map(|(sid, cwd, cid, last)| { let lines = crate::core::files::transcript(&cwd, &cid); if lines.is_empty() { return None } let m = claude::msgs_from_transcript(&lines, &cwd); (last.is_some() && last_user(&m) == last).then_some((sid, m)) }).collect::<Vec<_>>()
+            }).await;
+            let _ = w.update(cx, |w, cx| { for (sid, m) in got { if let Some(s) = w.sess_mut(&sid) { if m.len() >= s.convo.msgs.len() && !matches!(s.convo.status, Status::Working | Status::Waiting) { s.convo.msgs = m; } } } cx.notify(); });
+        }).detach();
+    }
     /// Some of a remote session's output was dropped while this window was away (the machine keeps only so much): its
     /// conversation is read again from Claude's transcript there.
     fn remote_reload(&mut self, sid: &str, cx: &mut Context<Self>) {
@@ -332,6 +347,8 @@ impl Workspace {
         let cwd = self.cwd_for(sid);
         let remote = crate::core::remote::is_remote(&cwd);
         if let Some(s) = self.sess_mut(sid) { s.title = t.clone(); s.named = true; if remote { s.remote_title = t.clone(); } }
+        // (0.11.0) Claude Code's own name for the conversation too (claude --resume shows it)
+        if !remote { if let Some(cid) = self.sess(sid).and_then(|s| s.convo.cli_id.clone()) { let (c, t2) = (cwd.clone(), t.clone()); std::thread::spawn(move || crate::core::files::claude_title(&c, &cid, &t2)); } }
         // a session on another machine: its other devices get the name too
         if crate::core::remote::is_remote(&cwd) { let s2 = sid.to_string(); std::thread::spawn(move || { let _ = crate::core::remote::call(&cwd, "sess_note", json!({ "sid": s2, "title": t })); }); }
     }
@@ -1027,3 +1044,6 @@ impl Workspace {
         // ("Background shell command didn't finish before the previous session ended"), which the CLI never does
     }
 }
+
+/// (0.11.0) The last message the person wrote in a conversation (to tell that a transcript is the same conversation).
+fn last_user(msgs: &[Msg]) -> Option<String> { msgs.iter().rev().find_map(|m| if let Msg::User { text, .. } = m { Some(text.trim().to_string()) } else { None }) }

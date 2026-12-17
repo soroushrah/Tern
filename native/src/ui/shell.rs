@@ -224,6 +224,8 @@ impl Workspace {
         }
         // Claude's database tools ask this Tern (a local socket)
         if std::env::var("TERN_NO_ENGINE").is_err() { crate::core::db::mcp::listen(); crate::core::automation::listen_hooks(crate::core::automation::HOOK_PORT); }
+        // (0.11.0) every conversation shown whole again, from Claude Code's own transcripts
+        { let w2 = cx.entity().downgrade(); cx.spawn(async move |_, cx| { let _ = w2.update(cx, |w, cx| w.restore_from_transcripts(cx)); }).detach(); }
         // developer aid: TERN_OPEN_SCREEN=usage opens that chat screen in the active session (screenshots, checks)
         if let Ok(sc) = std::env::var("TERN_OPEN_SCREEN") {
             cx.spawn_in(window, async move |w, cx| {

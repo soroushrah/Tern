@@ -6508,6 +6508,48 @@ fn the_team_page_changes_roles_removes_and_adds_people(cx: &mut TestAppContext) 
     assert_eq!(pc.map(|p| p.person), Some("Cleo".to_string()), "the code is for Cleo");
 }
 
+/// (0.11.0) After a restart a conversation shows whole again from Claude Code's own transcript (Tern kept only its last
+/// messages, slimmed); a transcript that ends with another message is not taken.
+#[gpui_kit::test]
+fn a_restart_shows_the_whole_conversation_from_claude_codes_transcript(cx: &mut TestAppContext) {
+    let root = uitest_proj(); let _ = std::fs::create_dir_all(&root);
+    let dir = crate::backend::extras::project_dir(&root.to_string_lossy(), &crate::backend::extras::claude_home());
+    std::fs::create_dir_all(&dir).unwrap();
+    let line = |role: &str, text: &str| json!({"type": role, "message": {"role": role, "content": [{"type": "text", "text": text}]}}).to_string();
+    let t = [line("user", "first question"), line("assistant", "first answer"), line("user", "second question"), line("assistant", "second answer"), line("user", "last question"), line("assistant", "last answer")].join("\n");
+    std::fs::write(dir.join("c-whole.jsonl"), &t).unwrap();
+    std::fs::write(dir.join("c-other.jsonl"), [line("user", "something else"), line("assistant", "x")].join("\n")).unwrap();
+    let mut st = state(json!([{"kind":"user","text":"last question"},{"kind":"text","text":"last answer"}]), json!({"cliId": "c-whole"}));
+    let mut other = st["projects"][0]["sessions"][0].clone();
+    other["id"] = json!("s2"); other["cliId"] = json!("c-other");
+    st["projects"][0]["sessions"].as_array_mut().unwrap().push(other);
+    let (h, ws) = open(cx, st);
+    wait_for(cx, h, "the whole conversation", |cx| cx.read(|cx| ws.read(cx).sess("s").is_some_and(|s| s.convo.msgs.len() >= 6)));
+    let first = cx.read(|cx| ws.read(cx).sess("s").map(|s| s.convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::User { text, .. } if text == "first question")))).unwrap();
+    let kept = cx.read(|cx| ws.read(cx).sess("s2").map(|s| s.convo.msgs.len())).unwrap();
+    let _ = std::fs::remove_file(dir.join("c-whole.jsonl")); let _ = std::fs::remove_file(dir.join("c-other.jsonl"));
+    assert!(first, "its first message is back");
+    assert_eq!(kept, 2, "another conversation's transcript is not taken");
+}
+
+/// (0.11.0) A name given in Tern is Claude Code's too: the custom-title line its own /rename writes goes into the
+/// conversation's transcript, so `claude --resume` shows the same name.
+#[gpui_kit::test]
+fn a_rename_in_tern_is_claude_codes_name_too(cx: &mut TestAppContext) {
+    let root = uitest_proj(); let _ = std::fs::create_dir_all(&root);
+    let dir = crate::backend::extras::project_dir(&root.to_string_lossy(), &crate::backend::extras::claude_home());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("c-name.jsonl"), json!({"type": "user", "message": {"role": "user", "content": "hi"}}).to_string() + "\n").unwrap();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"cliId": "c-name"})));
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, _| w.rename_session("s", "Login bug")));
+    let mut t = String::new();
+    for _ in 0..100 { t = std::fs::read_to_string(dir.join("c-name.jsonl")).unwrap_or_default(); if t.contains("custom-title") { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+    let _ = std::fs::remove_file(dir.join("c-name.jsonl"));
+    let last: serde_json::Value = serde_json::from_str(t.lines().last().unwrap_or("{}")).unwrap();
+    assert_eq!(last, json!({"type": "custom-title", "customTitle": "Login bug", "sessionId": "c-name"}));
+}
+
 /// (0.11.0) Commit ticks each file, as JetBrains and GitHub Desktop do: a changed tracked file is ticked, a new file is
 /// not (a stray file is never committed by accident); only the ticked files are committed; Amend changes the last
 /// commit.

@@ -919,6 +919,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             }
             if !is_owner(inner, guest) && !inner.cfg.lock().unwrap().team.members_skip && args["mode"].as_str() == Some("bypassPermissions") { return Err("The server's owner turned off \"skip permissions\" for members".into()) }
             let txt = |k: &str| args[k].as_str().map(|t| t.chars().filter(|c| !c.is_control()).take(200).collect::<String>());
+            // (0.11.0) a new name is Claude Code's name too (in its transcript here)
+            if let Some(t) = txt("title").filter(|t| !t.trim().is_empty()) { if let Some(e) = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid && e.title != t && !e.claude_id.is_empty()) { let (c, id) = (e.cwd.clone(), e.claude_id.clone()); std::thread::spawn(move || crate::core::files::claude_title(&c, &id, &t)); } }
             reg_touch(inner, &sid, |e| { if let Some(t) = txt("title") { e.title = t; } if let Some(t) = txt("mode") { if !((e.role == "run" || e.role == "review") && t == "bypassPermissions") { e.mode = t; } } if let Some(t) = txt("effort") { e.effort = t; } if let Some(t) = txt("role").filter(|_| !(e.role == "run" || e.role == "review")) { e.role = t; } if let Some(t) = args["project"].as_str() { e.project = t.trim_end_matches('/').to_string(); } if let Some(t) = txt("claude_id") { if !t.is_empty() { e.claude_id = t; } } });
             json!(true)
         }
