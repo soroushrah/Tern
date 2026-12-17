@@ -6457,6 +6457,92 @@ fn a_device_is_forgotten_from_the_codespaces_dialog(cx: &mut TestAppContext) {
     assert!(calls.contains("DELETE https://api.github.com/user/codespaces/secrets/TERN_TRUST_0123456789ABCDEF"), "{calls}");
 }
 
+/// (0.11.0) The Team page of a Tern Server, as its owner: the people with their roles; a role changed; Remove says what
+/// it stops first and is undone; Add a person makes a pairing string for them. My machines opens it (Team…).
+#[gpui_kit::test]
+fn the_team_page_changes_roles_removes_and_adds_people(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("team-ui", "/usr/bin/false");
+    let me = crate::core::remote::my_id();
+    let ann = "a".repeat(64);
+    home.host.update(|c| { c.server = true; c.trusted = vec![
+        crate::core::remote::auth::Trusted { id: me.clone(), name: "This laptop".into(), added_ms: 1, last_ms: 1, role: "owner".into(), person: "Boss".into(), ..Default::default() },
+        crate::core::remote::auth::Trusted { id: ann.clone(), name: "Ann's laptop".into(), added_ms: 2, last_ms: 2, role: "member".into(), person: "Ann".into(), ..Default::default() }]; });
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    st["settings"]["remoteMacs"] = json!([{ "id": home.id, "name": "Office server", "server": true }]);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    // Settings → My machines → Team…
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "set-tab-machines"); frame(cx, h);
+    click(cx, h, "rm-team-0");
+    wait_for(cx, h, "the people", |cx| cx.read(|cx| ws.read(cx).team_dlg.as_ref().is_some_and(|d| d.data.is_some())));
+    frame(cx, h);
+    let people = drawn("tm-title") && drawn("tm-p-0") && drawn("tm-p-1");
+    let cfg = || crate::core::remote::host::cfg_now(&home.host.inner_arc());
+    click(cx, h, "tm-role-1-viewer");
+    wait_for(cx, h, "Ann a viewer", |_| cfg().is_viewer(&ann));
+    // Remove…: what it stops first; Undo brings her back
+    click(cx, h, "tm-rm-1");
+    wait_for(cx, h, "what it stops", |cx| cx.read(|cx| ws.read(cx).team_dlg.as_ref().and_then(|d| d.removing.as_ref()).is_some_and(|r| !r.1.is_empty())));
+    frame(cx, h);
+    let asked = drawn("tm-removing") && cfg().is_known(&ann);
+    click(cx, h, "tm-rm-yes");
+    wait_for(cx, h, "removed", |_| !cfg().is_known(&ann));
+    wait_for(cx, h, "Undo shown", |cx| cx.read(|cx| ws.read(cx).team_dlg.as_ref().and_then(|d| d.data.clone()).is_some_and(|v| v["removed"].as_array().is_some_and(|r| !r.is_empty()))));
+    frame(cx, h);
+    click(cx, h, "tm-undo-0");
+    wait_for(cx, h, "back", |_| cfg().is_known(&ann));
+    // Add a person: a pairing string for them
+    let inp = cx.read(|cx| ws.read(cx).team_dlg.as_ref().and_then(|d| d.add.clone())).unwrap();
+    cx.update_window(h, |_, window, cx| inp.update(cx, |s, cx| s.set_value("Cleo", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "tm-add");
+    wait_for(cx, h, "a pairing string", |cx| cx.read(|cx| ws.read(cx).team_dlg.as_ref().is_some_and(|d| d.pairing.is_some())));
+    let ps = cx.read(|cx| ws.read(cx).team_dlg.as_ref().and_then(|d| d.pairing.clone())).unwrap();
+    let pc = crate::core::remote::auth::pair_code(&crate::core::remote::host::dir_of(&home.host.inner_arc()), crate::core::claude::now_ms());
+    assert!(people, "the people are listed");
+    assert!(asked, "asked first, with what it stops");
+    assert!(ps.starts_with("tern-pair:") && ps.contains(&home.id), "{ps}");
+    assert_eq!(pc.map(|p| p.person), Some("Cleo".to_string()), "the code is for Cleo");
+}
+
+/// (0.11.0) Another person's session on a Tern Server is watched: the message box is one line, "<person>'s session",
+/// with Fork and Ask to join; Ask to join tells the server.
+#[gpui_kit::test]
+fn another_persons_session_is_watched_with_ask_to_join(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("watch-ui", "/usr/bin/false");
+    let me = crate::core::remote::my_id();
+    let boss = "b".repeat(64);
+    home.host.update(|c| { c.server = true; c.trusted = vec![
+        crate::core::remote::auth::Trusted { id: boss.clone(), name: "Boss's Mac".into(), added_ms: 1, last_ms: 1, role: "owner".into(), person: "Boss".into(), ..Default::default() },
+        crate::core::remote::auth::Trusted { id: me.clone(), name: "This laptop".into(), added_ms: 2, last_ms: 2, role: "member".into(), person: "Ann".into(), ..Default::default() }]; });
+    let hdir = crate::core::remote::host::dir_of(&home.host.inner_arc()).to_path_buf();
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
+    let root_h = shop.to_string_lossy().to_string();
+    std::fs::write(hdir.join("sessions.json"), serde_json::to_string(&json!([{ "sid": "s-boss", "cwd": root_h, "title": "Boss's work", "claude_id": "c-1", "by": "Boss's Mac", "by_id": boss, "project": root_h, "last": 5 }])).unwrap()).unwrap();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let root = crate::core::remote::join(&home.id, &root_h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.remote_open_folder(&root, cx)));
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote.synced.clear(); w.remote_sessions_sync(&root, cx); }));
+    wait_for(cx, h, "the session", |cx| cx.read(|cx| ws.read(cx).remote.access.contains_key("s-boss")));
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.root == root) { p.active_session = Some("s-boss".into()); } cx.notify(); }));
+    for _ in 0..5 { frame(cx, h); }
+    let watched = drawn("watch-s-boss") && drawn("watch-join-s-boss") && drawn("watch-fork-s-boss");
+    let who = cx.read(|cx| ws.read(cx).watch_only("s-boss"));
+    click(cx, h, "watch-join-s-boss");
+    let inner = home.host.inner_arc();
+    wait_for(cx, h, "asked on the server", |_| crate::core::remote::host::sessions_by(&inner, &[boss.clone()]).iter().any(|x| x.0 == "s-boss") && std::fs::read_to_string(hdir.join("activity.jsonl")).unwrap_or_default().contains("asked-to-join"));
+    assert!(watched, "watched: one line with Fork and Ask to join");
+    assert_eq!(who.as_deref(), Some("Boss"));
+}
+
 /// (0.11.0) A running codespace has Stop in the globe's menu, asked once; it stops on GitHub. Quitting Tern with it
 /// running asks nothing beyond the first time: that once, the quit card says it keeps running (billed by the hour).
 #[gpui_kit::test]
@@ -7224,7 +7310,7 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, st);
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
-    frame(cx, h); click(cx, h, "set-tab-machines"); frame(cx, h);
+    frame(cx, h); click(cx, h, "set-tab-claude"); frame(cx, h);
     // the server rows are far down Settings → Remote: scrolled to before each tap
     let tap = |cx: &mut TestAppContext, name: &str| {
         let win = cx.update_window(h, |_, window, _| window.viewport_size()).unwrap();
@@ -7243,7 +7329,7 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
         let (kn, ki) = cx.read(|cx| { let r = &ws.read(cx).remote; (r.key_name_input.clone().unwrap(), r.key_input.clone().unwrap()) });
         cx.update_window(h, |_, window, cx| { kn.update(cx, |s, cx| s.set_value(name.to_string(), window, cx)); ki.update(cx, |s, cx| s.set_value(key.to_string(), window, cx)); }).unwrap();
         frame(cx, h); tap(cx, "acct-add"); frame(cx, h);
-        click(cx, h, "set-tab-machines"); frame(cx, h);
+        click(cx, h, "set-tab-claude"); frame(cx, h);
     };
     add(cx, "Personal UI", "sk-ant-ui-personal");
     add(cx, "Work client UI", "sk-ant-ui-work");
@@ -7252,6 +7338,10 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
     assert_eq!(eff(cx), vec![("Home server".into(), Some("Personal UI".into())), ("Work server".into(), Some("Personal UI".into())), ("Client server".into(), Some("Personal UI".into()))]);
     // (0.9.10) every machine is listed, a Mac running Tern too; it kept its own sign-in on the update (nothing changes by itself)
     assert!(drawn("rm-srv-3-def"), "a Mac running Tern is listed too");
+    // (0.11.0) one Account table on the Claude page; My machines keeps only the machines (nothing about accounts)
+    click(cx, h, "set-tab-machines"); crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    assert!(!drawn("rm-srv-3-def") && !drawn("rm-kdef-off") && drawn("rm-add-machine"), "no account rows left in My machines");
+    click(cx, h, "set-tab-claude"); frame(cx, h);
     assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.remote_macs.iter().find(|m| !m.server).map(|m| m.claude.clone())).as_deref(), Some("off"), "its own sign-in, as before 0.9.10");
     // Work server off; Client server on the other key
     tap(cx, "rm-srv-1-off"); frame(cx, h);
@@ -7268,7 +7358,7 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
     assert_eq!(eff(cx)[2], ("Client server".into(), Some("Work client UI".into())), "still on its key");
     assert!(cx.read(|cx| ws.read(cx).saved.settings.claude_keys.iter().any(|k| k == "Work client UI")), "not removed while Client server uses it");
     // once nothing uses it, it goes
-    click(cx, h, "set-tab-machines"); frame(cx, h);
+    click(cx, h, "set-tab-claude"); frame(cx, h);
     tap(cx, "rm-srv-2-off"); frame(cx, h);
     click(cx, h, "set-tab-claude"); frame(cx, h);
     tap(cx, "acct-key-del-1"); frame(cx, h);
@@ -7285,7 +7375,7 @@ fn settings_offer_to_restart_sessions_on_the_new_account(cx: &mut TestAppContext
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.remote.restart_asks = vec![("e".repeat(64), "Work server".into(), "your key \"Work client\"".into(), 2)]; w.open_overlay("settings", window, cx); })).unwrap();
-    frame(cx, h); click(cx, h, "set-tab-machines"); frame(cx, h);
+    frame(cx, h); click(cx, h, "set-tab-claude"); frame(cx, h);
     assert!(drawn("rm-restart-0") && drawn("rm-restart-yes-0") && drawn("rm-restart-no-0"), "the question and its two answers");
     click(cx, h, "rm-restart-no-0");
     crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);

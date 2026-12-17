@@ -1026,6 +1026,24 @@ impl Workspace {
         if !multi || focused { if let Some(card) = self.health_card(t, cx) { d = d.child(wrap(card)); } }
         // (0.8.1) a value, a sign-in or an approval Claude waits for, on this project's machine
         if !multi || focused { let mid = crate::core::remote::split(&p.root).map(|x| x.0.to_string()).or_else(|| self.engine_online()); if let Some(m) = mid { for c in self.vars_cards(t, Some(&m), window, cx) { d = d.child(wrap(c)); } } else { for c in self.vars_cards(t, Some(""), window, cx) { d = d.child(wrap(c)); } } }
+        // (0.11.0) another person's session on a Tern Server: watched; the box is one line with Ask to join and Fork
+        if let Some(who) = self.watch_only(&sid) {
+            let (s1, s2) = (sid.clone(), sid.clone());
+            return d.child(wrap(div().relative().child(probe(format!("watch-{sid}"))).flex().items_center().gap(px(8.)).px(px(12.)).py(px(10.)).rounded(px(12.)).border_1().border_color(t.bd2).bg(t.chip).text_size(px(13.5))
+                .child(icon("eye", 14., t.mu)).child(div().flex_1().min_w_0().text_color(t.mu).child(format!("{who}'s session")))
+                .child(crate::ui::kit::ghost(t).id(SharedString::from(format!("watch-fork-{sid}"))).relative().child(probe(format!("watch-fork-{sid}"))).child("Fork").on_click(cx.listener(move |w, _, _, cx| { w.fork_session(&s2, cx); cx.notify(); })))
+                .child(primary(t).id(SharedString::from(format!("watch-join-{sid}"))).relative().child(probe(format!("watch-join-{sid}"))).child("Ask to join").on_click(cx.listener(move |w, _, _, cx| w.join_ask(&s1, cx))))
+                .into_any_element())).into_any_element()
+        }
+        // (0.11.0) someone asks to type in this device's own session
+        if let Some(asks) = self.remote.access.get(&sid).filter(|a| a.mine && !a.asks.is_empty()).map(|a| a.asks.clone()) {
+            let (s1, s2) = (sid.clone(), sid.clone());
+            d = d.child(wrap(div().relative().child(probe(format!("joinask-{sid}"))).flex().items_center().gap(px(8.)).px(px(12.)).py(px(8.)).rounded(px(12.)).border_1().border_color(t.amber).bg(t.amber.opacity(0.1)).text_size(px(13.5))
+                .child(div().flex_1().min_w_0().child(format!("{} asks to type here", asks.join(", "))))
+                .child(crate::ui::kit::ghost(t).id(SharedString::from(format!("joinask-no-{sid}"))).relative().child(probe(format!("joinask-no-{sid}"))).child("No").on_click(cx.listener(move |w, _, _, cx| w.join_answer(&s2, false, cx))))
+                .child(primary(t).id(SharedString::from(format!("joinask-yes-{sid}"))).relative().child(probe(format!("joinask-yes-{sid}"))).child("Let them type").on_click(cx.listener(move |w, _, _, cx| w.join_answer(&s1, true, cx))))
+                .into_any_element()));
+        }
         d.child(wrap(self.composer(t, p, s, multi, ghost, input, input_focused, imgs, improving, undo, expand, cx))).into_any_element()
     }
 

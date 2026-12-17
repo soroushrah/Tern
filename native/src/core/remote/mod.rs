@@ -862,7 +862,12 @@ pub struct RemoteSession {
     #[serde(default)] pub by: String, #[serde(default)] pub role: String, #[serde(default)] pub project: String,
     #[serde(default)] pub wt: Option<crate::core::store::Worktree>,
     #[serde(default)] pub running: bool, #[serde(default)] pub busy: bool, #[serde(default)] pub waiting: bool, #[serde(default)] pub devices: u64,
+    /// (0.11.0) whose it is, whether this device may type in it (else it watches), shared, and who asked to join (its
+    /// person sees them); an older server sends none: everyone types, as before
+    #[serde(default)] pub person: String, #[serde(default = "yes")] pub mine: bool, #[serde(default = "yes")] pub can_type: bool,
+    #[serde(default)] pub shared: bool, #[serde(default)] pub asks: Vec<String>,
 }
+fn yes() -> bool { true }
 /// The sessions the machine keeps for a folder of it (tern://…) and its subfolders. Older Terns keep none: empty.
 pub fn sessions(root: &str) -> Result<Vec<RemoteSession>, String> {
     match call_as::<Vec<RemoteSession>>(root, "sessions", serde_json::json!({ "root": root })) {

@@ -23,6 +23,8 @@ pub fn call(inner: &Arc<Inner>, guest: &str, f: &str, args: &Value) -> Result<Va
         "suspend" => { let (p, on) = (s("person"), args["on"].as_bool().unwrap_or(true)); suspend(inner, &p, on)?; format!("{} {p}", if on { "suspended" } else { "resumed" }) }
         "ends" => { let (d, at) = (s("device"), args["at_ms"].as_u64().unwrap_or(0)); let mut r = Ok(()); host::edit_cfg(inner, |c| r = c.set_ends(&d, at)); r?; if at == 0 { format!("access of {} ends never", short(&d)) } else { format!("access of {} ends {}", short(&d), crate::core::codespaces::clock(at)) } }
         "preview" => return Ok(preview(inner, &s("person"))),
+        // a pairing string for a new person's device (valid 10 minutes, one device): shown once to the owner
+        "pair" => { let p = s("person"); if p.trim().is_empty() { return Err("A name is needed".into()) } let ps = crate::core::server::pairing_for(host::dir_of(inner), &host::my_id(inner), &p); log(inner, guest, "team", &format!("made a pairing code for {}", p.trim())); return Ok(json!({ "pairing": ps })) }
         "remove" => { let (p, to) = (s("person"), s("give_to")); remove(inner, &p, &to)?; if to.is_empty() { format!("removed {p}") } else { format!("removed {p}, their work given to {to}") } }
         "undo" => { let p = s("person"); let mut r = Err(String::new()); host::edit_cfg(inner, |c| r = c.undo_remove(&p, now_ms()).map(|_| ())); r?; format!("brought {p} back") }
         "settings" => { let t: super::auth::TeamCfg = serde_json::from_value(args["team"].clone()).map_err(|e| format!("Not the team's settings: {e}"))?; host::edit_cfg(inner, |c| c.team = t); "changed the team's settings".into() }

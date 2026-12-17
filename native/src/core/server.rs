@@ -334,6 +334,13 @@ fn pair(person: &str) -> Result<(), String> {
     log("a pairing code was made");
     Ok(())
 }
+/// (0.11.0) A pairing string for a person, made from the Team page (the owner's device asks the running server).
+pub fn pairing_for(hdir: &std::path::Path, id: &str, person: &str) -> String {
+    let cfg = load_cfg();
+    let code = crate::core::remote::auth::new_pair_code_for(hdir, now_ms(), person);
+    let addr = cfg.address.clone().map(|a| if a.contains(':') { a } else { format!("{a}:{}", cfg.port) }).or_else(|| public_addr(cfg.port));
+    pairing_string(id, &code, addr.as_deref())
+}
 /// "tern-pair:<ID>:<CODE>[:<host:port>]"
 pub fn pairing_string(id: &str, code: &str, addr: Option<&str>) -> String { match addr { Some(a) => format!("tern-pair:{id}:{code}:{a}"), None => format!("tern-pair:{id}:{code}") } }
 /// The parts of a pairing string (or of an ID and a code typed apart).

@@ -187,6 +187,8 @@ fn sessions_of(inner: &Inner, root: &str, guest: &str) -> serde_json::Value {
         j["person"] = { let p = person_of(inner, &e.by_id); if p.is_empty() { e.by.clone() } else { p } }.into();
         j["mine"] = (e.by_id.is_empty() || inner.cfg.lock().unwrap().same_person(guest, &e.by_id)).into();
         j["can_type"] = may_drive_sess(inner, guest, &e.sid).is_ok().into();
+        j["shared"] = e.shared.into();
+        if j["mine"] == true { let a = join_asks(&e.sid); if !a.is_empty() { j["asks"] = a.into(); } }
         j
     }).collect())
 }
@@ -950,6 +952,24 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         // (0.11.0) Docker Auto is machine-wide: the owner's (members when the owner allows it)
         Op::Call { f, args } if f == "dbstore" && args["op"] == "dk_allow" && !is_owner(inner, guest) && !inner.cfg.lock().unwrap().team.members_switches => return Err("Only the server's owner can change Docker's Auto".into()),
+        // (0.11.0) Ask to join another person's session; its person answers (Let them type = shared)
+        Op::Call { f, args } if f == "join_ask" || f == "join_answer" => {
+            let sid = args["sid"].as_str().unwrap_or("").to_string();
+            let e = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).ok_or("No such session here")?;
+            if f == "join_ask" {
+                if is_viewer(inner, guest) { return Err(VIEWER_NO.into()) }
+                let me = person_of(inner, guest);
+                { let mut g = JOIN_ASKS.lock().unwrap_or_else(|e| e.into_inner()); let v = g.get_or_insert_with(HashMap::new).entry(sid.clone()).or_default(); if !v.contains(&me) { v.push(me.clone()); } }
+                let (i, g2, t) = (inner.clone(), guest.to_string(), sid.clone()); std::thread::spawn(move || super::serverpeople::log(&i, &g2, "asked-to-join", &t));
+                json!(true)
+            } else {
+                let mine = e.by_id.is_empty() || is_owner(inner, guest) || inner.cfg.lock().unwrap().same_person(guest, &e.by_id);
+                if !mine { return Err("Only the session's person answers".into()) }
+                if let Some(m) = JOIN_ASKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.remove(&sid); }
+                if args["yes"] == true { reg_touch(inner, &sid, |e| e.shared = true); let (i, g2, t) = (inner.clone(), guest.to_string(), sid.clone()); std::thread::spawn(move || super::serverpeople::log(&i, &g2, "session-shared", &t)); }
+                json!(true)
+            }
+        }
         Op::Call { f, args } if f == "team" || f == "team_set" => { let (i2, g) = (inner.clone(), guest.to_string()); blocking(move || super::serverpeople::call(&i2, &g, &f, &args)).await? }
         Op::Call { f, args } => { let g = guest.to_string(); let _ = g; blocking(move || call(&f, &args)).await? }
         Op::PtyOpen { tid, cwd, cmd, rows, cols, task_env, java_home, android_home } => {
@@ -1284,6 +1304,9 @@ pub(crate) fn may_drive_sess(inner: &Inner, device: &str, sid: &str) -> Result<(
     let who = { let p = c.person_of(&e.by_id); if p.is_empty() { e.by.clone() } else { p } };
     Err(format!("not-yours:{who}'s session: you can watch it. Ask to join, or fork it to go on with it on your own account."))
 }
+/// (0.11.0) "Ask to join": who asked to type in a session (sid → people), until its person answers.
+static JOIN_ASKS: Mutex<Option<HashMap<String, Vec<String>>>> = Mutex::new(None);
+fn join_asks(sid: &str) -> Vec<String> { JOIN_ASKS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(sid).cloned()).unwrap_or_default() }
 /// (0.11.0) A person's spending this month on the company key (US cents).
 pub(crate) fn company_spend_cents(inner: &Inner, person: &str) -> u64 {
     let v: serde_json::Value = std::fs::read_to_string(inner.dir.join("usage.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::json!({}));
@@ -1416,6 +1439,7 @@ pub(crate) fn sess_state(inner: &Inner, sid: &str) -> (bool, bool, bool) { inner
 /// The answer of its last turn, and the files that turn changed.
 pub(crate) fn last_turn(inner: &Inner, sid: &str) -> (String, Vec<String>) { inner.sess.lock().unwrap().get(sid).map(|s| (s.convo.as_ref().map(|c| crate::core::team::last_answer(&c.msgs)).unwrap_or_default(), s.touched.clone())).unwrap_or_default() }
 pub(crate) fn dir_of(inner: &Inner) -> &std::path::Path { &inner.dir }
+pub(crate) fn my_id(inner: &Inner) -> String { inner.me.clone() }
 /// (0.11.0) The settings changed as they are on disk now, and applied (devices no longer let in are disconnected).
 pub(crate) fn edit_cfg(inner: &Inner, f: impl FnOnce(&mut HostCfg)) -> HostCfg { let fresh = HostCfg::edit_in(&inner.dir, f); apply_cfg(inner, fresh.clone()); fresh }
 pub(crate) fn cfg_now(inner: &Inner) -> HostCfg { inner.cfg.lock().unwrap().clone() }
