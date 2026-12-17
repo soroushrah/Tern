@@ -6226,7 +6226,7 @@ fn recheck_073_two_requests_of_claude_are_both_answered(cx: &mut TestAppContext)
     let (h, ws) = open(cx, st);
     frame(cx, h);
     let _ = crate::core::remote::take_ui();
-    let ask = |repo: &str| { let a = json!({"op": "codespace_create", "repo": repo, "_cwd": root.clone()}); std::thread::spawn(move || crate::core::remote::rt().block_on(crate::core::db::mcp::ask_window("tern_remote", &a, 12))) };
+    let ask = |repo: &str| { let a = json!({"op": "codespace_create", "repo": repo, "_cwd": root.clone()}); std::thread::spawn(move || crate::core::remote::rt().block_on(crate::core::db::mcp::ask_window("tern_remote", &a, 60))) };
     let pump = |cx: &mut TestAppContext| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); cx.executor().advance_clock(std::time::Duration::from_millis(250)); cx.run_until_parked(); std::thread::sleep(std::time::Duration::from_millis(20)); };
     let shown = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).cs_claude_ask.as_ref().map(|a| a.1["repo"].as_str().unwrap_or("").to_string()));
     let first = ask("octo/shop");
@@ -6239,9 +6239,10 @@ fn recheck_073_two_requests_of_claude_are_both_answered(cx: &mut TestAppContext)
     let mut denied = 0;
     for _ in 0..3 { crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); if drawn("cs-claude-deny") { click(cx, h, "cs-claude-deny"); denied += 1; } for _ in 0..15 { pump(cx); } }
     let t0 = std::time::Instant::now();
-    while t0.elapsed() < std::time::Duration::from_secs(4) && !(first.is_finished() && second.is_finished()) { pump(cx); }
+    while t0.elapsed() < std::time::Duration::from_secs(30) && !(first.is_finished() && second.is_finished()) { pump(cx); }
     let answered = (first.is_finished(), second.is_finished());
-    // (the one nobody answered ends when its own time runs out: 12 s here, 15 minutes in the app)
+    // (the one nobody answered ends when its own time runs out: 60 s here, 15 minutes in the app; 0.10.1: it was 12 s,
+    // and on a busy CI Mac the whole test took 17 s, so the first request ran out before the Deny reached it)
     let (ra, rb) = (first.join().unwrap(), second.join().unwrap());
     let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
     gh_on(None, false); let _ = std::fs::remove_dir_all(&d); let _ = std::fs::remove_dir_all(&root);
