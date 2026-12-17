@@ -18,6 +18,8 @@ use std::collections::{HashMap, HashSet};
 pub struct DockerState {
     /// the place shown: "here", "mac" (the remote project's Mac) or a server's id
     pub place: Option<String>,
+    /// (0.11.1) Docker's own contexts on this device that reach another machine (read when the view opens)
+    pub contexts: Vec<(String, String)>, pub contexts_at: Option<std::time::Instant>,
     pub snaps: HashMap<String, Result<Snapshot, String>>,
     pub loading: HashSet<String>,
     pub asked: HashMap<String, std::time::Instant>,
@@ -43,13 +45,18 @@ pub struct ServerDlg { pub editing: Option<String>, pub name: Entity<InputState>
 fn state_color(t: &Theme, s: &str) -> gpui_kit::Hsla { match s { "running" => t.green, "paused" | "restarting" => t.amber, "exited" | "dead" => t.fa, _ => t.mu } }
 
 impl Workspace {
-    fn dk_servers(&self) -> Vec<DockerServer> { self.db.store.docker.clone() }
+    /// The servers: Tern's, then (0.11.1) Docker's own contexts that none of them is
+    fn dk_servers(&self) -> Vec<DockerServer> {
+        let mut v = self.db.store.docker.clone();
+        for (n, e) in &self.docker.contexts { if !v.iter().any(|s| &s.context == n) { v.push(DockerServer { id: format!("ctx:{n}"), name: n.clone(), host: e.clone(), context: n.clone(), ..Default::default() }); } }
+        v
+    }
     fn dk_remote_mac(&self) -> Option<String> { self.project().and_then(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())) }
     /// The places, in order: this Mac, the other Mac (a remote project's), servers.
     pub fn dk_places(&self) -> Vec<(String, String, String)> {
         let mut v = vec![("here".to_string(), "This device".to_string(), "Colima, OrbStack or Docker Desktop".to_string())];
         if let Some(mac) = self.dk_remote_mac() { let name = match self.remote.states.get(&mac) { Some(crate::core::remote::client::LinkState::Online { host, .. }) => host.clone(), _ => crate::core::remote::short(&mac) }; v.push(("mac".into(), name, "this project's machine".into())); }
-        for s in self.dk_servers() { let sub = format!("ssh {}{}", if s.user.is_empty() { String::new() } else { format!("{}@", s.user) }, s.host); v.push((s.id.clone(), s.name.clone(), sub)); }
+        for s in self.dk_servers() { let sub = if s.id.starts_with("ctx:") { format!("context · {}", s.host) } else { format!("ssh {}{}{}", if s.user.is_empty() { String::new() } else { format!("{}@", s.user) }, s.host, if s.context.is_empty() { String::new() } else { format!(" · context {}", s.context) }) }; v.push((s.id.clone(), s.name.clone(), sub)); }
         v
     }
     fn dk_place(&self) -> String { self.docker.place.clone().filter(|p| self.dk_places().iter().any(|x| &x.0 == p)).unwrap_or_else(|| if self.dk_remote_mac().is_some() { "mac".into() } else { "here".into() }) }
@@ -67,6 +74,11 @@ impl Workspace {
     }
     /// Read the place shown again (every few seconds while Docker is shown; `force`: now).
     pub fn dk_refresh(&mut self, force: bool) {
+        // (0.11.1) Docker's own contexts, read at most once a minute (in the background)
+        if std::env::var("TERN_NO_ENGINE").is_err() && self.docker.contexts_at.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(60)) {
+            self.docker.contexts_at = Some(std::time::Instant::now());
+            std::thread::spawn(|| { let c = crate::core::docker::contexts(); crate::core::remote::emit_db("dk\u{1}contexts".into(), Ok(serde_json::json!(c))); });
+        }
         let p = self.dk_place();
         if self.docker.loading.contains(&p) { return }
         if !force && self.docker.asked.get(&p).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3)) { return }
@@ -78,6 +90,7 @@ impl Workspace {
     }
     pub fn on_docker(&mut self, parts: &[&str], r: Result<Value, String>, cx: &mut Context<Self>) {
         match parts {
+            ["contexts"] => { if let Ok(v) = r { self.docker.contexts = serde_json::from_value(v).unwrap_or_default(); } }
             ["snap", place] => { self.docker.loading.remove(*place); self.docker.snaps.insert(place.to_string(), r.and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))); }
             ["logs", place, c] => { self.docker.logs.insert(format!("{place}\u{1}{c}"), r.map(|v| v.as_str().unwrap_or("").to_string())); }
             ["inspect", place, c] => { self.docker.inspect.insert(format!("{place}\u{1}{c}"), r); }
@@ -370,12 +383,16 @@ impl Workspace {
         let d = self.docker.dlg.as_ref()?;
         let v = |e: &Entity<InputState>| e.read(cx).value().trim().to_string();
         let host = v(&d.host); let name = v(&d.name);
-        Some((DockerServer { id: d.editing.clone().unwrap_or_else(|| format!("dk{}", crate::core::store::uid())), name: if name.is_empty() { host.clone() } else { name }, host, user: v(&d.user), port: v(&d.port).parse().unwrap_or(0), key: v(&d.key) }, d.pass.read(cx).value().to_string()))
+        Some((DockerServer { context: d.editing.as_ref().and_then(|id| self.db.store.docker.iter().find(|x| &x.id == id)).map(|x| x.context.clone()).unwrap_or_default(), id: d.editing.clone().unwrap_or_else(|| format!("dk{}", crate::core::store::uid())), name: if name.is_empty() { host.clone() } else { name }, host, user: v(&d.user), port: v(&d.port).parse().unwrap_or(0), key: v(&d.key) }, d.pass.read(cx).value().to_string()))
     }
     fn dk_dlg_save(&mut self, cx: &mut Context<Self>) {
         let Some((s, pass)) = self.dk_dlg_server(cx) else { return };
         if s.host.is_empty() { self.flash("A host is needed", cx); return }
         if !pass.is_empty() { let _ = crate::core::db::keychain::set(&format!("{}#ssh", s.id), &pass); }
+        // (0.11.1) a server reached with the person's own SSH setup (no key file, no password kept here) is a Docker
+        // context too: the terminal's `docker --context <name>` reaches it the same way
+        let mut s = s;
+        if s.key.trim().is_empty() && pass.is_empty() && crate::core::db::keychain::get(&format!("{}#ssh", s.id)).is_none() && std::env::var("TERN_NO_ENGINE").is_err() { if let Ok(n) = crate::core::docker::make_context(&s) { s.context = n; } }
         let id = s.id.clone();
         let _ = crate::core::db::store::update_at(&self.db.store_path, |st| { st.docker.retain(|x| x.id != s.id); st.docker.push(s.clone()); });
         self.db_refresh_store();

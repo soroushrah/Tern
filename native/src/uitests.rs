@@ -10126,6 +10126,16 @@ fn a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used(cx: &mu
     crate::core::accounts::set_all([]);
 }
 
+/// (0.11.1) Docker's own contexts on this device are places in the Docker view, beside Tern's servers.
+#[gpui_kit::test]
+fn docker_contexts_are_places(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, _| { w.docker.contexts = vec![("prod".into(), "ssh://deploy@prod.example".into())]; }));
+    let places = cx.read(|cx| ws.read(cx).dk_places());
+    assert!(places.iter().any(|(id, name, sub)| id == "ctx:prod" && name == "prod" && sub == "context · ssh://deploy@prod.example"), "{places:?}");
+}
+
 /// (0.11.1) Settings has a search box (as System Settings): typing lists the options found, from every section; a tap
 /// opens the section that has it. Find Action lists settings too.
 #[gpui_kit::test]

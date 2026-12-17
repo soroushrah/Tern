@@ -9,7 +9,10 @@ use std::time::Duration;
 
 /// A server whose Docker is reached over SSH (kept in the per-Mac store; its SSH password in the Keychain as `<id>#ssh`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct DockerServer { pub id: String, pub name: String, pub host: String, #[serde(default)] pub user: String, #[serde(default)] pub port: u16, #[serde(default)] pub key: String }
+pub struct DockerServer { pub id: String, pub name: String, pub host: String, #[serde(default)] pub user: String, #[serde(default)] pub port: u16, #[serde(default)] pub key: String,
+    /// (0.11.1) reached as this Docker context (`docker --context`, as the terminal's `docker` reaches it too); "" through
+    /// `-H ssh://…` (a key file or a password, which a context cannot keep)
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub context: String }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Port { pub ip: String, pub host: u16, pub container: u16, pub proto: String }
@@ -73,7 +76,7 @@ fn path_env() -> String { format!("{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:
 pub fn run(server: Option<&DockerServer>, args: &[&str], limit: Duration) -> Result<String, String> {
     let mut c = Command::new(docker_bin());
     c.env("PATH", path_env());
-    if let Some(s) = server { let (addr, env) = ssh_target(s); c.args(["-H", &addr]); for (k, v) in env { c.env(k, v); } }
+    if let Some(s) = server { if !s.context.is_empty() { c.args(["--context", &s.context]); } else { let (addr, env) = ssh_target(s); c.args(["-H", &addr]); for (k, v) in env { c.env(k, v); } } }
     c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let child = c.spawn().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "Docker is not installed: Settings → Tools installs it".to_string() } else { format!("Could not start docker: {e}") })?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -195,8 +198,33 @@ pub fn terminal_cmd(server: Option<&DockerServer>, args: &str) -> String {
     let bin = format!("'{}'", docker_bin());
     match server {
         None => format!("{bin} {args}"),
+        Some(s) if !s.context.is_empty() => format!("{bin} --context '{}' {args}", s.context.replace('\'', "")),
         Some(s) => { let (addr, env) = ssh_target(s); let envs = env.iter().map(|(k, v)| format!("{k}='{}'", v.replace('\'', "'\\''"))).collect::<Vec<_>>().join(" "); format!("{envs} {bin} -H '{addr}' {args}").trim().to_string() }
     }
+}
+/// (0.11.1) The Docker contexts of this device that reach another machine (Docker's own list, `docker context ls`; the
+/// local ones are This device): (name, its address).
+pub fn contexts() -> Vec<(String, String)> {
+    let Ok(out) = run(None, &["context", "ls", "--format", "{{json .}}"], Duration::from_secs(8)) else { return vec![] };
+    parse_contexts(&out)
+}
+pub fn parse_contexts(out: &str) -> Vec<(String, String)> {
+    out.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter_map(|v| { let n = v["Name"].as_str()?.to_string(); let e = v["DockerEndpoint"].as_str().unwrap_or("").to_string(); (!e.is_empty() && !e.starts_with("unix://") && !e.starts_with("npipe://")).then_some((n, e)) }).collect()
+}
+/// (0.11.1) A Docker context for a server (`docker context create <name> --docker host=ssh://…`), so the terminal's
+/// `docker --context <name>` reaches it too. One of that name with the same address is used as it is. Its name.
+pub fn make_context(s: &DockerServer) -> Result<String, String> {
+    let (addr, _) = ssh_target(s);
+    let base: String = s.name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect::<String>().trim_matches('-').to_string();
+    let base = if base.is_empty() { "server".to_string() } else { base };
+    let have = contexts();
+    for n in 0..20 {
+        let name = if n == 0 { base.clone() } else { format!("{base}-{}", n + 1) };
+        match have.iter().find(|(x, _)| *x == name) { Some((_, e)) if *e == addr => return Ok(name), Some(_) => continue, None => {} }
+        run(None, &["context", "create", &name, "--docker", &format!("host={addr}")], Duration::from_secs(10))?;
+        return Ok(name)
+    }
+    Err("No free context name".into())
 }
 /// A shell in a container: bash when it has one.
 pub fn shell_args(container: &str) -> String { format!("exec -it '{c}' sh -c 'command -v bash >/dev/null 2>&1 && exec bash || exec sh'", c = container.replace('\'', "")) }
@@ -236,7 +264,7 @@ mod key_tests {
     /// A server's key file is used: docker's ssh runs a small `ssh` that adds `-i <key>`.
     #[test]
     fn a_servers_key_file_is_used() {
-        let s = DockerServer { id: "srv-key-test".into(), name: "x".into(), host: "h".into(), user: "u".into(), port: 0, key: "~/.ssh/id_test".into() };
+        let s = DockerServer { id: "srv-key-test".into(), name: "x".into(), host: "h".into(), user: "u".into(), port: 0, key: "~/.ssh/id_test".into(), context: String::new() };
         let (_, env) = ssh_target(&s);
         let path = env.iter().find(|e| e.0 == "PATH").map(|e| e.1.clone()).expect("PATH with the wrapper");
         let dir = path.split(':').next().unwrap();
@@ -245,5 +273,24 @@ mod key_tests {
         assert!(terminal_cmd(Some(&s), "ps").contains("PATH='"), "the terminal command uses it too");
         let none = DockerServer { key: String::new(), ..s };
         assert!(ssh_target(&none).1.iter().all(|e| e.0 != "PATH"));
+    }
+}
+
+#[cfg(test)]
+mod contexts_tests {
+    use super::*;
+    /// (0.11.1) Docker's own contexts that reach another machine are read from `docker context ls` (the local ones are
+    /// This device); a server reached as a context runs `docker --context <name>`, in Tern and in its terminal.
+    #[test]
+    fn contexts_are_read_and_used() {
+        let out = r#"{"Current":true,"Description":"","DockerEndpoint":"unix:///Users/me/.orbstack/run/docker.sock","Name":"orbstack"}
+{"Current":false,"Description":"","DockerEndpoint":"ssh://deploy@prod.example","Name":"prod"}
+not json"#;
+        assert_eq!(parse_contexts(out), vec![("prod".to_string(), "ssh://deploy@prod.example".to_string())]);
+        let s = DockerServer { id: "ctx:prod".into(), name: "prod".into(), host: "ssh://deploy@prod.example".into(), context: "prod".into(), ..Default::default() };
+        let cmd = terminal_cmd(Some(&s), "ps");
+        assert!(cmd.contains("--context 'prod' ps") && !cmd.contains(" -H "), "{cmd}");
+        let old = DockerServer { id: "dk1".into(), name: "old".into(), host: "box".into(), user: "me".into(), ..Default::default() };
+        assert!(terminal_cmd(Some(&old), "ps").contains("-H 'ssh://me@box'"), "one without a context as before");
     }
 }
