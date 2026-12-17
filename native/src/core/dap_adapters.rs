@@ -380,7 +380,7 @@ impl Ctx {
 /// A configuration made ready for its debugger: which one, `launch` or `attach`, the arguments for it, and what runs
 /// first (a build command; cargo, whose output says where the program is).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Prepared { pub name: String, pub adapter: String, pub request: String, pub args: Value, pub build: Option<Vec<String>>, pub cargo: Option<Vec<String>>, pub cargo_filter: Value, pub custom: Option<Vec<String>>, pub server: Option<u16>, pub check_xdebug: bool }
+pub struct Prepared { pub name: String, pub adapter: String, pub request: String, pub args: Value, pub build: Option<Vec<String>>, pub cargo: Option<Vec<String>>, pub cargo_filter: Value, pub custom: Option<Vec<String>>, pub server: Option<u16>, pub check_xdebug: bool , pub pre_task: Option<(String, Option<String>)>, pub post_task: Option<(String, Option<String>)> }
 /// A configuration (launch.json's shape) for its debugger, its variables put in. Errors say what to change.
 pub fn prepare(cfg: &Value, ctx: &Ctx, path_env: &str) -> Result<Prepared, String> {
     let ty = cfg["type"].as_str().unwrap_or("").to_string();
@@ -399,6 +399,10 @@ pub fn prepare(cfg: &Value, ctx: &Ctx, path_env: &str) -> Result<Prepared, Strin
     let build = a.get("ternBuild").and_then(|b| b.as_array()).map(|b| b.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>()).filter(|b| !b.is_empty());
     let cargo = a.get("cargo").map(|c| c["args"].as_array().map(|x| x.iter().filter_map(|s| s.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_else(|| vec!["build".into()]));
     let cargo_filter = a["cargo"]["filter"].clone();
+    // (0.11.1) VS Code's preLaunchTask / postDebugTask: a task of .vscode/tasks.json or one Tern found, by its label
+    // (None when there is no such task: said in the Debug Console, never dropped silently)
+    let task_of = |k: &str| a.get(k).and_then(|v| v.as_str().map(str::to_string).or_else(|| v["task"].as_str().map(str::to_string))).filter(|l| !l.trim().is_empty()).map(|l| { let c = resolve_task(&ctx.root, &l); (l, c) });
+    let (pre_task, post_task) = (if build.is_some() { None } else { task_of("preLaunchTask") }, task_of("postDebugTask"));
     for k in ["ternBuild", "ternAdapter", "debugServer", "cargo", "preLaunchTask", "postDebugTask", "presentation", "internalConsoleOptions", "serverReadyAction"] { if let Some(o) = a.as_object_mut() { o.remove(k); } }
     let mut check_xdebug = false;
     match adapter.as_str() {
@@ -435,7 +439,7 @@ pub fn prepare(cfg: &Value, ctx: &Ctx, path_env: &str) -> Result<Prepared, Strin
         }
         _ => {}
     }
-    Ok(Prepared { name, adapter, request, args: a, build, cargo, cargo_filter, custom, server, check_xdebug })
+    Ok(Prepared { pre_task, post_task, name, adapter, request, args: a, build, cargo, cargo_filter, custom, server, check_xdebug })
 }
 /// The project's Python: the one chosen in Settings → Runtimes, else its virtualenv, else python3 on PATH.
 pub fn python_for(root: &str, path_env: &str) -> Option<PathBuf> {
@@ -692,6 +696,21 @@ mod tests {
         assert_eq!(c.text("${ternOut}").unwrap(), a.to_string_lossy());
     }
     #[test]
+    fn a_pre_launch_task_is_found_or_said() {
+        let d = std::env::temp_dir().join(format!("tern-prelaunch-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join(".vscode")).unwrap();
+        std::fs::write(d.join(".vscode/tasks.json"), r#"{"version": "2.0.0", "tasks": [{"label": "tsc: build", "type": "shell", "command": "npx tsc -p ."}]}"#).unwrap();
+        std::fs::write(d.join("package.json"), r#"{"scripts": {"compile": "tsc"}}"#).unwrap();
+        let root = d.to_string_lossy().to_string();
+        let ctx = Ctx::new(&root, None);
+        let p = prepare(&json!({"type": "node", "request": "launch", "name": "App", "program": "${workspaceFolder}/out/app.js", "preLaunchTask": "tsc: build", "postDebugTask": "npm: compile"}), &ctx, "/usr/bin").unwrap();
+        let q = prepare(&json!({"type": "node", "request": "launch", "name": "App", "program": "x.js", "preLaunchTask": "nope"}), &ctx, "/usr/bin").unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(p.pre_task, Some(("tsc: build".into(), Some("npx tsc -p .".into()))), "from tasks.json");
+        assert_eq!(p.post_task.as_ref().and_then(|x| x.1.clone()).as_deref(), Some("npm run compile"), "a package script as VS Code names it");
+        assert_eq!(q.pre_task, Some(("nope".into(), None)), "not found: said, not dropped");
+        assert!(p.args.get("preLaunchTask").is_none(), "not passed on to the debugger");
+    }
+    #[test]
     fn jsonc_keeps_strings_and_drops_trailing_commas() {
         assert_eq!(strip_jsonc(r#"{"a": "x // y", /* c */ "b": [1, 2,], }"#).replace(' ', ""), r#"{"a":"x//y","b":[1,2]}"#);
         assert_eq!(serde_json::from_str::<Value>(&strip_jsonc("{\"a\": \"q\\\"//\", // c\n}")).unwrap()["a"], "q\"//");
@@ -783,4 +802,13 @@ mod tests {
         assert!(adapter("lldb").unwrap().big.is_some(), "CodeLLDB's download is asked first");
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// (0.11.1) A task by its label, as one command: .vscode/tasks.json first, then the tasks Tern finds (package scripts as
+/// "npm: <script>" too, as VS Code names them).
+pub fn resolve_task(root: &str, label: &str) -> Option<String> {
+    if let Some(c) = crate::core::tasks::vscode_task(root, label) { return Some(c) }
+    let found = crate::core::tasks::detect_tasks(root);
+    let script = label.strip_prefix("npm: ").or(label.strip_prefix("npm:")).map(str::trim);
+    found.iter().find(|(t, _, _)| t == label).or_else(|| script.and_then(|s| found.iter().find(|(t, _, g)| t == s && g == "Scripts"))).map(|x| x.1.clone())
 }

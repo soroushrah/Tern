@@ -357,6 +357,23 @@ impl Workspace {
         if !m.is_empty() { self.flash(&format!("Needs {} — see the hint below", m.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join(", ")), cx); return }
         self.overlay = None; self.run_task(t, None, cx);
     }
+    /// (0.11.1) Add Task…: the project's .vscode/tasks.json, made from a template when there is none (a file there is
+    /// never written over), opened in the editor.
+    pub fn run_add_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let path = format!("{}/.vscode/tasks.json", root.trim_end_matches('/'));
+        self.overlay = None;
+        if crate::core::remote::is_remote(&root) {
+            let (r2, p2) = (root.clone(), path.clone());
+            let host = crate::core::remote::split(&path).map(|x| x.1.to_string()).unwrap_or_default();
+            let missing = crate::core::remote::call(&r2, "text_get", serde_json::json!({ "path": host })).map(|v| v.is_null()).unwrap_or(false);
+            if missing { let _ = crate::core::fsx::write_file(&p2, crate::core::tasks::TASKS_TEMPLATE); }
+        } else if !std::path::Path::new(&path).exists() {
+            if let Err(e) = crate::core::fsx::write_file(&path, crate::core::tasks::TASKS_TEMPLATE) { self.flash(&e, cx); return }
+        }
+        self.open_file(&path, window, cx);
+        cx.notify();
+    }
     fn run_picker_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(p) = self.project().cloned() else { return div().into_any_element() };
         let o = self.overlay.as_ref().unwrap(); let (sel, inp) = (o.sel, o.input.clone().unwrap());
@@ -393,7 +410,10 @@ impl Workspace {
                 .child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows)))
             .when(!miss.is_empty(), |d| d.child(div().px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(13.)).text_color(t.amber).children(miss.iter().map(|(n, f)| div().child(format!("{n} not found. {f}"))))))
             .child(div().flex().items_center().gap(px(16.)).px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
-                .child(div().flex().gap(px(4.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(4.)).child(kbd(t, "⏎")).child("run")).child(div().flex_1())
+                .child(div().flex().gap(px(4.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(4.)).child(kbd(t, "⏎")).child("run"))
+                // (0.11.1) the project's own tasks: .vscode/tasks.json (made from a template when there is none), opened
+                .child(div().id("run-add-task").relative().child(probe("run-add-task")).cursor_pointer().text_color(t.blue).child("Add Task…").on_click(cx.listener(|w, _, window, cx| w.run_add_task(window, cx))))
+                .child(div().flex_1())
                 .when(data.as_ref().is_some_and(|d| d.0.capacitor.is_some()) && !scripts.is_empty(), |d| d.child("Web build script").children(scripts.iter().map(|sname| { let on = web.as_deref() == Some(sname.as_str()); let n2 = sname.clone();
                     div().id(SharedString::from(format!("wb-{sname}"))).px(px(8.)).h(px(22.)).flex().items_center().rounded(px(6.)).when(on, |d| d.bg(t.chip).text_color(t.tx)).child(sname.clone()).on_click(cx.listener(move |w, _, _, cx| { if let Some(p) = w.project_mut() { p.web_build = Some(n2.clone()); } w.persist(); cx.notify(); })) }))))
             .into_any_element()

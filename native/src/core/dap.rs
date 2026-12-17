@@ -352,6 +352,12 @@ fn launch(p: &Arc<Proj>, id: &str, cfg: Value, ctx: Ctx) -> Result<(), String> {
     // PHP: the program's PHP needs Xdebug (never added to php.ini by Tern)
     if prep.check_xdebug && ad::php_has_xdebug(&path_env) == Some(false) { return Err(ad::XDEBUG_HOWTO.into()) }
     if prep.adapter == "php" && !prep.check_xdebug && ad::php_has_xdebug(&path_env) == Some(false) { p.say("info", "This machine's PHP (on the command line) has no Xdebug: a web server's PHP with Xdebug can still connect. To add it: php --ini names the php.ini; add zend_extension=xdebug and xdebug.mode=debug there (Tern never changes it)."); }
+    // (0.11.1) its preLaunchTask, as VS Code runs it; one Tern does not find is said, never skipped silently
+    match prep.pre_task.clone() {
+        Some((l, Some(cmd))) => { p.sess_edit(id, |s| { s.status = "building".into(); s.text = format!("preLaunchTask: {l}"); }); run_build(p, id, &["/bin/sh".to_string(), "-c".to_string(), cmd], &ctx.root, &path_env)?; }
+        Some((l, None)) => p.say("warn", &format!("preLaunchTask \"{l}\" is not in .vscode/tasks.json nor among the project's tasks: it was not run")),
+        None => {}
+    }
     // what runs first: a build, or cargo (its JSON says where the program is)
     if let Some(b) = prep.build.clone() {
         p.sess_edit(id, |s| { s.status = "building".into(); s.text = format!("Building: {}", b.join(" ")); });
@@ -754,6 +760,12 @@ fn disconnect_all(live: &Live, wait: Duration) {
 /// The session is over (the program ended, or the debugger went away).
 fn end(p: &Proj, live: &Arc<Live>, why: &str) {
     { let mut l = p.live.lock().unwrap(); if l.as_ref().is_some_and(|x| Arc::ptr_eq(x, live)) { *l = None; } }
+    // (0.11.1) its postDebugTask, when the session is over (in the background: the session ends at once)
+    match live.prep.post_task.clone() {
+        Some((_, Some(cmd))) => { let (root, env) = (p.root.clone(), crate::backend::extras::full_path()); std::thread::spawn(move || { let _ = std::process::Command::new("/bin/sh").arg("-c").arg(&cmd).current_dir(&root).env("PATH", env).stdin(std::process::Stdio::null()).status(); }); }
+        Some((l, None)) => p.say("warn", &format!("postDebugTask \"{l}\" is not in .vscode/tasks.json nor among the project's tasks: it was not run")),
+        None => {}
+    }
     // the debugger is told (it ends the program it started) and then stopped
     disconnect_all(live, Duration::from_secs(2));
     kill(live);
