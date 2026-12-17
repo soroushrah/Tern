@@ -10126,6 +10126,37 @@ fn a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used(cx: &mu
     crate::core::accounts::set_all([]);
 }
 
+/// (0.11.1) In a project on another machine, the connection dialog says first where the connection opens (that machine,
+/// or This device) and where it is kept; "Through <machine>" shows only for one that opens here; Copy to this device
+/// keeps a copy here for every project (its password typed again).
+#[gpui_kit::test]
+fn a_remote_projects_connection_says_where_it_opens_and_is_kept(cx: &mut TestAppContext) {
+    let mut st = db_state(json!([]));
+    let mid = "d".repeat(64);
+    st["settings"]["remoteMacs"] = json!([{"id": mid, "name": "Studio"}, {"id": "m-c", "name": "Mac C"}]);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { let p = w.project_mut().unwrap(); p.root = crate::core::remote::join(&mid, "/home/me/shop"); p.name = "shop".into(); w.open_db(cx); }));
+    frame(cx, h);
+    click(cx, h, "db-add");
+    let first = drawn("dbopen-there") && drawn("dbopen-here") && !drawn("dbvia-m-c");
+    let kept = cx.read(|cx| { let w = ws.read(cx); let d = w.db.dlg.as_ref().unwrap(); w.db_kept_words_pub(d.global, d.from_here) });
+    click(cx, h, "dbopen-here");
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    let route = drawn("dbvia-m-c");
+    // a connection being edited: Copy to this device
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(d) = w.db.dlg.as_mut() { d.editing = Some("dbx".into()); d.from_here = false; } cx.notify(); }));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let n = w.db.dlg.as_ref().unwrap().name.clone(); n.update(cx, |s, cx| s.set_value("Shop DB", window, cx)); let hst = w.db.dlg.as_ref().unwrap().host.clone(); hst.update(cx, |s, cx| s.set_value("127.0.0.1", window, cx)); })).unwrap();
+    frame(cx, h);
+    click(cx, h, "dbdlg-copy");
+    let copy = cx.read(|cx| ws.read(cx).db.store.global.iter().find(|c| c.name == "Shop DB (copy)").cloned());
+    assert!(first, "Opens on first; no route through a machine while it opens there");
+    assert_eq!(kept, "Kept on Studio · project shop");
+    assert!(route, "opening on this device: Through Mac C is offered");
+    let copy = copy.expect("a copy kept here");
+    assert!(copy.global && copy.from_here && copy.id != "dbx", "kept on this device for every project, as a new connection");
+}
+
 /// (0.9.9) A database connection chooses its own way: Directly, Through SSH, or Through a Tern machine.
 #[gpui_kit::test]
 fn a_database_connection_goes_through_a_machine_by_its_own_choice(cx: &mut TestAppContext) {
