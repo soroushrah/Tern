@@ -67,8 +67,8 @@ impl Workspace {
         match a["op"].as_str().unwrap_or("list") {
             "list" => {
                 let macs = &self.saved.settings.remote_macs;
-                if macs.is_empty() { return reply(Ok("No other machine yet. A Tern Server: install it on the server, run  tern-server pair  there and give me the pairing string. Another Mac: Settings → Share this Mac there, then its ID.".into())) }
-                reply(Ok(macs.iter().map(|m| { let st = self.remote.states.get(&m.id).map(|s| if s.online() { "connected".to_string() } else { format!("{s:?}") }).unwrap_or("not connected".into()); format!("- {} ({}){} · ID {} · {st}", m.name, if m.server { "Tern Server" } else { "Mac" }, if m.addr.is_empty() { String::new() } else { format!(" at {}", m.addr) }, m.id) }).collect::<Vec<_>>().join("\n")))
+                if macs.is_empty() { return reply(Ok("No other machine yet. A Tern Server: install it on the server, run  tern-server pair  there and give me the pairing string. Another machine with Tern: Settings → Sharing there, then its ID.".into())) }
+                reply(Ok(macs.iter().map(|m| { let st = self.remote.states.get(&m.id).map(|s| if s.online() { "connected".to_string() } else { format!("{s:?}") }).unwrap_or("not connected".into()); format!("- {} ({}){} · ID {} · {st}", m.name, if m.server { "Tern Server" } else { "Tern app" }, if m.addr.is_empty() { String::new() } else { format!(" at {}", m.addr) }, m.id) }).collect::<Vec<_>>().join("\n")))
             }
             "connect" => {
                 let (id, pw) = match a["pairing"].as_str().and_then(crate::core::server::parse_pairing) {
@@ -108,14 +108,14 @@ impl Workspace {
                     let r = cx.background_executor().spawn({ let t = target.clone(); async move { crate::core::serversetup::ssh_install(&t, None, |_| {}) } }).await;
                     match r {
                         Ok(p) => { let _ = w.update(cx, |w, cx| w.tool_remote(n, &serde_json::json!({ "op": "connect", "pairing": p }), cx)); }
-                        Err(e) if e == "password" => reply(Err(format!("{target} asks for a password: the user installs it in Connect to a Mac or server… → Install it over SSH (the password is typed there), or sets up an SSH key"))),
+                        Err(e) if e == "password" => reply(Err(format!("{target} asks for a password: the user installs it in Connect to a machine… → Install it over SSH (the password is typed there), or sets up an SSH key"))),
                         Err(e) => reply(Err(e)),
                     }
                 }).detach();
             }
             // GitHub codespaces through GitHub's API (signed in with GitHub in Tern): list, connect (starts it), stop, create
             "codespaces" | "codespace" | "codespace_stop" | "codespace_create" | "codespace_delete" if !crate::core::codespaces::enabled() => reply(Err("Codespaces are not available in this version of Tern yet".into())),
-            "codespaces" | "codespace" | "codespace_stop" | "codespace_create" | "codespace_delete" if crate::core::github::token().is_none() => reply(Err("Not signed in with GitHub: ask the user to open Connect to a Mac or server… → Work in a GitHub codespace… → Sign in with GitHub".into())),
+            "codespaces" | "codespace" | "codespace_stop" | "codespace_create" | "codespace_delete" if crate::core::github::token().is_none() => reply(Err("Not signed in with GitHub: ask the user to open Connect to a machine… → Work in a GitHub codespace… → Sign in with GitHub".into())),
             "codespaces" => { cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { crate::core::github::list() }).await;
                 reply(r.map(|v| if v.is_empty() { "No codespaces".into() } else { v.iter().map(|c| format!("- {} · {} · {} · {} · GitHub stops it {}{}", c.name, c.repo, c.branch, c.state, crate::core::codespaces::stop_words(c.idle_min), if c.config == crate::core::github::DEVCONTAINER { "" } else { " · made without Tern's setup (Tern cannot connect to it)" })).collect::<Vec<_>>().join("\n") })); }).detach(); }
             // starting one of the person's codespaces: done; making one (billed) or committing Tern's file: asked first
@@ -167,7 +167,7 @@ impl Workspace {
                     let full = Self::tool_path(&root, path);
                     self.open_file(&full, window, cx);
                     // not text: shown on its card or as a picture (no line to go to)
-                    if let Some(v) = self.editors.views.get(&full) { return reply(Ok(format!("Shown {} ({}{}): {}, so Tern shows it as {}; it is not opened in the editor", Self::claude_path(&full), v.kind.word(), v.size.map(|n| format!(", {}", crate::core::filetypes::size_words(n))).unwrap_or_default(), v.why.clone().unwrap_or("it is not text".into()), if crate::core::remote::is_remote(&full) { "a card with Download to This Mac, Download to… and Open as Text Anyway (the file is on the other machine)" } else if v.kind == crate::core::filetypes::Kind::Image && v.why.is_none() { "a picture" } else { "a card" }))) }
+                    if let Some(v) = self.editors.views.get(&full) { return reply(Ok(format!("Shown {} ({}{}): {}, so Tern shows it as {}; it is not opened in the editor", Self::claude_path(&full), v.kind.word(), v.size.map(|n| format!(", {}", crate::core::filetypes::size_words(n))).unwrap_or_default(), v.why.clone().unwrap_or("it is not text".into()), if crate::core::remote::is_remote(&full) { "a card with Download Here, Download to… and Open as Text Anyway (the file is on the other machine)" } else if v.kind == crate::core::filetypes::Kind::Image && v.why.is_none() { "a picture" } else { "a card" }))) }
                     if let Some(l) = a["line"].as_u64().filter(|l| *l > 0) { self.goto_line(&full, l as usize, window, cx); }
                     return reply(Ok(format!("Opened {}{}", Self::claude_path(&full), a["line"].as_u64().map(|l| format!(" at line {l}")).unwrap_or_default())))
                 }
@@ -234,7 +234,7 @@ impl Workspace {
     fn tool_view(&self, p: &crate::core::store::Project, cx: &mut Context<Self>) -> String {
         let mut s = String::new();
         let here = self.project().map(|x| x.id == p.id).unwrap_or(false);
-        s.push_str(&format!("Tern {} · project {} · folder {}{}\n", crate::core::update::current(), p.name, Self::claude_path(&p.root), if crate::core::remote::is_remote(&p.root) { " (on the other Mac; you run there too)" } else { "" }));
+        s.push_str(&format!("Tern {} · project {} · folder {}{}\n", crate::core::update::current(), p.name, Self::claude_path(&p.root), if crate::core::remote::is_remote(&p.root) { " (on the other machine; you run there too)" } else { "" }));
         if !here { s.push_str(&format!("The user is looking at another project now: {}\n", self.project().map(|x| x.name.clone()).unwrap_or_default())); }
         let view = match self.center { Center::Editor => "editor", Center::Review => "review (changed files)", Center::Database => "databases", Center::Docker => "docker", Center::Web => "web panel", Center::Agents => "agents (team, inbox, automations)" };
         s.push_str(&format!("View: {view} · Claude panel {} · terminal {} · theme {}\n", if self.show_claude { "shown" } else { "hidden" }, if self.show_term { "shown" } else { "hidden" }, self.saved.settings.theme));
