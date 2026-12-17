@@ -97,7 +97,7 @@ thread_local! {
     /// Replace in Files' Preserve case, kept while Tern runs
     static PRESERVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// ⇧⇧: (Shift is down and nothing else happened, when the last lone Shift was let go)
-    static SHIFT: std::cell::Cell<(bool, u64)> = const { std::cell::Cell::new((false, 0)) };
+    static SHIFT: std::cell::Cell<(bool, u64, u8)> = const { std::cell::Cell::new((false, 0, 0)) };
 }
 fn opts() -> (bool, bool, bool, String) { OPTS.with(|o| o.borrow().clone()) }
 fn set_opts(f: impl FnOnce(&mut (bool, bool, bool, String))) { OPTS.with(|o| f(&mut o.borrow_mut())) }
@@ -110,28 +110,34 @@ impl Workspace {
 
     /// ⇧⇧ = Search Everywhere: only a lone Shift pressed twice, with no other key in between (like PhpStorm), so two
     /// capitals typed with separate Shift presses (`IO`, `PDO`) never open it. Again inside it: with ignored files too.
+    /// A double Shift (Search Everywhere): "shift shift" alone, or (0.10.2, the default) "meta shift shift" with ⌘ held
+    /// through both taps. Only the one the keymap names counts; any key pressed between cancels it.
     pub fn shift_tap(&mut self, m: &gpui_kit::Modifiers, window: &mut Window, cx: &mut Context<Self>) {
-        let only_shift = m.shift && !m.control && !m.alt && !m.platform && !m.function;
-        let none = !m.shift && !m.control && !m.alt && !m.platform && !m.function;
-        let (clean, tap) = SHIFT.with(|s| s.get());
+        // which double Shift this is: 1 with ⌘ held (and nothing else), 0 with no other modifier
+        let mode: Option<u8> = if m.control || m.alt || m.function { None } else if m.platform { Some(1) } else { Some(0) };
+        let (clean, tap, tap_mode) = SHIFT.with(|s| s.get());
         let now = crate::core::claude::now_ms();
-        if only_shift {
-            if tap > 0 && now.saturating_sub(tap) < 400 {
-                SHIFT.with(|s| s.set((false, 0)));
+        let Some(mode) = mode else { SHIFT.with(|s| s.set((false, 0, 0))); return };
+        let wanted = |w: &Workspace, mode: u8| { let want = if mode == 1 { "meta shift shift" } else { "shift shift" }; w.keymap.iter().any(|a| a.id == "SearchEverywhere" && a.keys.iter().any(|k| k == want)) };
+        if m.shift {
+            if tap > 0 && tap_mode == mode && now.saturating_sub(tap) < 400 && wanted(self, mode) {
+                SHIFT.with(|s| s.set((false, 0, 0)));
                 if self.overlay.as_ref().is_some_and(|o| o.kind == "search") {
                     if let Some(o) = self.overlay.as_mut() { o.include = !o.include; }
                     self.search_query(cx);
                 } else { self.open_overlay("search", window, cx); }
                 return
             }
-            SHIFT.with(|s| s.set((true, 0)));
-        } else if none {
-            SHIFT.with(|s| s.set((false, if clean { now } else { 0 })));
-        } else { SHIFT.with(|s| s.set((false, 0))); }
-        let _ = clean;
+            SHIFT.with(|s| s.set((true, 0, mode)));
+        } else {
+            // Shift let go with the same modifiers held: a tap (when no key came between)
+            SHIFT.with(|s| s.set((false, if clean && tap_mode == mode { now } else { 0 }, mode)));
+        }
     }
     /// Any key pressed (seen before anything handles it): the Shift taps so far do not count.
-    pub fn shift_typed(&mut self) { SHIFT.with(|s| s.set((false, 0))); }
+    /// (0.10.2) Search Everywhere's shortcut as the person has it ("⌘⇧⇧" by default), for the pill and the hints.
+    pub fn search_keys_label(&self) -> String { self.keymap.iter().find(|a| a.id == "SearchEverywhere").and_then(|a| a.keys.first()).map(|k| crate::core::keymap::label(k)).unwrap_or_default() }
+    pub fn shift_typed(&mut self) { SHIFT.with(|s| s.set((false, 0, 0))); }
 
     /// A file was opened: first in the project's Recent Files (kept with the project, at most RECENT_MAX).
     pub fn note_recent(&mut self, path: &str) {
@@ -579,7 +585,7 @@ impl Workspace {
                 .child(div().flex().gap(px(4.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(4.)).child(kbd(t, "⏎")).child("open")).child(div().flex().gap(px(4.)).child(kbd(t, "⇥")).child("next tab")).child(div().flex_1())
                 .when(!status.is_empty(), |d| d.child(div().id("sr-status").relative().child(probe("sr-status")).child(status)))
                 .child(div().id("sr-inc").relative().child(probe("sr-inc")).flex().items_center().gap(px(6.)).cursor_pointer().child(div().size(px(14.)).rounded(px(3.)).border_1().border_color(t.bd2).when(inc, |d| d.bg(t.blue))).child("Include libraries")
-                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Also the project's dependency folders: node_modules, vendor, .venv, Pods (⇧⇧ again)").build(window, cx))
+                    .tooltip({ let k = self.search_keys_label(); move |window, cx| gpui_component::tooltip::Tooltip::new(format!("Also the project's dependency folders: node_modules, vendor, .venv, Pods ({k} again)")).build(window, cx) })
                     .on_click(cx.listener(|w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.include = !o.include; } w.search_query(cx); cx.notify(); }))))
             .into_any_element()
     }

@@ -4,7 +4,7 @@ One popup, Search Everywhere, finds files, classes, symbols, Tern actions, text 
 
 ## Search Everywhere
 
-- Open it: press Shift twice with no other key in between ("Search Everywhere"; a lone ⇧ ⇧ within 0.4 s, like PhpStorm: typing two capitals such as `IO` never opens it), click the title-bar pill "Search everywhere ⇧⇧", or Claude with tern_open `{"view": "search"}` / tern_action SearchEverywhere. ⇧⇧ again while it is open ticks or unticks "Include libraries".
+- Open it: hold ⌘ and press Shift twice, with no other key in between ("Search Everywhere", ⌘⇧⇧, within 0.4 s; 0.10.2: a double Shift alone, like PhpStorm's, fired while typing, so it is no longer the default; a keymap imported from JetBrains keeps it), click the title-bar pill "Search everywhere ⌘⇧⇧", or Claude with tern_open `{"view": "search"}` / tern_action SearchEverywhere. The same keys again while it is open tick or untick "Include libraries".
 - Box placeholder: "Type to search files, classes, symbols, actions…". Tabs: All, Classes, Files, Symbols, Actions, Text, Recent.
 - Keys: Tab / ⇧Tab next / previous tab, ↑↓ move, Enter opens, hovering selects, Esc or a click outside closes. Footer: "↑↓ navigate · ⏎ open · ⇥ next tab", what is still working ("Indexing…", "Indexing symbols…", "Searching… N files"), the number of matches, and the checkbox "Include libraries" (a tap on it works too; JetBrains' "Project and Libraries": also the project's dependency folders).
 - While the project is still being read the list says "Indexing the project…" (or "Searching…", "Indexing symbols…") with a spinner, never "No results"; when the project's machine cannot answer (another Mac away) the list shows that error in red. "No results" only when nothing matches.

@@ -32,7 +32,7 @@ Every Claude session Tern starts has Tern's tools (named `mcp__tern-db__…`). T
 - "+": folder picker; adds the folder as a project (or switches to it if open).
 - Globe ("Connect to a machine…"): opens the Connect dialog if no Macs are saved, else a menu of known Macs (topic remote).
 - Green ▶ (Run): opens the Run tasks list (topic run).
-- Search pill "Search everywhere ⇧⇧": opens Search Everywhere (topic search).
+- Search pill "Search everywhere ⌘⇧⇧": opens Search Everywhere (topic search). (0.10.2: the pill shows the shortcut as set.)
 
 ## The rail (left column of buttons)
 

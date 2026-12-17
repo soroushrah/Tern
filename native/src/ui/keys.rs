@@ -301,7 +301,7 @@ impl Workspace {
                     .child(b("sc-bykey".into(), if rec.as_deref() == Some(BY_KEY) { "Press the keys…" } else { "Find by pressing keys" }).on_click(cx.listener(|w, _, _, cx| { w.keys.rec_first = None; w.key_rec = if w.key_rec.as_deref() == Some(BY_KEY) { None } else { Some(BY_KEY.into()) }; cx.notify(); })))
                     .when_some(by_key.clone(), |d, k| d.child(b("sc-bykey-clear".into(), &format!("{} ✕", keymap::label(&k))).on_click(cx.listener(|w, _, _, cx| { w.keys.by_key = None; cx.notify(); })))))
                 .child(div().flex().flex_wrap().items_center().gap(px(10.))
-                    .child(div().flex_1().min_w(px(200.)).text_size(px(12.5)).text_color(t.fa).child("Click Change, then press the new keys (⌘, ⌃ or ⌥ with a key, or an F-key; ⌘K then a key makes a chord). Esc cancels. ⇧⇧ opens Search Everywhere. Every F-key shortcut also has a second key, for keyboards whose F-keys set brightness and sound."))
+                    .child(div().flex_1().min_w(px(200.)).text_size(px(12.5)).text_color(t.fa).child("Click Change, then press the new keys (⌘, ⌃ or ⌥ with a key, or an F-key; ⌘K then a key makes a chord). Esc cancels. Every F-key shortcut also has a second key, for keyboards whose F-keys set brightness and sound."))
                     .when(!changed.is_empty(), |d| d.child(b("sc-reset-all".into(), &format!("Reset all ({})", changed.len())).on_click(cx.listener(|w, _, _, cx| w.reset_shortcut(None, cx)))))));
         if rec.is_some() && self.keys.rec_first.is_some() { col = col.child(div().py(px(6.)).text_size(px(12.5)).text_color(t.clay).child("⌘K… now the chord's second key")); }
         let mut shown = 0;

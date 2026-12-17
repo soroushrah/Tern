@@ -8,7 +8,7 @@ pub struct Action { pub id: &'static str, pub title: &'static str, pub keys: Vec
 
 /// The base table: Tern's own keys ("Tern classic", what Tern had before presets; an existing user keeps exactly these).
 pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
-    ("SearchEverywhere", "Search Everywhere", &["shift shift"]), ("GotoFile", "Go to File", &["meta+shift+o"]), ("GotoClass", "Go to Class", &["meta+o"]), ("GotoSymbol", "Go to Symbol", &["meta+alt+o"]),
+    ("SearchEverywhere", "Search Everywhere", &["meta shift shift"]), ("GotoFile", "Go to File", &["meta+shift+o"]), ("GotoClass", "Go to Class", &["meta+o"]), ("GotoSymbol", "Go to Symbol", &["meta+alt+o"]),
     ("RecentFiles", "Recent Files", &["meta+e"]), ("GotoAction", "Find Action", &["meta+shift+a"]), ("FindInPath", "Find in Files", &["meta+shift+f"]), ("ReplaceInPath", "Replace in Files", &["meta+shift+r"]), ("Find", "Find in File", &["meta+f"]),
     ("Replace", "Replace in File", &["meta+r"]), ("GotoLine", "Go to Line", &["meta+l"]), ("CommentByLineComment", "Comment Line", &["meta+/"]), ("EditorDuplicate", "Duplicate Line (in the file tree: the files)", &["meta+d"]),
     ("EditorDeleteLine", "Delete Line (in the file tree: files to the Trash)", &["meta+backspace"]), ("EditorSelectWord", "Extend Selection", &["alt+up"]), ("EditorUnSelectWord", "Shrink Selection", &["alt+down"]),
@@ -191,12 +191,14 @@ fn canon_one(combo: &str) -> String {
     let mut out: Vec<&str> = MOD_ORDER.iter().copied().filter(|m| parts.iter().any(|p| modname(p) == Some(m))).collect(); let k = key.to_lowercase(); out.push(&k); out.join("+")
 }
 /// One shortcut in Tern's form: modifiers in a fixed order ("ctrl+meta+alt+shift+key"); a chord is its steps with a
-/// space between ("meta+k meta+s"); "shift shift" is a double Shift.
+/// space between ("meta+k meta+s"); "shift shift" is a double Shift, "meta shift shift" a double Shift with ⌘ held
+/// (0.10.2: Search Everywhere's default; a double Shift alone fired while typing).
+pub fn is_double_shift(combo: &str) -> bool { combo == "shift shift" || combo == "meta shift shift" }
 pub fn canon(combo: &str) -> String {
-    if combo == "shift shift" { return combo.into() }
+    if is_double_shift(combo) { return combo.into() }
     combo.split_whitespace().map(canon_one).collect::<Vec<_>>().join(" ")
 }
-pub fn is_chord(combo: &str) -> bool { combo != "shift shift" && combo.contains(' ') }
+pub fn is_chord(combo: &str) -> bool { !is_double_shift(combo) && combo.contains(' ') }
 /// An F-key shortcut (F1–F19): Macs use those keys for brightness and sound unless fn is held.
 pub fn is_fkey(combo: &str) -> bool { combo.split_whitespace().any(|s| { let k = s.rsplit('+').next().unwrap_or(""); k.len() >= 2 && k.starts_with('f') && k[1..].chars().all(|c| c.is_ascii_digit()) }) }
 
@@ -247,12 +249,13 @@ pub fn from_keystroke(ctrl: bool, meta: bool, alt: bool, shift: bool, key: &str)
 }
 /// "meta+shift+o" → GPUI keystroke "cmd-shift-o" (a chord: "cmd-k cmd-s")
 pub fn to_gpui(combo: &str) -> Option<String> {
-    if combo == "shift shift" || combo.trim().is_empty() { return None }
+    if is_double_shift(combo) || combo.trim().is_empty() { return None }
     Some(combo.split_whitespace().map(|s| s.split('+').map(|p| match p { "meta" => "cmd", "ctrl" => "ctrl", "alt" => "alt", "shift" => "shift", k => k }).collect::<Vec<_>>().join("-")).collect::<Vec<_>>().join(" "))
 }
 /// "meta+shift+o" → "⌘⇧O"; a chord "⌘K ⌘S"
 pub fn label(combo: &str) -> String {
     if combo == "shift shift" { return "⇧⇧".into() }
+    if combo == "meta shift shift" { return "⌘⇧⇧".into() }
     combo.split_whitespace().map(|s| s.split('+').map(|p| match p { "ctrl" => "⌃".into(), "alt" => "⌥".into(), "shift" => "⇧".into(), "meta" => "⌘".into(), "backspace" => "⌫".into(), "enter" => "⏎".into(), "up" => "↑".into(), "down" => "↓".into(), "left" => "←".into(), "right" => "→".into(), "escape" => "⎋".into(), "space" => "Space".into(), "tab" => "⇥".into(), k => k.to_uppercase() }).collect::<String>()).collect::<Vec<_>>().join(" ")
 }
 
@@ -304,6 +307,9 @@ mod tests {
     ];
     /// The keys Tern classic adds to an action of BEFORE_PRESETS (each documented in REGRESSIONS.md and the manual).
     const CLASSIC_ADDITIONS: &[(&str, &str)] = &[("FindInPath", "meta+shift+f")];
+    /// Old keys the owner replaced on purpose: (action, old key, new key). (0.10.2) A double Shift alone fired while
+    /// typing; Search Everywhere's default is ⌘ held + Shift twice in every preset.
+    const CLASSIC_REPLACED: &[(&str, &str, &str)] = &[("SearchEverywhere", "shift shift", "meta shift shift")];
     /// Tern classic is the keys Tern had before presets (an existing user's keys never change by themselves): every old
     /// key still does what it did, and only the documented additions come on top (new actions get keys nobody had).
     #[test]
@@ -312,8 +318,8 @@ mod tests {
         let old_keys: HashSet<String> = BEFORE_PRESETS.iter().flat_map(|(_, ks)| ks.iter().map(|k| canon(k))).collect();
         for (id, keys) in BEFORE_PRESETS {
             let now = key_of(&m, id);
-            for k in keys.iter() { assert!(now.contains(&canon(k)), "{id}: {k} still works in Tern classic ({now:?})"); }
-            for k in &now { assert!(keys.iter().any(|o| canon(o) == *k) || CLASSIC_ADDITIONS.contains(&(id, k.as_str())), "{id}: {k} is not an old key nor a documented addition"); }
+            for k in keys.iter() { let k = CLASSIC_REPLACED.iter().find(|r| r.0 == *id && r.1 == *k).map(|r| r.2).unwrap_or(k); assert!(now.contains(&canon(k)), "{id}: {k} still works in Tern classic ({now:?})"); }
+            for k in &now { assert!(keys.iter().any(|o| canon(o) == *k) || CLASSIC_ADDITIONS.contains(&(id, k.as_str())) || CLASSIC_REPLACED.iter().any(|r| r.0 == *id && r.2 == k.as_str()), "{id}: {k} is not an old key nor a documented addition"); }
         }
         for a in m.iter().filter(|a| !BEFORE_PRESETS.iter().any(|o| o.0 == a.id)) { for k in &a.keys { assert!(!old_keys.contains(k), "the new action {} takes {k}, an old key", a.id); } }
         assert_eq!(holder(&m, "ctrl+shift+f"), Some("FindInPath"), "Find in Files keeps ⌃⇧F"); assert_eq!(holder(&m, "meta+shift+f"), Some("FindInPath"));
@@ -415,7 +421,8 @@ mod tests {
         assert_eq!(canon("shift+ctrl+K"), "ctrl+shift+k");
         assert_eq!(to_gpui("meta+k meta+s").as_deref(), Some("cmd-k cmd-s"));
         assert_eq!(label("meta+k meta+s"), "⌘K ⌘S");
-        assert!(is_chord("meta+k meta+i") && !is_chord("shift shift") && !is_chord("meta+p"));
+        assert!(is_chord("meta+k meta+i") && !is_chord("shift shift") && !is_chord("meta shift shift") && !is_chord("meta+p"));
+        assert_eq!((label("meta shift shift"), to_gpui("meta shift shift"), canon("meta shift shift")), ("⌘⇧⇧".to_string(), None, "meta shift shift".to_string()));
         assert!(is_fkey("shift+f12") && !is_fkey("meta+f"));
     }
     #[test]
