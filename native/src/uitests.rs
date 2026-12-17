@@ -9993,3 +9993,20 @@ fn find_in_files_says_which_filters_hide_the_results(cx: &mut TestAppContext) {
     sx_wait(cx, h, &ws, "the search again", |w, _| w.overlay.as_ref().is_some_and(|o| o.sr.done && o.sr.hits.len() == 1));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// (0.10.1, owner's report) A file mask or a search text holding a character nobody sees (Shift+Space on a Persian
+/// keyboard types a zero-width non-joiner) hid every result while the boxes looked right: such characters are no mask,
+/// and are dropped from the two ends of what is searched for.
+#[gpui_kit::test]
+fn find_in_files_ignores_characters_nobody_sees(cx: &mut TestAppContext) {
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, st) = sx_project("findzw", &[("src/s.php", "<?php // needle\n")], &[]);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("FindInPath", window, cx))).unwrap(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { if let Some(m) = w.overlay.as_ref().and_then(|o| o.sr.mask.clone()) { m.update(cx, |s, cx| s.set_value("\u{200c}", window, cx)); } })).unwrap(); frame(cx, h);
+    input(cx, h, "\u{200c}needle\u{200c}");
+    sx_wait(cx, h, &ws, "the search", |w, _| w.overlay.as_ref().is_some_and(|o| o.sr.done && !o.sr.searching));
+    let n = cx.read(|cx| ws.read(cx).overlay.as_ref().unwrap().sr.hits.len());
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(n, 1, "found: the unseen characters filter nothing");
+}

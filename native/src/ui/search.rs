@@ -106,7 +106,7 @@ fn owner(cx: &Context<Workspace>) -> String { format!("win-{}-{}", std::process:
 
 impl Workspace {
     fn sr(&mut self) -> Option<&mut Sr> { self.overlay.as_mut().map(|o| &mut o.sr) }
-    fn query_text(&self, cx: &gpui_kit::App) -> String { self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()).unwrap_or_default() }
+    fn query_text(&self, cx: &gpui_kit::App) -> String { self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| textfind::clean_query(&i.read(cx).value())).unwrap_or_default() }
 
     /// ⇧⇧ = Search Everywhere: only a lone Shift pressed twice, with no other key in between (like PhpStorm), so two
     /// capitals typed with separate Shift presses (`IO`, `PDO`) never open it. Again inside it: with ignored files too.
@@ -348,7 +348,7 @@ impl Workspace {
         let o = self.overlay.as_ref().filter(|o| o.sr.fgen == g && o.tab == "text")?;
         let dir = o.scope.clone().unwrap_or(root);
         let (case, word, regex, _) = opts();
-        let mask = o.sr.mask.as_ref().map(|m| m.read(cx).value().to_string()).unwrap_or_else(|| opts().3);
+        let mask = textfind::clean_mask(&o.sr.mask.as_ref().map(|m| m.read(cx).value().to_string()).unwrap_or_else(|| opts().3));
         let replace = o.sr.replacing.then(|| o.sr.with.as_ref().map(|m| m.read(cx).value().to_string()).unwrap_or_default());
         // (a folder of the project searched: its libraries too, as before)
         let sc = self.search_scope(o.include || o.scope.is_some());
@@ -476,10 +476,10 @@ impl Workspace {
     fn find_input(&mut self, which: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<InputState>> {
         let o = self.overlay.as_ref()?;
         if let Some(i) = if which == "mask" { o.sr.mask.clone() } else { o.sr.with.clone() } { return Some(i) }
-        let init = if which == "mask" { opts().3 } else { String::new() };
+        let init = if which == "mask" { textfind::clean_mask(&opts().3) } else { String::new() };
         let inp = cx.new(|cx| { let mut s = InputState::new(window, cx).placeholder(if which == "mask" { "File mask: *.php, !vendor/**" } else { "Replace with ($1 for a group with Regex)" }); s.set_value(init, window, cx); s });
         let w2 = which.to_string();
-        let sub = cx.subscribe(&inp, move |w: &mut Workspace, st, ev: &InputEvent, cx| { if let InputEvent::Change = ev { if w2 == "mask" { let v = st.read(cx).value().to_string(); set_opts(|o| o.3 = v); } w.find_later(cx); } });
+        let sub = cx.subscribe(&inp, move |w: &mut Workspace, st, ev: &InputEvent, cx| { if let InputEvent::Change = ev { if w2 == "mask" { let v = textfind::clean_mask(&st.read(cx).value()); set_opts(|o| o.3 = v); } w.find_later(cx); } });
         let o = self.overlay.as_mut()?;
         if which == "mask" { o.sr.mask = Some(inp.clone()); } else { o.sr.with = Some(inp.clone()); }
         o._subs.push(sub);
@@ -528,9 +528,11 @@ impl Workspace {
         })).h(px(list_h)).px(px(8.)).py(px(6.));
         let (c_on, w_on, r_on, mask_now) = opts();
         // (the mask as its box holds it: that is what the search uses)
-        let mask_now = s.mask.as_ref().map(|m| m.read(cx).value().to_string()).unwrap_or(mask_now);
+        let mask_now = textfind::clean_mask(&s.mask.as_ref().map(|m| m.read(cx).value().to_string()).unwrap_or(mask_now));
         // (0.10.1) filters kept from an earlier search (they stay until Tern restarts): said when nothing is found
         let filters: Vec<String> = [(c_on, "Aa".to_string()), (w_on, "W".to_string()), (r_on, ".*".to_string()), (!mask_now.trim().is_empty(), mask_now.trim().to_string())].into_iter().filter(|x| x.0).map(|x| x.1).collect();
+        // Settings → Editor → "Skip files listed in .gitignore" hides results too: said with them (changed in Settings)
+        let skip_gi = self.saved.settings.search_skip_gitignored;
         let chip = |id: &'static str, label: &'static str, tip: &'static str, on: bool| div().id(id).relative().child(probe(id)).cursor_pointer().h(px(24.)).px(px(8.)).flex().items_center().rounded(px(6.)).text_size(px(12.5)).font_family(MONO)
             .when(on, |d| d.bg(t.blue.opacity(0.22)).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover))).child(label)
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx));
@@ -566,6 +568,7 @@ impl Workspace {
                 Some(e) => div().id("sr-empty").relative().child(probe("sr-empty")).p(px(14.)).min_h(px(48.)).flex().items_center().gap(px(8.)).text_color(if empty_err { t.red } else { t.mu })
                     .when(e.starts_with("Searching") || e.starts_with("Indexing"), |d| d.child(spin(13., t.mu)))
                     .child(e.clone())
+                    .when(is_text && !fixed && e == "No results" && skip_gi, |d| d.child(div().relative().child(probe("find-skipgi")).text_color(t.amber).child(".gitignore files skipped (Settings → Editor)")))
                     .when(is_text && !fixed && e == "No results" && !filters.is_empty(), |d| d.child(div().relative().child(probe("find-filters")).text_color(t.amber).child(format!("with {}", filters.join(" · "))))
                         .child(div().id("find-clear").relative().child(probe("find-clear")).cursor_pointer().h(px(24.)).px(px(8.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_color(t.tx).text_size(px(12.5)).child("Clear")
                             .on_click(cx.listener(|w, _, window, cx| { set_opts(|o| { o.0 = false; o.1 = false; o.2 = false; o.3.clear(); }); if let Some(m) = w.overlay.as_ref().and_then(|o| o.sr.mask.clone()) { m.update(cx, |s, cx| s.set_value("", window, cx)); } w.find_later(cx); }))))

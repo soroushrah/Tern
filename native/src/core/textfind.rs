@@ -235,8 +235,20 @@ impl Finder {
 }
 
 /// The file mask as a filter: `*.php` lists only those, `!vendor/**` leaves those out (as ripgrep's -g).
+/// (0.10.1) A file mask without the characters nobody sees (a zero-width non-joiner from Shift+Space on a Persian
+/// keyboard, a byte order mark, a soft hyphen, direction marks, control characters): a mask of only those looked
+/// empty in its box and hid every result, because it was a pattern no file matches.
+pub fn clean_mask(mask: &str) -> String {
+    mask.chars().filter(|c| !matches!(*c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{00AD}') && (!c.is_control() || *c == '\t')).collect::<String>().trim().to_string()
+}
+/// (0.10.1) What is searched for, without the characters nobody sees at its two ends (inside the text they stay: a
+/// zero-width non-joiner belongs to Persian words). Spaces are kept: " foo" may be meant.
+pub fn clean_query(q: &str) -> String {
+    q.trim_matches(|c: char| matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{00AD}') || (c.is_control() && c != '\t')).to_string()
+}
 fn overrides(dir: &str, mask: &str) -> Result<ignore::overrides::Override, String> {
     let mut b = ignore::overrides::OverrideBuilder::new(dir);
+    let mask = clean_mask(mask); let mask = mask.as_str();
     for g in mask.split([',', ';']).map(str::trim).filter(|g| !g.is_empty()) {
         for g in g.split_whitespace() { b.add(g).map_err(|e| format!("File mask \"{g}\": {e}"))?; }
     }
@@ -930,6 +942,23 @@ mod tests {
         assert_eq!((h[0].col, h[0].hl, h[0].text.as_str()), (1, [0, 5], "    x = 1"));
     }
 
+    /// (0.10.1) A mask of only characters nobody sees is no mask (it hid every result while its box looked empty).
+    #[test]
+    fn an_invisible_file_mask_filters_nothing() {
+        let root = tree("zw", &[("src/a.php", "needle\n")]);
+        let p = |r: &str| format!("{root}/{r}");
+        for m in ["\u{200c}", " \u{200c} ", "\u{feff}", "\u{200e}\u{200f}", "\n"] {
+            let o = Opts { q: "needle".into(), mask: m.into(), ..Default::default() };
+            assert!(in_scope(&root, &o, &p("src/a.php")), "mask {m:?} hides nothing");
+            assert_eq!(clean_mask(m), "");
+        }
+        assert_eq!(clean_mask("*.php\u{200c}, !vendor/**"), "*.php, !vendor/**");
+        assert_eq!(clean_query("\u{200c}needle\u{200c}"), "needle");
+        assert_eq!(clean_query(" می\u{200c}خواهم "), " می\u{200c}خواهم ", "inside a word it stays, and so do spaces");
+        let o = Opts { q: "needle".into(), mask: "*.js".into(), ..Default::default() };
+        assert!(!in_scope(&root, &o, &p("src/a.php")), "a real mask still filters");
+        let _ = std::fs::remove_dir_all(&root);
+    }
     /// (0.9.1, the owner's rule) Find in Files finds a gitignored component by default, the libraries only with Include
     /// libraries, build output never; Skip files listed in .gitignore hides the component.
     #[test]
