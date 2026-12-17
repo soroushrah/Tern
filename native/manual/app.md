@@ -13,6 +13,7 @@ How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, Gi
 - View (0.9.1): the editor's layout and panels, "Split Right", "Split Down", "Move Tab to Other Group", "Close Group", "Hide All Panels (zen)", "Toggle Project Panel" (topic editor: Tabs, places and the split editor).
 - Web (0.11.1; before: Reload Page in View, and the History and Bookmarks menus): "New Tab" (⌘T, a new web page tab; opens the Web panel), "Open Location…" (⌘L, the address bar), "Reload Page" (⌘R), "Back" (⌘[), "Forward" (⌘]), "Add Bookmark…" (⌘D); topic web.
 - Window (0.11.1): "Minimize" (⌘M), "Zoom", and the list of Tern's windows (macOS adds it).
+- (0.11.1) "Zoom In", "Zoom Out" and "Actual Size" (Find Action; ⌘= ⌘- ⌘0 in the VS Code and Zed presets: Tern's own keys keep ⌘= ⌘- for folding) make the whole window bigger or smaller in steps (80%–160% of Settings → General → Interface size, which shows the result; a toast "Interface size N%"). Settings → General → Theme also has "System" (follows the device's light or dark, as it changes).
 - Help (0.11.1): macOS's search of every menu item at the top, "Ask Claude about Tern…" (the Claude panel with "In Tern, how do I " in its box; Claude answers from this manual), "Keyboard Shortcuts…", "What's New in Tern" (the release notes on GitHub).
 - Clicking the Dock icon brings the window back.
 

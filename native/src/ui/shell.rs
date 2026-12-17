@@ -117,6 +117,8 @@ pub struct Workspace {
     /// (0.11.1) Settings' search box (and its subscription)
     pub set_search: Option<(gpui_kit::Entity<gpui_component::input::InputState>, gpui_kit::Subscription)>,
     pub retheme: bool,
+    /// (0.11.1) the device's appearance is light (the theme "System" follows it)
+    pub sys_light: bool,
     pub last_shift: u64,
     /// a panel edge being dragged: (which, mouse start, size start)
     pub resizing: Option<(&'static str, f32, f32)>,
@@ -166,7 +168,10 @@ impl Workspace {
         use futures::StreamExt;
         let mut saved = store::load();
         crate::ui::kit::set_zoom(saved.settings.ui_zoom);
-        crate::ui::ctheme::apply(&if saved.settings.theme == "light" { Theme::light() } else { Theme::dark() }, cx);
+        let sys_light = matches!(window.appearance(), gpui_kit::WindowAppearance::Light | gpui_kit::WindowAppearance::VibrantLight);
+        crate::ui::ctheme::apply(&if saved.settings.theme == "light" || (saved.settings.theme == "system" && sys_light) { Theme::light() } else { Theme::dark() }, cx);
+        // (0.11.1) "System": follows the device's light and dark as it changes
+        cx.observe_window_appearance(window, |w: &mut Workspace, window, cx| { let l = matches!(window.appearance(), gpui_kit::WindowAppearance::Light | gpui_kit::WindowAppearance::VibrantLight); if l != w.sys_light { w.sys_light = l; if w.saved.settings.theme == "system" { w.retheme = true; } cx.notify(); } }).detach();
         if let Some(root) = open { add_project(&mut saved, &root); }
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let (term_tx, mut term_rx) = futures::channel::mpsc::unbounded();
@@ -285,7 +290,7 @@ impl Workspace {
         let mut w = Workspace { pkg: Default::default(), dbg: Default::default(), editx: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, cs_stop_ask: None, team_dlg: None, copy_ask: None, commit_files: None, commit_amend: false, set_search: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
+            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, cs_stop_ask: None, team_dlg: None, copy_ask: None, commit_files: None, commit_amend: false, set_search: None, retheme: false, sys_light, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
         w.search_settings_changed();
         // database connections: this Mac's store
         w.db_refresh_store();
@@ -530,7 +535,9 @@ impl Workspace {
         }
         self.persist(); cx.notify();
     }
-    pub fn theme(&self) -> Theme { if self.saved.settings.theme == "light" { Theme::light() } else { Theme::dark() } }
+    pub fn theme(&self) -> Theme { if self.light() { Theme::light() } else { Theme::dark() } }
+    /// (0.11.1) Light now: chosen, or "System" while the device's appearance is light.
+    pub fn light(&self) -> bool { self.saved.settings.theme == "light" || (self.saved.settings.theme == "system" && self.sys_light) }
     pub fn project(&self) -> Option<&Project> { let id = self.saved.active_id.as_ref()?; self.saved.projects.iter().find(|p| &p.id == id) }
     pub fn persist(&mut self) { self.chat.dirty = true; }
     /// The red X: quit Tern, after asking (what is still going on is said: Claude working, database changes not committed).

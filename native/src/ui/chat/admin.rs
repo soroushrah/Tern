@@ -211,7 +211,7 @@ impl Workspace {
             }
             "theme" => {
                 let st = self.saved.settings.clone();
-                b.push(row_h("Appearance", "", segs("thm", vec![("dark".into(), "Dark".into()), ("light".into(), "Light".into())], &st.theme, std::rc::Rc::new(|w, v, _| { w.saved.settings.theme = v; w.retheme = true; w.persist(); }), cx)));
+                b.push(row_h("Appearance", "", segs("thm", vec![("system".into(), "System".into()), ("dark".into(), "Dark".into()), ("light".into(), "Light".into())], &st.theme, std::rc::Rc::new(|w, v, _| { w.saved.settings.theme = v; w.retheme = true; w.persist(); }), cx)));
                 b.push(row_h("Chat font", "", segs("cfont", vec![("sans".into(), "Sans".into()), ("serif".into(), "Serif".into()), ("mono".into(), "Mono".into())], &st.chat_font, std::rc::Rc::new(|w, v, _| { w.saved.settings.chat_font = v; w.retheme = true; w.persist(); }), cx)));
                 b.push(row_h(&format!("Chat text size: {}px", st.chat_size), "", segs("csize", (12..=22).step_by(1).map(|n| (n.to_string(), n.to_string())).collect(), &format!("{}", st.chat_size as i32), std::rc::Rc::new(|w, v, _| { w.saved.settings.chat_size = v.parse().unwrap_or(14.); w.retheme = true; w.persist(); }), cx)));
                 b.push(row_h("Interface size", "", segs("uiz", vec![("0.95".into(), "Small".into()), ("1.1".into(), "Comfortable".into()), ("1.25".into(), "Large".into()), ("1.4".into(), "Extra large".into())], &format!("{}", st.ui_zoom), std::rc::Rc::new(|w, v, _| { w.saved.settings.ui_zoom = v.parse().unwrap_or(1.1); w.retheme = true; w.persist(); }), cx)));

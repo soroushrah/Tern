@@ -127,7 +127,15 @@ impl Workspace {
             "ShowSettings" => self.open_overlay("settings", window, cx),
             "ActivateProblemsViewToolWindow" => self.open_overlay("problems", window, cx),
             "Tern.Keymap" => self.open_keymap_settings(window, cx),
-            "Tern.ToggleTheme" => { self.saved.settings.theme = if self.saved.settings.theme == "dark" { "light".into() } else { "dark".into() }; self.retheme = true; self.persist(); }
+            "Tern.ToggleTheme" => { self.saved.settings.theme = if self.light() { "dark".into() } else { "light".into() }; self.retheme = true; self.persist(); }
+            // (0.11.1) the whole window bigger or smaller (Settings → Interface size), as View → Zoom in browsers
+            "Tern.ZoomIn" | "Tern.ZoomOut" | "Tern.ZoomReset" => {
+                const STEPS: [f32; 8] = [0.8, 0.9, 0.95, 1.0, 1.1, 1.25, 1.4, 1.6];
+                let z = self.saved.settings.ui_zoom;
+                let i = STEPS.iter().position(|s| (s - z).abs() < 0.01).unwrap_or(4);
+                self.saved.settings.ui_zoom = match id { "Tern.ZoomIn" => STEPS[(i + 1).min(STEPS.len() - 1)], "Tern.ZoomOut" => STEPS[i.saturating_sub(1)], _ => 1.1 };
+                self.retheme = true; self.persist(); self.flash(&format!("Interface size {}%", (self.saved.settings.ui_zoom / 1.1 * 100.0).round()), cx);
+            }
             "Tern.OpenFolder" => self.pick_folder(cx),
             // (0.8.5) packages and runtimes (ui/pkgui.rs)
             "Tern.InstallDependencies" => self.pkg_install_all(cx),

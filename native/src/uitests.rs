@@ -10126,6 +10126,22 @@ fn a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used(cx: &mu
     crate::core::accounts::set_all([]);
 }
 
+/// (0.11.1) Theme "System" follows the device's light or dark; Zoom In / Out / Actual Size step the whole window's
+/// size (VS Code's and Zed's presets: ⌘= ⌘- ⌘0; Tern's own keys keep ⌘= ⌘- for folding).
+#[gpui_kit::test]
+fn the_system_theme_follows_the_device_and_zoom_steps(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let light = cx.update(|cx| ws.update(cx, |w, _| { w.saved.settings.theme = "system".into(); w.sys_light = true; let a = w.light(); w.sys_light = false; let b = w.light(); (a, b) }));
+    assert_eq!(light, (true, false), "System: light while the device is light, dark while it is dark");
+    let z = |cx: &mut TestAppContext, id: &str| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action(id, window, cx))).unwrap(); cx.read(|cx| ws.read(cx).saved.settings.ui_zoom) };
+    cx.update(|cx| ws.update(cx, |w, _| w.saved.settings.ui_zoom = 1.1));
+    assert_eq!(z(cx, "Tern.ZoomIn"), 1.25); assert_eq!(z(cx, "Tern.ZoomIn"), 1.4);
+    assert_eq!(z(cx, "Tern.ZoomReset"), 1.1); assert_eq!(z(cx, "Tern.ZoomOut"), 1.0);
+    let vs = crate::core::keymap::preset_table("vscode");
+    assert!(vs.iter().any(|(a, k)| *a == "Tern.ZoomIn" && k.contains(&"meta+=")), "VS Code's ⌘= zooms");
+}
+
 /// (0.11.1) Docker's own contexts on this device are places in the Docker view, beside Tern's servers.
 #[gpui_kit::test]
 fn docker_contexts_are_places(cx: &mut TestAppContext) {
