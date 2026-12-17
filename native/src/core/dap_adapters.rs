@@ -380,7 +380,7 @@ impl Ctx {
 /// A configuration made ready for its debugger: which one, `launch` or `attach`, the arguments for it, and what runs
 /// first (a build command; cargo, whose output says where the program is).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Prepared { pub name: String, pub adapter: String, pub request: String, pub args: Value, pub build: Option<Vec<String>>, pub cargo: Option<Vec<String>>, pub cargo_filter: Value, pub custom: Option<Vec<String>>, pub server: Option<u16>, pub check_xdebug: bool , pub pre_task: Option<(String, Option<String>)>, pub post_task: Option<(String, Option<String>)> }
+pub struct Prepared { pub name: String, pub adapter: String, pub request: String, pub args: Value, pub build: Option<Vec<String>>, pub cargo: Option<Vec<String>>, pub cargo_filter: Value, pub custom: Option<Vec<String>>, pub server: Option<u16>, pub check_xdebug: bool , pub pre_task: Option<(String, Option<String>)>, pub pre_bg: bool, pub post_task: Option<(String, Option<String>)> }
 /// A configuration (launch.json's shape) for its debugger, its variables put in. Errors say what to change.
 pub fn prepare(cfg: &Value, ctx: &Ctx, path_env: &str) -> Result<Prepared, String> {
     let ty = cfg["type"].as_str().unwrap_or("").to_string();
@@ -439,7 +439,7 @@ pub fn prepare(cfg: &Value, ctx: &Ctx, path_env: &str) -> Result<Prepared, Strin
         }
         _ => {}
     }
-    Ok(Prepared { pre_task, post_task, name, adapter, request, args: a, build, cargo, cargo_filter, custom, server, check_xdebug })
+    Ok(Prepared { pre_bg: pre_task.as_ref().is_some_and(|(l, _)| crate::core::tasks::vscode_task_background(&ctx.root, l)), pre_task, post_task, name, adapter, request, args: a, build, cargo, cargo_filter, custom, server, check_xdebug })
 }
 /// The project's Python: the one chosen in Settings → Runtimes, else its virtualenv, else python3 on PATH.
 pub fn python_for(root: &str, path_env: &str) -> Option<PathBuf> {
@@ -698,12 +698,14 @@ mod tests {
     #[test]
     fn a_pre_launch_task_is_found_or_said() {
         let d = std::env::temp_dir().join(format!("tern-prelaunch-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join(".vscode")).unwrap();
-        std::fs::write(d.join(".vscode/tasks.json"), r#"{"version": "2.0.0", "tasks": [{"label": "tsc: build", "type": "shell", "command": "npx tsc -p ."}]}"#).unwrap();
+        std::fs::write(d.join(".vscode/tasks.json"), r#"{"version": "2.0.0", "tasks": [{"label": "tsc: build", "type": "shell", "command": "npx tsc -p ."}, {"label": "tsc: watch", "type": "shell", "command": "npx tsc -w", "isBackground": true}]}"#).unwrap();
         std::fs::write(d.join("package.json"), r#"{"scripts": {"compile": "tsc"}}"#).unwrap();
         let root = d.to_string_lossy().to_string();
         let ctx = Ctx::new(&root, None);
         let p = prepare(&json!({"type": "node", "request": "launch", "name": "App", "program": "${workspaceFolder}/out/app.js", "preLaunchTask": "tsc: build", "postDebugTask": "npm: compile"}), &ctx, "/usr/bin").unwrap();
         let q = prepare(&json!({"type": "node", "request": "launch", "name": "App", "program": "x.js", "preLaunchTask": "nope"}), &ctx, "/usr/bin").unwrap();
+        let w = prepare(&json!({"type": "node", "request": "launch", "name": "App", "program": "x.js", "preLaunchTask": "tsc: watch"}), &ctx, "/usr/bin").unwrap();
+        assert!(w.pre_bg && !p.pre_bg, "a background task (isBackground) is started, not waited for");
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(p.pre_task, Some(("tsc: build".into(), Some("npx tsc -p .".into()))), "from tasks.json");
         assert_eq!(p.post_task.as_ref().and_then(|x| x.1.clone()).as_deref(), Some("npm run compile"), "a package script as VS Code names it");

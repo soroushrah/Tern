@@ -56,6 +56,9 @@ pub fn found(root: &str) -> Vec<(String, DbConn)> {
             if let Some(c) = conn { v.push((".dbeaver/data-sources.json".into(), c)); }
         }
     }
+    // the same database named twice (.env and .env.local): once
+    let mut seen: Vec<(String, u16, String, String)> = vec![];
+    v.retain(|(_, c)| { let k = (c.host.clone(), c.port, c.database.clone(), c.user.clone()); if seen.contains(&k) { false } else { seen.push(k); true } });
     v
 }
 

@@ -682,6 +682,12 @@ impl Workspace {
                     .on_click(cx.listener(|w, _, _, cx| w.db_import(cx)))))
                 .child(div().id("db-add").relative().child(probe("db-add")).flex_none().cursor_pointer().h(px(26.)).px(px(9.)).flex().items_center().gap(px(4.)).rounded(px(7.)).bg(t.chip).text_size(px(12.5)).hover(|s| s.bg(t.hover)).child(icon("plus", 12., t.mu)).child("Add")
                     .on_click(cx.listener(|w, _, window, cx| w.db_open_dialog(None, window, cx)))))
+            // (0.11.1) a project folder that moved: the connections kept for its old path (gone, same name) are offered,
+            // never moved by themselves (another project of that name, or a disk not mounted now, must not take them)
+            .when_some(self.project().filter(|p| !crate::core::remote::is_remote(&p.root)).and_then(|p| self.db.store.moved_from(&p.root).map(|o| (o, p.root.clone()))), |d, (old, root)| d.child(div().relative().child(probe("db-moved")).mx(px(8.)).my(px(6.)).p(px(8.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.)).text_size(px(12.5))
+                .child(div().text_color(t.mu).child(format!("Connections kept for {old} (that folder is gone)")))
+                .child(div().flex().child(div().id("db-moved-yes").relative().child(probe("db-moved-yes")).cursor_pointer().h(px(24.)).px(px(9.)).flex().items_center().rounded(px(6.)).bg(t.chip).hover(|s| s.bg(t.hover)).child("Bring them here")
+                    .on_click(cx.listener(move |w, _, _, cx| { let (o2, r2) = (old.clone(), root.clone()); let _ = crate::core::db::store::update_at(&w.db.store_path, |st| st.rekey(&o2, &r2)); w.db_refresh_store(); w.flash("Its connections, consoles and bookmarks are here now", cx); cx.notify(); }))))))
             .when_some(self.db.search.clone(), |d, s| d.child(div().px(px(10.)).py(px(8.)).border_b_1().border_color(t.bd).child(Input::new(&s).small())))
             .child(div().id("db-list").flex_1().min_h_0().overflow_y_scroll().p(px(6.)).child(list))
             .children({ let saved = self.db_saved_queries(); (!saved.is_empty()).then(|| div().flex_none().max_h(px(220.)).flex().flex_col().border_t_1().border_color(t.bd)

@@ -141,7 +141,8 @@ impl Workspace {
             list = list.child(row(format!("dkp-{pi}")).when(on, |d| d.bg(t.island2)).child(icon(if on { "chevd" } else { "chev" }, 12., t.fa)).child(icon("box", 14., if matches!(snap, Some(Ok(_))) { t.blue } else { t.fa }))
                 .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::MEDIUM).child(name)).child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.5)).text_color(t.fa).child(if running.is_empty() { sub } else { format!("{running} · {sub}") })))
                 .when(self.docker.loading.contains(&key) && snap.is_none(), |d| d.child(spin(12., t.mu)))
-                .when(key != "here" && key != "mac", |d| d.child(div().id(SharedString::from(format!("dkp-edit-{pi}"))).relative().child(probe(format!("dkp-edit-{pi}"))).flex_none().cursor_pointer().px(px(4.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("⋯").on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.dk_open_dialog(Some(k2.clone()), window, cx); }))))
+                // (Docker's own contexts are changed with `docker context`, not here)
+                .when(key != "here" && key != "mac" && !key.starts_with("ctx:"), |d| d.child(div().id(SharedString::from(format!("dkp-edit-{pi}"))).relative().child(probe(format!("dkp-edit-{pi}"))).flex_none().cursor_pointer().px(px(4.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("⋯").on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.dk_open_dialog(Some(k2.clone()), window, cx); }))))
                 .on_click(cx.listener(move |w, _, _, cx| { w.docker.place = Some(k1.clone()); w.docker.sel = None; w.dk_refresh(true); cx.notify(); })));
             if !on { continue }
             match snap {
@@ -392,7 +393,10 @@ impl Workspace {
         // (0.11.1) a server reached with the person's own SSH setup (no key file, no password kept here) is a Docker
         // context too: the terminal's `docker --context <name>` reaches it the same way
         let mut s = s;
-        if s.key.trim().is_empty() && pass.is_empty() && crate::core::db::keychain::get(&format!("{}#ssh", s.id)).is_none() && std::env::var("TERN_NO_ENGINE").is_err() { if let Ok(n) = crate::core::docker::make_context(&s) { s.context = n; } }
+        let own_setup = s.key.trim().is_empty() && pass.is_empty() && crate::core::db::keychain::get(&format!("{}#ssh", s.id)).is_none();
+        // a key file or a password now: reached with them (a context cannot keep either), not through its old context
+        if !own_setup { s.context.clear(); }
+        else if s.context.is_empty() && std::env::var("TERN_NO_ENGINE").is_err() { if let Ok(n) = crate::core::docker::make_context(&s) { s.context = n; } }
         let id = s.id.clone();
         let _ = crate::core::db::store::update_at(&self.db.store_path, |st| { st.docker.retain(|x| x.id != s.id); st.docker.push(s.clone()); });
         self.db_refresh_store();

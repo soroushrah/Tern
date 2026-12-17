@@ -39,6 +39,8 @@ pub struct Overlay { pub kind: String, pub input: Option<Entity<InputState>>, pu
 
 impl Workspace {
     pub fn open_overlay(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // (0.11.1) Settings opens on what was asked for, never on a search left from before
+        if kind == "settings" { if let Some((i, _)) = self.set_search.as_ref() { let i = i.clone(); i.update(cx, |s, cx| s.set_value("", window, cx)); } }
         let Some(root) = self.project().map(|p| p.root.clone()).or_else(|| (kind == "settings" || kind == "switcher" || kind == "remote" || kind == "dbconn" || kind == "dkserver" || kind == "webbm").then(String::new)) else { return };
         let (kind, tab) = match kind { "classes" | "files" | "symbols" | "text" | "actions" | "recent" => ("search", kind), k => (k, "all") };
         // (what had the keyboard: Find Action's Edit commands go there)
@@ -265,7 +267,7 @@ impl Workspace {
                     head.into_iter().chain(ids.iter().filter_map(|id| SETTINGS_TABS.iter().find(|x| x.0 == *id)).map(|(id, title)| { let on = sec == *id; let id2 = id.to_string();
                     div().id(SharedString::from(format!("set-tab-{id}"))).relative().child(probe(format!("set-tab-{id}"))).cursor_pointer().h(px(30.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(13.5))
                         .when(on, |d| d.bg(t.sel).text_color(t.tx).font_weight(FontWeight::MEDIUM)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
-                        .child(title.to_string()).on_click(cx.listener(move |w, _, _, cx| { if id2 == "keymap" { w.keys.sc_found = None; } if let Some(o) = w.overlay.as_mut() { o.tab = id2.clone(); } cx.notify(); })).into_any_element() })).collect::<Vec<_>>() })))
+                        .child(title.to_string()).on_click(cx.listener(move |w, _, window, cx| { if id2 == "keymap" { w.keys.sc_found = None; } if let Some(o) = w.overlay.as_mut() { o.tab = id2.clone(); } if let Some((i, _)) = w.set_search.as_ref() { let i = i.clone(); i.update(cx, |s, cx| s.set_value("", window, cx)); } cx.notify(); })).into_any_element() })).collect::<Vec<_>>() })))
             .child(div().id("set-body").relative().child(probe("set-body")).flex_1().min_w_0().min_h_0().overflow_y_scroll().overflow_x_hidden().px(px(24.)).pb(px(22.)).pt(px(14.)).flex().flex_col()
                 // (0.11.1) a search typed: the options found, each opening its section (the sections are not shown meanwhile)
                 .when(searching, |d| d.child(div().relative().child(probe("set-found")).flex().flex_col().gap(px(2.))

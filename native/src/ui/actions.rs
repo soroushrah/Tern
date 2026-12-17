@@ -129,6 +129,7 @@ impl Workspace {
             "Tern.Keymap" => self.open_keymap_settings(window, cx),
             "Tern.ToggleTheme" => { self.saved.settings.theme = if self.light() { "dark".into() } else { "light".into() }; self.retheme = true; self.persist(); }
             // (0.11.1) the whole window bigger or smaller (Settings → Interface size), as View → Zoom in browsers
+            "Tern.Minimize" => window.minimize_window(),
             "Tern.ZoomIn" | "Tern.ZoomOut" | "Tern.ZoomReset" => {
                 const STEPS: [f32; 8] = [0.8, 0.9, 0.95, 1.0, 1.1, 1.25, 1.4, 1.6];
                 let z = self.saved.settings.ui_zoom;

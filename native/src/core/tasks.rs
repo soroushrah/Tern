@@ -191,6 +191,12 @@ pub fn vscode_tasks(root: &str) -> Vec<(String, String)> {
     }
     list.iter().filter_map(|x| { let l = label(x); if l.is_empty() { return None } one(root, &list, x, 0, &label).map(|c| (l, c)) }).collect()
 }
+/// (0.11.1) Whether a task of `.vscode/tasks.json` keeps running (VS Code's `isBackground`: a watcher, a dev server).
+pub fn vscode_task_background(root: &str, label: &str) -> bool {
+    let Ok(t) = std::fs::read_to_string(format!("{root}/.vscode/tasks.json")) else { return false };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&crate::core::dap_adapters::strip_jsonc(&t)) else { return false };
+    v["tasks"].as_array().into_iter().flatten().any(|x| x["label"].as_str() == Some(label) && x["isBackground"] == true)
+}
 /// (0.11.1) A task of `.vscode/tasks.json` by its label (a debug configuration's `preLaunchTask`), as one command.
 pub fn vscode_task(root: &str, label: &str) -> Option<String> { vscode_tasks(root).into_iter().find(|(l, _)| l == label).map(|x| x.1) }
 /// (0.11.1) What "Add Task…" puts in a project that has no tasks.json yet (as VS Code's Configure Task does).

@@ -6,8 +6,8 @@ The terminal panel (bottom of the middle column) holds the project's terminal ta
 - (0.11.1) **Font size:** Settings → General → "Terminal font size" (11–18, default 13), for every terminal tab and the
   CLI screen.
 - (0.11.1) **Tabs come back after a restart** (as VS Code's terminals do): the shell tabs of projects on this device open
-  again in their folder, with their name and what their screen showed last, under a dim "── restored ──" line; a new
-  shell starts there. Commands and Run tasks are not run again. Projects on another machine keep their terminals running
+  again in their folder, with their name; a new shell starts there. What their screen showed is not kept (a token or a
+  password on screen would land in Tern's files). Commands and Run tasks are not run again. Projects on another machine keep their terminals running
   there (topic remote).
 ## Showing the terminal
 

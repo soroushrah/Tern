@@ -354,6 +354,8 @@ fn launch(p: &Arc<Proj>, id: &str, cfg: Value, ctx: Ctx) -> Result<(), String> {
     if prep.adapter == "php" && !prep.check_xdebug && ad::php_has_xdebug(&path_env) == Some(false) { p.say("info", "This machine's PHP (on the command line) has no Xdebug: a web server's PHP with Xdebug can still connect. To add it: php --ini names the php.ini; add zend_extension=xdebug and xdebug.mode=debug there (Tern never changes it)."); }
     // (0.11.1) its preLaunchTask, as VS Code runs it; one Tern does not find is said, never skipped silently
     match prep.pre_task.clone() {
+        // one that keeps running (isBackground: a watcher, a dev server): started, and the session goes on after a moment
+        Some((l, Some(cmd))) if prep.pre_bg => { p.say("info", &format!("preLaunchTask \"{l}\" keeps running in the background (isBackground)")); spawn_bg(&cmd, &ctx.root, &path_env); std::thread::sleep(Duration::from_secs(3)); }
         Some((l, Some(cmd))) => { p.sess_edit(id, |s| { s.status = "building".into(); s.text = format!("preLaunchTask: {l}"); }); run_build(p, id, &["/bin/sh".to_string(), "-c".to_string(), cmd], &ctx.root, &path_env)?; }
         Some((l, None)) => p.say("warn", &format!("preLaunchTask \"{l}\" is not in .vscode/tasks.json nor among the project's tasks: it was not run")),
         None => {}
@@ -399,6 +401,14 @@ fn install(p: &Proj, id: &str, adapter: &str) -> Result<(), String> {
 /// A build command here, its output in the Debug Console; its standard output is given back (cargo's JSON). It runs
 /// in a process group of its own: Stop (the session is no longer this one) ends it and whatever it started at once,
 /// even while it prints nothing.
+/// (0.11.1) A task that keeps running, started with the project's runtime and network (not waited for).
+fn spawn_bg(cmd: &str, cwd: &str, path_env: &str) {
+    use std::os::unix::process::CommandExt;
+    let mut c = std::process::Command::new("/bin/sh"); c.arg("-c").arg(cmd).current_dir(cwd).env("PATH", path_env).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).process_group(0);
+    for (k, v) in crate::core::runtimes::term_env(cwd, None) { if k != "PATH" { c.env(k, v); } }
+    c.envs(crate::core::netvia::command_env_or_block(cwd));
+    let _ = c.spawn();
+}
 fn run_build(p: &Proj, id: &str, argv: &[String], cwd: &str, path_env: &str) -> Result<String, String> {
     use std::os::unix::process::CommandExt;
     p.say("info", &format!("$ {}", argv.join(" ")));
@@ -762,7 +772,8 @@ fn end(p: &Proj, live: &Arc<Live>, why: &str) {
     { let mut l = p.live.lock().unwrap(); if l.as_ref().is_some_and(|x| Arc::ptr_eq(x, live)) { *l = None; } }
     // (0.11.1) its postDebugTask, when the session is over (in the background: the session ends at once)
     match live.prep.post_task.clone() {
-        Some((_, Some(cmd))) => { let (root, env) = (p.root.clone(), crate::backend::extras::full_path()); std::thread::spawn(move || { let _ = std::process::Command::new("/bin/sh").arg("-c").arg(&cmd).current_dir(&root).env("PATH", env).stdin(std::process::Stdio::null()).status(); }); }
+        // with the project's runtime and network, as its preLaunchTask and terminals (its output in the Debug Console)
+        Some((l, Some(cmd))) => { p.say("info", &format!("postDebugTask: {l}")); let (pr, id, root, env) = (proj(&p.root), live.id.clone(), p.root.clone(), crate::backend::extras::full_path()); std::thread::spawn(move || { let _ = run_build(&pr, &id, &["/bin/sh".to_string(), "-c".to_string(), cmd], &root, &env); }); }
         Some((l, None)) => p.say("warn", &format!("postDebugTask \"{l}\" is not in .vscode/tasks.json nor among the project's tasks: it was not run")),
         None => {}
     }

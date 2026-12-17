@@ -18,10 +18,11 @@ pub fn app_menu(cx: &mut App) {
     cx.on_action(|_: &ui::update::NewWindow, cx| ui::shell::with_ws(cx, |w, _, cx| match core::instance::open_new_window() { Ok(n) => w.flash(&format!("Tern {n} is opening: open a project there"), cx), Err(e) => w.flash(&format!("Could not open a new window: {e}"), cx) }));
     // (0.11.1) the Window and Help menus
     cx.on_action(|_: &ui::update::MinimizeWindow, cx| ui::shell::with_ws(cx, |_, window, _| window.minimize_window()));
+    // ⌘M is macOS's own (as ⌘H): the Window menu's Minimize, never one of Tern's shortcuts
+    cx.bind_keys([gpui_kit::KeyBinding::new("cmd-m", ui::update::MinimizeWindow, None)]);
     cx.on_action(|_: &ui::update::ZoomWindow, cx| ui::shell::with_ws(cx, |_, window, _| window.zoom_window()));
     cx.on_action(|_: &ui::update::HelpAsk, cx| ui::shell::with_ws(cx, |w, window, cx| w.help_ask(window, cx)));
     cx.on_action(|_: &ui::update::HelpNews, cx| { cx.open_url("https://github.com/soroushrah/Tern/releases"); });
-    cx.bind_keys([gpui_kit::KeyBinding::new("cmd-m", ui::update::MinimizeWindow, None)]);
     cx.on_action(|_: &ui::update::ToggleAwake, cx| ui::shell::with_ws(cx, |w, _, cx| w.toggle_awake(cx)));
     cx.on_action(|_: &ui::update::InstallCli, cx| ui::shell::with_ws(cx, |w, _, cx| {
         cx.spawn(async move |w, cx| {
@@ -223,6 +224,8 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
     ] },
     // View: the editor's layout (VS Code's View ▸ Editor Layout, IntelliJ's Window ▸ Editor Tabs), the panels, the page
     Menu { name: "View".into(), disabled: false, items: vec![
+        run("Zoom In", "Tern.ZoomIn"), run("Zoom Out", "Tern.ZoomOut"), run("Actual Size", "Tern.ZoomReset"),
+        MenuItem::separator(),
         run("Split Right", "SplitVertically"),
         run("Split Down", "SplitHorizontally"),
         run("Move Tab to Other Group", "MoveEditorToOppositeTabGroup"),

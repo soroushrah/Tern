@@ -362,8 +362,6 @@ impl Workspace {
         for p in self.saved.projects.iter_mut().filter(|p| crate::core::remote::is_remote(&p.root) && p.net.is_some()) { p.net = None; }
         self.net_sync(); // (0.9.6) the projects' networks, for the engines, databases, pages and terminals
         let Some(p) = self.project().cloned() else { return };
-        // (0.11.1) a project folder that moved: its database connections, consoles and bookmarks follow it
-        if !crate::core::remote::is_remote(&p.root) { if let Some(old) = self.db.store.moved_from(&p.root) { let (o2, r2) = (old.clone(), p.root.clone()); let _ = crate::core::db::store::update_at(&self.db.store_path, |st| st.rekey(&o2, &r2)); self.db_refresh_store(); self.toast = Some(format!("Its databases followed the project from {old}").into()); } }
         self.fs_watch(&p.root);
         self.tree.load(&p.root);
         for (d, open) in &p.expanded { if *open { self.tree.load(d); } }
@@ -987,7 +985,7 @@ impl Render for Workspace {
         if self.reload_pending { self.reload_pending = false; self.editors.reload_clean(window, cx);
             // files of another Mac: asked for again (shown when they come, unless edited here)
             for p in self.editors.docs.keys().filter(|p| crate::core::remote::is_remote(p)).cloned().collect::<Vec<_>>() { if !self.editors.is_dirty(&p, cx) { crate::core::remote::read_async(&p); } } }
-        crate::ui::chat::rows::DARK.with(|d| d.set(self.saved.settings.theme != "light")); crate::ui::chat::rows::md_new_frame();
+        crate::ui::chat::rows::DARK.with(|d| d.set(!self.light())); crate::ui::chat::rows::md_new_frame();
         if self.saved.layout.claude_open != self.show_claude { self.saved.layout.claude_open = self.show_claude; self.persist(); }
         if self.retheme { self.retheme = false; crate::ui::kit::set_zoom(self.saved.settings.ui_zoom); crate::ui::ctheme::apply(&self.theme(), cx); for u in self.panes_ui.values_mut() { u.ui_ver += 1; } }
         if let Some(f) = self.focus_later.take() { f.update(cx, |s, cx| s.focus(window, cx)); }

@@ -10176,7 +10176,7 @@ fn databases_are_imported_and_follow_a_moved_folder(cx: &mut TestAppContext) {
     let mut s2 = crate::core::db::store::DbStore::default(); s2.put(Some("/gone/old/proj-x"), c.clone());
     assert_eq!(s2.moved_from("/new/place/proj-x").as_deref(), Some("/gone/old/proj-x"));
     s2.rekey("/gone/old/proj-x", "/new/place/proj-x");
-    assert_eq!(s2.conns("/new/place/proj-x").len(), 1, "its connections follow it");
+    assert_eq!(s2.conns("/new/place/proj-x").len(), 1, "its connections follow it (when the person says Bring them here)");
 }
 
 /// (0.11.1) A table's cell can be set to NULL from its right-click menu (as DBeaver, DataGrip and TablePlus): an edit
@@ -10219,6 +10219,10 @@ fn docker_contexts_are_places(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, _| { w.docker.contexts = vec![("prod".into(), "ssh://deploy@prod.example".into())]; }));
     let places = cx.read(|cx| ws.read(cx).dk_places());
     assert!(places.iter().any(|(id, name, sub)| id == "ctx:prod" && name == "prod" && sub == "context · ssh://deploy@prod.example"), "{places:?}");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.center = crate::ui::shell::Center::Docker; cx.notify(); }));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    let i = places.iter().position(|p| p.0 == "ctx:prod").unwrap();
+    assert!(!drawn(&format!("dkp-edit-{i}")), "a Docker context is not edited here (docker context does it)");
 }
 
 /// (0.11.1) Settings has a search box (as System Settings): typing lists the options found, from every section; a tap
@@ -10242,6 +10246,10 @@ fn settings_search_finds_an_option_in_any_section(cx: &mut TestAppContext) {
     assert!(found, "what was found is listed");
     assert_eq!(tab, "general", "the tap opens its section");
     assert!(cleared, "and the search is cleared");
+    // a search left typed: Settings opens on what is asked for next time
+    cx.update_window(h, |_, window, cx| inp.update(cx, |s, cx| s.set_value("font", window, cx))).unwrap();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.overlay = None; w.open_overlay("settings", window, cx); })).unwrap();
+    assert!(inp.read_with(cx, |s, _| s.value().is_empty()), "opened again: no search left from before");
     // Find Action
     cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; cx.notify(); }));
     let rows = cx.read(|cx| ws.read(cx).action_rows_pub("auto-save"));
