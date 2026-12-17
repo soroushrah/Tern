@@ -216,20 +216,6 @@ impl Workspace {
         }
         // Claude's database tools ask this Tern (a local socket)
         if std::env::var("TERN_NO_ENGINE").is_err() { crate::core::db::mcp::listen(); crate::core::automation::listen_hooks(crate::core::automation::HOOK_PORT); }
-        // sounds for git moments: pushes and new tags in the open projects, whoever made them (nothing is read while no sound is chosen)
-        let watches = std::sync::Arc::new(std::sync::Mutex::new(crate::core::gitsound::Watches::default()));
-        cx.spawn(async move |w, cx| {
-            loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(1000)).await;
-                let Ok((roots, sounds)) = w.read_with(cx, |w, _| (w.saved.projects.iter().map(|p| p.root.clone()).collect::<Vec<_>>(), w.saved.settings.sounds.clone())) else { break };
-                // only the checks whose sound is on (merge requests are heard from Claude's commands, not here)
-                let (push, tag) = (!sounds.push.is_empty(), !sounds.tag.is_empty());
-                if !push && !tag { watches.lock().unwrap().poll(&[], false, false); continue }
-                let ws = watches.clone();
-                let evs = cx.background_executor().spawn(async move { ws.lock().unwrap().poll(&roots, push, tag) }).await;
-                for e in evs { crate::core::gitsound::play(e, sounds.get(e)); }
-            }
-        }).detach();
         // developer aid: TERN_OPEN_SCREEN=usage opens that chat screen in the active session (screenshots, checks)
         if let Ok(sc) = std::env::var("TERN_OPEN_SCREEN") {
             cx.spawn_in(window, async move |w, cx| {
@@ -834,13 +820,6 @@ impl Workspace {
             if let Ok(Ok(Some(paths))) = rx.await { if let Some(p) = paths.first() { let root = p.to_string_lossy().to_string(); let _ = w.update(cx, |w, cx| { add_project(&mut w.saved, &root); w.refresh_project(); w.persist(); cx.notify(); }); } }
         }).detach();
     }
-    /// Settings → Sounds → Choose…: a sound file for a git moment, kept as a copy.
-    pub fn pick_sound(&mut self, ev: crate::core::gitsound::GitEv, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose".into()) });
-        cx.spawn(async move |w, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await { if let Some(p) = paths.first().cloned() { let _ = w.update(cx, |w, cx| set_sound(w, ev, &p, cx)); } }
-        }).detach();
-    }
     pub fn close_project_pub(&mut self, id: &str) { self.close_project(id) }
     fn close_project(&mut self, id: &str) {
         // the last project of a remote Mac: its connection ends too
@@ -1141,11 +1120,3 @@ impl Render for Workspace {
 
 #[allow(dead_code)] fn _unused(_: MouseButton, _: &App) {}
 
-/// Keep a chosen sound and play it once, so you hear what you picked.
-pub fn set_sound(w: &mut Workspace, ev: crate::core::gitsound::GitEv, p: &std::path::Path, cx: &mut Context<Workspace>) {
-    match crate::core::gitsound::keep(ev, p) {
-        Ok(f) => { crate::core::gitsound::play_now(&f); w.saved.settings.sounds.set(ev, f); w.persist(); }
-        Err(e) => w.flash(&e, cx),
-    }
-    cx.notify();
-}

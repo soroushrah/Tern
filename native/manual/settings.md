@@ -1,11 +1,11 @@
 # Settings
 
-Settings is a popup with its sections on the left, in groups (0.10.0): General, Claude, Editor, Snippets, Shortcuts, Languages, Files, Sounds; MACHINES: My machines, Network, Sharing; TOOLS: Installed tools, Runtimes; then Updates. A project's own choices (where it runs, its Claude account, network, databases) are in its Project Settings (right-click its tab → Project Settings…, the account chip, Project → Project Settings…, ⌘;); Settings holds the defaults. Every option applies at once (text fields save on Enter or when leaving the field) and is kept in Tern's state file. This topic lists every option with its exact label, choices, default and effect.
+Settings is a popup with its sections on the left, in groups (0.10.0): General, Claude, Editor, Snippets, Shortcuts, Languages, Files (0.11.0: Sounds removed); MACHINES: My machines, Network, Sharing; TOOLS: Installed tools, Runtimes; then Updates. A project's own choices (where it runs, its Claude account, network, databases) are in its Project Settings (right-click its tab → Project Settings…, the account chip, Project → Project Settings…, ⌘;); Settings holds the defaults. Every option applies at once (text fields save on Enter or when leaving the field) and is kept in Tern's state file. This topic lists every option with its exact label, choices, default and effect.
 
 ## Opening Settings
 
 - The gear at the bottom of the rail, "Settings" (default ⌘,), Tern menu → "Settings…", clicking the status-bar language item (when its server is not missing), or Find Action.
-- Claude opens it with tern_open `{"view": "settings"}` or a section directly: `settings:general`, `settings:editor`, `settings:files`, `settings:runtimes`, `settings:claude`, `settings:remote`, `settings:sounds`, `settings:lsp`, `settings:keymap` (Shortcuts), `settings:updates`; or tern_action ShowSettings. Claude cannot change settings itself; it tells the user which option to change (or the user asks Claude to open the right section).
+- Claude opens it with tern_open `{"view": "settings"}` or a section directly: `settings:general`, `settings:editor`, `settings:files`, `settings:runtimes`, `settings:claude`, `settings:remote`, `settings:lsp`, `settings:keymap` (Shortcuts), `settings:updates`; or tern_action ShowSettings. Claude cannot change settings itself; it tells the user which option to change (or the user asks Claude to open the right section).
 - Esc or a click outside closes it.
 
 ## General
@@ -81,13 +81,6 @@ Lets other machines open this device's folders (topic remote). Only the first Te
 - "Password": a box ("New password") with "Set" / "Change" and, when set, "Remove". At least 6 characters ("Use at least 6 characters"). Set: "The ID and the password let a device in." (5 wrong tries turn it off for 15 minutes, longer each time). None: "None: you are asked each time." (Allow / Deny). Toasts "Password set" / "No password: you are asked about each new device".
 - "Reach other networks": On / Off (default On). "Through n0's free relay; it never sees content." n0's free service finds the other machine by its ID and passes the encrypted connection along until the two connect directly. Off: only machines on this network can be reached, and Tern never contacts n0. A change applies when Tern restarts ("Applies when Tern restarts.").
 - "Allowed": each device or machine let in before, with "ID <short id>" and " · connected now" when connected, and "Remove" ("Removed: it must be let in again"). "None yet" when empty.
-
-## Sounds
-
-Git sounds (topic git). Each row shows the chosen sound's name or "None", "▶" to play it, "✕" to remove it, and "Choose…" to pick a file (mp3, m4a, wav, aiff, aif, aac, caf):
-- "Push": "When a push is sent" (by Claude, Tern's terminal or any other app).
-- "New tag": "when a tag is made here (tags that come with a fetch or pull stay silent)".
-- "Pull request" (0.10.0: was "Merge request"): when Claude opens a pull or merge request (gh pr create, glab mr create).
 
 ## Languages
 

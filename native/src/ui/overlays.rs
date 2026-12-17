@@ -16,10 +16,10 @@ thread_local! {
 }
 /// A popup's height limit: its own size, but never taller than the window allows.
 /// Settings' categories (left), in order.
-pub const SETTINGS_TABS: [(&str, &str); 14] = [("general", "General"), ("claude", "Claude"), ("editor", "Editor"), ("snippets", "Snippets"), ("keymap", "Shortcuts"), ("lsp", "Languages"), ("files", "Files"), ("sounds", "Sounds"),
+pub const SETTINGS_TABS: [(&str, &str); 13] = [("general", "General"), ("claude", "Claude"), ("editor", "Editor"), ("snippets", "Snippets"), ("keymap", "Shortcuts"), ("lsp", "Languages"), ("files", "Files"),
     ("machines", "My machines"), ("network", "Network"), ("remote", "Sharing"), ("tools", "Installed tools"), ("runtimes", "Runtimes"), ("updates", "Updates")];
 /// (0.10.0) The sidebar's groups (a newcomer found one flat list of 13): a heading, then its categories.
-pub const SETTINGS_GROUPS: [(&str, &[&str]); 4] = [("", &["general", "claude", "editor", "snippets", "keymap", "lsp", "files", "sounds"]),
+pub const SETTINGS_GROUPS: [(&str, &[&str]); 4] = [("", &["general", "claude", "editor", "snippets", "keymap", "lsp", "files"]),
     ("Machines", &["machines", "network", "remote"]), ("Tools", &["tools", "runtimes"]), ("", &["updates"])];
 pub(crate) fn ov_max(h: f32) -> gpui_kit::Pixels { px(h).min(OV_MAX.with(|m| m.get())) }
 
@@ -181,7 +181,6 @@ impl Workspace {
         inp
     }
     fn settings_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        use crate::core::gitsound::GitEv;
         let st = self.saved.settings.clone();
         let sec = self.overlay.as_ref().map(|o| o.tab.clone()).filter(|t| SETTINGS_TABS.iter().any(|x| x.0 == t)).unwrap_or("general".into());
         let jdk = self.setting_input("jdk", "auto-detected", st.java_home.clone(), |w, v| w.saved.settings.java_home = v, window, cx);
@@ -281,15 +280,6 @@ impl Workspace {
                 .when(sec == "general", |d| d.child(row("Run tasks in the background", "Tasks and automations go on when Tern is closed", seg!("engine", [(false, "On"), (true, "Off")], st.engine_off, |w: &mut Workspace, v: bool| { w.saved.settings.engine_off = v; w.engine_switched(); }).into_any_element())))
                 .when(sec == "remote", |d| d.children(self.remote_settings(t, false, window, cx)))
                 .when(sec == "machines", |d| d.children(self.remote_settings(t, true, window, cx)))
-                .when(sec == "sounds", |d| d.children([(GitEv::Push, "Push", "When a push is sent"), (GitEv::Tag, "New tag", "When a tag is made here"), (GitEv::Mr, "Pull request", "When Claude opens a pull or merge request")].into_iter().map(|(ev, label, hint)| {
-                    let file = st.sounds.get(ev).to_string(); let k = ev.key(); let f2 = file.clone();
-                    let btn = |id: String, txt: &str| div().id(SharedString::from(id.clone())).cursor_pointer().relative().child(probe(id)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(txt.to_string());
-                    row(label, hint, div().flex().items_center().gap(px(6.))
-                        .child(div().relative().child(probe(format!("snd-name-{k}"))).max_w(px(180.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).text_color(if file.is_empty() { t.fa } else { t.mu }).child(if file.is_empty() { "None".to_string() } else { crate::core::gitsound::label(ev, &file) }))
-                        .when(!file.is_empty(), |d| d.child(btn(format!("snd-play-{k}"), "▶").on_click(move |_, _, _| crate::core::gitsound::play_now(&f2)))
-                            .child(btn(format!("snd-off-{k}"), "✕").on_click(cx.listener(move |w, _, _, cx| { crate::core::gitsound::forget(ev); w.saved.settings.sounds.set(ev, String::new()); w.persist(); cx.notify(); }))))
-                        .child(btn(format!("snd-pick-{k}"), "Choose…").on_click(cx.listener(move |w, _, _, cx| w.pick_sound(ev, cx)))).into_any_element())
-                })))
                 .when(sec == "lsp", |d| d.child(div().pb(px(6.)).text_size(px(12.5)).text_color(t.fa).child(if remote_root { "Code help per language, on the project's machine. Installed on first use." } else { "Code help per language (completion, go to definition, errors). Installed on first use." })))
                 .children(helpers)
                 .when(sec == "keymap", |d| d.child(self.shortcuts_view(t, window, cx)))

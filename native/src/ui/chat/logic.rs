@@ -943,19 +943,11 @@ impl Workspace {
             Ev::Perm { .. } if db_auto.is_some() => {}
             Ev::Perm { tool, input, .. } if !focused => files::notify(&format!("{name} needs your answer"), &match tool.as_str() { "AskUserQuestion" => input["questions"][0]["question"].as_str().unwrap_or("A question").chars().take(180).collect::<String>(), "ExitPlanMode" => "A plan to approve".to_string(), t => format!("May it use {}?", t.trim_start_matches("mcp__tern-db__").trim_start_matches("mcp__")) }),
             Ev::Result { error, interrupted, .. } => after = Some((*error, *interrupted)),
-            // Claude Code's own word that a push went out, or a pull / merge request was opened (the surest sign)
-            Ev::Vcs { kind } if kind == "push" => { crate::core::gitsound::play(crate::core::gitsound::GitEv::Push, self.saved.settings.sounds.get(crate::core::gitsound::GitEv::Push)); }
-            Ev::Published { action, .. } if action == "created" => { crate::core::gitsound::play(crate::core::gitsound::GitEv::Mr, self.saved.settings.sounds.get(crate::core::gitsound::GitEv::Mr)); }
-            // a push or merge request Claude made: its sound (a tag pushed alone and a merge request show only here)
             // Claude's database tools: db_show opens what it showed; after db_execute, what waits for Commit is asked
             Ev::Results { items, .. } if self.sess(id).is_some_and(|s| items.iter().any(|(tid, _, _)| session::tool_named(&s.convo.msgs, tid).is_some_and(|(n, _)| n.starts_with("mcp__tern-db__")))) => {
                 let todo: Vec<(String, serde_json::Value)> = items.iter().filter(|(_, _, err)| !*err).filter_map(|(tid, _, _)| self.sess(id).and_then(|s| session::tool_named(&s.convo.msgs, tid))).filter(|(n, _)| n == "mcp__tern-db__db_show" || n == "mcp__tern-db__db_execute").collect();
                 for (n, input) in todo { self.db_after_claude(&n, &input, _window, cx); }
             }
-            Ev::Results { items, .. } if self.saved.settings.sounds.any() => if let Some(s) = self.sess(id) {
-                for (tid, out, err) in items { if *err { continue }
-                    for e in session::bash_cmd(&s.convo.msgs, tid).map(|c| crate::core::gitsound::from_command(&c, out)).unwrap_or_default() { crate::core::gitsound::play(e, self.saved.settings.sounds.get(e)); } }
-            },
             _ => {}
         }
         if let Some(s) = self.sess_mut(id) { session::reduce(&mut s.convo, ev, claude::now_ms()); }

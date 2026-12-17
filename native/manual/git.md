@@ -1,6 +1,6 @@
 # Git, review and commit
 
-Tern shows the project's git state everywhere (branch, changed-file count, colored names in the tree), shows change bars in the editor's gutter as you type (with Revert and Stage for one change), annotates a file with git blame, keeps a Local History of every file (with or without git), has a Review view of every change as a diff where the user can revert selected lines, reject or stage a file, edit beside the diff and commit all, and can play sounds when a push, a new tag or a pull / merge request happens. There is no branch switcher, pull / push button or commit-history view in Tern: those are done in a terminal tab or by asking Claude.
+Tern shows the project's git state everywhere (branch, changed-file count, colored names in the tree), shows change bars in the editor's gutter as you type (with Revert and Stage for one change), annotates a file with git blame, keeps a Local History of every file (with or without git), has a Review view of every change as a diff where the user can revert selected lines, reject or stage a file, edit beside the diff and commit all. There is no branch switcher, pull / push button or commit-history view in Tern: those are done in a terminal tab or by asking Claude.
 
 ## Where git state shows
 
@@ -70,19 +70,7 @@ As in JetBrains, Tern keeps versions of every file of a project, git or not, on 
 
 "New Claude Session in a Git Worktree" (default ⌘⌥W) starts a Claude session in its own git worktree and branch. Its Review shows "Discard" (red: removes the worktree and its branch and closes the session; toast "Worktree discarded") and "Merge" ("Merged" when done) instead of the file actions. Details: topic claude.
 
-## Git sounds
-
-Settings → Sounds has three rows, each with the chosen sound's name or "None", "▶" (play), "✕" (remove) and "Choose…":
-- "Push": "When a push is sent" (by Claude, Tern's terminal or any other app).
-- "New tag": "when a tag is made here (tags that come with a fetch or pull stay silent)".
-- "Merge request": "when Claude opens a pull or merge request (gh pr create, glab mr create)".
-
-Details:
-- "Choose…" accepts mp3, m4a, wav, aiff, aif, aac or caf; Tern keeps its own copy in `~/.tern/native/sounds/` and plays it once.
-- Pushes and tags are noticed by watching the open local projects' repositories (and git repositories nested up to 5 folders deep, skipping node_modules, vendor, target, dist, build, .git, .next, Pods, .gradle) once a second: a push shows up in the remote-branch logs, a tag as a new tag file. Tags arriving with a fetch or pull, and tags packed by git, stay silent.
-- Claude's own successful Bash commands also count: `git push` (not when it says "Everything up-to-date"), `git tag <name>` (not listing, deleting or verifying), `gh pr create`, `glab mr create`, and a push with `-o merge_request.create`. Claude Code's own "pushed" and "pull request created" events play the Push and Merge request sounds too.
-- Each sound plays at most once per 5 seconds. Nothing is watched while no push / tag sound is set, and turning one on does not play for past events.
-- Repositories of projects on another Mac are not watched, but Claude's commands in their sessions still play sounds here (they are read from the chat).
+(0.11.0: the git sounds and Settings → Sounds were removed; the chat still says when Claude opens a pull request.)
 
 ## What Claude can do
 

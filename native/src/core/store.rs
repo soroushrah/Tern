@@ -159,8 +159,6 @@ pub struct Settings {
     /// database connections shown in every project
     /// Macs connected to before (Connect to a Mac lists them)
     #[serde(rename = "remoteMacs", default)] pub remote_macs: Vec<RemoteMac>,
-    /// Sounds for git moments (copies in ~/.tern/native/sounds; empty = silent)
-    #[serde(default)] pub sounds: Sounds,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub last_ms: u64,
@@ -185,13 +183,6 @@ pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub l
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub keep_key: bool }
 fn is_zero(n: &u32) -> bool { *n == 0 }
 fn is_zero64(n: &u64) -> bool { *n == 0 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct Sounds { #[serde(default)] pub push: String, #[serde(default)] pub tag: String, #[serde(default)] pub mr: String }
-impl Sounds {
-    pub fn get(&self, ev: super::gitsound::GitEv) -> &str { match ev { super::gitsound::GitEv::Push => &self.push, super::gitsound::GitEv::Tag => &self.tag, super::gitsound::GitEv::Mr => &self.mr } }
-    pub fn set(&mut self, ev: super::gitsound::GitEv, v: String) { match ev { super::gitsound::GitEv::Push => self.push = v, super::gitsound::GitEv::Tag => self.tag = v, super::gitsound::GitEv::Mr => self.mr = v } }
-    pub fn any(&self) -> bool { !(self.push.is_empty() && self.tag.is_empty() && self.mr.is_empty()) }
-}
 fn off() -> String { "off".into() }
 fn yes() -> bool { true } fn zoom11() -> f32 { 1.1 } fn auto() -> String { "auto".into() } fn warm() -> u64 { 5 } fn chat14() -> f32 { 14.0 } fn sans() -> String { "sans".into() }
 impl Default for Settings {
@@ -328,6 +319,17 @@ impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active
 
 #[cfg(test)]
 mod state_file_tests {
+    /// (0.11.0) The git sounds are gone: a saved state from before still opens, its other settings kept, and the old
+    /// "sounds" part is dropped on the next save.
+    #[test]
+    fn a_state_with_the_old_sounds_still_opens() {
+        let mut v = serde_json::to_value(super::Saved::default()).unwrap();
+        v["settings"]["sounds"] = serde_json::json!({"push": "/x/bomb.mp3", "tag": "", "mr": ""});
+        v["settings"]["theme"] = serde_json::json!("light");
+        let s: super::Saved = serde_json::from_value(v).expect("an old state opens");
+        assert_eq!(s.settings.theme, "light");
+        assert!(serde_json::to_value(&s).unwrap()["settings"].get("sounds").is_none());
+    }
     /// (0.10.0) tern_run of a worktree session runs in its own worktree (it ran in the main checkout and tested code it
     /// never changed); a session in the project runs in the project's folder.
     #[test]

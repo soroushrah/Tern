@@ -189,9 +189,7 @@ Claude Code's own Artifact tools (the claude-artifacts server: publish pages and
 - `/remote-control` (`/rc`): lets the Claude app on a phone or the web continue this session; "Turn on for this session" / "Turn off". Its on/off state is not remembered by Tern.
 - `/btw` (`/side`, "Side question"): ask about the conversation without adding to it or interrupting Claude.
 
-## Sounds
-
-Tern's git sounds (Settings → Sounds: push, tag, merge request) also play when Claude pushes or opens a pull or merge request, from Claude Code's own events and from the Bash commands Claude runs. There is no sound for a finished turn; that is a macOS notification when Tern is in the background.
+There is no sound for a finished turn; that is a macOS notification when Tern is in the background. When Claude opens a pull or merge request, the chat shows "Claude opened pull request #7" with its link. (0.11.0: Tern's git sounds were removed.)
 
 ## Remote projects
 
