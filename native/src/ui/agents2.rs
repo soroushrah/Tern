@@ -514,8 +514,8 @@ impl Workspace {
         }
         if !files.is_empty() && !approved {
             let (m, id) = (machine.to_string(), a.id.clone());
-            col = col.child(div().flex().items_center().gap(px(8.)).pt(px(4.))
-                .child(div().flex_1().text_size(px(12.5)).text_color(t.amber).child("Its programs run only after you approve them (read them above)."))
+            col = col.child(div().flex().flex_wrap().items_center().gap(px(8.)).pt(px(4.))
+                .child(div().flex_1().min_w(px(160.)).text_size(px(12.5)).text_color(t.amber).child("Its programs run only after you approve them (read them above)."))
                 .child(primary(t).id("ag2-approve").relative().child(probe("ag2-approve")).flex().items_center().child("Approve").on_click(cx.listener(move |w, _, _, cx| { w.agents.folder = None; w.agents2_call(&m, "auto2_folder", json!({ "op": "approve", "id": id, "by_person": true }), "Approved: its programs run as they are now", cx); }))));
         }
         if !last.is_empty() {

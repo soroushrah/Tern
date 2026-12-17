@@ -6678,10 +6678,6 @@ fn an_automations_folder_waits_for_the_persons_approve(cx: &mut TestAppContext) 
     for _ in 0..3 { frame(cx, h); }
     let shown = drawn("ag2-folder") && drawn("ag2-file-0") && drawn("ag2-approve");
     let before = crate::core::remote::serverauto2::approved_now(&inner, &crate::core::remote::serverauto2::get(&inner, &a.id).unwrap());
-    // (the page is long: scrolled until Approve is in the window)
-    let win = cx.update_window(h, |_, window, _| window.viewport_size()).unwrap();
-    for _ in 0..60 { crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); let Some(b) = probe_at("ag2-approve") else { break }; if b.origin.y + b.size.height < win.height - px(20.) { break } wheel(cx, h, point(b.origin.x, win.height / 2.), -120.); }
-    eprintln!("approve at {:?} window {:?}", probe_at("ag2-approve"), win);
     click(cx, h, "ag2-approve");
     wait_for(cx, h, "approved there", |_| crate::core::remote::serverauto2::approved_now(&inner, &crate::core::remote::serverauto2::get(&inner, &a.id).unwrap()));
     assert!(shown, "its folder, its file and Approve");
