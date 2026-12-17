@@ -10130,6 +10130,22 @@ fn a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used(cx: &mu
     crate::core::accounts::set_all([]);
 }
 
+/// (0.11.1) A table's cell can be set to NULL from its right-click menu (as DBeaver, DataGrip and TablePlus): an edit
+/// that waits for Submit, written as NULL.
+#[gpui_kit::test]
+fn a_cell_can_be_set_to_null(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, db_state(json!([db_conn("c1", "local")])));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_db(cx); w.db_open_table("c1", "shop", "users", None, window, cx); })).unwrap();
+    let tab = cx.read(|cx| ws.read(cx).db.tabs.iter().find(|t| matches!(t.kind, crate::ui::db::TabKind::Table { .. })).map(|t| t.id.clone())).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.db.menu = Some((tab.clone(), 0, 1, gpui_kit::point(px(300.), px(300.)))); cx.notify(); }));
+    frame(cx, h);
+    assert!(drawn("dbm-null"), "Set to NULL in a table's cell menu");
+    click(cx, h, "dbm-null");
+    let e = cx.read(|cx| ws.read(cx).db.tabs.iter().find(|t| t.id == tab).map(|t| t.edits.get(&(0, 1)).cloned())).unwrap();
+    assert_eq!(e, Some(None), "an edit to NULL waits for Submit");
+}
+
 /// (0.11.1) Theme "System" follows the device's light or dark; Zoom In / Out / Actual Size step the whole window's
 /// size (VS Code's and Zed's presets: ⌘= ⌘- ⌘0; Tern's own keys keep ⌘= ⌘- for folding).
 #[gpui_kit::test]

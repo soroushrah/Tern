@@ -523,6 +523,8 @@ impl Workspace {
             let (t1, t2, t3, t4) = (tab.clone(), tab.clone(), tab.clone(), tab.clone());
             v.push(popup_at(gpui_kit::point((at.x - px(12.)).max(px(8.)), at.y + px(14.)), pop(at).w(px(220.))
                 .child(it("dbm-cell", "Copy value").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t1, "cell", r, c, cx))))
+                // (0.11.1) a table's cell set to NULL (as DBeaver, DataGrip and TablePlus have it): an edit waiting for Submit
+                .when(self.db.tabs.iter().any(|x| x.id == tab && matches!(x.kind, TabKind::Table { .. })), |d| { let t5 = tab.clone(); d.child(it("dbm-null", "Set to NULL").on_click(cx.listener(move |w, _, _, cx| { if let Some(t) = w.db.tabs.iter_mut().find(|t| t.id == t5) { t.edits.insert((r, c), None); t.editing = None; } w.db.menu = None; cx.notify(); }))) })
                 .child(it("dbm-row", "Copy row").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t2, "row", r, c, cx))))
                 .child(it("dbm-csv", "Copy all rows as CSV").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t3, "csv", r, c, cx))))
                 // (0.9.1) the downloads folder of Settings → Files (or asked where, when it says so)
