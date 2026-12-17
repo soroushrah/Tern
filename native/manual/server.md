@@ -75,8 +75,73 @@ is the Tern app started as `Tern --server`.
 - A device not paired is refused at once: "This is a Tern Server: pair this device first. On the server run
   tern-server pair and enter the pairing string it shows in Tern (Connect to a server…)." A server never asks "Allow?"
   (nobody is at its screen) and does not use a password.
-- `tern-server devices` lists the devices let in (name, ID, added, last seen); `tern-server remove <name or ID>` takes
-  one's access away and disconnects it at once.
+- `tern-server devices` lists the people and their devices let in (person, device name, ID, role, added, last seen);
+  `tern-server remove <name or ID>` takes one device's access away and disconnects it at once.
+- (0.11.0) `tern-server pair --for Ann` makes a code whose device is Ann's (the Team page's "Add a person" does the
+  same from an owner's device, and shows the pairing string to copy).
+
+## People and the team (0.11.0)
+
+A Tern Server is for one person or a small team that trusts each other: everything runs as the server's one Linux
+user, so anyone with a terminal can reach every file ("Everyone here can reach everything on this server."). People who
+must not see each other's work get a server each (one Tern Server per Linux user or container, as VS Code Remote,
+Codespaces and Coder do). Tern keeps a team safe from accidents and gives the owner a view and a few limits.
+
+- **People:** each device belongs to a person (a person with a laptop and a tablet is one person). A device paired
+  without a name is its own person (its name). Name or merge devices: the Team page, or `tern-server person <device>
+  <name>` (the device takes that person's role).
+- **Roles** (per person, all their devices): **owner** (changes the server: people, settings, its Claude login),
+  **member** (works: sessions, terminals, files), **viewer** (opens projects, reads files, watches sessions; no
+  typing, no terminal, no saving, no Claude of their own, no network through the server: a real limit, since a viewer
+  has no terminal). The server always keeps an owner who can get in. `tern-server role <person> owner|member|viewer`.
+- **Sessions have an owner:** a session belongs to the person who started it. Others watch it: the message box is one
+  line, "<person>'s session", with **Fork** (a copy on your own account) and **Ask to join**. Typing, stopping,
+  closing, renaming, changing its mode and answering its questions: its person or the server's owner. Ask to join
+  shows that person "<name> asks to type here" with **No** / **Let them type**; their session's ⋯ / right-click menu
+  has **Let others type** (and "Stop letting others type"). A session on the owner's own Claude login is never typed
+  in by a member, shared or not (one person's subscription is not shared). A not-running session of another person is
+  not started again on your account: Fork it.
+- **Old-style automations** of a project: changed, paused, run or deleted by who made them (their person) or the owner;
+  a member's "Pause all" pauses only their own automations. A save keeps it its maker's.
+- **Usage:** a member sees their own; the owner sees everyone's (with each person's company-key spending this month).
+- **Team page** (owner: Settings → My machines → the server → **Team…**; members see the people and roles only):
+  - each person with their role (owner / member / viewer), what runs ("2 running", "connected", "suspended", "access
+    ends tomorrow", "$12.40 this month (company key)"), **Suspend** / **Resume**, **Remove…**, per device "<device>:
+    access ends…" (30 days from now; tap again for never), **Activity**;
+  - **Remove…** says first what it stops ("Stops: 3 sessions, 2 automations, 1 saved key. Undo within 20 days.") and
+    asks "Their work:" **Turn off** or **Give to <person>** (their sessions and automations go on as that person's);
+    removed people are listed with "N days to undo" and **Undo**;
+  - **Add a person**: their name, then a pairing string (valid 10 minutes, one device) with Copy;
+  - **Settings**: "Spending cap per person (company key, a month)" None / $20 / $50 / $100 / $250 (at the cap a new
+    turn on the company key is refused: "Your spending on the company key this month reached the owner's cap ($50.00).
+    Use your own key, or ask the owner."; a person's own key is never capped), "Running sessions per person" No limit /
+    2 / 4 / 8 ("You have 4 sessions running (the owner's limit is 4): stop one first"), "Stop idle sessions after"
+    Never / 30 min / 1 hour / 4 hours (idle = no turn, no question and nobody watching; the conversation stays and goes
+    on at the next message), "Members may skip permissions" (No: a member's session cannot start in or switch to skip
+    permissions), "Members may update the server" (default No: only the owner updates or restarts it), "Members may
+    change machine switches" (Docker Auto, Claude's browser, members' network; default No), "Members may set an
+    automation to Everything" (default No); **Activity**.
+  - The same from the command line: `tern-server team` (shows them), `tern-server team cap 50`, `team sessions 4`,
+    `team idle 60`, `team members-skip off`, `team members-update on`, `team members-switches on`,
+    `team members-everything on` (none/never/off/0 clear a number).
+- **Suspend** (`tern-server suspend <person>`, `resume`): their devices are disconnected and not let in ("Your access
+  to this server is paused or has ended. Ask its owner."), their running sessions stop, their automations are turned
+  off; nothing is deleted, and Resume turns those automations on again.
+- **Remove** (`tern-server remove <person> [--give-to <person>]`): their devices are taken off and disconnected, their
+  running sessions stop (or go to the person given, with their automations), their automations are turned off, and
+  their saved keys, project accounts and time zone on the server are deleted; usage history stays.
+  `tern-server undo-remove <person>` (or Undo) within 20 days brings their devices back (automations turned off stay
+  off).
+- **Access ends on a date** (a contractor): per device, `tern-server ends <device> <YYYY-MM-DD|never>` or the Team page;
+  from then the device is suspended.
+- **Activity log** (`activity.jsonl` in the server's folder, only its user can read it; kept 90 days, at most 20 MB):
+  one line per event with when, the person, the device, what and to what: connected / disconnected, paired,
+  session-started (project, account, mode), session-stopped, session-shared, wrote-in (a message in another person's
+  session: never what it said), asked-to-join, terminal (its folder, never what is typed), network (an address reached
+  through the server, once an hour), team (people, roles and settings changed), update, idle-stopped, access-ended.
+  The owner reads it on the Team page (Activity, or per person) and with `tern-server activity [person]`.
+- **Older Terns:** a 0.10.x device on a 0.11.0 server keeps working; what it may no longer do (type into another
+  person's session, update the server as a member) is refused with one sentence.
 
 ## Running it (the service)
 
@@ -133,7 +198,7 @@ is the Tern app started as `Tern --server`.
 ## Claude Code on the server
 
 - Whose Claude account a session uses (0.6.5), in this order: the person's own Claude API key (Tern → Settings →
-  Settings → My machines → "Claude account on each": the key chosen for this server, or their default; kept in their Mac's Keychain,
+  Settings → Claude → "Who uses which account" (0.11.0; before: My machines): the key chosen for this server, or their default; kept in their Mac's Keychain,
   sent to the server with its name when they connect and
   held there in memory only), else the company key (`tern-server key set`, asked for with hidden input, kept in the
   server's private secrets file), else the server's own Claude login. The server's own login is only for its owners:

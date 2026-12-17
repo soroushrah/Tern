@@ -30,7 +30,7 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 - New session ("+", ⌘⌥N, `/clear`, `/new`): titled "Session N"; mode, model, effort and engine come from Settings → Claude. It takes a free pane or replaces the active one. `/clear` does not wipe anything: the old session stays as a tab (its `[name]` argument is ignored).
 - Switch: click a tab (it goes into the active pane and its unread dot clears), or click inside a pane.
 - Tabs: status dot, ⎇ for worktree sessions, title, clay "•" when a turn finished while the session was not visible, × (on the active tab; on an inactive one when the mouse is over it: tap a tab to select it, then ×), a bottom border in the session's color. A tab shown in a pane but not active has a faint clay underline. Drag a tab onto another to reorder.
-- Right-click a tab: "Rename…", "Fork conversation", "Close", "Close other sessions" (when there is more than one).
+- Right-click a tab: "Rename…", "Fork conversation", (0.11.0, your own session on a Tern Server) "Let others type" / "Stop letting others type", "Close", "Close other sessions" (when there is more than one).
 - Rename: double-click the tab, "Rename…", or `/rename <name>` (`/rename` alone opens "Rename session"). Enter or clicking away saves, Esc cancels; 40 characters at most. A new session is auto-titled from the first 32 characters of its first message (worktree sessions keep their branch name).
 - Color: `/color` alone cycles six colors; `/color <name>` sets red, orange, yellow, green, blue, purple (or violet), pink, cyan (or teal) or gray (or grey); `/color #hex` sets any color.
 - Close: ends that Claude process. Chat sessions are otherwise never ended for being idle (a background shell or agent would die with them). Settings → Claude "Keep Claude warm" (2 / 5 / 10 / 30 minutes) only times out Tern's small helper Claude processes (titles, prompt improving).
@@ -193,7 +193,7 @@ There is no sound for a finished turn; that is a macOS notification when Tern is
 
 ## Remote projects
 
-For a project on another Mac, Claude runs on that Mac (its `claude`, Stream engine), in that folder, and keeps running when this Mac disconnects; reconnecting fetches what was missed. History, rewind, checkpoints, `!` commands, the @ file list (ranked there: only the top rows come) and the project's / commands come from that Mac (the / commands load a moment later). Database and Docker tools are served by the Tern installed there, with the connections kept there. Tern's window tools (tern_view, tern_open…) still answer from this Mac's window, with that Mac's paths. Worktree sessions are not available. See topic "remote".
+For a project on another Mac, Claude runs on that Mac (its `claude`, Stream engine), in that folder, and keeps running when this Mac disconnects; reconnecting fetches what was missed. History, rewind, checkpoints, `!` commands, the @ file list (ranked there: only the top rows come) and the project's / commands come from that Mac (the / commands load a moment later). Database and Docker tools are served by the Tern installed there, with the connections kept there. Tern's window tools (tern_view, tern_open…) still answer from this Mac's window, with that Mac's paths. Worktree sessions are not available. See topic "remote". (0.11.0) On a Tern Server shared by a team, another person's session is watched: its message box is one line, "<person>'s session", with Fork and Ask to join; your own session's menu has "Let others type" (topic server, "People and the team").
 
 ## Tern's tools for Claude
 
