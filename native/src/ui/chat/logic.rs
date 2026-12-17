@@ -642,8 +642,11 @@ impl Workspace {
     /// each (cancel_async_message) and says whether it could; one it already took in stays and you are told.
     /// `which`: one message (by its id) or all; `to_box`: put the text back in the message box to edit.
     pub fn take_back(&mut self, sid: &str, which: Option<String>, to_box: bool, cx: &mut Context<Self>) {
-        let ids: Vec<String> = self.sess(sid).map(|s| s.convo.queued.iter().filter(|q| which.as_ref().is_none_or(|w| *w == q.uuid)).map(|q| q.uuid.clone()).collect()).unwrap_or_default();
-        for uuid in ids {
+        // (0.11.1) each message as it is now: Claude Code's own word that it was withdrawn can take it out of the queue
+        // before the answer arrives, and its text must still come back to the box
+        let ids: Vec<(String, crate::core::session::Queued)> = self.sess(sid).map(|s| s.convo.queued.iter().filter(|q| which.as_ref().is_none_or(|w| *w == q.uuid)).map(|q| (q.uuid.clone(), q.clone())).collect()).unwrap_or_default();
+        for (uuid, q) in ids {
+            self.taking_back.insert(uuid.clone(), q);
             let rx = self.ctl(sid, "cancel_async_message", json!({ "message_uuid": uuid }));
             let sid = sid.to_string();
             cx.spawn(async move |w, cx| {
@@ -654,8 +657,9 @@ impl Workspace {
     }
     /// Claude Code answered a take-back: withdrawn (out of the queue, back in the box if asked) or already taken in.
     pub fn taken_back(&mut self, sid: &str, uuid: &str, withdrawn: bool, to_box: bool, cx: &mut Context<Self>) {
-        if !withdrawn { if self.sess(sid).is_some_and(|s| s.convo.queued.iter().any(|q| q.uuid == uuid)) { self.flash("Claude has already read that message", cx); } return }
-        let Some(q) = self.sess_mut(sid).and_then(|s| { let i = s.convo.queued.iter().position(|q| q.uuid == uuid)?; Some(s.convo.queued.remove(i)) }) else { return };
+        if !withdrawn { self.taking_back.remove(uuid); if self.sess(sid).is_some_and(|s| s.convo.queued.iter().any(|q| q.uuid == uuid)) { self.flash("Claude has already read that message", cx); } return }
+        let kept = self.taking_back.remove(uuid);
+        let Some(q) = self.sess_mut(sid).and_then(|s| { let i = s.convo.queued.iter().position(|q| q.uuid == uuid)?; Some(s.convo.queued.remove(i)) }).or(kept) else { return };
         if to_box {
             let cur = self.draft(sid);
             let text = if cur.trim().is_empty() { q.text } else { format!("{}\n{}", cur.trim_end(), q.text) };

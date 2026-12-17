@@ -1572,6 +1572,10 @@ fn a_message_sent_while_claude_works_is_queued_and_can_be_taken_back(cx: &mut Te
     assert!(matches!(last, Some(crate::core::claude::Msg::User { text, .. }) if text == "second thought"), "in the conversation where Claude took it in");
     // Claude Code says it had already read one: it stays, and you are told
     cx.update(|cx| ws.update(cx, |w, cx| { w.sess_mut("s").unwrap().convo.queued.push(crate::core::session::Queued { text: "late".into(), images: vec![], uuid: "u3".into() }); w.taken_back("s", "u3", false, true, cx); }));
+    // (0.11.1) Claude Code's word that it was withdrawn took it out of the queue before the answer came: its text still
+    // comes back to the box (it was lost before)
+    cx.update(|cx| ws.update(cx, |w, cx| { w.set_draft("s", String::new(), cx); w.sess_mut("s").unwrap().convo.queued.push(crate::core::session::Queued { text: "edit me".into(), images: vec![], uuid: "u4".into() }); w.take_back("s", Some("u4".into()), true, cx); w.sess_mut("s").unwrap().convo.queued.retain(|q| q.uuid != "u4"); w.taken_back("s", "u4", true, true, cx); }));
+    assert_eq!(cx.read(|cx| ws.read(cx).draft("s")), "edit me", "back in the box even when the queue no longer had it");
     assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.queued.len()), 1, "kept: Claude has it");
 }
 
