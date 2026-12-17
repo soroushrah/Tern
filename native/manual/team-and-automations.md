@@ -19,7 +19,10 @@ again and again:
 3. Check which app connectors you have (your own tool list: names like `mcp__claude_ai_ClickUp__…`,
    `mcp__claude_ai_Slack__…`). If the app needed has no connector, say so and how to add one (claude.ai → Settings →
    Connectors, or `claude mcp add`), and offer what works without it (a webhook, a schedule).
-4. Say the plan in plain words, short (When → steps), and build it when the user agrees: `tern_automation` op save
+4. (0.11.0) Build new automations with `tern_automate` (section "Automations without walls"): any interval, checks and
+   monitors (programs in the automation's own folder), Claude Code's own modes. `tern_automation` (the older flows of
+   steps) is for changing those, and for what only they do yet: starting when files change or when a session finishes.
+   Say the plan in plain words, short (When → steps), and build it when the user agrees: `tern_automation` op save
    (with `enabled: true` when they said to turn it on; a new automation needs a name no other automation has;
    changing one: its `id` and only the fields to change — the rest, its On/Off too, stays as it is; `trigger` and
    `steps` are each replaced whole, and `describe` is updated when what it does changes), `tern_new_session` for workers, `tern_session_update` for roles and
@@ -180,6 +183,52 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
 - Show Agents: ⌘3 (again: back to the editor); Agents Inbox: ⌥⌘I. The rail's Agents button shows a badge (Inbox
   items not yet approved, sent back or dismissed, opened or not): amber with how many things need the user (a session waiting for an answer,
   an automation's "Ask me" step), else clay with how many Inbox items are new.
+
+## Automations without walls (0.11.0)
+
+An automation can do whatever Claude Code can do: Tern adds general building blocks, never anything made for one app.
+Claude works out each app by itself, as it does in the CLI. Built with `tern_automate` on the project's machine (a Tern
+Server, another machine, or this device's engine), so it works with no device connected.
+
+- **When** (`when.kind`):
+  - **check**: a program of the automation's folder, run every so often (`every_sec`, any number of seconds, or
+    `every_min`). Each line it prints is a card (plain text, or JSON `{id, title, text, url, author}`; a card already
+    seen is not taken again). No Claude call, no cost: the cheap way to watch anything.
+  - **monitor**: a program of its folder that keeps running (a socket, a long poll, a mail connection, a file tail);
+    each line it prints is a card at once: the way to real time for any app. It is started with the automation,
+    started again when it stops (waiting 1 s, doubling, 5 minutes at most; the count starts over after 10 minutes of
+    running fine), turned off with why after 5 quick stops in 10 minutes ("Its monitor stopped 5 times in 10 minutes:
+    turned off…"), and stopped by Off, Delete and Pause all.
+  - **time** (`at` "HH:MM" and days, or `every_sec` / `every_min`), **web** (an address and its secret; needs the
+    machine reachable from outside: a device behind a home router cannot receive one, use a monitor or a check
+    there), **connector** (an MCP connector's cards), **look** (a small Claude call each time: costs; prefer a check),
+    **hand**.
+  - Seconds are allowed for everything. A Claude look or a timed run says what it costs before it is saved: "About
+    8640 times a day Claude looks; it spends at most $20.00 a day (its daily budget), then waits for the next day."
+- **Its folder** (`agents/automations/<id>/` on that machine): whatever Claude writes for it, in any language
+  (`folder_write`; programs keep their state under `data/`). Its programs run in the folder with a plain environment,
+  `TERN_PROJECT`, `TERN_AUTOMATION`, `TERN_DATA`, and only the variables it names in `vars` (values stay in Agents →
+  Variables). They run only after the person **approves** the folder (the automation's page shows "ITS FOLDER" with
+  its files, tap one to read it in the editor, and **Approve**; "Its programs run only after you approve them"); any
+  change to a file (outside data/) needs approval again ("Changed since you approved it: approve again"). Claude never
+  approves. "LAST LINES" shows what its programs printed (errors in amber).
+- **What Claude may do** (`mode`, Claude Code's own modes; the form: "Ask me", "Accept edits", "Auto", "Everything"):
+  manual (questions wait under Needs you; a run nobody watches stalls), acceptEdits, auto (Claude Code's classifier:
+  suggested for runs nobody watches), bypassPermissions (Everything: any tool and command without asking, as the CLI
+  with permissions skipped; said plainly once; on a shared Tern Server only its owner, or members when the owner
+  allows it: Team → "Members may set an automation to Everything").
+- **Its path** (each off unless chosen; form "Its path"): **Plan first**, **A second Claude reviews**, **Its own
+  worktree**, **Tern's tools** (as in a chat), **Keep ready** (one Claude started before anything comes and reused by
+  each run, so an answer takes seconds; an idle Claude costs nothing, it uses memory).
+- Budget, per-hour limit and time limit stay as settings of the automation and the machine (Agents → Connectors →
+  limits), never walls.
+- **Variables** in configs: `${NAME}`, `${NAME:-default}` (as `.mcp.json`) or `{{NAME}}`.
+- **Retired:** new connectors of kind command (a fixed list of verbs): use an MCP server, or programs in the
+  automation's folder. Ones made before keep working.
+- **Project checks as a Claude Code hook** (`tern_project_checks` with `as_hooks: true`, only when the user wants it):
+  also written as a Stop hook in the project's `.claude/settings.json`, so the CLI and VS Code run them too for
+  everyone in the repository; a failing check makes Claude go on once with what failed. `as_hooks: false` takes it out.
+- Older automations (flows of steps) keep working as they are; the setup uses the new kind for new ones.
 
 ## Automations
 
