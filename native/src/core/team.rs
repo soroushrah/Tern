@@ -173,3 +173,58 @@ mod pr_tests {
         assert_eq!(pr_ci_of(&json!({"state": "OPEN", "statusCheckRollup": [{"__typename": "StatusContext", "context": "x", "state": "PENDING"}]})).0, "running");
     }
 }
+
+/// (0.11.0) A project's checks as a Claude Code hook too (the person's choice: it also acts in the CLI and VS Code for
+/// everyone in the repository): a Stop hook in the project's `.claude/settings.json` runs them when Claude finishes; one
+/// that fails makes Claude go on once with what failed (exit 2), as Claude Code's own quality gates do. Other settings
+/// and hooks there are kept; Tern's own entry is replaced (none when the list is empty).
+pub fn write_check_hooks(root: &str, checks: &[String]) -> Result<String, String> {
+    const MARK: &str = "# tern-project-checks";
+    let p = std::path::Path::new(root).join(".claude").join("settings.json");
+    let mut v: serde_json::Value = match std::fs::read_to_string(&p) { Ok(t) => serde_json::from_str(&t).map_err(|e| format!("{}: not JSON ({e}); not changed", p.display()))?, Err(_) => serde_json::json!({}) };
+    if !v.is_object() { return Err(format!("{}: not an object; not changed", p.display())) }
+    let stop = v["hooks"]["Stop"].as_array().cloned().unwrap_or_default();
+    let mut keep: Vec<serde_json::Value> = stop.into_iter().filter(|g| !g["hooks"].as_array().is_some_and(|h| h.iter().any(|x| x["command"].as_str().is_some_and(|c| c.contains(MARK))))).collect();
+    if !checks.is_empty() {
+        let all = checks.iter().map(|c| format!("{{ {}; }}", c.trim())).collect::<Vec<_>>().join(" && ");
+        let cmd = format!("{MARK}\nin=$(cat); case \"$in\" in *'\"stop_hook_active\":true'*) exit 0;; esac; ( {all} ) >/tmp/tern-checks-$$.log 2>&1 || {{ echo 'A project check failed: fix it before you finish.' >&2; tail -n 40 /tmp/tern-checks-$$.log >&2; rm -f /tmp/tern-checks-$$.log; exit 2; }}; rm -f /tmp/tern-checks-$$.log");
+        keep.push(serde_json::json!({ "hooks": [{ "type": "command", "command": cmd, "timeout": 600 }] }));
+    }
+    if !v["hooks"].is_object() { v["hooks"] = serde_json::json!({}); }
+    if keep.is_empty() { if let Some(h) = v["hooks"].as_object_mut() { h.remove("Stop"); } } else { v["hooks"]["Stop"] = serde_json::Value::Array(keep); }
+    if v["hooks"].as_object().is_some_and(|h| h.is_empty()) { if let Some(o) = v.as_object_mut() { o.remove("hooks"); } }
+    if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+    std::fs::write(&p, serde_json::to_string_pretty(&v).unwrap_or_default() + "\n").map_err(|e| e.to_string())?;
+    Ok(if checks.is_empty() { format!("No checks: Tern's hook taken out of {}", p.display()) } else { format!("Also a Claude Code Stop hook in {} (it acts in the CLI and VS Code too)", p.display()) })
+}
+
+#[cfg(test)]
+mod check_hooks_tests {
+    /// (0.11.0) Checks as a Claude Code Stop hook: other settings and hooks stay; a failing check makes Claude go on once
+    /// (exit 2, what failed on stderr), never twice in a row (stop_hook_active); passing checks let it stop; an empty
+    /// list takes Tern's hook out and leaves the rest.
+    #[test]
+    fn project_checks_become_a_stop_hook_and_go_again() {
+        let d = std::env::temp_dir().join(format!("tern-check-hooks-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join(".claude")).unwrap();
+        let other = serde_json::json!({"hooks": [{"type": "command", "command": "echo mine"}]});
+        std::fs::write(d.join(".claude/settings.json"), serde_json::json!({"model": "opus", "hooks": {"Stop": [other.clone()], "PreToolUse": [{"matcher": "Bash", "hooks": []}]}}).to_string()).unwrap();
+        let root = d.to_string_lossy().to_string();
+        super::write_check_hooks(&root, &["test -f ok.txt".into()]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.join(".claude/settings.json")).unwrap()).unwrap();
+        let stop = v["hooks"]["Stop"].as_array().unwrap();
+        let cmd = stop[1]["hooks"][0]["command"].as_str().unwrap().to_string();
+        let run = |input: &str| { use std::io::Write; let mut c = std::process::Command::new("/bin/sh").arg("-c").arg(&cmd).current_dir(&d).stdin(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap(); c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap(); let o = c.wait_with_output().unwrap(); (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stderr).to_string()) };
+        let failed = run(r#"{"stop_hook_active":false}"#);
+        let again = run(r#"{"stop_hook_active":true}"#);
+        std::fs::write(d.join("ok.txt"), "").unwrap();
+        let passed = run(r#"{"stop_hook_active":false}"#);
+        super::write_check_hooks(&root, &[]).unwrap();
+        let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.join(".claude/settings.json")).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(v["model"], "opus"); assert_eq!(stop[0], other, "the person's own Stop hook stays"); assert!(v["hooks"]["PreToolUse"].is_array());
+        assert_eq!(failed.0, 2, "a failing check makes Claude go on"); assert!(failed.1.contains("A project check failed"), "{}", failed.1);
+        assert_eq!(again.0, 0, "never twice in a row");
+        assert_eq!(passed.0, 0, "passing: it stops");
+        assert_eq!(after["hooks"]["Stop"], serde_json::json!([other]), "only Tern's hook is taken out");
+    }
+}

@@ -230,10 +230,12 @@ impl Workspace {
                 let cif = a["ci_fix_tries"].as_u64().map(|n| n.min(20) as u32);
                 if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == pid) { if a["checks"].is_array() { q.checks = list.clone(); } if let Some(n) = fix { q.checks_fix = n; } if let Some(n) = lim { q.checks_limit = n; } if let Some(n) = cif { q.ci_fix = n; } }
                 let (list, fixn, cin) = self.saved.projects.iter().find(|q| q.id == pid).map(|q| (q.checks.clone(), q.checks_fix, q.ci_fix)).unwrap_or_default();
+                // (0.11.0) as a Claude Code hook too, when asked (or taken out)
+                let hook_words = match a["as_hooks"].as_bool() { Some(on) => match self.saved.projects.iter().find(|q| q.id == pid).map(|q| q.root.clone()).filter(|r| !crate::core::remote::is_remote(r)) { Some(root) => match crate::core::team::write_check_hooks(&root, if on { &list } else { &[] }) { Ok(w) => format!("\n{w}"), Err(e) => format!("\nNot written as a hook: {e}") }, None => String::new() }, None => String::new() };
                 let ci_line = if cin > 0 { format!(" CI failing on a pull request from the Inbox goes back to be fixed and the fix is pushed, up to {cin} time(s).") } else { String::new() };
                 self.persist(); cx.notify();
                 let limn = self.saved.projects.iter().find(|q| q.id == pid).map(|q| if q.checks_limit == 0 { 10 } else { q.checks_limit }).unwrap_or(10);
-                reply(Ok(if list.is_empty() { "No checks: Tern runs none.".into() } else { format!("Tern now runs on finished work (each command at most {limn} min, with CI=1): {}{}", list.join("; "), if fixn > 0 { format!(". When they fail, the work goes back with their output, up to {fixn} time(s)") } else { String::new() }) } + &ci_line))
+                reply(Ok({ let t: String = if list.is_empty() { "No checks: Tern runs none.".into() } else { format!("Tern now runs on finished work (each command at most {limn} min, with CI=1): {}{}", list.join("; "), if fixn > 0 { format!(". When they fail, the work goes back with their output, up to {fixn} time(s)") } else { String::new() }) } + &ci_line; format!("{t}{hook_words}") }))
             }
             _ => reply(Err(format!("Unknown tool {tool}"))),
         }
