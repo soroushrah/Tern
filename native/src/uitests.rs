@@ -6457,6 +6457,51 @@ fn a_device_is_forgotten_from_the_codespaces_dialog(cx: &mut TestAppContext) {
     assert!(calls.contains("DELETE https://api.github.com/user/codespaces/secrets/TERN_TRUST_0123456789ABCDEF"), "{calls}");
 }
 
+/// (0.11.0) A running codespace has Stop in the globe's menu, asked once; it stops on GitHub. Quitting Tern with it
+/// running asks nothing beyond the first time: that once, the quit card says it keeps running (billed by the hour).
+#[gpui_kit::test]
+fn a_codespace_stops_from_the_globe_and_quitting_says_it_runs_on(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-v0110-csstop-{}", std::process::id()));
+    let gh = fake_github(&d, r#"
+  "POST https://api.github.com/user/codespaces/shop-s/stop") r empty 202 ;;
+  "GET https://api.github.com/user/codespaces") r list 200 ;;
+"#, &[("list", json!({"codespaces": [], "total_count": 0}))]);
+    gh_on(Some(&gh), true);
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let id = "e".repeat(64);
+    let online = crate::core::remote::client::LinkState::Online { host: "codespace".into(), home: "/home/codespace".into(), version: "0.11.0".into(), via: "relay".into(), rtt: 40 };
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        w.saved.settings.remote_macs.push(crate::core::store::RemoteMac { id: id.clone(), name: "shop".into(), server: true, codespace: "shop-s".into(), idle_min: 240, ..Default::default() });
+        w.remote.states.insert(id.clone(), online.clone());
+        w.cs_stop_tick(cx);
+        w.remote.menu = true; cx.notify();
+    }));
+    frame(cx, h);
+    let up = cx.read(|cx| ws.read(cx).saved.settings.remote_macs[0].up_ms) > 0;
+    // quitting the first time: the card says it keeps running; the second time nothing is asked for it
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote.menu = false; w.quit_or_ask(cx); }));
+    frame(cx, h);
+    let asked_once = cx.read(|cx| ws.read(cx).quit_ask) && cx.read(|cx| ws.read(cx).saved.settings.cs_quit_told);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.quit_ask = false; w.remote.menu = true; cx.notify(); }));
+    frame(cx, h);
+    assert!(drawn("rmac-csstop-0"), "Stop on the codespace's row");
+    click(cx, h, "rmac-csstop-0");
+    frame(cx, h);
+    let card = drawn("cs-stopask") && drawn("cs-stopask-cancel");
+    let not_yet = !std::fs::read_to_string(d.join("calls")).unwrap_or_default().contains("/stop");
+    click(cx, h, "cs-stopask-yes");
+    wait_for(cx, h, "the stop sent to GitHub", |_| std::fs::read_to_string(d.join("calls")).unwrap_or_default().contains("POST https://api.github.com/user/codespaces/shop-s/stop"));
+    let up_after = cx.read(|cx| ws.read(cx).saved.settings.remote_macs[0].up_ms);
+    gh_on(None, false); let _ = std::fs::remove_dir_all(&d);
+    assert!(up, "its running time is counted from when it was seen running");
+    assert!(asked_once, "the first quit says it keeps running");
+    assert!(card && not_yet, "asked once before anything is stopped");
+    assert_eq!(up_after, 0, "stopped: no running time");
+}
+
 /// The stop notice (R12): a connected codespace GitHub stops within ten minutes is said once, with its time, after
 /// GitHub is asked; a use GitHub saw since (its own editor) moves the time and nothing is said.
 #[gpui_kit::test]

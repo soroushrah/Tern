@@ -206,6 +206,12 @@ databases panel work there. Nothing to install on the device (no `gh`): the same
   taken out on the server itself (`tern-server remove`) stays out until it is paired by hand.
 - A company's repositories: if its organization has not allowed Tern, Tern says so and where an owner approves it
   (github.com/settings/connections/applications/…); an organization with single sign-on needs Tern authorized there.
+- (0.11.0) A running codespace's row in the globe's menu says how long it has run ("codespace · up 1 h 20 min · GitHub
+  stops it at 14:05", counted from when this device saw it running) and has **Stop** (red): "Stop <name>?" / "What
+  runs there stops; its files are kept." with Cancel and Stop. Stop disconnects and stops it on GitHub (its hours stop).
+- (0.11.0) Quitting Tern never stops a codespace (as VS Code): it keeps running until GitHub's idle stop. The first
+  time Tern quits with a codespace running, "Quit Tern?" says "<name> keeps running on GitHub (billed by the hour) until
+  its idle stop."; after that ⌘Q asks nothing for it (the red button's "Quit Tern?" still lists it).
 - Later: the codespace stays in the globe's menu ("codespace · GitHub stops it at 14:05" while connected, else
   "codespace · stops 4 h after it starts"); tapping it connects at once if it runs, else starts it again through
   GitHub and connects.

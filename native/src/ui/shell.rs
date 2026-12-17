@@ -106,6 +106,8 @@ pub struct Workspace {
     pub cs_claude_ask: Option<(u64, serde_json::Value, std::time::Instant)>,
     /// (0.7.4) GitHub stops a connected codespace soon: (codespace, its name in Tern, when)
     pub cs_stop_note: Option<(String, String, u64)>,
+    /// (0.11.0) Stop a codespace from the globe's menu: asked once (codespace, its name)
+    pub cs_stop_ask: Option<(String, String)>,
     pub retheme: bool,
     pub last_shift: u64,
     /// a panel edge being dragged: (which, mouse start, size start)
@@ -273,7 +275,7 @@ impl Workspace {
         let mut w = Workspace { pkg: Default::default(), dbg: Default::default(), editx: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
+            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, cs_stop_ask: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
         w.search_settings_changed();
         // database connections: this Mac's store
         w.db_refresh_store();
@@ -533,6 +535,9 @@ impl Workspace {
         if pending > 0 { lines.push(format!("{pending} database change{} not committed: rolled back.", if pending == 1 { " is" } else { "s are" })); }
         let remote = self.remote_unsaved(cx);
         if remote > 0 { lines.push(format!("{remote} file{} not saved on the other machine yet: {} lost if you quit now.", if remote == 1 { " is" } else { "s are" }, if remote == 1 { "it is" } else { "they are" })); }
+        // (0.11.0) codespaces keep running after Tern quits (as VS Code does), until GitHub's idle stop
+        let cs = self.running_codespaces();
+        if !cs.is_empty() { lines.push(format!("{} keep{} running on GitHub (billed by the hour) until {} idle stop.", cs.join(", "), if cs.len() == 1 { "s" } else { "" }, if cs.len() == 1 { "its" } else { "their" })); }
         if lines.is_empty() { lines.push("Your sessions, files and layout are kept for next time.".into()); }
         let danger = working > 0 || pending > 0 || remote > 0;
         Some(div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().key_context("Overlay")
@@ -1103,6 +1108,7 @@ impl Render for Workspace {
             .children(self.gh_signin_card(&t, cx))
             // the stop notice under Claude's question (a question Claude waits on stays on top)
             .children(self.cs_stop_card(&t, cx))
+            .children(self.cs_stop_ask_card(&t, cx))
             .children(self.cs_claude_card(&t, cx))
             .children(self.remote_menu(&t, cx))
             .children(self.db_overlays(&t, cx))

@@ -300,6 +300,8 @@ impl Workspace {
         if working && !self.db.quit_ok { self.ask_quit(cx); return }
         // saves not yet written on another machine: the same question (they are lost otherwise)
         if self.remote_unsaved(cx) > 0 && !self.db.quit_ok { self.ask_quit(cx); return }
+        // (0.11.0) a codespace running: said the first time only (it keeps running after Tern quits)
+        if !self.saved.settings.cs_quit_told && !self.db.quit_ok && !self.running_codespaces().is_empty() { self.saved.settings.cs_quit_told = true; self.persist(); self.ask_quit(cx); return }
         let n = self.db_pending();
         if n == 0 || self.db.quit_ok { cx.quit(); return }
         self.center = crate::ui::shell::Center::Database;

@@ -159,6 +159,8 @@ pub struct Settings {
     /// database connections shown in every project
     /// Macs connected to before (Connect to a Mac lists them)
     #[serde(rename = "remoteMacs", default)] pub remote_macs: Vec<RemoteMac>,
+    /// (0.11.0) quitting with a codespace running was said once (codespaces keep running after Tern quits)
+    #[serde(rename = "csQuitTold", default, skip_serializing_if = "std::ops::Not::not")] pub cs_quit_told: bool,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub last_ms: u64,
@@ -180,7 +182,9 @@ pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub l
     /// the name of one of this person's keys
     #[serde(default, skip_serializing_if = "String::is_empty")] pub claude: String,
     /// (0.8.4) its key kept on that server (its runs go on after a restart), not only in its memory
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub keep_key: bool }
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub keep_key: bool,
+    /// (0.11.0) a codespace seen running since (ms; 0 not running): the globe's row says how long it has run
+    #[serde(rename = "upMs", default, skip_serializing_if = "is_zero64")] pub up_ms: u64 }
 fn is_zero(n: &u32) -> bool { *n == 0 }
 fn is_zero64(n: &u64) -> bool { *n == 0 }
 fn off() -> String { "off".into() }

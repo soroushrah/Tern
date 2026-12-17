@@ -481,6 +481,13 @@ impl Workspace {
         let now = crate::core::claude::now_ms();
         // a notice whose time has passed goes by itself
         if self.cs_stop_note.as_ref().is_some_and(|n| now > n.2 + 60_000) { self.cs_stop_note = None; cx.notify(); }
+        // (0.11.0) how long each codespace has run, as seen here
+        let mut up_changed = false;
+        for m in self.saved.settings.remote_macs.iter_mut().filter(|m| !m.codespace.is_empty()) {
+            let on = self.remote.states.get(&m.id).is_some_and(|s| s.online());
+            if on && m.up_ms == 0 { m.up_ms = now; up_changed = true; } else if !on && m.up_ms != 0 { m.up_ms = 0; up_changed = true; }
+        }
+        if up_changed { self.persist(); cx.notify(); }
         for m in self.saved.settings.remote_macs.clone() {
             if m.codespace.is_empty() || !self.remote.states.get(&m.id).is_some_and(|s| s.online()) { continue }
             // its time not known here, or past (another device started it again): GitHub is asked, every ten minutes
@@ -509,6 +516,29 @@ impl Workspace {
                 });
             }).detach();
         }
+    }
+    /// (0.11.0) Codespaces running now (connected), by their names.
+    pub fn running_codespaces(&self) -> Vec<String> {
+        self.saved.settings.remote_macs.iter().filter(|m| !m.codespace.is_empty() && self.remote.states.get(&m.id).is_some_and(|s| s.online())).map(|m| m.name.clone()).collect()
+    }
+    /// (0.11.0) Stop a codespace (the globe's Stop): asked once; what runs there stops, its files are kept.
+    pub fn cs_stop_ask_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (cs, name) = self.cs_stop_ask.clone()?;
+        Some(div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().key_context("Overlay")
+            .child(div().w(px(400.)).max_w(gpui_kit::relative(0.9)).p(px(18.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().flex().flex_col().gap(px(10.))
+                .child(div().relative().child(probe("cs-stopask")).font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(format!("Stop {name}?")))
+                .child(div().text_size(px(13.)).text_color(t.mu).child("What runs there stops; its files are kept."))
+                .child(div().flex().justify_end().gap(px(8.)).pt(px(4.))
+                    .child(div().id("cs-stopask-cancel").relative().child(probe("cs-stopask-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.cs_stop_ask = None; cx.notify(); })))
+                    .child(div().id("cs-stopask-yes").relative().child(probe("cs-stopask-yes")).child(div().h(px(28.)).px(px(14.)).flex().items_center().rounded(px(8.)).cursor_pointer().bg(t.red).text_color(gpui_kit::white()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Stop"))
+                        .on_click(cx.listener(move |w, _, _, cx| { w.cs_stop_ask = None; w.cs_stop_now(&cs, cx); })))))
+            .into_any_element())
+    }
+    /// Stop a codespace on GitHub; this device disconnects from it first.
+    pub fn cs_stop_now(&mut self, codespace: &str, cx: &mut Context<Self>) {
+        if let Some(m) = self.saved.settings.remote_macs.iter_mut().find(|m| m.codespace == codespace) { remote::disconnect(&m.id); m.up_ms = 0; }
+        self.persist();
+        self.cs_stop(codespace, cx);
     }
     /// The notice: GitHub stops a codespace soon. Start it again now (a fresh idle time; what runs there stops), or OK.
     pub fn cs_stop_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -558,7 +588,7 @@ impl Workspace {
         }).detach();
         cx.notify();
     }
-    fn cs_stop(&mut self, name: &str, cx: &mut Context<Self>) {
+    pub(crate) fn cs_stop(&mut self, name: &str, cx: &mut Context<Self>) {
         let n = name.to_string();
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn(async move { crate::core::github::stop(&n) }).await;
@@ -649,13 +679,16 @@ impl Workspace {
             let id4 = m.id.clone();
             let (id1, id2, id3) = (m.id.clone(), m.id.clone(), m.id.clone());
             col = col.child(item(format!("rmac-{i}")).child(div().size(px(8.)).flex_none().rounded(px(4.)).bg(if online { t.green } else { t.fa }))
-                .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).child(m.name.clone())).child(div().text_size(px(11.5)).text_color(t.fa).child(format!("{} · {}", if m.codespace.is_empty() { remote::short(&m.id) } else { if online && m.stop_at_ms > crate::core::claude::now_ms() { format!("codespace · GitHub stops it at {}", crate::core::codespaces::clock(m.stop_at_ms)) } else { format!("codespace · {}", crate::core::codespaces::stop_short(m.idle_min)) } }, match &st { Some(LinkState::Online { via, rtt, .. }) => match via_words(via, *rtt) { w if w.is_empty() => "connected".to_string(), w => format!("connected · {w}") }, _ if !m.codespace.is_empty() => "tap to start and connect".to_string(), _ => "click to connect".to_string() })))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).child(m.name.clone())).child(div().text_size(px(11.5)).text_color(t.fa).child(format!("{} · {}", if m.codespace.is_empty() { remote::short(&m.id) } else { if online && m.stop_at_ms > crate::core::claude::now_ms() { format!("codespace · {}GitHub stops it at {}", up_words(m.up_ms), crate::core::codespaces::clock(m.stop_at_ms)) } else { format!("codespace · {}", crate::core::codespaces::stop_short(m.idle_min)) } }, match &st { Some(LinkState::Online { via, rtt, .. }) => match via_words(via, *rtt) { w if w.is_empty() => "connected".to_string(), w => format!("connected · {w}") }, _ if !m.codespace.is_empty() => "tap to start and connect".to_string(), _ => "click to connect".to_string() })))
                     .when_some(lw, |d, (w, low)| d.child(div().relative().child(probe(format!("rmac-load-{i}"))).text_size(px(11.5)).text_color(if low { t.amber } else { t.fa }).child(w))))
                 .when_some(br, |d, on| d.child(div().id(SharedString::from(format!("rmac-br-{i}"))).relative().child(probe(format!("rmac-br-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(if on { t.sel_soft } else { t.chip }).text_size(px(12.)).child(if on { "Browser on" } else { "Browser off" })
                     .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.remote_browser(&id4, !on, cx); }))))
                 // (0.10.0) what a click on the row does, said: open one of its folders as a project
                 .when(online, |d| { let id5 = m.id.clone(); d.child(div().id(SharedString::from(format!("rmac-open-{i}"))).relative().child(probe(format!("rmac-open-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.)).child("Open folder…")
                     .on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.remote_quick(&id5, window, cx); }))) })
+                // (0.11.0) a running codespace: Stop it (billed by the hour), asked once
+                .when(online && !m.codespace.is_empty(), |d| { let (cs6, n6) = (m.codespace.clone(), m.name.clone()); d.child(div().id(SharedString::from(format!("rmac-csstop-{i}"))).relative().child(probe(format!("rmac-csstop-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).text_color(t.red).hover(|s| s.bg(t.hover)).child("Stop")
+                    .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.remote.menu = false; w.cs_stop_ask = Some((cs6.clone(), n6.clone())); cx.notify(); }))) })
                 .when(online, |d| d.child(div().id(SharedString::from(format!("rmac-off-{i}"))).relative().child(probe(format!("rmac-off-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child("Disconnect")
                     .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); remote::disconnect(&id2); w.remote.menu = false; w.flash("Disconnected: Claude and terminals keep running there until you connect again", cx); cx.notify(); }))))
                 .when(!online, |d| d.child(div().id(SharedString::from(format!("rmac-x-{i}"))).relative().child(probe(format!("rmac-x-{i}"))).cursor_pointer().px(px(6.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("✕")
@@ -1559,4 +1592,11 @@ impl Workspace {
             let _ = w.update(cx, |w, cx| { w.remote.restart_asks = asks; w.acct_forget_machines(); cx.notify(); });
         }).detach();
     }
+}
+
+/// (0.11.0) How long a codespace has run, as seen here ("up 1 h 20 min · "); nothing when not known.
+pub fn up_words(up_ms: u64) -> String {
+    if up_ms == 0 { return String::new() }
+    let min = crate::core::claude::now_ms().saturating_sub(up_ms) / 60_000;
+    if min < 1 { "up now · ".into() } else if min < 60 { format!("up {min} min · ") } else { format!("up {} h {} min · ", min / 60, min % 60) }
 }
