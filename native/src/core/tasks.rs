@@ -144,6 +144,13 @@ pub fn task_command(t: &RunTask) -> String { if t.steps.is_empty() { t.cmd.clone
 
 /// Run tasks found in the project (tasks.ts): npm/pnpm/yarn scripts, composer scripts, make targets, cargo, gradle.
 pub fn detect_tasks(root: &str) -> Vec<(String, String, String)> {
+    // (0.11.3) the Run picker and the Scripts row draw from it on every frame: kept while the files it reads (and the
+    // folder: a lock file or artisan added) stay the same, and 3 s at most (the other languages' files)
+    static KEPT: crate::core::memo::Memo<Vec<(String, String, String)>> = crate::core::memo::Memo::new();
+    let st = crate::core::memo::stamp(&[root.to_string(), format!("{root}/package.json"), format!("{root}/composer.json"), format!("{root}/Makefile"), format!("{root}/.vscode/tasks.json"), format!("{root}/.vscode")]);
+    KEPT.get(root, std::time::Duration::from_secs(3), &st, || detect_tasks_now(root))
+}
+fn detect_tasks_now(root: &str) -> Vec<(String, String, String)> {
     let mut v = vec![];
     let rd = |f: &str| std::fs::read_to_string(format!("{root}/{f}")).ok();
     if let Some(pkg) = rd("package.json").and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {

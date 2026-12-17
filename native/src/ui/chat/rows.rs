@@ -192,7 +192,7 @@ fn markdown_plain(id: ElementId, text: &str, t: &Theme, size: f32, cx: &mut App)
     let st = md_state(&format!("{id}"), &link_files(text), &q, t, cx);
     div().relative().child(probe(format!("{id}"))).w_full().text_size(px(size)).line_height(px(size * 1.6)).text_color(t.ai_tx)
         .child(TextView::new(&st).selectable(true)
-            .image_source(|uri: &gpui_kit::SharedUri| { let u = uri.to_string(); if u.starts_with("http") || u.starts_with("data:") { gpui_kit::ImageSource::from(u) } else { match image_file(std::path::Path::new(u.trim_start_matches("file://"))).and_then(|d| image_of(&d)) { Some(i) => gpui_kit::ImageSource::Image(i), None => gpui_kit::ImageSource::from(u) } } })
+            .image_source(|uri: &gpui_kit::SharedUri| { let u = uri.to_string(); if u.starts_with("http") || u.starts_with("data:") { gpui_kit::ImageSource::from(u) } else { match image_at(std::path::Path::new(u.trim_start_matches("file://"))) { Some(i) => gpui_kit::ImageSource::Image(i), None => gpui_kit::ImageSource::from(u) } } })
             .on_link_click(move |url, _, window, cx| {
                 if let Some(f) = url.strip_prefix("tern-file:") { if let Some(w) = ws.as_ref() { let f = f.to_string(); let _ = w.update(cx, |w, cx| w.open_mention(&f, window, cx)); } }
                 else { cx.open_url(url); }
@@ -376,7 +376,7 @@ pub fn tool_card(t: &Theme, m: &Tool, c: &RowCtx, key: &str, cx: &mut App) -> Op
             else { div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.mu).child(m.summary.clone()).into_any_element() })
         .when(is_file && a.is_none(), |d| d.child(div().flex_1()))
         .when_some(a, |d, a| d.child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(a.kind.clone())).child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(format!("{} tokens · {} tool{}{}", fmt_k(a.tokens), a.tools, if a.tools == 1 { "" } else { "s" }, if a.ms > 0 { format!(" · {}", fmt_ms(a.ms)) } else { String::new() }))))
-        .when(a.is_none() && is_file && m.state == ToolState::Done && regex::Regex::new(r"(?i)\.(html?|svg|png|jpe?g|gif|webp|md|markdown)$").unwrap().is_match(&m.summary), |d| { let f = m.summary.clone(); let ws = c.ws.clone();
+        .when(a.is_none() && is_file && m.state == ToolState::Done && { static PREV: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new(); PREV.get_or_init(|| regex::Regex::new(r"(?i)\.(html?|svg|png|jpe?g|gif|webp|md|markdown)$").unwrap()).is_match(&m.summary) }, |d| { let f = m.summary.clone(); let ws = c.ws.clone();
             d.child(div().id(eid(&c.sid, c.idx, &format!("pv{key}"))).cursor_pointer().text_size(px(12.)).text_color(t.blue).hover(|s| s.underline()).child("Preview").on_click(move |_, _, cx| { cx.stop_propagation(); let root = ws.upgrade().and_then(|w| w.read(cx).project().map(|p| p.root.clone())).unwrap_or_default(); let full = if f.starts_with('/') { f.clone() } else { format!("{root}/{f}") }; crate::ui::web::preview_file(&full); })) })
         .when(a.is_none() && running, |d| d.child(elapsed(t, m.t0)))
         .when_some(bg, |d, b| d.child(div().flex_none().text_size(px(12.)).text_color(match b.status { AgentStatus::Running => t.clay, AgentStatus::Done => t.green, AgentStatus::Failed => t.red, AgentStatus::Stopped => t.fa })
@@ -582,6 +582,16 @@ pub fn image_of(url: &str) -> Option<std::sync::Arc<gpui_kit::Image>> {
     let img = std::sync::Arc::new(gpui_kit::Image::from_bytes(fmt, bytes));
     IMGS.with(|m| { let mut m = m.borrow_mut(); if m.len() > 64 { m.clear(); } m.insert(k, img.clone()); });
     Some(img)
+}
+/// (0.11.3) A picture file in a message, decoded once and kept while the file stays the same (it is asked for on every
+/// frame: never read and decode it again each time).
+pub fn image_at(path: &std::path::Path) -> Option<std::sync::Arc<gpui_kit::Image>> {
+    thread_local! { static AT: std::cell::RefCell<std::collections::HashMap<std::path::PathBuf, (String, Option<std::sync::Arc<gpui_kit::Image>>)>> = Default::default(); }
+    let st = crate::core::memo::stamp(&[path]);
+    if let Some((s, i)) = AT.with(|m| m.borrow().get(path).cloned()) && s == st { return i }
+    let i = image_file(path).and_then(|d| image_of(&d));
+    AT.with(|m| { let mut m = m.borrow_mut(); if m.len() > 64 { m.clear(); } m.insert(path.to_path_buf(), (st, i.clone())); });
+    i
 }
 pub fn image_file(path: &std::path::Path) -> Option<String> {
     let ext = path.extension()?.to_str()?.to_lowercase();

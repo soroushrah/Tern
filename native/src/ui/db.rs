@@ -346,9 +346,13 @@ impl Workspace {
     pub fn db_saved_queries(&self) -> Vec<(String, String)> {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return vec![] };
         if crate::core::remote::is_remote(&root) { return vec![] }
+        // (0.11.3) the panel draws from it on every frame: kept while the folder stays the same (core::memo)
+        static KEPT: crate::core::memo::Memo<Vec<(String, String)>> = crate::core::memo::Memo::new();
+        let dir = std::path::Path::new(&root).join(".tern/queries");
+        KEPT.get(&root, crate::core::memo::FILES_TTL, &crate::core::memo::stamp(&[&dir]), || {
         let mut v: Vec<(String, String)> = std::fs::read_dir(std::path::Path::new(&root).join(".tern/queries")).into_iter().flatten().flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == "sql")).map(|e| (e.path().file_stem().unwrap_or_default().to_string_lossy().to_string(), e.path().to_string_lossy().to_string())).collect();
-        v.sort(); v
+        v.sort(); v })
     }
     fn db_save_query(&mut self, tab: &str, name: &str, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
@@ -1116,6 +1120,19 @@ impl Workspace {
             for (v, l, ok) in $opts { let on = $cur == v; s = s.child(div().id(SharedString::from(format!("{}-{}", $id, l))).relative().child(probe(format!("{}-{}", $id, l))).cursor_pointer().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(6.)).text_size(px(12.5)).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(if ok { t.mu } else { t.fa }))
                 .child(l.to_string()).on_click(cx.listener(move |w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { let f: &dyn Fn(&mut ConnDlg) = &|d: &mut ConnDlg| { let set: &dyn Fn(&mut ConnDlg, _) = &$set; set(d, v); }; f(d); } cx.notify(); }))); }
             s.into_any_element() }} }
+        let (ssh, from_here) = (d.ssh, d.from_here);
+        let here_conn = self.project().is_none_or(|p| !crate::core::remote::is_remote(&p.root)) || from_here;
+        // (0.11.3) the dropdowns of Connect and SSH goes (made first: the rows below borrow the window's context)
+        let connect_dd: AnyElement = { let via = self.db.dlg.as_ref().map(|d| d.via.clone()).unwrap_or_default();
+            let here = here_conn;
+            let mut items = vec![crate::ui::dropdown::item("direct", "Directly"), crate::ui::dropdown::item("ssh", "Through SSH")];
+            if here { for m in &self.saved.settings.remote_macs { items.push(crate::ui::dropdown::item(format!("m:{}", m.id), format!("Through {}", m.name))); } }
+            let sel = if ssh { "ssh".to_string() } else if via.is_empty() { "direct".to_string() } else { format!("m:{via}") };
+            self.dropdown(t, "dbconnect", &sel, items, "Directly", cx, |w, v, cx| { if let Some(d) = w.db.dlg.as_mut() { match v.as_str() { "direct" => { d.ssh = false; d.via.clear(); } "ssh" => { d.ssh = true; d.via.clear(); } m => { d.ssh = false; d.via = m.trim_start_matches("m:").to_string(); } } } cx.notify(); }) };
+        let ssh_dd: Option<AnyElement> = (ssh && here_conn && !self.saved.settings.remote_macs.is_empty()).then(|| { let via = self.db.dlg.as_ref().map(|d| d.via.clone()).unwrap_or_default();
+            let mut items = vec![crate::ui::dropdown::item("", "Directly")];
+            for m in &self.saved.settings.remote_macs { items.push(crate::ui::dropdown::item(m.id.clone(), format!("Through {}", m.name))); }
+            self.dropdown(t, "dbsshvia", &via, items, "Directly", cx, |w, v, cx| { if let Some(d) = w.db.dlg.as_mut() { d.via = v; } cx.notify(); }) });
         let sw = |id: &str, on: bool| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).cursor_pointer().w(px(34.)).h(px(20.)).rounded(px(10.)).bg(if on { t.green } else { t.bd2 }).flex().items_center().px(px(2.)).when(on, |d| d.justify_end()).child(div().size(px(16.)).rounded(px(8.)).bg(gpui_kit::white()));
         let allow = d.allow;
         let ok_sw = |id: &'static str, label: &'static str, on: bool, f: fn(&mut crate::core::db::config::Allow)| div().flex().items_center().gap(px(8.)).child(sw(id, on).on_click(cx.listener(move |w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { f(&mut d.allow); } cx.notify(); }))).child(div().text_size(px(13.)).child(label));
@@ -1124,7 +1141,6 @@ impl Workspace {
         let (sh, su, sp, sk, spw) = (d.ssh_host.clone(), d.ssh_user.clone(), d.ssh_port.clone(), d.ssh_key.clone(), d.ssh_pass.clone());
         let there = self.project().map(|p| self.machine_name(&p.root)).unwrap_or_default();
         let (engine, env, commit, ssh, global, from_here) = (d.engine, d.env, d.commit, d.ssh, d.global, d.from_here);
-        let here_conn = self.project().is_none_or(|p| !crate::core::remote::is_remote(&p.root)) || from_here;
         div().w(fit_w(640.)).max_h(crate::ui::overlays::ov_max(680.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().h(px(50.)).flex_none().flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("database", 16., t.blue)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(if editing { "Edit connection" } else { "Add a database connection" })).child(kbd(t, "esc")))
             .child(div().id("dbdlg-body").flex_1().min_h_0().overflow_y_scroll().px(px(18.)).py(px(10.)).flex().flex_col()
@@ -1144,25 +1160,11 @@ impl Workspace {
                 .child(line("Password", Input::new(&pass).small().into_any_element()))
                 .child(line("Database", Input::new(&database).small().into_any_element()))
                 // (0.9.9) how it connects: directly, through SSH, or through a Tern machine (the database as that machine reaches it)
-                .child(line("Connect", { let via = self.db.dlg.as_ref().map(|d| d.via.clone()).unwrap_or_default();
-                    let pick = |id: String, label: String, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().h(px(26.)).px(px(10.)).flex().items_center().rounded(px(7.)).text_size(px(12.5)).when(on, |d| d.bg(t.clay).text_color(t.on_clay)).when(!on, |d| d.bg(t.chip).hover(|s| s.bg(t.hover))).child(label);
-                    let mut row = div().flex().flex_wrap().items_center().gap(px(6.))
-                        .child(pick("dbvia-direct".into(), "Directly".into(), !ssh && via.is_empty()).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.ssh = false; d.via.clear(); } cx.notify(); })))
-                        .child(pick("dbssh".into(), "Through SSH".into(), ssh).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.ssh = true; d.via.clear(); } cx.notify(); })));
-                    // (0.9.10) only when the connection opens on this computer (a project here, or "from here"): one of
-                    // another machine's projects connects from that machine, which reaches its own network
-                    let here = self.project().is_none_or(|p| !crate::core::remote::is_remote(&p.root)) || self.db.dlg.as_ref().is_some_and(|d| d.from_here);
-                    // (0.10.0) with SSH on, the machine is chosen once, in "SSH goes" (it was offered twice)
-                    for m in self.saved.settings.remote_macs.iter().filter(|_| here && !ssh) { let id2 = m.id.clone(); let on = !ssh && via == m.id;
-                        row = row.child(pick(format!("dbvia-{}", m.id), format!("Through {}", m.name), on).on_click(cx.listener(move |w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.ssh = false; d.via = id2.clone(); } cx.notify(); }))); }
-                    row.into_any_element() }))
+                // (0.11.3) one dropdown: Directly, Through SSH, and each of your machines (a list that grows)
+                .child(line("Connect", connect_dd))
                 .when(!ssh && self.db.dlg.as_ref().is_some_and(|d| !d.via.is_empty()), |d| d.child(div().pl(px(140.)).text_size(px(12.)).text_color(t.fa).child("Host and port as that machine reaches it.")))
                 // (0.10.0) SSH itself through one of your machines (a jump host): for a server only that machine reaches
-                .when(ssh && here_conn && !self.saved.settings.remote_macs.is_empty(), |d| d.child(line("SSH goes", { let via = self.db.dlg.as_ref().map(|d| d.via.clone()).unwrap_or_default();
-                    let pick = |id: String, label: String, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().h(px(26.)).px(px(10.)).flex().items_center().rounded(px(7.)).text_size(px(12.5)).when(on, |d| d.bg(t.clay).text_color(t.on_clay)).when(!on, |d| d.bg(t.chip).hover(|s| s.bg(t.hover))).child(label);
-                    let mut row = div().flex().flex_wrap().items_center().gap(px(6.)).child(pick("dbsshvia-direct".into(), "Directly".into(), via.is_empty()).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.via.clear(); } cx.notify(); })));
-                    for m in &self.saved.settings.remote_macs { let id2 = m.id.clone(); row = row.child(pick(format!("dbsshvia-{}", m.id), format!("Through {}", m.name), via == m.id).on_click(cx.listener(move |w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.via = id2.clone(); } cx.notify(); }))); }
-                    row.into_any_element() })))
+                .when_some(ssh_dd, |d, x| d.child(line("SSH goes", x)))
                 .when(ssh, |d| d.child(line("SSH host", Input::new(&sh).small().into_any_element())).child(line("SSH user · port", div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&su).small())).child(div().w(px(80.)).child(Input::new(&sp).small())).into_any_element())).child(line("SSH password", Input::new(&spw).small().into_any_element())).child(line("SSH key", Input::new(&sk).small().into_any_element()))
                     .child(div().pl(px(140.)).text_size(px(12.)).text_color(t.fa).child(format!("Host and port as the SSH server sees it (often 127.0.0.1 : {}).", engine.default_port()))))
                 .child(line("Environment", seg!("dbenv", [(Env::Local, "local", true), (Env::Dev, "dev", true), (Env::Staging, "staging", true), (Env::Prod, "prod", true)], env, |d: &mut ConnDlg, v| d.env = v)))

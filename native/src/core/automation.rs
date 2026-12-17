@@ -668,7 +668,10 @@ pub fn ideas_file(root: &str) -> std::path::PathBuf { std::path::Path::new(root)
 /// The project's shared ideas (none when the file is missing or not readable).
 pub fn project_ideas(root: &str) -> Vec<Idea> {
     if root.is_empty() || crate::core::remote::is_remote(root) { return vec![] }
-    std::fs::read_to_string(ideas_file(root)).ok().and_then(|t| serde_json::from_str::<Vec<Idea>>(&t).ok()).unwrap_or_default().into_iter().map(|mut i| { i.shared = true; i }).collect()
+    // (0.11.3) Agents → New draws from it on every frame: kept while the file stays the same (core::memo)
+    static KEPT: crate::core::memo::Memo<Vec<Idea>> = crate::core::memo::Memo::new();
+    let f = ideas_file(root);
+    KEPT.get(root, crate::core::memo::FILES_TTL, &crate::core::memo::stamp(&[&f]), || std::fs::read_to_string(&f).ok().and_then(|t| serde_json::from_str::<Vec<Idea>>(&t).ok()).unwrap_or_default().into_iter().map(|mut i| { i.shared = true; i }).collect())
 }
 pub fn write_project_ideas(root: &str, ideas: &[Idea]) -> Result<(), String> {
     let f = ideas_file(root);

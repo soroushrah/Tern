@@ -36,7 +36,13 @@ pub fn settings_exists(path: &str) -> bool {
     std::path::Path::new(path).exists()
 }
 /// (object, error, raw text)
+/// (0.11.3) The screens draw from it every frame: a file here is read again only when it changes (core::memo).
 pub fn read_settings(path: &str) -> (Value, Option<String>, String) {
+    if crate::core::remote::is_remote(path) { return read_settings_now(path) }
+    static KEPT: crate::core::memo::Memo<(Value, Option<String>, String)> = crate::core::memo::Memo::new();
+    KEPT.get(path, crate::core::memo::FILES_TTL, &crate::core::memo::stamp(&[path]), || read_settings_now(path))
+}
+fn read_settings_now(path: &str) -> (Value, Option<String>, String) {
     let t = if crate::core::remote::is_remote(path) {
         if path.contains("/~/") { return (json!({}), Some("Not connected to the other machine".into()), "{}".into()) }
         match crate::core::remote::text_cached(path) { None => return (json!({}), Some("Reading it from the other machine…".into()), "{}".into()), Some(Err(e)) => return (json!({}), Some(format!("Could not read it: {e}")), "{}".into()), Some(Ok(t)) => t.unwrap_or_default() }
@@ -201,8 +207,10 @@ impl Workspace {
             }
             "style" => {
                 let path = settings_path("user", &root); let (o, _, _) = read_settings(&path);
-                let mut names = vec!["Default".to_string(), "Explanatory".into(), "Learning".into()];
-                for d in [format!("{}/.claude/output-styles", crate::backend::extras::claude_home()), format!("{root}/.claude/output-styles")] { for e in std::fs::read_dir(d).into_iter().flatten().flatten() { let n = e.file_name().to_string_lossy().to_string(); if let Some(x) = n.strip_suffix(".md") { if !names.iter().any(|y| y == x) { names.push(x.into()); } } } }
+                let dirs = [format!("{}/.claude/output-styles", crate::backend::extras::claude_home()), format!("{root}/.claude/output-styles")];
+                static STYLES: crate::core::memo::Memo<Vec<String>> = crate::core::memo::Memo::new();
+                let names = STYLES.get(&root, crate::core::memo::FILES_TTL, &crate::core::memo::stamp(&dirs), || { let mut names = vec!["Default".to_string(), "Explanatory".into(), "Learning".into()];
+                for d in &dirs { for e in std::fs::read_dir(d).into_iter().flatten().flatten() { let n = e.file_name().to_string_lossy().to_string(); if let Some(x) = n.strip_suffix(".md") { if !names.iter().any(|y| y == x) { names.push(x.into()); } } } } names });
                 let cur = o["outputStyle"].as_str().filter(|x| !x.is_empty()).unwrap_or("Default").to_string();
                 b.push(small("How Claude writes its answers. Applies when the session next starts (a new session, or ↻ Restart).".into()));
                 for n in names { let on = n == cur; let (p2, n2) = (path.clone(), n.clone());

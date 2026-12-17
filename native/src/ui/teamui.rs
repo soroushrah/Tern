@@ -103,9 +103,11 @@ impl Workspace {
             // Remove…: what it stops, and who gets their work
             if let Some((person, words, give)) = removing.clone() {
                 let others: Vec<String> = v["people"].as_array().cloned().unwrap_or_default().iter().filter_map(|p| p["person"].as_str().map(str::to_string)).filter(|p| *p != person).collect();
-                let mut gv = div().flex().flex_wrap().items_center().gap(px(6.)).child(div().text_size(px(12.5)).text_color(t.mu).child("Their work:"))
-                    .child(seg("tm-give-none".into(), "Turn off", give.is_empty()).on_click(cx.listener(|w, _, _, cx| { if let Some(r) = w.team_dlg.as_mut().and_then(|d| d.removing.as_mut()) { r.2.clear(); } cx.notify(); })));
-                for (k, o) in others.iter().enumerate() { let o2 = o.clone(); gv = gv.child(seg(format!("tm-give-{k}"), &format!("Give to {o}"), &give == o).on_click(cx.listener(move |w, _, _, cx| { if let Some(r) = w.team_dlg.as_mut().and_then(|d| d.removing.as_mut()) { r.2 = o2.clone(); } cx.notify(); }))); }
+                // (0.11.3) a dropdown: the people are a list that grows
+                let mut items = vec![crate::ui::dropdown::item("", "Turn off")];
+                for o in &others { items.push(crate::ui::dropdown::item(o.clone(), format!("Give to {o}"))); }
+                let gv = div().flex().flex_wrap().items_center().gap(px(6.)).child(div().text_size(px(12.5)).text_color(t.mu).child("Their work:"))
+                    .child(self.dropdown(t, "tm-give", &give, items, "Turn off", cx, |w, v, cx| { if let Some(r) = w.team_dlg.as_mut().and_then(|d| d.removing.as_mut()) { r.2 = v; } cx.notify(); }));
                 let (p6, g6) = (person.clone(), give.clone());
                 body = body.child(div().relative().child(probe("tm-removing")).my(px(6.)).p(px(10.)).rounded(px(10.)).border_1().border_color(t.red).flex().flex_col().gap(px(8.))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Remove {person}?")))

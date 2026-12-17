@@ -599,3 +599,12 @@ When a new bug is reported and fixed, add it here in the same change.
 157. **Work done before a budget stop is reviewed after Go on** (0.9.10): the task's "before" snapshot was keyed by
    session; a Go on (a new task) started after the stopped one had none of its own, so its review said "nothing
    changed". Snapshots are per task, a Go on inherits its parent's, and they go when the task ends.
+158. **Nothing slow while a screen draws** (0.11.1, 0.11.3): Settings → Claude and Settings → Installed tools scrolled
+   with a lag. They read the Keychain (a program run) on every frame. Every place that did slow work while drawing
+   (the Keychain, settings files, chat pictures, the Run list, saved queries, automation ideas, the Settings index)
+   now goes through `core::memo`. Check: a new screen scrolls smoothly, and its render code does no file, Keychain,
+   program or network work.
+159. **A choice shows its name, and a list that grows is a dropdown** (0.11.2, 0.11.3): the database dialog's "Opens on"
+   choices were empty boxes. "SSH goes" and others were rows of buttons, one per machine. Every growing list (machines,
+   keys, people, connectors, projects) is a dropdown now. Check: each choice shows its label, and a list of 10 items
+   still fits.

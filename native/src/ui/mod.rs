@@ -5,6 +5,7 @@ pub mod projui;
 pub mod toolsui;
 pub mod acctui;
 pub mod teamui;
+pub mod dropdown;
 pub mod tree;
 pub mod editor;
 pub mod ctheme;

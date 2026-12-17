@@ -115,12 +115,13 @@ impl Workspace {
                 }))).into_any_element()).into_any_element());
         // the default for projects on this computer
         let local = self.saved.settings.claude_local.clone();
-        let mut ctl = div().flex().flex_wrap().items_center().gap(px(6.))
-            .child(chip("acct-def-mac".into(), "This device's sign-in".into(), local.is_empty()).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.claude_local.clear(); let p = w.acct_default_users(); w.acct_changed(p, cx); })));
-        for (i, name) in keys.iter().enumerate() { let n2 = name.clone(); ctl = ctl.child(chip(format!("acct-def-{i}"), name.clone(), &local == name).on_click(cx.listener(move |w, _, _, cx| { w.saved.settings.claude_local = n2.clone(); let p = w.acct_default_users(); w.acct_changed(p, cx); }))); }
+        // (0.11.3) a dropdown: the keys are a list that grows
+        let mut items = vec![crate::ui::dropdown::item("", "This device's sign-in")];
+        for name in &keys { items.push(crate::ui::dropdown::item(name.clone(), name.clone())); }
+        let ctl = self.dropdown(t, "acct-def", &local, items, "This device's sign-in", cx, |w, v, cx| { w.saved.settings.claude_local = v; let p = w.acct_default_users(); w.acct_changed(p, cx); });
         // (0.11.0) one Account table: this device, new machines, each machine; then projects with their own choice
         out.push(div().pt(px(14.)).pb(px(2.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Who uses which account").into_any_element());
-        out.push(row("This device", String::new(), ctl.into_any_element()).into_any_element());
+        out.push(row("This device", String::new(), ctl).into_any_element());
         out.extend(self.acct_machines(t, cx));
         // projects with their own account (here or on another machine): their own choice wins
         let own: Vec<(String, String, String)> = self.saved.projects.iter().filter(|p| p.claude_key.is_some()).map(|p| (p.id.clone(), p.name.clone(), self.acct_of(p))).collect();

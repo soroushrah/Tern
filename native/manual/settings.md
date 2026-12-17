@@ -158,8 +158,8 @@ checked on that machine (what matters is the machine that does the work, also fr
 
 ## Network (0.9.9)
 
-Settings → Network: the network every project on this computer uses unless it chooses its own ("This device's
-network", or "Through <machine>" with "What goes through it": Claude, Web pages, Terminals and Claude's commands),
+Settings → Network: the network every project on this computer uses unless it chooses its own ("Default", a dropdown
+since 0.11.3: "This device", or "Through <machine>" with online / not connected / not allowed in grey with "What goes through it": Claude, Web pages, Terminals and Claude's commands),
 "Projects with their own network" with "Use the default", and "Machines you own" with "Let members use <machine>'s
 network". Details in the remote topic ("Network through a machine").
 
@@ -176,7 +176,8 @@ Settings → Claude starts with **Account**:
   token `sk-ant-oat…` from `claude setup-token`, which uses that claude.ai plan and gets no claude.ai connectors such
   as Microsoft 365 or Gmail, nor Remote Control), Paste, Add. Kept in the Keychain. Each person uses their own.
 - (0.9.10) "Make a token from it" → "Make token": runs `claude setup-token` in a terminal tab (your browser opens; approve it); Tern saves the token it prints as "This device's account (token)" (read twice to be sure it is whole; never shown or logged), to choose for other machines or projects (a token gets no claude.ai connectors).
-- (0.11.0) **Who uses which account**: one table for every place, each with its own choice:
+- (0.11.0) **Who uses which account**: one table for every place, each with its own choice (0.11.3: each a dropdown,
+  since the keys are a list that grows; tap it, then the choice; Esc or a tap elsewhere closes it):
   - "This device": "This device's sign-in" or one of the keys/tokens (projects here, unless a project chooses its own);
   - "New machines": "Its own sign-in" or one of the keys/tokens (the default for machines);
   - one row per machine: "Default (<what it is now>)", "Its own sign-in" (on a server you do not own, only when its
@@ -217,7 +218,7 @@ Claude, "Who uses which account".)
 
 (0.10.0) One sheet for what a project uses, opened from its tab's right-click menu ("Project Settings…"), the account
 chip in the Claude panel, the tab's "via <machine>" label, Project → Project Settings… (⌘;) or Find Action "Project
-Settings…". Rows: **Runs on** (This device, or the machine), **Account** ("Default" with what it is now in grey,
+Settings…". Rows (0.11.3: Account and Network are dropdowns): **Runs on** (This device, or the machine), **Account** ("Default" with what it is now in grey,
 "This device's sign-in" or "<machine>'s sign-in", each key or token with "API key" / "token" in grey, "Add a key or
 token…"), **Network** ("Default", "This device", "Through <machine>" with online / not connected / not allowed, and
 what goes through it: Claude, Web pages, Terminals; a project on another machine: "<machine>'s network"), **Databases**

@@ -8,7 +8,11 @@ const SERVICE: &str = "Tern database";
 static MEM: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
 fn mem() -> bool { cfg!(test) || std::env::var("TERN_NO_ENGINE").is_ok() }
 
+/// (0.11.3) Reads are kept (core::memo): a Keychain read runs a program, and screens ask while they draw. Tern's own
+/// changes forget them at once; a change made outside Tern shows within 10 s.
+static KEPT: crate::core::memo::Memo<Option<String>> = crate::core::memo::Memo::new();
 pub fn set(id: &str, password: &str) -> Result<(), String> {
+    KEPT.forget(id);
     if password.is_empty() { remove(id); return Ok(()) }
     if mem() { MEM.lock().unwrap().get_or_insert_with(Default::default).insert(id.into(), password.into()); return Ok(()) }
     #[cfg(not(target_os = "macos"))] { return file_set(id, Some(password)) }
@@ -20,12 +24,15 @@ pub fn set(id: &str, password: &str) -> Result<(), String> {
 }
 pub fn get(id: &str) -> Option<String> {
     if mem() { return MEM.lock().unwrap().as_ref().and_then(|m| m.get(id).cloned()) }
+    KEPT.get(id, std::time::Duration::from_secs(10), "", || read(id))
+}
+fn read(id: &str) -> Option<String> {
     #[cfg(not(target_os = "macos"))] { return file_all().get(id).cloned() }
     #[allow(unreachable_code)]
     let o = Command::new("/usr/bin/security").args(["find-generic-password", "-s", SERVICE, "-a", id, "-w"]).stderr(Stdio::null()).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim_end_matches('\n').to_string())
 }
-pub fn remove(id: &str) { if mem() { if let Some(m) = MEM.lock().unwrap().as_mut() { m.remove(id); } return } #[cfg(not(target_os = "macos"))] { let _ = file_set(id, None); return } #[allow(unreachable_code)] let _ = Command::new("/usr/bin/security").args(["delete-generic-password", "-s", SERVICE, "-a", id]).stdout(Stdio::null()).stderr(Stdio::null()).status(); }
+pub fn remove(id: &str) { KEPT.forget(id); if mem() { if let Some(m) = MEM.lock().unwrap().as_mut() { m.remove(id); } return } #[cfg(not(target_os = "macos"))] { let _ = file_set(id, None); return } #[allow(unreachable_code)] let _ = Command::new("/usr/bin/security").args(["delete-generic-password", "-s", SERVICE, "-a", id]).stdout(Stdio::null()).stderr(Stdio::null()).status(); }
 
 /// Linux has no Keychain: passwords are kept in one file only this user can read (~/.tern/native/secrets.json,
 /// mode 600; a folder Tern makes for it, 700), never in Tern's state or a project. Saves take turns (a lock in this
