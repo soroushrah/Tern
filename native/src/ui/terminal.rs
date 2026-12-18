@@ -127,7 +127,14 @@ impl Workspace {
     /// Queue a task (and its steps: the first runs, the rest after it succeeds) and start what may start now.
     pub fn run_task(&mut self, t: crate::core::tasks::RunTask, after: Option<String>, cx: &mut Context<Self>) -> String { self.run_task_in(t, after, None, cx) }
     fn run_task_in(&mut self, t: crate::core::tasks::RunTask, after: Option<String>, cwd: Option<String>, cx: &mut Context<Self>) -> String {
-        let Some(p) = self.project().cloned() else { return String::new() };
+        let Some(p) = self.project().cloned() else {
+            // (0.13.0) no project open (a machine's Docker from the globe): a tab of its own in that folder
+            let Some(cwd) = cwd else { return String::new() };
+            let id = format!("r{}", crate::core::store::uid());
+            self.terms.push(TermTab { id: id.clone(), proj: String::new(), title: t.title.clone(), cmd: Some(t.cmd.clone()), cwd, surf: TermSurface::new(cx), pty: None, run: Some(RunState::Queued), heavy: t.heavy, after, env: vec![], url: None });
+            self.active_term = Some(id.clone()); self.show_term = true; self.schedule(cx); cx.notify();
+            return id
+        };
         self.run_task_for(&p, t, after, cwd, cx)
     }
     /// (0.10.0) A task of that project (not necessarily the one in view: its tab opens in that project), in `cwd` (a

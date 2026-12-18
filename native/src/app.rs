@@ -27,6 +27,9 @@ pub fn app_menu(cx: &mut App) {
     cx.on_action(|_: &ui::update::ZoomWindow, cx| ui::shell::with_ws(cx, |_, window, _| window.zoom_window()));
     cx.on_action(|_: &ui::update::HelpAsk, cx| ui::shell::with_ws(cx, |w, window, cx| w.help_ask(window, cx)));
     cx.on_action(|_: &ui::update::HelpNews, cx| { cx.open_url("https://github.com/soroushrah/Tern/releases"); });
+    // (0.13.0) File → Open Recent
+    cx.on_action(|a: &ui::recentui::OpenRecent, cx| { let root = a.root.clone(); ui::shell::with_ws(cx, move |w, _, cx| w.open_project_from(&root, cx)); });
+    cx.on_action(|_: &ui::recentui::ClearRecent, cx| ui::shell::with_ws(cx, |w, _, cx| w.recent_clear(cx)));
     cx.on_action(|_: &ui::update::ToggleAwake, cx| ui::shell::with_ws(cx, |w, _, cx| w.toggle_awake(cx)));
     cx.on_action(|_: &ui::update::InstallCli, cx| ui::shell::with_ws(cx, |w, _, cx| {
         cx.spawn(async move |w, cx| {
@@ -78,6 +81,12 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         run("New File…", "Tern.NewFile"),
         MenuItem::action("New Window", ui::update::NewWindow),
         run("Open Folder…", "Tern.OpenFolder"),
+        // (0.13.0) the macOS standard: the last 10 projects (here and on machines), then Clear Menu
+        MenuItem::submenu(Menu { name: "Open Recent".into(), disabled: false, items: {
+            let mut v: Vec<MenuItem> = ui::recentui::MENU.lock().unwrap().iter().map(|(label, root)| MenuItem::action(label.clone(), ui::recentui::OpenRecent { root: root.clone() })).collect();
+            if !v.is_empty() { v.push(MenuItem::separator()); }
+            v.push(MenuItem::action("Clear Menu", ui::recentui::ClearRecent));
+            v } }),
         MenuItem::action("New Tern Instance", ui::update::NewInstance),
         MenuItem::separator(),
         run("Save", "SaveAll"),

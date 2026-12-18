@@ -699,3 +699,32 @@ When a new bug is reported and fixed, add it here in the same change.
     show): a window opened from a full-screen Tern window (a drag, Move Tab to New Window) is shown only after it is told
     to stay in that Space; an ordinary window again once no Tern window is full screen. Test:
     `a_tab_torn_off_in_full_screen_stays_over_it`; live: full screen.
+
+## Machines and recent projects (0.13.0)
+
+220. **Every way of opening a project goes through one function** (`Workspace::open_project_from`): the "+", File →
+    Open Folder… and Open Recent, the welcome screen, Switch Project (open and recent rows), the globe's menu, a
+    machine's folder dialog, Claude's `tern_remote` open, `tern .` and Finder. A new way to open a project calls it,
+    never `add_project` directly, so a choice about where a project opens (a window) is made once. Tests:
+    `recent_projects_open_from_the_welcome_switch_project_and_the_menu`,
+    `a_machine_stays_connected_with_no_project_and_the_globe_lists_it`.
+221. **A machine stays connected until Disconnect** (closing its last project dropped its link, so its Docker, a
+    database or a project's network "Through <machine>" stopped working): closing a project never ends a link; a
+    machine left connected is connected again at the next start; ⏏ Disconnect is kept (nothing connects to it by
+    itself, also not after a restart). Test: `a_machine_stays_connected_with_no_project_and_the_globe_lists_it`.
+222. **Connecting never forces a folder**: after Connect the dialog says "Connected to <name>" with Done; a tap on a
+    machine that is not connected connects it in place. Test: `a_machine_stays_connected_with_no_project_and_the_globe_lists_it`.
+223. **A machine's state and a recent project's state are never looked up while drawing**: "offline" comes from the
+    links Tern has (`remote.states`), never a test of each machine; "not found" for a gone folder is looked for in the
+    background when a list opens (10 s apart at most). Test: `recent_projects_open_from_the_welcome_switch_project_and_the_menu`.
+224. **Everything about machines and recent projects works by touch**: ⏏ Disconnect, Open Folder…, Terminal, Docker
+    are visible buttons on the machine's row; Remove from Recent is a visible ✕ on every recent row (right-click is
+    only a second way); Clear Recent is a button. Tests: the two above.
+225. **A recent project says where it is and what happens when tapped**: a machine's name with each remote entry; a
+    machine not connected: dimmed "offline", a tap connects and opens it, and a failure ("did not answer", "not let
+    in") is said on its row and in the status bar; a gone folder: dimmed "not found", nothing opens. Test:
+    `recent_projects_open_from_the_welcome_switch_project_and_the_menu`.
+226. **A machine is usable with no project of it open**: Docker lists every connected machine (`m:<id>` places, not
+    only the active project's), and a terminal on it opens with the active project's terminals or below the welcome
+    screen. Tests: `a_machine_stays_connected_with_no_project_and_the_globe_lists_it`,
+    `a_remote_projects_docker_is_the_other_macs`.

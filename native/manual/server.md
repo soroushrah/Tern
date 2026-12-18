@@ -247,7 +247,9 @@ Codespaces and Coder do). Tern keeps a team safe from accidents and gives the ow
 
 - `tern_remote`: op list (known Macs and servers, connected or not), op connect with `pairing` (the string from
   tern-server pair, which the user gives) or `id` + `password`, op status with `machine` (connection, Tern version,
-  Claude Code there), op open with `machine` and `folder` (opens a folder there as a project).
+  Claude Code there), op open with `machine` and `folder` (opens a folder there as a project, the same way the user's
+  Open Folder… does). (0.13.0) A machine connected this way stays connected, with no project of it open, until the
+  user's ⏏ Disconnect in the globe's menu; Claude cannot disconnect it.
 - Claude can also tell the user the install line and the commands above; it never invents a pairing string.
 
 ## Limits (0.6.7)
