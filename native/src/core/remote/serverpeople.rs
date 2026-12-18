@@ -75,15 +75,14 @@ pub fn preview(inner: &Inner, person: &str) -> Value {
 /// Automations these devices made: ("old" | "new", root or "", id).
 fn automations_of(inner: &Inner, devs: &[String]) -> Vec<(&'static str, String, String)> {
     let mut v = vec![];
-    for r in super::serverauto::roots(inner) { for a in super::serverauto::load(inner, &r).automations { if devs.contains(&a.by_id) && a.enabled { v.push(("old", r.clone(), a.id)); } } }
     for a in super::serverauto2::automations(inner) { if devs.contains(&a.by) && a.on { v.push(("new", String::new(), a.id)); } }
     v
 }
 /// Turn these automations off, or give them to a device (they go on, on that person's account).
 fn set_automations(inner: &Inner, list: &[(&'static str, String, String)], to: Option<&str>) {
     for (kind, root, id) in list {
-        if *kind == "old" { super::serverauto::edit(inner, root, |st| if let Some(a) = st.automations.iter_mut().find(|a| &a.id == id) { match to { Some(d) => { a.by_id = d.to_string(); a.by_owner = host::is_owner(inner, d); } None => a.enabled = false } }); }
-        else { super::serverauto2::set_by_on(inner, id, to); }
+        // (0.13.0) only the machine's automations ("new"); the older kind is gone
+        let _ = root; if *kind == "new" { super::serverauto2::set_by_on(inner, id, to); }
     }
 }
 fn suspended_path(inner: &Inner) -> std::path::PathBuf { host::dir_of(inner).join("agents").join("suspended.json") }
@@ -134,7 +133,7 @@ pub fn reconcile(inner: &Arc<Inner>) {
             }
         } else if let Some(list) = kept.get(&person).and_then(|l| l.as_array()).cloned() {
             for x in list { let (k, r, i) = (x[0].as_str().unwrap_or(""), x[1].as_str().unwrap_or("").to_string(), x[2].as_str().unwrap_or("").to_string());
-                if k == "old" { super::serverauto::edit(inner, &r, |st| if let Some(a) = st.automations.iter_mut().find(|a| a.id == i) { a.enabled = true; }); } else { super::serverauto2::set_on_by_owner(inner, &i, true); } }
+                let _ = r; if k != "old" { super::serverauto2::set_on_by_owner(inner, &i, true); } }
             if let Some(o) = kept.as_object_mut() { o.remove(&person); }
         }
     }

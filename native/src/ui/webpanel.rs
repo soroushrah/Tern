@@ -309,10 +309,13 @@ impl Workspace {
     fn web_sync_for(&mut self, win: u64) {
         if win == crate::ui::wins::MAIN { if let Some(h) = crate::core::webtrust::take_refused().into_iter().last() { if !crate::core::webtrust::allowed(&h) { self.web.cert = Some(h); } } }
         // popups are drawn in the window in use: only its page hides under them
-        let over = self.wins.layer == win && (self.web.cert.is_some() || self.gh_signin.is_some() || self.cs_claude_ask.is_some() || self.cs_stop_note.is_some() || self.cs_stop_ask.is_some() || self.team_dlg.is_some() || self.dd.is_some() || self.copy_ask.is_some() || self.overlay.is_some() || self.choice.is_some() || self.popup.is_some() || self.db.confirm.is_some() || self.docker.confirm.is_some() || self.quit_ask
+        // (0.13.0) every card modal_open() knows (the This Window / New Window question too), and the menus
+        let over = self.wins.layer == win && (self.modal_open() || self.web.cert.is_some() || self.gh_signin.is_some() || self.cs_claude_ask.is_some() || self.cs_stop_note.is_some() || self.cs_stop_ask.is_some() || self.team_dlg.is_some() || self.dd.is_some() || self.copy_ask.is_some() || self.overlay.is_some() || self.choice.is_some() || self.popup.is_some() || self.db.confirm.is_some() || self.docker.confirm.is_some() || self.quit_ask
             || self.remote.menu || self.remote.ask.is_some() || self.files.menu.is_some() || self.files.ask.is_some() || self.files.mover.is_some() || self.files.ai_new.is_some() || self.db.picker.is_some() || self.db.menu.is_some() || self.chat.sess_menu.is_some() || self.ask_pop.is_some() || self.upd.card || self.wins.tab_menu.is_some());
-        let mine = win == crate::ui::wins::MAIN || self.wins.cur_piece().is_some_and(|p| p.kind == "web" || (p.kind == "view" && p.id == "web"));
-        let show = (mine && self.center == crate::ui::shell::Center::Web && (win != crate::ui::wins::MAIN || !self.web.hide_tabs) && !over).then(|| self.web_shown()).flatten();
+        // (0.13.0) a project window shows its pages as the main window does
+        let full = self.wins.is_full(win);
+        let mine = full || self.wins.cur_piece().is_some_and(|p| p.kind == "web" || (p.kind == "view" && p.id == "web"));
+        let show = (mine && self.center == crate::ui::shell::Center::Web && (!full || !self.web.hide_tabs) && !over).then(|| self.web_shown()).flatten();
         let before: HashSet<String> = self.web.shown_by.values().flatten().cloned().collect();
         self.web.shown_by.retain(|w, _| *w == crate::ui::wins::MAIN || self.wins.get(*w).is_some());
         self.web.shown_by.insert(win, show.clone());

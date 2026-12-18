@@ -15,7 +15,10 @@ pub fn app_menu(cx: &mut App) {
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &ui::update::CheckUpdates, cx| ui::shell::with_ws(cx, |w, _, cx| { w.overlay = None; w.check_updates(true, cx); }));
     cx.on_action(|_: &ui::update::AboutTern, cx| ui::shell::with_ws(cx, |w, _, cx| w.flash(&format!("Tern {} · a light IDE with Claude Code built in", core::update::current()), cx)));
-    cx.on_action(|_: &ui::update::NewWindow, cx| ui::shell::with_ws(cx, |w, _, cx| match core::instance::open_new_window() { Ok(n) => w.flash(&format!("Tern {n} is opening: open a project there"), cx), Err(e) => w.flash(&format!("Could not open a new window: {e}"), cx) }));
+    // (0.13.0) New Window: an empty project window in this Tern; New Tern Instance: Tern opened a second time (its own
+    // projects and sessions, as File → New Window did before)
+    cx.on_action(|_: &ui::update::NewWindow, cx| ui::shell::with_ws(cx, |w, _, cx| { w.new_project_window(cx); }));
+    cx.on_action(|_: &ui::update::NewInstance, cx| ui::shell::with_ws(cx, |w, _, cx| match core::instance::open_new_window() { Ok(n) => w.flash(&format!("Tern {n} is opening: open a project there"), cx), Err(e) => w.flash(&format!("Could not open a new Tern instance: {e}"), cx) }));
     // (0.11.1) the Window and Help menus
     // (0.12.0) the window in use; from the main window, the windows of their own go with it
     cx.on_action(|_: &ui::update::MinimizeWindow, cx| ui::shell::with_ws(cx, |w, window, _| w.wins_minimize(window)));
@@ -24,6 +27,9 @@ pub fn app_menu(cx: &mut App) {
     cx.on_action(|_: &ui::update::ZoomWindow, cx| ui::shell::with_ws(cx, |_, window, _| window.zoom_window()));
     cx.on_action(|_: &ui::update::HelpAsk, cx| ui::shell::with_ws(cx, |w, window, cx| w.help_ask(window, cx)));
     cx.on_action(|_: &ui::update::HelpNews, cx| { cx.open_url("https://github.com/soroushrah/Tern/releases"); });
+    // (0.13.0) File → Open Recent
+    cx.on_action(|a: &ui::recentui::OpenRecent, cx| { let root = a.root.clone(); ui::shell::with_ws(cx, move |w, _, cx| w.open_project_asking(&root, cx)); });
+    cx.on_action(|_: &ui::recentui::ClearRecent, cx| ui::shell::with_ws(cx, |w, _, cx| w.recent_clear(cx)));
     cx.on_action(|_: &ui::update::ToggleAwake, cx| ui::shell::with_ws(cx, |w, _, cx| w.toggle_awake(cx)));
     cx.on_action(|_: &ui::update::InstallCli, cx| ui::shell::with_ws(cx, |w, _, cx| {
         cx.spawn(async move |w, cx| {
@@ -75,6 +81,13 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         run("New File…", "Tern.NewFile"),
         MenuItem::action("New Window", ui::update::NewWindow),
         run("Open Folder…", "Tern.OpenFolder"),
+        // (0.13.0) the macOS standard: the last 10 projects (here and on machines), then Clear Menu
+        MenuItem::submenu(Menu { name: "Open Recent".into(), disabled: false, items: {
+            let mut v: Vec<MenuItem> = ui::recentui::MENU.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(label, root)| MenuItem::action(label.clone(), ui::recentui::OpenRecent { root: root.clone() })).collect();
+            if !v.is_empty() { v.push(MenuItem::separator()); }
+            v.push(MenuItem::action("Clear Menu", ui::recentui::ClearRecent));
+            v } }),
+        MenuItem::action("New Tern Instance", ui::update::NewInstance),
         MenuItem::separator(),
         run("Save", "SaveAll"),
         MenuItem::action("Close Tab", ui::actions::RunAction { id: "CloseContent".into() }),

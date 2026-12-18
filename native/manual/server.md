@@ -106,8 +106,9 @@ Codespaces and Coder do). Tern keeps a team safe from accidents and gives the ow
   that project "<person> is working here" with **My own copy** (first: a git worktree and branch of its own on the
   server, so a branch switch or a commit never mixes your work with theirs; merged back with Review & merge or a pull
   request) and **Same folder**. The choice is kept for the project.
-- **Old-style automations** of a project: changed, paused, run or deleted by who made them (their person) or the owner;
-  a member's "Pause all" pauses only their own automations. A save keeps it its maker's.
+- **Automations and connectors** (Agents): changed, turned on or off, run or deleted by who made them (their person)
+  or the owner; a save keeps it its maker's. (0.13.0: the older automations of steps are gone; Pause all is the
+  owner's switch for the whole server.)
 - **Usage:** a member sees their own; the owner sees everyone's (with each person's company-key spending this month).
 - **Team page** (owner: Settings → My machines → the server → **Team…**; members see the people and roles only):
   - each person with their role (owner / member / viewer), what runs ("2 running", "connected", "suspended", "access
@@ -247,7 +248,9 @@ Codespaces and Coder do). Tern keeps a team safe from accidents and gives the ow
 
 - `tern_remote`: op list (known Macs and servers, connected or not), op connect with `pairing` (the string from
   tern-server pair, which the user gives) or `id` + `password`, op status with `machine` (connection, Tern version,
-  Claude Code there), op open with `machine` and `folder` (opens a folder there as a project).
+  Claude Code there), op open with `machine` and `folder` (opens a folder there as a project, the same way the user's
+  Open Folder… does). (0.13.0) A machine connected this way stays connected, with no project of it open, until the
+  user's ⏏ Disconnect in the globe's menu; Claude cannot disconnect it.
 - Claude can also tell the user the install line and the commands above; it never invents a pairing string.
 
 ## Limits (0.6.7)

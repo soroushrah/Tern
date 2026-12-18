@@ -13,9 +13,9 @@ Tern's Docker view shows the containers, images, volumes and networks of several
 
 ## Places (left panel)
 
-- Order: "This device" (subtitle "Colima, OrbStack or Docker Desktop"), then the project's machine (remote projects only; named after its host name while connected, else its short ID; subtitle "this project's machine"), then SSH servers in the order they were added (subtitle "ssh user@host").
+- Order: "This device" (subtitle "Colima, OrbStack or Docker Desktop"), then the project's machine (remote projects only; named after its host name while connected, else its name; subtitle "this project's machine"), then (0.13.0) every other connected machine (subtitle "connected machine": no project of it needs to be open; the globe's "Docker" opens its place, also with no project open), then SSH servers in the order they were added (subtitle "ssh user@host").
 - Subtitle status: "N running · …" once read, "not reached · …" on error. The box icon turns blue when the place was reached; a spinner shows during the first read.
-- Default place: the other Mac in a remote project, else This Mac. The choice is not saved across restarts.
+- Default place: the project's machine in a remote project, else This device. The choice is not saved across restarts. A shell or logs in a terminal tab for a machine's place run on that machine (in the project's terminals for the project's machine, else in its home folder).
 - Clicking a place selects it and reads it now. Servers have "⋯" (edit). Header: "Docker", a refresh button, "+ Server" ("Add a server whose Docker you reach over SSH").
 - Search box "Search containers": filters the selected place's list by name or image (not the right-hand tables).
 - Containers are grouped by Compose project (label `com.docker.compose.project`): header with project name and "running/total" (click collapses; kept in memory). Containers outside Compose follow, without a header.

@@ -237,10 +237,14 @@ impl Workspace {
             // Tern Servers are reached at their known address
             for m in &saved.settings.remote_macs { if !m.addr.is_empty() { crate::core::remote::set_addr(&m.id, &m.addr); } }
             crate::core::awake::apply(&saved.settings.keep_awake);
-            for id in saved.projects.iter().filter_map(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())).collect::<std::collections::BTreeSet<_>>() { let _ = crate::core::remote::link(&id); }
+            // (0.13.0) and the machines left connected (no project of them needed), until Disconnect
+            // (a machine disconnected by the person stays so, also with a project of it open)
+            let off: std::collections::HashSet<String> = saved.settings.remote_macs.iter().filter(|m| m.disconnected).map(|m| m.id.clone()).collect();
+            for id in &off { crate::core::remote::disconnect(id); }
+            for id in saved.projects.iter().filter_map(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())).chain(saved.settings.remote_macs.iter().filter(|m| m.linked).map(|m| m.id.clone())).filter(|id| !off.contains(id)).collect::<std::collections::BTreeSet<_>>() { let _ = crate::core::remote::link(&id); }
         }
         // Claude's database tools ask this Tern (a local socket)
-        if std::env::var("TERN_NO_ENGINE").is_err() { crate::core::db::mcp::listen(); crate::core::automation::listen_hooks(crate::core::automation::HOOK_PORT); }
+        if std::env::var("TERN_NO_ENGINE").is_err() { crate::core::db::mcp::listen(); }
         // (0.11.0) every conversation shown whole again, from Claude Code's own transcripts
         { let w2 = cx.entity().downgrade(); cx.spawn(async move |_, cx| { let _ = w2.update(cx, |w, cx| w.restore_from_transcripts(cx)); }).detach(); }
         // developer aid: TERN_OPEN_SCREEN=usage opens that chat screen in the active session (screenshots, checks)
@@ -296,6 +300,8 @@ impl Workspace {
         let show_claude = saved.layout.claude_open;
         // (0.8.5) a project's JDK / Android SDK path of before moves into its runtimes (core/runtimes.rs)
         let mut saved = saved; let migrated = crate::core::runtimes::migrate_local(&mut saved);
+        // (0.13.0) the projects open now are known to Recent (an older Tern kept no list)
+        for (r, n, m) in saved.projects.iter().map(|p| (p.root.clone(), p.name.clone(), crate::core::remote::split(&p.root).and_then(|(id, _)| saved.settings.remote_macs.iter().find(|m| m.id == id).map(|m| m.name.clone())).unwrap_or_default())).collect::<Vec<_>>() { crate::core::recent::known(&mut saved.recent, &r, &n, &m, 0); }
         let mut w = Workspace { wins: Default::default(), pkg: Default::default(), dbg: Default::default(), editx: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
@@ -303,7 +309,7 @@ impl Workspace {
         w.search_settings_changed();
         // database connections: this Mac's store
         w.db_refresh_store();
-        w.auto.boot = crate::core::automation::now();
+        w.auto.boot = crate::core::team::now();
         // what a quit left behind is settled as soon as the window is up (not at the first 20 s tick)
         cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(1500)).await; let _ = w.update(cx, |w, cx| { if !w.auto.reconciled { w.auto.reconciled = true; w.team_reconcile(cx); } }); }).detach();
         let (km, src) = crate::core::keymap::load(); w.keymap = km; w.keymap_source = src;
@@ -333,6 +339,9 @@ impl Workspace {
  if w.saved.settings.auto_save { w.flush_saves(cx); } w.db_sync_saved(cx); w.terms_snapshot(); store::save(&crate::ui::chat::logic::slim_saved(&w.saved)); async {} }).detach();
         // (0.11.1) the shell tabs kept last time
         w.restore_terms(cx);
+        // (0.13.0) File → Open Recent, kept in step with the list (a closed project comes first)
+        w.recent_menu_sync(cx);
+        cx.spawn(async move |w, cx| loop { cx.background_executor().timer(std::time::Duration::from_secs(2)).await; if w.update(cx, |w, cx| w.recent_menu_sync(cx)).is_err() { break } }).detach();
         // (0.12.0) the windows of their own of last time open once this window is up
         w.wins.main = Some(window.window_handle());
         if !w.saved.windows.is_empty() { w.wins.restore = Some(w.saved.windows.clone()); }
@@ -363,10 +372,10 @@ impl Workspace {
     /// A folder opens as a project; a file opens in the project that holds it (or its folder as a new project).
     pub fn open_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let p = std::path::Path::new(path);
-        if p.is_dir() { add_project(&mut self.saved, path); self.refresh_project(); self.persist(); cx.notify(); return }
+        if p.is_dir() { self.open_project_from(path, cx); return }
         if p.is_file() {
             let owner = self.saved.projects.iter().filter(|x| path.starts_with(&format!("{}/", x.root))).max_by_key(|x| x.root.len()).map(|x| x.id.clone());
-            match owner { Some(id) => { self.saved.active_id = Some(id); self.refresh_project(); } None => { let d = p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default(); add_project(&mut self.saved, &d); self.refresh_project(); } }
+            match owner { Some(id) => { self.saved.active_id = Some(id); self.refresh_project(); } None => { let d = p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default(); self.open_project_from(&d, cx); } }
             self.open_file(path, window, cx);
         }
     }
@@ -589,9 +598,6 @@ impl Workspace {
                 .children(lines.into_iter().map(|l| div().text_size(px(13.)).text_color(t.mu).child(l)))
                 .child(div().flex().justify_end().gap(px(8.)).pt(px(4.))
                     .child(div().id("quit-cancel").relative().child(probe("quit-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.quit_ask = false; cx.notify(); })))
-                    // automations on: they keep running when Tern is hidden (not when it quits)
-                    .when(self.saved.automations.iter().any(|a| a.enabled) && !self.saved.automations_paused, |d| d.child(div().id("quit-hide").relative().child(probe("quit-hide")).child(ghost(t).child("Keep running in the background"))
-                        .on_click(cx.listener(|w, _, _, cx| { w.quit_ask = false; cx.hide(); cx.notify(); }))))
                     .child(div().id("quit-yes").relative().child(probe("quit-yes")).child(div().h(px(28.)).px(px(14.)).flex().items_center().rounded(px(8.)).cursor_pointer().bg(if danger { t.red } else { t.clay }).text_color(gpui_kit::white()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Quit"))
                         .on_click(cx.listener(|w, _, _, cx| { w.quit_ask = false; w.db.quit_ok = true; cx.quit(); })))))
             .into_any_element())
@@ -607,12 +613,15 @@ impl Workspace {
 
     fn title_bar(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let active = self.saved.active_id.clone();
-        let order: Vec<String> = self.saved.projects.iter().map(|p| p.id.clone()).collect(); let tt = *t;
-        let tabs = self.saved.projects.iter().map(|p| {
+        // (0.13.0) this window's projects: a project in a project window shows there only
+        let gw = self.wins.cur_id();
+        let mine = self.win_projects();
+        let order: Vec<String> = mine.clone(); let tt = *t;
+        let tabs = mine.iter().filter_map(|id| self.saved.projects.iter().find(|p| &p.id == id)).map(|p| {
             let on = Some(&p.id) == active.as_ref(); let id = p.id.clone(); let close = p.id.clone();
             let (drag_id, drop_id, over_id, order) = (p.id.clone(), p.id.clone(), p.id.clone(), order.clone());
             let ren = self.proj_rename.as_ref().filter(|(r, _)| *r == p.id).map(|(_, i)| i.clone()); let menu = p.id.clone();
-            div().id(SharedString::from(format!("ptab-{}", p.id))).relative().child(probe(format!("ptab-{}", p.id))).h(px(32.)).px(px(12.)).rounded(px(10.)).flex().items_center().gap(px(8.))
+            div().id(SharedString::from(format!("ptab-{}", p.id))).relative().child(probe(format!("ptab-{}", p.id))).child(crate::ui::wins::geo(gw, crate::ui::wins::main_key("project", &p.id))).h(px(32.)).px(px(12.)).rounded(px(10.)).flex().items_center().gap(px(8.))
                 .text_size(px(14.)).font_weight(FontWeight::MEDIUM).border_1()
                 .when(on, |d| d.bg(t.island2).border_color(t.bd2).text_color(t.tx)).when(!on, |d| d.border_color(gpui_kit::transparent_black()).text_color(t.mu).hover(|s| s.bg(t.hover)))
                 .child(div().size(px(8.)).rounded(px(4.)).bg(hex(&p.color)))
@@ -628,10 +637,13 @@ impl Workspace {
                 // renamed: the folder it stands for on hover
                 // (0.10.0) where it is, in short: "~/Projects/shop", or "Office server: /home/me/api" (a remote tab said nothing)
                 .when(ren.is_none(), |d| { let words = self.root_words(&p.root); d.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(words.clone()).build(window, cx)) })
+                .when(on && ren.is_none(), |d| { let m2 = p.id.clone(); d.child(div().id(SharedString::from(format!("pmenu-{}", p.id))).relative().child(probe(format!("pmenu-{}", p.id))).opacity(0.6).rounded(px(5.)).px(px(2.)).hover(|s| s.opacity(1.).bg(t.bd2)).text_color(t.mu).child("⋯")
+                    .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = None; w.proj_menu = Some((m2.clone(), e.position())); cx.notify(); }))) })
                 .when(on, |d| d.child(div().id(SharedString::from(format!("pclose-{close}"))).opacity(0.5).rounded(px(5.)).hover(|s| s.opacity(1.).bg(t.bd2))
                     .child(icon("x", 12., t.mu)).on_click(cx.listener(move |w, _, _, cx| { w.close_project(&close); cx.notify(); }))))
                 // drag a project onto another to put it there, like session tabs
-                .on_drag(crate::ui::chat::TabDrag { kind: "project", id: drag_id, title: p.name.clone() }, move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }))
+                // (0.13.0) out of the bar it becomes a project window of its own; onto another window's project tabs it joins them
+                .on_drag(crate::ui::chat::TabDrag { kind: "project", id: drag_id, title: p.name.clone() }, |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
                 .drag_over::<crate::ui::chat::TabDrag>(move |st, d: &crate::ui::chat::TabDrag, _, _| { let (f, t2) = (order.iter().position(|x| *x == d.id), order.iter().position(|x| *x == over_id)); match (d.kind, f, t2) { ("project", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st } })
                 .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "project" { w.move_project(&d.id, &drop_id, cx); } }))
                 // a double-click renames the tab in place; a right-click: Rename…, Use the folder's name, Close
@@ -641,10 +653,10 @@ impl Workspace {
         div().h(px(48.)).flex_none().flex().items_center().gap(px(14.)).pl(px(86.)).pr(px(14.))
             // Tern open a second time: say which window this is (each has its own projects)
             .when(!crate::core::instance::is_main(), |d| d.child(div().px(px(8.)).h(px(22.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.mu).child(format!("Window {}", crate::core::instance::n()))))
-            .child(div().flex().gap(px(4.)).items_center().children(tabs)
-                .child(iconbtn(t).id("open-folder").hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| w.pick_folder(cx))))
+            .child(div().relative().flex().gap(px(4.)).items_center().child(crate::ui::wins::geo(gw, "bar:project".into())).children(tabs)
+                .child(iconbtn(t).id("open-folder").relative().child(probe("open-folder")).hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Open Folder…").build(window, cx)).on_click(cx.listener(|w, _, window, cx| w.open_folder(window, cx))))
                 // the globe: your Macs (menu), or Connect to a Mac
-                .child(div().relative().child(iconbtn(t).id("connect-mac").relative().child(probe("connect-mac")).hover(|s| s.bg(t.hover)).child(icon("globe", 15., t.mu)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Machines: open a folder on another machine").build(window, cx)).on_click(cx.listener(|w, e: &gpui_kit::ClickEvent, window, cx| { if w.saved.settings.remote_macs.is_empty() { w.open_remote(window, cx); } else { w.remote.menu = !w.remote.menu; if w.remote.menu { w.remote_read_loads(cx); } w.remote.menu_at = Some(e.position()); cx.notify(); } })))))
+                .child(div().relative().child(iconbtn(t).id("connect-mac").relative().child(probe("connect-mac")).hover(|s| s.bg(t.hover)).child(icon("globe", 15., t.mu)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Machines").build(window, cx)).on_click(cx.listener(|w, e: &gpui_kit::ClickEvent, window, cx| { if w.saved.settings.remote_macs.is_empty() { w.open_remote(window, cx); } else { w.remote.menu = !w.remote.menu; if w.remote.menu { w.remote_read_loads(cx); } w.remote.menu_at = Some(e.position()); cx.notify(); } })))))
             .child(div().flex_1().h_full())
             .child(iconbtn(t).id("run").hover(|s| s.bg(t.hover)).child(icon("play", 15., t.green)).on_click(cx.listener(|w, _, window, cx| w.open_overlay("run", window, cx))))
             .child(div().id("search-pill").h(px(32.)).w(px(280.)).rounded(px(10.)).bg(t.island).border_1().border_color(t.bd).text_color(t.mu)
@@ -755,14 +767,29 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn welcome(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        div().flex_1().flex().items_center().justify_center().child(
-            div().flex().flex_col().items_center().text_color(t.mu)
+    /// No project open: the welcome (Open a folder, the recent projects), or a machine's Docker chosen from the globe;
+    /// a terminal on a machine opened from the globe sits below (0.13.0: a machine is used with no project of it open).
+    fn welcome(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let docker = self.center == Center::Docker;
+        let show_term = self.show_term && self.proj_terms().next().is_some();
+        let mid: AnyElement = if docker {
+            let back = div().id("welcome-back").relative().child(probe("welcome-back")).cursor_pointer().flex_none().h(px(30.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(8.)).text_size(px(13.)).text_color(t.mu).hover(|s| s.bg(t.hover)).child("← Welcome")
+                .on_click(cx.listener(|w, _, _, cx| { w.center = Center::Editor; cx.notify(); }));
+            let panel = self.docker_panel(t, window, cx); let view = self.docker_view(t, window, cx);
+            div().flex_1().min_h_0().flex().flex_col().px(px(8.)).child(div().flex_none().pb(px(6.)).flex().child(back))
+                .child(div().flex_1().min_h_0().flex().child(panel).child(self.resizer(t, "db", true, cx)).child(view)).into_any_element()
+        } else {
+            let recent = self.welcome_recent(t, cx);
+            div().id("welcome").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().items_center().child(div().flex_none().w_full().pt(px(60.)).pb(px(40.)).flex().flex_col().items_center().text_color(t.mu)
                 .child(claude_mark(84., None))
                 .child(div().text_size(px(44.)).font_weight(FontWeight::BOLD).text_color(t.tx).child("Tern"))
                 .child(div().my(px(14.)).child("A light IDE built around Claude Code: you and your agents, in one place."))
-                .child(primary(t).id("open-folder-big").h(px(40.)).px(px(22.)).text_size(px(14.)).rounded(px(12.)).child("Open a folder").on_click(cx.listener(|w, _, _, cx| w.pick_folder(cx)))))
-            .into_any_element()
+                .child(primary(t).id("open-folder-big").relative().child(probe("open-folder-big")).h(px(40.)).px(px(22.)).text_size(px(14.)).rounded(px(12.)).child("Open a folder").on_click(cx.listener(|w, _, window, cx| w.open_folder(window, cx))))
+                .children(recent)).into_any_element()
+        };
+        let mut col = div().flex_1().min_h_0().flex().flex_col().child(mid);
+        if show_term { let tm = self.terminal_panel(t, window, cx); col = col.child(self.resizer(t, "term", false, cx)).child(div().h(px(self.saved.layout.term)).flex_none().flex().px(px(8.)).child(tm)); }
+        col.into_any_element()
     }
 
     fn tree_panel(&self, t: &Theme, p: &Project, cx: &mut Context<Self>) -> AnyElement {
@@ -874,20 +901,21 @@ impl Workspace {
     pub(crate) fn pick_folder(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Open".into()) });
         cx.spawn(async move |w, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await { if let Some(p) = paths.first() { let root = p.to_string_lossy().to_string(); let _ = w.update(cx, |w, cx| { add_project(&mut w.saved, &root); w.refresh_project(); w.persist(); cx.notify(); }); } }
+            if let Ok(Ok(Some(paths))) = rx.await { if let Some(p) = paths.first() { let root = p.to_string_lossy().to_string(); let _ = w.update(cx, |w, cx| w.open_project_asking(&root, cx)); } }
         }).detach();
     }
     pub fn close_project_pub(&mut self, id: &str) { self.close_project(id) }
     fn close_project(&mut self, id: &str) {
-        // the last project of a remote Mac: its connection ends too
-        let mac = self.saved.projects.iter().find(|p| p.id == id).and_then(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string()));
+        // (0.13.0) the machine of its last project stays connected (until Disconnect, in the globe's menu); the project
+        // is first in Recent
+        if let Some(p) = self.saved.projects.iter().find(|p| p.id == id) { let (root, name) = (p.root.clone(), p.name.clone()); let m = crate::core::remote::split(&root).map(|x| self.machine_label(x.0)).unwrap_or_default(); crate::core::recent::note(&mut self.saved.recent, &root, &name, &m, crate::core::claude::now_ms()); }
         // its database connections and consoles are kept with the folder (the store); its tabs close
         self.db.tabs.retain(|t| t.project != id);
         // Search Everywhere's lists of the folder are freed (a remote machine frees its own when no one searches)
         if let Some(r) = self.saved.projects.iter().find(|p| p.id == id).map(|p| p.root.clone()) { if !crate::core::remote::is_remote(&r) && !self.saved.projects.iter().any(|p| p.id != id && p.root == r) { crate::core::findex::forget(&r); } }
         self.saved.projects.retain(|p| p.id != id);
-        if let Some(m) = mac { if !self.saved.projects.iter().any(|p| p.root.starts_with(&crate::core::remote::join(&m, ""))) { crate::core::remote::drop_link(&m); } }
-        self.saved.active_id = self.saved.projects.last().map(|p| p.id.clone());
+        // (0.13.0) the window's next project (a project window's own; the main window's), when it was the one shown
+        if self.saved.active_id.as_deref() == Some(id) || self.saved.active_id.as_ref().is_some_and(|a| !self.saved.projects.iter().any(|p| &p.id == a)) { self.saved.active_id = self.win_projects().last().cloned(); }
         self.refresh_project(); self.persist();
     }
     /// Settings → Shortcuts: give an action these keys (Some), none (Some(None) via clear), or its default (reset).
@@ -922,6 +950,9 @@ impl Workspace {
     }
     /// A project tab dropped onto another: it takes that place.
     pub fn move_project(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        // (0.13.0) in a project window: its own order
+        let gw = self.wins.cur_id();
+        if gw != crate::ui::wins::MAIN { if let Some(w) = self.wins.get_mut(gw) { let (Some(i), Some(j)) = (w.pieces.iter().position(|x| x.id == from), w.pieces.iter().position(|x| x.id == to)) else { return }; let p = w.pieces.remove(i); w.pieces.insert(j, p); w.active = j; } self.wins_changed(cx); cx.notify(); return }
         let ps = &mut self.saved.projects;
         let (Some(i), Some(j)) = (ps.iter().position(|x| x.id == from), ps.iter().position(|x| x.id == to)) else { return };
         if i == j { return }
@@ -975,9 +1006,12 @@ pub fn folder_name(root: &str) -> String {
 
 pub fn add_project(s: &mut Saved, root: &str) {
     let root = root.trim_end_matches('/').to_string();
-    if let Some(p) = s.projects.iter().find(|p| p.root == root) { s.active_id = Some(p.id.clone()); return }
+    // (0.13.0) first in Recent (a machine's project with the machine's name)
+    let machine = crate::core::remote::split(&root).and_then(|(id, _)| s.settings.remote_macs.iter().find(|m| m.id == id).map(|m| m.name.clone())).unwrap_or_default();
+    if let Some(p) = s.projects.iter().find(|p| p.root == root) { s.active_id = Some(p.id.clone()); let name = p.name.clone(); crate::core::recent::note(&mut s.recent, &root, &name, &machine, crate::core::claude::now_ms()); return }
     let id = store::uid();
     let name = folder_name(&root);
+    crate::core::recent::note(&mut s.recent, &root, &name, &machine, crate::core::claude::now_ms());
     let color = store::COLORS[s.projects.len() % store::COLORS.len()].to_string();
     s.projects.push(Project { own_copy: None, id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), editor_split: None, bookmarks: vec![], java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0, net: None, claude_key: None });
     s.active_id = Some(id);
@@ -987,7 +1021,14 @@ gpui_kit::actions!(tern, [Save]);
 pub fn bind_keys(cx: &mut App) { cx.bind_keys([gpui_kit::KeyBinding::new("cmd-s", Save, None)]); }
 
 impl Render for Workspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement { self.full_root(crate::ui::wins::MAIN, window, cx) }
+}
+
+impl Workspace {
+    /// A whole Tern window: the main window, or (0.13.0) a project window (its context is in while it draws): its
+    /// project tabs, rail, panels, Claude and status line.
+    pub fn full_root(&mut self, win: u64, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let main = win == crate::ui::wins::MAIN;
         // edits a language server asked for (a quick fix's command)
         self.lang_apply_pending(window, cx);
         // (0.9.1) recently used tabs, the split's groups, the bookmarks' marks (ui/editx.rs)
@@ -996,9 +1037,9 @@ impl Render for Workspace {
         self.pkg_tick(cx);
         self.debug_tick(cx);
         // (0.12.0) the main window's own context; what lives in a window of its own is not shown here (ui/wins.rs)
-        self.wins_main_frame(window, cx);
+        if main { self.wins_main_frame(window, cx); } else { self.wins_full_frame(win, cx); }
         // native web pages: only the one to show now is visible (never over a popup or another view)
-        self.web_sync();
+        if main { self.web_sync(); } else { self.web_sync_win(); }
         crate::ui::kit::set_view_width(window.viewport_size().width);
         // restore the open file of the active project (tabs are opened lazily, like today's Tern)
         if let Some(path) = self.project().and_then(|p| p.active.clone()) {
@@ -1020,12 +1061,13 @@ impl Render for Workspace {
             // files of another Mac: asked for again (shown when they come, unless edited here)
             for p in self.editors.docs.keys().filter(|p| crate::core::remote::is_remote(p)).cloned().collect::<Vec<_>>() { if !self.editors.is_dirty(&p, cx) { crate::core::remote::read_async(&p); } } }
         crate::ui::chat::rows::DARK.with(|d| d.set(!self.light())); crate::ui::chat::rows::md_new_frame();
-        if self.saved.layout.claude_open != self.show_claude { self.saved.layout.claude_open = self.show_claude; self.persist(); }
+        if main && self.saved.layout.claude_open != self.show_claude { self.saved.layout.claude_open = self.show_claude; self.persist(); }
         if self.retheme { self.retheme = false; crate::ui::kit::set_zoom(self.saved.settings.ui_zoom); crate::ui::ctheme::apply(&self.theme(), cx); for u in self.panes_ui.values_mut() { u.ui_ver += 1; } }
-        if let Some(f) = self.focus_later.take() { f.update(cx, |s, cx| s.focus(window, cx)); }
+        // (0.13.0) only in the window in use (a project window draws here too)
+        if self.full_of(self.wins.in_use) == win { if let Some(f) = self.focus_later.take() { f.update(cx, |s, cx| s.focus(window, cx)); } }
         let t = self.theme();
         let body: AnyElement = match self.project() {
-            None => self.welcome(&t, cx),
+            None => self.welcome(&t, window, cx),
             Some(p) => {
                 let p = p.clone();
                 let side = self.saved.layout.claude_dock == "side";
@@ -1066,10 +1108,12 @@ impl Render for Workspace {
             }
         };
         // (0.12.0) the popups, cards and menus are drawn in the window in use (this one, or a window of its own)
-        let layers = if self.wins.layer == crate::ui::wins::MAIN || self.wins.get(self.wins.layer).is_none() { self.layers(&t, window, cx) } else { vec![] };
+        let layers = if self.wins.layer == win || (main && self.wins.get(self.wins.layer).is_none()) { self.layers(&t, window, cx) } else { vec![] };
+        // (0.13.0) the window's title (Window menu, ⌘`, Mission Control): its project's name
+        self.win_title(win, window);
         let root = div().size_full().relative().flex().flex_col().bg(t.bg).text_color(t.tx).font_family(SANS).text_size(px(14.))
             // (0.12.0) every event of the window: the window in use, and tab drags across windows (ui/wins.rs)
-            .child(self.win_events(crate::ui::wins::MAIN, cx))
+            .child(self.win_events(win, cx))
             .child(self.title_bar(&t, cx))
             .children(self.remote_banner(&t, cx))
             .child(body)
@@ -1077,9 +1121,6 @@ impl Render for Workspace {
             .children(layers);
         self.root_behavior(root, cx)
     }
-}
-
-impl Workspace {
     /// (0.12.0) What every Tern window does with keys, actions and the mouse (the main window and windows of their own
     /// alike): each action acts in the window it came from (ui/wins.rs `act_in`).
     pub fn root_behavior(&self, d: gpui_kit::Div, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -1089,7 +1130,7 @@ impl Workspace {
             // a click anywhere on Tern takes the keyboard back from a web page
             .capture_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { if w.web_key(e, window, cx) { cx.stop_propagation(); } }))
             .capture_any_mouse_down(cx.listener(|w, _, _, _| w.web_take_keyboard()))
-            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() | w.wins.tab_menu.take().is_some() | w.chat.sess_menu.take().is_some() | w.proj_menu.take().is_some() | std::mem::take(&mut w.remote.menu) | w.db.picker.take().is_some() | w.db.menu.take().is_some() | w.files.menu.take().is_some() | w.debug_close_popups() | w.run_close_popups() { cx.notify(); } }))
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() | w.wins.tab_menu.take().is_some() | w.chat.sess_menu.take().is_some() | w.proj_menu.take().is_some() | w.remote.recent.menu.take().is_some() | std::mem::take(&mut w.remote.menu) | w.db.picker.take().is_some() | w.db.menu.take().is_some() | w.files.menu.take().is_some() | w.debug_close_popups() | w.run_close_popups() { cx.notify(); } }))
             .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(|w, _, _, cx| { if w.chat.sess_menu.take().is_some() | w.proj_menu.take().is_some() | w.wins.tab_menu.take().is_some() { cx.notify(); } }))
             .on_scroll_wheel(cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() { cx.notify(); } }))
             .on_action(cx.listener(|w, _: &Save, window, cx| { w.act_in(window, cx); w.save_active(cx); }))
@@ -1171,6 +1212,10 @@ impl Workspace {
                 .child(item("pm-rename", "Rename…").on_click(cx.listener(move |w, _, window, cx| w.start_proj_rename(&p1, window, cx))))
                 .when(renamed, |d| d.child(item("pm-folder-name", "Use the folder's name").on_click(cx.listener(move |w, _, _, cx| { w.proj_menu = None; w.set_proj_name(&p2, ""); cx.notify(); }))))
                 .child({ let p4 = pid.clone(); item("pm-settings", "Project Settings…").on_click(cx.listener(move |w, _, _, cx| w.open_proj_dlg(&p4, cx))) })
+                // (0.13.0) a project in a window of its own: a whole window with its own project tabs, in this Tern
+                .child(div().h(px(1.)).my(px(4.)).bg(t.bd))
+                .when(self.win_projects().len() > 1, |d| { let p5 = pid.clone(); d.child(item("pm-new-window", "Move to New Window").on_click(cx.listener(move |w, _, _, cx| { w.proj_menu = None; let pc = crate::core::store::Piece { kind: "project".into(), id: p5.clone(), pid: p5.clone() }; w.move_to_new_window(pc, None, cx); cx.notify(); }))) })
+                .when(self.wins.holder("project", &pid).is_some(), |d| { let p6 = pid.clone(); d.child(item("pm-main-window", "Move to Main Window").on_click(cx.listener(move |w, _, _, cx| { w.proj_menu = None; let pc = crate::core::store::Piece { kind: "project".into(), id: p6.clone(), pid: p6.clone() }; w.move_to_window(pc, crate::ui::wins::MAIN, None, cx); w.win_front(crate::ui::wins::MAIN, cx); cx.notify(); }))) })
                 .child(div().h(px(1.)).my(px(4.)).bg(t.bd))
                 .child(item("pm-close", "Close project").on_click(cx.listener(move |w, _, _, cx| { w.proj_menu = None; w.close_project(&p3); cx.notify(); })))
         });
@@ -1179,6 +1224,8 @@ impl Workspace {
         v.extend(choice.into_iter().map(|e| e.into_any_element()));
         v.extend(popup.into_iter().map(|e| e.into_any_element()));
         v.extend(askpop.into_iter().map(|e| e.into_any_element()));
+        // (0.13.0) This Window / New Window for a project being opened
+        v.extend(self.where_card(&t, cx));
         v.extend(smenu.into_iter().map(|e| e.into_any_element()));
         v.extend(pmenu.into_iter().map(|e| e.into_any_element()));
         v.extend(self.proj_dlg_view(&t, cx).into_iter().map(|e| e.into_any_element()));
@@ -1203,6 +1250,7 @@ impl Workspace {
         v.extend(self.editx_popups(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.debug_popups(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.run_popups(&t, cx).into_iter().map(|e| e.into_any_element()));
+        v.extend(self.recent_menu_view(&t, window, cx));
         v.extend(self.quit_card(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.tab_menu_view(&t, window, cx));
         v

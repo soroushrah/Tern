@@ -202,7 +202,7 @@ pub fn summarize(name: &str, input: &Value, root: &str) -> Summary {
                         // Tern's own tools say what they do, in Tern's words (not "Database")
                         let s = |k: &str| input[k].as_str().unwrap_or("").chars().take(80).collect::<String>();
                         match x {
-                            "tern_automation" => format!("Tern · automation {}{}", s("op"), { let n = input["automation"]["name"].as_str().map(str::to_string).unwrap_or(s("id")); if n.is_empty() { String::new() } else { format!(" {n}") } }),
+                            "tern_automate" => format!("Tern · automation {}{}", s("op"), { let n = input["automation"]["name"].as_str().map(str::to_string).unwrap_or(s("id")); if n.is_empty() { String::new() } else { format!(" {n}") } }),
                             "tern_send" => format!("Tern · task to {}: {}", s("to"), if s("title").is_empty() { s("task") } else { s("title") }),
                             "tern_inbox" => format!("Tern · Inbox {}{}", if s("op").is_empty() { "list".into() } else { s("op") }, if s("id").is_empty() { String::new() } else { format!(" {}", s("id")) }),
                             "tern_help" => format!("Tern · manual{}", [s("topic"), s("search")].iter().filter(|v| !v.is_empty()).map(|v| format!(" {v}")).collect::<String>()),
@@ -456,7 +456,7 @@ mod label_tests {
     fn terns_tools_are_labelled_by_what_they_do() {
         let s = |n: &str, v: Value| summarize(&format!("mcp__tern-db__{n}"), &v, "/p").summary;
         assert_eq!(s("tern_help", serde_json::json!({"topic": "agents"})), "Tern · manual agents");
-        assert_eq!(s("tern_automation", serde_json::json!({"op": "save", "automation": {"name": "Daily"}})), "Tern · automation save Daily");
+        assert_eq!(s("tern_automate", serde_json::json!({"op": "save", "automation": {"name": "Daily"}})), "Tern · automation save Daily");
         assert_eq!(s("tern_send", serde_json::json!({"to": "Docs", "title": "Write it", "task": "long"})), "Tern · task to Docs: Write it");
         assert!(s("docker_logs", serde_json::json!({})).starts_with("Docker · logs"));
         assert!(s("db_query", serde_json::json!({"sql": "select 1"})).starts_with("Database · query"));

@@ -187,7 +187,8 @@ impl Workspace {
                         let rest = &raw[7..];
                         let (kind, what) = rest.split_once(':').unwrap_or((rest, ""));
                         self.agents.page = match kind {
-                            "automation" => match self.saved.automations.iter().find(|x| x.id == what || x.name.eq_ignore_ascii_case(what)) { Some(x) => crate::ui::agents::Page::Automation(x.id.clone()), None => return reply(Err(format!("No automation \"{what}\""))) },
+                            // (0.13.0) an automation of a machine (this device's engine, a server), by its id or name
+                            "automation" => match self.agents.machines.iter().find_map(|(m, x)| x.automations.iter().find(|y| y.id == what || y.name.eq_ignore_ascii_case(what)).map(|y| (m.clone(), y.id.clone()))) { Some((m, id)) => crate::ui::agents::Page::Auto2(m, id), None => return reply(Err(format!("No automation \"{what}\" (tern_automate op list names them)"))) },
                             "inbox" => crate::ui::agents::Page::Inbox(Some(what.to_string()).filter(|w| !w.is_empty())),
                             "session" => match self.team_find(&p.id, what) { Some(sid) => crate::ui::agents::Page::Team(sid), None => return reply(Err(format!("No session \"{what}\""))) },
                             "new" => crate::ui::agents::Page::New,
@@ -254,7 +255,7 @@ impl Workspace {
         if let Some(b) = &p.branch { s.push_str(&format!("Git branch: {b} · {} changed file(s)\n", p.git.len())); }
         // (0.12.0) tabs and panels the user put in windows of their own (often on another monitor)
         if !self.wins.list.is_empty() {
-            let ws: Vec<String> = self.wins.list.iter().map(|w| format!("[{}]", w.pieces.iter().enumerate().map(|(i, x)| format!("{} {}{}", x.kind, if x.kind == "file" { Self::claude_path(&x.id) } else { self.piece_title(x) }, if i == w.active { " (shown)" } else { "" })).collect::<Vec<_>>().join(", "))).collect();
+            let ws: Vec<String> = self.wins.list.iter().filter(|w| !w.pieces.is_empty()).map(|w| format!("{}[{}]", if w.full { "project window " } else { "" }, w.pieces.iter().enumerate().map(|(i, x)| format!("{} {}{}", x.kind, if x.kind == "file" { Self::claude_path(&x.id) } else { self.piece_title(x) }, if i == w.active { " (shown)" } else { "" })).collect::<Vec<_>>().join(", "))).collect();
             s.push_str(&format!("Windows of their own (beside the main window): {}\n", ws.join(" ")));
         }
         s

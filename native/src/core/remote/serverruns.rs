@@ -113,12 +113,8 @@ pub fn save(inner: &Inner, r: &RunRec) {
     let tmp = p.with_extension("tmp");
     if std::fs::write(&tmp, serde_json::to_vec_pretty(r).unwrap_or_default()).is_ok() { let _ = std::fs::rename(tmp, p); }
 }
-/// An answer to a message (read only, no worktree, no checks, no reviewer).
-pub fn set_template(inner: &Inner, id: &str, t: &str) { edit(inner, id, |x| { x.template = t.into(); x.worktree = false; }); }
 /// A person was told about it (once per state).
 pub fn told(inner: &Inner, id: &str, key: &str, ok: bool) { edit(inner, id, |x| x.told.push(key.into())); trail(inner, id, &format!("{} the person away ({key})", if ok { "Told" } else { "Could not tell" })); }
-/// Its results went out (once).
-pub fn mark_out(inner: &Inner, id: &str) { edit(inner, id, |x| x.out_done = true); }
 /// Every run kept here (newest first; this month and the one before).
 pub fn all(inner: &Inner) -> Vec<RunRec> {
     let mut v: Vec<RunRec> = vec![];

@@ -5,6 +5,7 @@ use crate::core::store::Piece;
 use crate::ui::shell::Workspace;
 use crate::ui::wins::{FAKE_AT, MAIN};
 use crate::uitests::{clear_probes, click, db_conn, db_state, drawn, files_state, frame, open, state};
+#[allow(unused_imports)] use crate::ui::wins::GEO;
 use gpui_kit::{point, px, AnyWindowHandle, AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Pixels, Point, TestAppContext};
 use gpui_kit::test::TestWindowExt;
 use serde_json::json;
@@ -18,7 +19,10 @@ fn up(cx: &mut TestAppContext, h: AnyWindowHandle, at: P) { ev(cx, h, PlatformIn
 /// The middle of a drawn element (in its window).
 fn mid(name: &str) -> P { let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn; drawn: {:?}", crate::ui::kit::PROBES.with(|p| p.borrow().keys().filter(|k| k.contains("tab") || k.contains("rail")).cloned().collect::<Vec<_>>()))); point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.) }
 fn left_part(name: &str) -> P { let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn")); point(b.origin.x + px(6.), b.origin.y + b.size.height / 2.) }
-fn wins(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Vec<(u64, Vec<Piece>)> { cx.read(|cx| ws.read(cx).wins.list.iter().map(|w| (w.id, w.pieces.clone())).collect()) }
+/// The windows of their own that are seen (a window made during a drag is kept unseen, and empty, while the drag goes on).
+fn wins(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Vec<(u64, Vec<Piece>)> { cx.read(|cx| ws.read(cx).wins.list.iter().filter(|w| !w.pieces.is_empty()).map(|w| (w.id, w.pieces.clone())).collect()) }
+/// After a drag ended: no window is left over (no empty unseen one either).
+fn none_left_over(cx: &mut TestAppContext, ws: &Entity<Workspace>, what: &str) { let n = cx.read(|cx| ws.read(cx).wins.list.iter().filter(|w| w.pieces.is_empty()).count()); assert_eq!(n, 0, "{what}: no empty window left after the drag"); }
 fn handle(cx: &mut TestAppContext, ws: &Entity<Workspace>, id: u64) -> AnyWindowHandle { cx.read(|cx| ws.read(cx).wins.handle_of(id)).expect("the window is open") }
 /// A window's top left on the test's screen.
 fn at_of(cx: &mut TestAppContext, ws: &Entity<Workspace>, id: u64) -> P { FAKE_AT.with(|f| f.borrow().get(&id).copied()).or_else(|| cx.read(|cx| ws.read(cx).wins.get(id).map(|w| w.at))).unwrap_or(point(px(0.), px(0.))) }
@@ -41,6 +45,7 @@ struct Setup { h: AnyWindowHandle, ws: Entity<Workspace>, a: Piece, b: Piece, c:
 
 fn setup(cx: &mut TestAppContext, k: Kind) -> Setup {
     FAKE_AT.with(|f| { f.borrow_mut().clear(); f.borrow_mut().insert(MAIN, point(px(0.), px(0.))); });
+    crate::ui::wins::FAKE_SCREENS.with(|f| f.borrow_mut().clear()); crate::ui::wins::FAKE_FULL.with(|f| f.borrow_mut().clear());
     let mut st = match k {
         Kind::File => { let (st, root) = files_state(&format!("wins-{k:?}")); std::fs::write(format!("{root}/third.md"), "3").unwrap(); st }
         Kind::Db => db_state(json!([db_conn("c1", "dev")])),
@@ -123,7 +128,7 @@ fn drag_rules(cx: &mut TestAppContext, k: Kind) {
     let at1 = at_of(cx, &ws, t);
     mv(cx, h, out + point(px(50.), px(30.)));
     let at2 = at_of(cx, &ws, t);
-    assert_eq!(at2 - at1, point(px(50.), px(30.)), "{k:?}: the window follows the pointer");
+    let d = at2 - at1; assert!((d.x - px(50.)).abs() < px(0.01) && (d.y - px(30.)).abs() < px(0.01), "{k:?}: the window follows the pointer: {d:?}");
     assert!(!in_main(cx, &ws, &a), "{k:?}: not in the main bar while it is a window");
     clear_probes(); frame_all(cx, &ws, h); frame(cx, h);
     let back = mid(&main_probe(&b));
@@ -134,6 +139,7 @@ fn drag_rules(cx: &mut TestAppContext, k: Kind) {
     let back = mid(&main_probe(&b));
     up(cx, h, back); frame_all(cx, &ws, h);
     assert!(wins(cx, &ws).is_empty(), "{k:?}: let go in the bar: still no window");
+    none_left_over(cx, &ws, &format!("{k:?} back in its bar"));
     if !view { let o = main_order(cx, &ws, &a); assert!(o.iter().position(|x| *x == a.id) < o.iter().position(|x| *x == b.id), "{k:?}: reordered where it was let go: {o:?}"); }
 
     // 3. dropped onto another window's bar: it goes there, at the spot shown
@@ -151,6 +157,7 @@ fn drag_rules(cx: &mut TestAppContext, k: Kind) {
     assert_eq!(wins(cx, &ws).len(), 1, "{k:?}: the window made during the drag went away");
     up(cx, h, target); frame_all(cx, &ws, h);
     assert_eq!(wins(cx, &ws).len(), 1, "{k:?}: nothing new after letting go");
+    none_left_over(cx, &ws, &format!("{k:?} joined another window"));
 
     // 4. reorder inside a window of its own works the same
     frame_win(cx, &ws, w);
@@ -180,6 +187,7 @@ fn drag_rules(cx: &mut TestAppContext, k: Kind) {
         up(cx, wh, local); frame_all(cx, &ws, h);
     }
     assert!(wins(cx, &ws).is_empty(), "{k:?}: the emptied window closed");
+    none_left_over(cx, &ws, &format!("{k:?} back from its window"));
 
     // 6. with Settings → General → "Drag tabs out to new windows" off, leaving the bar does nothing
     cx.update(|cx| ws.update(cx, |w, _| w.saved.settings.drag_out = false));
@@ -460,4 +468,376 @@ fn a_window_with_a_terminal_and_a_console_comes_back(cx: &mut TestAppContext) {
     assert_eq!(w.len(), 1, "the window came back");
     assert_eq!(w[0].1.iter().map(|p| p.id.clone()).collect::<Vec<_>>(), vec!["tq1".to_string(), "dbq1".to_string()], "with its terminal and its console");
     assert_eq!(cx.read(|cx| ws.read(cx).saved.windows.len()), 1, "still saved");
+}
+
+// ---------------------------------------------------------------------------------------------- (0.13.0) displays
+
+use crate::ui::wins::{Screen, FAKE_FULL, FAKE_SCREENS, OPENED};
+#[derive(Clone, Copy, Debug)]
+enum Side { Right, Left, Above }
+fn b(x: f32, y: f32, w: f32, h: f32) -> gpui_kit::Bounds<Pixels> { gpui_kit::Bounds { origin: point(px(x), px(y)), size: gpui_kit::size(px(w), px(h)) } }
+/// The main display (1440×900, its menu bar 25 points) and a second one (1920×1080) on one side of it, in the
+/// desktop's points (the main display's top left is 0,0; y down): left of it has negative x, above it negative y.
+fn displays(side: Side) -> (Screen, Screen) {
+    let main = Screen { id: 1, frame: b(0., 0., 1440., 900.), visible: b(0., 25., 1440., 800.) };
+    let (x, y) = match side { Side::Right => (1440., -60.), Side::Left => (-1920., -180.), Side::Above => (-240., -1080.) };
+    let second = Screen { id: 2, frame: b(x, y, 1920., 1080.), visible: b(x, y + 25., 1920., 1055.) };
+    FAKE_SCREENS.with(|f| *f.borrow_mut() = vec![main, second]);
+    (main, second)
+}
+fn on(s: &Screen, p: P) -> bool { s.frame.contains(&p) }
+/// Two places are the same, give or take float rounding.
+fn same(a: P, b: P) -> bool { (a.x - b.x).abs() < px(0.01) && (a.y - b.y).abs() < px(0.01) }
+
+/// (0.13.0, the owner's report on two displays) With the main window on a second display (right of, left of, or above
+/// the main display): reordering stays a reorder; a tab torn off there opens there under the pointer (it jumped to the
+/// main display); the window keeps the tab under the pointer exactly where it was taken, also crossing to the other
+/// display; near the top it stops below the menu bar; back over the bar it joins it and no window is left; a lone
+/// tab's window is dragged by its tab from where it was taken (no jump) and joins a bar too.
+fn two_displays(cx: &mut TestAppContext, side: Side) {
+    let Setup { h, ws, a, b: bb, c } = setup(cx, Kind::File);
+    let (main, second) = displays(side);
+    let mo = second.visible.origin + point(px(60.), px(40.));
+    FAKE_AT.with(|f| { f.borrow_mut().insert(MAIN, mo); });
+    OPENED.with(|o| o.borrow_mut().clear());
+    // 1. drag to reorder on the second display: only a reorder
+    clear_probes(); frame(cx, h);
+    let (pa, pb) = (mid(&main_probe(&a)), mid(&main_probe(&bb)));
+    down(cx, h, pa); mv(cx, h, pa + point(px(12.), px(3.))); frame(cx, h); mv(cx, h, pb); frame(cx, h); up(cx, h, pb); frame_all(cx, &ws, h);
+    assert!(wins(cx, &ws).is_empty(), "{side:?}: a reorder makes no window");
+    let o = main_order(cx, &ws, &a); assert!(o.iter().position(|x| *x == a.id) > o.iter().position(|x| *x == bb.id), "{side:?}: reordered: {o:?}");
+    // 2. torn off on the second display: its window opens there, under the pointer
+    clear_probes(); frame(cx, h);
+    let pa = mid(&main_probe(&a));
+    down(cx, h, pa); mv(cx, h, pa + point(px(12.), px(3.))); frame(cx, h);
+    let out = point(pa.x + px(40.), pa.y + px(260.));
+    mv(cx, h, out); frame_all(cx, &ws, h);
+    let w = wins(cx, &ws); assert_eq!(w.len(), 1, "{side:?}: torn off"); let t = w[0].0;
+    let at = at_of(cx, &ws, t);
+    assert!(on(&second, at), "{side:?}: the window is on the second display, where the tab was: {at:?}");
+    let opened = OPENED.with(|o| o.borrow().iter().rev().find(|x| x.0 == t).cloned()).expect("opened");
+    assert_eq!(opened.2, Some(second.id), "{side:?}: opened on the second display");
+    assert_eq!(opened.1.origin, at - second.frame.origin, "{side:?}: at its place there (GPUI takes it relative to the display)");
+    let off = (mo + out) - at;
+    assert!(off.x > px(0.) && off.y > px(0.) && off.y < px(60.), "{side:?}: the pointer is on the window's tab: {off:?}");
+    mv(cx, h, out + point(px(50.), px(30.)));
+    let now = at_of(cx, &ws, t); assert!(same(now, at + point(px(50.), px(30.))), "{side:?}: it follows the pointer: {now:?}");
+    // 3. across to the main display: on it, with the tab still under the pointer where it was taken
+    let g = point(px(700.), px(420.));
+    mv(cx, h, g - mo);
+    let now = at_of(cx, &ws, t); assert!(same(now, g - off), "{side:?}: the same place under the pointer on the main display: {now:?}");
+    assert!(on(&main, at_of(cx, &ws, t) + off), "{side:?}: on the main display");
+    // 4. at the top of a display: it stops below the menu bar (never jumps)
+    let top = point(px(700.), px(3.));
+    mv(cx, h, top - mo);
+    let now = at_of(cx, &ws, t);
+    assert!(same(now, point(top.x - off.x, main.visible.origin.y)), "{side:?}: kept below the menu bar, under the pointer sideways: {now:?}");
+    // 5. back over the main window's bar (on the second display): it joins, no window is left; let go: reordered there
+    clear_probes(); frame(cx, h);
+    let back = mid(&main_probe(&c));
+    mv(cx, h, back); frame_all(cx, &ws, h);
+    assert!(wins(cx, &ws).is_empty() && in_main(cx, &ws, &a), "{side:?}: back in the main bar");
+    clear_probes(); frame(cx, h);
+    let back = mid(&main_probe(&c));
+    up(cx, h, back); frame_all(cx, &ws, h);
+    none_left_over(cx, &ws, &format!("{side:?} back in the bar"));
+    // 6. dropped on the main display: a window there
+    clear_probes(); frame(cx, h);
+    let pa = mid(&main_probe(&a));
+    down(cx, h, pa); mv(cx, h, pa + point(px(12.), px(3.))); frame(cx, h);
+    mv(cx, h, out); frame_all(cx, &ws, h);
+    let g2 = point(px(500.), px(380.));
+    mv(cx, h, g2 - mo); up(cx, h, g2 - mo); frame_all(cx, &ws, h);
+    let w = wins(cx, &ws); assert_eq!(w.len(), 1, "{side:?}: a window after letting go away from the bars"); let t2 = w[0].0;
+    assert!(on(&main, at_of(cx, &ws, t2)), "{side:?}: on the main display");
+    none_left_over(cx, &ws, &format!("{side:?} dropped on the main display"));
+    // 7. its only tab drags the window at once, from where it was taken, onto the second display and into a bar
+    frame_win(cx, &ws, t2);
+    let pw = mid(&win_probe(&a)); let wh = handle(cx, &ws, t2); let at0 = at_of(cx, &ws, t2);
+    down(cx, wh, pw); mv(cx, wh, pw + point(px(12.), px(3.))); frame_all(cx, &ws, h);
+    mv(cx, wh, pw + point(px(14.), px(4.)));
+    let now = at_of(cx, &ws, t2); assert!(same(now, at0), "{side:?}: the window does not jump when its drag begins: {now:?}");
+    let g3 = second.visible.origin + point(px(400.), px(500.));
+    let l = g3 - at_of(cx, &ws, t2); mv(cx, wh, l);
+    let now = at_of(cx, &ws, t2); assert!(same(now, g3 - pw - point(px(14.), px(4.))), "{side:?}: the window follows with its tab under the pointer: {now:?}");
+    assert!(on(&second, at_of(cx, &ws, t2)), "{side:?}: on the second display now");
+    clear_probes(); frame(cx, h);
+    let onto = mo + mid(&main_probe(&c));
+    let l = onto - at_of(cx, &ws, t2); mv(cx, wh, l); frame_all(cx, &ws, h);
+    assert!(in_main(cx, &ws, &a), "{side:?}: joined the main window's bar");
+    let l = onto - at_of(cx, &ws, t2); up(cx, wh, l); frame_all(cx, &ws, h);
+    assert!(wins(cx, &ws).is_empty(), "{side:?}: its window closed");
+    none_left_over(cx, &ws, &format!("{side:?} a lone tab's window joined a bar"));
+    FAKE_SCREENS.with(|f| f.borrow_mut().clear()); FAKE_AT.with(|f| f.borrow_mut().clear());
+}
+#[gpui_kit::test] fn tabs_tear_off_and_join_on_a_display_right_of_the_main_one(cx: &mut TestAppContext) { two_displays(cx, Side::Right) }
+#[gpui_kit::test] fn tabs_tear_off_and_join_on_a_display_left_of_the_main_one(cx: &mut TestAppContext) { two_displays(cx, Side::Left) }
+#[gpui_kit::test] fn tabs_tear_off_and_join_on_a_display_above_the_main_one(cx: &mut TestAppContext) { two_displays(cx, Side::Above) }
+
+/// (0.13.0) In full screen a torn-off tab opens over the full-screen window, in its Space (macOS gave it a full-screen
+/// Space of its own), and so does Move Tab to New Window; reordering there stays a reorder; once no Tern window is
+/// in full screen, they are ordinary windows again.
+#[gpui_kit::test]
+fn a_tab_torn_off_in_full_screen_stays_over_it(cx: &mut TestAppContext) {
+    let Setup { h, ws, a, b, c } = setup(cx, Kind::File);
+    FAKE_FULL.with(|f| { f.borrow_mut().insert(MAIN); });
+    clear_probes(); frame(cx, h);
+    let (pa, pb) = (mid(&main_probe(&a)), mid(&main_probe(&b)));
+    down(cx, h, pa); mv(cx, h, pa + point(px(12.), px(3.))); frame(cx, h); mv(cx, h, pb); frame(cx, h); up(cx, h, pb); frame_all(cx, &ws, h);
+    assert!(wins(cx, &ws).is_empty(), "a reorder in full screen makes no window");
+    clear_probes(); frame(cx, h);
+    let pa = mid(&main_probe(&a));
+    down(cx, h, pa); mv(cx, h, pa + point(px(12.), px(3.))); frame(cx, h);
+    let out = point(pa.x + px(40.), pa.y + px(260.));
+    mv(cx, h, out); frame_all(cx, &ws, h); up(cx, h, out); frame_all(cx, &ws, h);
+    let w = wins(cx, &ws); assert_eq!(w.len(), 1);
+    assert!(cx.read(|cx| ws.read(cx).wins.get(w[0].0).unwrap().over_full), "the torn-off window stays over the full-screen one");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.act_in(window, cx); w.open_file(&c.id, window, cx); w.run_keymap_action("Tern.MoveTabToNewWindow", window, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    assert_eq!(wins(cx, &ws).len(), 2);
+    assert!(cx.read(|cx| ws.read(cx).wins.list.iter().all(|w| w.over_full)), "Move Tab to New Window in full screen: over it too");
+    FAKE_FULL.with(|f| f.borrow_mut().clear());
+    cx.update(|cx| ws.update(cx, |w, _| w.wins_full_check()));
+    assert!(cx.read(|cx| ws.read(cx).wins.list.iter().all(|w| !w.over_full)), "out of full screen: ordinary windows");
+}
+
+/// (0.13.0) The desktop's displays: a point finds its display (left of the main one: negative x; above: negative y),
+/// a point between displays the nearest one; a window opens inside what its display shows, relative to it.
+#[gpui_kit::test]
+fn windows_open_on_the_display_of_their_point(_cx: &mut TestAppContext) {
+    for side in [Side::Right, Side::Left, Side::Above] {
+        let (main, second) = displays(side);
+        let p = second.frame.origin + point(px(300.), px(200.));
+        assert_eq!(crate::ui::wins::screen_of(p).map(|s| s.id), Some(2), "{side:?}");
+        assert_eq!(crate::ui::wins::screen_of(point(px(10.), px(10.))).map(|s| s.id), Some(1), "{side:?}");
+        let (bounds, d) = crate::ui::wins::open_place(p, gpui_kit::size(px(800.), px(600.)), None).unwrap();
+        assert_eq!(u64::from(d), 2); assert_eq!(bounds.origin, point(px(300.), px(200.)), "{side:?}: relative to its display");
+        // too near the bottom right: kept inside what the display shows
+        let far = second.visible.origin + second.visible.size.into() - point(px(10.), px(10.));
+        let (bounds, _) = crate::ui::wins::open_place(far, gpui_kit::size(px(800.), px(600.)), None).unwrap();
+        assert!(second.visible.contains(&(second.frame.origin + bounds.origin + point(px(800.), px(600.)) - point(px(1.), px(1.)))), "{side:?}: inside");
+        let _ = main;
+    }
+    FAKE_SCREENS.with(|f| f.borrow_mut().clear());
+}
+
+// ---------------------------------------------------------------------------------------------- (0.13.0) project windows
+
+/// Three projects in three temp folders (each with a file), the first one shown.
+fn three_projects(tag: &str) -> (serde_json::Value, Vec<String>) {
+    let mut st = state(json!([]), json!({}));
+    let mut roots = vec![];
+    let mut ps = vec![];
+    for (i, id) in ["p1", "p2", "p3"].iter().enumerate() {
+        let root = std::env::temp_dir().join(format!("tern-pw-{tag}-{}-{id}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root); std::fs::write(root.join(format!("f{i}.txt")), format!("{i}")).unwrap();
+        let r = root.to_string_lossy().to_string();
+        ps.push(json!({"id": id, "name": format!("proj{}", i + 1), "root": r, "color": "#7aa2ff", "tabs": [], "sessions": [], "split": "1", "panes": []}));
+        roots.push(r);
+    }
+    st["projects"] = json!(ps); st["activeId"] = json!("p1"); st["layout"]["claudeOpen"] = json!(false);
+    (st, roots)
+}
+fn proj(id: &str) -> Piece { Piece { kind: "project".into(), id: id.into(), pid: id.into() } }
+fn main_projects(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Vec<String> { cx.read(|cx| ws.read(cx).main_bar_items("project")) }
+fn full_wins(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Vec<(u64, Vec<String>)> { cx.read(|cx| ws.read(cx).wins.list.iter().filter(|w| w.full).map(|w| (w.id, w.pieces.iter().map(|p| p.id.clone()).collect())).collect()) }
+
+/// (0.13.0) A project tab follows Chrome's tab rules (the owner's key test, paired with reordering): inside its bar it
+/// reorders; out of it the project becomes a project window of its own (a whole Tern window: its own project tabs,
+/// files, Claude) that follows the pointer; back over the bar it joins it; onto another window's project tabs it joins
+/// them. A project window's own tabs tear off and come back to it; the main window never shows its projects; its red
+/// button closes its projects.
+#[gpui_kit::test]
+fn a_project_tab_tears_off_into_a_project_window_and_back(cx: &mut TestAppContext) {
+    FAKE_AT.with(|f| { f.borrow_mut().clear(); f.borrow_mut().insert(MAIN, point(px(0.), px(0.))); });
+    FAKE_SCREENS.with(|f| f.borrow_mut().clear());
+    let (st, roots) = three_projects("tear");
+    let (h, ws) = open(cx, st);
+    // 1. reorder inside the project bar: no window
+    clear_probes(); frame(cx, h);
+    let (p1, p2) = (mid("ptab-p1"), mid("ptab-p2"));
+    down(cx, h, p1); mv(cx, h, p1 + point(px(12.), px(3.))); frame(cx, h); mv(cx, h, p2); frame(cx, h); up(cx, h, p2); frame_all(cx, &ws, h);
+    assert!(full_wins(cx, &ws).is_empty(), "a reorder makes no window: {:?} {:?}", crate::ui::wins::GEO.with(|g| g.borrow().iter().filter(|(k, _)| k.1.contains("project")).map(|(k, v)| (k.clone(), *v)).collect::<Vec<_>>()), (p1, p2));
+    // (GPUI's own drop reorders the project tabs)
+    let o = main_projects(cx, &ws); assert_eq!(o.len(), 3, "{o:?}");
+    // 2. out of the bar: a project window that follows the pointer; back over the bar: joined again
+    clear_probes(); frame(cx, h);
+    let p2 = mid("ptab-p2");
+    down(cx, h, p2); mv(cx, h, p2 + point(px(12.), px(3.))); frame(cx, h);
+    let out = point(p2.x + px(60.), p2.y + px(300.));
+    mv(cx, h, out); frame_all(cx, &ws, h);
+    let fw = full_wins(cx, &ws); assert_eq!(fw.len(), 1, "a project window"); assert_eq!(fw[0].1, vec!["p2".to_string()]);
+    assert!(!main_projects(cx, &ws).contains(&"p2".to_string()), "the main window no longer shows it");
+    let w = fw[0].0; let at1 = at_of(cx, &ws, w);
+    mv(cx, h, out + point(px(40.), px(20.)));
+    assert!(same(at_of(cx, &ws, w), at1 + point(px(40.), px(20.))), "it follows the pointer");
+    clear_probes(); frame(cx, h);
+    let back = mid("ptab-p3");
+    mv(cx, h, back); frame_all(cx, &ws, h);
+    assert!(full_wins(cx, &ws).iter().all(|x| x.1.is_empty()), "back over the bar: no project window left");
+    assert!(main_projects(cx, &ws).contains(&"p2".to_string()));
+    up(cx, h, back); frame_all(cx, &ws, h);
+    none_left_over(cx, &ws, "a project back in its bar");
+    // 3. torn off and let go: a project window; the main window shows another project
+    clear_probes(); frame(cx, h);
+    let p2 = mid("ptab-p2");
+    down(cx, h, p2); mv(cx, h, p2 + point(px(12.), px(3.))); frame(cx, h);
+    mv(cx, h, out); frame_all(cx, &ws, h); up(cx, h, out); frame_all(cx, &ws, h);
+    let fw = full_wins(cx, &ws); assert_eq!(fw.len(), 1); let w = fw[0].0;
+    let wh = handle(cx, &ws, w);
+    clear_probes(); frame(cx, wh);
+    assert!(drawn("ptab-p2") && !drawn("ptab-p1"), "the project window shows its own project tabs only");
+    clear_probes(); frame(cx, h);
+    assert!(!drawn("ptab-p2") && drawn("ptab-p1"), "the main window leaves it out");
+    assert_ne!(cx.read(|cx| ws.read(cx).saved.active_id.clone()), Some("p2".into()), "the main window shows one of its own");
+    // 4. in the project window: a file opens there, ⌘W closes it there; the main window is untouched
+    let f = format!("{}/f1.txt", roots[1]);
+    cx.update_window(wh, |_, window, cx| ws.update(cx, |w, cx| { w.act_in(window, cx); w.open_file(&f, window, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    assert!(cx.read(|cx| ws.read(cx).saved.projects.iter().find(|p| p.id == "p2").unwrap().tabs.iter().any(|t| t.path == f)), "opened in its project");
+    clear_probes(); frame(cx, wh);
+    assert!(drawn(&format!("tab:{f}")), "its tab is drawn in the project window: {:?} {:?}", crate::ui::kit::PROBES.with(|p| p.borrow().keys().filter(|k| k.contains("tab")).cloned().collect::<Vec<_>>()), cx.read(|cx| { let w = ws.read(cx); (w.wins.get(w.wins.list[0].id).map(|x| (x.ctx.active_id.clone(), x.ctx.center)), w.saved.active_id.clone()) }));
+    // its own file tab tears off into a window of its own and comes back onto ITS bar (not the main window's)
+    let pf = mid(&format!("tab:{f}"));
+    down(cx, wh, pf); mv(cx, wh, pf + point(px(12.), px(3.))); frame(cx, wh);
+    mv(cx, wh, point(pf.x + px(30.), pf.y + px(280.))); frame_all(cx, &ws, h);
+    let fp = Piece { kind: "file".into(), id: f.clone(), pid: "p2".into() };
+    let tw = cx.read(|cx| ws.read(cx).wins.holder("file", &f)).expect("torn off");
+    assert_eq!(cx.read(|cx| ws.read(cx).wins.get(tw).map(|x| x.owner)), Some(w), "it belongs to the project window");
+    clear_probes(); frame(cx, wh);
+    // (the project window's file bar is empty now: back over its tab bar area, its first tab's place)
+    let wat = at_of(cx, &ws, w);
+    let bar = crate::ui::wins::GEO.with(|g| g.borrow().get(&(w, "bar:file".to_string())).copied());
+    let b = bar.expect("the project window's file bar is drawn");
+    let target = wat + b.origin + point(px(20.), b.size.height / 2.); let l = target - wat; mv(cx, wh, l); frame_all(cx, &ws, h);
+    assert!(cx.read(|cx| ws.read(cx).wins.holder("file", &f)).is_none(), "back in the project window's bar");
+    up(cx, wh, l); let _ = fp;
+    frame_all(cx, &ws, h);
+    assert!(cx.read(|cx| ws.read(cx).wins.holder("file", &f)).is_none() && wins(cx, &ws).iter().all(|x| x.0 == w), "only the project window is left");
+    cx.update_window(wh, |_, window, cx| ws.update(cx, |w2, cx| { w2.act_in(window, cx); w2.open_file(&f, window, cx); w2.run_keymap_action("CloseContent", window, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    assert!(!cx.read(|cx| ws.read(cx).saved.projects.iter().find(|p| p.id == "p2").unwrap().tabs.iter().any(|t| t.path == f)), "⌘W in the project window closed its file");
+    // 5. a main window's project dragged onto the project window's project tabs: it joins them
+    clear_probes(); frame(cx, h); frame_win(cx, &ws, w);
+    let target = at_of(cx, &ws, w) + mid("ptab-p2");
+    clear_probes(); frame(cx, h);
+    let p3 = mid("ptab-p3");
+    down(cx, h, p3); mv(cx, h, p3 + point(px(12.), px(3.))); frame(cx, h);
+    mv(cx, h, point(p3.x + px(40.), p3.y + px(260.))); frame_all(cx, &ws, h);
+    mv(cx, h, target); frame_all(cx, &ws, h); up(cx, h, target); frame_all(cx, &ws, h);
+    let fw = full_wins(cx, &ws); assert_eq!(fw.len(), 1, "{fw:?}"); assert_eq!(fw[0].1.len(), 2, "joined the project window: {fw:?}");
+    assert_eq!(main_projects(cx, &ws), vec!["p1".to_string()]);
+    none_left_over(cx, &ws, "a project joined another window");
+    // its title is its project's name (the Window menu lists windows by it)
+    frame_win(cx, &ws, w);
+    let title = cx.read(|cx| ws.read(cx).wins.get(w).map(|x| x.title.clone())).unwrap();
+    assert!(title.starts_with("proj"), "titled by its project: {title}");
+    // 6. its red button closes its projects and the window
+    let closed = cx.update_window(wh, |_, window, cx| ws.update(cx, |w2, cx| w2.win_should_close_pub(w, window, cx))).unwrap();
+    frame_all(cx, &ws, h);
+    assert!(closed && full_wins(cx, &ws).is_empty(), "closed");
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.projects.iter().map(|p| p.id.clone()).collect::<Vec<_>>()), vec!["p1".to_string()], "its projects closed with it");
+    for r in roots { let _ = std::fs::remove_dir_all(r); }
+}
+
+/// (0.13.0) File → New Window opens an empty project window in this Tern; a folder opened there opens in it. A window
+/// that shows a project asks This Window / New Window (PhpStorm), "Remember my choice" keeps the answer; a project open
+/// in another window brings that window to the front instead of opening twice.
+#[gpui_kit::test]
+fn new_window_and_where_a_project_opens(cx: &mut TestAppContext) {
+    FAKE_AT.with(|f| { f.borrow_mut().clear(); f.borrow_mut().insert(MAIN, point(px(0.), px(0.))); });
+    let (mut st, roots) = three_projects("where");
+    st["projects"] = json!([st["projects"][0].clone()]);
+    let (h, ws) = open(cx, st);
+    let extra: Vec<String> = (4..8).map(|i| { let r = std::env::temp_dir().join(format!("tern-pw-where-{}-x{i}", std::process::id())); let _ = std::fs::create_dir_all(&r); r.to_string_lossy().to_string() }).collect();
+    let pid_of = |cx: &mut TestAppContext, r: &str| cx.read(|cx| ws.read(cx).saved.projects.iter().find(|p| p.root == r).map(|p| p.id.clone()));
+    // New Window: empty, its welcome screen; Open Folder there opens in it without asking
+    let w = cx.update(|cx| ws.update(cx, |w, cx| w.new_project_window(cx)));
+    frame_all(cx, &ws, h);
+    assert_eq!(full_wins(cx, &ws), vec![(w, vec![])], "an empty project window");
+    let wh = handle(cx, &ws, w);
+    let r4 = extra[0].clone();
+    cx.update_window(wh, |_, window, cx| ws.update(cx, |w2, cx| { w2.act_in(window, cx); w2.open_project_from(&r4, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    let p4 = pid_of(cx, &r4).expect("opened");
+    assert_eq!(full_wins(cx, &ws), vec![(w, vec![p4.clone()])], "opened in the new window");
+    assert!(cx.read(|cx| ws.read(cx).wins.where_ask.is_none()), "an empty window does not ask");
+    // a window showing a project asks; New Window makes a project window of its own
+    let r5 = extra[1].clone();
+    cx.update_window(wh, |_, window, cx| ws.update(cx, |w2, cx| { w2.act_in(window, cx); w2.open_project_asking(&r5, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    assert!(cx.read(|cx| ws.read(cx).wins.where_ask.is_some()), "This Window / New Window is asked");
+    click(cx, wh, "where-new"); frame_all(cx, &ws, h);
+    let p5 = pid_of(cx, &r5).expect("opened");
+    assert_eq!(full_wins(cx, &ws).len(), 2, "a second project window");
+    assert!(full_wins(cx, &ws).iter().any(|x| x.1 == vec![p5.clone()]));
+    // This Window with Remember: a project tab here, and the next one does not ask
+    let r6 = extra[2].clone();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w2, cx| { w2.act_in(window, cx); w2.open_project_asking(&r6, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    click(cx, h, "where-remember"); click(cx, h, "where-this"); frame_all(cx, &ws, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.open_in.clone()), "this");
+    let p6 = pid_of(cx, &r6).expect("opened");
+    assert!(main_projects(cx, &ws).contains(&p6), "a project tab of the main window");
+    let r7 = extra[3].clone();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w2, cx| { w2.act_in(window, cx); w2.open_project_asking(&r7, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    assert!(cx.read(|cx| ws.read(cx).wins.where_ask.is_none()) && main_projects(cx, &ws).contains(&pid_of(cx, &r7).unwrap()), "remembered: no question");
+    // a project open in another window: that window shows it, nothing opens twice
+    let n = cx.read(|cx| ws.read(cx).saved.projects.len());
+    let r4b = r4.clone();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w2, cx| { w2.act_in(window, cx); w2.open_project_from(&r4b, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.projects.len()), n, "not opened twice");
+    assert_eq!(cx.read(|cx| ws.read(cx).wins.in_use), w, "its window is in front");
+    for r in roots.into_iter().chain(extra) { let _ = std::fs::remove_dir_all(r); }
+}
+
+/// (0.13.0) Project windows come back after a restart (their projects, the one shown, their place), and a window of
+/// its own torn out of one belongs to it again; the main window leaves their projects out.
+#[gpui_kit::test]
+fn project_windows_are_remembered_and_restored(cx: &mut TestAppContext) {
+    FAKE_AT.with(|f| f.borrow_mut().clear());
+    let (mut st, roots) = three_projects("restore");
+    st["windows"] = json!([
+        {"pieces": [{"kind": "project", "id": "p2", "pid": "p2"}, {"kind": "project", "id": "p3", "pid": "p3"}], "active": 1, "full": true, "place": {"display": "", "x": 100.0, "y": 80.0, "w": 1200.0, "h": 800.0}},
+        {"pieces": [{"kind": "view", "id": "docker", "pid": ""}], "owner": "p3"}
+    ]);
+    let (h, ws) = open(cx, st);
+    frame_all(cx, &ws, h);
+    let fw = full_wins(cx, &ws); assert_eq!(fw.len(), 1); assert_eq!(fw[0].1, vec!["p2".to_string(), "p3".to_string()]);
+    assert_eq!(main_projects(cx, &ws), vec!["p1".to_string()], "the main window leaves them out");
+    let pw = fw[0].0;
+    assert_eq!(cx.read(|cx| ws.read(cx).win_active_project(pw)), Some("p3".into()), "the project it showed");
+    let panel = cx.read(|cx| ws.read(cx).wins.view_out("docker")).expect("the panel window");
+    assert_eq!(cx.read(|cx| ws.read(cx).wins.get(panel).map(|w| w.owner)), Some(pw), "it belongs to the project window again");
+    // the panel shows that window's project
+    cx.update(|cx| ws.update(cx, |w, _| { w.ctx_enter(panel); }));
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.active_id.clone()), Some("p3".into()));
+    cx.update(|cx| ws.update(cx, |w, _| w.ctx_leave(false)));
+    let saved = cx.read(|cx| serde_json::to_value(&ws.read(cx).saved).unwrap());
+    assert_eq!(saved["windows"][0]["full"], json!(true));
+    assert_eq!(saved["windows"][1]["owner"], json!("p2"), "saved with a project of the window it belongs to");
+    for r in roots { let _ = std::fs::remove_dir_all(r); }
+}
+
+/// (review 0.13.0) Opening a project that is already open in the project window in use switches to it there (its
+/// context was in, and the switch was written to a copy and lost).
+#[gpui_kit::test]
+fn opening_a_project_of_the_window_in_use_shows_it(cx: &mut TestAppContext) {
+    FAKE_AT.with(|f| f.borrow_mut().clear());
+    let (st, roots) = three_projects("show");
+    let (h, ws) = open(cx, st);
+    let w = cx.update(|cx| ws.update(cx, |w, cx| w.move_to_new_window(proj("p2"), None, cx)));
+    cx.update(|cx| ws.update(cx, |x, cx| x.move_to_window(proj("p3"), w, None, cx)));
+    frame_all(cx, &ws, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).win_active_project(w)), Some("p3".into()));
+    let wh = handle(cx, &ws, w);
+    let r2 = roots[1].clone();
+    cx.update_window(wh, |_, window, cx| ws.update(cx, |x, cx| { x.act_in(window, cx); x.open_project_asking(&r2, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).win_active_project(w)), Some("p2".into()), "the window shows it");
+    assert!(cx.read(|cx| ws.read(cx).wins.where_ask.is_none()), "nothing asked: it is open");
+    assert_eq!(main_projects(cx, &ws), vec!["p1".to_string()]);
+    for r in roots { let _ = std::fs::remove_dir_all(r); }
 }

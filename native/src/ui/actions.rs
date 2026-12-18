@@ -151,7 +151,7 @@ impl Workspace {
                 self.saved.settings.ui_zoom = match id { "Tern.ZoomIn" => STEPS[(i + 1).min(STEPS.len() - 1)], "Tern.ZoomOut" => STEPS[i.saturating_sub(1)], _ => 1.1 };
                 self.retheme = true; self.persist(); self.flash(&format!("Interface size {}%", (self.saved.settings.ui_zoom / 1.1 * 100.0).round()), cx);
             }
-            "Tern.OpenFolder" => self.pick_folder(cx),
+            "Tern.OpenFolder" => self.open_folder(window, cx),
             // (0.8.5) packages and runtimes (ui/pkgui.rs)
             "Tern.InstallDependencies" => self.pkg_install_all(cx),
             "Tern.AddPackage" => self.pkg_dialog_open(false, window, cx), "Tern.RemovePackage" => self.pkg_dialog_open(true, window, cx),
@@ -197,7 +197,8 @@ impl Workspace {
     }
     /// (0.9.3) Next / Previous Project (⌃⌘→ / ⌃⌘←): the project tabs at the top, in their order, round.
     fn cycle_project(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let ids: Vec<String> = self.saved.projects.iter().map(|p| p.id.clone()).collect();
+        // (0.13.0) the projects of this window
+        let ids: Vec<String> = self.win_projects();
         if ids.len() < 2 { return }
         let n = ids.len() as isize; let i = self.saved.active_id.as_ref().and_then(|a| ids.iter().position(|x| x == a)).unwrap_or(0) as isize;
         let j = ids[(((i + if next { 1 } else { -1 }) % n + n) % n) as usize].clone();

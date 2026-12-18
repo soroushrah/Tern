@@ -1,6 +1,6 @@
 # Search and navigation
 
-One popup, Search Everywhere, finds files, classes, symbols, Tern actions, text in files and recently opened files; shortcuts open it directly on a tab. Switch Project jumps between open projects. Find in Files and Replace in Files search and change text across the project. Default keys are given; the user can change them in Settings → Shortcuts, and tern_help topic "shortcuts" has the current ones.
+One popup, Search Everywhere, finds files, classes, symbols, Tern actions, text in files and recently opened files; shortcuts open it directly on a tab. Switch Project jumps between open projects and recent ones (0.13.0; topic overview). Find in Files and Replace in Files search and change text across the project. Default keys are given; the user can change them in Settings → Shortcuts, and tern_help topic "shortcuts" has the current ones.
 
 ## Search Everywhere
 

@@ -169,6 +169,9 @@ pub struct Settings {
     /// (0.12.0) Settings → General "Drag tabs out to new windows" (on by default, as VS Code's
     /// workbench.editor.dragToOpenWindow): off, a tab dragged out of its tab bar stays in it
     #[serde(rename = "dragOut", default = "yes")] pub drag_out: bool,
+    /// (0.13.0) where a project opens when the window already shows one: "" asks (This Window / New Window, as
+    /// PhpStorm), "this" (a project tab of this window), "new" (a project window of its own)
+    #[serde(rename = "openIn", default, skip_serializing_if = "String::is_empty")] pub open_in: String,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub last_ms: u64,
@@ -194,7 +197,13 @@ pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub l
     /// (0.11.0) a codespace seen running since (ms; 0 not running): the globe's row says how long it has run
     #[serde(rename = "upMs", default, skip_serializing_if = "is_zero64")] pub up_ms: u64,
     /// (0.11.0) a codespace GitHub stops is started again at once while this device needs it (Start again; off by default)
-    #[serde(rename = "csAgain", default, skip_serializing_if = "std::ops::Not::not")] pub cs_again: bool }
+    #[serde(rename = "csAgain", default, skip_serializing_if = "std::ops::Not::not")] pub cs_again: bool,
+    /// (0.13.0) connected (Connect, or a project of it opened) and not disconnected since: the link stays with no
+    /// project of it open, and comes back at the next start, until Disconnect
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub linked: bool,
+    /// (0.13.0, review) ⏏ Disconnect was tapped and Connect not since: nothing connects to it by itself, also not at
+    /// the next start with a project of it open
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub disconnected: bool }
 fn is_zero(n: &u32) -> bool { *n == 0 }
 fn is_zero_u(n: &u32) -> bool { *n == 0 }
 fn is_zero64(n: &u64) -> bool { *n == 0 }
@@ -211,10 +220,8 @@ fn db280() -> f32 { 280. }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub active_id: Option<String>, pub settings: Settings, pub layout: Layout, #[serde(rename = "showTree", default = "yes")] pub show_tree: bool,
-    /// watchers and flows (Agents → Automations)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub automations: Vec<crate::core::automation::Automation>,
-    /// every automation paused at once (Agents → Pause all)
-    #[serde(rename = "automationsPaused", default, skip_serializing_if = "std::ops::Not::not")] pub automations_paused: bool,
+    // (0.13.0) the window's own automations ("automations", "automationsPaused") are gone: automations live on a
+    // machine (this device's engine, a server). An old state file's fields are left unread (never a parse error).
     /// the user's own automation ideas (Agents → New automation → My ideas)
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub ideas: Vec<crate::core::automation::Idea>,
     /// (0.11.1) the shell tabs of projects on this device, opened again at the next start (as VS Code does): where,
@@ -223,7 +230,10 @@ pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub
     /// (0.12.0) where the main window was (display, place, size), opened there again at the next start
     #[serde(rename = "mainWindow", default, skip_serializing_if = "Option::is_none")] pub main_window: Option<WinPlace>,
     /// (0.12.0) the tabs moved into windows of their own, with each window's place: opened again at the next start
-    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub windows: Vec<SavedWin> }
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub windows: Vec<SavedWin>,
+    /// (0.13.0) the projects opened last, here and on machines (core/recent.rs): File → Open Recent, Switch Project,
+    /// the welcome screen and the globe's menu
+    #[serde(rename = "recentProjects", default, skip_serializing_if = "Vec::is_empty")] pub recent: Vec<crate::core::recent::RecentProject> }
 
 /// (0.12.0) What a window of its own holds: a tab or a panel. `kind`: "file" (id = its path), "session", "db" (a
 /// database tab), "web" (a page), "term" (a terminal), "view" (a whole panel: id = "database", "web", "docker",
@@ -237,7 +247,11 @@ pub struct WinPlace { #[serde(default)] pub display: String, pub x: f32, pub y: 
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub full: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub max: bool }
 /// (0.12.0) A window of its own as saved: its tabs (in order), the one shown, its place.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct SavedWin { pub pieces: Vec<Piece>, #[serde(default)] pub active: usize, #[serde(default, skip_serializing_if = "Option::is_none")] pub place: Option<WinPlace> }
+pub struct SavedWin { pub pieces: Vec<Piece>, #[serde(default)] pub active: usize, #[serde(default, skip_serializing_if = "Option::is_none")] pub place: Option<WinPlace>,
+    /// (0.13.0) a project window (its pieces are its projects)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub full: bool,
+    /// (0.13.0) a window of its own torn out of a project window: a project of that window (it belongs to it again)
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub owner: String }
 /// (0.12.0) The main window's saved place, read before the window opens (without reading the whole state).
 pub fn main_window_place() -> Option<WinPlace> {
     #[derive(Deserialize)] struct Peek { #[serde(rename = "mainWindow", default)] main_window: Option<WinPlace> }
@@ -357,7 +371,7 @@ pub fn run_dir(p: &Project, cwd: &str) -> String {
 }
 pub fn uid() -> String { let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0); format!("{:08x}", (n as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 32) }
 
-impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, automations: vec![], automations_paused: false, ideas: vec![], terms: vec![], main_window: None, windows: vec![] } } }
+impl Default for Saved { fn default() -> Self { Saved { recent: vec![], projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, ideas: vec![], terms: vec![], main_window: None, windows: vec![] } } }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct SavedTerm { /** (0.12.0) its tab's id, kept (a window of its own holding it opens again with it) */ #[serde(default, skip_serializing_if = "String::is_empty")] pub id: String, pub proj: String, pub title: String, pub cwd: String, #[serde(default)] pub text: String }
 
@@ -373,6 +387,30 @@ mod state_file_tests {
         let s: super::Saved = serde_json::from_value(v).expect("an old state opens");
         assert_eq!(s.settings.theme, "light");
         assert!(serde_json::to_value(&s).unwrap()["settings"].get("sounds").is_none());
+    }
+    /// (0.13.0) The window's own automations are gone: a state with an old `automations` array (and Pause all's flag)
+    /// still opens, every other part kept, and nothing of them is written back.
+    #[test]
+    fn a_state_with_old_automations_still_opens() {
+        let mut v = serde_json::to_value(super::Saved::default()).unwrap();
+        v["automations"] = serde_json::json!([{ "id": "au1", "name": "Always answer on chat (fast)", "enabled": false, "project": "/x/shop",
+            "trigger": { "kind": "watch", "prompt": "the newest unanswered message", "every_min": 1, "tools": ["mcp__chat__read"] },
+            "steps": [{ "kind": "act", "prompt": "reply", "tools": ["mcp__chat__send"] }, { "kind": "unknown_kind", "x": 1 }],
+            "runs": [{ "id": "r1", "started": 1, "steps": ["done"], "status": "done" }], "consent": ["mcp__chat__send"], "consent_at": 5 }]);
+        v["automationsPaused"] = serde_json::json!(true);
+        v["settings"]["theme"] = serde_json::json!("light");
+        v["ideas"] = serde_json::json!([{ "id": "i1", "title": "Nightly", "words": "Every night…" }]);
+        let s: super::Saved = serde_json::from_value(v.clone()).expect("a state with old automations opens");
+        assert_eq!((s.settings.theme.as_str(), s.ideas.len()), ("light", 1));
+        let back = serde_json::to_value(&s).unwrap();
+        assert!(back.get("automations").is_none() && back.get("automationsPaused").is_none(), "nothing of them is written back");
+        // and through the file loader (the path Tern takes at start): read, not set aside as unreadable
+        let d = std::env::temp_dir().join(format!("tern-state-oldauto-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("state.json"); std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+        let got = super::load_file(&p, || None);
+        assert_eq!(got.settings.theme, "light");
+        assert!(!std::fs::read_dir(&d).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("unreadable")), "kept as it is, never set aside");
+        let _ = std::fs::remove_dir_all(&d);
     }
     /// (0.10.0) tern_run of a worktree session runs in its own worktree (it ran in the main checkout and tested code it
     /// never changed); a session in the project runs in the project's folder.

@@ -95,6 +95,8 @@ pub struct RemoteState {
     pub tasks: HashMap<String, Vec<(String, String, String)>>,
     /// Review's diffs of remote projects, by review key (asked: None until it comes)
     pub patches: HashMap<String, Option<String>>,
+    /// (0.13.0) recent projects: waiting for a machine, errors, folders gone, a row's menu (ui/recentui.rs)
+    pub recent: crate::ui::recentui::RecentUi,
 }
 
 pub struct Dlg {
@@ -116,6 +118,8 @@ pub struct Dlg {
     pub cs: Option<CsUi>,
     /// a word that is not an error (after Sign out: where to revoke Tern), with a button for a page it names
     pub note: Option<String>,
+    /// (0.13.0) Open Folder… with "Where": this device or a connected machine (else: Connect to a machine)
+    pub pick: bool,
 }
 pub struct CsUi {
     pub list: Option<Result<Vec<crate::core::codespaces::Codespace>, String>>,
@@ -159,7 +163,7 @@ impl Workspace {
         id.update(cx, |s, cx| s.focus(window, cx));
         let ssh = cx.new(|cx| InputState::new(window, cx).placeholder("user@server (or a name from your ~/.ssh/config)"));
         let ssh_pw = cx.new(|cx| InputState::new(window, cx).placeholder("Its SSH password (used once, never kept)").masked(true));
-        self.remote.dlg = Some(Dlg { id, pw, target: None, browse: None, err: None, ssh, ssh_pw, ssh_open: false, ssh_busy: false, ssh_need_pw: false, ssh_lines: vec![], cs: None, note: None });
+        self.remote.dlg = Some(Dlg { id, pw, target: None, browse: None, err: None, ssh, ssh_pw, ssh_open: false, ssh_busy: false, ssh_need_pw: false, ssh_lines: vec![], cs: None, note: None, pick: false });
         self.open_overlay("remote", window, cx);
     }
     pub fn remote_connect(&mut self, cx: &mut Context<Self>) {
@@ -614,7 +618,7 @@ impl Workspace {
             let _ = w.update(cx, |w, cx| { match r { Ok(()) => { w.flash("Stopped: GitHub no longer bills its hours (its storage stays). Connect starts it again.", cx); w.cs_refresh(cx); } Err(e) => w.cs_fail(e, cx) } });
         }).detach();
     }
-    fn remote_browse(&mut self, path: &str, cx: &mut Context<Self>) {
+    pub(crate) fn remote_browse(&mut self, path: &str, cx: &mut Context<Self>) {
         if let Some(d) = self.remote.dlg.as_mut() { d.browse = Some((path.to_string(), None)); }
         remote::browse(path); cx.notify();
     }
@@ -688,46 +692,95 @@ impl Workspace {
         let mem = v["mem_free_gb"].as_f64().filter(|m| *m > 0.0).map(|m| format!(" · {} memory free", gb(m))).unwrap_or_default();
         (format!("{busy}{mem}{}{} disk free{}", if busy.is_empty() && mem.is_empty() { "" } else { " · " }, gb(free), if low { " (almost full)" } else { "" }), low)
     }
-    /// The globe's menu: the Macs you connected to (one click to connect again), Disconnect, Connect to a new Mac….
+    /// The globe's menu, the one list of machines (0.13.0; VS Code's Remote Explorer, Finder's Locations): each machine
+    /// with its status dot and words, its own recent projects under it, and for a connected one Open Folder…,
+    /// Terminal, Docker and ⏏ Disconnect (visible buttons: touch); a tap on one not connected connects it (no folder
+    /// forced); Connect to a Machine… at the bottom. Status is what the links say (never tested while drawing).
     pub fn remote_menu(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.remote.menu { return None }
         let item = |id: String| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex().items_center().gap(px(8.)).px(px(10.)).min_h(px(34.)).rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover));
+        let chip_btn = |id: String, label: &str| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex_none().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(label.to_string());
         let macs = self.saved.settings.remote_macs.clone();
         let at = self.remote.menu_at.unwrap_or(gpui_kit::point(px(200.), px(12.)));
-        let mut col = div().absolute().occlude().left((at.x - px(16.)).max(px(8.))).top(px(46.)).w(px(400.)).max_w(gpui_kit::relative(0.9)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+        let mut col = div().absolute().occlude().left((at.x - px(16.)).max(px(8.))).top(px(46.)).w(px(420.)).max_w(gpui_kit::relative(0.9)).max_h(crate::ui::overlays::ov_max(640.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        if !macs.is_empty() { col = col.child(div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("MACHINES")); }
+        let mut body = div().id("rmac-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col();
+        if !macs.is_empty() { body = body.child(div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("MACHINES")); }
         for (i, m) in macs.iter().enumerate() {
             let st = self.remote.states.get(&m.id).cloned();
             let online = st.as_ref().is_some_and(|s| s.online());
+            // a link being made or kept (it reconnects by itself) vs. none: "not connected"
+            let trying = !online && !remote::is_disconnected(&m.id) && matches!(st, Some(LinkState::Connecting) | Some(LinkState::Waiting { .. }) | Some(LinkState::Offline(_))) && (m.linked || self.saved.projects.iter().any(|p| remote::split(&p.root).is_some_and(|(x, _)| x == m.id)));
+            let denied = match &st { Some(LinkState::Denied(w)) => Some(w.clone()), _ => None };
             // how it is doing (a disk almost full in amber)
             let lw = self.remote.loads.get(&m.id).filter(|_| online).map(Self::load_words);
             // a Tern Server: Claude's browser there, on or off by a tap (0.7.1)
             let br = self.remote.loads.get(&m.id).filter(|v| online && v["server"] == true).map(|v| v["browser"] == true);
-            let id4 = m.id.clone();
-            let (id1, id2, id3) = (m.id.clone(), m.id.clone(), m.id.clone());
-            col = col.child(item(format!("rmac-{i}")).child(div().size(px(8.)).flex_none().rounded(px(4.)).bg(if online { t.green } else { t.fa }))
-                .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).child(m.name.clone())).child(div().text_size(px(11.5)).text_color(t.fa).child(format!("{} · {}", if m.codespace.is_empty() { remote::short(&m.id) } else { if online && m.stop_at_ms > crate::core::claude::now_ms() { format!("codespace · {}GitHub stops it at {}", up_words(m.up_ms), crate::core::codespaces::clock(m.stop_at_ms)) } else { format!("codespace · {}", crate::core::codespaces::stop_short(m.idle_min)) } }, match &st { Some(LinkState::Online { via, rtt, .. }) => match via_words(via, *rtt) { w if w.is_empty() => "connected".to_string(), w => format!("connected · {w}") }, _ if !m.codespace.is_empty() => "tap to start and connect".to_string(), _ => "click to connect".to_string() })))
+            let id1 = m.id.clone();
+            let kind = if !m.codespace.is_empty() { if online && m.stop_at_ms > crate::core::claude::now_ms() { format!("codespace · {}GitHub stops it at {}", up_words(m.up_ms), crate::core::codespaces::clock(m.stop_at_ms)) } else { format!("codespace · {}", crate::core::codespaces::stop_short(m.idle_min)) } } else if m.server { "server".to_string() } else { remote::short(&m.id) };
+            let state_words = match &st {
+                Some(LinkState::Online { via, rtt, .. }) => match via_words(via, *rtt) { w if w.is_empty() => "connected".to_string(), w => format!("connected · {w}") },
+                Some(LinkState::Waiting { .. }) if trying => "waiting to be let in".to_string(),
+                _ if denied.is_some() => "not let in: tap to connect".to_string(),
+                _ if trying => "connecting…".to_string(),
+                _ if !m.codespace.is_empty() => "tap to start and connect".to_string(),
+                _ => "not connected · tap to connect".to_string(),
+            };
+            let dot = if online { t.green } else if trying { t.amber } else if denied.is_some() { t.red } else { t.fa };
+            let codespace = !m.codespace.is_empty();
+            let mut row = item(format!("rmac-{i}")).child(div().size(px(8.)).flex_none().rounded(px(4.)).bg(dot))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).font_weight(FontWeight::MEDIUM).child(m.name.clone())).child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.5)).text_color(t.fa).child(format!("{kind} · {state_words}")))
                     .when_some(lw, |d, (w, low)| d.child(div().relative().child(probe(format!("rmac-load-{i}"))).text_size(px(11.5)).text_color(if low { t.amber } else { t.fa }).child(w)))
-                    // (0.11.0) a codespace: Start again (when GitHub stops it), on or off, on its own line
-                    .when(!m.codespace.is_empty(), |d| { let (id7, again) = (m.id.clone(), m.cs_again); d.child(div().flex().pt(px(2.)).child(div().id(SharedString::from(format!("rmac-csagain-{i}"))).relative().child(probe(format!("rmac-csagain-{i}"))).cursor_pointer().px(px(6.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(if again { t.sel_soft } else { t.chip }).text_size(px(11.5)).text_color(if again { t.tx } else { t.mu }).hover(|s| s.bg(t.hover)).child(if again { "Start again: on" } else { "Start again: off" })
-                        .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id7) { x.cs_again = !again; } w.persist(); w.flash(if again { "Start again: off" } else { "Start again: on (when GitHub stops it and you still use it)" }, cx); cx.notify(); })))) }))
-                .when_some(br, |d, on| d.child(div().id(SharedString::from(format!("rmac-br-{i}"))).relative().child(probe(format!("rmac-br-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(if on { t.sel_soft } else { t.chip }).text_size(px(12.)).child(if on { "Browser on" } else { "Browser off" })
-                    .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.remote_browser(&id4, !on, cx); }))))
-                // (0.10.0) what a click on the row does, said: open one of its folders as a project
-                .when(online, |d| { let id5 = m.id.clone(); d.child(div().id(SharedString::from(format!("rmac-open-{i}"))).relative().child(probe(format!("rmac-open-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.)).child("Open folder…")
-                    .on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.remote_quick(&id5, window, cx); }))) })
-                // (0.11.0) a running codespace: Stop it (billed by the hour), asked once
-                .when(online && !m.codespace.is_empty(), |d| { let (cs6, n6) = (m.codespace.clone(), m.name.clone()); d.child(div().id(SharedString::from(format!("rmac-csstop-{i}"))).relative().child(probe(format!("rmac-csstop-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).text_color(t.red).hover(|s| s.bg(t.hover)).child("Stop")
-                    .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.remote.menu = false; w.cs_stop_ask = Some((cs6.clone(), n6.clone())); cx.notify(); }))) })
-                .when(online, |d| d.child(div().id(SharedString::from(format!("rmac-off-{i}"))).relative().child(probe(format!("rmac-off-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child("Disconnect")
-                    .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); remote::disconnect(&id2); w.remote.menu = false; w.flash("Disconnected: Claude and terminals keep running there until you connect again", cx); cx.notify(); }))))
-                .when(!online, |d| d.child(div().id(SharedString::from(format!("rmac-x-{i}"))).relative().child(probe(format!("rmac-x-{i}"))).cursor_pointer().px(px(6.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("✕")
-                    .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.saved.settings.remote_macs.retain(|x| x.id != id3); w.persist(); cx.notify(); }))))
-                .on_click(cx.listener(move |w, _, window, cx| w.remote_quick(&id1, window, cx))));
+                    .when_some(denied.clone(), |d, w| d.child(div().text_size(px(11.5)).text_color(t.red).child(w))));
+            // eject-style Disconnect next to the machine (Finder's ⏏); a machine not connected: forget it (✕)
+            if online || trying {
+                let id2 = m.id.clone();
+                row = row.child(div().id(SharedString::from(format!("rmac-off-{i}"))).relative().child(probe(format!("rmac-off-{i}"))).cursor_pointer().flex_none().px(px(8.)).h(px(24.)).flex().items_center().gap(px(4.)).rounded(px(6.)).bg(t.chip).text_size(px(12.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child("⏏").child("Disconnect")
+                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Disconnect: Claude and terminals keep running there").build(window, cx))
+                    .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.remote.menu = false; w.machine_disconnect(&id2, cx); })));
+            } else {
+                let id3 = m.id.clone();
+                row = row.child(div().id(SharedString::from(format!("rmac-x-{i}"))).relative().child(probe(format!("rmac-x-{i}"))).cursor_pointer().flex_none().px(px(6.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("✕")
+                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Forget this machine").build(window, cx))
+                    .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.saved.settings.remote_macs.retain(|x| x.id != id3); w.persist(); cx.notify(); })));
+            }
+            // a tap: connected → Open Folder… on it; not connected → connect here (a codespace or one that refused: the dialog)
+            row = row.on_click(cx.listener(move |w, _, window, cx| {
+                if w.remote.states.get(&id1).is_some_and(|s| s.online()) { w.open_folder_on(Some(&id1), window, cx); }
+                else if codespace || matches!(w.remote.states.get(&id1), Some(LinkState::Denied(_))) { w.remote_quick(&id1, window, cx); }
+                else { w.machine_connect(&id1, cx); }
+            }));
+            body = body.child(row);
+            // what it offers when connected: Open Folder…, Terminal, Docker (and a server's and a codespace's own)
+            let mut acts = div().flex().flex_wrap().gap(px(6.)).pl(px(26.)).pr(px(10.)).pb(px(4.));
+            let mut any = false;
+            if online {
+                any = true;
+                let (a, b, c) = (m.id.clone(), m.id.clone(), m.id.clone());
+                acts = acts.child(div().id(SharedString::from(format!("rmac-open-{i}"))).relative().child(probe(format!("rmac-open-{i}"))).cursor_pointer().flex_none().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.)).child("Open Folder…")
+                        .on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.open_folder_on(Some(&a), window, cx); })))
+                    .child(chip_btn(format!("rmac-term-{i}"), "Terminal").on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.machine_terminal(&b, cx); })))
+                    .child(chip_btn(format!("rmac-docker-{i}"), "Docker").on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.machine_docker(&c, cx); })));
+            }
+            if let Some(on) = br { any = true; let id4 = m.id.clone(); acts = acts.child(chip_btn(format!("rmac-br-{i}"), if on { "Browser on" } else { "Browser off" }).when(on, |d| d.bg(t.sel_soft)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.remote_browser(&id4, !on, cx); }))); }
+            // (0.11.0) a codespace: Start again (when GitHub stops it), on or off; a running one: Stop (billed by the hour)
+            if codespace {
+                any = true;
+                let (id7, again) = (m.id.clone(), m.cs_again);
+                acts = acts.child(chip_btn(format!("rmac-csagain-{i}"), if again { "Start again: on" } else { "Start again: off" }).when(again, |d| d.bg(t.sel_soft))
+                    .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id7) { x.cs_again = !again; } w.persist(); w.flash(if again { "Start again: off" } else { "Start again: on (when GitHub stops it and you still use it)" }, cx); cx.notify(); })));
+                if online { let (cs6, n6) = (m.codespace.clone(), m.name.clone()); acts = acts.child(chip_btn(format!("rmac-csstop-{i}"), "Stop").text_color(t.red).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.remote.menu = false; w.cs_stop_ask = Some((cs6.clone(), n6.clone())); cx.notify(); }))); }
+            }
+            if any { body = body.child(acts); }
+            // its own recent projects (a tap opens; not connected: it connects first)
+            for (j, r) in crate::core::recent::of_machine(&self.saved.recent, &m.id).into_iter().take(4).enumerate() {
+                body = body.child(div().pl(px(16.)).child(self.recent_row(t, &format!("rmac-r-{i}-{j}"), r, false, true, cx)));
+            }
         }
-        if !macs.is_empty() { col = col.child(div().h(px(1.)).my(px(4.)).bg(t.bd)); }
-        col = col.child(item("rmac-new".into()).child(icon("plus", 13., t.mu)).child(div().text_color(t.tx).child("Connect to a machine…")).on_click(cx.listener(|w, _, window, cx| { w.remote.menu = false; w.open_remote(window, cx); })));
+        if !macs.is_empty() { body = body.child(div().h(px(1.)).my(px(4.)).bg(t.bd)); }
+        body = body.child(item("rmac-new".into()).child(icon("plus", 13., t.mu)).child(div().text_color(t.tx).child("Connect to a Machine…")).on_click(cx.listener(|w, _, window, cx| { w.remote.menu = false; w.open_remote(window, cx); })));
+        if !macs.is_empty() { body = body.child(item("rmac-setup".into()).child(icon("gear", 13., t.mu)).child(div().text_color(t.mu).child("Machine Settings…")).on_click(cx.listener(|w, _, window, cx| { w.remote.menu = false; w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "machines".into(); } cx.notify(); }))); }
+        col = col.child(body);
         Some(col.into_any_element())
     }
     /// The Mac being worked on: who is connected now, and Disconnect (it must be let in again).
@@ -743,9 +796,13 @@ impl Workspace {
     }
     /// Open a folder of the other Mac as a project.
     pub fn remote_open_folder(&mut self, path: &str, cx: &mut Context<Self>) {
-        crate::ui::shell::add_project(&mut self.saved, path);
         self.overlay = None; self.remote.dlg = None;
-        self.refresh_project(); self.persist(); cx.notify();
+        self.open_project_from(path, cx);
+    }
+    /// (0.13.0) The same, chosen by the person in the folders dialog: This Window / New Window is asked when needed.
+    pub fn remote_open_folder_asking(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.overlay = None; self.remote.dlg = None;
+        self.open_project_asking(path, cx);
     }
 
     /// Keep the Mac awake as the setting says, or while a Mac is connected to this one (the screen may sleep then).
@@ -841,7 +898,8 @@ impl Workspace {
                 if let (false, LinkState::Online { host, .. }) = (remote::localengine::is_engine(&id), &state) {
                     let now = crate::core::claude::now_ms();
                     let macs = &mut self.saved.settings.remote_macs;
-                    match macs.iter_mut().find(|m| m.id == id) { Some(m) => { m.name = host.clone(); m.last_ms = now; } None => macs.push(crate::core::store::RemoteMac { addr: String::new(), server: false, id: id.clone(), name: host.clone(), last_ms: now, ..Default::default() }) }
+                    // (0.13.0) connected: it stays so until Disconnect (also with no project of it open, and after a restart)
+                    match macs.iter_mut().find(|m| m.id == id) { Some(m) => { m.name = host.clone(); m.last_ms = now; m.linked = true; } None => macs.push(crate::core::store::RemoteMac { addr: String::new(), server: false, id: id.clone(), name: host.clone(), last_ms: now, linked: true, ..Default::default() }) }
                     macs.sort_by(|a, b| b.last_ms.cmp(&a.last_ms)); self.persist();
                 }
                 let back = state.online() && !self.remote.states.get(&id).is_some_and(|s| s.online());
@@ -859,8 +917,13 @@ impl Workspace {
                 if let (LinkState::Denied(w), Some(d)) = (&state, self.remote.dlg.as_mut()) { if d.target.as_deref() == Some(&id) { d.err = Some(w.clone()); d.target = None; } }
                 // back online: read the project again (what failed while it was away)
                 if back && self.project().is_some_and(|p| p.root.starts_with(&remote::join(&id, ""))) { self.refresh_project(); }
+                // (0.13.0) a recent project waiting for this machine opens now (or why not is said)
+                self.recent_on_state(&id, &state, cx);
+                if back { self.recent_menu_sync(cx); }
             }
-            RemoteUi::Patch { key, text } => { self.remote.patches.retain(|_, v| v.is_none()); self.remote.patches.insert(key, Some(text)); }
+            // (0.13.0) every window's patch is kept (two windows on Review of two remote projects asked again and again);
+            // a few at most, the waiting ones always
+            RemoteUi::Patch { key, text } => { if self.remote.patches.values().filter(|v| v.is_some()).count() >= 8 { self.remote.patches.retain(|_, v| v.is_none()); } self.remote.patches.insert(key, Some(text)); }
             RemoteUi::ReviewDone(r) => self.review_done(r, cx),
             RemoteUi::Db { tag, r } => self.on_db(tag, r, window, cx),
             RemoteUi::Lsp { root, status } => { self.remote.lsp.insert(root, Some(status)); }
@@ -907,32 +970,44 @@ impl Workspace {
         let modal = div().w(fit_w(620.)).max_h(crate::ui::overlays::ov_max(600.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden();
         let btn = |id: &str, _: &str| div().id(SharedString::from(id.to_string())).cursor_pointer().relative().child(probe(id.to_string()));
         if let Some((path, list)) = d.browse.clone() {
-            let (id, host_path) = remote::split(&path).map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
-            let up = std::path::Path::new(&host_path).parent().map(|p| remote::join(&id, &p.to_string_lossy()));
+            // (0.13.0) a folder of a machine, or of this device (Open Folder… with "Where")
+            let (id, host_path) = remote::split(&path).map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_else(|| (String::new(), path.clone()));
+            let local = id.is_empty();
+            let up = std::path::Path::new(&host_path).parent().map(|p| if local { p.to_string_lossy().to_string() } else { remote::join(&id, &p.to_string_lossy()) });
             let rows: Vec<AnyElement> = match &list {
                 None => vec![div().p(px(14.)).text_color(t.mu).child("Reading folders…").into_any_element()],
                 Some(Err(e)) => vec![div().p(px(14.)).text_color(t.red).child(e.clone()).into_any_element()],
                 Some(Ok(v)) => v.iter().filter(|e| e.is_dir && !e.name.starts_with('.')).enumerate().map(|(i, e)| { let p = e.path.clone();
                     btn(&format!("rb-{i}"), "").h(px(34.)).flex().items_center().gap(px(10.)).px(px(12.)).rounded(px(8.)).hover(|s| s.bg(t.hover)).child(icon("folder", 15., t.blue)).child(e.name.clone())
-                        .on_click(cx.listener(move |w, _, _, cx| w.remote_browse(&p, cx))).into_any_element() }).collect(),
+                        .on_click(cx.listener(move |w, _, _, cx| { if crate::core::remote::is_remote(&p) { w.remote_browse(&p, cx) } else { w.local_browse(&p, cx) } })).into_any_element() }).collect(),
             };
-            let host = match &st { Some(LinkState::Online { host, .. }) => host.clone(), _ => remote::short(&id) };
+            let host = if local { "this device".to_string() } else { match &st { Some(LinkState::Online { host, .. }) => host.clone(), _ => self.machine_label(&id) } };
+            let pick = d.pick;
             let p2 = path.clone();
-            return modal.child(head(&format!("Pick a folder on {host}")))
+            // Open Folder…: "Where" (this device or a connected machine); after Connect: "Connected to <name>"
+            let title = if pick { "Open Folder".to_string() } else { format!("Connected to {host}") };
+            let mut places = vec![crate::ui::dropdown::item("here", "This device")];
+            for (mid, name) in self.machines_online() { places.push(crate::ui::dropdown::item(format!("m:{mid}"), name)); }
+            let where_dd = pick.then(|| self.dropdown(t, "rb-where", &if local { "here".to_string() } else { format!("m:{id}") }, places, "This device", cx, |w, v, cx| { let m = v.strip_prefix("m:").map(str::to_string); w.folder_where(m.as_deref(), cx); }));
+            return modal.child(head(&title))
+                .when_some(where_dd, |d, dd| d.child(div().flex_none().flex().items_center().gap(px(10.)).px(px(16.)).pt(px(10.)).child(div().text_size(px(13.)).text_color(t.mu).child("Where")).child(dd)
+                    .when(local, |d| d.child(div().flex_1()).child(btn("rb-finder", "").flex_none().child(ghost(t).child("Choose in Finder…")).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; w.pick_folder(cx); }))))))
                 .child(div().flex_none().flex().items_center().gap(px(8.)).px(px(16.)).py(px(8.)).border_b_1().border_color(t.bd)
-                    .when_some(up, |d, u| d.child(btn("rb-up", "").child(chip(t).child("↑ Up")).on_click(cx.listener(move |w, _, _, cx| w.remote_browse(&u, cx)))))
+                    .when_some(up, |d, u| d.child(btn("rb-up", "").child(chip(t).child("↑ Up")).on_click(cx.listener(move |w, _, _, cx| { if crate::core::remote::is_remote(&u) { w.remote_browse(&u, cx) } else { w.local_browse(&u, cx) } }))))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(host_path.clone())))
                 // the folders scroll; the bar with Open stays whole below them
                 .child(div().id("rb-list").flex_1().min_h_0().overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(2.)).child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows)))
                 .child(div().flex_none().flex().flex_wrap().items_center().gap(px(8.)).px(px(16.)).py(px(10.)).border_t_1().border_color(t.bd)
-                    .child(div().flex_1().min_w(px(180.)).text_size(px(12.5)).text_color(t.fa).child("Claude, files, git, terminals, builds and language servers of this project run on that machine."))
-                    .child(btn("rb-setup", "").flex_none().child(ghost(t).child("Copy my Claude setup")).on_click(cx.listener(move |w, _, _, cx| {
+                    .child(div().flex_1().min_w(px(180.)).text_size(px(12.5)).text_color(t.fa).child(if local { "Open a folder of this device as a project." } else { "It stays connected: open a folder now or later (Machines)." }))
+                    .when(!local, |d| d.child(btn("rb-setup", "").flex_none().child(ghost(t).child("Copy my Claude setup")).on_click(cx.listener(move |w, _, _, cx| {
                         let id2 = id.clone();
                         w.flash("Copying your Claude setup (settings, CLAUDE.md, agents, skills; never your login)…", cx);
                         cx.spawn(async move |w, cx| { let r = cx.background_executor().spawn(async move { remote::copy_setup(&id2) }).await;
                             let _ = w.update(cx, |w, cx| match r { Ok(m) => w.flash(&m, cx), Err(e) => w.flash(&format!("Not copied: {e}"), cx) }); }).detach();
-                    })))
-                    .child(btn("rb-open", "").flex_none().child(primary(t).child("Open this folder")).on_click(cx.listener(move |w, _, _, cx| w.remote_open_folder(&p2, cx)))))
+                    }))))
+                    // Done: closes, the machine stays connected (no folder forced)
+                    .child(btn("rb-done", "").flex_none().child(ghost(t).child(if pick { "Cancel" } else { "Done" })).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; cx.notify(); })))
+                    .child(btn("rb-open", "").flex_none().child(primary(t).child("Open This Folder")).on_click(cx.listener(move |w, _, _, cx| w.remote_open_folder_asking(&p2, cx)))))
                 .into_any_element();
         }
         let (idi, pwi) = (d.id.clone(), d.pw.clone());
@@ -1466,14 +1541,13 @@ impl Workspace {
                 for sid in &closed { if remote::call(&r2, "sess_forget", serde_json::json!({ "sid": sid })).is_ok() { forgot.push(sid.clone()); } }
                 // the project's team, when the machine runs it (0.6.5)
                 let team: Option<crate::core::remote::serverteam::TeamState> = remote::link(&mid).ok().filter(|l| l.has("server_team")).and_then(|_| remote::call(&r2, "team_state", serde_json::json!({ "root": r2 })).ok()).and_then(|v| serde_json::from_value(v).ok());
-                let autos: Option<crate::core::remote::serverauto::AutoState> = remote::link(&mid).ok().filter(|l| l.has("server_auto")).and_then(|_| remote::call(&r2, "auto_state", serde_json::json!({ "root": r2 })).ok()).and_then(|v| serde_json::from_value(v).ok());
                 // terminal tabs the machine opened itself (Claude's tern_run while no window showed the session)
                 let tabs: Vec<serde_json::Value> = remote::call(&r2, "srv_tabs", serde_json::json!({ "root": r2 })).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-                Ok::<_, String>((list, msgs, forgot, tabs, team, autos))
+                Ok::<_, String>((list, msgs, forgot, tabs, team))
             }).await;
             let _ = w.update(cx, |w, cx| {
                 w.remote.syncing.remove(&root);
-                if let Ok((list, msgs, forgot, tabs, team, autos)) = got { for f in forgot { w.chat.remote_closed.remove(&f); } w.apply_remote_sessions(&root, list, msgs, cx); w.apply_server_tabs(&root, tabs, cx); if let Some(t) = team { w.apply_server_team(&root, t, cx); } if let Some(a) = autos { w.apply_server_autos(&root, a, cx); } }
+                if let Ok((list, msgs, forgot, tabs, team)) = got { for f in forgot { w.chat.remote_closed.remove(&f); } w.apply_remote_sessions(&root, list, msgs, cx); w.apply_server_tabs(&root, tabs, cx); if let Some(t) = team { w.apply_server_team(&root, t, cx); } }
             });
         }).detach();
     }
@@ -1488,12 +1562,9 @@ impl Workspace {
         // items this window made (an automation's run, a review) stay: the machine's list is the team's part
         let mine: Vec<crate::core::team::InboxItem> = p.inbox.iter().filter(|i| i.kind != "task" && !t.inbox.iter().any(|x| x.id == i.id)).cloned().collect();
         let mut inbox = t.inbox.clone(); inbox.extend(mine); inbox.sort_by(|a, b| b.created.cmp(&a.created));
-        // tasks an automation of this window waits on that finished there: the run goes on with the report
-        let runs: Vec<(String, String, bool)> = t.tasks.iter().filter(|x| x.run.is_some() && ["done", "failed", "stopped", "cancelled"].contains(&x.status.as_str()) && p.team.iter().any(|o| o.id == x.id && o.status != x.status)).map(|x| (x.run.clone().unwrap(), x.report.clone().unwrap_or_default(), x.status != "done")).collect();
         let changed = p.team != t.tasks || p.inbox != inbox || p.checks != t.checks || p.checks_fix != t.checks_fix || p.checks_limit != t.checks_limit;
         p.team = t.tasks.clone(); p.inbox = inbox; p.checks = t.checks.clone(); p.checks_fix = t.checks_fix; p.checks_limit = t.checks_limit;
         let pname = p.name.clone();
-        for (run, report, failed) in runs { self.auto_report(&run, &report, failed, cx); }
         if let Some(n) = t.notices.first() {
             if seen.is_some() && seen.as_deref() != Some(n.id.as_str()) {
                 let fresh: Vec<_> = t.notices.iter().take_while(|x| Some(x.id.as_str()) != seen.as_deref()).take(5).cloned().collect();
@@ -1599,8 +1670,9 @@ pub fn send_my_key_keep(list: Vec<(String, Option<(String, String)>, bool)>) {
     if list.is_empty() { return }
     std::thread::spawn(move || { for (id, key, keep) in list {
         let Ok(l) = remote::link(&id) else { continue };
-        // this Mac's time zone: automations Claude makes there for this person keep their hours (0.6.6)
-        if l.has("server_auto") { let _ = remote::call(&remote::join(&id, "/"), "my_zone", serde_json::json!({ "tz": crate::core::remote::serverauto::here_zone() })); }
+        // this device's time zone: automations made there for this person keep their hours (0.6.6; 0.13.0 the
+        // machine's automations)
+        if l.has("server_auto") || l.has("agents2") { let _ = remote::call(&remote::join(&id, "/"), "my_zone", serde_json::json!({ "tz": crate::core::remote::serverauto::here_zone() })); }
         if !l.has("server_team") { continue }
         let (label, k) = key.unwrap_or_default();
         let root = remote::join(&id, "/");

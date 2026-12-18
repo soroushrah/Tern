@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct DockerState {
-    /// the place shown: "here", "mac" (the remote project's Mac) or a server's id
+    /// the place shown: "here", "m:<id>" (a connected machine: the remote project's, or any other) or a server's id
     pub place: Option<String>,
     /// (0.11.1) Docker's own contexts on this device that reach another machine (read when the view opens)
     pub contexts: Vec<(String, String)>, pub contexts_at: Option<std::time::Instant>,
@@ -52,18 +52,20 @@ impl Workspace {
         v
     }
     fn dk_remote_mac(&self) -> Option<String> { self.project().and_then(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())) }
-    /// The places, in order: this Mac, the other Mac (a remote project's), servers.
+    /// The places, in order: this device, the machines (the active project's first, then every connected one: no
+    /// project of it needs to be open, 0.13.0), servers.
     pub fn dk_places(&self) -> Vec<(String, String, String)> {
         let mut v = vec![("here".to_string(), "This device".to_string(), "Colima, OrbStack or Docker Desktop".to_string())];
-        if let Some(mac) = self.dk_remote_mac() { let name = match self.remote.states.get(&mac) { Some(crate::core::remote::client::LinkState::Online { host, .. }) => host.clone(), _ => crate::core::remote::short(&mac) }; v.push(("mac".into(), name, "this project's machine".into())); }
+        if let Some(mac) = self.dk_remote_mac() { let name = match self.remote.states.get(&mac) { Some(crate::core::remote::client::LinkState::Online { host, .. }) => host.clone(), _ => self.machine_label(&mac) }; v.push((format!("m:{mac}"), name, "this project's machine".into())); }
+        for (id, name) in self.machines_online() { if self.dk_remote_mac().as_deref() != Some(id.as_str()) && !crate::core::remote::localengine::is_engine(&id) { v.push((format!("m:{id}"), name, "connected machine".into())); } }
         for s in self.dk_servers() { let sub = if s.id.starts_with("ctx:") { format!("context · {}", s.host) } else { format!("ssh {}{}{}", if s.user.is_empty() { String::new() } else { format!("{}@", s.user) }, s.host, if s.context.is_empty() { String::new() } else { format!(" · context {}", s.context) }) }; v.push((s.id.clone(), s.name.clone(), sub)); }
         v
     }
-    fn dk_place(&self) -> String { self.docker.place.clone().filter(|p| self.dk_places().iter().any(|x| &x.0 == p)).unwrap_or_else(|| if self.dk_remote_mac().is_some() { "mac".into() } else { "here".into() }) }
+    fn dk_place(&self) -> String { self.docker.place.clone().filter(|p| self.dk_places().iter().any(|x| &x.0 == p)).unwrap_or_else(|| match self.dk_remote_mac() { Some(m) => format!("m:{m}"), None => "here".into() }) }
     /// Ask a place (on a background thread; the answer comes as tag `dk…`).
     pub fn dk_req(&mut self, tag: String, place: &str, op: DockerOp) {
         let server = self.dk_servers().into_iter().find(|s| s.id == place);
-        let mac = (place == "mac").then(|| self.dk_remote_mac()).flatten();
+        let mac = place.strip_prefix("m:").map(str::to_string);
         std::thread::spawn(move || {
             let r = match (mac, server) {
                 (Some(m), _) => crate::core::remote::call(&crate::core::remote::join(&m, "/"), "docker", serde_json::json!({"req": op})),
@@ -111,7 +113,11 @@ impl Workspace {
     fn dk_terminal(&mut self, place: &str, title: &str, args: &str, cx: &mut Context<Self>) {
         let home = std::env::var("HOME").unwrap_or_default();
         match place {
-            "mac" => { let cmd = format!("docker {args}"); self.run_in_terminal(title, &cmd, cx); }
+            m if m.starts_with("m:") => { let id = &m[2..]; let cmd = format!("docker {args}");
+                // the active project's machine: with its terminals; another machine: a tab in its home folder
+                if self.dk_remote_mac().as_deref() == Some(id) { self.run_in_terminal(title, &cmd, cx); }
+                else if let Some(crate::core::remote::client::LinkState::Online { home, .. }) = self.remote.states.get(id).cloned() { self.run_in_terminal_at(title, &cmd, &crate::core::remote::join(id, &home), cx); }
+                else { self.flash("That machine is not connected", cx); } }
             "here" => { let cmd = crate::core::docker::terminal_cmd(None, args); self.run_in_terminal_at(title, &cmd, &home, cx); }
             id => { let s = self.dk_servers().into_iter().find(|s| s.id == id); let cmd = crate::core::docker::terminal_cmd(s.as_ref(), args); self.run_in_terminal_at(title, &cmd, &home, cx); }
         }
@@ -142,7 +148,7 @@ impl Workspace {
                 .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::MEDIUM).child(name)).child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.5)).text_color(t.fa).child(if running.is_empty() { sub } else { format!("{running} · {sub}") })))
                 .when(self.docker.loading.contains(&key) && snap.is_none(), |d| d.child(spin(12., t.mu)))
                 // (Docker's own contexts are changed with `docker context`, not here)
-                .when(key != "here" && key != "mac" && !key.starts_with("ctx:"), |d| d.child(div().id(SharedString::from(format!("dkp-edit-{pi}"))).relative().child(probe(format!("dkp-edit-{pi}"))).flex_none().cursor_pointer().px(px(4.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("⋯").on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.dk_open_dialog(Some(k2.clone()), window, cx); }))))
+                .when(key != "here" && !key.starts_with("m:") && !key.starts_with("ctx:"), |d| d.child(div().id(SharedString::from(format!("dkp-edit-{pi}"))).relative().child(probe(format!("dkp-edit-{pi}"))).flex_none().cursor_pointer().px(px(4.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("⋯").on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.dk_open_dialog(Some(k2.clone()), window, cx); }))))
                 .on_click(cx.listener(move |w, _, _, cx| { w.docker.place = Some(k1.clone()); w.docker.sel = None; w.dk_refresh(true); cx.notify(); })));
             if !on { continue }
             match snap {

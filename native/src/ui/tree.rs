@@ -26,6 +26,9 @@ pub fn file_badge(path: &str, w: f32) -> AnyElement {
 pub struct TreeState { pub dirs: HashMap<String, Vec<Entry>>, pub scroll: gpui_kit::UniformListScrollHandle,
     /// the project folder watched for changes made outside Tern, and the last change read (see ui/fswatch.rs)
     pub watched: Option<String>, pub seq: u64,
+    /// (0.13.0) every project folder a whole window shows (the main window, project windows) is watched: its root and
+    /// the last change read (`watched` / `seq`: the one asked for last)
+    pub watched_all: HashMap<String, u64>,
     /// a batch of changes is due (read once, a moment after the first change)
     pub due: bool,
     /// when git's status was last read for changes (at most once a second)
