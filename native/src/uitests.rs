@@ -557,12 +557,18 @@ fn a_model_click_is_kept_confirmed_and_never_lost(cx: &mut TestAppContext) {
     // its replies come from Opus; the turn also used Sonnet (a subagent): the session's model stays Opus
     for line in [r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"hi"}]}}"#,
         r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"model":"claude-sonnet-5-5","content":[{"type":"text","text":"sub"}]}}"#,
-        r#"{"type":"result","total_cost_usd":0.01,"duration_ms":10,"num_turns":1,"usage":{},"modelUsage":{"claude-opus-5-5":{"contextWindow":1000000},"claude-sonnet-5-5":{"contextWindow":200000}}}"#] {
+        r#"{"type":"result","total_cost_usd":0.01,"duration_ms":10,"num_turns":1,"usage":{},"modelUsage":{"claude-haiku-5-5":{"contextWindow":200000},"claude-opus-5-5":{"contextWindow":1000000},"claude-sonnet-5-5":{"contextWindow":200000}}}"#] {
         let evs = crate::core::claude::parse(line, "/tmp");
         for e in evs { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.apply_ev("s", e, window, cx))).unwrap(); }
     }
+    // (the manager's report: the chip showed Opus during the turn and Sonnet after it: the result's modelUsage {haiku,
+    // opus, sonnet} never says which model answered)
     assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.model.clone()), Some("claude-opus-5-5".into()));
+    assert_eq!(cx.read(|cx| ws.read(cx).session_model("s")), Some("claude-opus-5-5".into()), "the chip and /model's Current show Opus after the turn");
     assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.window), Some(1_000_000), "its own model's window");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_choice("model", "s", window, cx))).unwrap(); cx.run_until_parked();
+    assert!(cx.read(|cx| ws.read(cx).choice.as_ref().map(|c| c.note.clone()).unwrap_or_default()).contains("opus-5-5"), "/model's Current: Opus");
+    cx.update(|cx| ws.update(cx, |w, _| w.choice = None));
     clear_probes(); frame(cx, h);
     let turn = cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.iter().rposition(|m| matches!(m, crate::core::claude::Msg::Turn { .. }))).unwrap();
     assert!(drawn(&format!("s:{turn}:model")), "each answer shows the model that really answered");

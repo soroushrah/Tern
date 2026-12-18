@@ -317,10 +317,11 @@ pub fn parse_value(j: &Value, root: &str) -> Vec<Ev> {
         }
         "result" => {
             let mut windows = HashMap::new();
-            let mut model = None;
-            // (0.14.1) the model of the turn is the session's own (`Ev::Model`); modelUsage only gives each model's window,
-            // and the one model when it is the only one
-            if let Some(m) = j["modelUsage"].as_object() { for (k, v) in m { if let Some(w) = v["contextWindow"].as_u64().filter(|w| *w > 0) { windows.insert(k.clone(), w); } } if m.len() == 1 { model = m.keys().next().cloned(); } }
+            // (0.14.1) which model answered is never read here: modelUsage lists every model the turn used (subagents,
+            // web search, titles…) and its last key flipped the chip to Sonnet at each turn's end. It gives each model's
+            // context window only; the session's model is its main replies' (`Ev::Model`) or its start's (`Ev::Init`).
+            let model: Option<String> = None;
+            if let Some(m) = j["modelUsage"].as_object() { for (k, v) in m { if let Some(w) = v["contextWindow"].as_u64().filter(|w| *w > 0) { windows.insert(k.clone(), w); } } }
             let aborted = j["terminal_reason"].as_str().is_some_and(|r| r.starts_with("aborted")); // aborted_streaming, aborted_tools
             vec![Ev::Result {
                 error: j["is_error"] == true && !aborted, interrupted: aborted, text: j["result"].as_str().unwrap_or("").to_string(),

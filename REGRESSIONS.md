@@ -908,3 +908,9 @@ When a new bug is reported and fixed, add it here in the same change.
     with changes not committed or a running task without a word). One `project_close` for the ✕, the menu, a project
     window's red button and This Window; work going on keeps the project open and the toast says why. Tests:
     `closing_a_project_saves_its_files_and_never_drops_work`, `this_window_replaces_and_new_window_is_separate`.
+225. **The model chip never flips at a turn's end** (the manager, 0.14.0: Opus during a turn, Sonnet after it). Which
+    model answered comes from the session's start (init) and its main replies' `model` only, never from a result's
+    `modelUsage`, which lists every model the turn used (subagents, web search, titles) and serves only per-model
+    context windows and costs. One helper shows it everywhere (`Workspace::session_model`: the chip, /model's Current,
+    tern_sessions, the team list, Agents). Test: `a_model_click_is_kept_confirmed_and_never_lost` (a result with
+    modelUsage {haiku, opus, sonnet} after Opus replies: the chip and /model show Opus).

@@ -286,7 +286,7 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
             s.last_total = cost; s.cost += delta; s.turns += 1;
             s.usage.input += usage.input; s.usage.output += usage.output; s.usage.cache_read += usage.cache_read; s.usage.cache_write += usage.cache_write; s.usage.thinking += usage.thinking;
             if win.is_some() { s.window = win; }
-            if model.is_some() { s.model = model; }
+            // (0.14.1: a turn's end never says which model runs: its start and its main replies do)
             s.thinking_tokens = None; s.compacting = false; s.compact_t0 = None; s.retry = None;
         }
         Ev::Perm { request_id, tool, input, tool_use_id, suggestions } => {
