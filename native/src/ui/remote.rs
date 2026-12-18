@@ -799,6 +799,11 @@ impl Workspace {
         self.overlay = None; self.remote.dlg = None;
         self.open_project_from(path, cx);
     }
+    /// (0.13.0) The same, chosen by the person in the folders dialog: This Window / New Window is asked when needed.
+    pub fn remote_open_folder_asking(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.overlay = None; self.remote.dlg = None;
+        self.open_project_asking(path, cx);
+    }
 
     /// Keep the Mac awake as the setting says, or while a Mac is connected to this one (the screen may sleep then).
     pub fn apply_awake(&self) {
@@ -1000,7 +1005,7 @@ impl Workspace {
                     }))))
                     // Done: closes, the machine stays connected (no folder forced)
                     .child(btn("rb-done", "").flex_none().child(ghost(t).child(if pick { "Cancel" } else { "Done" })).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; cx.notify(); })))
-                    .child(btn("rb-open", "").flex_none().child(primary(t).child("Open This Folder")).on_click(cx.listener(move |w, _, _, cx| w.remote_open_folder(&p2, cx)))))
+                    .child(btn("rb-open", "").flex_none().child(primary(t).child("Open This Folder")).on_click(cx.listener(move |w, _, _, cx| w.remote_open_folder_asking(&p2, cx)))))
                 .into_any_element();
         }
         let (idi, pwi) = (d.id.clone(), d.pw.clone());

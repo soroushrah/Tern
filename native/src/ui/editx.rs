@@ -407,7 +407,7 @@ impl Workspace {
     }
     /// The editor area: one group, or the groups of a split side by side (Split Right) or one above the other.
     pub fn editx_groups(&mut self, t: &Theme, p: &crate::core::store::Project, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(sp) = p.editor_split.clone().filter(|s| s.groups.len() > 1 && self.wins.cur.is_none()) else { return self.editor_area(t, p, cx) };
+        let Some(sp) = p.editor_split.clone().filter(|s| s.groups.len() > 1 && self.wins.cur_piece().is_none()) else { return self.editor_area(t, p, cx) };
         let mut shown: Vec<String> = p.active.iter().cloned().collect();
         let mut row = div().flex_1().flex().min_w_0().min_h_0().gap(px(6.)).when(sp.down, |d| d.flex_col());
         for (i, g) in sp.groups.iter().enumerate() {

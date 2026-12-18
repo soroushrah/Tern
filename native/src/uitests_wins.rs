@@ -5,6 +5,7 @@ use crate::core::store::Piece;
 use crate::ui::shell::Workspace;
 use crate::ui::wins::{FAKE_AT, MAIN};
 use crate::uitests::{clear_probes, click, db_conn, db_state, drawn, files_state, frame, open, state};
+#[allow(unused_imports)] use crate::ui::wins::GEO;
 use gpui_kit::{point, px, AnyWindowHandle, AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Pixels, Point, TestAppContext};
 use gpui_kit::test::TestWindowExt;
 use serde_json::json;
@@ -618,4 +619,204 @@ fn windows_open_on_the_display_of_their_point(_cx: &mut TestAppContext) {
         let _ = main;
     }
     FAKE_SCREENS.with(|f| f.borrow_mut().clear());
+}
+
+// ---------------------------------------------------------------------------------------------- (0.13.0) project windows
+
+/// Three projects in three temp folders (each with a file), the first one shown.
+fn three_projects(tag: &str) -> (serde_json::Value, Vec<String>) {
+    let mut st = state(json!([]), json!({}));
+    let mut roots = vec![];
+    let mut ps = vec![];
+    for (i, id) in ["p1", "p2", "p3"].iter().enumerate() {
+        let root = std::env::temp_dir().join(format!("tern-pw-{tag}-{}-{id}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root); std::fs::write(root.join(format!("f{i}.txt")), format!("{i}")).unwrap();
+        let r = root.to_string_lossy().to_string();
+        ps.push(json!({"id": id, "name": format!("proj{}", i + 1), "root": r, "color": "#7aa2ff", "tabs": [], "sessions": [], "split": "1", "panes": []}));
+        roots.push(r);
+    }
+    st["projects"] = json!(ps); st["activeId"] = json!("p1"); st["layout"]["claudeOpen"] = json!(false);
+    (st, roots)
+}
+fn proj(id: &str) -> Piece { Piece { kind: "project".into(), id: id.into(), pid: id.into() } }
+fn main_projects(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Vec<String> { cx.read(|cx| ws.read(cx).main_bar_items("project")) }
+fn full_wins(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Vec<(u64, Vec<String>)> { cx.read(|cx| ws.read(cx).wins.list.iter().filter(|w| w.full).map(|w| (w.id, w.pieces.iter().map(|p| p.id.clone()).collect())).collect()) }
+
+/// (0.13.0) A project tab follows Chrome's tab rules (the owner's key test, paired with reordering): inside its bar it
+/// reorders; out of it the project becomes a project window of its own (a whole Tern window: its own project tabs,
+/// files, Claude) that follows the pointer; back over the bar it joins it; onto another window's project tabs it joins
+/// them. A project window's own tabs tear off and come back to it; the main window never shows its projects; its red
+/// button closes its projects.
+#[gpui_kit::test]
+fn a_project_tab_tears_off_into_a_project_window_and_back(cx: &mut TestAppContext) {
+    FAKE_AT.with(|f| { f.borrow_mut().clear(); f.borrow_mut().insert(MAIN, point(px(0.), px(0.))); });
+    FAKE_SCREENS.with(|f| f.borrow_mut().clear());
+    let (st, roots) = three_projects("tear");
+    let (h, ws) = open(cx, st);
+    // 1. reorder inside the project bar: no window
+    clear_probes(); frame(cx, h);
+    let (p1, p2) = (mid("ptab-p1"), mid("ptab-p2"));
+    down(cx, h, p1); mv(cx, h, p1 + point(px(12.), px(3.))); frame(cx, h); mv(cx, h, p2); frame(cx, h); up(cx, h, p2); frame_all(cx, &ws, h);
+    assert!(full_wins(cx, &ws).is_empty(), "a reorder makes no window: {:?} {:?}", crate::ui::wins::GEO.with(|g| g.borrow().iter().filter(|(k, _)| k.1.contains("project")).map(|(k, v)| (k.clone(), *v)).collect::<Vec<_>>()), (p1, p2));
+    // (GPUI's own drop reorders the project tabs)
+    let o = main_projects(cx, &ws); assert_eq!(o.len(), 3, "{o:?}");
+    // 2. out of the bar: a project window that follows the pointer; back over the bar: joined again
+    clear_probes(); frame(cx, h);
+    let p2 = mid("ptab-p2");
+    down(cx, h, p2); mv(cx, h, p2 + point(px(12.), px(3.))); frame(cx, h);
+    let out = point(p2.x + px(60.), p2.y + px(300.));
+    mv(cx, h, out); frame_all(cx, &ws, h);
+    let fw = full_wins(cx, &ws); assert_eq!(fw.len(), 1, "a project window"); assert_eq!(fw[0].1, vec!["p2".to_string()]);
+    assert!(!main_projects(cx, &ws).contains(&"p2".to_string()), "the main window no longer shows it");
+    let w = fw[0].0; let at1 = at_of(cx, &ws, w);
+    mv(cx, h, out + point(px(40.), px(20.)));
+    assert!(same(at_of(cx, &ws, w), at1 + point(px(40.), px(20.))), "it follows the pointer");
+    clear_probes(); frame(cx, h);
+    let back = mid("ptab-p3");
+    mv(cx, h, back); frame_all(cx, &ws, h);
+    assert!(full_wins(cx, &ws).iter().all(|x| x.1.is_empty()), "back over the bar: no project window left");
+    assert!(main_projects(cx, &ws).contains(&"p2".to_string()));
+    up(cx, h, back); frame_all(cx, &ws, h);
+    none_left_over(cx, &ws, "a project back in its bar");
+    // 3. torn off and let go: a project window; the main window shows another project
+    clear_probes(); frame(cx, h);
+    let p2 = mid("ptab-p2");
+    down(cx, h, p2); mv(cx, h, p2 + point(px(12.), px(3.))); frame(cx, h);
+    mv(cx, h, out); frame_all(cx, &ws, h); up(cx, h, out); frame_all(cx, &ws, h);
+    let fw = full_wins(cx, &ws); assert_eq!(fw.len(), 1); let w = fw[0].0;
+    let wh = handle(cx, &ws, w);
+    clear_probes(); frame(cx, wh);
+    assert!(drawn("ptab-p2") && !drawn("ptab-p1"), "the project window shows its own project tabs only");
+    clear_probes(); frame(cx, h);
+    assert!(!drawn("ptab-p2") && drawn("ptab-p1"), "the main window leaves it out");
+    assert_ne!(cx.read(|cx| ws.read(cx).saved.active_id.clone()), Some("p2".into()), "the main window shows one of its own");
+    // 4. in the project window: a file opens there, ⌘W closes it there; the main window is untouched
+    let f = format!("{}/f1.txt", roots[1]);
+    cx.update_window(wh, |_, window, cx| ws.update(cx, |w, cx| { w.act_in(window, cx); w.open_file(&f, window, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    assert!(cx.read(|cx| ws.read(cx).saved.projects.iter().find(|p| p.id == "p2").unwrap().tabs.iter().any(|t| t.path == f)), "opened in its project");
+    clear_probes(); frame(cx, wh);
+    assert!(drawn(&format!("tab:{f}")), "its tab is drawn in the project window: {:?} {:?}", crate::ui::kit::PROBES.with(|p| p.borrow().keys().filter(|k| k.contains("tab")).cloned().collect::<Vec<_>>()), cx.read(|cx| { let w = ws.read(cx); (w.wins.get(w.wins.list[0].id).map(|x| (x.ctx.active_id.clone(), x.ctx.center)), w.saved.active_id.clone()) }));
+    // its own file tab tears off into a window of its own and comes back onto ITS bar (not the main window's)
+    let pf = mid(&format!("tab:{f}"));
+    down(cx, wh, pf); mv(cx, wh, pf + point(px(12.), px(3.))); frame(cx, wh);
+    mv(cx, wh, point(pf.x + px(30.), pf.y + px(280.))); frame_all(cx, &ws, h);
+    let fp = Piece { kind: "file".into(), id: f.clone(), pid: "p2".into() };
+    let tw = cx.read(|cx| ws.read(cx).wins.holder("file", &f)).expect("torn off");
+    assert_eq!(cx.read(|cx| ws.read(cx).wins.get(tw).map(|x| x.owner)), Some(w), "it belongs to the project window");
+    clear_probes(); frame(cx, wh);
+    // (the project window's file bar is empty now: back over its tab bar area, its first tab's place)
+    let wat = at_of(cx, &ws, w);
+    let bar = crate::ui::wins::GEO.with(|g| g.borrow().get(&(w, "bar:file".to_string())).copied());
+    let b = bar.expect("the project window's file bar is drawn");
+    let target = wat + b.origin + point(px(20.), b.size.height / 2.); let l = target - wat; mv(cx, wh, l); frame_all(cx, &ws, h);
+    assert!(cx.read(|cx| ws.read(cx).wins.holder("file", &f)).is_none(), "back in the project window's bar");
+    up(cx, wh, l); let _ = fp;
+    frame_all(cx, &ws, h);
+    assert!(cx.read(|cx| ws.read(cx).wins.holder("file", &f)).is_none() && wins(cx, &ws).iter().all(|x| x.0 == w), "only the project window is left");
+    cx.update_window(wh, |_, window, cx| ws.update(cx, |w2, cx| { w2.act_in(window, cx); w2.open_file(&f, window, cx); w2.run_keymap_action("CloseContent", window, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    assert!(!cx.read(|cx| ws.read(cx).saved.projects.iter().find(|p| p.id == "p2").unwrap().tabs.iter().any(|t| t.path == f)), "⌘W in the project window closed its file");
+    // 5. a main window's project dragged onto the project window's project tabs: it joins them
+    clear_probes(); frame(cx, h); frame_win(cx, &ws, w);
+    let target = at_of(cx, &ws, w) + mid("ptab-p2");
+    clear_probes(); frame(cx, h);
+    let p3 = mid("ptab-p3");
+    down(cx, h, p3); mv(cx, h, p3 + point(px(12.), px(3.))); frame(cx, h);
+    mv(cx, h, point(p3.x + px(40.), p3.y + px(260.))); frame_all(cx, &ws, h);
+    mv(cx, h, target); frame_all(cx, &ws, h); up(cx, h, target); frame_all(cx, &ws, h);
+    let fw = full_wins(cx, &ws); assert_eq!(fw.len(), 1, "{fw:?}"); assert_eq!(fw[0].1.len(), 2, "joined the project window: {fw:?}");
+    assert_eq!(main_projects(cx, &ws), vec!["p1".to_string()]);
+    none_left_over(cx, &ws, "a project joined another window");
+    // its title is its project's name (the Window menu lists windows by it)
+    frame_win(cx, &ws, w);
+    let title = cx.read(|cx| ws.read(cx).wins.get(w).map(|x| x.title.clone())).unwrap();
+    assert!(title.starts_with("proj"), "titled by its project: {title}");
+    // 6. its red button closes its projects and the window
+    let closed = cx.update_window(wh, |_, window, cx| ws.update(cx, |w2, cx| w2.win_should_close_pub(w, window, cx))).unwrap();
+    frame_all(cx, &ws, h);
+    assert!(closed && full_wins(cx, &ws).is_empty(), "closed");
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.projects.iter().map(|p| p.id.clone()).collect::<Vec<_>>()), vec!["p1".to_string()], "its projects closed with it");
+    for r in roots { let _ = std::fs::remove_dir_all(r); }
+}
+
+/// (0.13.0) File → New Window opens an empty project window in this Tern; a folder opened there opens in it. A window
+/// that shows a project asks This Window / New Window (PhpStorm), "Remember my choice" keeps the answer; a project open
+/// in another window brings that window to the front instead of opening twice.
+#[gpui_kit::test]
+fn new_window_and_where_a_project_opens(cx: &mut TestAppContext) {
+    FAKE_AT.with(|f| { f.borrow_mut().clear(); f.borrow_mut().insert(MAIN, point(px(0.), px(0.))); });
+    let (mut st, roots) = three_projects("where");
+    st["projects"] = json!([st["projects"][0].clone()]);
+    let (h, ws) = open(cx, st);
+    let extra: Vec<String> = (4..8).map(|i| { let r = std::env::temp_dir().join(format!("tern-pw-where-{}-x{i}", std::process::id())); let _ = std::fs::create_dir_all(&r); r.to_string_lossy().to_string() }).collect();
+    let pid_of = |cx: &mut TestAppContext, r: &str| cx.read(|cx| ws.read(cx).saved.projects.iter().find(|p| p.root == r).map(|p| p.id.clone()));
+    // New Window: empty, its welcome screen; Open Folder there opens in it without asking
+    let w = cx.update(|cx| ws.update(cx, |w, cx| w.new_project_window(cx)));
+    frame_all(cx, &ws, h);
+    assert_eq!(full_wins(cx, &ws), vec![(w, vec![])], "an empty project window");
+    let wh = handle(cx, &ws, w);
+    let r4 = extra[0].clone();
+    cx.update_window(wh, |_, window, cx| ws.update(cx, |w2, cx| { w2.act_in(window, cx); w2.open_project_from(&r4, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    let p4 = pid_of(cx, &r4).expect("opened");
+    assert_eq!(full_wins(cx, &ws), vec![(w, vec![p4.clone()])], "opened in the new window");
+    assert!(cx.read(|cx| ws.read(cx).wins.where_ask.is_none()), "an empty window does not ask");
+    // a window showing a project asks; New Window makes a project window of its own
+    let r5 = extra[1].clone();
+    cx.update_window(wh, |_, window, cx| ws.update(cx, |w2, cx| { w2.act_in(window, cx); w2.open_project_asking(&r5, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    assert!(cx.read(|cx| ws.read(cx).wins.where_ask.is_some()), "This Window / New Window is asked");
+    click(cx, wh, "where-new"); frame_all(cx, &ws, h);
+    let p5 = pid_of(cx, &r5).expect("opened");
+    assert_eq!(full_wins(cx, &ws).len(), 2, "a second project window");
+    assert!(full_wins(cx, &ws).iter().any(|x| x.1 == vec![p5.clone()]));
+    // This Window with Remember: a project tab here, and the next one does not ask
+    let r6 = extra[2].clone();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w2, cx| { w2.act_in(window, cx); w2.open_project_asking(&r6, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    click(cx, h, "where-remember"); click(cx, h, "where-this"); frame_all(cx, &ws, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.open_in.clone()), "this");
+    let p6 = pid_of(cx, &r6).expect("opened");
+    assert!(main_projects(cx, &ws).contains(&p6), "a project tab of the main window");
+    let r7 = extra[3].clone();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w2, cx| { w2.act_in(window, cx); w2.open_project_asking(&r7, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    assert!(cx.read(|cx| ws.read(cx).wins.where_ask.is_none()) && main_projects(cx, &ws).contains(&pid_of(cx, &r7).unwrap()), "remembered: no question");
+    // a project open in another window: that window shows it, nothing opens twice
+    let n = cx.read(|cx| ws.read(cx).saved.projects.len());
+    let r4b = r4.clone();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w2, cx| { w2.act_in(window, cx); w2.open_project_from(&r4b, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.projects.len()), n, "not opened twice");
+    assert_eq!(cx.read(|cx| ws.read(cx).wins.in_use), w, "its window is in front");
+    for r in roots.into_iter().chain(extra) { let _ = std::fs::remove_dir_all(r); }
+}
+
+/// (0.13.0) Project windows come back after a restart (their projects, the one shown, their place), and a window of
+/// its own torn out of one belongs to it again; the main window leaves their projects out.
+#[gpui_kit::test]
+fn project_windows_are_remembered_and_restored(cx: &mut TestAppContext) {
+    FAKE_AT.with(|f| f.borrow_mut().clear());
+    let (mut st, roots) = three_projects("restore");
+    st["windows"] = json!([
+        {"pieces": [{"kind": "project", "id": "p2", "pid": "p2"}, {"kind": "project", "id": "p3", "pid": "p3"}], "active": 1, "full": true, "place": {"display": "", "x": 100.0, "y": 80.0, "w": 1200.0, "h": 800.0}},
+        {"pieces": [{"kind": "view", "id": "docker", "pid": ""}], "owner": "p3"}
+    ]);
+    let (h, ws) = open(cx, st);
+    frame_all(cx, &ws, h);
+    let fw = full_wins(cx, &ws); assert_eq!(fw.len(), 1); assert_eq!(fw[0].1, vec!["p2".to_string(), "p3".to_string()]);
+    assert_eq!(main_projects(cx, &ws), vec!["p1".to_string()], "the main window leaves them out");
+    let pw = fw[0].0;
+    assert_eq!(cx.read(|cx| ws.read(cx).win_active_project(pw)), Some("p3".into()), "the project it showed");
+    let panel = cx.read(|cx| ws.read(cx).wins.view_out("docker")).expect("the panel window");
+    assert_eq!(cx.read(|cx| ws.read(cx).wins.get(panel).map(|w| w.owner)), Some(pw), "it belongs to the project window again");
+    // the panel shows that window's project
+    cx.update(|cx| ws.update(cx, |w, _| { w.ctx_enter(panel); }));
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.active_id.clone()), Some("p3".into()));
+    cx.update(|cx| ws.update(cx, |w, _| w.ctx_leave(false)));
+    let saved = cx.read(|cx| serde_json::to_value(&ws.read(cx).saved).unwrap());
+    assert_eq!(saved["windows"][0]["full"], json!(true));
+    assert_eq!(saved["windows"][1]["owner"], json!("p2"), "saved with a project of the window it belongs to");
+    for r in roots { let _ = std::fs::remove_dir_all(r); }
 }

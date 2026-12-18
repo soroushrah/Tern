@@ -223,6 +223,8 @@ pub struct Wins {
     /// (0.13.0) a window made during the drag that goes on: kept (unseen) when its tab joins a bar, and used again when
     /// the tab leaves the bar (no window opened and closed at every crossing: that blinked)
     pub spare: Option<u64>,
+    /// (0.13.0) "Open <project>: This Window / New Window?" (the folder, "remember my choice" ticked)
+    pub where_ask: Option<(String, bool)>,
 }
 
 /// The main window's values while another window's are in.
@@ -254,10 +256,11 @@ impl Wins {
     /// Held by a window other than the one drawing now: the one drawing leaves it out.
     pub fn elsewhere(&self, kind: &str, id: &str) -> bool { self.holder(kind, id).is_some_and(|w| w != self.cur_id()) }
     /// The piece the window drawing now shows (None: the main window).
-    pub fn cur_piece(&self) -> Option<&Piece> { self.cur.as_ref().map(|e| &e.piece) }
+    /// (0.13.0: none for a project window, which draws as the main window does)
+    pub fn cur_piece(&self) -> Option<&Piece> { self.cur.as_ref().filter(|e| e.piece.kind != "window").map(|e| &e.piece) }
     /// A window of its own showing one tab of a panel (not the whole panel): the panel's own tab bar is left out
     /// (the window's bar is its tab bar).
-    pub fn own_bar_hidden(&self) -> bool { self.cur.as_ref().is_some_and(|e| e.piece.kind != "view") }
+    pub fn own_bar_hidden(&self) -> bool { self.cur.as_ref().is_some_and(|e| e.piece.kind != "view" && e.piece.kind != "window") }
     /// The id of this GPUI window (MAIN for the main window and anything unknown).
     pub fn id_of(&self, h: AnyWindowHandle) -> u64 { self.list.iter().find(|w| w.handle == Some(h)).map(|w| w.id).unwrap_or(MAIN) }
     pub fn handle_of(&self, id: u64) -> Option<AnyWindowHandle> { if id == MAIN { self.main } else { self.get(id).and_then(|w| w.handle) } }
@@ -275,7 +278,7 @@ pub fn center_of(v: &str) -> Option<Center> { match v { "database" => Some(Cente
 pub fn view_title(v: &str) -> &'static str { match v { "database" => "Databases", "web" => "Web", "docker" => "Docker", "agents" => "Agents", "review" => "Review", "debug" => "Debug", _ => "Panel" } }
 fn view_icon(v: &str) -> &'static str { match v { "database" => "database", "web" => "web", "docker" => "box", "agents" => "spark", "review" => "diff", "debug" => "dbg-bug", _ => "files" } }
 /// The tab bar of the main window that holds this kind of tab.
-pub fn main_bar(kind: &str) -> &'static str { match kind { "file" => "file", "session" => "session", "db" => "db", "web" => "web", "term" => "term", _ => "view" } }
+pub fn main_bar(kind: &str) -> &'static str { match kind { "file" => "file", "session" => "session", "db" => "db", "web" => "web", "term" => "term", "project" => "project", _ => "view" } }
 
 /// Record where a tab bar or a tab is drawn in its window (for drags that cross windows).
 pub fn geo(win: u64, key: String) -> AnyElement {
@@ -598,7 +601,7 @@ impl Workspace {
     /// A card, popup or menu is drawn over the window now.
     pub fn modal_open(&self) -> bool {
         self.web.cert.is_some() || self.gh_signin.is_some() || self.cs_claude_ask.is_some() || self.cs_stop_ask.is_some() || self.team_dlg.is_some() || self.dd.is_some() || self.copy_ask.is_some() || self.overlay.is_some() || self.choice.is_some() || self.popup.is_some() || self.db.confirm.is_some() || self.docker.confirm.is_some() || self.quit_ask
-            || self.remote.ask.is_some() || self.files.ask.is_some() || self.files.mover.is_some() || self.files.ai_new.is_some() || self.db.dlg.is_some() || self.web.dlg.is_some()
+            || self.wins.where_ask.is_some() || self.remote.ask.is_some() || self.files.ask.is_some() || self.files.mover.is_some() || self.files.ai_new.is_some() || self.db.dlg.is_some() || self.web.dlg.is_some()
     }
 
     // ------------------------------------------------------------------------------------------------ inputs
@@ -1579,6 +1582,30 @@ impl Workspace {
     }
 
     // ------------------------------------------------------------------------------------------------ menus
+
+    /// (0.13.0) Where a project opens, asked as PhpStorm does when the window already shows one: This Window (a project
+    /// tab here), New Window (a project window of its own), Cancel; "Remember my choice" (Settings → General → "Open
+    /// projects in" changes it back).
+    pub fn where_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (root, remember) = self.wins.where_ask.clone()?;
+        let name = crate::ui::shell::folder_name(&root);
+        let btn = |id: &'static str, label: &'static str, main: bool| div().id(id).relative().child(probe(id)).cursor_pointer().h(px(32.)).px(px(14.)).flex().items_center().rounded(px(8.)).text_size(px(13.5)).font_weight(FontWeight::MEDIUM)
+            .when(main, |d| d.bg(t.clay).text_color(t.on_clay)).when(!main, |d| d.bg(t.island2).text_color(t.tx).border_1().border_color(t.bd2)).child(label);
+        let pick = move |new: bool| move |w: &mut Workspace, _: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut Context<Workspace>| { let Some((root, rem)) = w.wins.where_ask.take() else { return }; if rem { w.saved.settings.open_in = if new { "new".into() } else { "this".into() }; } w.open_project_in(&root, new, cx); };
+        Some(div().absolute().inset_0().occlude().flex().items_center().justify_center().bg(gpui_kit::rgba(0x00000066))
+            .child(div().w(px(420.)).max_w_full().p(px(18.)).flex().flex_col().gap(px(12.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+                .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("Open “{name}”")))
+                .child(div().text_size(px(13.)).text_color(t.mu).child("Where should it open?"))
+                .child(div().id("where-remember").relative().child(probe("where-remember")).cursor_pointer().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.mu)
+                    .child(div().size(px(16.)).rounded(px(4.)).border_1().border_color(t.bd2).flex().items_center().justify_center().when(remember, |d| d.bg(t.clay).child(icon("check", 11., t.on_clay))))
+                    .child("Remember my choice")
+                    .on_click(cx.listener(|w, _, _, cx| { if let Some(x) = w.wins.where_ask.as_mut() { x.1 = !x.1; } cx.notify(); })))
+                .child(div().flex().flex_wrap().justify_end().gap(px(8.))
+                    .child(btn("where-cancel", "Cancel", false).on_click(cx.listener(|w, _, _, cx| { w.wins.where_ask = None; cx.notify(); })))
+                    .child(btn("where-new", "New Window", false).on_click(cx.listener(pick(true))))
+                    .child(btn("where-this", "This Window", true).on_click(cx.listener(pick(false))))))
+            .into_any_element())
+    }
 
     /// A tab's right-click menu items for windows: Move Tab to New Window; Move to Main Window (in a window of its own).
     pub fn tab_menu_view(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {

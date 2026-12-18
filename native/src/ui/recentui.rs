@@ -43,10 +43,17 @@ impl Workspace {
     /// anywhere (File → Open Recent, the welcome screen, Switch Project's Recent, the globe's menu), the "+" of the
     /// project tabs, `tern .` and Finder. Every caller goes through here, so a choice about *where* it opens (This
     /// Window / New Window, a project already open in another window brought to the front) is made in one place.
-    /// Today it opens it in this window (switching to it when it is open already). A project of a machine that is
+    /// It opens in the window in use (a project open in another window: that window comes to the front); only Settings
+    /// → General → "Open projects in: New window" opens it in a project window of its own. A person opening it from
+    /// Tern's own screens is asked This Window / New Window first (`open_project_asking`). A project of a machine that is
     /// not connected: the machine is connected first and the project opens when it is (an error is said on its row
     /// and in the status bar). A local folder that is gone: "not found", nothing opens.
-    pub fn open_project_from(&mut self, root: &str, cx: &mut Context<Self>) {
+    pub fn open_project_from(&mut self, root: &str, cx: &mut Context<Self>) { self.open_project_where(root, false, cx) }
+    /// (0.13.0) The same, asked by the person on Tern's own screens (+, Open Folder…, Open Recent, a recent row): when
+    /// the window in use already shows a project, This Window / New Window is asked (PhpStorm), unless remembered.
+    /// Claude's tools, `tern .` and Finder never ask (they open in the window in use).
+    pub fn open_project_asking(&mut self, root: &str, cx: &mut Context<Self>) { self.open_project_where(root, true, cx) }
+    fn open_project_where(&mut self, root: &str, ask: bool, cx: &mut Context<Self>) {
         let root = root.trim_end_matches('/').to_string();
         if root.is_empty() { return }
         self.overlay = None; self.remote.menu = false; self.remote.recent.menu = None;
@@ -68,15 +75,46 @@ impl Workspace {
             self.flash(&format!("Not found: {}", self.root_words(&root)), cx);
             cx.notify(); return
         }
-        crate::ui::shell::add_project(&mut self.saved, &root);
+        // (0.13.0) already open in a window: that window shows it and comes to the front (never opened twice)
+        if let Some(pid) = self.saved.projects.iter().find(|p| p.root == root).map(|p| p.id.clone()) { self.project_show(&pid, cx); return }
+        // the window in use already shows a project: This Window (a project tab here) or New Window, as PhpStorm asks
+        let here = self.full_of(self.wins.in_use);
+        let has = if here == crate::ui::wins::MAIN { self.saved.projects.iter().any(|p| self.wins.holder("project", &p.id).is_none()) } else { self.wins.get(here).is_some_and(|w| !w.pieces.is_empty()) };
+        match (has, self.saved.settings.open_in.as_str()) {
+            (true, "new") => self.open_project_in(&root, true, cx),
+            (true, "") if ask => { self.wins.where_ask = Some((root, false)); cx.notify(); }
+            _ => self.open_project_in(&root, false, cx),
+        }
+    }
+    /// (0.13.0) Open a folder as a project in the window in use (`new`: in a project window of its own).
+    pub fn open_project_in(&mut self, root: &str, new: bool, cx: &mut Context<Self>) {
+        let here = self.full_of(self.wins.in_use);
+        let me = self.wins.cur_id();
+        if me != here && !new { self.ctx_enter(here); }
+        crate::ui::shell::add_project(&mut self.saved, root);
+        let pid = self.saved.projects.iter().find(|p| p.root == root.trim_end_matches('/')).map(|p| p.id.clone());
+        if me != here && !new { self.ctx_leave(true); if me != crate::ui::wins::MAIN { self.ctx_enter(me); } }
+        if let (true, Some(pid)) = (new, pid.clone()) {
+            // its own project window (the window it was opened from keeps what it showed)
+            if self.wins.cur.is_none() && self.saved.active_id.as_deref() == Some(pid.as_str()) { self.saved.active_id = self.win_projects().into_iter().filter(|x| *x != pid).last(); }
+            self.move_to_new_window(crate::core::store::Piece { kind: "project".into(), id: pid.clone(), pid }, None, cx);
+        }
         self.refresh_project(); self.persist();
         self.recent_menu_sync(cx);
         cx.notify();
     }
+    /// (0.13.0) An open project is asked for: its window shows it and comes to the front.
+    pub fn project_show(&mut self, pid: &str, cx: &mut Context<Self>) {
+        let w = self.wins.project_win(pid);
+        if w == crate::ui::wins::MAIN { if self.wins.cur.is_some() { self.ctx_leave(false); } self.switch_project(pid); }
+        else if let Some(x) = self.wins.get_mut(w) { if let Some(i) = x.pieces.iter().position(|p| p.id == pid) { x.active = i; } x.ctx.active_id = Some(pid.to_string()); }
+        self.win_front(w, cx);
+        self.persist(); cx.notify();
+    }
     /// A machine's state changed: a project waiting for it opens (online), or why not is said (refused).
     pub fn recent_on_state(&mut self, id: &str, st: &LinkState, cx: &mut Context<Self>) {
         match st {
-            LinkState::Online { .. } => { if let Some((root, _)) = self.remote.recent.wait.remove(id) { self.open_project_from(&root, cx); } }
+            LinkState::Online { .. } => { if let Some((root, _)) = self.remote.recent.wait.remove(id) { self.open_project_asking(&root, cx); } }
             LinkState::Denied(why) => { if let Some((root, _)) = self.remote.recent.wait.remove(id) { let e = format!("{}: {why}", self.machine_label(id)); self.remote.recent.err.insert(root, e.clone()); self.flash(&e, cx); } }
             _ => {}
         }
@@ -112,7 +150,7 @@ impl Workspace {
     pub fn recent_menu_sync(&self, cx: &mut Context<Self>) {
         let list = &self.saved.recent;
         let items: Vec<(String, String)> = list.iter().take(recent::MENU).map(|r| (recent::menu_label(list, r, recent::machine_of(&r.root).map(|id| self.machine_label(&id)).as_deref()), r.root.clone())).collect();
-        let changed = { let mut m = MENU.lock().unwrap(); if *m != items { *m = items; true } else { false } };
+        let changed = { let mut m = MENU.lock().unwrap_or_else(|e| e.into_inner()); if *m != items { *m = items; true } else { false } };
         if changed { cx.set_menus(crate::app::menus()); }
     }
     pub fn recent_remove(&mut self, root: &str, cx: &mut Context<Self>) {
@@ -170,7 +208,7 @@ impl Workspace {
                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Remove from Recent").build(window, cx))
                 .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.recent_remove(&r1, cx); })))
             .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.remote.recent.menu = Some((r2.clone(), e.position)); cx.notify(); }))
-            .on_click(cx.listener(move |w, _, _, cx| w.open_project_from(&r3, cx)))
+            .on_click(cx.listener(move |w, _, _, cx| w.open_project_asking(&r3, cx)))
     }
     /// A recent row's right-click menu: Open, Remove from Recent, Clear Recent.
     pub fn recent_menu_view(&self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -179,7 +217,7 @@ impl Workspace {
         let (r1, r2) = (root.clone(), root.clone());
         Some(div().absolute().occlude().left(menu_x(p.x, 200., window.viewport_size().width)).top(p.y).w(px(200.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(item("rm-open", "Open").on_click(cx.listener(move |w, _, _, cx| w.open_project_from(&r1, cx))))
+            .child(item("rm-open", "Open").on_click(cx.listener(move |w, _, _, cx| w.open_project_asking(&r1, cx))))
             .child(item("rm-remove", "Remove from Recent").on_click(cx.listener(move |w, _, _, cx| w.recent_remove(&r2, cx))))
             .child(div().h(px(1.)).my(px(4.)).bg(t.bd))
             .child(item("rm-clear", "Clear Recent").on_click(cx.listener(|w, _, _, cx| w.recent_clear(cx))))

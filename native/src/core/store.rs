@@ -169,6 +169,9 @@ pub struct Settings {
     /// (0.12.0) Settings → General "Drag tabs out to new windows" (on by default, as VS Code's
     /// workbench.editor.dragToOpenWindow): off, a tab dragged out of its tab bar stays in it
     #[serde(rename = "dragOut", default = "yes")] pub drag_out: bool,
+    /// (0.13.0) where a project opens when the window already shows one: "" asks (This Window / New Window, as
+    /// PhpStorm), "this" (a project tab of this window), "new" (a project window of its own)
+    #[serde(rename = "openIn", default, skip_serializing_if = "String::is_empty")] pub open_in: String,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub last_ms: u64,

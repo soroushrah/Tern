@@ -901,7 +901,7 @@ impl Workspace {
     pub(crate) fn pick_folder(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Open".into()) });
         cx.spawn(async move |w, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await { if let Some(p) = paths.first() { let root = p.to_string_lossy().to_string(); let _ = w.update(cx, |w, cx| w.open_project_from(&root, cx)); } }
+            if let Ok(Ok(Some(paths))) = rx.await { if let Some(p) = paths.first() { let root = p.to_string_lossy().to_string(); let _ = w.update(cx, |w, cx| w.open_project_asking(&root, cx)); } }
         }).detach();
     }
     pub fn close_project_pub(&mut self, id: &str) { self.close_project(id) }
@@ -1223,6 +1223,8 @@ impl Workspace {
         v.extend(choice.into_iter().map(|e| e.into_any_element()));
         v.extend(popup.into_iter().map(|e| e.into_any_element()));
         v.extend(askpop.into_iter().map(|e| e.into_any_element()));
+        // (0.13.0) This Window / New Window for a project being opened
+        v.extend(self.where_card(&t, cx));
         v.extend(smenu.into_iter().map(|e| e.into_any_element()));
         v.extend(pmenu.into_iter().map(|e| e.into_any_element()));
         v.extend(self.proj_dlg_view(&t, cx).into_iter().map(|e| e.into_any_element()));

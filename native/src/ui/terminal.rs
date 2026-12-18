@@ -268,7 +268,7 @@ impl Workspace {
     }
     pub fn terminal_panel(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let gw = self.wins.cur_id();
-        if self.proj_terms().next().is_none() { if self.wins.cur.is_some() { return div().flex_1().into_any_element() } self.open_term(cx); }
+        if self.proj_terms().next().is_none() { if self.wins.cur_piece().is_some() { return div().flex_1().into_any_element() } self.open_term(cx); }
         let active = self.active_term_id();
         // start the active tab's process at the size it has on screen
         if let Some(a) = active.clone() {

@@ -10542,6 +10542,8 @@ fn recent_projects_open_from_the_welcome_switch_project_and_the_menu(cx: &mut Te
     let s = |p: &std::path::PathBuf| p.to_string_lossy().to_string();
     let mut st = state(json!([]), json!({}));
     st["recentProjects"] = json!([{"root": s(&shop), "name": "shop", "at": 3}, {"root": s(&api), "name": "api", "at": 2}, {"root": s(&gone), "name": "gone", "at": 1}]);
+    // (0.13.0: these opens are about recent projects; where they open (This Window / New Window) is tested in uitests_wins)
+    st["settings"]["openIn"] = json!("this");
     let (h, ws) = open(cx, st);
     frame(cx, h);
     // the open project is known to Recent; File → Open Recent lists them by name, then Clear Menu
@@ -10596,7 +10598,8 @@ fn a_machine_stays_connected_with_no_project_and_the_globe_lists_it(cx: &mut Tes
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = crate::core::remote::testkit::home("ui-machines", "/usr/bin/false");
     let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({})); st["settings"]["openIn"] = json!("this");
+    let (h, ws) = open(cx, st);
     frame(cx, h);
     let _ = crate::core::remote::take_ui();
     // Connect: "Connected to Home Mac" over its folders, Done leaves it connected with no project of it
