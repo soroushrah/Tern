@@ -193,12 +193,6 @@ impl Workspace {
             cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
         }).detach();
     }
-    /// A terminal tab dropped onto another: it takes that place.
-    pub fn move_term(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
-        let (Some(i), Some(j)) = (self.terms.iter().position(|x| x.id == from), self.terms.iter().position(|x| x.id == to)) else { return };
-        if i == j { return }
-        let t = self.terms.remove(i); self.terms.insert(j, t); cx.notify();
-    }
     pub fn close_term(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(i) = self.terms.iter().position(|t| t.id == id) {
             let t = self.terms.remove(i);
@@ -282,11 +276,11 @@ impl Workspace {
             }
         }
         let renaming = self.term_rename.clone();
-        let order: Vec<String> = self.proj_terms().map(|x| x.id.clone()).collect(); let tt = *t;
-        let hint = self.wins.hint.clone().filter(|h| h.0 == crate::ui::wins::MAIN && h.1 == "term").map(|h| h.2); let n = order.len();
+        let order: Vec<String> = self.proj_terms().map(|x| x.id.clone()).collect();
+        let hint = self.wins.hint_at(gw, "term"); let n = order.len();
         let tabs = self.proj_terms().enumerate().map(|(i, x)| { let on = Some(&x.id) == active.as_ref(); let (id, cl) = (x.id.clone(), x.id.clone());
             let (menu_id, pid) = (x.id.clone(), x.proj.clone());
-            let (drag_id, drop_id, over_id, order) = (x.id.clone(), x.id.clone(), x.id.clone(), order.clone());
+            let drag_id = x.id.clone();
             let ren = renaming.as_ref().filter(|(r, _)| *r == x.id).map(|(_, i)| i.clone());
             div().id(SharedString::from(format!("tt-{}", x.id))).h(px(30.)).max_w(px(200.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).text_size(px(13.)).font_weight(gpui_kit::FontWeight::MEDIUM)
                 .when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
@@ -294,13 +288,11 @@ impl Workspace {
                 .when(ren.is_none(), |d| d.child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone())))
                 .when_some(ren.clone(), |d, inp| d.max_w(px(240.)).child(div().w(px(150.)).child(gpui_component::input::Input::new(&inp).xsmall().appearance(false))))
                 .child(div().id(SharedString::from(format!("ttx-{}", x.id))).rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 12., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.close_term(&cl, cx); })))
-                .relative().child(probe(format!("tt-{}", x.id))).child(crate::ui::wins::geo(gw, crate::ui::wins::main_key("term", &x.id)))
+                .relative().child(probe(format!("tt-{}", x.id))).child(self.wins.geo(gw, crate::ui::wins::main_key("term", &x.id)))
                 .when(hint == Some(i), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(n) && i + 1 == n, |d| d.border_r_2().border_color(t.clay))
                 .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.wins.tab_menu = Some((crate::core::store::Piece { kind: "term".into(), id: menu_id.clone(), pid: pid.clone() }, e.position)); cx.notify(); }))
                 // drag a tab onto another to put it there, like session tabs; (0.12.0) out of the bar, into a window of its own
-                .on_drag(crate::ui::chat::TabDrag { kind: "term", id: drag_id, title: x.title.clone() }, |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
-                .drag_over::<crate::ui::chat::TabDrag>(move |st, d: &crate::ui::chat::TabDrag, _, _| { let (f, t2) = (order.iter().position(|x| *x == d.id), order.iter().position(|x| *x == over_id)); match (d.kind, f, t2) { ("term", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st } })
-                .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "term" { w.move_term(&d.id, &drop_id, cx); } }))
+                .on_drag(crate::ui::chat::TabDrag::tab(crate::core::store::Piece { kind: "term".into(), id: drag_id, pid: x.proj.clone() }, x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
                 .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.term_rename.as_ref().is_some_and(|(r, _)| *r == id) { return } if e.click_count() >= 2 { w.start_term_rename(&id, window, cx); } else { w.pick_term(&id, cx); } })) }).collect::<Vec<_>>();
         let vsel = active.as_ref().and_then(|a| self.terms.iter_mut().find(|x| &x.id == a)).and_then(|x| { let s = x.surf.sel; cliterm::view_sel(&mut x.surf.parser, s) });
         let cur = active.as_ref().and_then(|a| self.terms.iter().find(|x| &x.id == a));
@@ -311,7 +303,7 @@ impl Workspace {
         let devurl = active.as_ref().and_then(|a| self.terms.iter().find(|x| &x.id == a)).and_then(|x| x.url.clone());
         let own_bar = !self.wins.own_bar_hidden();
         let head = div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd)
-            .when(own_bar, |d| d.child(div().id("term-tabs").relative().child(crate::ui::wins::geo(gw, "bar:term".into())).flex().items_center().gap(px(4.)).min_w_0().children(tabs)))
+            .when(own_bar, |d| d.child(div().id("term-tabs").relative().child(self.wins.geo(gw, "bar:term".into())).flex().items_center().gap(px(4.)).min_w_0().children(tabs)))
             .child(iconbtn(t).id("new-term").hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| w.open_term(cx))))
             .child(div().flex_1())
             // keys for a screen with no keyboard (Esc, Tab, ^C, arrows, Paste, paging back)

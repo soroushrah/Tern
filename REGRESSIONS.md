@@ -869,3 +869,32 @@ When a new bug is reported and fixed, add it here in the same change.
     the next start; another model reported is switched once and said. Tests: `a_session_starts_with_its_own_model_every_time`,
     `a_model_click_is_kept_confirmed_and_never_lost`, `the_machine_keeps_a_sessions_new_model`,
     `a_session_starts_with_its_choice_else_the_apps_default`.
+219. **This Window replaces, New Window is separate** (the owner, 0.14.0: This Window added a tab; New Window's window
+    looked "added as a tab, attached"). Opening a project in a window that shows one asks This Window / New Window, as
+    JetBrains: This Window closes the shown project as closing it does (files saved; refused, and said, when a file
+    needs the user) and opens the new one in its place; New Window is a separate project window, cascaded at the size
+    of the window in use, never glued over a full-screen window (it gets its own full-screen Space), and it goes with no
+    other window on ⌘M or the Dock. A project Claude or the `tern` command opens is a new tab: nothing closes. One rule
+    for all (`OpenIn`, `Opening::placement`, `goes_with`). Test: `this_window_replaces_and_new_window_is_separate`.
+220. **The only tab of a window moves that window** (the owner, 0.14.0: dragging the main window's only project tab left
+    an empty "Open a folder" window). A window's only top-level tab (a window of tabs with one tab, a project window or
+    the main window with one project) is a window drag area like the title bar: macOS moves the window; never a new
+    window, never an empty one; let go over a bar that can hold it, it joins it (the main window never joins). Test:
+    `the_only_tab_of_a_window_moves_it` (also every kind in `*_follow_the_drag_rules`).
+221. **A window move is smooth: one mover** (the owner, 0.14.0: a lone tab's window lagged and jumped a pixel or two).
+    Tern's windows own their title-bar strip (`app_owns_titlebar_drag`), so macOS no longer also dragged the strip where
+    the tabs are; a window that got the press is moved by macOS itself (`performWindowDragWithEvent:`), never frame by
+    frame by Tern. Test: `the_only_tab_of_a_window_moves_it` (moves by exactly the pointer's path; a wobble is no move);
+    live on a real pointer before a release.
+222. **Windows that cross never move together or swap** (the owner, 0.14.0: two project windows dragged across each
+    other: the grabbed one jumped, sometimes both moved). One drag at a time (`ui::drag`, an explicit state machine);
+    the pointer and its button are the desktop's (`ui::desk`), never another window's events; the bar under the pointer
+    is the front-most window's by the OS' order, the carried window skipped; a carried window stays a window until it
+    is let go (no live swapping). Test: `the_only_tab_of_a_window_moves_it` (crossing, covered bar), with the
+    harness's invariants after every step of every drag test (one window per piece, none left empty, nothing lost,
+    only the dragged window moves, the line in the front window under the pointer).
+223. **Every place is the desktop's** (0.14.1): window frames, displays, the pointer and window moves are asked in
+    `ui/desk.rs` only (a fake desktop in tests). Test: `places_are_asked_of_the_desktop_only`.
+224. **Closing a project closes its files as their tabs would** (found in 0.14.1: a project tab's ✕ and "Close project"
+    left an unsaved file unsaved). One `project_close` for the ✕, the menu, a project window's red button and This
+    Window. Test: `closing_a_project_saves_its_files`.

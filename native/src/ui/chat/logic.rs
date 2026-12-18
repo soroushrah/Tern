@@ -278,14 +278,6 @@ impl Workspace {
         for o in others { self.close_session(&o, cx); }
         self.set_session(keep, cx);
     }
-    /// Put session `from` where `to` is (its tab order).
-    pub fn move_session(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
-        let Some(q) = self.project_mut() else { return };
-        let (Some(i), Some(j)) = (q.sessions.iter().position(|x| x.id == from), q.sessions.iter().position(|x| x.id == to)) else { return };
-        if i == j { return }
-        let s = q.sessions.remove(i); q.sessions.insert(j, s);
-        self.chat.dirty = true; cx.notify();
-    }
     /// Another device wrote into this session: its message shows here too, a question it answered is answered here.
     fn remote_echo(&mut self, sid: &str, line: &str) {
         let Ok(j) = serde_json::from_str::<Value>(line) else { return };

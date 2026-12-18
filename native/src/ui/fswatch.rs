@@ -28,7 +28,7 @@ impl Workspace {
         if remote::is_remote(root) || root.is_empty() { return }
         if !self.tree.watched_all.contains_key(root) && fswatch::watch(root).is_ok() { self.tree.watched_all.insert(root.to_string(), fswatch::changes(root, u64::MAX).seq); }
         if let Some(s) = self.tree.watched_all.get(root) { self.tree.watched = Some(root.to_string()); self.tree.seq = *s; }
-        let shown: std::collections::HashSet<String> = std::iter::once(crate::ui::wins::MAIN).chain(self.wins.list.iter().filter(|w| w.full).map(|w| w.id))
+        let shown: std::collections::HashSet<String> = std::iter::once(crate::ui::wins::MAIN).chain(self.wins.list.iter().filter(|w| w.kind.whole()).map(|w| w.id))
             .filter_map(|w| self.win_active_project(w)).filter_map(|pid| self.saved.projects.iter().find(|p| p.id == pid).map(|p| p.root.clone())).chain(std::iter::once(root.to_string())).collect();
         let gone: Vec<String> = self.tree.watched_all.keys().filter(|r| !shown.contains(*r)).cloned().collect();
         for r in gone { fswatch::unwatch(&r); self.tree.watched_all.remove(&r); }

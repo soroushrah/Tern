@@ -847,6 +847,37 @@ fn settings_fit_named(cx: &mut TestAppContext, width: f32, name: &str) {
     assert!(total > 20, "settings rows are drawn ({total})");
 }
 
+
+/// (0.14.1) A tab drag reads the pointer on the desktop, never a window's event: a test that drags gives the window a
+/// fake desktop (the main window at its top left, so its points are the desktop's) and moves its pointer with each
+/// event, as a hand moves the real one.
+pub fn fake_desk(cx: &mut TestAppContext) -> std::rc::Rc<crate::ui::desk::FakeDesk> {
+    let d = std::rc::Rc::new(crate::ui::desk::FakeDesk::new(vec![crate::ui::desk::one_display()]));
+    d.set_frame(crate::ui::wins::MAIN, crate::ui::desk::drect(0., 0., 1440., 900.));
+    let d2 = d.clone();
+    cx.update(|cx| { if let Some(ws) = cx.try_global::<crate::ui::shell::WsHandle>().and_then(|h| h.0.upgrade()) { ws.update(cx, |w, _| w.wins.desk = d2); } });
+    d
+}
+/// Drag from one point of the main window to another (press, moves, let go), the desktop's pointer with it.
+pub fn drag_on_desk(cx: &mut TestAppContext, h: AnyWindowHandle, from: gpui_kit::Point<gpui_kit::Pixels>, to: gpui_kit::Point<gpui_kit::Pixels>) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    let d = fake_desk(cx);
+    let at = |p: gpui_kit::Point<gpui_kit::Pixels>| crate::ui::desk::dpt(f32::from(p.x), f32::from(p.y));
+    let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); cx.run_until_parked(); };
+    d.press(at(from));
+    ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: from, modifiers: Modifiers::default(), click_count: 1, first_mouse: false }));
+    for i in 1..=4 { let t = i as f32 / 4.; let p = point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t); d.point(at(p)); ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: p, pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() })); frame(cx, h); }
+    d.release();
+    ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: to, modifiers: Modifiers::default(), click_count: 1 }));
+    frame(cx, h);
+}
+
+/// The left end (`-1`) or right end (`1`) of a drawn element, a little inside it: where a hand lets a tab go to put it
+/// before or after another (tabs move live while dragged, so their middles move).
+fn end_of(name: &str, side: f32) -> gpui_kit::Point<gpui_kit::Pixels> {
+    let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn"));
+    point(if side < 0. { b.origin.x + px(4.) } else { b.origin.x + b.size.width - px(4.) }, b.origin.y + b.size.height / 2.)
+}
 fn center_of(name: &str) -> gpui_kit::Point<gpui_kit::Pixels> {
     let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn"));
     point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.)
@@ -860,12 +891,12 @@ fn session_tabs_reorder_by_dragging(cx: &mut TestAppContext) {
     frame(cx, h);
     let order = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).project().unwrap().sessions.iter().map(|x| x.id.clone()).collect::<Vec<_>>());
     // the third tab onto the first: it becomes first
-    let (from, to) = (center_of("stab-s3"), center_of("stab-s"));
-    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    let (from, to) = (center_of("stab-s3"), end_of("stab-s", -1.));
+    drag_on_desk(cx, h, from, to);
     assert_eq!(order(cx), ["s3", "s", "s2"]);
     // and the (now first) tab back onto the last: it becomes last
-    let (from, to) = (center_of("stab-s3"), center_of("stab-s2"));
-    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    let (from, to) = (center_of("stab-s3"), end_of("stab-s2", 1.));
+    drag_on_desk(cx, h, from, to);
     assert_eq!(order(cx), ["s", "s2", "s3"]);
     // a click is still a click
     click(cx, h, "stab-s2");
@@ -883,12 +914,12 @@ fn file_tabs_reorder_by_dragging(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, st);
     frame(cx, h);
     let names = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).project().unwrap().tabs.iter().map(|t| t.path.rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>());
-    let (from, to) = (center_of(&format!("tab:{root}/c.py")), center_of(&format!("tab:{root}/a.py")));
-    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    let (from, to) = (center_of(&format!("tab:{root}/c.py")), end_of(&format!("tab:{root}/a.py"), -1.));
+    drag_on_desk(cx, h, from, to);
     assert_eq!(names(cx), ["c.py", "a.py", "b.py"]);
     // a file tab cannot be dropped onto a session tab (or the other way round)
     let (from, to) = (center_of(&format!("tab:{root}/b.py")), center_of("stab-s"));
-    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    drag_on_desk(cx, h, from, to);
     assert_eq!(names(cx), ["c.py", "a.py", "b.py"]);
 }
 
@@ -2643,8 +2674,8 @@ fn project_and_terminal_tabs_reorder_by_dragging(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, st);
     frame(cx, h);
     let projects = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).saved.projects.iter().map(|p| p.id.clone()).collect::<Vec<_>>());
-    let (from, to) = (center_of("ptab-p3"), center_of("ptab-p"));
-    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    let (from, to) = (center_of("ptab-p3"), end_of("ptab-p", -1.));
+    drag_on_desk(cx, h, from, to);
     assert_eq!(projects(cx), ["p3", "p", "p2"], "the third project moved first");
     click(cx, h, "ptab-p2");
     assert_eq!(cx.read(|cx| ws.read(cx).saved.active_id.clone()), Some("p2".into()), "a click switches");
@@ -2655,8 +2686,8 @@ fn project_and_terminal_tabs_reorder_by_dragging(cx: &mut TestAppContext) {
     let terms = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).proj_terms().map(|t| t.title.clone()).collect::<Vec<_>>());
     assert_eq!(terms(cx), ["Terminal 1", "Terminal 2", "Terminal 3"]);
     let ids: Vec<String> = cx.read(|cx| ws.read(cx).proj_terms().map(|t| t.id.clone()).collect());
-    let (from, to) = (center_of(&format!("tt-{}", ids[0])), center_of(&format!("tt-{}", ids[2])));
-    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    let (from, to) = (center_of(&format!("tt-{}", ids[0])), end_of(&format!("tt-{}", ids[2]), 1.));
+    drag_on_desk(cx, h, from, to);
     assert_eq!(terms(cx), ["Terminal 2", "Terminal 3", "Terminal 1"], "the first terminal moved last");
 }
 
@@ -9210,11 +9241,17 @@ fn drag_out(cx: &mut TestAppContext, h: AnyWindowHandle, probe_name: &str, dx: f
     frame(cx, h);
     let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(probe_name).copied()).unwrap_or_else(|| panic!("{probe_name} not drawn"));
     let at = point(b.origin.x + px(dx), b.origin.y + b.size.height / 2.);
+    let d = fake_desk(cx);
+    let dp = |p: gpui_kit::Point<gpui_kit::Pixels>| crate::ui::desk::dpt(f32::from(p.x), f32::from(p.y));
     let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); };
+    d.press(dp(at));
     ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at, modifiers: Modifiers::default(), click_count: 1, first_mouse: false }));
+    d.point(dp(point(at.x + px(12.), at.y + px(3.))));
     ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: point(at.x + px(12.), at.y + px(3.)), pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() }));
     frame(cx, h);
+    d.point(dp(point(px(-4.), at.y)));
     ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: point(px(-4.), at.y), pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() }));
+    d.release();
     ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: point(px(-4.), at.y), modifiers: Modifiers::default(), click_count: 1 }));
     frame(cx, h);
 }
@@ -9260,7 +9297,6 @@ fn rows_and_tabs_dragged_out_of_the_window_become_a_finder_drag(cx: &mut TestApp
     std::fs::create_dir_all(format!("{root}-finder")).unwrap(); std::fs::rename(&app, format!("{root}-finder/app.ts")).unwrap();
     crate::ui::dragout::ended(true);
     let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(format!("{root}-finder"));
-    crate::ui::wins::FAKE_AT.with(|f| f.borrow_mut().clear());
 }
 
 /// Bug (0.9.1): "Download to this Mac" put files in ~/Downloads without saying so or letting you choose. Now: the
@@ -10528,7 +10564,8 @@ fn recent_projects_open_from_the_welcome_switch_project_and_the_menu(cx: &mut Te
     let s = |p: &std::path::PathBuf| p.to_string_lossy().to_string();
     let mut st = state(json!([]), json!({}));
     st["recentProjects"] = json!([{"root": s(&shop), "name": "shop", "at": 3}, {"root": s(&api), "name": "api", "at": 2}, {"root": s(&gone), "name": "gone", "at": 1}]);
-    // (0.13.0: these opens are about recent projects; where they open (This Window / New Window) is tested in uitests_wins)
+    // (0.13.0: these opens are about recent projects; where they open (This Window / New Window) is tested in
+    // uitests_wins; 0.14.1: This Window takes the place of the project shown, which goes to Recent)
     st["settings"]["openIn"] = json!("this");
     let (h, ws) = open(cx, st);
     frame(cx, h);
@@ -10562,14 +10599,14 @@ fn recent_projects_open_from_the_welcome_switch_project_and_the_menu(cx: &mut Te
     assert_eq!(cx.read(|cx| ws.read(cx).project().map(|p| p.name.clone())), Some("api".into()), "Enter opens it");
     // Remove from Recent: ✕ on the row, and right-click → Remove from Recent
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("switcher", window, cx))).unwrap();
-    assert_eq!(rows(cx), vec!["open:shop", "open:api", "recent:proj", "recent:gone", "folder"]);
-    click(cx, h, "swr-1-x");
+    assert_eq!(rows(cx), vec!["open:api", "recent:shop", "recent:proj", "recent:gone", "folder"], "api took shop's place (This Window)");
+    click(cx, h, "swr-2-x");
     assert!(!cx.read(|cx| ws.read(cx).saved.recent.iter().any(|r| r.name == "gone")), "removed by ✕");
-    mouse(cx, h, "swr-0", gpui_kit::MouseButton::Right, 1);
+    mouse(cx, h, "swr-1", gpui_kit::MouseButton::Right, 1);
     click(cx, h, "rm-remove");
     assert!(!cx.read(|cx| ws.read(cx).saved.recent.iter().any(|r| r.name == "proj")), "removed by right-click");
     // Clear Recent (the welcome screen's Clear, the menu's Clear Menu): the list and the menu are empty
-    cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; w.close_project_pub(&w.saved.active_id.clone().unwrap()); w.close_project_pub(&w.saved.active_id.clone().unwrap()); cx.notify(); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; while let Some(a) = w.saved.active_id.clone() { w.close_project_pub(&a); } cx.notify(); }));
     click(cx, h, "wr-clear");
     assert!(cx.read(|cx| ws.read(cx).saved.recent.is_empty()) && crate::ui::recentui::MENU_HERE.with(|m| m.borrow().is_empty()));
     let _ = std::fs::remove_dir_all(&base);
