@@ -536,9 +536,24 @@ fn a_model_click_is_kept_confirmed_and_never_lost(cx: &mut TestAppContext) {
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.apply_ev("s", init.clone(), window, cx))).unwrap();
     cx.run_until_parked();
     assert_eq!(sent(cx, "opus"), 2, "told to switch to its model");
-    assert!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::Notice { text } if text.contains("switched to opus")))));
+    let notices = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.iter().filter_map(|m| match m { crate::core::claude::Msg::Notice { text } => Some(text.clone()), _ => None }).collect::<Vec<_>>());
+    let n = notices(cx);
+    assert!(n.iter().any(|t| t.starts_with("Claude Code switched to Sonnet 5.5: this session's model is Opus")), "said plainly: {n:?}");
+    assert!(n.iter().any(|t| t.starts_with("Asked Claude Code to use Opus again: it confirmed")), "and said once confirmed: {n:?}");
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.apply_ev("s", init.clone(), window, cx))).unwrap();
+    cx.run_until_parked();
     assert_eq!(sent(cx, "opus"), 2, "once per start, never a loop");
+    assert_eq!(notices(cx).len(), n.len(), "the same switch is said once");
+    // (0.14.1, Claude Code's own fallback: an Opus usage limit reached, it answers with Sonnet without a word) back on
+    // Opus, then a reply from Sonnet in the middle of the session: said plainly, once; each turn shows its model
+    let opus = crate::core::claude::Ev::Model { model: "claude-opus-5-5".into() };
+    let sonnet = crate::core::claude::Ev::Model { model: "claude-sonnet-5-5".into() };
+    for e in [opus.clone(), sonnet.clone(), sonnet.clone()] { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.apply_ev("s", e, window, cx))).unwrap(); }
+    cx.run_until_parked();
+    let n2 = notices(cx);
+    assert_eq!(n2.len(), n.len() + 1, "one more notice for the fallback: {n2:?}");
+    assert!(n2.last().unwrap().starts_with("Claude Code switched to Sonnet 5.5"));
+    assert_eq!(cx.read(|cx| ws.read(cx).session_model("s")), Some("claude-sonnet-5-5".into()), "the chip shows what really answers");
     // its replies come from Opus; the turn also used Sonnet (a subagent): the session's model stays Opus
     for line in [r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"hi"}]}}"#,
         r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"model":"claude-sonnet-5-5","content":[{"type":"text","text":"sub"}]}}"#,
@@ -548,6 +563,9 @@ fn a_model_click_is_kept_confirmed_and_never_lost(cx: &mut TestAppContext) {
     }
     assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.model.clone()), Some("claude-opus-5-5".into()));
     assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.window), Some(1_000_000), "its own model's window");
+    clear_probes(); frame(cx, h);
+    let turn = cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.iter().rposition(|m| matches!(m, crate::core::claude::Msg::Turn { .. }))).unwrap();
+    assert!(drawn(&format!("s:{turn}:model")), "each answer shows the model that really answered");
 }
 
 #[gpui_kit::test]

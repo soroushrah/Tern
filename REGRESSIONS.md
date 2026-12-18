@@ -871,7 +871,9 @@ When a new bug is reported and fixed, add it here in the same change.
     (`Workspace::start_choice`: its choice, else Settings → Claude's; Default on purpose = Claude Code decides) for every
     start: a message, a resume after a restart or an update, a new effort or mode, the helper, the CLI engine, a
     machine (its list follows `/model`). A click is kept at once and confirmed by Claude Code, else said to apply from
-    the next start; another model reported is switched once and said. Tests: `a_session_starts_with_its_own_model_every_time`,
+    the next start. The running model is read from Claude Code's own replies (each one's `model`), shown per turn and
+    on the chip; when it differs from the session's (also Claude Code's silent fallback at a usage limit, its issues
+    3434 / 33790) the chat says so once per change and asks once per start to switch back, said on confirmation. Tests: `a_session_starts_with_its_own_model_every_time`,
     `a_model_click_is_kept_confirmed_and_never_lost`, `the_machine_keeps_a_sessions_new_model`,
     `a_session_starts_with_its_choice_else_the_apps_default`.
 219. **This Window replaces, New Window is separate** (the owner, 0.14.0: This Window added a tab; New Window's window

@@ -115,6 +115,8 @@ pub struct Live {
     pub restart_wait: HashSet<String>,
     /// (0.14.1) Sessions whose running Claude was already told to switch to the chosen model (once per start)
     pub model_fixed: HashSet<String>,
+    /// (0.14.1) the other model Claude Code answered with that the chat said last, by session (said once per change)
+    pub model_said: HashMap<String, String>,
     /// sessions whose folder Claude Code does not trust yet (its allow rules, plugins and hooks are off): session → folder
     pub untrusted: std::collections::HashMap<String, String>,
     /// a Trust this folder in progress
@@ -365,7 +367,7 @@ impl Workspace {
         let o = self.start_opts(sid)?;
         let cli = o.engine_cli;
         self.engines.start(sid, o, self.tx.clone())?;
-        self.chat.live.insert(sid.to_string()); self.chat.model_fixed.remove(sid);
+        self.chat.live.insert(sid.to_string()); self.chat.model_fixed.remove(sid); self.chat.model_said.remove(sid);
         let n = self.sess(sid).map(|s| s.convo.msgs.len()).unwrap_or(0); self.chat.proc_from.insert(sid.to_string(), n);
         if cli { self.chat.cli_ready.remove(sid); } else { self.chat.cli_ready.insert(sid.to_string()); }
         if let Some(s) = self.sess_mut(sid) { s.fork = false; s.convo.last_total = 0.0; s.restart = false; }
@@ -600,24 +602,30 @@ impl Workspace {
             cx.notify();
         }); }).detach();
     }
-    /// (0.14.1) Claude Code said which model runs: when it is not the session's choice (a start that came back on
-    /// another model), it is told once to switch, and the chat says so; never left to differ silently.
+    /// (0.14.1) Claude Code said which model answers (its own report: each reply's `model`). When it is not the
+    /// session's choice (a start that came back on another model, or Claude Code switching by itself, as it does
+    /// without a word when a model's usage limit is reached), the chat says so plainly, once per change; and Claude
+    /// Code is asked once per start to use the session's model again (said when it confirms).
     fn model_check(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some(running) = self.sess(sid).and_then(|s| s.convo.model.clone()) else { return };
         let Some(chosen) = self.start_choice(sid).0 else { return };
-        if crate::core::models::runs(&chosen, &running) || !self.chat.live.contains(sid) || !self.chat.model_fixed.insert(sid.to_string()) { return }
+        if crate::core::models::runs(&chosen, &running) { self.chat.model_said.remove(sid); return }
+        if self.chat.model_said.get(sid).is_some_and(|m| crate::core::models::same(m, &running)) { return }
+        self.chat.model_said.insert(sid.to_string(), running.clone());
+        let (r, c) = (crate::core::models::short(&running), crate::core::models::short(&chosen));
+        if let Some(s) = self.sess_mut(sid) { s.convo.msgs.push(Msg::Notice { text: format!("Claude Code switched to {r}: this session's model is {c}. Claude Code gave no reason (a usage limit of {c} is the usual one: /usage)") }); }
+        if !self.chat.live.contains(sid) || !self.chat.model_fixed.insert(sid.to_string()) { cx.notify(); return }
         // the CLI engine takes a model only at its start: it starts again with it (after this turn when busy)
         if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) {
             let busy = self.sess(sid).is_some_and(is_busy);
-            if let Some(s) = self.sess_mut(sid) { s.convo.msgs.push(Msg::Notice { text: format!("Claude Code ran {running}: it starts again with {chosen}, this session's model") }); if busy { s.restart = true; } }
+            if let Some(s) = self.sess_mut(sid) { s.convo.msgs.push(Msg::Notice { text: format!("Claude starts again with {c}") }); if busy { s.restart = true; } }
             if !busy { self.restart_session(sid, cx); }
             return
         }
-        // said once Claude Code confirms it (never claimed before)
         let rx = self.ctl(sid, "set_model", json!({ "model": chosen }));
         let sid = sid.to_string();
         cx.spawn(async move |w, cx| { let ok = confirmed(rx, cx).await; let _ = w.update(cx, |w, cx| {
-            let text = if ok { format!("Claude Code ran {running}: switched to {chosen}, this session's model") } else { format!("Claude Code runs {running}; this session's model, {chosen}, applies from its next start") };
+            let text = if ok { format!("Asked Claude Code to use {c} again: it confirmed (the next answers say which model answers)") } else { format!("Claude Code did not take {c}: it applies from the next start") };
             if let Some(s) = w.sess_mut(&sid) { s.convo.msgs.push(Msg::Notice { text }); }
             cx.notify();
         }); }).detach();

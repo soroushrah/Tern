@@ -69,6 +69,15 @@ pub fn shown(running: Option<&str>, pref: Option<&str>) -> Option<String> {
     running.filter(|r| !r.trim().is_empty()).or(pref.filter(|p| !is_default(p))).map(str::to_string)
 }
 
+/// A model's short name for people ("claude-opus-5-5" → "Opus 5.5"; an alias or an unknown id as it is).
+pub fn short(m: &str) -> String {
+    let n = norm(m);
+    match family(m) {
+        Some(f) => { let v: Vec<&str> = n[f.len()..].split('-').filter(|x| !x.is_empty()).collect(); let mut name = f[..1].to_uppercase() + &f[1..]; if !v.is_empty() { name = format!("{name} {}", v.join(".")); } name }
+        None => m.trim().to_string(),
+    }
+}
+
 // ---------------------------------------------------------------- (0.14.1) what a session starts with
 //
 // A session's choice (`modelPref`, `effort`) is None until the person picks one: then the app's default (Settings →
@@ -116,6 +125,7 @@ mod tests {
         assert!(runs("opus", "claude-opus-5-5") && runs("opus", "claude-opus-5-5[1m]") && !runs("opus", "claude-sonnet-5-5"));
         assert!(runs("claude-opus-5-5", "claude-opus-5-5") && !runs("claude-opus-5-5", "claude-sonnet-5-5"));
         assert!(runs("default", "claude-sonnet-5-5") && runs("opusplan", "claude-sonnet-5-5"), "Claude Code's to resolve");
+        assert_eq!(short("claude-opus-5-5"), "Opus 5.5"); assert_eq!(short("claude-sonnet-5-5[1m]"), "Sonnet 5.5"); assert_eq!(short("opus"), "Opus"); assert_eq!(short("my-model"), "my-model");
     }
     /// Claude Code 2.1.351's list_models answer, as it really comes (values and resolvedModel; descriptions left out).
     fn real_list() -> Vec<Row> {

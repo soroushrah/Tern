@@ -321,11 +321,13 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
                 .when_some(feedback.clone(), |d, f| d.child(div().text_size(px(12.)).text_color(t.fa).child(format!("“{f}”"))))
                 .into_any_element()
         }
-        Msg::Turn { ms, cost, usage: u, .. } => {
+        Msg::Turn { ms, cost, usage: u, model, .. } => {
             let (sid, idx) = (c.sid.clone(), c.idx);
             let tact = |id: &str, l: &'static str| div().id(eid(&c.sid, idx, id)).cursor_pointer().relative().child(probe(format!("{}:{}:{}", c.sid, idx, id))).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(l);
             let (s1, s2, s3) = (sid.clone(), sid.clone(), sid.clone());
             div().w_full().flex().flex_wrap().items_center().gap(px(10.)).text_size(px(12.)).text_color(t.fa).pt(px(2.)).pb(px(6.))
+                // (0.14.1) the model that really answered (Claude Code's own report: it may differ from the one chosen)
+                .when_some(model.clone(), |d, m| d.child(div().relative().child(probe(format!("{}:{}:model", c.sid, idx))).child(crate::core::models::short(&m))))
                 .child(fmt_ms(*ms)).child(fmt_cost(*cost)).child(format!("{} in", fmt_k(u.input + u.cache_read + u.cache_write))).child(format!("{} out", fmt_k(u.output)))
                 .when(u.thinking > 0, |d| d.child(format!("{} thinking", fmt_k(u.thinking)))).when(u.cache_read > 0, |d| d.child(format!("{} cached", fmt_k(u.cache_read))))
                 .child(div().flex_1())
