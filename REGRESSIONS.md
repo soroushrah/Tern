@@ -915,4 +915,6 @@ When a new bug is reported and fixed, add it here in the same change.
     `modelUsage`, which lists every model the turn used (subagents, web search, titles) and serves only per-model
     context windows and costs. One helper shows it everywhere (`Workspace::session_model`: the chip, /model's Current,
     tern_sessions, the team list, Agents). Test: `a_model_click_is_kept_confirmed_and_never_lost` (a result with
-    modelUsage {haiku, opus, sonnet} after Opus replies: the chip and /model show Opus).
+    modelUsage {haiku, opus, sonnet} after Opus replies: the chip and /model show Opus),
+    `the_chip_says_opus_after_sonnet_then_opus_and_a_cumulative_result` (the owner's steps: Sonnet, then /model opus,
+    then a cumulative {sonnet, opus} result: Opus on the chip, /model and the footer, also reopened).

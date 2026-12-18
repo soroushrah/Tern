@@ -576,6 +576,40 @@ fn a_model_click_is_kept_confirmed_and_never_lost(cx: &mut TestAppContext) {
     assert!(drawn(&format!("s:{turn}:model")), "each answer shows the model that really answered");
 }
 
+/// (0.14.1, the owner's exact steps on 0.14.0) Sonnet chosen and answering, then /model opus and Opus answering, then
+/// the turn's result whose modelUsage is the session's whole summary {sonnet, opus}: the chip, /model's Current and the
+/// turn's footer say Opus, also after the session is opened again from the saved state.
+#[gpui_kit::test]
+fn the_chip_says_opus_after_sonnet_then_opus_and_a_cumulative_result(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    frame(cx, h);
+    let feed = |cx: &mut TestAppContext, line: &str| { for e in crate::core::claude::parse(line, "/tmp") { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.apply_ev("s", e, window, cx))).unwrap(); } cx.run_until_parked(); };
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.live.insert("s".into()); w.chat.test_answers.insert("set_model".into(), json!({})); w.set_model("s", "sonnet", cx); }));
+    cx.run_until_parked();
+    feed(cx, r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-sonnet-5-5","content":[{"type":"text","text":"from sonnet"}]}}"#);
+    feed(cx, r#"{"type":"result","total_cost_usd":0.01,"duration_ms":10,"num_turns":1,"usage":{},"modelUsage":{"claude-sonnet-5-5":{"contextWindow":200000}}}"#);
+    assert_eq!(cx.read(|cx| ws.read(cx).session_model("s")), Some("claude-sonnet-5-5".into()));
+    // /model opus, Opus answers; the result's summary lists both models (Claude Code's, cumulative)
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_command("s", "model", "opus", window, cx))).unwrap();
+    cx.run_until_parked();
+    feed(cx, r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"from opus"}]}}"#);
+    feed(cx, r#"{"type":"result","total_cost_usd":0.03,"duration_ms":10,"num_turns":1,"usage":{},"modelUsage":{"claude-sonnet-5-5":{"contextWindow":200000},"claude-opus-5-5":{"contextWindow":1000000}}}"#);
+    let check = |cx: &mut TestAppContext, ws: &Entity<Workspace>, when: &str| {
+        assert_eq!(cx.read(|cx| ws.read(cx).session_model("s")), Some("claude-opus-5-5".into()), "{when}: the chip says Opus");
+        let footer = cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.iter().rev().find_map(|m| match m { crate::core::claude::Msg::Turn { model, .. } => Some(model.clone()), _ => None })).flatten();
+        assert_eq!(footer.map(|m| crate::core::models::short(&m)), Some("Opus 5.5".into()), "{when}: the turn's footer says Opus");
+    };
+    check(cx, &ws, "after the turn");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_choice("model", "s", window, cx))).unwrap(); cx.run_until_parked();
+    assert!(cx.read(|cx| ws.read(cx).choice.as_ref().map(|c| c.note.clone()).unwrap_or_default()).contains("opus-5-5"), "/model's Current: Opus");
+    cx.update(|cx| ws.update(cx, |w, _| w.choice = None));
+    // opened again from the saved state
+    let saved = cx.read(|cx| serde_json::to_value(&ws.read(cx).saved).unwrap());
+    let (_h2, ws2) = open(cx, saved);
+    check(cx, &ws2, "reopened");
+    assert_eq!(cx.read(|cx| ws2.read(cx).start_opts("s").unwrap().model), Some("opus".into()), "reopened: it starts with Opus");
+}
+
 #[gpui_kit::test]
 fn effort_and_model_pickers_work_by_keyboard(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, state(json!([]), json!({})));
