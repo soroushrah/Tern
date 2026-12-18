@@ -2658,7 +2658,7 @@ fn a_database_connection_is_added_by_hand(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, db_state(json!([])));
     click(cx, h, "rail-db");
     assert!(cx.read(|cx| ws.read(cx).center == crate::ui::shell::Center::Database), "the rail button opens Databases");
-    click(cx, h, "db-add");
+    click(cx, h, "db-add"); click(cx, h, "dbtype-mariadb");
     assert_eq!(cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.kind.clone())), Some("dbconn".to_string()));
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let d = w.db.dlg.as_ref().unwrap(); let (n, p) = (d.name.clone(), d.pass.clone()); n.update(cx, |s, cx| s.set_value("Shop prod", window, cx)); p.update(cx, |s, cx| s.set_value("secret-pw", window, cx)); })).unwrap();
     click(cx, h, "dbenv-prod");
@@ -2852,6 +2852,92 @@ fn the_sql_console_completes_tables_and_columns(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| ws.read(cx).db.ac_cols.is_empty() && ws.read(cx).db.ac_asked.is_empty()));
 }
 
+/// (0.14.0) A SQLite file opened from the tree, end to end with a real file: its table, the chart of a time column, the
+/// time range asked of the database, and the console's completion from its names.
+#[gpui_kit::test]
+fn a_sqlite_file_opens_with_its_chart_and_time_range(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("tern-sqlite-ui-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("metrics.db");
+    let _ = std::fs::remove_file(&file);
+    { let c = rusqlite::Connection::open(&file).unwrap();
+      c.execute_batch("CREATE TABLE metrics (id INTEGER PRIMARY KEY, ts DATETIME NOT NULL, cpu REAL, host TEXT);
+        INSERT INTO metrics (ts, cpu, host) VALUES (datetime('now','-30 minutes'), 0.5, 'a'), (datetime('now','-20 minutes'), 0.7, 'a'), (datetime('now','-10 minutes'), 0.6, 'b'),
+        (datetime('now','-3 days'), 0.2, 'a'), (datetime('now','-40 days'), 0.1, 'b');").unwrap(); }
+    let (h, ws) = open(cx, db_state(json!([])));
+    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    let path = file.to_string_lossy().to_string();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.db_open_file(&path, window, cx))).unwrap();
+    let conn = cx.read(|cx| ws.read(cx).db_conns().into_iter().find(|c| c.file == path).expect("a connection to the file").id);
+    // the same file again: the same connection
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.db_open_file(&path, window, cx))).unwrap();
+    assert_eq!(cx.read(|cx| ws.read(cx).db_conns().iter().filter(|c| c.file == path).count()), 1);
+    wait_for(cx, h, "its tables", |cx| cx.read(|cx| ws.read(cx).db.tables.get(&format!("{conn}\u{1}main")).is_some_and(|t| t.iter().any(|x| x.name == "metrics"))));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.db_open_table(&conn, "main", "metrics", None, window, cx))).unwrap();
+    let tab = cx.read(|cx| ws.read(cx).db_shown().unwrap());
+    let n_rows = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).db.tabs.iter().find(|t| t.id == tab).and_then(|t| t.rows.as_ref()).and_then(|r| r.as_ref().ok()).map(|r| r.rows.len()));
+    wait_for(cx, h, "its rows and structure", |cx| n_rows(cx) == Some(5) && cx.read(|cx| ws.read(cx).db.tabs.iter().find(|t| t.id == tab).is_some_and(|t| t.describe.is_some())));
+    clear_probes(); frame(cx, h);
+    assert!(drawn("db-chart") && drawn("db-range-0"), "a time column: the chart and the time range");
+    click(cx, h, "db-range-1");
+    wait_for(cx, h, "the last 24 h, asked of the database", |cx| n_rows(cx) == Some(3));
+    click(cx, h, "db-range-2");
+    wait_for(cx, h, "the last 7 days", |cx| n_rows(cx) == Some(4));
+    click(cx, h, "db-range-3");
+    wait_for(cx, h, "all", |cx| n_rows(cx) == Some(5));
+    // a console completes from the file's names
+    let ctab = cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.db_open_console(&conn, "main", None, window, cx))).unwrap();
+    let mut items = vec![];
+    for _ in 0..100 { items = cx.update(|cx| ws.update(cx, |w, cx| w.db_complete(&ctab, "select * from me", 16, cx))).map(|x| x.1.into_iter().map(|i| i.label).collect::<Vec<_>>()).unwrap_or_default(); if !items.is_empty() { break } frame(cx, h); std::thread::sleep(std::time::Duration::from_millis(20)); }
+    assert_eq!(items.first().map(String::as_str), Some("metrics"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// (0.14.0) A vector database (Qdrant over its HTTP API, a fake server here): its collection's records with metadata,
+/// Find similar with scores, Show all, and a record deleted only after the question.
+#[gpui_kit::test]
+fn a_vector_collection_finds_similar_records_and_deletes_after_asking(cx: &mut TestAppContext) {
+    use crate::core::db::web::fake::Fake;
+    let f = crate::core::remote::rt().block_on(Fake::start());
+    f.on("GET", "/collections", 200, r#"{"result":{"collections":[{"name":"docs"}]},"status":"ok"}"#);
+    f.on("GET", "/collections/docs", 200, r#"{"result":{"status":"green","points_count":2,"config":{"params":{"vectors":{"size":4,"distance":"Cosine"}}},"payload_schema":{}},"status":"ok"}"#);
+    f.on("POST", "/collections/docs/points/scroll", 200, r#"{"result":{"points":[{"id":1,"payload":{"city":"London"},"vector":[0.1,0.2,0.3,0.4]},{"id":2,"payload":{"city":"Paris"},"vector":[0.5,0.6,0.7,0.8]}],"next_page_offset":null},"status":"ok"}"#);
+    f.on("POST", "/collections/docs/points/count", 200, r#"{"result":{"count":2},"status":"ok"}"#);
+    f.on("POST", "/collections/docs/points", 200, r#"{"result":[{"id":2,"payload":{"city":"Paris"},"vector":[0.5,0.6,0.7,0.8]}],"status":"ok"}"#);
+    f.on("POST", "/collections/docs/points/query", 200, r#"{"result":{"points":[{"id":1,"score":0.93,"payload":{"city":"London"},"vector":[0.1,0.2,0.3,0.4]}]},"status":"ok"}"#);
+    f.on("POST", "/collections/docs/points/delete", 200, r#"{"result":{"operation_id":1,"status":"completed"},"status":"ok"}"#);
+    let conn = json!({"id": "dbq", "name": "vectors", "engine": "qdrant", "flavor": "qdrant", "host": f.addr, "port": 0, "user": "", "database": "", "env": "local"});
+    let (h, ws) = open(cx, db_state(json!([conn])));
+    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    click(cx, h, "rail-db");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.db_open_table("dbq", "default", "docs", None, window, cx))).unwrap();
+    let tab = cx.read(|cx| ws.read(cx).db_shown().unwrap());
+    let rows = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).db.tabs.iter().find(|t| t.id == tab).and_then(|t| t.rows.clone()).and_then(|r| r.ok()));
+    wait_for(cx, h, "its records", |cx| rows(cx).is_some_and(|r| r.rows.len() == 2));
+    let r = rows(cx).unwrap();
+    assert_eq!((r.cols[0].name.as_str(), r.key_col), ("id", Some(0)));
+    assert!(r.cols.iter().any(|c| c.name == "city"), "metadata as columns: {:?}", r.cols);
+    clear_probes(); frame(cx, h);
+    assert!(drawn("db-search") && drawn("db-view-json") && drawn("db-rec-add"), "Find similar, Table / JSON, + Add");
+    // a record's id: the database's own search by that record's vector
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let s = w.db.tabs.iter().find(|t| t.id == tab).unwrap().search.clone().unwrap(); s.update(cx, |x, cx| x.set_value("2", window, cx)); })).unwrap();
+    click(cx, h, "db-search");
+    wait_for(cx, h, "similar records with scores", |cx| rows(cx).is_some_and(|r| r.cols.first().is_some_and(|c| c.name == "score")));
+    assert!(f.last("POST", "/collections/docs/points/query").is_some(), "asked the database");
+    clear_probes(); frame(cx, h);
+    assert!(drawn("db-search-clear"), "Show all goes back");
+    click(cx, h, "db-search-clear");
+    wait_for(cx, h, "all again", |cx| rows(cx).is_some_and(|r| r.rows.len() == 2 && r.cols[0].name == "id"));
+    // Delete record: asked first, then the database is told
+    cx.update(|cx| ws.update(cx, |w, cx| { w.db.menu = Some((tab.clone(), 0, 0, gpui_kit::point(px(200.), px(200.)))); cx.notify(); }));
+    click(cx, h, "dbm-delete");
+    assert!(f.last("POST", "/collections/docs/points/delete").is_none(), "nothing deleted before the answer");
+    click(cx, h, "dbq-run");
+    wait_for(cx, h, "deleted", |_| f.last("POST", "/collections/docs/points/delete").is_some());
+    assert_eq!(f.last("POST", "/collections/docs/points/delete").unwrap().json()["points"], json!([1]));
+    crate::core::db::keychain::remove("dbq");
+}
+
 #[gpui_kit::test]
 fn consoles_come_back_and_rows_copy_as_csv(cx: &mut TestAppContext) {
     let mut st = db_state(json!([db_conn("dbl", "local")]));
@@ -2896,18 +2982,68 @@ fn a_folders_connections_come_back_when_it_is_opened_again(cx: &mut TestAppConte
     assert_eq!(crate::core::db::store::load_at(&sp).folder(&root).consoles.len(), 1, "and its console");
 }
 
+/// (0.14.0) The type picker (DBeaver, DataGrip, TablePlus): searchable, grouped, the often used on top; after a type,
+/// only its fields (a server, a file, an address and its key); a vector database's embedding key in the Keychain.
+#[gpui_kit::test]
+fn the_type_picker_shows_only_each_types_fields(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, db_state(json!([])));
+    click(cx, h, "rail-db");
+    click(cx, h, "db-add");
+    clear_probes(); frame(cx, h);
+    for id in ["dbtype-postgres", "dbtype-mysql", "dbtype-sqlite", "dbtype-mssql", "dbtype-redis", "dbtype-mongodb", "dbtype-influxdb", "dbtype-qdrant", "dbtype-pinecone", "dbtype-tidb"] { assert!(drawn(id), "{id} in the picker"); }
+    assert!(!drawn("dbtype-duckdb"), "DuckDB waits for the owner's choice");
+    // search, then Enter picks the first match
+    input(cx, h, "red"); frame(cx, h);
+    clear_probes(); frame(cx, h);
+    assert!(drawn("dbtype-redis") && !drawn("dbtype-postgres"), "the search narrows the list");
+    press(cx, h, "enter");
+    clear_probes(); frame(cx, h);
+    let d = |cx: &mut TestAppContext| cx.read(|cx| { let d = ws.read(cx).db.dlg.as_ref().unwrap(); (d.engine, d.port.read(cx).value().to_string(), d.picking) });
+    assert_eq!(d(cx), (crate::core::db::config::Engine::Redis, "6379".into(), false));
+    assert!(drawn("dbconnect") && !drawn("dbdlg-file"), "a server: host, port, and how it connects");
+    // a wire-compatible database: its own name and port, through the driver Tern has
+    click(cx, h, "dbdlg-type"); click(cx, h, "dbtype-tidb");
+    assert_eq!(d(cx), (crate::core::db::config::Engine::Mysql, "4000".into(), false));
+    // a file: no host, no Connect
+    click(cx, h, "dbdlg-type"); click(cx, h, "dbtype-sqlite");
+    clear_probes(); frame(cx, h);
+    assert!(drawn("dbdlg-file") && !drawn("dbconnect"), "a file opens where it is");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let f = w.db.dlg.as_ref().unwrap().file.clone(); f.update(cx, |s, cx| s.set_value("/tmp/tern-app.db", window, cx)); })).unwrap();
+    click(cx, h, "dbdlg-save");
+    let c = cx.read(|cx| ws.read(cx).db_conns()[0].clone());
+    assert_eq!((c.engine, c.file.as_str(), c.name.as_str()), (crate::core::db::config::Engine::Sqlite, "/tmp/tern-app.db", "tern-app.db"));
+    assert!(c.subtitle().starts_with("SQLite · tern-app.db"), "{}", c.subtitle());
+    // a vector database: an address, an API key and the embedding (its key in the Keychain only)
+    click(cx, h, "db-add"); click(cx, h, "dbtype-qdrant");
+    clear_probes(); frame(cx, h);
+    assert!(!drawn("dbdlg-file"));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let d = w.db.dlg.as_ref().unwrap(); let (a, k, u, m, ek) = (d.host.clone(), d.pass.clone(), d.embed_url.clone(), d.embed_model.clone(), d.embed_key.clone());
+        a.update(cx, |s, cx| s.set_value("https://xyz.cloud.qdrant.io", window, cx)); k.update(cx, |s, cx| s.set_value("qd-secret", window, cx)); u.update(cx, |s, cx| s.set_value("https://api.openai.com/v1", window, cx));
+        m.update(cx, |s, cx| s.set_value("text-embedding-3-small", window, cx)); ek.update(cx, |s, cx| s.set_value("emb-secret", window, cx)); })).unwrap();
+    click(cx, h, "dbdlg-save");
+    let q = cx.read(|cx| ws.read(cx).db_conns().into_iter().find(|c| c.engine == crate::core::db::config::Engine::Qdrant).unwrap());
+    assert_eq!(q.embed.as_ref().map(|e| e.model.as_str()), Some("text-embedding-3-small"));
+    for _ in 0..50 { if crate::core::db::keychain::get(&format!("{}#embed", q.id)).is_some() { break } std::thread::sleep(std::time::Duration::from_millis(20)); cx.run_until_parked(); }
+    assert_eq!(crate::core::db::keychain::get(&format!("{}#embed", q.id)).as_deref(), Some("emb-secret"));
+    assert_eq!(crate::core::db::keychain::get(&q.id).as_deref(), Some("qd-secret"));
+    let sp = cx.read(|cx| ws.read(cx).db.store_path.clone());
+    let kept = std::fs::read_to_string(&sp).unwrap_or_default() + &serde_json::to_string(&cx.read(|cx| ws.read(cx).saved.clone())).unwrap();
+    assert!(!kept.contains("emb-secret") && !kept.contains("qd-secret"), "keys never in Tern's files");
+    crate::core::db::keychain::remove(&q.id); crate::core::db::keychain::remove(&format!("{}#embed", q.id));
+}
+
 #[gpui_kit::test]
 fn postgres_oracle_and_an_ssh_password_in_the_popup(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, db_state(json!([])));
     click(cx, h, "rail-db");
-    click(cx, h, "db-add");
+    click(cx, h, "db-add"); click(cx, h, "dbtype-mariadb");
     let port = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).db.dlg.as_ref().unwrap().port.read(cx).value().to_string());
     assert_eq!(port(cx), "3306", "MariaDB first");
-    click(cx, h, "dbe-PostgreSQL");
+    click(cx, h, "dbdlg-type"); click(cx, h, "dbtype-postgres");
     assert_eq!(port(cx), "5432", "PostgreSQL's port follows");
-    click(cx, h, "dbe-Oracle");
+    click(cx, h, "dbdlg-type"); click(cx, h, "dbtype-oracle");
     assert_eq!(port(cx), "1521");
-    click(cx, h, "dbe-PostgreSQL");
+    click(cx, h, "dbdlg-type"); click(cx, h, "dbtype-postgres");
     click(cx, h, "dbconnect"); click(cx, h, "dbconnect:ssh");
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let d = w.db.dlg.as_ref().unwrap(); let (n, sh, sp) = (d.name.clone(), d.ssh_host.clone(), d.ssh_pass.clone()); n.update(cx, |s, cx| s.set_value("pg prod", window, cx)); sh.update(cx, |s, cx| s.set_value("bastion", window, cx)); sp.update(cx, |s, cx| s.set_value("ssh-secret", window, cx)); })).unwrap();
     click(cx, h, "dbdlg-save");
@@ -2933,7 +3069,7 @@ fn a_remote_projects_connection_is_kept_on_the_other_mac(cx: &mut TestAppContext
     *crate::core::db::store::PATH_OVERRIDE.lock().unwrap() = Some(host_store.clone());
     cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
     click(cx, h, "rail-db");
-    click(cx, h, "db-add");
+    click(cx, h, "db-add"); click(cx, h, "dbtype-mariadb");
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let n = w.db.dlg.as_ref().unwrap().name.clone(); n.update(cx, |s, cx| s.set_value("on the other Mac", window, cx)); })).unwrap();
     click(cx, h, "dbdlg-save");
     // kept on the other Mac (it owns the folder), not here
@@ -10074,7 +10210,7 @@ fn a_remote_projects_connection_says_where_it_opens_and_is_kept(cx: &mut TestApp
     frame(cx, h);
     cx.update(|cx| ws.update(cx, |w, cx| { let p = w.project_mut().unwrap(); p.root = crate::core::remote::join(&mid, "/home/me/shop"); p.name = "shop".into(); w.open_db(cx); }));
     frame(cx, h);
-    click(cx, h, "db-add");
+    click(cx, h, "db-add"); click(cx, h, "dbtype-mariadb");
     click(cx, h, "dbconnect");
     let first = drawn("dbopen-there") && drawn("dbopen-here") && drawn("dbconnect:ssh") && !drawn("dbconnect:m:m-c");
     click(cx, h, "dbconnect");
@@ -10108,7 +10244,7 @@ fn a_database_connection_goes_through_a_machine_by_its_own_choice(cx: &mut TestA
     let (h, ws) = open(cx, st);
     frame(cx, h);
     cx.update(|cx| ws.update(cx, |w, cx| w.open_db(cx))); frame(cx, h);
-    click(cx, h, "db-add");
+    click(cx, h, "db-add"); click(cx, h, "dbtype-mariadb");
     assert!(cx.read(|cx| ws.read(cx).db.dlg.as_ref().unwrap().via.is_empty()), "directly by default (a database on this computer stays here)");
     // (0.11.3) one dropdown: Directly, Through SSH, Through <machine>
     click(cx, h, "dbconnect");
@@ -10127,7 +10263,7 @@ fn a_database_connection_goes_through_a_machine_by_its_own_choice(cx: &mut TestA
     let c = cx.read(|cx| ws.read(cx).db_conns().into_iter().find(|c| c.name == "Office DB")).expect("saved");
     assert_eq!((c.via.as_str(), c.ssh.is_none()), ("m-office", true));
     // the dialog closed some other way: its list goes with it, never a pick for a screen no longer there
-    click(cx, h, "db-add"); click(cx, h, "dbconnect");
+    click(cx, h, "db-add"); click(cx, h, "dbtype-mariadb"); click(cx, h, "dbconnect");
     assert!(cx.read(|cx| ws.read(cx).dd.is_some()), "the list is open");
     cx.update(|cx| ws.update(cx, |w, cx| { w.db.dlg = None; cx.notify(); }));
     frame(cx, h); frame(cx, h);
@@ -10143,7 +10279,7 @@ fn a_databases_ssh_goes_through_a_machine(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, st);
     frame(cx, h);
     cx.update(|cx| ws.update(cx, |w, cx| w.open_db(cx))); frame(cx, h);
-    click(cx, h, "db-add");
+    click(cx, h, "db-add"); click(cx, h, "dbtype-mariadb");
     click(cx, h, "dbconnect"); click(cx, h, "dbconnect:ssh");
     click(cx, h, "dbsshvia");
     assert!(probe_at("dbsshvia:").is_some() && probe_at("dbsshvia:m-office").is_some(), "SSH goes: Directly or through the machine");

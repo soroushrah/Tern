@@ -949,7 +949,7 @@ impl Workspace {
             let key = input["connection"].as_str().unwrap_or("");
             let conns: Vec<crate::core::db::config::DbConn> = self.proj_of(id).map(|p| self.db_conns_of(p)).unwrap_or_default();
             let c = conns.iter().find(|c| c.id == key).or_else(|| conns.iter().find(|c| c.name.eq_ignore_ascii_case(key))).or_else(|| (conns.len() == 1).then(|| &conns[0]));
-            c.filter(|c| c.allow.auto_for(input["sql"].as_str().unwrap_or(""))).map(|_| request_id.clone()) }
+            c.filter(|c| c.allow.auto_for_in(c.engine, input["sql"].as_str().unwrap_or(""))).map(|_| request_id.clone()) }
             // (0.10.0) the session's own machine's Docker switch, not the one of the project in view
             Ev::Perm { request_id, tool, .. } if (tool == "mcp__tern-db__docker_exec" || tool == "mcp__tern-db__docker_action") && self.dk_allow_at(&self.cwd_for(id)).change == 2 => Some(request_id.clone()),
             _ => None } };

@@ -68,6 +68,11 @@ pub struct DbState {
     pub ac_routines: HashMap<String, Vec<(String, String)>>,
     pub ac_failed: HashSet<String>,
     pub ac_asked: HashMap<String, std::time::Instant>,
+    /// (0.14.0) Enter in the type picker's search
+    pub pick_sub: Option<gpui_kit::Subscription>,
+    /// (0.14.0) a record written as JSON (ui/dbkinds.rs); boxes' Enter
+    pub rec: Option<crate::ui::dbkinds::RecEdit>,
+    pub subs: Vec<gpui_kit::Subscription>,
 }
 
 pub use crate::core::db::store::SavedConsole;
@@ -105,10 +110,13 @@ pub struct DbTab {
     pub msg: Option<(String, bool)>,
     /// (0.14.0) the statement running now (a schema change that worked makes the names be read again)
     pub running: Option<String>,
+    /// (0.14.0) the records as JSON (Studio 3T's JSON view); a vector database's "find similar" box and whether the
+    /// rows shown are its answer; the time range and chart
+    pub json: bool, pub search: Option<Entity<InputState>>, pub searched: bool, pub time: crate::ui::dbkinds::TimeView,
 }
 
 #[derive(Clone, PartialEq, Default, Debug)]
-pub enum Act { #[default] Run, Quit, Disconnect(String), CloseTab(String), RunAll, /** cell edits, asked first on prod */ Submit }
+pub enum Act { #[default] Run, Quit, Disconnect(String), CloseTab(String), RunAll, /** cell edits, asked first on prod */ Submit, /** (0.14.0) a record of a database without SQL */ DeleteRec(usize) }
 pub struct Confirm { pub title: String, pub body: String, pub tab: String, pub sql: String, pub danger: bool, pub act: Act }
 
 /// The Add / Edit connection popup.
@@ -123,6 +131,10 @@ pub struct ConnDlg {
     /// (0.9.9) through a Tern machine (its id); "": directly or through SSH
     pub via: String,
     pub test: Option<Result<String, String>>, pub testing: bool,
+    /// (0.14.0) the type picker shows (a new connection starts there; "Change" goes back), its search box, the type
+    /// picked (a wire-compatible database's own id), a file's path, the embedding setting of a vector database
+    pub picking: bool, pub pick_q: Entity<InputState>, pub flavor: String, pub file: Entity<InputState>,
+    pub embed_url: Entity<InputState>, pub embed_model: Entity<InputState>, pub embed_key: Entity<InputState>,
 }
 
 fn key(conn: &str, db: &str) -> String { format!("{conn}\u{1}{db}") }
@@ -248,12 +260,12 @@ impl Workspace {
     fn db_new_tab(&mut self, conn: &str, title: String, kind: TabKind, window: &mut Window, cx: &mut Context<Self>) -> String {
         let id = format!("dbt{}", crate::core::store::uid());
         let (filter, editor) = match &kind {
-            TabKind::Table { .. } => (Some(cx.new(|cx| InputState::new(window, cx).placeholder("Filter: a WHERE condition, e.g. status = 'paid'"))), None),
+            TabKind::Table { .. } => { let ph = filter_hint(self.db_conn(conn).map(|c| c.engine).unwrap_or_default()); (Some(cx.new(|cx| InputState::new(window, cx).placeholder(ph))), None) }
             TabKind::Console { .. } => (None, Some(cx.new(|cx| EditorState::new(window, cx).language("sql").default_value("")))),
         };
         let project = self.saved.active_id.clone().unwrap_or_default();
         self.db.hide_tabs = false;
-        self.db.tabs.push(DbTab { id: id.clone(), project, conn: conn.into(), auto: None, title, kind, rows: None, loading: false, total: None, offset: 0, order: None, filter, editor, edits: BTreeMap::new(), sel: None, editing: None, describe: None, view: "data", msg: None, running: None });
+        self.db.tabs.push(DbTab { id: id.clone(), project, conn: conn.into(), auto: None, title, kind, rows: None, loading: false, total: None, offset: 0, order: None, filter, editor, edits: BTreeMap::new(), sel: None, editing: None, describe: None, view: "data", msg: None, running: None, json: false, search: None, searched: false, time: Default::default() });
         if let Some(ed) = self.db.tabs.last().and_then(|t| t.editor.clone()) { self.db_attach_completion(&id, &ed, cx); }
         self.db.active = Some(id.clone());
         self.center = crate::ui::shell::Center::Database;
@@ -261,7 +273,7 @@ impl Workspace {
     }
     /// Open a table (or view): its first page and its row count.
     pub fn db_open_table(&mut self, conn: &str, db: &str, table: &str, filter: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.db_new_tab(conn, table.to_string(), TabKind::Table { db: db.into(), table: table.into() }, window, cx);
+        let id = self.db_new_tab(conn, table_label(table), TabKind::Table { db: db.into(), table: table.into() }, window, cx);
         if let (Some(f), Some(tab)) = (filter, self.db.tabs.iter().find(|t| t.id == id)) { if let Some(inp) = tab.filter.clone() { inp.update(cx, |s, cx| s.set_value(f, window, cx)); } }
         self.db_reload(&id, cx);
     }
@@ -272,12 +284,17 @@ impl Workspace {
         cx.notify();
         id
     }
+    pub fn db_reload_pub(&mut self, tab: &str, cx: &mut Context<Self>) { self.db_reload(tab, cx) }
+    pub fn db_req_pub(&mut self, tag: String, conn: &str, op: DbOp) { self.db_req(tag, conn, op) }
+    pub fn db_grid_pub(&mut self, t: &Theme, tab: &str, editable: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement { self.db_grid(t, tab, editable, window, cx) }
     fn db_reload(&mut self, tab: &str, cx: &mut Context<Self>) {
         let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == tab) else { return };
         let TabKind::Table { db, table } = &t.kind else { return };
-        let filter = t.filter.as_ref().map(|f| f.read(cx).value().to_string()).unwrap_or_default();
+        let typed = t.filter.as_ref().map(|f| f.read(cx).value().to_string()).unwrap_or_default();
         let (db, table, order, offset, conn) = (db.clone(), table.clone(), t.order.clone(), t.offset, t.conn.clone());
-        t.loading = true; t.edits.clear(); t.editing = None; t.msg = None;
+        t.loading = true; t.edits.clear(); t.editing = None; t.msg = None; t.searched = false;
+        // (0.14.0) the time range, in the database's words, before the filter typed
+        let filter = match self.db_range_filter(tab) { Some(r) if typed.trim().is_empty() => r, Some(r) => format!("{r} AND ({typed})"), None => typed };
         self.db_req(format!("page\u{1}{tab}"), &conn, DbOp::Page { db: db.clone(), table: table.clone(), filter: filter.clone(), order, offset, limit: PAGE });
         self.db_req(format!("count\u{1}{tab}"), &conn, DbOp::Count { db, table, filter });
         cx.notify();
@@ -288,7 +305,8 @@ impl Workspace {
         let Some(t) = self.db.tabs.iter().find(|t| t.id == tab) else { return };
         let Some(ed) = t.editor.clone() else { return };
         let (text, sel) = { let s = ed.read(cx); (s.value().to_string(), s.selected_range()) };
-        let sql = if sel.end > sel.start && sel.end <= text.len() { text[sel.start..sel.end].trim().to_string() } else { safety::statement_at(&text, ed.read(cx).cursor()) };
+        let engine = self.db_conn(&t.conn).map(|c| c.engine).unwrap_or_default();
+        let sql = if sel.end > sel.start && sel.end <= text.len() { text[sel.start..sel.end].trim().to_string() } else { safety::statement_at_for(engine, &text, ed.read(cx).cursor()) };
         if sql.is_empty() { return }
         let conn = t.conn.clone();
         self.db_ask_then_run(tab, &conn, sql, cx);
@@ -296,10 +314,10 @@ impl Workspace {
     /// Run the whole console, statement by statement (stops at the first error); asked first when one of them is risky.
     pub fn db_run_all(&mut self, tab: &str, cx: &mut Context<Self>) {
         let Some(ed) = self.db.tabs.iter().find(|t| t.id == tab).and_then(|t| t.editor.clone()) else { return };
-        let list: Vec<String> = safety::split(&ed.read(cx).value()).into_iter().map(|s| s.text).filter(|s| !s.trim().is_empty()).collect();
-        if list.is_empty() { return }
         let Some(cfg) = self.db_tab_cfg(tab) else { return };
-        let risky: Vec<String> = list.iter().filter(|q| { let st = safety::classify(q); st.no_where || st.kind == Kind::Schema || (cfg.env == Env::Prod && st.kind == Kind::Write) }).map(|q| q.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(90).collect()).collect();
+        let list: Vec<String> = safety::split_for(cfg.engine, &ed.read(cx).value()).into_iter().map(|s| s.text).filter(|s| !s.trim().is_empty()).collect();
+        if list.is_empty() { return }
+        let risky: Vec<String> = list.iter().filter(|q| { let st = safety::classify_for(cfg.engine, q); st.no_where || st.kind == Kind::Schema || (cfg.env == Env::Prod && st.kind == Kind::Write) }).map(|q| q.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(90).collect()).collect();
         self.db.queue.insert(tab.to_string(), list.iter().rev().cloned().collect());
         if risky.is_empty() { self.db_next_in_queue(tab, cx); return }
         self.db.confirm = Some(Confirm { title: format!("Run {} statements", list.len()), body: format!("{} of them change{} a lot or can't be rolled back:\n{}", risky.len(), if risky.len() == 1 { "s" } else { "" }, risky.join("\n")), tab: tab.into(), sql: String::new(), danger: true, act: Act::RunAll });
@@ -313,15 +331,15 @@ impl Workspace {
     }
     fn db_ask_then_run(&mut self, tab: &str, conn: &str, sql: String, cx: &mut Context<Self>) {
         let Some(cfg) = self.db_tab_cfg(tab).or_else(|| self.db_conn(conn)) else { return };
-        let st = safety::classify(&sql);
+        let st = safety::classify_for(cfg.engine, &sql);
         let pending = self.db.tx.get(&cfg.key()).map(|x| x.1).unwrap_or(0);
         let manual = !cfg.auto_commit();
         let q = if st.no_where {
             // how many rows: counted first, then asked (DbUi "touched")
             self.db_req_cfg(format!("touched\u{1}{tab}\u{1}{}", sql.len()), cfg.clone(), DbOp::RowsTouched { sql: sql.clone() });
             Some(Confirm { title: format!("{} without WHERE", st.verb), body: "This changes every row of the table. Counting the rows…".into(), tab: tab.into(), sql: sql.clone(), danger: true, act: Act::Run })
-        } else if st.kind == Kind::Schema && matches!(cfg.engine, Engine::Mariadb | Engine::Mysql) && (manual || cfg.env == Env::Prod) {
-            Some(Confirm { title: format!("{} is saved at once", st.verb), body: format!("MariaDB and MySQL save schema changes immediately: they can't be rolled back{}.", if pending > 0 { format!(", and it also commits your {pending} waiting change{}", if pending == 1 { "" } else { "s" }) } else { String::new() }), tab: tab.into(), sql: sql.clone(), danger: true, act: Act::Run })
+        } else if st.kind == Kind::Schema && cfg.engine.ddl_commits() && (manual || cfg.env == Env::Prod) {
+            Some(Confirm { title: format!("{} is saved at once", st.verb), body: format!("{} saves schema changes immediately: they can't be rolled back{}.", cfg.engine.label(), if pending > 0 { format!(", and it also commits your {pending} waiting change{}", if pending == 1 { "" } else { "s" }) } else { String::new() }), tab: tab.into(), sql: sql.clone(), danger: true, act: Act::Run })
         } else if cfg.env == Env::Prod && matches!(st.kind, Kind::Write | Kind::Schema) {
             Some(Confirm { title: "A production database".into(), body: format!("This {} changes data on {} (prod).{}", st.verb, cfg.name, if manual { " It waits in a transaction until you Commit." } else { "" }), tab: tab.into(), sql: sql.clone(), danger: true, act: Act::Run })
         } else { None };
@@ -433,6 +451,8 @@ impl Workspace {
             self.db.confirm = Some(Confirm { title: "A production database".into(), body: format!("Save {n} edited row{} on {} (prod)?{}", if n == 1 { "" } else { "s" }, cfg.name, if !cfg.auto_commit() { " They wait in a transaction until you Commit." } else { "" }), tab: tab.into(), sql: String::new(), danger: true, act: Act::Submit });
             cx.notify(); return
         } }
+        // (0.14.0) a database without SQL: each edited row is a change of its record
+        if self.db.tabs.iter().find(|t| t.id == tab).and_then(|t| self.db_conn(&t.conn)).is_some_and(|c| !c.engine.sql()) { self.db_submit_records(tab, cx); return }
         let Some(t) = self.db.tabs.iter().find(|t| t.id == tab) else { return };
         let TabKind::Table { db, table } = &t.kind else { return };
         let Some(Ok(rows)) = &t.rows else { return };
@@ -478,13 +498,19 @@ impl Workspace {
             ["page", tab] => { if let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == *tab) { t.loading = false; t.rows = Some(r.and_then(|v| serde_json::from_value::<Rows>(v).map_err(|e| e.to_string())));
                 if t.describe.is_none() { if let TabKind::Table { db, table } = &t.kind { let (c, d, tb) = (t.conn.clone(), db.clone(), table.clone()); self.db_req(format!("desc\u{1}{tab}"), &c, DbOp::Describe { db: d, table: tb }); } } } }
             ["count", tab] => { if let (Some(t), Ok(v)) = (self.db.tabs.iter_mut().find(|t| t.id == *tab), r) { t.total = v.as_u64(); } }
+            // (0.14.0) a similarity search's answer; a record saved or deleted
+            ["search", tab] => { if let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == *tab) { t.loading = false; match r.and_then(|v| serde_json::from_value::<Rows>(v).map_err(|e| e.to_string())) { Ok(rows) => { t.msg = Some((format!("{} similar record{} · {} ms", rows.rows.len(), if rows.rows.len() == 1 { "" } else { "s" }, rows.ms), false)); t.rows = Some(Ok(rows)); } Err(e) => { t.msg = Some((e, true)); t.searched = false; } } } }
+            ["rec", tab] => { match r { Err(e) => self.flash(&format!("Not saved: {e}"), cx),
+                Ok(v) => { let note = v["rows"]["note"].as_str().unwrap_or("").to_string(); if let (Some(o), Some(p)) = (v["tx"]["open"].as_bool(), v["tx"]["pending"].as_u64()) { if let Some(c) = self.db.tabs.iter().find(|t| t.id == *tab).map(|t| t.conn.clone()) { self.db.tx.insert(c, (o, p as u32)); } }
+                    self.flash(if note.is_empty() { "Saved" } else { "Waits for Commit" }, cx); self.db_reload(tab, cx); } } }
             ["desc", tab] => { if let (Some(t), Ok(v)) = (self.db.tabs.iter_mut().find(|t| t.id == *tab), r) { t.describe = serde_json::from_value(v).ok(); } }
             ["run", tab] => {
                 let key = self.db_tab_key(tab);
                 let mut conn = None; let mut failed = false; let mut ddl = false;
+                let eng = self.db.tabs.iter().find(|t| t.id == *tab).and_then(|t| self.db_conn(&t.conn)).map(|c| c.engine).unwrap_or_default();
                 if let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == *tab) {
                     t.loading = false; conn = Some(t.conn.clone());
-                    ddl = r.is_ok() && t.running.take().is_some_and(|s| safety::classify(&s).kind == Kind::Schema);
+                    ddl = r.is_ok() && t.running.take().is_some_and(|s| safety::classify_for(eng, &s).kind == Kind::Schema);
                     match r {
                         Ok(v) => { let rows: Option<Rows> = serde_json::from_value(v["rows"].clone()).ok();
                             if let Some(rw) = &rows { t.msg = Some((if rw.cols.is_empty() { format!("{} row{} changed · {} ms", rw.affected, if rw.affected == 1 { "" } else { "s" }, rw.ms) } else { format!("{}{} row{} · {} ms", rw.rows.len(), if rw.more { "+" } else { "" }, if rw.rows.len() == 1 { "" } else { "s" }, rw.ms) }, false)); }
@@ -528,7 +554,7 @@ impl Workspace {
         if name.ends_with("db_execute") {
             self.db_req(format!("txs\u{1}{}", c.id), &c.id, DbOp::TxState);
             // (0.14.0) Claude changed the schema: the names are read again
-            if input["sql"].as_str().is_some_and(|s| safety::classify(s).kind == Kind::Schema) { self.db_forget_names(&c.id); self.db_refresh(&c.id, cx); }
+            if input["sql"].as_str().is_some_and(|s| safety::classify_for(c.engine, s).kind == Kind::Schema) { self.db_forget_names(&c.id); self.db_refresh(&c.id, cx); }
             return
         }
         let db = input["database"].as_str().map(str::to_string).filter(|s| !s.is_empty()).unwrap_or(c.default_db());
@@ -552,6 +578,7 @@ impl Workspace {
     /// What floats over everything: the questions, a console's connection / database list, a cell's menu.
     pub fn db_overlays(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut v: Vec<AnyElement> = self.db_confirm_card(t, cx).into_iter().collect();
+        v.extend(self.db_rec_card(t, cx));
         let item = |id: String, label: String, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex().items_center().gap(px(8.)).px(px(10.)).min_h(px(30.)).rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover)).when(on, |d| d.text_color(t.clay)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label));
         let pop = |_at: gpui_kit::Point<gpui_kit::Pixels>| div().occlude().w(px(300.)).max_h(px(360.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -577,7 +604,11 @@ impl Workspace {
             v.push(popup_at(gpui_kit::point((at.x - px(12.)).max(px(8.)), at.y + px(14.)), pop(at).w(px(220.))
                 .child(it("dbm-cell", "Copy value").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t1, "cell", r, c, cx))))
                 // (0.11.1) a table's cell set to NULL (as DBeaver, DataGrip and TablePlus have it): an edit waiting for Submit
-                .when(self.db.tabs.iter().any(|x| x.id == tab && matches!(x.kind, TabKind::Table { .. })), |d| { let t5 = tab.clone(); d.child(it("dbm-null", "Set to NULL").on_click(cx.listener(move |w, _, _, cx| { if let Some(t) = w.db.tabs.iter_mut().find(|t| t.id == t5) { t.edits.insert((r, c), None); t.editing = None; } w.db.menu = None; cx.notify(); }))) })
+                // (0.14.0) a record of a database without SQL: its JSON, and Delete (asked first)
+                .when(self.db.tabs.iter().any(|x| x.id == tab && matches!(x.kind, TabKind::Table { .. }) && x.rows.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|r| r.key_col.is_some())), |d| { let (t8, t9) = (tab.clone(), tab.clone());
+                    d.child(it("dbm-json", "Edit as JSON…").on_click(cx.listener(move |w, _, window, cx| w.db_rec_open(&t8, Some(r), window, cx))))
+                     .child(it("dbm-delete", "Delete record…").on_click(cx.listener(move |w, _, _, cx| { w.db.menu = None; w.db.confirm = Some(Confirm { title: "Delete this record?".into(), body: "It is deleted from the database (on a manual-commit connection it waits for Commit).".into(), tab: t9.clone(), sql: String::new(), danger: true, act: Act::DeleteRec(r) }); cx.notify(); }))) })
+                .when(self.db.tabs.iter().any(|x| x.id == tab && matches!(x.kind, TabKind::Table { .. }) && self.db_conn(&x.conn).is_some_and(|c| c.engine.sql())), |d| { let t5 = tab.clone(); d.child(it("dbm-null", "Set to NULL").on_click(cx.listener(move |w, _, _, cx| { if let Some(t) = w.db.tabs.iter_mut().find(|t| t.id == t5) { t.edits.insert((r, c), None); t.editing = None; } w.db.menu = None; cx.notify(); }))) })
                 .child(it("dbm-row", "Copy row").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t2, "row", r, c, cx))))
                 .child(it("dbm-csv", "Copy all rows as CSV").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t3, "csv", r, c, cx))))
                 // (0.9.1) the downloads folder of Settings → Files (or asked where, when it says so)
@@ -664,7 +695,7 @@ impl Workspace {
         let row = |id: String| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().min_h(px(28.)).px(px(8.)).flex().items_center().gap(px(6.)).rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover));
         let mut list = div().flex().flex_col().gap(px(1.));
         if conns.is_empty() {
-            list = list.child(div().p(px(10.)).text_size(px(13.)).text_color(t.mu).child("No databases yet. Add a connection: MariaDB, MySQL, PostgreSQL or Oracle, directly or through SSH. Passwords are kept in the system keychain."));
+            list = list.child(div().p(px(10.)).text_size(px(13.)).text_color(t.mu).child("No databases yet. Add a connection: SQL, Redis, MongoDB, InfluxDB, vector databases or a SQLite file; directly or through SSH. Passwords and keys stay in the system keychain."));
         }
         for (ci, c) in conns.iter().enumerate() {
             let open = self.db.expanded.contains(&c.id);
@@ -695,13 +726,13 @@ impl Workspace {
                     let k = key(&c.id, d); let dopen = self.db.expanded.contains(&k);
                     let (c1, d1, c2, d2) = (c.id.clone(), d.clone(), c.id.clone(), d.clone());
                     list = list.child(row(format!("dbd-{ci}-{di}")).pl(px(22.)).child(icon(if dopen { "chevd" } else { "chev" }, 11., t.fa)).child(icon("database", 13., t.blue)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(d.clone()))
-                        .child(div().id(SharedString::from(format!("dbq-{ci}-{di}"))).relative().child(probe(format!("dbq-{ci}-{di}"))).flex_none().cursor_pointer().px(px(6.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(11.)).text_color(t.mu).hover(|s| s.text_color(t.tx)).child("SQL")
+                        .child(div().id(SharedString::from(format!("dbq-{ci}-{di}"))).relative().child(probe(format!("dbq-{ci}-{di}"))).flex_none().cursor_pointer().px(px(6.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(11.)).text_color(t.mu).hover(|s| s.text_color(t.tx)).child(if c.engine.sql() { "SQL" } else { "Console" })
                             .on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.db_open_console(&c2, &d2, None, window, cx); })))
                         .on_click(cx.listener(move |w, _, _, cx| w.db_toggle_db(&c1, &d1, cx))));
                     if !dopen { continue }
                     for (ti, tb) in self.db.tables.get(&k).cloned().unwrap_or_default().iter().enumerate().filter(|(_, x)| q.is_empty() || x.name.to_lowercase().contains(&q)) {
                         let (c3, d3, n3) = (c.id.clone(), d.clone(), tb.name.clone());
-                        list = list.child(row(format!("dbt-{ci}-{di}-{ti}")).pl(px(44.)).child(icon("table", 12., if tb.kind == "view" { t.clay } else { t.mu })).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(tb.name.clone()))
+                        list = list.child(row(format!("dbt-{ci}-{di}-{ti}")).pl(px(44.)).child(icon("table", 12., if tb.kind == "view" { t.clay } else { t.mu })).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(table_label(&tb.name)))
                             .when_some(tb.rows, |d, n| d.child(div().flex_none().text_size(px(11.)).text_color(t.fa).child(short_n(n))))
                             .on_click(cx.listener(move |w, _, window, cx| w.db_open_table(&c3, &d3, &n3, None, window, cx))));
                     }
@@ -796,9 +827,12 @@ impl Workspace {
                     .on_click(cx.listener(|w, _, window, cx| w.db_new_console(window, cx)))))
                 .into_any_element()
         };
+        // (0.14.0) the bar of the new types and of time (made first: it may make its boxes)
+        let kindbar = self.db_kind_bar(t, &id, window, cx);
         let Some(tab) = self.db.tabs.iter().find(|x| x.id == id) else { return div().into_any_element() };
         let conn = tab.conn.clone();
         let cfg = self.db_tab_cfg(&id);
+        let sqlish = cfg.as_ref().is_none_or(|c| c.engine.sql());
         let skey = cfg.as_ref().map(|c| c.key()).unwrap_or(conn.clone());
         let tx = self.db.tx.get(&skey).copied().unwrap_or_default();
         let b = |idn: String, label: &str| div().id(SharedString::from(idn.clone())).relative().child(probe(idn)).cursor_pointer().h(px(26.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(label.to_string());
@@ -821,7 +855,7 @@ impl Workspace {
                     .on_click(cx.listener(move |w, _, _, cx| { if let Some(t) = w.db.tabs.iter_mut().find(|t| t.id == i) { t.view = v; } cx.notify(); })) };
                 let filter = tab.filter.clone();
                 let toolbar = div().flex_none().flex().flex_wrap().items_center().gap(px(8.)).px(px(10.)).py(px(7.)).border_b_1().border_color(t.bd)
-                    .child(div().flex().p(px(2.)).rounded(px(8.)).bg(t.island2).child(seg("data", "Data")).child(seg("structure", "Structure")).child(seg("ddl", "DDL")))
+                    .child(div().flex().p(px(2.)).rounded(px(8.)).bg(t.island2).child(seg("data", "Data")).child(seg("structure", "Structure")).child(seg("ddl", if sqlish { "DDL" } else { "Details" })))
                     .when(view == "data", |d| d.child(div().flex_1().min_w(px(200.)).when_some(filter, |d, f| d.child(div().on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "enter" { if let Some(t) = w.db.tabs.iter_mut().find(|t| t.id == id1) { t.offset = 0; } w.db_reload(&id1, cx); } })).child(Input::new(&f).small()))))
                         .child(b("db-refresh".into(), "Refresh").on_click(cx.listener(move |w, _, _, cx| w.db_reload(&id2, cx))))
                         .child(div().text_size(px(12.)).text_color(t.fa).child(pager))
@@ -835,9 +869,9 @@ impl Workspace {
                 let body: AnyElement = match view {
                     "structure" => self.db_structure(t, &conn, db, table, cx),
                     "ddl" => div().id("db-ddl").flex_1().min_h_0().overflow_scroll().p(px(14.)).font_family(MONO).text_size(px(12.5)).child(tab.describe.as_ref().map(|d| d.ddl.clone()).unwrap_or_else(|| "Loading…".into())).into_any_element(),
-                    _ => self.db_grid(t, &id, true, window, cx),
+                    _ => self.db_result_view(t, &id, true, window, cx),
                 };
-                div().flex_1().min_h_0().flex().flex_col().children(txbar).child(toolbar).children(editbar).children(msg).child(body).into_any_element()
+                div().flex_1().min_h_0().flex().flex_col().children(txbar).child(toolbar).when(view == "data", |d| d.children(kindbar)).children(editbar).children(msg).child(body).into_any_element()
             }
             TabKind::Console { .. } => {
                 let ed = tab.editor.clone().unwrap();
@@ -881,7 +915,7 @@ impl Workspace {
                     ;
                 let _ = c3;
                 let ide = id.clone();
-                div().flex_1().min_h_0().flex().flex_col().child(target).children(txbar).child(toolbar)
+                div().flex_1().min_h_0().flex().flex_col().child(target).children(txbar).child(toolbar).children(kindbar)
                     .child(div().h(gpui_kit::relative(0.38)).flex_none().border_b_1().border_color(t.bd).font_family(MONO).text_size(px(13.5))
                         .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, window, cx| { let m = &e.keystroke.modifiers;
                             if e.keystroke.key == "enter" && m.platform && m.alt { cx.stop_propagation(); w.db_run_all(&ide, cx); }
@@ -890,7 +924,7 @@ impl Workspace {
                             else if e.keystroke.key == "s" && m.platform && !m.shift { cx.stop_propagation(); let inp = cx.new(|cx| InputState::new(window, cx).placeholder("Name, then Enter")); inp.update(cx, |s, cx| s.focus(window, cx)); w.db.saving = Some((ide.clone(), inp)); cx.notify(); } }))
                         .child(Editor::new(&ed).bordered(false).h_full()))
                     .children(msg)
-                    .child(if self.db.show_history.contains(&id) { self.db_history(t, &id, &conn, cx) } else if loading { div().flex_1().flex().items_center().justify_center().gap(px(8.)).text_color(t.mu).child(spin(14., t.clay)).child("Running…").into_any_element() } else { self.db_grid(t, &id, false, window, cx) })
+                    .child(if self.db.show_history.contains(&id) { self.db_history(t, &id, &conn, cx) } else if loading { div().flex_1().flex().items_center().justify_center().gap(px(8.)).text_color(t.mu).child(spin(14., t.clay)).child("Running…").into_any_element() } else { self.db_result_view(t, &id, false, window, cx) })
                     .into_any_element()
             }
         }
@@ -1005,7 +1039,7 @@ impl Workspace {
                 .when(!c.sql.is_empty(), |d| d.child(div().p(px(8.)).rounded(px(8.)).bg(t.island2).font_family(MONO).text_size(px(12.)).max_h(px(120.)).overflow_hidden().child(c.sql.clone())))
                 .child(div().flex().justify_end().gap(px(8.))
                     .child(div().id("dbq-cancel").relative().child(probe("dbq-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.db.confirm.take() { if c.act == Act::RunAll { w.db.queue.remove(&c.tab); } } cx.notify(); })))
-                    .child(div().id("dbq-run").relative().child(probe("dbq-run")).child(div().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).cursor_pointer().bg(if c.danger { t.red } else { t.clay }).text_color(gpui_kit::white()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(match c.act { Act::Run | Act::RunAll => "Run it", Act::Submit => "Save them", Act::Quit => "Quit and roll back", Act::Disconnect(_) => "Disconnect and roll back", Act::CloseTab(_) => "Close and roll back" }))
+                    .child(div().id("dbq-run").relative().child(probe("dbq-run")).child(div().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).cursor_pointer().bg(if c.danger { t.red } else { t.clay }).text_color(gpui_kit::white()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(match c.act { Act::Run | Act::RunAll => "Run it", Act::Submit => "Save them", Act::DeleteRec(_) => "Delete it", Act::Quit => "Quit and roll back", Act::Disconnect(_) => "Disconnect and roll back", Act::CloseTab(_) => "Close and roll back" }))
                         .on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.db.confirm.take() { match c.act {
                             Act::Run => { let conn = w.db.tabs.iter().find(|t| t.id == c.tab).map(|t| t.conn.clone()).unwrap_or_default(); w.db_exec(&c.tab, &conn, c.sql, cx); }
                             Act::Quit => { w.db.quit_ok = true; cx.quit(); }
@@ -1013,6 +1047,7 @@ impl Workspace {
                             Act::Disconnect(id) => w.db_disconnect(&id, cx),
                             Act::CloseTab(tab) => w.db_close_tab(&tab, false, cx),
                             Act::RunAll => w.db_next_in_queue(&c.tab, cx),
+                            Act::DeleteRec(r) => w.db_rec_delete(&c.tab, r, cx),
                         } } })))))
             .into_any_element())
     }
@@ -1041,16 +1076,27 @@ impl Workspace {
             // (0.9.9) its own way; a new one in a project whose network goes through a machine starts with that machine
             via: match &c { Some(c) => c.via.clone(), None => self.project().and_then(|p| self.net_of(p).1).unwrap_or_default() },
             test: None, testing: false,
+            picking: editing.is_none(), pick_q: inp(String::new(), "Search: PostgreSQL, Redis, vector…", false, window, cx),
+            flavor: c.as_ref().map(|c| if c.flavor.is_empty() { flavor_of(c.engine).to_string() } else { c.flavor.clone() }).unwrap_or_default(),
+            file: inp(c.as_ref().map(|c| c.file.clone()).unwrap_or_default(), "Path of the file, e.g. ~/data/app.db", false, window, cx),
+            embed_url: inp(c.as_ref().and_then(|c| c.embed.as_ref()).map(|e| e.url.clone()).unwrap_or_default(), "Embeddings address (OpenAI-compatible), e.g. http://localhost:11434/v1", false, window, cx),
+            embed_model: inp(c.as_ref().and_then(|c| c.embed.as_ref()).map(|e| e.model.clone()).unwrap_or_default(), "Model, e.g. nomic-embed-text or text-embedding-3-small", false, window, cx),
+            embed_key: inp(String::new(), if editing.is_some() { "Key (empty: keep the saved one)" } else { "Key (empty: none, e.g. Ollama)" }, true, window, cx),
         };
+        let picking = d.picking; let q = d.pick_q.clone();
+        // Enter in the picker's search: the first match
+        self.db.pick_sub = Some(cx.subscribe_in(&q, window, |w: &mut Workspace, st, ev: &gpui_component::input::InputEvent, window, cx| if let gpui_component::input::InputEvent::PressEnter { .. } = ev { let q = st.read(cx).value().to_string(); if let Some(f) = crate::core::db::config::flavors_matching(&q).first() { w.db_pick_type(f.id, window, cx); } }));
         self.db.dlg = Some(d);
         self.open_overlay("dbconn", window, cx);
+        if picking { q.update(cx, |s, cx| s.focus(window, cx)); }
     }
     fn db_dlg_conn(&self, cx: &gpui_kit::App) -> Option<DbConn> {
         let d = self.db.dlg.as_ref()?;
         let v = |e: &Entity<InputState>| e.read(cx).value().trim().to_string();
         let name = v(&d.name);
         let ssh = d.ssh.then(|| crate::core::db::tunnel::Ssh { host: v(&d.ssh_host), user: v(&d.ssh_user), port: v(&d.ssh_port).parse().unwrap_or(0), key: v(&d.ssh_key) });
-        { let here = self.project().is_none_or(|p| !crate::core::remote::is_remote(&p.root)) || d.from_here; Some(DbConn { id: d.editing.clone().unwrap_or_else(|| format!("db{}", crate::core::store::uid())), name: if name.is_empty() { format!("{} · {}", v(&d.host), d.env.label()) } else { name }, engine: d.engine, host: v(&d.host), port: v(&d.port).parse().unwrap_or(0), user: v(&d.user), database: v(&d.database), ssh, env: d.env, auto_commit: d.commit, allow: d.allow, from_here: d.from_here, global: d.global, hidden: d.editing.as_ref().and_then(|id| self.db_conn(id)).map(|c| c.hidden).unwrap_or_default(), session: None, schema: None,
+        { let here = self.project().is_none_or(|p| !crate::core::remote::is_remote(&p.root)) || d.from_here; Some(DbConn { id: d.editing.clone().unwrap_or_else(|| format!("db{}", crate::core::store::uid())), name: if !name.is_empty() { name } else if d.engine.form() == crate::core::db::config::Form::File { std::path::Path::new(&v(&d.file)).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default() } else if v(&d.host).is_empty() { format!("{} · {}", d.engine.label(), d.env.label()) } else { format!("{} · {}", v(&d.host).trim_start_matches("https://").trim_start_matches("http://"), d.env.label()) }, engine: d.engine, host: v(&d.host), port: v(&d.port).parse().unwrap_or(0), user: v(&d.user), database: v(&d.database), ssh, env: d.env, auto_commit: d.commit, allow: d.allow, from_here: d.from_here, global: d.global, hidden: d.editing.as_ref().and_then(|id| self.db_conn(id)).map(|c| c.hidden).unwrap_or_default(), session: None, schema: None, flavor: d.flavor.clone(), file: if d.engine.form() == crate::core::db::config::Form::File { v(&d.file) } else { String::new() },
+            embed: if d.engine.group() == crate::core::db::config::Group::Vector && !v(&d.embed_url).is_empty() { Some(crate::core::db::config::Embed { url: v(&d.embed_url), model: v(&d.embed_model) }) } else { None },
             // (0.10.0) with SSH, `via` is the machine SSH goes through; a connection that opens on another machine never
             // keeps a hidden machine (its choices are not shown there)
             via: if here { d.via.clone() } else { String::new() }, via_name: if here { self.saved.settings.remote_macs.iter().find(|m| m.id == d.via).map(|m| m.name.clone()).unwrap_or_default() } else { String::new() } }) }
@@ -1117,7 +1163,12 @@ impl Workspace {
     }
     fn db_dlg_save(&mut self, cx: &mut Context<Self>) {
         let Some(cfg) = self.db_dlg_conn(cx) else { return };
-        if cfg.host.is_empty() { self.flash("A host is needed", cx); return }
+        match cfg.engine.form() {
+            crate::core::db::config::Form::File if cfg.file.is_empty() => { self.flash("A file is needed", cx); return }
+            crate::core::db::config::Form::Server if cfg.host.is_empty() => { self.flash("A host is needed", cx); return }
+            crate::core::db::config::Form::Address if cfg.host.is_empty() && cfg.engine != Engine::Pinecone => { self.flash("An address is needed", cx); return }
+            _ => {}
+        }
         if !cfg.engine.ready() { self.flash(&format!("{} comes in a next version", cfg.engine.label()), cx); return }
         let pass = self.db.dlg.as_ref().map(|d| d.pass.read(cx).value().to_string()).unwrap_or_default();
         let editing = self.db.dlg.as_ref().and_then(|d| d.editing.clone());
@@ -1136,6 +1187,10 @@ impl Workspace {
         let ssh_pass = self.db.dlg.as_ref().map(|d| d.ssh_pass.read(cx).value().to_string()).unwrap_or_default();
         if cfg.ssh.is_none() { if editing.is_some() { self.db_req("setpw".into(), &cfg.id, DbOp::SetSshPassword { password: String::new() }); } }
         else if !ssh_pass.is_empty() { self.db_req("setpw".into(), &cfg.id, DbOp::SetSshPassword { password: ssh_pass }); }
+        // (0.14.0) a vector database's embedding key, in the Keychain of the machine that connects
+        let ek = self.db.dlg.as_ref().map(|d| d.embed_key.read(cx).value().to_string()).unwrap_or_default();
+        if cfg.embed.is_none() { if editing.is_some() { self.db_req("setpw".into(), &cfg.id, DbOp::SetEmbedKey { key: String::new() }); } }
+        else if !ek.is_empty() { self.db_req("setpw".into(), &cfg.id, DbOp::SetEmbedKey { key: ek }); }
         // settings changed: the next request reconnects with them
         self.db_req("disc".into(), &cfg.id, DbOp::Disconnect);
         self.db.databases.remove(&cfg.id); self.db.expanded.remove(&cfg.id);
@@ -1146,6 +1201,7 @@ impl Workspace {
     fn db_dlg_delete(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.db.dlg.as_ref().and_then(|d| d.editing.clone()) else { return };
         self.db_req("setpw".into(), &id, DbOp::SetPassword { password: String::new() });
+        self.db_req("setpw".into(), &id, DbOp::SetEmbedKey { key: String::new() });
         self.db_req("disc".into(), &id, DbOp::Disconnect);
         self.db_store_edit(false, serde_json::json!({"op": "remove", "id": id}));
         if self.project().is_some_and(|p| db_where(&p.root).is_some()) { self.db_store_edit(true, serde_json::json!({"op": "remove", "id": id})); }
@@ -1153,14 +1209,78 @@ impl Workspace {
         self.db.dlg = None; self.overlay = None; self.persist(); self.flash("Connection removed (and its password)", cx); cx.notify();
     }
 
+    /// (0.14.0) A type picked in the picker: its form shows.
+    pub fn db_pick_type(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(f) = crate::core::db::config::flavor(id) else { return };
+        // the keyboard goes on to the first field (the search box is gone)
+        if let Some(d) = self.db.dlg.as_mut() { d.engine = f.engine; d.flavor = f.id.to_string(); d.picking = false; d.shown_engine = None; let n = d.name.clone(); n.update(cx, |s, cx| s.focus(window, cx)); }
+        cx.notify();
+    }
+    /// (0.14.0) A SQLite file chosen with the system's panel (a connection that opens on this device).
+    fn db_dlg_choose_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose".into()) });
+        cx.spawn_in(window, async move |w, cx| { if let Ok(Ok(Some(p))) = rx.await { if let Some(p) = p.first() { let s = p.to_string_lossy().to_string(); let _ = w.update_in(cx, |w, window, cx| { if let Some(f) = w.db.dlg.as_ref().map(|d| d.file.clone()) { f.update(cx, |x, cx| x.set_value(s, window, cx)); } cx.notify(); }); } } }).detach();
+    }
+    /// (0.14.0) The type picker (DBeaver's and DataGrip's "new connection" list): a search box, the often used on top,
+    /// then every type by group; a tap or Enter (the first match) picks it.
+    fn db_picker_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        use crate::core::db::config::{flavors_matching, Group, FLAVORS};
+        let Some(d) = self.db.dlg.as_ref() else { return div().into_any_element() };
+        let q = d.pick_q.read(cx).value().to_string(); let input = d.pick_q.clone(); let editing = d.editing.is_some();
+        let tile = |f: &'static crate::core::db::config::Flavor, cx: &mut Context<Self>| { let (ini, col) = brand(f.id); let id = f.id;
+            div().id(SharedString::from(format!("dbtype-{id}"))).relative().child(probe(format!("dbtype-{id}"))).cursor_pointer().w(px(180.)).h(px(44.)).px(px(10.)).flex().items_center().gap(px(9.)).rounded(px(9.)).border_1().border_color(t.bd).bg(t.chip).hover(|s| s.bg(t.hover).border_color(t.bd2))
+                .child(div().size(px(26.)).flex_none().rounded(px(7.)).bg(col).flex().items_center().justify_center().text_size(px(11.)).font_weight(FontWeight::BOLD).text_color(gpui_kit::white()).child(ini))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(f.label))
+                    .when(!f.note.is_empty(), |d| d.child(div().text_size(px(11.)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(f.note))))
+                .on_click(cx.listener(move |w, _, window, cx| w.db_pick_type(id, window, cx))) };
+        let head = |s: &str| div().pt(px(10.)).pb(px(4.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(s.to_string());
+        let mut body: Vec<AnyElement> = vec![];
+        if q.trim().is_empty() {
+            body.push(head("POPULAR").into_any_element());
+            body.push(div().flex().flex_wrap().gap(px(8.)).children(FLAVORS.iter().filter(|f| f.top && f.engine.ready()).map(|f| tile(f, cx).into_any_element()).collect::<Vec<_>>()).into_any_element());
+            // (each type once: the popular ones are not repeated in their group)
+            for g in Group::ALL { let list: Vec<AnyElement> = FLAVORS.iter().filter(|f| f.group == g && f.engine.ready() && !f.top).map(|f| tile(f, cx).into_any_element()).collect(); if list.is_empty() { continue }
+                body.push(head(&g.label().to_uppercase()).into_any_element()); body.push(div().flex().flex_wrap().gap(px(8.)).children(list).into_any_element()); }
+        } else {
+            let list = flavors_matching(&q);
+            if list.is_empty() { body.push(div().py(px(20.)).text_color(t.mu).text_size(px(13.)).child(format!("No database type matches “{}”.", q.trim())).into_any_element()); }
+            else { body.push(div().pt(px(8.)).flex().flex_wrap().gap(px(8.)).children(list.into_iter().map(|f| tile(f, cx).into_any_element()).collect::<Vec<_>>()).into_any_element()); }
+        }
+        div().w(fit_w(640.)).max_h(crate::ui::overlays::ov_max(680.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
+            .child(div().h(px(50.)).flex_none().flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("database", 16., t.blue)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(if editing { "Change the type" } else { "Add a database connection" })).child(kbd(t, "esc")))
+            .child(div().flex_none().px(px(18.)).pt(px(12.)).child(Input::new(&input)))
+            .child(div().id("dbpick-body").flex_1().min_h_0().overflow_y_scroll().px(px(18.)).pb(px(16.)).flex().flex_col().children(body))
+            .when(editing, |d| d.child(div().flex_none().flex().justify_end().px(px(16.)).py(px(10.)).border_t_1().border_color(t.bd).child(div().id("dbpick-back").relative().child(probe("dbpick-back")).child(ghost(t).child("Back")).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.picking = false; } cx.notify(); })))))
+            .into_any_element()
+    }
     pub fn db_dialog_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        // another engine chosen: its default port (unless one was typed) and what its Database field means
+        if self.db.dlg.as_ref().is_some_and(|d| d.picking) { return self.db_picker_view(t, cx) }
+        // another engine chosen: its default port (unless one was typed) and what its fields mean
         if let Some(d) = self.db.dlg.as_mut() { if d.shown_engine != Some(d.engine) {
             let old = d.shown_engine.map(|e| e.default_port().to_string());
             let cur = d.port.read(cx).value().to_string();
-            if cur.is_empty() || Some(cur.clone()) == old { let p = d.engine.default_port().to_string(); d.port.update(cx, |s, cx| s.set_value(p, window, cx)); }
-            let hint = match d.engine { Engine::Postgres => "Database (empty: postgres)", Engine::Oracle => "Service name, e.g. ORCLPDB1 (Oracle Free: FREEPDB1)", _ => "Database (empty: choose in the panel)" };
+            let fport = crate::core::db::config::flavor(&d.flavor).filter(|f| f.engine == d.engine).map(|f| f.port).unwrap_or(d.engine.default_port());
+            if cur.is_empty() || Some(cur.clone()) == old || d.editing.is_none() { let p = if fport == 0 { String::new() } else { fport.to_string() }; d.port.update(cx, |s, cx| s.set_value(p, window, cx)); }
+            let hint = match d.engine { Engine::Postgres => "Database (empty: postgres)", Engine::Oracle => "Service name, e.g. ORCLPDB1 (Oracle Free: FREEPDB1)", Engine::Mssql => "Database (empty: master)",
+                Engine::Redis | Engine::Valkey => "Database number (empty: 0)", Engine::Mongodb => "Database (also where the user is defined; empty: admin)",
+                Engine::Influxdb => "Database or bucket (empty: choose in the panel)", Engine::Chroma => "Database (empty: default_database)", Engine::Milvus => "Database (empty: default)", _ => "Database (empty: choose in the panel)" };
             d.database.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+            let host_hint = match d.engine { Engine::Mongodb => "Host, or a mongodb:// / mongodb+srv:// string", Engine::Redis | Engine::Valkey => "Host, or a redis:// / rediss:// address", Engine::Pinecone => "Address (empty: Pinecone's cloud)",
+                e if e.form() == crate::core::db::config::Form::Address => match e { Engine::Influxdb => "Address, e.g. http://localhost:8086 (InfluxDB 3: :8181)", Engine::Qdrant => "Address, e.g. http://localhost:6333", Engine::Chroma => "Address, e.g. http://localhost:8000", Engine::Weaviate => "Address, e.g. http://localhost:8080", _ => "Address, e.g. http://localhost:19530" },
+                _ => "Host" };
+            d.host.update(cx, |s, cx| s.set_placeholder(host_hint, window, cx));
+            let user_hint = match d.engine { Engine::Redis | Engine::Valkey => "User (ACL; empty: default)", Engine::Influxdb => "Organization (InfluxDB 2; empty for 1 and 3)", Engine::Milvus => "User (empty: the key is a token)", Engine::Mssql => "User (SQL login)", _ => "User" };
+            d.user.update(cx, |s, cx| s.set_placeholder(user_hint, window, cx));
+            let pass_hint = match d.engine.form() { crate::core::db::config::Form::Address => if d.editing.is_some() { "API key or token (empty: keep the saved one)" } else { "API key or token (empty: none)" }, _ => if d.editing.is_some() { "Password (empty: keep the saved one)" } else { "Password" } };
+            d.pass.update(cx, |s, cx| s.set_placeholder(pass_hint, window, cx));
+            // a new connection: what the type usually has
+            if d.editing.is_none() {
+                let host = d.host.read(cx).value().to_string();
+                let new_host = match d.engine.form() { crate::core::db::config::Form::Address => if host.is_empty() || host == "127.0.0.1" || host.starts_with("http://localhost:") { if d.engine == Engine::Pinecone { String::new() } else { format!("http://localhost:{fport}") } } else { host.clone() }, _ => if host.is_empty() || host.starts_with("http://localhost:") { "127.0.0.1".into() } else { host.clone() } };
+                if new_host != host { d.host.update(cx, |s, cx| s.set_value(new_host, window, cx)); }
+                let user = d.user.read(cx).value().to_string();
+                if ["", "root", "postgres", "sa"].contains(&user.as_str()) { let u = match d.engine { Engine::Mariadb | Engine::Mysql => "root", Engine::Postgres => "postgres", Engine::Mssql => "sa", _ => "" }; if u != user { d.user.update(cx, |s, cx| s.set_value(u, window, cx)); } }
+            }
             d.shown_engine = Some(d.engine);
         } }
         let Some(d) = self.db.dlg.as_ref() else { return div().into_any_element() };
@@ -1190,6 +1310,10 @@ impl Workspace {
         let ok_sw = |id: &'static str, label: &'static str, on: bool, f: fn(&mut crate::core::db::config::Allow)| div().flex().items_center().gap(px(8.)).child(sw(id, on).on_click(cx.listener(move |w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { f(&mut d.allow); } cx.notify(); }))).child(div().text_size(px(13.)).child(label));
         let test = d.test.clone(); let testing = d.testing; let editing = d.editing.is_some();
         let (name, host, port, user, pass, database) = (d.name.clone(), d.host.clone(), d.port.clone(), d.user.clone(), d.pass.clone(), d.database.clone());
+        let (file, eurl, emodel, ekey) = (d.file.clone(), d.embed_url.clone(), d.embed_model.clone(), d.embed_key.clone());
+        let flavor_id = if d.flavor.is_empty() { flavor_of(d.engine).to_string() } else { d.flavor.clone() };
+        use crate::core::db::config::{Form, Group};
+        let form = d.engine.form(); let group = d.engine.group();
         let (sh, su, sp, sk, spw) = (d.ssh_host.clone(), d.ssh_user.clone(), d.ssh_port.clone(), d.ssh_key.clone(), d.ssh_pass.clone());
         let there = self.project().map(|p| self.machine_name(&p.root)).unwrap_or_default();
         let (engine, env, commit, ssh, global, from_here) = (d.engine, d.env, d.commit, d.ssh, d.global, d.from_here);
@@ -1204,16 +1328,37 @@ impl Workspace {
                         .into_any_element() })))
                 // (0.11.1) where it is kept
                 .child(div().relative().child(probe("dbdlg-kept")).pl(px(140.)).pb(px(6.)).text_size(px(12.)).text_color(t.fa).child(self.db_kept_words(global, from_here)))
-                .child(line("Database", seg!("dbe", [(Engine::Mariadb, "MariaDB", true), (Engine::Mysql, "MySQL", true), (Engine::Postgres, "PostgreSQL", true), (Engine::Oracle, "Oracle", true)], engine, |d: &mut ConnDlg, v| d.engine = v)))
+                // (0.14.0) the type picked (the picker's tile), with Change to pick another
+                .child(line("Type", { let (ini, col) = brand(&flavor_id); let label = crate::core::db::config::flavor(&flavor_id).filter(|f| f.engine == engine).map(|f| f.label).unwrap_or(engine.label());
+                    div().flex().items_center().gap(px(8.)).child(div().size(px(22.)).flex_none().rounded(px(6.)).bg(col).flex().items_center().justify_center().text_size(px(10.5)).font_weight(FontWeight::BOLD).text_color(gpui_kit::white()).child(ini))
+                        .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(label))
+                        .when(label != engine.label(), |d| d.child(div().text_size(px(12.)).text_color(t.fa).child(format!("through {}", engine.label()))))
+                        .child(div().id("dbdlg-type").relative().child(probe("dbdlg-type")).child(ghost(t).h(px(24.)).child("Change")).on_click(cx.listener(|w, _, window, cx| { if let Some(d) = w.db.dlg.as_mut() { d.picking = true; let q = d.pick_q.clone(); q.update(cx, |s, cx| { s.set_value("", window, cx); s.focus(window, cx); }); } cx.notify(); })))
+                        .into_any_element() }))
                 .when(engine == Engine::Oracle, |d| d.child(div().pl(px(140.)).pb(px(4.)).text_size(px(12.)).text_color(t.fa).child(if remote_project && !from_here { format!("Oracle uses Oracle's free Instant Client: the first connection downloads it on {there} (49 MB from oracle.com, checked to be signed by Oracle).") } else if crate::core::db::ora::client_installed() { "Oracle's Instant Client is ready here.".to_string() } else { format!("Oracle uses Oracle's free Instant Client: the first connection downloads it (49 MB from oracle.com, checked to be signed by Oracle) into {}.", crate::core::db::ora::client_dir().display()) })))
                 .child(line("Name", Input::new(&name).small().into_any_element()))
-                .child(line("Host · port", div().flex().gap(px(6.)).child(div().flex_1().min_w_0().child(Input::new(&host).small())).child(div().w(px(80.)).child(Input::new(&port).small())).into_any_element()))
-                .child(line("User", Input::new(&user).small().into_any_element()))
-                .child(line("Password", Input::new(&pass).small().into_any_element()))
-                .child(line("Database", Input::new(&database).small().into_any_element()))
+                // (0.14.0) only that type's fields: a server's host and port, a file, or an address and its key
+                .when(form == Form::Server, |d| d.child(line("Host · port", div().flex().gap(px(6.)).child(div().flex_1().min_w_0().child(Input::new(&host).small())).child(div().w(px(80.)).child(Input::new(&port).small())).into_any_element()))
+                    .child(line("User", Input::new(&user).small().into_any_element()))
+                    .child(line("Password", Input::new(&pass).small().into_any_element()))
+                    .child(line("Database", Input::new(&database).small().into_any_element())))
+                .when(form == Form::File, |d| d.child(line("File", div().flex().gap(px(6.)).child(div().flex_1().min_w_0().child(Input::new(&file).small()))
+                        .when(here_conn, |d| d.child(div().id("dbdlg-file").relative().child(probe("dbdlg-file")).child(ghost(t).child("Choose…")).on_click(cx.listener(|w, _, window, cx| w.db_dlg_choose_file(window, cx)))))
+                        .into_any_element()))
+                    .child(div().pl(px(140.)).pb(px(4.)).text_size(px(12.)).text_color(t.fa).child(if here_conn { "On this device. A new name in an existing folder makes a new database." } else { "A path on the project's machine (it opens there)." })))
+                .when(form == Form::Address, |d| d.child(line("Address", Input::new(&host).small().into_any_element()))
+                    .child(line(if engine == Engine::Influxdb { "Token" } else { "API key" }, Input::new(&pass).small().into_any_element()))
+                    .when(matches!(engine, Engine::Influxdb | Engine::Milvus), |d| d.child(line(if engine == Engine::Influxdb { "Organization" } else { "User" }, Input::new(&user).small().into_any_element())))
+                    .when(matches!(engine, Engine::Influxdb | Engine::Chroma | Engine::Milvus), |d| d.child(line("Database", Input::new(&database).small().into_any_element()))))
+                // (0.14.0) a vector database: how a text becomes a vector for a similarity search (the model that filled it)
+                .when(group == Group::Vector, |d| d.child(div().mt(px(8.)).mb(px(2.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("TEXT SEARCH (EMBEDDING)"))
+                    .child(line("Address", Input::new(&eurl).small().into_any_element()))
+                    .child(line("Model", Input::new(&emodel).small().into_any_element()))
+                    .child(line("Key", Input::new(&ekey).small().into_any_element()))
+                    .child(div().pl(px(140.)).pb(px(4.)).text_size(px(12.)).text_color(t.fa).child("The model that made the vectors. Empty: the database's own, if it has one.")))
                 // (0.9.9) how it connects: directly, through SSH, or through a Tern machine (the database as that machine reaches it)
                 // (0.11.3) one dropdown: Directly, Through SSH, and each of your machines (a list that grows)
-                .child(line("Connect", connect_dd))
+                .when(form != Form::File, |d| d.child(line("Connect", connect_dd)))
                 .when(!ssh && self.db.dlg.as_ref().is_some_and(|d| !d.via.is_empty()), |d| d.child(div().pl(px(140.)).text_size(px(12.)).text_color(t.fa).child("Host and port as that machine reaches it.")))
                 // (0.10.0) SSH itself through one of your machines (a jump host): for a server only that machine reaches
                 .when_some(ssh_dd, |d, x| d.child(line("SSH goes", x)))
@@ -1221,7 +1366,7 @@ impl Workspace {
                     .child(div().pl(px(140.)).text_size(px(12.)).text_color(t.fa).child(format!("Host and port as the SSH server sees it (often 127.0.0.1 : {}).", engine.default_port()))))
                 .child(line("Environment", seg!("dbenv", [(Env::Local, "local", true), (Env::Dev, "dev", true), (Env::Staging, "staging", true), (Env::Prod, "prod", true)], env, |d: &mut ConnDlg, v| d.env = v)))
                 .child(line("Commit", seg!("dbcm", [(None, "By environment", true), (Some(true), "Auto", true), (Some(false), "Manual", true)], commit, |d: &mut ConnDlg, v| d.commit = v)))
-                .child(div().pl(px(140.)).pb(px(4.)).text_size(px(12.)).text_color(t.fa).child(format!("Now: {} commit{}", if commit.unwrap_or(env.auto_commit()) { "auto" } else { "manual" }, if matches!(env, Env::Staging | Env::Prod) { " · Claude's changes always wait for your Commit here" } else { "" })))
+                .child(div().pl(px(140.)).pb(px(4.)).text_size(px(12.)).text_color(t.fa).child(format!("Now: {} commit{}{}", if commit.unwrap_or(env.auto_commit()) { "auto" } else { "manual" }, if matches!(env, Env::Staging | Env::Prod) { " · Claude's changes always wait for your Commit here" } else { "" }, if engine.transactional() { "" } else { " · no transactions here: a change waiting for Commit waits in Tern and runs at Commit" })))
                 .child(div().mt(px(8.)).mb(px(4.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("WHAT CLAUDE MAY DO HERE"))
                 .child(div().flex().flex_wrap().gap(px(16.)).py(px(4.))
                     .child(ok_sw("dba-schema", "See the schema", allow.schema, |a| a.schema = !a.schema))
@@ -1250,6 +1395,38 @@ impl Workspace {
                 .child(div().id("dbdlg-test").relative().child(probe("dbdlg-test")).child(ghost(t).child("Test")).on_click(cx.listener(|w, _, _, cx| w.db_dlg_test(cx))))
                 .child(div().id("dbdlg-save").relative().child(probe("dbdlg-save")).child(primary(t).child("Save")).on_click(cx.listener(|w, _, _, cx| w.db_dlg_save(cx)))))
             .into_any_element()
+    }
+}
+
+/// (0.14.0) A table's name as shown (Redis' "*" is all keys).
+pub fn table_label(name: &str) -> String { if name == "*" { "All keys".into() } else { name.to_string() } }
+/// (0.14.0) What a table's filter box takes, in its database's words.
+pub fn filter_hint(e: Engine) -> &'static str {
+    match e {
+        Engine::Redis | Engine::Valkey => "Keys: a pattern, e.g. user:* (or a part of the name)",
+        Engine::Mongodb => "Filter, e.g. {status: 'paid', total: {$gt: 10}}",
+        Engine::Influxdb => "Condition, e.g. host = 'a' (the time range is above)",
+        Engine::Qdrant => "Filter (Qdrant JSON), e.g. {\"must\": [{\"key\": \"city\", \"match\": {\"value\": \"Paris\"}}]}",
+        Engine::Chroma => "Where (JSON), e.g. {\"city\": \"Paris\"}",
+        Engine::Weaviate => "Where (JSON), e.g. {\"path\": [\"city\"], \"operator\": \"Equal\", \"valueText\": \"Paris\"}",
+        Engine::Milvus => "Filter expression, e.g. city == \"Paris\" and year > 2020",
+        Engine::Pinecone => "Metadata filter (JSON), e.g. {\"city\": {\"$eq\": \"Paris\"}}",
+        _ => "Filter: a WHERE condition, e.g. status = 'paid'",
+    }
+}
+/// (0.14.0) The picker's id of an engine itself (a connection saved before 0.14.0 has no flavor).
+pub fn flavor_of(e: Engine) -> &'static str { crate::core::db::config::FLAVORS.iter().find(|f| f.engine == e && (f.label == e.label() || f.id == "mssql")).map(|f| f.id).unwrap_or("postgres") }
+/// (0.14.0) A type's mark in the picker and the list: its initials on its own colour (no vendor artwork in the app).
+pub fn brand(id: &str) -> (&'static str, gpui_kit::Hsla) {
+    let c = |h: f32, s: f32, l: f32| gpui_kit::hsla(h / 360., s, l, 1.);
+    match id {
+        "postgres" => ("Pg", c(210., 0.55, 0.42)), "mysql" => ("My", c(28., 0.85, 0.48)), "mariadb" => ("Ma", c(25., 0.45, 0.35)), "oracle" => ("Or", c(2., 0.75, 0.48)),
+        "mssql" => ("SQ", c(355., 0.7, 0.45)), "sqlite" => ("SL", c(205., 0.6, 0.48)), "duckdb" => ("Du", c(48., 0.9, 0.45)), "redis" => ("Re", c(4., 0.75, 0.5)),
+        "valkey" => ("Va", c(222., 0.55, 0.5)), "mongodb" => ("Mo", c(130., 0.5, 0.38)), "influxdb" => ("In", c(265., 0.55, 0.5)), "qdrant" => ("Qd", c(340., 0.7, 0.5)),
+        "chroma" => ("Ch", c(35., 0.85, 0.5)), "weaviate" => ("We", c(150., 0.55, 0.4)), "milvus" => ("Mi", c(195., 0.7, 0.42)), "pinecone" => ("Pi", c(160., 0.35, 0.3)),
+        "supabase" => ("Su", c(153., 0.6, 0.38)), "neon" => ("Ne", c(160., 0.75, 0.38)), "cockroachdb" => ("Co", c(250., 0.55, 0.5)), "yugabytedb" => ("Yb", c(18., 0.8, 0.5)),
+        "tidb" => ("Ti", c(0., 0.7, 0.45)), "planetscale" => ("PS", c(0., 0., 0.25)), "turso" => ("Tu", c(170., 0.6, 0.4)), "timescaledb" => ("Ts", c(45., 0.8, 0.45)),
+        "questdb" => ("Qu", c(330., 0.6, 0.45)), "pgvector" => ("pv", c(210., 0.45, 0.45)), _ => ("DB", c(0., 0., 0.45)),
     }
 }
 

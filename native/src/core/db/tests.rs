@@ -271,3 +271,82 @@ fn db_through_ssh_with_a_password() {
     });
     let _ = std::fs::remove_file(&kh);
 }
+
+/// (0.14.0) The databases that speak a protocol Tern has (PostgreSQL: CockroachDB, YugabyteDB, TimescaleDB, QuestDB,
+/// pgvector…; MySQL: TiDB…), checked live through Tern's own drivers. TERN_WIRE_TEST holds one per line:
+/// `name|engine|host|port|user|password|database`. Each: connect, list, make a table with a time column, write, page,
+/// describe, a read (and a refused write), a change rolled back in a transaction, explain, the chart's time column.
+#[test]
+#[ignore]
+fn wire_compatible_databases_work_through_terns_drivers() {
+    let Ok(spec) = std::env::var("TERN_WIRE_TEST") else { return };
+    let mut report = vec![]; let mut failed = vec![];
+    for line in spec.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let p: Vec<&str> = line.split('|').collect();
+        let (name, engine, host, port, user, pass, db) = (p[0], p[1], p[2], p[3], p[4], p[5], p[6]);
+        let cfg: DbConn = serde_json::from_value(serde_json::json!({"id": format!("wire-{name}"), "name": name, "engine": engine, "host": host, "port": port.parse::<u16>().unwrap(), "user": user, "database": db, "env": "local"})).unwrap();
+        let r: Result<Vec<String>, String> = rt().block_on(async {
+            let mut steps = vec![];
+            let o = service::connect(cfg.clone(), pass.to_string()).await?;
+            let mut d = o.db.lock().await;
+            let dbs = d.databases().await?; steps.push(format!("databases {}", dbs.len()));
+            let schema = if engine == "postgres" { "public".to_string() } else { db.to_string() };
+            let ts = if name.to_lowercase().contains("quest") { "TIMESTAMP" } else if engine == "postgres" { "timestamp" } else { "datetime" };
+            let _ = d.run("DROP TABLE IF EXISTS tern_wire", 10, 0).await;
+            let lname = name.to_lowercase();
+            let id_col = if lname.contains("quest") || lname.contains("timescale") { "id INT" } else { "id INT PRIMARY KEY" };
+            let note = if lname.contains("quest") { "VARCHAR" } else { "VARCHAR(40)" };
+            d.run(&format!("CREATE TABLE tern_wire ({id_col}, at {ts}, v DOUBLE PRECISION, note {note})").replace("DOUBLE PRECISION", if engine == "postgres" { "DOUBLE PRECISION" } else { "DOUBLE" }), 10, 0).await.map_err(|e| format!("create: {e}"))?;
+            if name.to_lowercase().contains("timescale") { d.run("SELECT create_hypertable('tern_wire', 'at', migrate_data => true)", 10, 0).await.map_err(|e| format!("hypertable: {e}"))?; }
+            for i in 1..=3 { d.run(&format!("INSERT INTO tern_wire (id, at, v, note) VALUES ({i}, '2026-12-1{i} 10:00:00', {i}.5, 'n{i}')"), 10, 0).await.map_err(|e| format!("insert: {e}"))?; }
+            steps.push("create + insert".into());
+            let t = d.tables(&schema).await.map_err(|e| format!("tables: {e}"))?;
+            let me = t.iter().find(|x| x.name == "tern_wire").ok_or("tern_wire not listed")?; steps.push(format!("tables (kind {}{})", me.kind, if me.comment.is_empty() { String::new() } else { format!(", {}", me.comment) }));
+            let desc = d.describe(&schema, "tern_wire").await.map_err(|e| format!("describe: {e}"))?; steps.push(format!("describe {} cols", desc.columns.len()));
+            let page = d.page(&schema, "tern_wire", "v > 1", Some(("id", true)), 0, 2).await.map_err(|e| format!("page: {e}"))?;
+            if page.rows.len() != 2 || !page.more { return Err(format!("page: {:?}", page.rows)) } steps.push("page".into());
+            let n = d.count(&schema, "tern_wire", "").await.map_err(|e| format!("count: {e}"))?; if n != 3 { return Err(format!("count {n}")) }
+            let r = d.read("SELECT at, v FROM tern_wire ORDER BY at", 10, 30).await.map_err(|e| format!("read: {e}"))?;
+            if super::chart::chart(&r).is_none() { return Err(format!("no chart from {:?}", r.cols)) } steps.push("read + chart".into());
+            if d.read("DELETE FROM tern_wire", 10, 30).await.is_ok() { return Err("a write passed as a read".into()) }
+            match d.begin().await { Ok(()) => { d.run("UPDATE tern_wire SET v = 0 WHERE id = 1", 10, 0).await.map_err(|e| format!("update: {e}"))?; d.end(false).await.map_err(|e| format!("rollback: {e}"))?;
+                let v = d.run("SELECT v FROM tern_wire WHERE id = 1", 10, 0).await?; if v.rows[0][0].as_deref() == Some("0") { return Err("the rollback kept the change".into()) } steps.push("transaction rolled back".into()); }
+                Err(e) => steps.push(format!("no transactions ({e})")) }
+            match d.explain("SELECT * FROM tern_wire WHERE id = 2").await { Ok(x) => steps.push(format!("explain {} chars", x.len())), Err(e) => steps.push(format!("explain failed: {e}")) }
+            let _ = d.run("DROP TABLE tern_wire", 10, 0).await;
+            drop(d); service::disconnect(&cfg.key()).await;
+            Ok(steps)
+        });
+        match r { Ok(s) => report.push(format!("{name}: ok — {}", s.join(", "))), Err(e) => { report.push(format!("{name}: FAILED — {e}")); failed.push(name.to_string()); } }
+    }
+    eprintln!("{}", report.join("\n"));
+    assert!(failed.is_empty(), "{report:#?}");
+}
+
+/// (0.14.0) A database without transactions (InfluxDB here, a fake server): a change that must wait for Commit (staging,
+/// manual commit) waits in Tern; nothing reaches the database until Commit; Roll back drops it.
+#[test]
+fn changes_without_transactions_wait_in_tern_for_commit() {
+    use super::web::fake::Fake;
+    let f = rt().block_on(Fake::start());
+    f.add("GET", "/ping", None, 200, "application/json", vec![("x-influxdb-version", "3.8.0"), ("x-influxdb-build", "Core")], r#"{"version":"3.8.0"}"#);
+    f.on("POST", "/api/v3/write_lp", 204, "");
+    let cfg: DbConn = serde_json::from_value(serde_json::json!({"id": "t-held", "name": "metrics", "engine": "influxdb", "host": f.addr, "database": "m", "env": "staging"})).unwrap();
+    rt().block_on(async {
+        let o = service::connect(cfg.clone(), "tok".into()).await.unwrap();
+        assert!(!o.transactional);
+        let r = service::run_held(&o, "cpu,host=a usage=0.5", true).await.unwrap();
+        assert!(r.note.contains("Waits for Commit"), "{r:?}");
+        assert_eq!(*o.tx.lock().unwrap(), (true, 1));
+        assert!(f.last("POST", "/api/v3/write_lp").is_none(), "nothing written before Commit");
+        service::commit(&o, true).await.unwrap();
+        assert!(f.last("POST", "/api/v3/write_lp").is_some_and(|r| r.body.contains("usage=0.5")), "written at Commit");
+        assert_eq!(*o.tx.lock().unwrap(), (false, 0));
+        service::run_held(&o, "cpu,host=b usage=1", true).await.unwrap();
+        let n = f.requests().len();
+        service::commit(&o, false).await.unwrap();
+        assert_eq!(f.requests().len(), n, "Roll back sends nothing");
+        assert!(o.held.lock().unwrap().is_empty());
+        service::disconnect(&cfg.key()).await;
+    });
+}

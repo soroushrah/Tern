@@ -6,7 +6,7 @@ use super::driver::{Col, Column, Describe, ForeignKey, Index, Rows, TableInfo};
 use std::sync::Arc;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
-pub struct Pg { pub client: Client, pub cancel: tokio_postgres::CancelToken, in_tx: bool }
+pub struct Pg { pub client: Client, pub cancel: tokio_postgres::CancelToken, in_tx: bool, /** (0.14.0) TimescaleDB installed (asked once) */ ts: Option<bool>, /** (0.14.0) QuestDB (its own paging, no transactions) */ pub quest: bool }
 
 /// psql's sslmode=prefer: encrypted when the server offers it, its certificate not checked (as psql does by default).
 #[derive(Debug)]
@@ -56,7 +56,9 @@ impl Pg {
         let (client, conn) = c.connect(tls()).await.map_err(err)?;
         tokio::spawn(async move { let _ = conn.await; });
         let cancel = client.cancel_token();
-        let mut p = Pg { client, cancel, in_tx: false };
+        let mut p = Pg { client, cancel, in_tx: false, ts: None, quest: false };
+        // (0.14.0) QuestDB speaks the protocol but pages with LIMIT lo, hi (no OFFSET)
+        p.quest = p.client.simple_query("SELECT version()").await.ok().is_some_and(|m| m.iter().any(|x| matches!(x, SimpleQueryMessage::Row(r) if r.get(0).is_some_and(|v| v.to_lowercase().contains("questdb")))));
         if let Some(s) = schema.filter(|s| !s.is_empty()) { p.client.simple_query(&format!("SET search_path TO {}, public", q(s))).await.map_err(err)?; }
         Ok(p)
     }
@@ -74,7 +76,7 @@ impl Pg {
     }
     /// The schemas of this database ("public" first): the level under a connection in the tree.
     pub async fn databases(&mut self) -> Result<Vec<String>, String> {
-        Ok(self.rows_of("SELECT nspname FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema','pg_toast') AND nspname NOT LIKE 'pg_temp_%' AND nspname NOT LIKE 'pg_toast_temp_%' ORDER BY nspname <> 'public', nspname").await?.into_iter().filter_map(|r| r[0].clone()).collect())
+        Ok(self.rows_of("SELECT nspname FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema','pg_toast') AND nspname NOT LIKE 'pg_temp_%' AND nspname NOT LIKE 'pg_toast_temp_%' AND nspname NOT LIKE '\\_timescaledb\\_%' AND nspname NOT LIKE 'timescaledb\\_%' ORDER BY nspname <> 'public', nspname").await?.into_iter().filter_map(|r| r[0].clone()).collect())
     }
     /// (0.14.0) The schema's functions and procedures (for completion).
     pub async fn routines(&mut self, schema: &str) -> Result<Vec<(String, String)>, String> {
@@ -82,15 +84,30 @@ impl Pg {
         Ok(r.into_iter().map(|x| (x[0].clone().unwrap_or_default(), x[1].clone().unwrap_or_default())).collect())
     }
     pub async fn tables(&mut self, schema: &str) -> Result<Vec<TableInfo>, String> {
-        let r = self.rows_of(&format!("SELECT c.relname, c.relkind::text, c.reltuples::bigint::text, coalesce(obj_description(c.oid), '') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND c.relkind IN ('r','p','v','m','f') ORDER BY c.relname", lit(schema))).await?;
-        Ok(r.into_iter().map(|x| TableInfo { name: x[0].clone().unwrap_or_default(), kind: if matches!(x[1].as_deref(), Some("v") | Some("m")) { "view".into() } else { "table".into() }, rows: x[2].as_deref().and_then(|n| n.parse::<i64>().ok()).filter(|n| *n >= 0).map(|n| n as u64), comment: x[3].clone().unwrap_or_default() }).collect())
+        let q = |comments: bool| format!("SELECT c.relname, c.relkind::text, c.reltuples::bigint::text, {} FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND c.relkind IN ('r','p','v','m','f') ORDER BY c.relname", if comments { "coalesce(obj_description(c.oid, 'pg_class'), '')" } else { "''" }, lit(schema));
+        // (0.14.0) QuestDB and others without obj_description: the tables without their comments
+        let r = match self.rows_of(&q(true)).await { Ok(r) => r, Err(e) if e.contains("obj_description") => self.rows_of(&q(false)).await?, Err(e) => return Err(e) };
+        let mut out: Vec<TableInfo> = r.into_iter().map(|x| TableInfo { name: x[0].clone().unwrap_or_default(), kind: if matches!(x[1].as_deref(), Some("v") | Some("m")) { "view".into() } else { "table".into() }, rows: x[2].as_deref().and_then(|n| n.parse::<i64>().ok()).filter(|n| *n >= 0).map(|n| n as u64), comment: x[3].clone().unwrap_or_default() }).collect();
+        // (0.14.0) TimescaleDB: its hypertables say so, with their chunks (a database without the extension: nothing asked)
+        if self.timescale().await { if let Ok(h) = self.rows_of(&format!("SELECT hypertable_name, num_chunks::text FROM timescaledb_information.hypertables WHERE hypertable_schema = {}", lit(schema))).await {
+            for row in h { if let Some(t) = out.iter_mut().find(|t| Some(&t.name) == row[0].as_ref()) { t.kind = "hypertable".into(); let n = row[1].clone().unwrap_or_default(); t.comment = if t.comment.is_empty() { format!("{n} chunks") } else { format!("{n} chunks — {}", t.comment) }; } }
+        } }
+        Ok(out)
+    }
+    /// (0.14.0) The TimescaleDB extension is installed in this database (asked once per session).
+    async fn timescale(&mut self) -> bool {
+        if let Some(b) = self.ts { return b }
+        let b = self.rows_of("SELECT 1 FROM pg_extension WHERE extname = 'timescaledb'").await.map(|r| !r.is_empty()).unwrap_or(false);
+        self.ts = Some(b); b
     }
     pub async fn describe(&mut self, schema: &str, table: &str) -> Result<Describe, String> {
         let (s, t) = (lit(schema), lit(table));
-        let cols = self.rows_of(&format!("SELECT c.column_name::text, CASE WHEN c.data_type IN ('USER-DEFINED','ARRAY') THEN c.udt_name::text ELSE c.data_type::text END || coalesce('(' || c.character_maximum_length || ')', CASE WHEN c.data_type = 'numeric' AND c.numeric_precision IS NOT NULL THEN '(' || c.numeric_precision || ',' || c.numeric_scale || ')' ELSE '' END), c.is_nullable::text, c.column_default::text, coalesce(col_description(format('%I.%I', c.table_schema, c.table_name)::regclass, c.ordinal_position), '') FROM information_schema.columns c WHERE c.table_schema = {s} AND c.table_name = {t} ORDER BY c.ordinal_position")).await?;
-        let keys = self.rows_of(&format!("SELECT kcu.column_name::text, tc.constraint_type::text FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name AND kcu.table_schema = tc.table_schema AND kcu.table_name = tc.table_name WHERE tc.table_schema = {s} AND tc.table_name = {t} AND tc.constraint_type IN ('PRIMARY KEY','UNIQUE')")).await?;
-        let idx = self.rows_of(&format!("SELECT i.relname, a.attname, ix.indisunique::text FROM pg_index ix JOIN pg_class tb ON tb.oid = ix.indrelid JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_namespace n ON n.oid = tb.relnamespace JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY k(attnum, ord) ON true JOIN pg_attribute a ON a.attrelid = tb.oid AND a.attnum = k.attnum WHERE n.nspname = {s} AND tb.relname = {t} ORDER BY i.relname, k.ord")).await?;
-        let fk = self.rows_of(&format!("SELECT con.conname, a.attname, rt.relname, ra.attname FROM pg_constraint con JOIN pg_class tb ON tb.oid = con.conrelid JOIN pg_namespace n ON n.oid = tb.relnamespace JOIN pg_class rt ON rt.oid = con.confrelid JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY k(a1, a2, ord) ON true JOIN pg_attribute a ON a.attrelid = tb.oid AND a.attnum = k.a1 JOIN pg_attribute ra ON ra.attrelid = rt.oid AND ra.attnum = k.a2 WHERE con.contype = 'f' AND n.nspname = {s} AND tb.relname = {t} ORDER BY con.conname, k.ord")).await?;
+        let cols = self.rows_of(&format!("SELECT c.column_name::text, CASE WHEN c.data_type IN ('USER-DEFINED','ARRAY') THEN c.udt_name::text ELSE c.data_type::text END || coalesce('(' || c.character_maximum_length || ')', CASE WHEN c.data_type = 'numeric' AND c.numeric_precision IS NOT NULL THEN '(' || c.numeric_precision || ',' || c.numeric_scale || ')' ELSE '' END), c.is_nullable::text, c.column_default::text, coalesce(col_description(format('%I.%I', c.table_schema, c.table_name)::regclass, c.ordinal_position), '') FROM information_schema.columns c WHERE c.table_schema = {s} AND c.table_name = {t} ORDER BY c.ordinal_position")).await;
+        // (0.14.0) QuestDB's catalog is smaller: name, type, nullable, default
+        let cols = match cols { Ok(c) => c, Err(_) => self.rows_of(&format!("SELECT column_name, data_type, is_nullable, column_default, '' FROM information_schema.columns WHERE table_schema = {s} AND table_name = {t} ORDER BY ordinal_position")).await? };
+        let keys = self.rows_of(&format!("SELECT kcu.column_name::text, tc.constraint_type::text FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name AND kcu.table_schema = tc.table_schema AND kcu.table_name = tc.table_name WHERE tc.table_schema = {s} AND tc.table_name = {t} AND tc.constraint_type IN ('PRIMARY KEY','UNIQUE')")).await.unwrap_or_default();
+        let idx = self.rows_of(&format!("SELECT i.relname, a.attname, ix.indisunique::text FROM pg_index ix JOIN pg_class tb ON tb.oid = ix.indrelid JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_namespace n ON n.oid = tb.relnamespace JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY k(attnum, ord) ON true JOIN pg_attribute a ON a.attrelid = tb.oid AND a.attnum = k.attnum WHERE n.nspname = {s} AND tb.relname = {t} ORDER BY i.relname, k.ord")).await.unwrap_or_default();
+        let fk = self.rows_of(&format!("SELECT con.conname, a.attname, rt.relname, ra.attname FROM pg_constraint con JOIN pg_class tb ON tb.oid = con.conrelid JOIN pg_namespace n ON n.oid = tb.relnamespace JOIN pg_class rt ON rt.oid = con.confrelid JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY k(a1, a2, ord) ON true JOIN pg_attribute a ON a.attrelid = tb.oid AND a.attnum = k.a1 JOIN pg_attribute ra ON ra.attrelid = rt.oid AND ra.attnum = k.a2 WHERE con.contype = 'f' AND n.nspname = {s} AND tb.relname = {t} ORDER BY con.conname, k.ord")).await.unwrap_or_default();
         let key_of = |c: &str| keys.iter().filter(|k| k[0].as_deref() == Some(c)).map(|k| if k[1].as_deref() == Some("PRIMARY KEY") { "PRI" } else { "UNI" }).min_by_key(|k| if *k == "PRI" { 0 } else { 1 }).unwrap_or("").to_string();
         let columns: Vec<Column> = cols.iter().map(|c| { let name = c[0].clone().unwrap_or_default(); let default = c[3].clone();
             Column { key: key_of(&name), ty: type_name(c[1].as_deref().unwrap_or("")), nullable: c[2].as_deref() == Some("YES"), extra: if default.as_deref().is_some_and(|d| d.starts_with("nextval(")) { "serial".into() } else { String::new() }, default, comment: c[4].clone().unwrap_or_default(), name } }).collect();
@@ -99,7 +116,7 @@ impl Pg {
         let mut fks: Vec<ForeignKey> = vec![];
         for r in fk { let (n, c, rt, rc) = (r[0].clone().unwrap_or_default(), r[1].clone().unwrap_or_default(), r[2].clone().unwrap_or_default(), r[3].clone().unwrap_or_default()); match fks.iter_mut().find(|f| f.name == n) { Some(f) => { f.columns.push(c); f.ref_columns.push(rc); } None => fks.push(ForeignKey { name: n, columns: vec![c], table: rt, ref_columns: vec![rc] }) } }
         // PostgreSQL has no SHOW CREATE TABLE: the definition is put together from the catalog
-        let ddl = match self.rows_of(&format!("SELECT pg_get_viewdef(format('%I.%I', {s}, {t})::regclass, true) WHERE EXISTS (SELECT 1 FROM pg_views WHERE schemaname = {s} AND viewname = {t})")).await?.first().and_then(|r| r[0].clone()) {
+        let ddl = match self.rows_of(&format!("SELECT pg_get_viewdef(format('%I.%I', {s}, {t})::regclass, true) WHERE EXISTS (SELECT 1 FROM pg_views WHERE schemaname = {s} AND viewname = {t})")).await.ok().and_then(|r| r.first().cloned()).and_then(|r| r[0].clone()) {
             Some(v) => format!("CREATE VIEW {}.{} AS\n{v}", q(schema), q(table)),
             None => {
                 let cons = self.rows_of(&format!("SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = format('%I.%I', {s}, {t})::regclass ORDER BY contype <> 'p', conname")).await.unwrap_or_default();
@@ -111,6 +128,11 @@ impl Pg {
                 d
             }
         };
+        // (0.14.0) a TimescaleDB hypertable: its chunks (newest first) after the definition
+        let mut ddl = ddl;
+        if self.timescale().await { if let Ok(ch) = self.rows_of(&format!("SELECT chunk_schema || '.' || chunk_name, coalesce(range_start::text, range_start_integer::text, ''), coalesce(range_end::text, range_end_integer::text, ''), is_compressed::text FROM timescaledb_information.chunks WHERE hypertable_schema = {} AND hypertable_name = {} ORDER BY range_start DESC NULLS LAST LIMIT 200", lit(schema), lit(table))).await {
+            if !ch.is_empty() { ddl.push_str(&format!("\n\n-- TimescaleDB hypertable: {} chunk{} (newest first)\n", ch.len(), if ch.len() == 1 { "" } else { "s" })); for c in ch { ddl.push_str(&format!("-- {}  {} … {}{}\n", c[0].as_deref().unwrap_or(""), c[1].as_deref().unwrap_or(""), c[2].as_deref().unwrap_or(""), if c[3].as_deref() == Some("true") { "  (compressed)" } else { "" })); } }
+        } }
         Ok(Describe { columns, indexes, fks, ddl })
     }
     /// One statement (or a script): the rows of its last result as text, at most `limit` (a plain SELECT gets a LIMIT).
@@ -136,7 +158,7 @@ impl Pg {
         }
         if !cols.is_empty() { affected = 0; }
         self.track(&st);
-        Ok(Rows { cols, rows, affected, more, ms: t0.elapsed().as_millis() as u64, last_id: None })
+        Ok(Rows { cols, rows, affected, more, ms: t0.elapsed().as_millis() as u64, last_id: None , ..Default::default() })
     }
     /// What the user's own transaction statements do to the savepoint guard.
     fn track(&mut self, st: &super::safety::Statement) {
@@ -157,7 +179,7 @@ impl Pg {
         let mut sql = format!("SELECT * FROM {}.{}", q(schema), q(table));
         if !filter.trim().is_empty() { sql.push_str(&format!(" WHERE {filter}")); }
         if let Some((c, desc)) = order { sql.push_str(&format!(" ORDER BY {} {}", q(c), if desc { "DESC" } else { "ASC" })); }
-        sql.push_str(&format!(" LIMIT {} OFFSET {offset}", limit + 1));
+        if self.quest { sql.push_str(&format!(" LIMIT {offset}, {}", offset + limit as u64 + 1)); } else { sql.push_str(&format!(" LIMIT {} OFFSET {offset}", limit + 1)); }
         let mut r = self.run(&sql, limit, 30).await?;
         if r.rows.len() > limit { r.rows.truncate(limit); r.more = true; }
         Ok(r)
@@ -179,6 +201,11 @@ impl Pg {
         r
     }
     pub async fn explain(&mut self, sql: &str) -> Result<String, String> {
-        Ok(self.rows_of(&format!("EXPLAIN (FORMAT JSON) {}", sql.trim().trim_end_matches(';'))).await?.into_iter().filter_map(|r| r[0].clone()).collect::<Vec<_>>().join("\n"))
+        let q = sql.trim().trim_end_matches(';');
+        // (0.14.0) CockroachDB, QuestDB and others have no JSON plan: their own EXPLAIN text
+        match self.rows_of(&format!("EXPLAIN (FORMAT JSON) {q}")).await {
+            Ok(r) => Ok(r.into_iter().filter_map(|r| r[0].clone()).collect::<Vec<_>>().join("\n")),
+            Err(_) => Ok(self.rows_of(&format!("EXPLAIN {q}")).await?.into_iter().map(|r| r.into_iter().flatten().collect::<Vec<_>>().join("  ")).collect::<Vec<_>>().join("\n")),
+        }
     }
 }

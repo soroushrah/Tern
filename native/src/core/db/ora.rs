@@ -157,12 +157,12 @@ impl Ora {
                     let cols: Vec<Col> = rs.column_info().iter().map(|i| Col { name: i.name().to_string(), ty: i.oracle_type().to_string().to_lowercase() }).collect();
                     let mut rows = vec![]; let mut more = false;
                     for row in rs { let row = row.map_err(err)?; if rows.len() >= limit { more = true; break } rows.push(row.sql_values().iter().map(val).collect()); }
-                    Ok(Rows { cols, rows, affected: 0, more, ms: t0.elapsed().as_millis() as u64, last_id: None })
+                    Ok(Rows { cols, rows, affected: 0, more, ms: t0.elapsed().as_millis() as u64, last_id: None, ..Default::default() })
                 } else {
                     st.execute(&[]).map_err(err)?;
                     // auto commit: each change is saved at once (unless it waits for Commit)
                     if commit_after { c.commit().map_err(err)?; }
-                    Ok(Rows { cols: vec![], rows: vec![], affected: st.row_count().unwrap_or(0), more: false, ms: t0.elapsed().as_millis() as u64, last_id: None })
+                    Ok(Rows { cols: vec![], rows: vec![], affected: st.row_count().unwrap_or(0), more: false, ms: t0.elapsed().as_millis() as u64, last_id: None, ..Default::default() })
                 }
             })();
             if timeout_s > 0 { let _ = c.set_call_timeout(None); }

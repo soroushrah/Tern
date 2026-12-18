@@ -426,6 +426,8 @@ impl Workspace {
                     .child(act!("fm-download", "Download Here", "", move |w, _, _, cx| w.download_here(q1.clone(), cx)))
                     .child(act!("fm-downloadto", "Download to…", "", move |w, _, _, cx| w.download_to(q2.clone(), cx)));
             }
+            // (0.14.0) a SQLite file opens as a database (TablePlus, DataGrip: a .db dropped or opened)
+            if one && !on_root && crate::ui::dbkinds::is_db_file(&f4) { let f9 = f4.clone(); col = col.child(act!("fm-opendb", "Open in Databases", "", move |w, _, window, cx| { w.files.menu = None; w.db_open_file(&f9, window, cx); })); }
             col = col.when(!remote, |c| c.child(act!("fm-reveal", "Reveal in Finder", "", move |w, _, _, cx| { let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&f4).status(); w.files.menu = None; cx.notify(); })))
                 .child(act!("fm-term", "Open Terminal Here", "", move |w, _, _, cx| { w.files.menu = None; w.open_term_at(&d5, cx); }))
                 .child(act!("fm-find", "Find in This Folder…", "", move |w, _, window, cx| { w.files.menu = None; w.open_overlay("text", window, cx); if let Some(o) = w.overlay.as_mut() { o.scope = Some(d6.clone()); } }))

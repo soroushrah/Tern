@@ -1,6 +1,7 @@
 //! What a SQL statement does, before it runs: read, write, schema change, transaction control, or several statements
 //! hidden in one. Tern uses it for its safety rules (permissions per connection, approvals, the no-WHERE guard, the
 //! MariaDB/MySQL implicit commit warning) for you and for Claude alike. Comments and quoted text are ignored.
+use super::config::Engine;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -107,8 +108,96 @@ pub fn read_only_ok(sql: &str) -> Result<Statement, String> {
     }
 }
 
+/// (0.14.0) The statements of a console's text in this database's language: SQL split on `;`; Redis commands and
+/// Tern's vector commands one per line; MongoDB's shell split on `;` (and on lines that start a new `db.` statement);
+/// InfluxDB's line protocol is one statement (its points), else as SQL.
+pub fn split_for(e: Engine, text: &str) -> Vec<Statement> {
+    match e {
+        Engine::Redis | Engine::Valkey | Engine::Qdrant | Engine::Chroma | Engine::Weaviate | Engine::Milvus | Engine::Pinecone =>
+            text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//")).map(|l| classify_for(e, l)).collect(),
+        Engine::Mongodb => {
+            let mut out: Vec<String> = vec![];
+            for st in split(text) { let mut cur = String::new(); for l in st.text.lines() { let t = l.trim_start(); if (t.starts_with("db.") || t.starts_with("show ") || t.starts_with("use ")) && !cur.trim().is_empty() && depth(&cur) == 0 { out.push(std::mem::take(&mut cur)); } cur.push_str(l); cur.push('\n'); } if !cur.trim().is_empty() { out.push(cur); } }
+            out.into_iter().map(|s| classify_for(e, s.trim())).collect()
+        }
+        Engine::Influxdb if super::influx::classify(text).verb == "WRITE" => vec![classify_for(e, text.trim())],
+        // InfluxDB's first lines that say how to read the rest (-- db: name, -- sql, -- influxql) go with every statement
+        Engine::Influxdb => {
+            let lead: Vec<&str> = text.lines().take_while(|l| { let t = l.trim().to_lowercase(); t.starts_with("-- db:") || t == "-- sql" || t == "-- influxql" }).collect();
+            let head = if lead.is_empty() { String::new() } else { format!("{}\n", lead.join("\n")) };
+            split(text).into_iter().map(|s| classify_for(e, &format!("{head}{}", s.text))).collect()
+        }
+        _ => split(text).into_iter().map(|s| if e.sql() { s } else { classify_for(e, &s.text) }).collect(),
+    }
+}
+/// Brackets still open in a piece of shell text (quotes respected).
+fn depth(s: &str) -> i32 { let mut d = 0; let mut q: Option<char> = None; for c in s.chars() { match q { Some(x) => if c == x { q = None }, None => match c { '\'' | '"' => q = Some(c), '(' | '{' | '[' => d += 1, ')' | '}' | ']' => d -= 1, _ => {} } } } d }
+/// (0.14.0) What a statement does, in this database's language.
+pub fn classify_for(e: Engine, text: &str) -> Statement {
+    match e {
+        Engine::Redis | Engine::Valkey => super::kv::classify(text),
+        Engine::Mongodb => super::mongo::classify(text),
+        Engine::Influxdb => super::influx::classify(text),
+        Engine::Qdrant | Engine::Chroma | Engine::Weaviate | Engine::Milvus | Engine::Pinecone => super::vector::classify(text),
+        _ => classify(text),
+    }
+}
+/// (0.14.0) Claude's reads in any language: one statement, a read.
+pub fn read_only_for(e: Engine, text: &str) -> Result<Statement, String> {
+    if e.sql() { return read_only_ok(text) }
+    let s = split_for(e, text);
+    match s.as_slice() {
+        [] => Err("Nothing to run".into()),
+        [one] if one.kind == Kind::Read => Ok(one.clone()),
+        [one] => Err(format!("Not a read ({}): it needs permission to change data", one.verb)),
+        _ => Err("One statement at a time".into()),
+    }
+}
+/// (0.14.0) The statement under the cursor in this database's language (a line for Redis and vector commands).
+pub fn statement_at_for(e: Engine, text: &str, offset: usize) -> String {
+    if e.sql() { return statement_at(text, offset) }
+    let offset = offset.min(text.len());
+    let offset = (0..=offset).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
+    match e {
+        Engine::Redis | Engine::Valkey | Engine::Qdrant | Engine::Chroma | Engine::Weaviate | Engine::Milvus | Engine::Pinecone => {
+            let s = text[..offset].rfind('\n').map(|i| i + 1).unwrap_or(0); let e2 = text[offset..].find('\n').map(|i| offset + i).unwrap_or(text.len());
+            let line = text[s..e2].trim();
+            // the cursor on an empty line: the line above
+            if line.is_empty() { return text[..s].lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string() }
+            line.to_string()
+        }
+        _ => {
+            // the statement (of split_for) whose text holds the cursor's line
+            let line_start = text[..offset].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let cur_line = text[line_start..].lines().next().unwrap_or("").trim().to_string();
+            let all = split_for(e, text);
+            if all.len() <= 1 { return all.into_iter().next().map(|s| s.text).unwrap_or_default() }
+            let before = &text[..offset];
+            let n_before = split_for(e, before).len().max(1);
+            let pick = if cur_line.is_empty() { n_before - 1 } else { (n_before - 1).min(all.len() - 1) };
+            all.get(pick).map(|s| s.text.clone()).unwrap_or_default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_language_splits_and_classifies_its_own_way() {
+        use super::Engine;
+        let r = split_for(Engine::Redis, "GET a\n\nSET b 1\n# a comment\nFLUSHDB");
+        assert_eq!(r.iter().map(|s| s.kind).collect::<Vec<_>>(), vec![Kind::Read, Kind::Write, Kind::Schema]);
+        let m = split_for(Engine::Mongodb, "db.a.find({x: 1})\ndb.a.insertOne({\n  y: 2\n})");
+        assert_eq!(m.iter().map(|s| s.kind).collect::<Vec<_>>(), vec![Kind::Read, Kind::Write], "a new db. line starts a statement");
+        let i = split_for(Engine::Influxdb, "-- db: metrics\n-- influxql\nSELECT * FROM cpu; SELECT * FROM mem");
+        assert_eq!(i.len(), 2); assert!(i.iter().all(|s| s.text.starts_with("-- db: metrics\n-- influxql\n")), "{i:?}");
+        assert_eq!(split_for(Engine::Influxdb, "cpu,host=a v=1\ncpu,host=b v=2").len(), 1, "points are one write");
+        assert!(read_only_for(Engine::Redis, "SET a 1").is_err() && read_only_for(Engine::Redis, "GET a").is_ok());
+        assert_eq!(statement_at_for(Engine::Redis, "GET a\nHGETALL h\n", 8), "HGETALL h");
+        assert_eq!(statement_at_for(Engine::Qdrant, "collections\n\n", 13), "collections", "an empty line: the one above");
+        assert!(read_only_for(Engine::Qdrant, "search docs {\"text\": \"x\"}").is_ok() && read_only_for(Engine::Qdrant, "drop docs").is_err());
+    }
+
     use super::*;
     #[test]
     fn statements_are_split_and_classified() {

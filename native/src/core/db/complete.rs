@@ -439,6 +439,93 @@ pub fn complete(text: &str, cursor: usize, d: Dialect, default_schema: &str, cat
     (ctx, out, needs)
 }
 
+/// (0.14.0) Completion for the consoles that do not speak SQL: Redis commands and key prefixes (RedisInsight's
+/// Workbench), MongoDB's `db.` collections, their methods, a collection's fields and the query operators (Studio 3T's
+/// IntelliShell), Tern's vector commands and the collections. (where the replaced text starts, the items, what to load)
+pub fn complete_kind(e: super::config::Engine, text: &str, cursor: usize, db: &str, cat: &dyn Catalog) -> (usize, Vec<Item>, Vec<Need>) {
+    use super::config::Engine::*;
+    let cursor = (0..=cursor.min(text.len())).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
+    let line_start = text[..cursor].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let before = &text[line_start..cursor];
+    let plen: usize = before.chars().rev().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | ':' | '-' | '.' ) && *c != '.').map(char::len_utf8).sum();
+    let mut start = cursor - plen; let mut prefix = text[start..cursor].to_string();
+    let mut items: Vec<(u8, Item)> = vec![]; let mut needs = vec![];
+    let lower = !prefix.is_empty() && prefix.chars().all(|c| !c.is_uppercase());
+    let mut add = |items: &mut Vec<(u8, Item)>, g: u8, label: &str, kind: ItemKind, detail: &str, insert: String, prefix: &str| { if let Some(sc) = score(label, prefix) { items.push((sc * 10 + g, Item { label: label.into(), kind, detail: detail.into(), insert })); } };
+    match e {
+        Redis | Valkey => {
+            let words: Vec<&str> = before.split_whitespace().collect();
+            let typing_first = words.is_empty() || (words.len() == 1 && !before.ends_with(' '));
+            if typing_first { for (c, syn) in REDIS { add(&mut items, 0, c, ItemKind::Keyword, syn, if lower { c.to_lowercase() } else { c.to_string() }, &prefix); } }
+            else {
+                // a key: the groups the tree knows ("user:*" offers "user:")
+                let pl: usize = before.chars().rev().take_while(|c| !c.is_whitespace()).map(char::len_utf8).sum();
+                start = cursor - pl; prefix = text[start..cursor].to_string();
+                match cat.tables(db) { Some(list) => for t in list { if t.name == "*" { continue } let p = t.name.trim_end_matches('*').to_string(); add(&mut items, 0, &p, ItemKind::Table, &format!("keys · {}", t.rows.map(|n| n.to_string()).unwrap_or_default()), p.clone(), &prefix); }, None => needs.push(Need::Tables(db.to_string())) }
+            }
+        }
+        Mongodb => {
+            let st_start = text[..cursor].rfind(';').map(|i| i + 1).unwrap_or(0);
+            let stmt = &text[st_start..cursor];
+            let dotted = before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
+            if dotted.ends_with("db.") && !dotted.ends_with(".db.") {
+                match cat.tables(db) { Some(list) => for t in list { add(&mut items, 0, &t.name, ItemKind::Table, &t.kind, t.name.clone(), &prefix); }, None => needs.push(Need::Tables(db.to_string())) }
+                for m in ["getCollection", "getCollectionNames", "createCollection", "runCommand", "stats"] { add(&mut items, 2, m, ItemKind::Function, "db", format!("{m}("), &prefix); }
+            } else if let Some(coll) = mongo_coll(dotted) {
+                if dotted.ends_with('.') && dotted.trim_end_matches('.').ends_with(&coll) {
+                    for (m, syn) in MONGO_METHODS { add(&mut items, 0, m, ItemKind::Function, syn, format!("{m}("), &prefix); }
+                } else { let _ = coll; }
+            }
+            // inside an object: the collection's fields, or an operator after $
+            if items.is_empty() && stmt.contains('{') {
+                if let Some(coll) = mongo_coll(stmt) {
+                    let pl: usize = before.chars().rev().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.')).map(char::len_utf8).sum();
+                    start = cursor - pl; prefix = text[start..cursor].to_string();
+                    if prefix.starts_with('$') { for (o, d) in MONGO_OPS { add(&mut items, 0, o, ItemKind::Keyword, d, o.to_string(), &prefix); } }
+                    else { match cat.columns(db, &coll) { Some(c) => for col in c.columns { add(&mut items, 0, &col.name, ItemKind::Column, &col.ty, if col.name.contains(['.', '-', ' ']) { format!("'{}'", col.name) } else { col.name.clone() }, &prefix); }, None => needs.push(Need::Columns(db.to_string(), coll.clone())) } }
+                }
+            }
+            if items.is_empty() && !prefix.is_empty() && before.trim_start() == prefix { for k in ["db.", "show collections", "show dbs", "use "] { add(&mut items, 0, k, ItemKind::Keyword, "", k.to_string(), &prefix); } }
+        }
+        Qdrant | Chroma | Weaviate | Milvus | Pinecone => {
+            let words: Vec<&str> = before.split_whitespace().collect();
+            let n = if before.ends_with(' ') { words.len() } else { words.len().saturating_sub(1) };
+            if n == 0 { for (c, syn) in VECTOR_CMDS { add(&mut items, 0, c, ItemKind::Keyword, syn, c.to_string(), &prefix); } }
+            else if n == 1 && !matches!(words[0], "collections" | "GET" | "POST" | "PUT" | "PATCH" | "DELETE") { match cat.tables(db) { Some(list) => for t in list { add(&mut items, 0, &t.name, ItemKind::Table, "collection", t.name.clone(), &prefix); }, None => needs.push(Need::Tables(db.to_string())) } }
+        }
+        _ => {}
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.label.len().cmp(&b.1.label.len())).then(a.1.label.cmp(&b.1.label)));
+    let mut out: Vec<Item> = vec![]; for (_, i) in items { if !out.iter().any(|o| o.label == i.label) { out.push(i); } if out.len() >= 200 { break } }
+    needs.dedup();
+    (start, out, needs)
+}
+/// The collection a MongoDB statement is about: `db.name.…`, `db.getCollection('name')`, `db['name']`.
+fn mongo_coll(s: &str) -> Option<String> {
+    let i = s.rfind("db.")?; let rest = &s[i + 3..];
+    if let Some(r) = rest.strip_prefix("getCollection(") { let r = r.trim_start_matches(['\'', '"']); return Some(r.chars().take_while(|c| *c != '\'' && *c != '"' && *c != ')').collect()) }
+    let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect();
+    (!name.is_empty() && !["getCollection", "getCollectionNames", "createCollection", "runCommand", "stats"].contains(&name.as_str()) && rest[name.len()..].starts_with('.')).then_some(name)
+}
+const REDIS: &[(&str, &str)] = &[("GET", "GET key"), ("SET", "SET key value [EX s]"), ("DEL", "DEL key …"), ("EXISTS", "EXISTS key"), ("EXPIRE", "EXPIRE key seconds"), ("TTL", "TTL key"), ("PERSIST", "PERSIST key"),
+    ("TYPE", "TYPE key"), ("KEYS", "KEYS pattern"), ("SCAN", "SCAN cursor MATCH p COUNT n"), ("RENAME", "RENAME key newkey"), ("INCR", "INCR key"), ("INCRBY", "INCRBY key n"), ("DECR", "DECR key"), ("APPEND", "APPEND key value"),
+    ("MGET", "MGET key …"), ("MSET", "MSET key value …"), ("STRLEN", "STRLEN key"), ("HGET", "HGET key field"), ("HSET", "HSET key field value …"), ("HGETALL", "HGETALL key"), ("HDEL", "HDEL key field …"), ("HKEYS", "HKEYS key"),
+    ("HLEN", "HLEN key"), ("HINCRBY", "HINCRBY key field n"), ("LPUSH", "LPUSH key value …"), ("RPUSH", "RPUSH key value …"), ("LPOP", "LPOP key"), ("RPOP", "RPOP key"), ("LRANGE", "LRANGE key start stop"), ("LLEN", "LLEN key"),
+    ("SADD", "SADD key member …"), ("SREM", "SREM key member …"), ("SMEMBERS", "SMEMBERS key"), ("SISMEMBER", "SISMEMBER key member"), ("SCARD", "SCARD key"), ("ZADD", "ZADD key score member …"), ("ZRANGE", "ZRANGE key start stop [WITHSCORES]"),
+    ("ZREM", "ZREM key member …"), ("ZSCORE", "ZSCORE key member"), ("ZCARD", "ZCARD key"), ("XADD", "XADD key * field value …"), ("XRANGE", "XRANGE key - +"), ("XLEN", "XLEN key"), ("PUBLISH", "PUBLISH channel message"),
+    ("INFO", "INFO [section]"), ("DBSIZE", "DBSIZE"), ("PING", "PING"), ("MEMORY USAGE", "MEMORY USAGE key"), ("OBJECT ENCODING", "OBJECT ENCODING key"), ("JSON.GET", "JSON.GET key [path]"), ("JSON.SET", "JSON.SET key path json"),
+    ("FT.SEARCH", "FT.SEARCH index query"), ("FLUSHDB", "FLUSHDB (every key!)"), ("CONFIG GET", "CONFIG GET parameter")];
+const MONGO_METHODS: &[(&str, &str)] = &[("find", "find(filter, projection)"), ("findOne", "findOne(filter)"), ("countDocuments", "countDocuments(filter)"), ("aggregate", "aggregate([stages])"), ("distinct", "distinct(field, filter)"),
+    ("insertOne", "insertOne(doc)"), ("insertMany", "insertMany([docs])"), ("updateOne", "updateOne(filter, update)"), ("updateMany", "updateMany(filter, update)"), ("replaceOne", "replaceOne(filter, doc)"),
+    ("deleteOne", "deleteOne(filter)"), ("deleteMany", "deleteMany(filter)"), ("createIndex", "createIndex(keys, options)"), ("getIndexes", "getIndexes()"), ("dropIndex", "dropIndex(name)"), ("estimatedDocumentCount", "estimatedDocumentCount()"),
+    ("findOneAndUpdate", "findOneAndUpdate(filter, update)"), ("drop", "drop()"), ("stats", "stats()")];
+const MONGO_OPS: &[(&str, &str)] = &[("$eq", "equals"), ("$ne", "not equal"), ("$gt", "greater than"), ("$gte", "at least"), ("$lt", "less than"), ("$lte", "at most"), ("$in", "one of"), ("$nin", "none of"), ("$exists", "has the field"),
+    ("$regex", "matches"), ("$and", "all of"), ("$or", "any of"), ("$not", "not"), ("$elemMatch", "an element matches"), ("$set", "update: set"), ("$unset", "update: remove"), ("$inc", "update: add"), ("$push", "update: append"),
+    ("$pull", "update: remove from array"), ("$match", "stage"), ("$group", "stage"), ("$sort", "stage"), ("$project", "stage"), ("$limit", "stage"), ("$skip", "stage"), ("$lookup", "stage"), ("$unwind", "stage"), ("$count", "stage"), ("$sum", "accumulator"), ("$avg", "accumulator")];
+const VECTOR_CMDS: &[(&str, &str)] = &[("search", "search <collection> {\"text\"|\"vector\"|\"id\", \"filter\", \"limit\"}"), ("get", "get <collection> {\"ids\"} or {\"filter\", \"limit\"}"), ("count", "count <collection> [filter]"),
+    ("collections", "collections"), ("info", "info <collection>"), ("upsert", "upsert <collection> {\"id\", \"vector\", \"metadata\"}"), ("delete", "delete <collection> {\"ids\"} or {\"filter\"}"), ("create", "create <collection> {\"dims\", \"metric\"}"),
+    ("drop", "drop <collection>"), ("GET", "GET /path (the database's API)"), ("POST", "POST /path {json}")];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,5 +669,25 @@ mod tests {
         assert_eq!(needs, vec![Need::Columns("shop".into(), "users".into())]);
         let c = shop(); let (_, items, needs) = complete(t, 9, Dialect::My, "shop", &c);
         assert!(needs.is_empty() && items.len() == 3);
+    }
+
+    #[test]
+    fn redis_mongo_and_vector_consoles_complete_their_own_words() {
+        use crate::core::db::config::Engine;
+        let mut c = shop();
+        c.tables.insert("db0".into(), vec![TableInfo { name: "*".into(), kind: "keys".into(), rows: Some(10), ..Default::default() }, TableInfo { name: "user:*".into(), kind: "keys".into(), rows: Some(4), ..Default::default() }, TableInfo { name: "session:*".into(), kind: "keys".into(), rows: Some(6), ..Default::default() }]);
+        let l = |e: Engine, t: &str, db: &str, c: &Cat| complete_kind(e, t, t.len(), db, c).1.into_iter().map(|i| i.insert).collect::<Vec<_>>();
+        assert!(l(Engine::Redis, "hge", "db0", &c).contains(&"hgetall".to_string()), "commands, in the case typed");
+        assert!(l(Engine::Redis, "HGE", "db0", &c).contains(&"HGETALL".to_string()));
+        assert_eq!(l(Engine::Redis, "GET us", "db0", &c), vec!["user:"], "a key's group");
+        assert_eq!(l(Engine::Mongodb, "db.or", "shop", &c).first().map(String::as_str), Some("orders"), "a collection after db.");
+        assert!(l(Engine::Mongodb, "db.orders.fi", "shop", &c).contains(&"find(".to_string()), "its methods");
+        assert_eq!(l(Engine::Mongodb, "db.orders.find({tot", "shop", &c), vec!["total"], "its fields inside the filter");
+        assert!(l(Engine::Mongodb, "db.orders.find({total: {$g", "shop", &c).contains(&"$gt".to_string()), "operators after $");
+        let (_, _, needs) = complete_kind(Engine::Mongodb, "db.lines.find({x", 16, "shop", &c);
+        assert_eq!(needs, vec![Need::Columns("shop".into(), "lines".into())], "a collection's fields are read once");
+        assert!(l(Engine::Qdrant, "sea", "default", &c).contains(&"search".to_string()));
+        c.tables.insert("default".into(), vec![TableInfo { name: "docs".into(), kind: "collection".into(), ..Default::default() }]);
+        assert_eq!(l(Engine::Qdrant, "search d", "default", &c), vec!["docs"], "a collection after the command");
     }
 }

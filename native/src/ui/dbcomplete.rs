@@ -18,7 +18,8 @@ fn k2(conn: &str, db: &str) -> String { format!("{conn}\u{1}{db}") }
 fn k3(conn: &str, db: &str, table: &str) -> String { format!("{conn}\u{1}{db}\u{1}{table}") }
 
 pub fn dialect(e: Engine) -> Dialect {
-    match e { Engine::Postgres => Dialect::Pg, Engine::Oracle => Dialect::Ora, _ => Dialect::My }
+    // (0.14.0) InfluxDB 3's SQL is DataFusion's (PostgreSQL-like); InfluxQL reads the same names
+    match e { Engine::Postgres | Engine::Influxdb => Dialect::Pg, Engine::Oracle => Dialect::Ora, Engine::Mssql => Dialect::Mssql, Engine::Sqlite => Dialect::Sqlite, Engine::Duckdb => Dialect::Duck, _ => Dialect::My }
 }
 
 /// What the Database view knows of one connection, as completion asks for it.
@@ -66,7 +67,7 @@ impl CompletionProvider for SqlCompletion {
     }
     fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
         // a letter, a digit, _ or a dot (DBeaver's and DataGrip's auto activation), and the quotes that open a name
-        new_text.chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '"' || c == '`' || c == '[')
+        new_text.chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '"' || c == '`' || c == '[' || c == '$' || c == ':')
     }
 }
 
@@ -85,7 +86,9 @@ impl Workspace {
         let cfg = self.db_conn(&t.conn)?;
         let schema = if db.is_empty() { cfg.default_db() } else { db.clone() };
         let conn = t.conn.clone();
-        let (ctx, items, needs) = complete::complete(text, offset, dialect(cfg.engine), &schema, &WsCat { st: &self.db, conn: &conn });
+        let cat = WsCat { st: &self.db, conn: &conn };
+        // (0.14.0) SQL (and InfluxDB), or the console's own language
+        let (start, items, needs) = if cfg.engine.sql() || cfg.engine == Engine::Influxdb { let (ctx, i, n) = complete::complete(text, offset, dialect(cfg.engine), &schema, &cat); (ctx.start, i, n) } else { complete::complete_kind(cfg.engine, text, offset, &schema, &cat) };
         let mut pending = false;
         for n in needs {
             let key = match &n { Need::Schemas => format!("acdbs\u{1}{conn}"), Need::Tables(s) => format!("actables\u{1}{conn}\u{1}{s}"), Need::Columns(s, t) => format!("accols\u{1}{conn}\u{1}{s}\u{1}{t}"), Need::Routines(s) => format!("acrout\u{1}{conn}\u{1}{s}") };
@@ -100,7 +103,7 @@ impl Workspace {
             crate::core::db::ops::request(key, root, c, op);
         }
         let _ = cx;
-        Some((ctx.start, items, pending))
+        Some((start, items, pending))
     }
 
     /// An answer to a completion load ("acdbs", "actables", "accols", "acrout").

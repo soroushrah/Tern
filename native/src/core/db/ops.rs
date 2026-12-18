@@ -15,6 +15,10 @@ pub enum DbOp {
     Describe { db: String, table: String },
     /// (0.14.0) the database's own functions and procedures (completion)
     Routines { db: String },
+    /// (0.14.0) a record changed in the grid (types without SQL); in manual commit it waits for Commit
+    Change { db: String, table: String, change: super::driver::Change },
+    /// (0.14.0) a similarity search (vector databases)
+    Search { db: String, table: String, search: super::driver::Search },
     Page { db: String, table: String, filter: String, order: Option<(String, bool)>, offset: u64, limit: usize },
     Count { db: String, table: String, filter: String },
     /// a statement you run (console, table edits); manual commit keeps it in a transaction
@@ -33,6 +37,8 @@ pub enum DbOp {
     Cancel,
     Disconnect,
     SetPassword { password: String },
+    /// (0.14.0) a vector database's embedding key ("<id>#embed" in the Keychain of the machine that connects)
+    SetEmbedKey { key: String },
 }
 
 fn tx_of(o: &service::Open) -> Value { let (open, pending) = *o.tx.lock().unwrap(); json!({"open": open, "pending": pending}) }
@@ -40,6 +46,7 @@ fn tx_of(o: &service::Open) -> Value { let (open, pending) = *o.tx.lock().unwrap
 /// Run a request here.
 pub async fn exec(cfg: DbConn, op: DbOp) -> Result<Value, String> {
     if let DbOp::SetPassword { password } = &op { super::keychain::set(&cfg.id, password)?; return Ok(json!(true)) }
+    if let DbOp::SetEmbedKey { key } = &op { if key.is_empty() { super::keychain::remove(&format!("{}#embed", cfg.id)); } else { super::keychain::set(&format!("{}#embed", cfg.id), key)?; } return Ok(json!(true)) }
     if let DbOp::SetSshPassword { password } = &op { super::keychain::set(&format!("{}#ssh", cfg.id), password)?; return Ok(json!(true)) }
     if let DbOp::Disconnect = op { service::disconnect(&cfg.key()).await; service::disconnect(&format!("{}#read", cfg.key())).await; return Ok(json!(true)) }
     // Claude's reads use a session of their own: they never touch a transaction of yours (in MariaDB a read-only
@@ -54,6 +61,8 @@ pub async fn exec(cfg: DbConn, op: DbOp) -> Result<Value, String> {
         DbOp::Tables { db } => json!(o.db.lock().await.tables(&db).await?),
         DbOp::Describe { db, table } => json!(o.db.lock().await.describe(&db, &table).await?),
         DbOp::Routines { db } => json!(o.db.lock().await.routines(&db).await?),
+        DbOp::Change { db, table, change } => { let r = service::change(&o, &db, &table, &change, !o.cfg.auto_commit()).await?; json!({"rows": r, "tx": tx_of(&o)}) }
+        DbOp::Search { db, table, search } => json!(o.db.lock().await.search(&db, &table, &search).await?),
         DbOp::Page { db, table, filter, order, offset, limit } => json!(o.db.lock().await.page(&db, &table, &filter, order.as_ref().map(|(c, d)| (c.as_str(), *d)), offset, limit).await?),
         DbOp::Count { db, table, filter } => json!(o.db.lock().await.count(&db, &table, &filter).await?),
         DbOp::Run { sql, limit } => { let r = service::run(&o, "", &sql, limit).await?; json!({"rows": r, "tx": tx_of(&o)}) }
@@ -64,7 +73,7 @@ pub async fn exec(cfg: DbConn, op: DbOp) -> Result<Value, String> {
         DbOp::RowsTouched { sql } => json!(o.db.lock().await.rows_touched(&sql).await),
         DbOp::Commit { keep } => { service::commit(&o, keep).await?; json!({"tx": tx_of(&o)}) }
         DbOp::Cancel => { service::cancel(&o).await?; json!(true) }
-        DbOp::Disconnect | DbOp::SetPassword { .. } | DbOp::SetSshPassword { .. } => unreachable!(),
+        DbOp::Disconnect | DbOp::SetPassword { .. } | DbOp::SetSshPassword { .. } | DbOp::SetEmbedKey { .. } => unreachable!(),
     })
 }
 

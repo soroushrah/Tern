@@ -810,3 +810,31 @@ When a new bug is reported and fixed, add it here in the same change.
     statement or inside a transaction), and asked again at most every 20 s while missing; they are forgotten on ↻ and
     after a schema change (console or Claude). Tab and Enter in the list only choose. Tests:
     `the_sql_console_completes_tables_and_columns`, `core::db::complete`.
+
+## More databases (0.14.0)
+
+202. **A new type is picked, then only its fields show** (DBeaver, DataGrip, TablePlus): Add opens on the searchable,
+    grouped type picker (Enter picks the first match); a server asks host and port, a file its path (no Connect: it
+    opens where it is), an address its URL and key. A wire-compatible database is its own tile with its own port and
+    name, through the driver of its protocol. Test: `the_type_picker_shows_only_each_types_fields`.
+203. **API keys, tokens and the embedding key are secrets like passwords**: Keychain (Linux: the secrets file) as
+    "<id>", "<id>#embed"; never in databases.json, the state file or an error message. Test:
+    `the_type_picker_shows_only_each_types_fields`.
+204. **A database without transactions never changes before Commit when Commit is due** (Redis, MongoDB, InfluxDB,
+    vector databases): on staging, prod and manual-commit connections a change (console, grid, Claude) waits in Tern
+    and runs at Commit, in order; the first failure stops and keeps the rest waiting; Roll back drops them. Test:
+    `changes_without_transactions_wait_in_tern_for_commit`.
+205. **Claude's permissions read each database's own language**: a Redis SET, a MongoDB insertOne, InfluxDB line
+    protocol or a vector upsert is a change (asked; Auto only when set); FLUSHDB, dropIndex, DROP, `drop <collection>`
+    are schema changes; db_query refuses anything that is not a read, whatever the language. Tests:
+    `each_language_splits_and_classifies_its_own_way`, the drivers' classify tests.
+206. **A record is deleted only after the question**, and the grid's edits of a database without SQL change only the
+    edited fields of that record (by its key). Test: `a_vector_collection_finds_similar_records_and_deletes_after_asking`.
+207. **The time range is asked of the database by its own clock** (a table with a time column), the chart never draws
+    more than 400 points (averaged buckets, said), and nothing about the chart runs while drawing but the points of the
+    result already there. Tests: `a_sqlite_file_opens_with_its_chart_and_time_range`, `core::db::chart`.
+208. **A file database opens on the machine that has the file**, from the tree's Open in Databases once per file
+    (the same file: the same connection). Test: `a_sqlite_file_opens_with_its_chart_and_time_range`.
+209. **A connection string works through SSH and a Tern machine** (mongodb://, redis:// in the host field): its first
+    host and port are what the tunnel reaches; directly, the driver gets the whole string. Test:
+    `connection_strings_give_their_first_host`.

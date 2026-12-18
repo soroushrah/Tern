@@ -8,7 +8,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Mutex as AMutex;
 
-pub struct Open { pub db: AMutex<Db>, pub canceller: Canceller, pub ddl_commits: bool, pub tunnel: Mutex<Option<Tunnel>>, pub via: Mutex<Option<crate::core::netvia::Forward>>, pub cfg: DbConn, pub host: String, pub port: u16, pub pass: String, pub tx: Mutex<(bool, u32)> }
+pub struct Open { pub db: AMutex<Db>, pub canceller: Canceller, pub ddl_commits: bool, pub tunnel: Mutex<Option<Tunnel>>, pub via: Mutex<Option<crate::core::netvia::Forward>>, pub cfg: DbConn, pub host: String, pub port: u16, pub pass: String, pub tx: Mutex<(bool, u32)>,
+    /// (0.14.0) the database keeps changes in a transaction of its own; else they wait here (`held`) and run at Commit
+    pub transactional: bool,
+    pub held: Mutex<Vec<Held>> }
+/// (0.14.0) A change waiting for Commit in Tern (a database without transactions: Redis, MongoDB, InfluxDB, vectors).
+#[derive(Clone, Debug)]
+pub enum Held { Stmt(String), Change { db: String, table: String, change: super::driver::Change } }
+fn held_rows(n: usize, what: &str) -> Rows { Rows { note: format!("Waits for Commit: this database has no transactions, so Tern runs {what} when you Commit ({n} waiting)."), ..Default::default() } }
 
 static OPEN: Mutex<Option<HashMap<String, Arc<Open>>>> = Mutex::new(None);
 
@@ -16,44 +23,75 @@ static OPEN: Mutex<Option<HashMap<String, Arc<Open>>>> = Mutex::new(None);
 /// Connect (through SSH when set), then the databases are listed.
 pub async fn connect(cfg: DbConn, pass: String) -> Result<Arc<Open>, String> {
     if let Some(o) = OPEN.lock().unwrap().as_ref().and_then(|m| m.get(&cfg.key()).cloned()) { return Ok(o) }
-    let (host, port, tunnel) = match &cfg.ssh {
+    // (0.14.0) where it is reached: a file needs no network; an address (URL) is reached at its host and port
+    use super::config::Form;
+    let file = cfg.engine.form() == Form::File;
+    // (Pinecone with no address: its cloud)
+    let addr = if cfg.host.trim().is_empty() && cfg.engine == super::config::Engine::Pinecone { "https://api.pinecone.io".to_string() } else { cfg.host.clone() };
+    // a server given as a connection string (mongodb://…, redis://…): SSH or a machine reach its first host and port;
+    // without them the driver gets the whole string
+    let url = !file && cfg.engine.form() == Form::Server && cfg.host.contains("://");
+    let (thost, tport) = match cfg.engine.form() { Form::Address => { let (_, h, p, _) = super::web::parse(&addr, cfg.engine.default_port())?; (h, p) } _ if url => conn_string_host(&cfg.host, cfg.port()), _ => (cfg.host.clone(), cfg.port()) };
+    let (host, port, tunnel) = match cfg.ssh.as_ref().filter(|_| !file) {
         Some(s) => {
             // the SSH password or key passphrase (if one is saved) is handed to ssh by Tern itself, from the Keychain
             let askpass = super::keychain::get(&format!("{}#ssh", cfg.id)).map(|_| format!("{}#ssh", cfg.id));
-            let (h, p, s2) = (cfg.host.clone(), cfg.port(), s.clone());
+            let (h, p, s2) = (thost.clone(), tport, s.clone());
             // (0.10.0) SSH itself through one of your machines (a jump host), never through the machine opening it
             let ssh_via = (!cfg.via.is_empty() && crate::core::remote::my_id() != cfg.via).then(|| crate::core::netvia::NetVia { machine: cfg.via.clone(), name: cfg.via_name.clone(), ..Default::default() });
             let t = tokio::task::spawn_blocking(move || { let via = match &ssh_via { Some(v) => Some(crate::core::netvia::proxy_port(v).map_err(|e| e.replace("this project's network goes through it. It waits until it is back, or choose This device in Project Settings", "this connection's SSH goes through it: wait, or edit the connection"))?), None => None }; super::tunnel::open_via(&s2, &h, p, askpass.as_deref(), via) }).await.map_err(|e| e.to_string())??;
             ("127.0.0.1".to_string(), t.port, Some(t)) }
-        None => (cfg.host.clone(), cfg.port(), None),
+        None => (if url { cfg.host.clone() } else { thost.clone() }, tport, None),
     };
     // (0.9.9) chosen in the connection itself: Directly / Through SSH / Through <machine> (never a project-wide guess:
     // a database on this computer's localhost stays here)
     // (0.9.10) never through the machine that is opening it (a connection of that machine's project)
-    let via = (cfg.ssh.is_none() && !cfg.via.is_empty() && crate::core::remote::my_id() != cfg.via).then(|| crate::core::netvia::NetVia { machine: cfg.via.clone(), name: cfg.via_name.clone(), ..Default::default() });
+    let via = (!file && cfg.ssh.is_none() && !cfg.via.is_empty() && crate::core::remote::my_id() != cfg.via).then(|| crate::core::netvia::NetVia { machine: cfg.via.clone(), name: cfg.via_name.clone(), ..Default::default() });
     // (0.10.0) said for a connection: its way is chosen in the connection, not in the project's network
     let conn_words = |e: String| e.replace("this project's network goes through it. It waits until it is back, or choose This device in Project Settings", "this connection goes through it: wait, or edit the connection");
-    let (host, port, fwd) = match via { Some(v) => { let f = crate::core::netvia::forward(&v, &host, port).await.map_err(conn_words)?; ("127.0.0.1".to_string(), f.port, Some(f)) } None => (host, port, None) };
+    let (host, port, fwd) = match via { Some(v) => { let f = crate::core::netvia::forward(&v, &thost, tport).await.map_err(conn_words)?; ("127.0.0.1".to_string(), f.port, Some(f)) } None => (host, port, None) };
     let db = Db::connect(&cfg, &host, port, &pass).await?;
-    let (canceller, ddl_commits) = (db.canceller(), db.ddl_commits());
-    let o = Arc::new(Open { db: AMutex::new(db), canceller, ddl_commits, tunnel: Mutex::new(tunnel), via: Mutex::new(fwd), cfg: cfg.clone(), host, port, pass, tx: Mutex::new((false, 0)) });
+    let (canceller, ddl_commits, transactional) = (db.canceller(), db.ddl_commits(), db.transactional());
+    let o = Arc::new(Open { db: AMutex::new(db), canceller, ddl_commits, tunnel: Mutex::new(tunnel), via: Mutex::new(fwd), cfg: cfg.clone(), host, port, pass, tx: Mutex::new((false, 0)), transactional, held: Mutex::new(vec![]) });
     OPEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(cfg.key(), o.clone());
     Ok(o)
+}
+/// (0.14.0) The first host and port of a redis:// or mongodb:// string (user, password, path and options left out).
+pub fn conn_string_host(s: &str, default_port: u16) -> (String, u16) {
+    let rest = s.split_once("://").map(|x| x.1).unwrap_or(s);
+    let rest = rest.split(['/', '?']).next().unwrap_or("");
+    let rest = rest.rsplit_once('@').map(|x| x.1).unwrap_or(rest);
+    let first = rest.split(',').next().unwrap_or("");
+    match first.rsplit_once(':') { Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h.trim_matches(['[', ']']).to_string(), p.parse().unwrap_or(default_port)), _ => (first.trim_matches(['[', ']']).to_string(), default_port) }
+}
+#[cfg(test)]
+#[test]
+fn connection_strings_give_their_first_host() {
+    assert_eq!(conn_string_host("mongodb://u:p@db1.x:27018,db2.x:27019/app?replicaSet=rs", 27017), ("db1.x".into(), 27018));
+    assert_eq!(conn_string_host("rediss://:pw@cache.x", 6379), ("cache.x".into(), 6379));
+    assert_eq!(conn_string_host("redis://[::1]:6380/2", 6379), ("::1".into(), 6380));
 }
 pub fn get(id: &str) -> Option<Arc<Open>> { OPEN.lock().unwrap().as_ref().and_then(|m| m.get(id).cloned()) }
 pub async fn disconnect(id: &str) {
     let o = OPEN.lock().unwrap().as_mut().and_then(|m| m.remove(id));
     // only what is waiting is rolled back (nothing is sent when no transaction is open)
-    if let Some(o) = o { if o.tx.lock().unwrap().0 { let mut d = o.db.lock().await; let _ = d.exec("ROLLBACK").await; } o.tunnel.lock().unwrap().take(); o.via.lock().unwrap().take(); }
+    if let Some(o) = o { if o.tx.lock().unwrap().0 && o.transactional { let mut d = o.db.lock().await; let _ = d.end(false).await; } o.held.lock().unwrap().clear(); o.tunnel.lock().unwrap().take(); o.via.lock().unwrap().take(); }
 }
 
 /// Run a statement you typed (console or table edit). Manual commit: changes join the open transaction; a schema change
 /// commits on its own in MariaDB/MySQL, which is said first by the caller.
 pub async fn run(o: &Arc<Open>, tab: &str, sql: &str, limit: usize) -> Result<Rows, String> {
     use super::safety::Kind;
-    let st = super::safety::classify(sql);
-    let manual = !o.cfg.auto_commit();
     let mut d = o.db.lock().await;
+    let st = d.classify(sql);
+    let manual = !o.cfg.auto_commit();
+    // (0.14.0) no transactions in this database: a change waits here for Commit
+    if manual && !o.transactional && matches!(st.kind, Kind::Write | Kind::Schema) {
+        drop(d);
+        let n = { let mut h = o.held.lock().unwrap(); h.push(Held::Stmt(sql.to_string())); h.len() };
+        *o.tx.lock().unwrap() = (true, n as u32);
+        let _ = tab; return Ok(held_rows(n, "it"))
+    }
     // a change joins the transaction (PostgreSQL's schema changes too: they can be rolled back there)
     let joins = st.kind == Kind::Write || (st.kind == Kind::Schema && !o.ddl_commits);
     if manual && joins { let open = o.tx.lock().unwrap().0; if !open { d.begin().await?; *o.tx.lock().unwrap() = (true, 0); } }
@@ -70,9 +108,16 @@ pub async fn run(o: &Arc<Open>, tab: &str, sql: &str, limit: usize) -> Result<Ro
 /// A change that may have to wait for Commit (`hold`): a transaction is opened for it when none is.
 pub async fn run_held(o: &Arc<Open>, sql: &str, hold: bool) -> Result<Rows, String> {
     use super::safety::Kind;
-    let st = super::safety::classify(sql);
     let mut d = o.db.lock().await;
+    let st = d.classify(sql);
     let open = o.tx.lock().unwrap().0;
+    // (0.14.0) no transactions in this database: held here, run at the user's Commit
+    if (hold || open) && !o.transactional && matches!(st.kind, Kind::Write | Kind::Schema) {
+        drop(d);
+        let n = { let mut h = o.held.lock().unwrap(); h.push(Held::Stmt(sql.to_string())); h.len() };
+        *o.tx.lock().unwrap() = (true, n as u32);
+        return Ok(held_rows(n, "it"))
+    }
     let joins = st.kind == Kind::Write || (st.kind == Kind::Schema && !o.ddl_commits);
     // MariaDB / MySQL / Oracle commit a schema change at once, and everything waiting with it: never behind the user's back
     if st.kind == Kind::Schema && o.ddl_commits && open {
@@ -87,9 +132,36 @@ pub async fn run_held(o: &Arc<Open>, sql: &str, hold: bool) -> Result<Rows, Stri
 }
 pub async fn commit(o: &Arc<Open>, keep: bool) -> Result<(), String> {
     let mut d = o.db.lock().await;
-    d.exec(if keep { "COMMIT" } else { "ROLLBACK" }).await?;
+    if !o.transactional {
+        // (0.14.0) what waits in Tern runs now, in order; the first that fails stops (it and the rest stay waiting)
+        let list = o.held.lock().unwrap().clone();
+        let mut done = 0usize;
+        if keep {
+            for h in &list {
+                let r = match h { Held::Stmt(s) => d.run(s, 50, 0).await.map(|_| ()), Held::Change { db, table, change } => d.change(db, table, change).await.map(|_| ()) };
+                if let Err(e) = r { let rest: Vec<Held> = list[done..].to_vec(); let n = rest.len(); *o.held.lock().unwrap() = rest; *o.tx.lock().unwrap() = (true, n as u32); return Err(format!("{done} of {} ran; this one failed and waits with the rest: {e}", list.len())) }
+                done += 1;
+            }
+        }
+        o.held.lock().unwrap().clear();
+        *o.tx.lock().unwrap() = (false, 0);
+        return Ok(())
+    }
+    d.end(keep).await?;
     *o.tx.lock().unwrap() = (false, 0);
     Ok(())
+}
+/// (0.14.0) A record changed (the grid, Claude) on a database without SQL: held for Commit when `hold` or something
+/// already waits, else run now.
+pub async fn change(o: &Arc<Open>, db: &str, table: &str, c: &super::driver::Change, hold: bool) -> Result<Rows, String> {
+    let open = o.tx.lock().unwrap().0;
+    if hold || open {
+        let n = { let mut h = o.held.lock().unwrap(); h.push(Held::Change { db: db.into(), table: table.into(), change: c.clone() }); h.len() };
+        *o.tx.lock().unwrap() = (true, n as u32);
+        return Ok(held_rows(n, "this change"))
+    }
+    let n = o.db.lock().await.change(db, table, c).await?;
+    Ok(Rows { affected: n, ..Default::default() })
 }
 /// Stop the running statement of this connection (from a second connection).
 pub async fn cancel(o: &Arc<Open>) -> Result<(), String> {
@@ -97,5 +169,7 @@ pub async fn cancel(o: &Arc<Open>) -> Result<(), String> {
         Canceller::My { conn_id } => super::driver::cancel(&o.host, o.port, &o.cfg.user, &o.pass, conn_id).await,
         Canceller::Pg(t) => t.cancel_query(super::pg::tls()).await.map_err(|e| e.to_string()),
         Canceller::Ora(c) => tokio::task::spawn_blocking(move || c.break_execution().map_err(super::ora::err)).await.map_err(|e| e.to_string())?,
+        Canceller::Own(f) => { f(); Ok(()) }
+        Canceller::None => Err("This database's requests cannot be stopped from outside: it ends by itself (reads have a 30 s limit)".into()),
     }
 }
