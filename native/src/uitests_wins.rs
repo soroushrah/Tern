@@ -674,12 +674,28 @@ fn closing_a_project_saves_its_files_and_never_drops_work(cx: &mut TestAppContex
     click(cx, h, "pclose-p1");
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "kept", "saved as closing its tab would");
     assert!(!cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.id == "p1")), "closed");
-    // work going on keeps a project open, and says why: Claude working there
-    cx.update(|cx| ws.update(cx, |w, cx| { w.switch_project("p2"); let p = w.saved.projects.iter_mut().find(|p| p.id == "p2").unwrap(); p.sessions.push(serde_json::from_value(json!({"id": "busy", "title": "Busy one", "mode": "acceptEdits", "msgs": [], "status": "working", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 0})).unwrap()); cx.notify(); }));
+    // work going on is asked about (Claude working there): Cancel leaves everything as it was, Close Project closes it
+    let busy = |pid: &str| { let pid = pid.to_string(); move |w: &mut Workspace, cx: &mut gpui_kit::Context<Workspace>| { w.switch_project(&pid); let p = w.saved.projects.iter_mut().find(|p| p.id == pid).unwrap(); p.sessions.push(serde_json::from_value(json!({"id": format!("busy-{pid}"), "title": "Busy one", "mode": "acceptEdits", "msgs": [], "status": "working", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 0})).unwrap()); cx.notify(); } };
+    cx.update(|cx| ws.update(cx, busy("p2")));
     frame(cx, h);
-    click(cx, h, "pclose-p2");
-    assert!(cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.id == "p2")), "it stays open");
-    assert!(cx.read(|cx| ws.read(cx).toast.clone().map(|t| t.to_string()).unwrap_or_default()).contains("Claude is working in “Busy one”"));
+    click(cx, h, "pclose-p2"); frame(cx, h);
+    assert!(drawn("close-confirm"), "asked: Close “proj2”?");
+    assert!(cx.read(|cx| ws.read(cx).wins.close_ask.as_ref().is_some_and(|a| a.1.contains("Claude is working in “Busy one”"))));
+    click(cx, h, "close-cancel"); frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.id == "p2")), "Cancel: it stays open, as it was");
+    click(cx, h, "pclose-p2"); frame(cx, h); click(cx, h, "close-confirm"); frame(cx, h);
+    assert!(!cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.id == "p2")), "Close Project: closed");
+    // This Window over a project with work going on: asked; Close Project goes on with the opening, in its place
+    cx.update(|cx| ws.update(cx, busy("p3")));
+    let r = std::env::temp_dir().join(format!("tern-pw-close-{}-new", std::process::id())); let _ = std::fs::create_dir_all(&r); let r = r.to_string_lossy().to_string();
+    let r2 = r.clone();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.act_in(window, cx); w.open_project_in(&r2, crate::ui::recentui::OpenIn::ThisWindow, cx); })).unwrap();
+    frame(cx, h);
+    assert!(drawn("close-confirm") && cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.id == "p3")), "asked first, nothing replaced yet");
+    click(cx, h, "close-confirm"); frame(cx, h);
+    assert!(!cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.id == "p3")), "p3 closed");
+    assert!(cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.root == r)), "and the new project opened in its place");
+    let _ = std::fs::remove_dir_all(&r);
     for r in roots { let _ = std::fs::remove_dir_all(r); }
 }
 

@@ -104,8 +104,15 @@ impl Workspace {
         let here = self.full_of(self.wins.in_use);
         let old = self.win_active_project(here).filter(|o| self.saved.projects.iter().any(|p| &p.id == o));
         let slot = old.as_ref().and_then(|o| self.bar_items(here, "project").iter().position(|x| x == o));
-        if let (OpenIn::ThisWindow, Some(o)) = (how, old.clone()) { if !self.project_close(&o, cx) { cx.notify(); return } }
         let slot = if how == OpenIn::ThisWindow { slot } else { None };
+        let then = crate::ui::wins::AfterClose::Open { root: root.to_string(), how, here, slot };
+        // (work going on there asks first: Close Project goes on with the opening, Cancel leaves everything as it was)
+        if let (OpenIn::ThisWindow, Some(o)) = (how, old.clone()) { if !self.project_close_then(&o, then, cx) { cx.notify(); return } }
+        self.open_project_put(root, how, here, slot, cx);
+    }
+    /// The second half of opening a project: it is added and put in its window (the shown one closed already when it
+    /// takes its place).
+    pub fn open_project_put(&mut self, root: &str, how: OpenIn, here: u64, slot: Option<usize>, cx: &mut Context<Self>) {
         let was = self.saved.active_id.clone().filter(|a| self.saved.projects.iter().any(|p| &p.id == a));
         crate::ui::shell::add_project(&mut self.saved, root);
         let Some(pid) = self.saved.projects.iter().find(|p| p.root == root.trim_end_matches('/')).map(|p| p.id.clone()) else { return };

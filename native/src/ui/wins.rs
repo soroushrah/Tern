@@ -187,14 +187,21 @@ pub struct Wins {
     pub pending_tick: bool,
     /// (0.13.0) "Open <project>: This Window / New Window?" (the folder, "remember my choice" ticked)
     pub where_ask: Option<(String, bool)>,
+    /// (0.14.1) "Close <project>?" asked while work goes on there (the project, why, what comes after)
+    pub close_ask: Option<(String, String, AfterClose)>,
 }
 impl Default for Wins {
     fn default() -> Self {
         Wins { main: Handle::default(), list: vec![], next: 1, in_use: MAIN, layer: MAIN, cur: None, drag: Drag::Idle, hint: None, ticking: false, desk: desk::system(), geo: Rc::default(), root_focus: None,
             active: Default::default(), restore: None, closing: Default::default(), tab_menu: None, home: HashMap::new(), adopted: Default::default(), adopt_subs: vec![], min_with: vec![],
-            pending: vec![], pending_until: None, front_main: false, front_other: None, pending_tick: false, where_ask: None }
+            pending: vec![], pending_until: None, front_main: false, front_other: None, pending_tick: false, where_ask: None, close_ask: None }
     }
 }
+
+/// (0.14.1) What comes after a project closes once its work going on was confirmed: nothing (its ✕, Close project), or
+/// opening another one in its place (This Window).
+#[derive(Clone, Debug, PartialEq)]
+pub enum AfterClose { Nothing, Open { root: String, how: crate::ui::recentui::OpenIn, here: u64, slot: Option<usize> } }
 
 /// The main window's values while another window's are in.
 pub struct Entered {
@@ -479,7 +486,7 @@ impl Workspace {
     /// A card, popup or menu is drawn over the window now.
     pub fn modal_open(&self) -> bool {
         self.web.cert.is_some() || self.gh_signin.is_some() || self.cs_claude_ask.is_some() || self.cs_stop_ask.is_some() || self.team_dlg.is_some() || self.dd.is_some() || self.copy_ask.is_some() || self.overlay.is_some() || self.choice.is_some() || self.popup.is_some() || self.db.confirm.is_some() || self.docker.confirm.is_some() || self.quit_ask
-            || self.wins.where_ask.is_some() || self.remote.ask.is_some() || self.files.ask.is_some() || self.files.mover.is_some() || self.files.ai_new.is_some() || self.db.dlg.is_some() || self.web.dlg.is_some() || self.db.rec.is_some() || self.db.confirm.is_some()
+            || self.wins.where_ask.is_some() || self.wins.close_ask.is_some() || self.remote.ask.is_some() || self.files.ask.is_some() || self.files.mover.is_some() || self.files.ai_new.is_some() || self.db.dlg.is_some() || self.web.dlg.is_some() || self.db.rec.is_some() || self.db.confirm.is_some()
     }
 
     // ------------------------------------------------------------------------------------------------ inputs
@@ -929,10 +936,30 @@ impl Workspace {
     }
     /// (0.14.1) The one way to close a project (its tab's ✕, Close project, a project window's red button, This
     /// Window): its files close as their tabs would (saved; one with an open question stays and says why, and so does
-    /// the project), then the project. Work still going on keeps it open too (Claude working, a console with changes
-    /// not committed, a running task), and says so. True: it is closed.
-    pub fn project_close(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
-        if let Some(why) = self.project_busy(id) { let n = self.saved.projects.iter().find(|q| q.id == id).map(|q| q.name.clone()).unwrap_or_default(); self.flash(&format!("{n} stays open: {why}"), cx); return false }
+    /// the project), then the project. Work still going on (Claude working, a console with changes not committed, a
+    /// running task) is asked about first: "Close Project" stops it and goes on, Cancel leaves everything as it was.
+    /// True: it is closed now.
+    pub fn project_close(&mut self, id: &str, cx: &mut Context<Self>) -> bool { self.project_close_then(id, AfterClose::Nothing, cx) }
+    pub fn project_close_then(&mut self, id: &str, then: AfterClose, cx: &mut Context<Self>) -> bool {
+        if let Some(why) = self.project_busy(id) { self.wins.close_ask = Some((id.to_string(), why, then)); cx.notify(); return false }
+        self.project_close_now(id, cx)
+    }
+    /// "Close Project" in the question: the work going on stops (Claude's processes, a console's changes rolled back,
+    /// a running task ended), then the project closes, then what was asked goes on.
+    pub fn project_close_confirmed(&mut self, cx: &mut Context<Self>) {
+        let Some((id, _, then)) = self.wins.close_ask.take() else { return };
+        let sids: Vec<String> = self.saved.projects.iter().find(|q| q.id == id).map(|q| q.sessions.iter().map(|s| s.id.clone()).collect()).unwrap_or_default();
+        for s in sids { self.kill(&s); }
+        let consoles: Vec<String> = self.db.tabs.iter().filter(|t| t.project == id).map(|t| t.id.clone()).collect();
+        for t in consoles { self.db_close_tab(&t, false, cx); }
+        let tasks: Vec<String> = self.terms.iter().filter(|t| t.proj == id && t.run == Some(crate::ui::terminal::RunState::Running)).map(|t| t.id.clone()).collect();
+        for t in tasks { self.close_term(&t, cx); }
+        if let Some(s) = self.saved.projects.iter_mut().find(|q| q.id == id) { for x in s.sessions.iter_mut() { x.convo.status = crate::core::session::Status::Idle; } }
+        if !self.project_close_now(&id, cx) { return }
+        if let AfterClose::Open { root, how, here, slot } = then { self.open_project_put(&root, how, here, slot, cx); }
+        cx.notify();
+    }
+    fn project_close_now(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
         let tabs: Vec<String> = self.saved.projects.iter().find(|q| q.id == id).map(|q| q.tabs.iter().map(|t| t.path.clone()).collect()).unwrap_or_default();
         let was = self.saved.active_id.clone();
         self.saved.active_id = Some(id.to_string());
@@ -1447,6 +1474,22 @@ impl Workspace {
             .into_any_element())
     }
 
+    /// (0.14.1) "Close “name”?" while work goes on in the project: what goes on, Cancel, Close Project.
+    pub fn close_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (id, why, _) = self.wins.close_ask.clone()?;
+        let name = self.saved.projects.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
+        let btn = |id: &'static str, label: &'static str, main: bool| div().id(id).relative().child(probe(id)).cursor_pointer().h(px(32.)).px(px(14.)).flex().items_center().rounded(px(8.)).text_size(px(13.5)).font_weight(FontWeight::MEDIUM)
+            .when(main, |d| d.bg(t.red).text_color(t.on_clay)).when(!main, |d| d.bg(t.island2).text_color(t.tx).border_1().border_color(t.bd2)).child(label);
+        Some(div().absolute().inset_0().occlude().flex().items_center().justify_center().bg(gpui_kit::rgba(0x00000066))
+            .child(div().w(px(420.)).max_w_full().p(px(18.)).flex().flex_col().gap(px(12.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+                .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("Close “{name}”?")))
+                .child(div().text_size(px(13.)).text_color(t.mu).child(format!("{} It stops if you close.", capital(&why))))
+                .child(div().flex().flex_wrap().justify_end().gap(px(8.))
+                    .child(btn("close-cancel", "Cancel", false).on_click(cx.listener(|w, _, _, cx| { w.wins.close_ask = None; cx.notify(); })))
+                    .child(btn("close-confirm", "Close Project", true).on_click(cx.listener(|w, _, _, cx| w.project_close_confirmed(cx))))))
+            .into_any_element())
+    }
+
     /// A tab's right-click menu items for windows: Move Tab to New Window; Move to Main Window (in a window of its own).
     pub fn tab_menu_view(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (piece, at) = self.wins.tab_menu.clone()?;
@@ -1509,6 +1552,7 @@ impl Workspace {
     }
 }
 
+fn capital(s: &str) -> String { let mut c = s.chars(); match c.next() { Some(f) => f.to_uppercase().collect::<String>() + c.as_str() + ".", None => String::new() } }
 /// The key a whole window's tab records its place under.
 pub fn main_key(bar: &str, id: &str) -> String { format!("tab:{bar}:{id}") }
 /// The main window's bounds at start (see `desk::main_bounds`).

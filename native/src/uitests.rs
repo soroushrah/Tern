@@ -518,17 +518,19 @@ fn a_model_click_is_kept_confirmed_and_never_lost(cx: &mut TestAppContext) {
     // before the first message: kept, nothing to tell
     cx.update(|cx| ws.update(cx, |w, cx| w.set_model("s", "opus", cx)));
     assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().model_pref.clone()), Some("opus".into()));
-    assert_eq!(sent(cx, "opus"), 0); assert_eq!(toast(cx), "Model: opus");
+    assert_eq!(sent(cx, "opus"), 0); assert_eq!(toast(cx), "Model: Opus");
     // running: told, and said once Claude Code confirms
     cx.update(|cx| ws.update(cx, |w, cx| { w.chat.live.insert("s".into()); w.chat.test_answers.insert("set_model".into(), json!({})); w.set_model("s", "sonnet", cx); }));
     cx.run_until_parked();
-    assert_eq!(sent(cx, "sonnet"), 1); assert_eq!(toast(cx), "Model: sonnet");
+    assert_eq!(sent(cx, "sonnet"), 1); assert_eq!(toast(cx), "Model: Sonnet");
+    assert_eq!(cx.read(|cx| ws.read(cx).chat.model_change.get("s").cloned()), Some(crate::core::models::Change::Confirmed("sonnet".into())), "requested, then confirmed");
     // busy, and no confirmation: still kept, and said to apply from the next start
     cx.update(|cx| ws.update(cx, |w, cx| { w.chat.test_answers.remove("set_model"); w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Working; w.set_model("s", "opus", cx); }));
     cx.run_until_parked();
     assert_eq!(sent(cx, "opus"), 1);
     assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().model_pref.clone()), Some("opus".into()));
     assert!(toast(cx).contains("from the next start"), "{}", toast(cx));
+    assert_eq!(cx.read(|cx| ws.read(cx).chat.model_change.get("s").cloned()), Some(crate::core::models::Change::NotConfirmed("opus".into())), "not confirmed: kept for the next start");
     assert_eq!(cx.read(|cx| ws.read(cx).start_opts("s").unwrap().model), Some("opus".into()));
     // a new start that comes back on another model: switched once, said in the chat
     cx.update(|cx| ws.update(cx, |w, _| { w.chat.model_fixed.remove("s"); w.chat.test_answers.insert("set_model".into(), json!({})); w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Done; }));

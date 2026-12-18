@@ -1212,6 +1212,7 @@ impl Workspace {
         v.extend(askpop.into_iter().map(|e| e.into_any_element()));
         // (0.13.0) This Window / New Window for a project being opened
         v.extend(self.where_card(&t, cx));
+        v.extend(self.close_card(&t, cx));
         v.extend(smenu.into_iter().map(|e| e.into_any_element()));
         v.extend(pmenu.into_iter().map(|e| e.into_any_element()));
         v.extend(self.proj_dlg_view(&t, cx).into_iter().map(|e| e.into_any_element()));

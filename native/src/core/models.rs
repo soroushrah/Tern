@@ -86,6 +86,24 @@ pub fn short(m: &str) -> String {
 // tern_sessions show the same thing. (A session with no choice let Claude Code pick at each start while Tern showed the
 // app's default: after an update it ran Sonnet while it had always shown and run Opus.)
 
+/// (0.14.1) A model change asked of a running Claude: requested, then confirmed by Claude Code, or not confirmed (the
+/// choice is kept and applies at its next start). Each step is said in the UI (the chip shows "→ <model>" while
+/// requested).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change { Requested(String), Confirmed(String), NotConfirmed(String) }
+impl Change {
+    /// The words for it ("Model: Opus 5.5", "Model: Opus 5.5, from the next start…").
+    pub fn said(&self) -> String {
+        match self {
+            Change::Requested(m) => format!("Model: {}…", label(m)),
+            Change::Confirmed(m) => format!("Model: {}", label(m)),
+            Change::NotConfirmed(m) => format!("Model: {}, from the next start (Claude Code did not confirm)", label(m)),
+        }
+    }
+}
+/// A chosen model's name for people (Default for Claude Code's own choice).
+pub fn label(m: &str) -> String { if is_default(m) { "Default".into() } else { short(m) } }
+
 /// The model a session's Claude starts with: its own choice, else the app's default; None: Claude Code decides.
 pub fn start_model(pref: Option<&str>, app: &str) -> Option<String> {
     let m = pref.map(str::trim).filter(|p| !p.is_empty()).unwrap_or(app.trim());

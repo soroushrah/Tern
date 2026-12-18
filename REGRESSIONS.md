@@ -878,8 +878,9 @@ When a new bug is reported and fixed, add it here in the same change.
     `a_session_starts_with_its_choice_else_the_apps_default`.
 219. **This Window replaces, New Window is separate** (the owner, 0.14.0: This Window added a tab; New Window's window
     looked "added as a tab, attached"). Opening a project in a window that shows one asks This Window / New Window, as
-    JetBrains: This Window closes the shown project as closing it does (files saved; refused, and said, when a file
-    needs the user, Claude is working there, a console has changes not committed or a task runs) and opens the new
+    JetBrains: This Window closes the shown project as closing it does (files saved; work going on, such as Claude
+    working, a console with changes not committed or a running task, is asked about first: Close Project goes on,
+    Cancel leaves everything as it was; a file of another machine with an open question keeps it) and opens the new
     one in its place; New Window is a separate project window, cascaded at the size
     of the window in use, never glued over a full-screen window (it gets its own full-screen Space), and it goes with no
     other window on ⌘M or the Dock. A project Claude or the `tern` command opens is a new tab: nothing closes. One rule
@@ -906,7 +907,8 @@ When a new bug is reported and fixed, add it here in the same change.
 224. **Closing a project closes its files as their tabs would, and never drops work going on** (found in 0.14.1: a
     project tab's ✕ and "Close project" left an unsaved file unsaved, and closed a working Claude session, a console
     with changes not committed or a running task without a word). One `project_close` for the ✕, the menu, a project
-    window's red button and This Window; work going on keeps the project open and the toast says why. Tests:
+    window's red button and This Window; work going on is asked about (Close Project / Cancel), never dropped
+    silently. Tests:
     `closing_a_project_saves_its_files_and_never_drops_work`, `this_window_replaces_and_new_window_is_separate`.
 225. **The model chip never flips at a turn's end** (the manager, 0.14.0: Opus during a turn, Sonnet after it). Which
     model answered comes from the session's start (init) and its main replies' `model` only, never from a result's

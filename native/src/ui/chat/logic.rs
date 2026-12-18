@@ -117,6 +117,8 @@ pub struct Live {
     pub model_fixed: HashSet<String>,
     /// (0.14.1) the other model Claude Code answered with that the chat said last, by session (said once per change)
     pub model_said: HashMap<String, String>,
+    /// (0.14.1) a model change asked of a running Claude, by session, and where it is (`core::models::Change`)
+    pub model_change: HashMap<String, crate::core::models::Change>,
     /// sessions whose folder Claude Code does not trust yet (its allow rules, plugins and hooks are off): session → folder
     pub untrusted: std::collections::HashMap<String, String>,
     /// a Trust this folder in progress
@@ -589,18 +591,28 @@ impl Workspace {
         // (0.14.1) Default picked on purpose is a choice too ("default": Claude Code decides), never "no choice", which
         // would start with the app's default
         let new = if alias.trim().is_empty() { "default".to_string() } else { alias.trim().to_string() };
-        let label = if crate::core::models::is_default(&new) { "Default".to_string() } else { new.clone() };
+        use crate::core::models::Change;
         // (0.14.0) what runs is unknown until Claude Code says it again (its next reply): until then the choice shows
         if let Some(s) = self.sess_mut(sid) { if !s.model_pref.as_deref().is_some_and(|p| crate::core::models::same(p, &new)) { s.convo.model = None; } s.model_pref = Some(new.clone()); }
         self.persist();
-        if !self.chat.live.contains(sid) { self.flash(&format!("Model: {label}"), cx); return }
-        if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) { self.restart_session(sid, cx); self.flash(&format!("Model: {label} (Claude restarts)"), cx); return }
+        // not running: the choice is its next start's
+        if !self.chat.live.contains(sid) { self.model_change_to(sid, Change::Confirmed(new), cx); return }
+        if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) { self.restart_session(sid, cx); self.model_change_to(sid, Change::Confirmed(new), cx); return }
         self.chat.model_fixed.insert(sid.to_string());
+        self.model_change_to(sid, Change::Requested(new.clone()), cx);
         let rx = self.ctl(sid, "set_model", json!({ "model": new }));
+        let sid = sid.to_string();
         cx.spawn(async move |w, cx| { let ok = confirmed(rx, cx).await; let _ = w.update(cx, |w, cx| {
-            if ok { w.flash(&format!("Model: {label}"), cx) } else { w.flash(&format!("Model: {label}, from the next start (Claude Code did not confirm)"), cx) }
-            cx.notify();
+            // (a newer request meanwhile has its own answer)
+            if w.chat.model_change.get(&sid) != Some(&Change::Requested(new.clone())) { return }
+            w.model_change_to(&sid, if ok { Change::Confirmed(new) } else { Change::NotConfirmed(new) }, cx);
         }); }).detach();
+    }
+    /// A model change moves on: kept by session, said in a toast.
+    fn model_change_to(&mut self, sid: &str, c: crate::core::models::Change, cx: &mut Context<Self>) {
+        self.flash(&c.said(), cx);
+        self.chat.model_change.insert(sid.to_string(), c);
+        cx.notify();
     }
     /// (0.14.1) Claude Code said which model answers (its own report: each reply's `model`). When it is not the
     /// session's choice (a start that came back on another model, or Claude Code switching by itself, as it does

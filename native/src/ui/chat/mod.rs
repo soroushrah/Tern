@@ -1079,7 +1079,8 @@ impl Workspace {
         // (0.10.0) the chip says the model; with none chosen yet "Model" (it said "model", which a newcomer took for a label)
         let comp_w = self.panes_ui.get(&sid).map(|u| u.comp_w.clone()).unwrap_or_default();
         let fit = toolbar_fit(comp_w.get());
-        let model = self.session_model(&s.id).unwrap_or("Model".into()); static MODEL_TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"-\d.*$").unwrap()); let model = MODEL_TAIL.replace(model.trim_start_matches("claude-"), "").to_string();
+        // (0.14.1) a change asked of a running Claude and not confirmed yet: "→ <model>"
+        let model = match self.chat.model_change.get(&s.id) { Some(crate::core::models::Change::Requested(m)) => format!("→ {}", crate::core::models::label(m)), _ => self.session_model(&s.id).unwrap_or("Model".into()) }; static MODEL_TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"-\d.*$").unwrap()); let model = MODEL_TAIL.replace(model.trim_start_matches("claude-"), "").to_string();
         let mode_full = mode.clone();
         let mode = s.pending_mode.as_ref().map(|m| format!("{} → {}", mode_chip(&s.mode), mode_chip(m))).unwrap_or(mode_chip(&s.mode).to_string());
         // one wrapping row: an item that does not fit moves to the next line by itself; send stays at the right end of the last line
