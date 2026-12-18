@@ -153,7 +153,7 @@ impl Workspace {
             .when(working > 0, |d| d.child(div().flex().items_center().gap(px(4.)).text_size(px(11.)).text_color(t.mu).child(pulse(t.clay)).child(format!("{working}"))))
             .on_click(cx.listener(|w, _, _, cx| { w.agents.page = Page::Overview; cx.notify(); })));
         // automations
-        list = list.child(div().flex().items_center().pr(px(6.)).child(div().flex_1().child(head("AUTOMATIONS")))
+        list = list.child(div().flex().items_center().pr(px(6.)).child(div().flex_1().min_w_0().child(head("AUTOMATIONS")))
             .when(!self.saved.automations.is_empty(), |d| d.child(div().id("ag-pause").relative().child(probe("ag-pause")).mt(px(12.)).cursor_pointer().text_size(px(11.)).text_color(if paused { t.amber } else { t.fa }).hover(|s| s.text_color(t.tx)).child(if paused { "Resume all" } else { "Pause all" })
                 .on_click(cx.listener(|w, _, _, cx| { let p = !w.saved.automations_paused; w.auto_pause_all(p, cx); /* (0.10.0) it says itself what it paused, where */ })))));
         for (i, a) in self.saved.automations.iter().enumerate() {
@@ -334,7 +334,7 @@ impl Workspace {
         let open = |i: &crate::core::team::InboxItem| (i.state == "new" || i.state == "seen") && i.kind != "ask";
         let runs_review = self.agents2_review(t, cx);
         let review_n: usize = self.saved.projects.iter().map(|p| p.inbox.iter().filter(|i| open(i)).count()).sum::<usize>() + runs_review.len();
-        let mut review = div().flex().flex_col().gap(px(8.)).child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().child(self.section(t, "To review", Some(review_n))))
+        let mut review = div().flex().flex_col().gap(px(8.)).child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().min_w_0().child(self.section(t, "To review", Some(review_n))))
             .when_some(self.project().cloned(), |d, p| d.child(div().flex().items_center().gap(px(8.)).text_size(px(12.)).text_color(t.fa)
                 .child(if p.checks.is_empty() { format!("{}: no checks yet", p.name) } else { format!("{}: Tern runs {}", p.name, p.checks.join(" · ")) })
                 .child(div().id("ag-checks").relative().child(probe("ag-checks")).cursor_pointer().text_color(t.clay).hover(|s| s.text_color(t.tx)).child(if p.checks.is_empty() { "Ask Claude to add checks".to_string() } else if p.checks_fix > 0 { format!("Change (fails go back to be fixed, up to {}×)", p.checks_fix) } else { "Change".to_string() })
@@ -582,7 +582,7 @@ impl Workspace {
                 if std::env::var("TERN_NO_ENGINE").is_ok() { return }
                 w.engine_start_then(|w, id, window, cx| { w.agents2_tick(cx); w.agents2_form(&id, "auto", window, cx); w.agents.page = Page::Overview; cx.notify(); }, |w, why, _, cx| { w.flash(&why, cx); }, window, cx); }))))
             .child(primary(t).id("au-build").relative().child(probe("au-build")).flex().items_center().gap(px(6.)).child(icon("spark", 12., t.on_clay)).child("Set it up").on_click(go)).child(div().text_size(px(12.)).text_color(t.fa).child("⌘↩")))
-            .child(div().flex().items_center().gap(px(10.)).child(div().flex_1().child(self.section(t, "Ideas", None)))
+            .child(div().flex().items_center().gap(px(10.)).child(div().flex_1().min_w_0().child(self.section(t, "Ideas", None)))
                 .child(ghost(t).id("au-ideas-me").relative().child(probe("au-ideas-me")).flex().items_center().gap(px(6.)).child(icon("spark", 11., t.clay)).child("Suggest more").on_click(cx.listener(|w, _, _, cx| w.agents_ask_claude(IDEAS_FOR_ME, cx)))))
             .when(!mine.is_empty(), |d| d
                 .children(mine.into_iter().enumerate().map(|(i, idea)| { let (w2, iid) = (idea.words.clone(), idea.id.clone());

@@ -210,7 +210,7 @@ fn advance_steps(inner: &Arc<Inner>, root: &str, aid: &str, rid: &str) {
                 let p = format!("{}{}{}", au::fill(&prompt, &run.item, report.as_deref()), if prompt.contains("{{item") { String::new() } else { format!("\n\n{}", au::card_block(&run.item)) }, report.as_ref().map(|r| format!("\n\nThe session's report:\n<report>\n{r}\n</report>")).unwrap_or_default());
                 match claude(inner, root, &a, Some(rid), &p, model.as_deref(), 600, &au::Tools::Named(tools.clone())) { Ok(t) => step_done(inner, root, aid, rid, at, &t), Err(e) => { finish(inner, root, aid, rid, "failed", &e); return } }
             }
-            Step::Session { title, model, effort, mode, reuse, worktree } => {
+            Step::Session { title, model, effort, mode, reuse, worktree, repo } => {
                 // (0.8.0) one saved before this rule: refused when it starts, and said
                 if mode.as_deref() == Some("bypassPermissions") { finish(inner, root, aid, rid, "failed", "A session an automation starts cannot skip permissions (bypassPermissions): change its mode to ask, accept edits or plan"); return }
                 let name = if title.is_empty() { a.name.chars().take(30).collect::<String>() } else { title.clone() };
@@ -219,7 +219,7 @@ fn advance_steps(inner: &Arc<Inner>, root: &str, aid: &str, rid: &str) {
                 let exact = reg.iter().find(|e| (e.project == root || e.cwd == root) && e.title.eq_ignore_ascii_case(&name)).map(|e| e.sid.clone());
                 let free = mine.iter().find(|s| !host::sess_state(inner, s).1).cloned();
                 let sid = if reuse { exact } else if mine.len() >= a.max_sessions.unwrap_or(3).max(1) as usize { free.or_else(|| mine.first().cloned()) } else { None };
-                let sid = match sid { Some(s) => Ok(s), None => serverteam::new_session(inner, root, &name, model.as_deref().unwrap_or(""), effort.as_deref().unwrap_or(""), mode.as_deref().unwrap_or(""), "automation", &acting(inner, &a), None, worktree) };
+                let sid = match sid { Some(s) => Ok(s), None => serverteam::new_session_in(inner, root, &name, model.as_deref().unwrap_or(""), effort.as_deref().unwrap_or(""), mode.as_deref().unwrap_or(""), "automation", &acting(inner, &a), None, worktree, &repo) };
                 match sid { Ok(s) => { host::reg_take_over(inner, &s, &acting(inner, &a)); run_mut(inner, root, aid, rid, |r| r.session = Some(s.clone())); step_done(inner, root, aid, rid, at, &format!("Session: {name}")); }
                     Err(e) => { finish(inner, root, aid, rid, "failed", &e); return } }
             }

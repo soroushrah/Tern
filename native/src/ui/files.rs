@@ -383,7 +383,7 @@ impl Workspace {
         if let Some((paths, at)) = self.files.menu.clone() {
             let one = paths.len() == 1; let first = paths.first().cloned().unwrap_or(root.clone());
             let dir = self.files_dir_for(&paths); let remote = crate::core::remote::is_remote(&root); let on_root = paths.is_empty();
-            let it = |id: &str, label: &str, key: &str| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).cursor_pointer().px(px(10.)).min_h(px(28.)).flex().items_center().gap(px(10.)).rounded(px(6.)).text_size(px(13.)).hover(|s| s.bg(t.hover)).child(div().flex_1().child(label.to_string())).child(div().text_size(px(11.5)).text_color(t.fa).child(key.to_string()));
+            let it = |id: &str, label: &str, key: &str| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).cursor_pointer().px(px(10.)).min_h(px(28.)).flex().items_center().gap(px(10.)).rounded(px(6.)).text_size(px(13.)).hover(|s| s.bg(t.hover)).child(div().flex_1().min_w_0().child(label.to_string())).child(div().text_size(px(11.5)).text_color(t.fa).child(key.to_string()));
             let sep = || div().h(px(1.)).my(px(3.)).bg(t.bd);
             macro_rules! act { ($id:expr, $label:expr, $key:expr, $f:expr) => { it($id, $label, $key).on_click(cx.listener($f)) } }
             let (d1, d2, d3, p1, p2, p3, p4, p5, p6, p7, f1, f2, f3, f4) = (dir.clone(), dir.clone(), dir.clone(), paths.clone(), paths.clone(), paths.clone(), paths.clone(), paths.clone(), paths.clone(), paths.clone(), first.clone(), first.clone(), first.clone(), first.clone());

@@ -17,6 +17,8 @@ Debuggers live in `~/.tern/debuggers` on the machine that has the project (never
 
 PHP: Tern checks that the project's PHP has Xdebug (`php -m`). When it does not, it says how to add it (`pecl install xdebug`, then `zend_extension=xdebug` and `xdebug.mode=debug` in the php.ini that `php --ini` names). Tern never changes php.ini itself.
 
+(0.12.0) The Debug panel can be in a window of its own (for example on a second monitor while the code is in the main window): drag its rail button out of the rail, or right-click it → "Move to New Window"; opening the Debug panel then brings that window to the front (topic app: Tabs and panels in windows of their own).
+
 ## Starting
 
 - **Start Debugging / Continue**: the ▶ button of the Debug panel, Run → Start Debugging / Continue, F5 (VS Code and Zed keys), ⌃D (JetBrains keys) or ⌃⌥D (every preset; 0.9.1: Tern classic no longer has ⌃D, which deletes forward in text on a Mac). It starts the configuration picked in the panel's list (the button at the left of its toolbar), else the last one started, else the first one for the open file. While paused it continues.

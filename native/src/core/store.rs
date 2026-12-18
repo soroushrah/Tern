@@ -166,6 +166,9 @@ pub struct Settings {
     #[serde(rename = "remoteMacs", default)] pub remote_macs: Vec<RemoteMac>,
     /// (0.11.0) quitting with a codespace running was said once (codespaces keep running after Tern quits)
     #[serde(rename = "csQuitTold", default, skip_serializing_if = "std::ops::Not::not")] pub cs_quit_told: bool,
+    /// (0.12.0) Settings → General "Drag tabs out to new windows" (on by default, as VS Code's
+    /// workbench.editor.dragToOpenWindow): off, a tab dragged out of its tab bar stays in it
+    #[serde(rename = "dragOut", default = "yes")] pub drag_out: bool,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub last_ms: u64,
@@ -216,7 +219,31 @@ pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub ideas: Vec<crate::core::automation::Idea>,
     /// (0.11.1) the shell tabs of projects on this device, opened again at the next start (as VS Code does): where,
     /// named what, and what their screen showed
-    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub terms: Vec<SavedTerm> }
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub terms: Vec<SavedTerm>,
+    /// (0.12.0) where the main window was (display, place, size), opened there again at the next start
+    #[serde(rename = "mainWindow", default, skip_serializing_if = "Option::is_none")] pub main_window: Option<WinPlace>,
+    /// (0.12.0) the tabs moved into windows of their own, with each window's place: opened again at the next start
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub windows: Vec<SavedWin> }
+
+/// (0.12.0) What a window of its own holds: a tab or a panel. `kind`: "file" (id = its path), "session", "db" (a
+/// database tab), "web" (a page), "term" (a terminal), "view" (a whole panel: id = "database", "web", "docker",
+/// "agents", "review" or "debug"); `pid`: its project.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct Piece { pub kind: String, pub id: String, #[serde(default)] pub pid: String }
+/// (0.12.0) A window's place: the display it was on (its lasting id), where and how large on that display (from its
+/// top left), and whether it filled the screen.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct WinPlace { #[serde(default)] pub display: String, pub x: f32, pub y: f32, pub w: f32, pub h: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub full: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub max: bool }
+/// (0.12.0) A window of its own as saved: its tabs (in order), the one shown, its place.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SavedWin { pub pieces: Vec<Piece>, #[serde(default)] pub active: usize, #[serde(default, skip_serializing_if = "Option::is_none")] pub place: Option<WinPlace> }
+/// (0.12.0) The main window's saved place, read before the window opens (without reading the whole state).
+pub fn main_window_place() -> Option<WinPlace> {
+    #[derive(Deserialize)] struct Peek { #[serde(rename = "mainWindow", default)] main_window: Option<WinPlace> }
+    let t = std::fs::read_to_string(state_path()).ok()?;
+    serde_json::from_str::<Peek>(&t).ok()?.main_window
+}
 
 pub fn state_path() -> std::path::PathBuf {
     if let Ok(p) = std::env::var("TERN_NATIVE_STATE") { return p.into() }
@@ -330,9 +357,9 @@ pub fn run_dir(p: &Project, cwd: &str) -> String {
 }
 pub fn uid() -> String { let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0); format!("{:08x}", (n as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 32) }
 
-impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, automations: vec![], automations_paused: false, ideas: vec![], terms: vec![] } } }
+impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, automations: vec![], automations_paused: false, ideas: vec![], terms: vec![], main_window: None, windows: vec![] } } }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct SavedTerm { pub proj: String, pub title: String, pub cwd: String, #[serde(default)] pub text: String }
+pub struct SavedTerm { /** (0.12.0) its tab's id, kept (a window of its own holding it opens again with it) */ #[serde(default, skip_serializing_if = "String::is_empty")] pub id: String, pub proj: String, pub title: String, pub cwd: String, #[serde(default)] pub text: String }
 
 #[cfg(test)]
 mod state_file_tests {

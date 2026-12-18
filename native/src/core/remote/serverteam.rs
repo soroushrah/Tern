@@ -475,7 +475,7 @@ pub fn inbox_act_as(inner: &Arc<Inner>, root: &str, iid: &str, op: &str, comment
             if item.files.is_empty() { return Err("No files recorded for this item".into()) }
             let files: Vec<String> = item.files.iter().map(|f| f.strip_prefix(&format!("{}/", root.trim_end_matches('/'))).unwrap_or(f).to_string()).collect();
             let msg = item.title.split_once(" · ").map(|x| x.1.to_string()).unwrap_or(item.title.clone());
-            let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(root).env("PATH", crate::backend::extras::full_path()).output().map_err(|e| e.to_string());
+            let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(root).env("PATH", crate::backend::extras::full_path()).env("LC_ALL", "C").output().map_err(|e| e.to_string());
             let mut add = vec!["add", "--"]; add.extend(files.iter().map(|f| f.as_str()));
             let a = git(&add)?; if !a.status.success() { return Err(String::from_utf8_lossy(&a.stderr).trim().chars().take(300).collect()) }
             let mut c = vec!["commit", "-m", msg.as_str(), "--"]; c.extend(files.iter().map(|f| f.as_str()));
@@ -514,13 +514,18 @@ pub fn inbox_text(inner: &Inner, root: &str) -> String {
 
 /// A new session of the project in the machine's list (it starts with its first task or message), on the account of
 /// the device (or the session) that adds it.
-pub fn new_session(inner: &Inner, root: &str, title: &str, model: &str, effort: &str, mode: &str, role: &str, by: &str, sid: Option<&str>, worktree: bool) -> Result<String, String> {
+#[allow(clippy::too_many_arguments)]
+pub fn new_session(inner: &Inner, root: &str, title: &str, model: &str, effort: &str, mode: &str, role: &str, by: &str, sid: Option<&str>, worktree: bool) -> Result<String, String> { new_session_in(inner, root, title, model, effort, mode, role, by, sid, worktree, "") }
+/// (0.12.0) With its worktree branched from `repo` (a repository folder inside the project; empty: the project's own,
+/// or the one it holds).
+#[allow(clippy::too_many_arguments)]
+pub fn new_session_in(inner: &Inner, root: &str, title: &str, model: &str, effort: &str, mode: &str, role: &str, by: &str, sid: Option<&str>, worktree: bool, repo: &str) -> Result<String, String> {
     let sid = sid.filter(|s| !s.is_empty() && !s.contains('/')).map(String::from).unwrap_or_else(crate::core::store::uid);
     if host::reg_load(host::dir_of(inner)).iter().any(|e| e.sid == sid) { return Ok(sid) }
     let n = host::reg_load(host::dir_of(inner)).iter().filter(|e| e.project == root).count();
     let title: String = if title.trim().is_empty() { format!("Worker {}", n + 1) } else { title.trim().chars().take(40).collect() };
     // its own worktree here: its own branch, so it never edits the files the others edit
-    let wt = if worktree { Some(super::wt::local_create(root, &title).map_err(|e| e.trim_start_matches("fatal: ").chars().take(200).collect::<String>())?) } else { None };
+    let wt = if worktree { Some(super::wt::local_create_in(root, &title, repo).map_err(|e| e.trim_start_matches("fatal: ").chars().take(200).collect::<String>())?) } else { None };
     host::reg_add(inner, host::RegEntry { sid: sid.clone(), cwd: wt.as_ref().map(|w| w.path.clone()).unwrap_or(root.into()), project: root.into(), title,
         model: model.into(), effort: effort.into(), mode: mode.into(), role: role.into(), by_id: by.into(), last: team::now(), wt, ..Default::default() });
     Ok(sid)
@@ -610,7 +615,7 @@ pub async fn tool(inner: &Arc<Inner>, sid: &str, tool: &str, a: &serde_json::Val
             // a worker gets the permission mode of the session that adds it (its manager), unless asked for another
             let mine = host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == sid).map(|e| e.mode).filter(|m| !m.is_empty());
             let mode = crate::core::team::worker_mode(Some(g("mode")).as_deref(), mine.as_deref()).unwrap_or_default();
-            let new = match new_session(inner, &root, &g("title"), &g("model"), &g("effort"), &mode, &g("role"), &by, None, a["worktree"] == true) { Ok(x) => x, Err(e) => return Some(Err(e)) };
+            let new = match new_session_in(inner, &root, &g("title"), &g("model"), &g("effort"), &mode, &g("role"), &by, None, a["worktree"] == true, &g("repo")) { Ok(x) => x, Err(e) => return Some(Err(e)) };
             let note = match host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == new).and_then(|e| e.wt) { Some(w) => format!(" in its own worktree (branch {})", w.branch), None => String::new() };
             let task = g("task");
             if task.trim().is_empty() { return Some(Ok(format!("Added {} (id {new}){note}. It starts with its first task (tern_send).", title_of(inner, &new)))) }

@@ -318,7 +318,7 @@ When a new bug is reported and fixed, add it here in the same change.
 ## Files out of Tern (0.9.1)
 
 93. **Dragging out of Tern reaches Finder** ("the pointer does not come out of Tern, it goes behind the borders"): a
-    tree row, several selected rows or a file tab dragged past the window's edge is a macOS drag (file URLs for this
+    tree row or several selected rows (0.12.0: no longer a file tab, which gets a window of its own, the owner's decision; #160) dragged past the window's edge is a macOS drag (file URLs for this
     Mac's files: Finder copies, ⌘ moves; file promises for another machine's: Finder names the place and Tern fetches
     them there, folders whole, never over a file). Inside the window it stays Tern's own drag: rows still move into
     folders (also after leaving the window and coming back), tabs still reorder, Finder's files dropped on the tree
@@ -608,3 +608,76 @@ When a new bug is reported and fixed, add it here in the same change.
    choices were empty boxes. "SSH goes" and others were rows of buttons, one per machine. Every growing list (machines,
    keys, people, connectors, projects) is a dropdown now. Check: each choice shows its label, and a list of 10 items
    still fits.
+
+## Windows of their own (0.12.0, plans/0.12.0-windows.md)
+
+160. **Tearing a tab off never fights reordering** (the owner's key test, Chrome's rules): inside its tab bar, and
+    wobbling within a margin around it, a drag only reorders; out of the bar the tab becomes a window at once and
+    that window follows the pointer; over any Tern tab bar that can hold it (its own, the main window's, another
+    window's) it joins at the place shown and the window made during the drag goes; let go away from every bar it
+    stays a window; with Settings → General → "Drag tabs out to new windows" off nothing tears off. For every kind of
+    tab (file, session, database, web, terminal) and panel (Docker, Agents / Inbox, Review, Debug, Databases, Web),
+    in the main window and in a window of its own. Tests: `file_tabs_follow_the_drag_rules`,
+    `session_tabs_follow_the_drag_rules`, `database_tabs_follow_the_drag_rules`, `web_tabs_follow_the_drag_rules`,
+    `terminal_tabs_follow_the_drag_rules`, `the_docker_panel_follows_the_drag_rules`,
+    `the_agents_panel_follows_the_drag_rules`, `the_review_panel_follows_the_drag_rules`,
+    `the_debug_panel_follows_the_drag_rules`.
+161. **Every key and menu item acts in the window it came from**: in a window of its own ⌘S saves its file (never the
+    main window's), ⌘W closes its tab, ⌘F finds in it, ⌘⇧] / ⌘⇧[ switch its tabs, Search Everywhere, Settings,
+    questions and messages open there (the window in use); a popup that is open stays where it was asked for. Tests:
+    `tabs_move_to_windows_of_their_own_and_back`, `next_tab_switches_the_tabs_of_a_window_of_its_own`,
+    `a_session_and_the_database_share_a_window`.
+162. **One thing is in one window**: a tab or panel in a window of its own is left out of the main window (never one
+    editor or chat drawn twice); asked for in the main window (the tree, a notification, the rail, Claude's
+    db_show), its window comes to the front with it. A tab closed elsewhere leaves its window; a window left empty
+    closes. Tests: `a_session_and_the_database_share_a_window`, `a_window_whose_tabs_close_elsewhere_goes_away`.
+163. **Windows come back where they were, or on screen**: each window's display, place, size and tabs (and the main
+    window's place) are kept; a display that is gone opens it on the main display, inside it; tabs that are gone are
+    left out. Window sizes are the screen's points, never Tern's zoomed sizes (they came out 10% too large). Test:
+    `windows_are_remembered_and_restored`; live: a saved window opened at exactly its place.
+164. **Cards and menus stay inside the window, at any width** (owner, 2026-12-18: the update card ran past the right
+    edge when its text was long): a flex child holding text has `min_w_0` so its text wraps (one rule, applied in
+    every file); menus opened at the pointer are kept inside with `kit::menu_x` (the session menu ran past the edge at
+    the default interface size); wide popups have a max width. Test:
+    `the_update_card_and_popups_stay_inside_a_narrow_window`.
+165. **A web page is always in a window**: a page moves live into the window that shows it, and a window of its own
+    closing puts its pages back into the main window first (a page without a window crashes when placed).
+166. **A window's red button**: the main window's asks "Quit Tern?" (#12); a window of its own closes with its tabs, as
+    closing each would (a file saved; a file with an open question or a console with changes not committed stays
+    and says why; a panel goes back to the rail).
+167. **Tern never orders Claude to use worktrees** (owner, 0.12.0): the team rules said "code workers get their own
+    worktree", a choice turned into a wall. Claude decides (a worktree when several sessions change the same
+    repository; a lone worker or a short task needs none), in the server instructions, tern_new_session's description,
+    the manager's brief and the manual. Building blocks, no walls.
+168. **A worktree works in a project folder that only holds the repository** (0.12.0: the project ~/IDE around the
+    checkout ~/IDE/tern gave "not a git repository" for tern_new_session with worktree): a folder outside any repository
+    uses the one repository directly inside it; several are named ("say which one (repo)"); none is said plainly.
+    `repo` chooses one and never leads out of the project; merge and remove find the repository from the worktree
+    itself. The same for the window, automations and a Tern Server's team. Tests:
+    `a_project_folder_holding_one_repository_branches_from_it`, `several_repositories_are_named_and_none_is_said`,
+    `repo_stays_inside_the_project`, `a_worker_gets_a_worktree_in_a_project_folder_that_holds_the_repository`.
+169. **Windows of their own never cost redraws or work by themselves** (review 0.12.0): the pointer moving or a scroll
+    over a window of its own redrew every window; going from one Tern window to another ran the "back in front"
+    resync (the tree read again, git status) at each click. Now only an event that changed something redraws, and
+    Tern is "back in front" only from the back.
+170. **A box moved to another window keeps working** (review 0.12.0): a text box hears focus only in the window it was
+    made in (gpui-component), so in another window its caret did not show when focused from code and its Focus / Blur
+    events did not come (the chat's warm-up). Each box drawn in another window gets that window's hooks (its text,
+    cursor and undo kept).
+171. **What a window of its own opens for the main window shows there** (review 0.12.0): a file opened from a chat
+    window joined the main window's tabs while the main window stayed on Databases (or another project). Now the main
+    window shows it, in its project, and comes to the front; a panel in a window of its own shows the project the main
+    window shows; the quit question is asked in the main window. Tests: `a_file_opened_from_a_chat_window_opens_in_the_main_window`,
+    `a_panel_window_follows_the_main_windows_project`.
+172. **A window holding a terminal or a database console comes back** (review 0.12.0: their ids changed at every
+    start, the window was dropped and the saved list written over): their ids are kept, and a saved window whose tabs
+    are not ready yet waits instead of being lost. Test: `a_window_with_a_terminal_and_a_console_comes_back`.
+173. **A click is never lost to a drag** (0.12.0): GPUI makes a press that moves 2 points a drag; a drag that ends on its
+    own tab or rail button without leaving the bar is a click on it (a rail button always opens its panel, #10). A
+    drag whose button-up never came is forgotten, never carried on by the next press. Test:
+    `a_shaky_click_on_a_rail_button_or_a_tab_still_acts`.
+174. **git's messages are read in English** (review 0.12.0): Tern matched "not a git repository" / "nothing to commit",
+    which a translated git (Linux servers, Homebrew) words otherwise; git runs with LC_ALL=C. Checkpoints keep to the
+    folder's own repository (only worktrees look for the one a folder holds); a linked worktree or a link beside the
+    repository is never counted as another repository.
+

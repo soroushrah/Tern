@@ -16,6 +16,7 @@ Settings is a popup with its sections on the left, in groups (0.10.0): General, 
 
 - "Theme": System / Dark / Light (default Dark; 0.11.1: System follows the device's light or dark as it changes). Also the action "Toggle Light/Dark Theme" (no default key; Find Action or a key the user assigns) and tern_action Tern.ToggleTheme.
 - "Auto-save": On / Off (default On). "Write changes to disk as you type, when switching away and before sending to Claude": saves 0.9 s after typing stops, when Tern's window loses focus, before a message goes to Claude, and on quit. Off: only ⌘S (and closing a tab) saves.
+- (0.12.0) "Drag tabs out to new windows": On / Off (default On). A tab dragged out of its tab bar becomes a window of its own (topic app: Tabs and panels in windows of their own). Off: it stays in its bar.
 - "Copy on select": On / Off (default On). "Claude chat & terminal, like the Claude Code CLI": selecting text with the mouse in the chat or a terminal copies it immediately.
 - "Editor font size": 12 / 13 / 14 / 15 / 16 / 18 (default 14). The code editor's font size.
 - (0.11.1) "Terminal font size": 11 / 12 / 13 / 14 / 15 / 16 / 18 (default 13).

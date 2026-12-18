@@ -22,7 +22,7 @@ The terminal panel (bottom of the middle column) holds the project's terminal ta
 - Header: the tabs, "+" (new shell tab), the dev-address chip, the maximize button, and buttons for the active tab: "Stop" (task running or waiting), "Ask Claude to fix" (task failed), "Run again" (task finished, failed, stopped or skipped).
 - Tab icon: spinner = running; amber ring = waiting its turn (a heavy build queued, or a later step); green ✓ = finished with exit code 0; red × = failed; grey × = skipped (an earlier step failed); stop icon = stopped; terminal icon = a shell.
 - New shell tabs are named "Terminal 1", "Terminal 2"…; task tabs are named after the task; "Open Terminal Here" tabs after the folder.
-- Click a tab to show it; the last tab picked is remembered per project. Double-click a tab's name to rename it (at most 40 characters; Enter or clicking away keeps it, Esc cancels). Drag a tab onto another to reorder.
+- Click a tab to show it; the last tab picked is remembered per project. Double-click a tab's name to rename it (at most 40 characters; Enter or clicking away keeps it, Esc cancels). Drag a tab onto another to reorder; (0.12.0) out of the bar, it gets a window of its own (right-click: "Move Tab to New Window"; topic app).
 - × on a tab closes it and kills what runs in it (no question asked).
 - Terminal tabs live as long as Tern runs; they are not restored after a restart.
 

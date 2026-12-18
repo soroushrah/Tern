@@ -9,6 +9,7 @@ mod core;
 #[cfg(feature = "ui")] mod ui;
 #[cfg(feature = "ui")] mod app;
 #[cfg(all(test, feature = "ui"))] mod uitests;
+#[cfg(all(test, feature = "ui"))] mod uitests_wins;
 #[cfg(feature = "tour")] mod uitour;
 
 

@@ -183,7 +183,10 @@ pub enum Step {
     Filter { prompt: String, #[serde(default, skip_serializing_if = "Option::is_none")] model: Option<String> },
     /// start a session (a tab you can watch) or use one by title; with its model, effort and mode; optionally its own worktree
     Session { #[serde(default)] title: String, #[serde(default, skip_serializing_if = "Option::is_none")] model: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] effort: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")] mode: Option<String>, #[serde(default)] worktree: bool, #[serde(default)] reuse: bool },
+        #[serde(default, skip_serializing_if = "Option::is_none")] mode: Option<String>, #[serde(default)] worktree: bool, #[serde(default)] reuse: bool,
+        /// (0.12.0) with worktree: the repository folder inside the project to branch from (empty: the project's own, or
+        /// the only one its folder holds)
+        #[serde(default, skip_serializing_if = "String::is_empty")] repo: String },
     /// hand the session a task ({{item}}, {{item.title}}, {{item.text}}, {{item.url}}, {{report}} are filled in)
     Send { text: String },
     /// wait for the session's report (up to N minutes; 0: no limit)
@@ -786,7 +789,7 @@ mod safety_080 {
     fn an_automation_with_bypass_is_refused() {
         let mut a: Automation = serde_json::from_value(json!({"id": "a", "name": "x", "trigger": {"kind": "manual"}, "steps": [{"kind": "session", "mode": "bypassPermissions"}]})).unwrap();
         assert!(check(&a).is_err());
-        a.steps = vec![Step::Session { title: String::new(), model: None, effort: None, mode: Some("acceptEdits".into()), worktree: false, reuse: false }];
+        a.steps = vec![Step::Session { title: String::new(), model: None, effort: None, mode: Some("acceptEdits".into()), worktree: false, reuse: false, repo: String::new() }];
         assert!(check(&a).is_ok());
     }
     /// The card is data: it never becomes part of the instructions, its text sits in a fence it cannot close.

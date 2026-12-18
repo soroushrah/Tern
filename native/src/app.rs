@@ -1,6 +1,6 @@
 //! The window: GPUI's app, its menus and the workspace (built with the feature "ui", the default).
 use crate::{assets, core, ui};
-use gpui_kit::{point, px, size, App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
+use gpui_kit::{point, px, size, App, AppContext, TitlebarOptions, WindowOptions};
 use std::borrow::Cow;
 
 gpui_kit::actions!(app, [Quit, Hide, HideOthers, ShowAll]);
@@ -17,7 +17,8 @@ pub fn app_menu(cx: &mut App) {
     cx.on_action(|_: &ui::update::AboutTern, cx| ui::shell::with_ws(cx, |w, _, cx| w.flash(&format!("Tern {} · a light IDE with Claude Code built in", core::update::current()), cx)));
     cx.on_action(|_: &ui::update::NewWindow, cx| ui::shell::with_ws(cx, |w, _, cx| match core::instance::open_new_window() { Ok(n) => w.flash(&format!("Tern {n} is opening: open a project there"), cx), Err(e) => w.flash(&format!("Could not open a new window: {e}"), cx) }));
     // (0.11.1) the Window and Help menus
-    cx.on_action(|_: &ui::update::MinimizeWindow, cx| ui::shell::with_ws(cx, |_, window, _| window.minimize_window()));
+    // (0.12.0) the window in use; from the main window, the windows of their own go with it
+    cx.on_action(|_: &ui::update::MinimizeWindow, cx| ui::shell::with_ws(cx, |w, window, _| w.wins_minimize(window)));
     // ⌘M is macOS's own (as ⌘H): the Window menu's Minimize, never one of Tern's shortcuts
     cx.bind_keys([gpui_kit::KeyBinding::new("cmd-m", ui::update::MinimizeWindow, None)]);
     cx.on_action(|_: &ui::update::ZoomWindow, cx| ui::shell::with_ws(cx, |_, window, _| window.zoom_window()));
@@ -250,6 +251,13 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         MenuItem::action("Minimize", ui::update::MinimizeWindow),
         MenuItem::action("Zoom", ui::update::ZoomWindow),
         MenuItem::separator(),
+        // (0.12.0) tabs and panels in windows of their own (macOS' names; ui/wins.rs)
+        run("Move Tab to New Window", "Tern.MoveTabToNewWindow"),
+        run("Move to Main Window", "Tern.MoveToMainWindow"),
+        run("Merge All Windows", "Tern.MergeAllWindows"),
+        MenuItem::separator(),
+        run("Reset Layout", "Tern.ResetLayout"),
+        MenuItem::separator(),
     ] },
     Menu { name: "Help".into(), disabled: false, items: vec![
         MenuItem::action("Ask Claude about Tern…", ui::update::HelpAsk),
@@ -268,16 +276,22 @@ pub fn run() {
     let app = gpui_kit::application().with_assets(assets::Assets);
     app.on_open_urls(move |urls| { for u in urls { let _ = open_tx.unbounded_send(u); } });
     // a click on the Dock icon: show the window again (after the red close button hid it)
-    app.on_reopen(|cx| { cx.activate(true); if let Some(w) = cx.windows().first() { let _ = w.update(cx, |_, window, _| window.activate_window()); } });
+    // (0.12.0) the main window (with the windows of their own), not whichever window GPUI lists first
+    app.on_reopen(|cx| { cx.activate(true);
+        let ws = cx.try_global::<ui::shell::WsHandle>().and_then(|h| h.0.upgrade());
+        let main = ws.as_ref().and_then(|ws| ws.read(cx).wins.main).or_else(|| cx.windows().first().copied());
+        if let Some(ws) = ws { ws.read(cx).wins_reopen(); }
+        if let Some(w) = main { let _ = w.update(cx, |_, window, _| window.activate_window()); } });
     app.run(move |cx: &mut App| {
         gpui_kit::init(cx);
         gpui_component::init(cx);
         ui::chat::bind_keys(cx); ui::overlays::bind_keys(cx); ui::choice::bind_keys(cx); ui::webpanel::bind_keys(cx); ui::actions::bind(cx, &core::keymap::load().0);
         let _ = cx.text_system().add_fonts(assets::FONTS.iter().map(|b| Cow::Borrowed(*b)).collect());
         app_menu(cx);
-        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+        // (0.12.0) where it was last time, on its display (else 1440×900 in the middle)
+        let (bounds, display) = ui::wins::main_bounds(cx);
         let opts = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(bounds), display_id: display,
             titlebar: Some(TitlebarOptions { title: Some(if core::instance::is_main() { "Tern".into() } else { format!("Tern {}", core::instance::n()).into() }), appears_transparent: true, traffic_light_position: Some(point(px(18.), px(10.))) }),
             window_min_size: Some(size(px(800.), px(500.))),
             ..Default::default()

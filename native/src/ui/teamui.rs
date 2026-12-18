@@ -122,7 +122,7 @@ impl Workspace {
             for (i, r) in v["removed"].as_array().cloned().unwrap_or_default().iter().enumerate() {
                 let person = r["person"].as_str().unwrap_or("").to_string(); let p7 = person.clone();
                 body = body.child(div().py(px(5.)).flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(t.fa)
-                    .child(div().flex_1().child(format!("{person} removed · {} days to undo", r["days_left"])))
+                    .child(div().flex_1().min_w_0().child(format!("{person} removed · {} days to undo", r["days_left"])))
                     .child(b(format!("tm-undo-{i}"), "Undo").on_click(cx.listener(move |w, _, _, cx| w.team_set(json!({ "op": "undo", "person": p7 }), cx)))));
             }
             // Add a person: a pairing string for their device

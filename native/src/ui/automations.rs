@@ -445,7 +445,7 @@ impl Workspace {
                     let p = format!("{}{}{}", au::fill(&prompt, &run.item, report.as_deref()), if prompt.contains("{{item") { String::new() } else { format!("\n\n{}", au::card_block(&run.item)) }, report.as_ref().map(|r| format!("\n\nThe session's report:\n<report>\n{r}\n</report>")).unwrap_or_default());
                     let (aid2, rid2, tl) = (aid.to_string(), rid.to_string(), au::Tools::Named(tools.clone()));
                     std::thread::spawn(move || { let r = au::claude_call(&p, model.as_deref(), &cwd, 600, &tl); emit(format!("auto\u{1}step\u{1}{aid2}\u{1}{rid2}\u{1}act"), r.map(|(t, c)| json!({"text": t, "cost": c}))); }); return }
-                Step::Session { title, model, effort, mode, worktree, reuse } => {
+                Step::Session { title, model, effort, mode, worktree, reuse, repo } => {
                     // (0.8.0) one saved before this rule: refused when it starts, and said
                     if mode.as_deref() == Some("bypassPermissions") { self.auto_finish(aid, rid, "failed", "A session an automation starts cannot skip permissions (bypassPermissions): change its mode to ask, accept edits or plan", cx); return }
                     let Some(pid) = pid.clone() else { self.auto_finish(aid, rid, "failed", "No project to work in: set the automation's project", cx); return };
@@ -455,7 +455,7 @@ impl Workspace {
                     let own = self.auto_sessions(aid);
                     let exact = self.project_by_id(&pid).and_then(|p| p.sessions.iter().find(|s| s.title.eq_ignore_ascii_case(&name)).map(|s| s.id.clone()));
                     let sid = if reuse { exact } else if own.len() >= a.max_sessions.unwrap_or(3).max(1) as usize { own_free.first().cloned().or_else(|| own.iter().min_by_key(|s| self.project_by_id(&pid).map(|p| p.team.iter().filter(|t| &t.to == *s && t.status == "sent").count()).unwrap_or(0)).cloned()) } else { None };
-                    let sid = match sid { Some(s) => Ok(s), None => self.team_new_session(&pid, &name, model, effort, mode, worktree, cx).inspect(|s| { if let Some(x) = self.sess_mut(s) { x.role = Some("automation".into()); } }) };
+                    let sid = match sid { Some(s) => Ok(s), None => self.team_new_session_in(&pid, &name, model, effort, mode, worktree, &repo, cx).inspect(|s| { if let Some(x) = self.sess_mut(s) { x.role = Some("automation".into()); } }) };
                     match sid { Ok(s) => { if let Some(r) = self.auto_run_mut(aid, rid) { r.session = Some(s.clone()); } let t = self.sess(&s).map(|x| x.title.clone()).unwrap_or_default(); self.auto_step_done(aid, rid, at, &format!("Session: {t}")); }
                         Err(e) => { self.auto_finish(aid, rid, "failed", &e, cx); return } }
                 }

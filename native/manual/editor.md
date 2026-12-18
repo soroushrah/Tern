@@ -17,7 +17,7 @@ The editor shows the project's open files as tabs with a code editor (syntax hig
 - Each tab: file badge, name, a clay dot when Claude changed the file, an amber dot when it has unsaved edits (shown only when it has no clay dot), and × to close.
 - Closing a tab with unsaved edits saves them first; there is no "discard changes?" question.
 - ⌥-click on a tab's × closes all other tabs.
-- Drag a tab onto another to reorder.
+- Drag a tab onto another to reorder. (0.12.0) Drag it out of the tab bar: the file gets a window of its own (it is no longer a drag to Finder; drag the file from the tree for that); right-click a tab: "Move Tab to New Window", "Close Tab". Topic app: Tabs and panels in windows of their own.
 - "Close Tab" (⌘W) closes the active tab. "Previous Tab" (⌘⇧[) and "Next Tab" (⌘⇧]) switch tabs, wrapping around at the ends. (0.9.3) They switch the tabs of where you are: the terminal's tabs when a terminal has the keyboard, the Claude sessions when Claude's message box has it, the database tabs in Databases, the pages in Web, else the open files.
 - Above the code: breadcrumbs with the file's path relative to the project, then (0.8.4) the symbols that hold the
   cursor (for example `Cart › total`, each with a kind letter: C class, I interface, f function, m method, K constant,

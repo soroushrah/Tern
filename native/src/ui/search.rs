@@ -564,7 +564,7 @@ impl Workspace {
                 .child(chip("find-regex", ".*", "Regex (⌥X)", r_on).on_click(cx.listener(|w, _, _, cx| w.find_toggle("regex", cx))))
                 .child(div().flex_1().min_w(px(120.)).children(mask.map(|m| Input::new(&m).small())))
                 .child(chip("find-replace", "Replace", "Replace in Files (⌘⇧R)", replacing).font_family(".SystemUIFont").on_click(cx.listener(move |w, _, _, cx| w.find_replace_mode(!replacing, cx)))))
-            .when_some(with, |d, wi| d.child(div().flex().items_center().gap(px(8.)).child(div().flex_1().child(Input::new(&wi).small()))
+            .when_some(with, |d, wi| d.child(div().flex().items_center().gap(px(8.)).child(div().flex_1().min_w_0().child(Input::new(&wi).small()))
                 .child(chip("find-preserve", "AB", "Preserve case (⌥P): User → Account, USER → ACCOUNT", PRESERVE.with(|p| p.get())).on_click(cx.listener(|w, _, _, cx| w.find_toggle("preserve", cx))))
                 .child(primary(t).id("find-replace-all").relative().child(probe("find-replace-all")).child(format!("Replace All ({})", s.hits.iter().enumerate().filter(|(i, h)| !s.off_hits.contains(i) && !s.off_files.contains(&h.path)).count())).on_click(cx.listener(|w, _, window, cx| w.find_replace_all(window, cx)))))));
         let status: String = if is_text && !fixed {
@@ -581,7 +581,7 @@ impl Workspace {
             .on_action(cx.listener(|w, _: &FindCase, _, cx| w.find_toggle("case", cx))).on_action(cx.listener(|w, _: &FindWords, _, cx| w.find_toggle("word", cx))).on_action(cx.listener(|w, _: &FindRegex, _, cx| w.find_toggle("regex", cx))).on_action(cx.listener(|w, _: &FindPreserveCase, _, cx| { if w.overlay.as_ref().is_some_and(|o| o.sr.replacing) { w.find_toggle("preserve", cx); } }))
             .child(div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("search", 18., t.blue))
                 .when_some(o.scope.clone(), |d, sc| d.child(div().id("scopechip").flex().items_center().gap(px(5.)).px(px(8.)).h(px(24.)).rounded(px(7.)).bg(t.chip).text_size(px(12.5)).text_color(t.mu).child(icon("folder", 12., t.mu)).child(sc.strip_prefix(&format!("{root}/")).unwrap_or(&sc).to_string()).child(icon("x", 11., t.mu)).on_click(cx.listener(|w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.scope = None; o.fixed = false; o.sr.fixed_rows = None; } w.search_query(cx); cx.notify(); }))))
-                .child(div().flex_1().child(Input::new(&inp).appearance(false))))
+                .child(div().flex_1().min_w_0().child(Input::new(&inp).appearance(false))))
             .child(div().flex().gap(px(4.)).px(px(10.)).py(px(6.)).border_b_1().border_color(t.bd).children(tabs))
             .children(find_bar)
             .when_some(note, |d, nt| d.child(div().px(px(16.)).py(px(6.)).text_size(px(12.5)).text_color(t.amber).child(nt)))

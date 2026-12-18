@@ -846,7 +846,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             }
             blocking(move || Ok(match s("op").as_str() {
                 "create" => {
-                    let w = super::wt::local_create(&root, &s("name"))?;
+                    let w = super::wt::local_create_in(&root, &s("name"), &s("repo"))?;
                     // the session it is for (a window's ⎇): the machine keeps its worktree, so every device has it
                     let sid = s("sid");
                     if !sid.is_empty() && !sid.contains('/') && !sid.contains('~') {
@@ -913,7 +913,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         Op::Call { f, args } if f == "team_new_session" => {
             let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
-            { let sid = super::serverteam::new_session(inner, &s("root"), &s("title"), &s("model"), &s("effort"), &s("mode"), &s("role"), guest, args["sid"].as_str(), args["worktree"] == true)?;
+            { let sid = super::serverteam::new_session_in(inner, &s("root"), &s("title"), &s("model"), &s("effort"), &s("mode"), &s("role"), guest, args["sid"].as_str(), args["worktree"] == true, &s("repo"))?;
                 // with its worktree: the window shows where it works
                 match reg_load(dir_of(inner)).into_iter().find(|e| e.sid == sid).and_then(|e| e.wt) { Some(w) => json!({ "sid": sid, "wt": w }), None => json!(sid) } }
         }

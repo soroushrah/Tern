@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 /// A console as it is kept between runs of Tern (its SQL, where it runs, its commit mode).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct SavedConsole { pub conn: String, #[serde(default)] pub db: String, pub title: String, #[serde(default)] pub sql: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub auto: Option<bool> }
+pub struct SavedConsole { /** (0.12.0) its tab's id, kept (a window of its own holding it opens again with it) */ #[serde(default, skip_serializing_if = "String::is_empty")] pub id: String, pub conn: String, #[serde(default)] pub db: String, pub title: String, #[serde(default)] pub sql: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub auto: Option<bool> }
 
 /// A web page kept in the web panel's list.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

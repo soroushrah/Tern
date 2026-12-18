@@ -11,6 +11,10 @@ thread_local! { static VIEW_W: std::cell::Cell<gpui_kit::Pixels> = const { std::
 /// The window's width, set at the start of every frame (popups size themselves to it).
 pub fn set_view_width(w: gpui_kit::Pixels) { VIEW_W.with(|c| c.set(w)); }
 /// A popup's width: its own (zoomed), but never wider than the window, keeping a 16-point margin on each side.
+/// (0.12.0) Where a menu `w` wide (Tern's sizes, zoomed like everything) opens at `at` so that it stays inside a window
+/// `vw` wide: moved left when it would run past the right edge (windows of their own can be narrow). One rule for
+/// every menu opened at the pointer.
+pub fn menu_x(at: gpui_kit::Pixels, w: f32, vw: gpui_kit::Pixels) -> gpui_kit::Pixels { at.min(vw - px(w) - gpui_kit::px(8.)).max(gpui_kit::px(4.)) }
 pub fn fit_w(w: f32) -> gpui_kit::Pixels { px(w).min(VIEW_W.with(|c| c.get()) - gpui_kit::px(32.)).max(gpui_kit::px(200.)) }
 
 /// <Icon n=… s=… c=…>: Tern's 24×24 line icons, stroke 1.6

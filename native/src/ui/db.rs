@@ -186,7 +186,19 @@ impl Workspace {
     pub fn db_tab_key(&self, tab: &str) -> String { self.db_tab_cfg(tab).map(|c| c.key()).unwrap_or_default() }
     fn db_key_cfg(&self, key: &str) -> Option<DbConn> { match key.split_once('#') { Some((_, tab)) => self.db_tab_cfg(tab), None => self.db_conn(key) } }
     /// The tabs of the active project.
-    pub fn db_visible(&self) -> Vec<&DbTab> { let p = self.saved.active_id.clone().unwrap_or_default(); self.db.tabs.iter().filter(|t| t.project == p).collect() }
+    /// The active project's database tabs this window shows ((0.12.0) not those in another window; a window holding one
+    /// tab shows that tab).
+    pub fn db_visible(&self) -> Vec<&DbTab> {
+        let p = self.saved.active_id.clone().unwrap_or_default();
+        if let Some(pc) = self.wins.cur_piece().filter(|pc| pc.kind == "db") { return self.db.tabs.iter().filter(|t| t.id == pc.id).collect() }
+        self.db.tabs.iter().filter(|t| t.project == p && !self.wins.elsewhere("db", &t.id)).collect()
+    }
+    /// (0.12.0) A database tab dropped onto another: it takes that place.
+    pub fn db_move_tab(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        let (Some(i), Some(j)) = (self.db.tabs.iter().position(|x| x.id == from), self.db.tabs.iter().position(|x| x.id == to)) else { return };
+        if i == j { return }
+        let t = self.db.tabs.remove(i); self.db.tabs.insert(j, t); cx.notify();
+    }
     /// The tab shown: the active one if it is this project's, else this project's last.
     pub fn db_shown(&self) -> Option<String> { let v = self.db_visible(); self.db.active.clone().filter(|a| v.iter().any(|t| &t.id == a)).or_else(|| v.last().map(|t| t.id.clone())) }
     /// Nothing to show in the middle: no tab of this project, or the tabs hidden.
@@ -516,7 +528,7 @@ impl Workspace {
     pub fn db_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.db_restore(window, cx);
         div().flex_1().min_w_0().min_h_0().flex().flex_col().rounded(px(14.)).bg(t.island).border_1().border_color(t.bd).overflow_hidden()
-            .child(self.db_tabs_bar(t, cx))
+            .when(!self.wins.own_bar_hidden(), |d| d.child(self.db_tabs_bar(t, cx)))
             .child(self.db_tab_body(t, window, cx))
             .into_any_element()
     }
@@ -590,7 +602,7 @@ impl Workspace {
         cx.notify();
     }
     /// The consoles kept from the last time, opened again the first time this project shows Databases.
-    fn db_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn db_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.project().cloned() else { return };
         if self.db.restored.contains(&p.id) { return }
         // a remote project's consoles are on the other Mac: once its store has come
@@ -602,6 +614,8 @@ impl Workspace {
         for c in consoles.clone() {
             if self.db_conn(&c.conn).is_none() { continue }
             let id = self.db_new_tab(&c.conn, c.title.clone(), TabKind::Console { db: c.db.clone() }, window, cx);
+            // (0.12.0) its id of last time (a window of its own holding it opens again with it)
+            let id = if !c.id.is_empty() && !self.db.tabs.iter().any(|t| t.id == c.id) { if let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == id) { t.id = c.id.clone(); } if self.db.active.as_deref() == Some(id.as_str()) { self.db.active = Some(c.id.clone()); } c.id.clone() } else { id };
             if let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == id) { t.auto = c.auto; if let Some(ed) = t.editor.clone() { ed.update(cx, |s, cx| s.set_value(c.sql.clone(), window, cx)); } }
         }
         if !consoles.is_empty() { self.db.hide_tabs = false; }
@@ -610,7 +624,7 @@ impl Workspace {
     pub fn db_sync_saved(&mut self, cx: &gpui_kit::App) -> bool {
         let projects: Vec<Project> = self.saved.projects.iter().filter(|p| self.db.restored.contains(&p.id)).cloned().collect();
         for p in projects {
-            let now: Vec<SavedConsole> = self.db.tabs.iter().filter(|t| t.project == p.id).filter_map(|t| match &t.kind { TabKind::Console { db } => Some(SavedConsole { conn: t.conn.clone(), db: db.clone(), title: t.title.clone(), sql: t.editor.as_ref().map(|e| e.read(cx).value().to_string()).unwrap_or_default(), auto: t.auto }), _ => None }).collect();
+            let now: Vec<SavedConsole> = self.db.tabs.iter().filter(|t| t.project == p.id).filter_map(|t| match &t.kind { TabKind::Console { db } => Some(SavedConsole { id: t.id.clone(), conn: t.conn.clone(), db: db.clone(), title: t.title.clone(), sql: t.editor.as_ref().map(|e| e.read(cx).value().to_string()).unwrap_or_default(), auto: t.auto }), _ => None }).collect();
             let (kept, remote, folder) = match db_where(&p.root) {
                 Some((mac, path)) => match self.db.remote_store.get(&mac) { Some(s) => (s.folder(&path).consoles, true, path), None => continue },
                 None => (self.db.store.folder(&p.root).consoles, false, p.root.clone()),
@@ -721,17 +735,28 @@ impl Workspace {
         cx.notify();
     }
     fn db_tabs_bar(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let gw = self.wins.cur_id();
         let active = self.db_shown();
+        let order: Vec<String> = self.db_visible().iter().map(|x| x.id.clone()).collect(); let n = order.len();
+        let hint = self.wins.hint.clone().filter(|h| h.0 == crate::ui::wins::MAIN && h.1 == "db").map(|h| h.2);
         let conns = self.db_conns();
         div().h(px(42.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd)
-            .child(div().id("db-tabs").flex_1().min_w_0().flex().items_center().gap(px(4.)).overflow_x_scroll().children(self.db_visible().into_iter().map(|x| { let on = active.as_deref() == Some(&x.id); let (id1, id2) = (x.id.clone(), x.id.clone());
+            .child(div().id("db-tabs").relative().child(crate::ui::wins::geo(gw, "bar:db".into())).flex_1().min_w_0().flex().items_center().gap(px(4.)).overflow_x_scroll().children(self.db_visible().into_iter().enumerate().map(|(i, x)| { let on = active.as_deref() == Some(&x.id); let (id1, id2) = (x.id.clone(), x.id.clone());
+                let (drag_id, drop_id, over_id, menu_id, pid, order, tt) = (x.id.clone(), x.id.clone(), x.id.clone(), x.id.clone(), x.project.clone(), order.clone(), *t);
                 let env = conns.iter().find(|c| c.id == x.conn).map(|c| c.env).unwrap_or_default();
                 div().id(SharedString::from(format!("dbtab-{}", x.id))).relative().child(probe(format!("dbtab-{}", x.id))).flex_none().cursor_pointer().h(px(30.)).max_w(px(220.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(8.)).text_size(px(13.))
                     .when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
                     .child(div().size(px(6.)).rounded(px(3.)).bg(env_color(t, env))).child(icon(if matches!(x.kind, TabKind::Console { .. }) { "term" } else { "table" }, 12., t.mu))
                     .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone()))
                     .child(div().id(SharedString::from(format!("dbtabx-{}", x.id))).relative().child(probe(format!("dbtabx-{}", x.id))).flex_none().rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 11., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.db_close_tab(&id2, true, cx); })))
-                    .on_click(cx.listener(move |w, _, _, cx| { w.db.active = Some(id1.clone()); cx.notify(); })) })))
+                    .on_click(cx.listener(move |w, _, _, cx| { w.db.active = Some(id1.clone()); cx.notify(); }))
+                    // (0.12.0) drag onto another tab to put it there; out of the bar, into a window of its own; a right-click: its menu
+                    .child(crate::ui::wins::geo(gw, crate::ui::wins::main_key("db", &x.id)))
+                    .when(hint == Some(i), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(n) && i + 1 == n, |d| d.border_r_2().border_color(t.clay))
+                    .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.wins.tab_menu = Some((crate::core::store::Piece { kind: "db".into(), id: menu_id.clone(), pid: pid.clone() }, e.position)); cx.notify(); }))
+                    .on_drag(crate::ui::chat::TabDrag { kind: "db", id: drag_id, title: x.title.clone() }, |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
+                    .drag_over::<crate::ui::chat::TabDrag>(move |st, d: &crate::ui::chat::TabDrag, _, _| { let (f, t2) = (order.iter().position(|x| *x == d.id), order.iter().position(|x| *x == over_id)); match (d.kind, f, t2) { ("db", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st } })
+                    .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "db" { w.db_move_tab(&d.id, &drop_id, cx); } })) })))
             .when(!conns.is_empty(), |d| d.child(div().id("db-tab-new").relative().child(probe("db-tab-new")).cursor_pointer().size(px(28.)).flex_none().flex().items_center().justify_center().rounded(px(8.)).hover(|s| s.bg(t.hover)).child(icon("plus", 14., t.mu))
                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("New SQL console").build(window, cx))
                 .on_click(cx.listener(|w, _, window, cx| w.db_new_console(window, cx)))))
@@ -739,6 +764,8 @@ impl Workspace {
     }
 
     fn db_tab_body(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // (0.12.0) its filter or console works in whichever window shows it
+        if let Some(x) = self.db_shown().and_then(|id| self.db.tabs.iter().find(|t| t.id == id)).map(|t| (t.filter.clone(), t.editor.clone())) { if let Some(f) = x.0 { self.adopt_input(&f, window, cx); } if let Some(e) = x.1 { self.adopt_editor(&e, window, cx); } }
         let Some(id) = self.db_shown() else {
             let has = !self.db_conns().is_empty();
             return div().flex_1().flex().flex_col().items_center().justify_center().gap(px(14.)).p(px(20.)).text_color(t.mu).text_size(px(13.5))
@@ -756,7 +783,7 @@ impl Workspace {
         // manual commit: what waits, and Commit / Roll back
         let txbar = (tx.1 > 0).then(|| { let (c1, c2) = (skey.clone(), skey.clone());
             div().flex_none().flex().items_center().gap(px(8.)).px(px(12.)).py(px(6.)).bg(t.amber.opacity(0.12)).border_b_1().border_color(t.amber.opacity(0.4)).text_size(px(13.))
-                .child(div().flex_1().child(format!("{} change{} not committed{}", tx.1, if tx.1 == 1 { "" } else { "s" }, cfg.as_ref().map(|c| format!(" on {}", c.name)).unwrap_or_default())))
+                .child(div().flex_1().min_w_0().child(format!("{} change{} not committed{}", tx.1, if tx.1 == 1 { "" } else { "s" }, cfg.as_ref().map(|c| format!(" on {}", c.name)).unwrap_or_default())))
                 .child(b("db-rollback".into(), "Roll back").on_click(cx.listener(move |w, _, _, cx| w.db_commit(&c1, false, cx))))
                 .child(div().id("db-commit").relative().child(probe("db-commit")).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child("Commit").on_click(cx.listener(move |w, _, _, cx| w.db_commit(&c2, true, cx)))) });
         let msg = tab.msg.clone().map(|(m, err)| div().flex_none().px(px(12.)).py(px(5.)).border_b_1().border_color(t.bd).text_size(px(12.5)).font_family(MONO).text_color(if err { t.red } else { t.mu }).child(m));
@@ -780,7 +807,7 @@ impl Workspace {
                         .child(b("db-next".into(), "›").when(!more, |d| d.opacity(0.4)).on_click(cx.listener(move |w, _, _, cx| { let go = w.db.tabs.iter().find(|t| t.id == id4).and_then(|t| t.rows.as_ref()).and_then(|r| r.as_ref().ok()).is_some_and(|r| r.more); if !go { return } if let Some(t) = w.db.tabs.iter_mut().find(|t| t.id == id4) { t.offset += PAGE as u64; } w.db_reload(&id4, cx); }))));
                 let editbar = (edits > 0).then(|| { let (i1, i2) = (id5.clone(), id5.clone());
                     div().flex_none().flex().items_center().gap(px(8.)).px(px(12.)).py(px(6.)).bg(t.blue.opacity(0.1)).border_b_1().border_color(t.blue.opacity(0.35)).text_size(px(13.))
-                        .child(div().flex_1().child(format!("{edits} cell{} edited", if edits == 1 { "" } else { "s" })))
+                        .child(div().flex_1().min_w_0().child(format!("{edits} cell{} edited", if edits == 1 { "" } else { "s" })))
                         .child(b("db-discard".into(), "Discard").on_click(cx.listener(move |w, _, _, cx| { if let Some(t) = w.db.tabs.iter_mut().find(|t| t.id == i1) { t.edits.clear(); } cx.notify(); })))
                         .child(div().id("db-submit").relative().child(probe("db-submit")).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).bg(t.blue).text_color(gpui_kit::white()).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child("Submit").on_click(cx.listener(move |w, _, _, cx| w.db_submit_edits(&i2, cx)))) });
                 let body: AnyElement = match view {
@@ -1158,7 +1185,7 @@ impl Workspace {
                 .child(line("Database", seg!("dbe", [(Engine::Mariadb, "MariaDB", true), (Engine::Mysql, "MySQL", true), (Engine::Postgres, "PostgreSQL", true), (Engine::Oracle, "Oracle", true)], engine, |d: &mut ConnDlg, v| d.engine = v)))
                 .when(engine == Engine::Oracle, |d| d.child(div().pl(px(140.)).pb(px(4.)).text_size(px(12.)).text_color(t.fa).child(if remote_project && !from_here { format!("Oracle uses Oracle's free Instant Client: the first connection downloads it on {there} (49 MB from oracle.com, checked to be signed by Oracle).") } else if crate::core::db::ora::client_installed() { "Oracle's Instant Client is ready here.".to_string() } else { format!("Oracle uses Oracle's free Instant Client: the first connection downloads it (49 MB from oracle.com, checked to be signed by Oracle) into {}.", crate::core::db::ora::client_dir().display()) })))
                 .child(line("Name", Input::new(&name).small().into_any_element()))
-                .child(line("Host · port", div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&host).small())).child(div().w(px(80.)).child(Input::new(&port).small())).into_any_element()))
+                .child(line("Host · port", div().flex().gap(px(6.)).child(div().flex_1().min_w_0().child(Input::new(&host).small())).child(div().w(px(80.)).child(Input::new(&port).small())).into_any_element()))
                 .child(line("User", Input::new(&user).small().into_any_element()))
                 .child(line("Password", Input::new(&pass).small().into_any_element()))
                 .child(line("Database", Input::new(&database).small().into_any_element()))
@@ -1168,7 +1195,7 @@ impl Workspace {
                 .when(!ssh && self.db.dlg.as_ref().is_some_and(|d| !d.via.is_empty()), |d| d.child(div().pl(px(140.)).text_size(px(12.)).text_color(t.fa).child("Host and port as that machine reaches it.")))
                 // (0.10.0) SSH itself through one of your machines (a jump host): for a server only that machine reaches
                 .when_some(ssh_dd, |d, x| d.child(line("SSH goes", x)))
-                .when(ssh, |d| d.child(line("SSH host", Input::new(&sh).small().into_any_element())).child(line("SSH user · port", div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&su).small())).child(div().w(px(80.)).child(Input::new(&sp).small())).into_any_element())).child(line("SSH password", Input::new(&spw).small().into_any_element())).child(line("SSH key", Input::new(&sk).small().into_any_element()))
+                .when(ssh, |d| d.child(line("SSH host", Input::new(&sh).small().into_any_element())).child(line("SSH user · port", div().flex().gap(px(6.)).child(div().flex_1().min_w_0().child(Input::new(&su).small())).child(div().w(px(80.)).child(Input::new(&sp).small())).into_any_element())).child(line("SSH password", Input::new(&spw).small().into_any_element())).child(line("SSH key", Input::new(&sk).small().into_any_element()))
                     .child(div().pl(px(140.)).text_size(px(12.)).text_color(t.fa).child(format!("Host and port as the SSH server sees it (often 127.0.0.1 : {}).", engine.default_port()))))
                 .child(line("Environment", seg!("dbenv", [(Env::Local, "local", true), (Env::Dev, "dev", true), (Env::Staging, "staging", true), (Env::Prod, "prod", true)], env, |d: &mut ConnDlg, v| d.env = v)))
                 .child(line("Commit", seg!("dbcm", [(None, "By environment", true), (Some(true), "Auto", true), (Some(false), "Manual", true)], commit, |d: &mut ConnDlg, v| d.commit = v)))

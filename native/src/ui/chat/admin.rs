@@ -151,7 +151,7 @@ impl Workspace {
                     let (p2, s2) = (path.clone(), sid.clone()); let nv_commit: Commit = std::rc::Rc::new(move |w, v, cx| { let k = w.panes_ui[&s2].admin.inputs.get("envk").map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default(); if k.is_empty() { return } w.update_settings(&p2, |x| { if !x["env"].is_object() { x["env"] = json!({}); } x["env"][&k] = json!(v); }, cx); w.clear_input(&s2, "envk"); w.clear_input(&s2, "envv"); });
                     let nv = self.admin_input(&sid, "envv", "value", "", false, nv_commit.clone(), window, cx);
                     let (s3, nvc) = (sid.clone(), nv_commit.clone());
-                    b.push(div().flex().gap(px(8.)).child(div().w(px(180.)).child(Input::new(&nk).small())).child(div().flex_1().child(Input::new(&nv).small())).child(btn("envadd", "Add", false, std::rc::Rc::new(move |w, _, cx| { let v = w.panes_ui[&s3].admin.inputs.get("envv").map(|i| i.read(cx).value().to_string()).unwrap_or_default(); nvc(w, v, cx); }), cx)).into_any_element());
+                    b.push(div().flex().gap(px(8.)).child(div().w(px(180.)).child(Input::new(&nk).small())).child(div().flex_1().min_w_0().child(Input::new(&nv).small())).child(btn("envadd", "Add", false, std::rc::Rc::new(move |w, _, cx| { let v = w.panes_ui[&s3].admin.inputs.get("envv").map(|i| i.read(cx).value().to_string()).unwrap_or_default(); nvc(w, v, cx); }), cx)).into_any_element());
                 } else {
                     let rawi = if let Some(i) = self.panes_ui[&sid].admin.raw.clone() { i } else { let r2 = raw.clone(); let i = cx.new(|cx| { let mut s = TextareaState::new(window, cx).rows(14); s.set_value(r2, window, cx); s }); self.admin(&sid).raw = Some(i.clone()); i };
                     let (p2, i2) = (path.clone(), rawi.clone());
@@ -193,7 +193,7 @@ impl Workspace {
                 let c = self.admin_input(&sid, "hcmd", "Shell command, e.g. npx prettier --write $CLAUDE_FILE_PATHS", "", false, add.clone(), window, cx);
                 let (s4, a2) = (sid.clone(), add.clone());
                 b.push(Input::new(&m).small().into_any_element());
-                b.push(div().flex().gap(px(8.)).child(div().flex_1().child(Input::new(&c).small())).child(btn("hadd", "Add", false, std::rc::Rc::new(move |w, _, cx| { let v = w.panes_ui[&s4].admin.inputs.get("hcmd").map(|i| i.read(cx).value().to_string()).unwrap_or_default(); a2(w, v, cx); }), cx)).into_any_element());
+                b.push(div().flex().gap(px(8.)).child(div().flex_1().min_w_0().child(Input::new(&c).small())).child(btn("hadd", "Add", false, std::rc::Rc::new(move |w, _, cx| { let v = w.panes_ui[&s4].admin.inputs.get("hcmd").map(|i| i.read(cx).value().to_string()).unwrap_or_default(); a2(w, v, cx); }), cx)).into_any_element());
             }
             "doctor" => {
                 if self.admin(&sid).checks.is_none() && !self.admin(&sid).busy { self.run_doctor(&sid, cx); }
@@ -260,7 +260,7 @@ impl Workspace {
                 let inp = self.admin_input(&sid, "sideq", "Ask on the side…", "", false, ask.clone(), window, cx);
                 if self.panes_ui[&sid].admin.log.is_empty() && !self.admin(&sid).busy { inp.update(cx, |s, cx| s.focus(window, cx)); }
                 let (s4, a2) = (sid.clone(), ask.clone());
-                b.push(div().flex().gap(px(8.)).child(div().flex_1().child(Input::new(&inp).small())).child(btn("sideask", "Ask", false, std::rc::Rc::new(move |w, _, cx| { let v = w.panes_ui[&s4].admin.inputs.get("sideq").map(|i| i.read(cx).value().to_string()).unwrap_or_default(); a2(w, v, cx); }), cx)).into_any_element());
+                b.push(div().flex().gap(px(8.)).child(div().flex_1().min_w_0().child(Input::new(&inp).small())).child(btn("sideask", "Ask", false, std::rc::Rc::new(move |w, _, cx| { let v = w.panes_ui[&s4].admin.inputs.get("sideq").map(|i| i.read(cx).value().to_string()).unwrap_or_default(); a2(w, v, cx); }), cx)).into_any_element());
             }
             "workspace" => {
                 match self.panes_ui[&sid].screen_data.clone() {

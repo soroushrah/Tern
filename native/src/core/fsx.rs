@@ -51,7 +51,7 @@ pub fn parse_porcelain(root: &Path, raw: &str) -> Vec<(String, String)> {
 }
 
 pub fn git(root: &str, args: &[&str]) -> Result<String, String> {
-    let o = Command::new("git").arg("-C").arg(root).args(args).output().map_err(|e| e.to_string())?;
+    let o = Command::new("git").arg("-C").arg(root).args(args).env("LC_ALL", "C").output().map_err(|e| e.to_string())?;
     if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).to_string()) } else { Err(String::from_utf8_lossy(&o.stderr).to_string()) }
 }
 pub fn git_status(root: &str) -> Vec<(String, String)> {

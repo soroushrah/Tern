@@ -9,6 +9,8 @@ Tern's Docker view shows the containers, images, volumes and networks of several
 - Opening a file (search, a link in Claude's answer) switches back to the editor.
 - Layout: the left panel lists places and their containers; the right side shows the selected place's overview or one container's details.
 
+- (0.12.0) In a window of its own: drag the Docker rail button out of the rail, or right-click it → "Move to New Window" (topic app: Tabs and panels in windows of their own).
+
 ## Places (left panel)
 
 - Order: "This device" (subtitle "Colima, OrbStack or Docker Desktop"), then the project's machine (remote projects only; named after its host name while connected, else its short ID; subtitle "this project's machine"), then SSH servers in the order they were added (subtitle "ssh user@host").

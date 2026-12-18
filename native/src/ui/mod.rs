@@ -45,6 +45,7 @@ pub mod treereload;
 pub mod thismac;
 pub mod varsui;
 pub mod editx;
+pub mod wins;
 // (0.9.1) the Debug panel, breakpoints in the gutter, debug keys
 pub mod debugui;
 // (0.9.1) the ▶ of Go, Rust and Python tests and programs in the gutter, organize imports on save
