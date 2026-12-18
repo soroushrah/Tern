@@ -68,6 +68,8 @@ pub struct Win {
     pub ns: usize,
     /// the title last given to macOS (only set again when it changes)
     pub title: String,
+    /// (0.13.0) opened over a full-screen Tern window, in its Space (an ordinary window again once none is full screen)
+    pub over_full: bool,
 }
 
 /// A tab being dragged by the pointer (from any Tern window).
@@ -84,8 +86,11 @@ pub struct Tear {
     pub torn: Option<u64>,
     /// the bar (window, bar) it was dropped into meanwhile (not its own bar)
     pub joined: Option<(u64, String)>,
-    /// the pointer on the screen
+    /// the pointer on the desktop
     pub at: Point<Pixels>,
+    /// (0.13.0) where the pointer is on the window following it (from its top left), so the window keeps the tab under
+    /// the pointer exactly where it was taken
+    pub off: Option<Point<Pixels>>,
 }
 
 /// A press on a tab: the drag it may start (GPUI calls the ghost's constructor when it does).
@@ -99,8 +104,63 @@ thread_local! {
     pub static GHOST_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Each window's tab bars and tabs as drawn last (window, key) → bounds inside that window.
     pub static GEO: RefCell<HashMap<(u64, String), Bounds<Pixels>>> = RefCell::new(HashMap::new());
-    /// (tests) each window's top left on the "screen" (a test window cannot move).
+    /// (tests) each window's top left on the desktop (a test window cannot move).
     pub static FAKE_AT: RefCell<HashMap<u64, Point<Pixels>>> = RefCell::new(HashMap::new());
+    /// (tests) the displays (a second one left, right or above the main one), in the desktop's points.
+    pub static FAKE_SCREENS: RefCell<Vec<Screen>> = const { RefCell::new(Vec::new()) };
+    /// (tests) each window opened: its bounds (relative to its display, as GPUI takes them) and its display.
+    pub static OPENED: RefCell<Vec<(u64, Bounds<Pixels>, Option<u64>)>> = const { RefCell::new(Vec::new()) };
+    /// (tests) the windows in full screen.
+    pub static FAKE_FULL: RefCell<std::collections::HashSet<u64>> = RefCell::new(std::collections::HashSet::new());
+}
+
+// ---------------------------------------------------------------------------------------------------- the desktop
+//
+// (0.13.0) Every window place is in ONE system: the desktop's points, (0,0) at the main display's top left, y down
+// (macOS' global display space). GPUI's `window.bounds()` is relative to the window's own display (x minus that
+// display's left, y from its top) and its displays all start at 0,0: mixing them with the desktop put a tab torn off
+// on a second display onto the main one, made the dragged window miss the pointer, and made it jump near the edges.
+// So windows and displays are read from AppKit here (NSWindow's frame, NSScreen), and GPUI's per-display bounds are
+// used only where GPUI wants them (a window's bounds when it opens, with its display).
+
+/// A display: its id (macOS' display number, GPUI's `DisplayId`), its frame and what it shows (without the menu bar
+/// and the Dock), in the desktop's points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Screen { pub id: u64, pub frame: Bounds<Pixels>, pub visible: Bounds<Pixels> }
+/// The displays now (the main one first): the test's when it set some.
+pub fn screens() -> Vec<Screen> {
+    let f = FAKE_SCREENS.with(|f| f.borrow().clone());
+    if !f.is_empty() { return f }
+    mac::screens()
+}
+/// The display a point of the desktop is on; between displays, the nearest one.
+pub fn screen_of(p: Point<Pixels>) -> Option<Screen> {
+    let all = screens();
+    if let Some(s) = all.iter().find(|s| s.frame.contains(&p)) { return Some(*s) }
+    let dist = |s: &Screen| { let b = s.frame; let dx = (f32::from(b.origin.x) - f32::from(p.x)).max(0.).max(f32::from(p.x) - f32::from(b.origin.x + b.size.width)); let dy = (f32::from(b.origin.y) - f32::from(p.y)).max(0.).max(f32::from(p.y) - f32::from(b.origin.y + b.size.height)); dx * dx + dy * dy };
+    all.into_iter().min_by(|a, b| dist(a).total_cmp(&dist(b)))
+}
+/// Keep a window's top left where macOS would let a person put it: its top below the menu bar of the display the
+/// pointer is on, and a part of it on that display (near an edge the window stops, it never jumps elsewhere).
+pub fn keep_on_screen(at: Point<Pixels>, size: gpui_kit::Size<Pixels>, pointer: Point<Pixels>) -> Point<Pixels> {
+    let Some(s) = screen_of(pointer) else { return at };
+    let v = s.visible;
+    let rp = gpui_kit::px;
+    let x = at.x.max(v.origin.x - size.width + rp(80.)).min(v.origin.x + v.size.width - rp(80.));
+    let y = at.y.max(v.origin.y).min(v.origin.y + v.size.height - rp(40.));
+    gpui_kit::point(x, y)
+}
+/// Where a window opens for a point of the desktop: on the display that has it (else the nearest), inside what that
+/// display shows; as GPUI wants it: bounds relative to that display, and the display. A window made during a drag
+/// (`pointer`) opens on the pointer's display exactly where it was asked for (it follows the pointer from there).
+pub fn open_place(at: Point<Pixels>, size: gpui_kit::Size<Pixels>, pointer: Option<Point<Pixels>>) -> Option<(Bounds<Pixels>, gpui_kit::DisplayId)> {
+    if let Some(p) = pointer { let s = screen_of(p)?; return Some((Bounds { origin: gpui_kit::point(at.x - s.frame.origin.x, at.y - s.frame.origin.y), size }, gpui_kit::DisplayId::new(s.id))) }
+    let s = screen_of(at)?;
+    let v = s.visible;
+    let w = size.width.min(v.size.width); let h = size.height.min(v.size.height);
+    let x = at.x.max(v.origin.x).min(v.origin.x + v.size.width - w);
+    let y = at.y.max(v.origin.y).min(v.origin.y + v.size.height - h);
+    Some((Bounds { origin: gpui_kit::point(x - s.frame.origin.x, y - s.frame.origin.y), size: gpui_kit::size(w, h) }, gpui_kit::DisplayId::new(s.id)))
 }
 
 /// What the Workspace knows about its windows.
@@ -142,6 +202,9 @@ pub struct Wins {
     /// after an event of a window of its own: the main window comes to the front (something opened there)
     pub front_main: bool,
     pub pending_tick: bool,
+    /// (0.13.0) a window made during the drag that goes on: kept (unseen) when its tab joins a bar, and used again when
+    /// the tab leaves the bar (no window opened and closed at every crossing: that blinked)
+    pub spare: Option<u64>,
 }
 
 /// The main window's values while another window's are in.
@@ -205,11 +268,6 @@ pub fn ghost(d: &crate::ui::chat::TabDrag, grab: Point<Pixels>, window: &mut Win
     cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t })
 }
 
-/// A window's top left on the screen.
-fn origin(window: &Window, id: u64) -> Point<Pixels> {
-    if let Some(p) = FAKE_AT.with(|f| f.borrow().get(&id).copied()) { return p }
-    window.bounds().origin
-}
 
 /// The root view of a window of its own: the Workspace draws it.
 pub struct PanelWin { pub ws: WeakEntity<Workspace>, pub id: u64 }
@@ -222,8 +280,10 @@ impl gpui_kit::Render for PanelWin {
 
 #[cfg(all(target_os = "macos", not(test)))]
 mod mac {
-    use objc2_app_kit::{NSScreen, NSView, NSWindow, NSWindowTabbingMode};
-    use objc2_foundation::{MainThreadMarker, NSPoint};
+    use super::Screen;
+    use gpui_kit::{point, px, size, Bounds};
+    use objc2_app_kit::{NSEvent, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWindowTabbingMode};
+    use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSString};
     /// The macOS window of a GPUI window.
     pub fn ns_window(window: &gpui_kit::Window) -> usize {
         use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -232,13 +292,39 @@ mod mac {
         let view: &NSView = unsafe { h.ns_view.cast::<NSView>().as_ref() };
         view.window().map(|w| objc2::rc::Retained::as_ptr(&w) as usize).unwrap_or(0)
     }
-    /// Put a window's top left at this point of the screen (GPUI's coordinates: from the main display's top left, y down).
+    /// The main display's height: AppKit counts y up from its bottom, the desktop's points count down from its top.
+    fn main_h(mtm: MainThreadMarker) -> Option<f64> { NSScreen::screens(mtm).iter().next().map(|m| m.frame().size.height) }
+    fn flip(r: NSRect, h: f64) -> Bounds<gpui_kit::Pixels> { Bounds { origin: point(px(r.origin.x as f32), px((h - r.origin.y - r.size.height) as f32)), size: size(px(r.size.width as f32), px(r.size.height as f32)) } }
+    /// Every display, in the desktop's points (the main display's top left is 0,0; y down), the main one first.
+    pub fn screens() -> Vec<Screen> {
+        let Some(mtm) = MainThreadMarker::new() else { return vec![] };
+        let Some(h) = main_h(mtm) else { return vec![] };
+        NSScreen::screens(mtm).iter().map(|s| {
+            let key = NSString::from_str("NSScreenNumber");
+            let id = s.deviceDescription().objectForKey(&key).map(|n| unsafe { let v: u32 = objc2::msg_send![&*n, unsignedIntValue]; v as u64 }).unwrap_or(0);
+            Screen { id, frame: flip(s.frame(), h), visible: flip(s.visibleFrame(), h) }
+        }).collect()
+    }
+    /// A window's frame in the desktop's points.
+    pub fn win_frame(ns: usize) -> Option<Bounds<gpui_kit::Pixels>> {
+        if ns == 0 { return None }
+        let mtm = MainThreadMarker::new()?;
+        let h = main_h(mtm)?;
+        let w: &NSWindow = unsafe { &*(ns as *const NSWindow) };
+        Some(flip(w.frame(), h))
+    }
+    /// The pointer in the desktop's points (never moves with a window that follows it).
+    pub fn mouse() -> Option<gpui_kit::Point<gpui_kit::Pixels>> {
+        let mtm = MainThreadMarker::new()?;
+        let h = main_h(mtm)?;
+        let p = NSEvent::mouseLocation();
+        Some(point(px(p.x as f32), px((h - p.y) as f32)))
+    }
+    /// Put a window's top left at this point of the desktop (its points: from the main display's top left, y down).
     pub fn move_to(ns: usize, x: f64, y: f64) {
         if ns == 0 { return }
         let Some(mtm) = MainThreadMarker::new() else { return };
-        let screens = NSScreen::screens(mtm);
-        let Some(main) = screens.iter().next() else { return };
-        let h = main.frame().size.height;
+        let Some(h) = main_h(mtm) else { return };
         let w: &NSWindow = unsafe { &*(ns as *const NSWindow) };
         w.setFrameTopLeftPoint(NSPoint::new(x, h - y));
     }
@@ -248,8 +334,36 @@ mod mac {
         let w: &NSWindow = unsafe { &*(ns as *const NSWindow) };
         w.setTabbingMode(NSWindowTabbingMode::Disallowed);
     }
+    /// In full screen (its own Space).
+    pub fn is_full(ns: usize) -> bool { if ns == 0 { return false } let w: &NSWindow = unsafe { &*(ns as *const NSWindow) }; w.styleMask().contains(NSWindowStyleMask::FullScreen) }
+    /// (0.13.0) A window opened from a full-screen window stays over it, in that Space, as Chrome's torn-off tab does
+    /// (macOS would put a new window in a full-screen Space of its own): auxiliary to full screen; above the others
+    /// while it follows a drag.
+    pub fn over_full(ns: usize, dragging: bool) {
+        if ns == 0 { return }
+        let w: &NSWindow = unsafe { &*(ns as *const NSWindow) };
+        let mut b = w.collectionBehavior();
+        b.remove(NSWindowCollectionBehavior::FullScreenPrimary);
+        b.insert(NSWindowCollectionBehavior::FullScreenAuxiliary | NSWindowCollectionBehavior::MoveToActiveSpace);
+        w.setCollectionBehavior(b);
+        w.setLevel(if dragging { 3 } else { 0 });
+    }
+    /// Back to an ordinary window (it can go full screen itself again).
+    pub fn normal(ns: usize) {
+        if ns == 0 { return }
+        let w: &NSWindow = unsafe { &*(ns as *const NSWindow) };
+        let mut b = w.collectionBehavior();
+        b.remove(NSWindowCollectionBehavior::FullScreenAuxiliary | NSWindowCollectionBehavior::MoveToActiveSpace);
+        b.insert(NSWindowCollectionBehavior::FullScreenPrimary);
+        w.setCollectionBehavior(b);
+        w.setLevel(0);
+    }
+    /// The level only (a window over a full-screen one, no longer following a drag).
+    pub fn level(ns: usize, floating: bool) { if ns == 0 { return } let w: &NSWindow = unsafe { &*(ns as *const NSWindow) }; w.setLevel(if floating { 3 } else { 0 }); }
     /// Unseen but still on the screen (ordered out, it might stop getting the drag's events).
     pub fn hide(ns: usize) { if ns == 0 { return } let w: &NSWindow = unsafe { &*(ns as *const NSWindow) }; w.setAlphaValue(0.0); w.setIgnoresMouseEvents(true); }
+    /// Seen again (a window kept unseen during a drag and used again).
+    pub fn show(ns: usize) { if ns == 0 { return } let w: &NSWindow = unsafe { &*(ns as *const NSWindow) }; w.setAlphaValue(1.0); w.setIgnoresMouseEvents(false); }
     pub fn order_front(ns: usize) { if ns == 0 { return } let w: &NSWindow = unsafe { &*(ns as *const NSWindow) }; w.orderFront(None); }
     pub fn miniaturize(ns: usize, on: bool) {
         if ns == 0 { return }
@@ -259,11 +373,20 @@ mod mac {
 }
 #[cfg(not(all(target_os = "macos", not(test))))]
 mod mac {
+    use super::Screen;
     pub fn ns_window(_: &gpui_kit::Window) -> usize { 0 }
+    pub fn screens() -> Vec<Screen> { vec![] }
+    pub fn win_frame(_: usize) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> { None }
+    pub fn mouse() -> Option<gpui_kit::Point<gpui_kit::Pixels>> { None }
     pub fn move_to(_: usize, _: f64, _: f64) {}
     pub fn no_tabbing(_: usize) {}
+    pub fn is_full(_: usize) -> bool { false }
+    pub fn over_full(_: usize, _: bool) {}
+    pub fn normal(_: usize) {}
+    pub fn level(_: usize, _: bool) {}
     pub fn order_front(_: usize) {}
     pub fn hide(_: usize) {}
+    pub fn show(_: usize) {}
     pub fn miniaturize(_: usize, _: bool) {}
 }
 pub fn ns_window(window: &Window) -> usize { mac::ns_window(window) }
@@ -494,7 +617,7 @@ impl Workspace {
     /// Take a piece out of the window holding it (a window left empty closes, unless `keep` is that window).
     fn piece_take(&mut self, piece: &Piece, keep: Option<u64>, cx: &mut Context<Self>) {
         let Some(h) = self.wins.holder(&piece.kind, &piece.id) else { return };
-        let held = self.wins.keep == Some(h);
+        let held = self.wins.keep == Some(h) || self.wins.spare == Some(h);
         let Some(w) = self.wins.get_mut(h) else { return };
         if let Some(i) = w.pieces.iter().position(|p| p.kind == piece.kind && p.id == piece.id) { w.pieces.remove(i); if w.active > i || w.active >= w.pieces.len() { w.active = w.active.saturating_sub(1); } }
         if w.pieces.is_empty() && keep != Some(h) && !held { self.win_remove(h, cx); }
@@ -535,10 +658,11 @@ impl Workspace {
         // (window sizes and places are the screen's points, not Tern's zoomed sizes)
         let rp = gpui_kit::px;
         let size = match (piece.kind.as_str(), piece.id.as_str()) { ("session", _) | ("term", _) => gpui_kit::size(rp(560.), rp(760.)), ("view", "database") | ("view", "web") | ("view", "agents") | ("view", "docker") => gpui_kit::size(rp(1180.), rp(780.)), _ => gpui_kit::size(rp(980.), rp(720.)) };
-        let at = at.unwrap_or_else(|| { let n = self.wins.list.len() as f32; gpui_kit::point(rp(160. + 36. * n), rp(120. + 36. * n)) });
+        // (from a menu: beside the window in use, on its display; never at a place of the main display)
+        let at = at.unwrap_or_else(|| { let n = self.wins.list.len() as f32; let o = FAKE_AT.with(|f| f.borrow().get(&self.wins.in_use).copied()).or_else(|| mac::win_frame(self.ns_of(self.wins.in_use)).map(|f| f.origin)).unwrap_or_default(); o + gpui_kit::point(rp(160. + 36. * n), rp(120. + 36. * n)) });
         if piece.kind == "view" && center_of(&piece.id) == Some(self.center) { self.center = Center::Editor; }
         let title = self.piece_title(&piece);
-        self.wins.list.push(Win { id, handle: None, pieces: vec![piece], active: 0, ctx: Ctx::default(), at, size, place: None, ns: 0, title });
+        self.wins.list.push(Win { id, handle: None, pieces: vec![piece], active: 0, ctx: Ctx::default(), at, size, place: None, ns: 0, title, over_full: false });
         self.win_open(id, cx);
         self.wins_changed(cx);
         id
@@ -613,8 +737,11 @@ impl Workspace {
         let l = &mut self.saved.layout; l.tree = d.tree; l.claude = d.claude; l.term = d.term; l.claude_h = d.claude_h; l.db = d.db; l.claude_dock = d.claude_dock; l.claude_max = false;
         self.dbg.h = crate::ui::debugui::DebugUi::default().h;
         if let Some(main) = self.wins.handle_of(MAIN) {
-            let disp = if main == window.window_handle() { window.display(cx) } else { None }.or_else(|| cx.primary_display());
-            if let Some(d) = disp { let b = d.visible_bounds(); let s = gpui_kit::size(gpui_kit::px(1440.).min(b.size.width), gpui_kit::px(900.).min(b.size.height));
+            // (the middle of the display the main window is on, in the desktop's points: GPUI's display bounds are the
+            // display's own, which put it on the main display)
+            let here = mac::win_frame(self.wins.main_ns).and_then(|f| screen_of(f.center())).map(|s| s.visible);
+            let disp = here.or_else(|| if main == window.window_handle() { window.display(cx) } else { None }.or_else(|| cx.primary_display()).map(|d| d.visible_bounds()));
+            if let Some(b) = disp { let s = gpui_kit::size(gpui_kit::px(1440.).min(b.size.width), gpui_kit::px(900.).min(b.size.height));
                 let at = gpui_kit::point(b.origin.x + (b.size.width - s.width) / 2., b.origin.y + (b.size.height - s.height) / 2.);
                 if main == window.window_handle() { window.resize(s); mac::move_to(self.wins.main_ns, f32::from(at.x) as f64, f32::from(at.y) as f64); } }
         }
@@ -647,19 +774,31 @@ impl Workspace {
         // a panel with its side list (Databases, Web, Docker, Agents) keeps room for both
         let wide = w.pieces.iter().any(|p| p.kind == "view" && ["database", "web", "docker", "agents"].contains(&p.id.as_str()));
         let min = if wide { gpui_kit::size(gpui_kit::px(720.), gpui_kit::px(420.)) } else { gpui_kit::size(gpui_kit::px(380.), gpui_kit::px(260.)) };
-        // on its saved display when that display is there (else the main display, inside what it shows)
-        let (bounds, display, full) = self.place_bounds(place.as_ref(), at, size, cx);
+        // on its saved display when that display is there (else the main display, inside what it shows); made during a
+        // drag: on the pointer's display, exactly where the pointer has it
+        let pointer = self.wins.drag.as_ref().map(|d| d.at).filter(|_| !restoring);
+        let (bounds, display, full) = self.place_bounds(place.as_ref(), at, size, pointer, cx);
+        // (0.13.0) asked for from a window in full screen (a tab torn off, Move Tab to New Window): it opens over that
+        // window in its Space, as Chrome's torn-off tab does, never in a full-screen Space of its own
+        if cfg!(test) { OPENED.with(|o| o.borrow_mut().push((id, bounds, display.map(u64::from)))); }
+        let from = self.wins.drag.as_ref().map(|d| d.src).unwrap_or(self.wins.in_use);
+        let over = !restoring && self.win_full(from);
+        let dragging = pointer.is_some();
+        if over { if let Some(w) = self.wins.get_mut(id) { w.over_full = true; } }
         let opts = gpui_kit::WindowOptions {
             window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)),
             titlebar: Some(gpui_kit::TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(gpui_kit::point(gpui_kit::px(14.), gpui_kit::px(14.))) }),
             window_min_size: Some(min),
             display_id: display,
             focus: false,
+            // (shown only once it is told to stay over the full-screen window: shown first, macOS would give it a Space)
+            show: !over,
             ..Default::default()
         };
         let weak = cx.weak_entity();
         let task = gpui_kit::open_window(opts, cx, move |window, cx| {
             let ns = mac::ns_window(window); mac::no_tabbing(ns);
+            if over { mac::over_full(ns, dragging); mac::order_front(ns); }
             // the red button closes the window and its tabs, as closing them would (an unsaved file asks first)
             { let weak = weak.clone(); window.on_window_should_close(cx, move |window, cx| { weak.update(cx, |w, cx| w.win_should_close(id, window, cx)).unwrap_or(true) }); }
             if let Some(ws) = weak.upgrade() { ws.update(cx, |w, cx| {
@@ -682,7 +821,7 @@ impl Workspace {
         }).detach();
     }
     /// Where a window opens: its saved place on its display, or `at` (a point of the screen) on the display there.
-    fn place_bounds(&self, place: Option<&WinPlace>, at: Point<Pixels>, size: gpui_kit::Size<Pixels>, cx: &App) -> (Bounds<Pixels>, Option<gpui_kit::DisplayId>, bool) {
+    fn place_bounds(&self, place: Option<&WinPlace>, at: Point<Pixels>, size: gpui_kit::Size<Pixels>, pointer: Option<Point<Pixels>>, cx: &App) -> (Bounds<Pixels>, Option<gpui_kit::DisplayId>, bool) {
         let displays = cx.displays();
         if let Some(pl) = place {
             let d = displays.iter().find(|d| d.uuid().ok().map(|u| u.to_string()) == Some(pl.display.clone())).cloned().or_else(|| cx.primary_display());
@@ -697,7 +836,8 @@ impl Workspace {
                 return (Bounds { origin: gpui_kit::point(o.x - db.origin.x, o.y - db.origin.y), size: s }, Some(d.id()), pl.full)
             }
         }
-        // a point of the screen: on the display that has it
+        // a point of the desktop: on the display that has it (the desktop's displays, never GPUI's, which all start at 0,0)
+        if let Some((b, d)) = open_place(at, size, pointer) { return (b, Some(d), false) }
         if let Some(d) = displays.iter().find(|d| d.bounds().contains(&at)).cloned().or_else(|| cx.primary_display()) {
             let db = d.bounds();
             return (Bounds { origin: gpui_kit::point(at.x - db.origin.x, at.y - db.origin.y), size }, Some(d.id()), false)
@@ -761,6 +901,7 @@ impl Workspace {
     pub fn win_activation(&mut self, id: u64, on: bool, cx: &mut Context<Self>) {
         let before = !self.wins.active.is_empty();
         if on { self.wins.active.insert(id); self.set_in_use(id); } else { self.wins.active.remove(&id); }
+        self.wins_full_check();
         // the windows minimized with the main window come back with it (one minimized by itself stays)
         if on && id == MAIN { for wid in std::mem::take(&mut self.wins.min_with_main) { if let Some(w) = self.wins.get(wid) { mac::miniaturize(w.ns, false); } } }
         // Tern comes to the front from the back (not from one of its windows to another: that is still "in front")
@@ -775,8 +916,23 @@ impl Workspace {
     /// A window of its own moved or changed size: its place is kept.
     fn win_moved(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let place = win_place(window, cx);
-        if let Some(w) = self.wins.get_mut(id) { w.place = Some(place); w.at = window.bounds().origin; w.size = window.bounds().size; }
+        // (its top left on the desktop: GPUI's bounds are relative to the window's own display)
+        let ns = self.ns_of(id);
+        if let Some(w) = self.wins.get_mut(id) { w.place = Some(place); if let Some(f) = mac::win_frame(ns) { w.at = f.origin; } w.size = window.bounds().size; }
+        self.wins_full_check();
         self.wins_changed(cx);
+    }
+    /// The macOS window of a Tern window.
+    pub fn ns_of(&self, id: u64) -> usize { if id == MAIN { self.wins.main_ns } else { self.wins.get(id).map(|w| w.ns).unwrap_or(0) } }
+    /// A Tern window is in full screen (its own Space).
+    pub fn win_full(&self, id: u64) -> bool { FAKE_FULL.with(|f| f.borrow().contains(&id)) || mac::is_full(self.ns_of(id)) }
+    /// Windows opened over a full-screen window become ordinary windows again once no Tern window is in full screen
+    /// (they can go full screen themselves then).
+    pub fn wins_full_check(&mut self) {
+        if !self.wins.list.iter().any(|w| w.over_full) || self.wins.drag.is_some() { return }
+        let any_full = std::iter::once(MAIN).chain(self.wins.list.iter().filter(|w| !w.over_full).map(|w| w.id)).any(|id| self.win_full(id));
+        if any_full { return }
+        for w in self.wins.list.iter_mut().filter(|w| w.over_full) { w.over_full = false; mac::normal(w.ns); }
     }
     /// The main window moved or changed size: its place is kept (it was not before 0.12.0).
     pub fn main_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -814,7 +970,7 @@ impl Workspace {
             let rp = gpui_kit::px;
             let size = sw.place.as_ref().map(|p| gpui_kit::size(rp(p.w), rp(p.h))).unwrap_or(gpui_kit::size(rp(980.), rp(720.)));
             if pieces.iter().any(|p| p.kind == "view" && center_of(&p.id) == Some(self.center)) { self.center = Center::Editor; }
-            self.wins.list.push(Win { id, handle: None, active: sw.active.min(pieces.len() - 1), pieces, ctx: Ctx::default(), at: gpui_kit::point(rp(160.), rp(120.)), size, place: sw.place, ns: 0, title });
+            self.wins.list.push(Win { id, handle: None, active: sw.active.min(pieces.len() - 1), pieces, ctx: Ctx::default(), at: gpui_kit::point(rp(160.), rp(120.)), size, place: sw.place, ns: 0, title, over_full: false });
             self.win_open_as(id, true, cx);
         }
         if self.wins.pending.is_empty() { self.wins.pending_until = None; }
@@ -827,7 +983,7 @@ impl Workspace {
         for w in &self.wins.list { for p in &w.pieces { if !self.piece_alive(p) { gone.push((w.id, p.clone())); } } }
         if gone.is_empty() { return }
         for (wid, p) in gone { if let Some(w) = self.wins.get_mut(wid) { w.pieces.retain(|x| *x != p); if w.active >= w.pieces.len() { w.active = w.pieces.len().saturating_sub(1); } } }
-        let empty: Vec<u64> = self.wins.list.iter().filter(|w| w.pieces.is_empty() && self.wins.keep != Some(w.id)).map(|w| w.id).collect();
+        let empty: Vec<u64> = self.wins.list.iter().filter(|w| w.pieces.is_empty() && self.wins.keep != Some(w.id) && self.wins.spare != Some(w.id)).map(|w| w.id).collect();
         for id in empty { self.win_remove(id, cx); }
         self.wins_changed(cx);
     }
@@ -994,14 +1150,21 @@ impl Workspace {
 
     // ------------------------------------------------------------------------------------------------ dragging
 
-    /// The screen point of a point of this window.
-    fn screen_at(&self, window: &Window, pos: Point<Pixels>) -> Point<Pixels> { let id = self.wins.id_of(window.window_handle()); origin(window, id) + pos }
-    /// The top left of window `id` on the screen.
+    /// The pointer on the desktop, for an event at `pos` of this window: macOS' own pointer location (it does not move
+    /// with a window that follows the pointer); in tests the window's top left plus `pos`.
+    fn screen_at(&self, window: &Window, pos: Point<Pixels>, cx: &mut App) -> Point<Pixels> {
+        if let Some(p) = mac::mouse() { return p }
+        let id = self.wins.id_of(window.window_handle());
+        self.win_origin(id, window, cx).unwrap_or_default() + pos
+    }
+    /// The top left of window `id` on the desktop (from its macOS window; never GPUI's bounds, which are relative to
+    /// the window's own display).
     fn win_origin(&self, id: u64, window: &Window, cx: &mut App) -> Option<Point<Pixels>> {
         if let Some(p) = FAKE_AT.with(|f| f.borrow().get(&id).copied()) { return Some(p) }
+        if let Some(f) = mac::win_frame(self.ns_of(id)) { return Some(f.origin) }
         let h = self.wins.handle_of(id)?;
-        if h == window.window_handle() { return Some(window.bounds().origin) }
         if id != MAIN && cfg!(test) { return self.wins.get(id).map(|w| w.at) }
+        if h == window.window_handle() { return Some(window.bounds().origin) }
         cx.update_window(h, |_, w, _| w.bounds().origin).ok()
     }
     /// The tab bar under a point of the screen that can hold this piece: (window, bar, its bounds on the screen), the
@@ -1032,14 +1195,20 @@ impl Workspace {
     }
     /// A tab is dragged (the left button held), in any Tern window: tear it off, carry its window, or put it in a bar.
     pub fn tear_move(&mut self, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let s = self.screen_at(window, pos);
+        let s = self.screen_at(window, pos, cx);
         if self.wins.drag.is_none() {
             let Some(pd) = PENDING.with(|p| p.borrow_mut().take()) else { return };
             if !cx.has_active_drag() { return }
             let Some(piece) = self.pending_piece(&pd) else { return };
             let src_bar = if pd.win == MAIN { main_bar(&piece.kind).to_string() } else { "any".into() };
             self.wins.keep = Some(pd.win);
-            self.wins.drag = Some(Tear { piece, title: pd.title, src: pd.win, src_bar, grab: pd.grab, torn: None, joined: None, at: s });
+            let mut d = Tear { piece, title: pd.title, src: pd.win, src_bar, grab: pd.grab, torn: None, joined: None, at: s, off: None };
+            // (0.13.0) the only tab of a window: dragging it drags its window at once, from where it was taken (Chrome;
+            // it waited for the margin, then jumped to put the tab under the pointer)
+            if pd.win != MAIN && self.wins.get(pd.win).is_some_and(|w| w.pieces.len() == 1) && self.saved.settings.drag_out {
+                if let Some(o) = self.win_origin(pd.win, window, cx) { d.torn = Some(pd.win); d.off = Some(s - o); GHOST_OFF.with(|g| g.set(true)); }
+            }
+            self.wins.drag = Some(d);
         }
         let Some(mut d) = self.wins.drag.clone() else { return };
         // (a drag whose button-up never came: forgotten, never carried on by the next press)
@@ -1050,18 +1219,13 @@ impl Workspace {
         let over = self.bar_under(s, &d.piece, d.torn, window, cx);
         // the window following the pointer
         if let Some(tid) = d.torn {
-            let at = gpui_kit::point(s.x - px(BAR_X + 10.) - d.grab.x, s.y - px(BAR_Y + 4.) - d.grab.y);
-            self.win_place_at(tid, at);
+            self.win_follow(tid, &d, s);
             if let Some((win, bar, _)) = over {
-                // over a tab bar: the tab joins it at the place shown; the window made for it goes
+                // over a tab bar: the tab joins it at the place shown; the window made for it is kept unseen meanwhile
                 let idx = self.index_in_bar(win, &bar, s, &d.piece, window, cx);
                 let home = win == d.src && bar == d.src_bar;
-                let src_follow = tid == d.src;
-                if home && src_follow { self.wins.hint = None; d.torn = None; d.joined = None; self.wins.drag = Some(d); GHOST_OFF.with(|g| g.set(false)); cx.notify(); return }
                 self.move_to_window(d.piece.clone(), win, if home && win == MAIN { None } else { Some(idx) }, cx);
-                // (the window the drag began in stays, unseen, until the button is let go: it gets the drag's events)
-                if tid != d.src && self.wins.get(tid).is_some_and(|w| w.pieces.is_empty()) { self.win_remove(tid, cx); }
-                d.torn = None; d.joined = if home { None } else { Some((win, bar)) };
+                d.torn = None; d.joined = if home { None } else { Some((win, bar.clone())) };
                 self.wins.hint = if home { None } else { Some((win, main_or_any(win, &d.piece), idx)) };
                 GHOST_OFF.with(|g| g.set(!home));
             }
@@ -1095,10 +1259,27 @@ impl Workspace {
         } else { self.tear_off(&mut d, s, cx); }
         self.wins.drag = Some(d); cx.notify();
     }
+    /// The window following the pointer goes where the pointer has it (its tab under the pointer where it was taken),
+    /// kept where macOS lets a person put a window (below the menu bar; near an edge it stops, never jumps).
+    fn win_follow(&mut self, tid: u64, d: &Tear, s: Point<Pixels>) {
+        let off = d.off.unwrap_or_else(|| self.tab_off(tid, &d.piece) + d.grab);
+        let size = self.wins.get(tid).map(|w| w.size).unwrap_or_default();
+        self.win_place_at(tid, keep_on_screen(s - off, size, s));
+    }
+    /// Where a piece's tab is in window `id` (from the window's top left): as drawn last, else where its bar puts it.
+    fn tab_off(&self, id: u64, p: &Piece) -> Point<Pixels> {
+        GEO.with(|g| g.borrow().get(&(id, format!("tab:{}:{}", p.kind, p.id))).map(|b| b.origin)).unwrap_or_else(|| gpui_kit::point(px(BAR_X), px(BAR_Y + 1.)))
+    }
     /// Forget a drag that ended without its button-up (its emptied window goes).
     fn tear_forget(&mut self, cx: &mut Context<Self>) {
         self.wins.drag = None; self.wins.hint = None; GHOST_OFF.with(|g| g.set(false)); PENDING.with(|p| p.borrow_mut().take());
-        if let Some(k) = self.wins.keep.take() { if self.wins.get(k).is_some_and(|w| w.pieces.is_empty()) { self.win_remove(k, cx); } }
+        self.drag_windows_done(cx);
+    }
+    /// The drag is over: the windows kept for it go if they are empty; a window over a full-screen one is no longer above
+    /// every other.
+    fn drag_windows_done(&mut self, cx: &mut Context<Self>) {
+        for k in [self.wins.keep.take(), self.wins.spare.take()].into_iter().flatten() { if self.wins.get(k).is_some_and(|w| w.pieces.is_empty()) { self.win_remove(k, cx); } }
+        for w in self.wins.list.iter().filter(|w| w.over_full) { mac::level(w.ns, false); }
     }
     /// Within a window's bar, give or take the margin.
     fn near_bar(&self, win: u64, bar: &str, s: Point<Pixels>, window: &Window, cx: &mut App) -> bool {
@@ -1109,16 +1290,28 @@ impl Workspace {
         r.contains(&s)
     }
     /// The tab leaves every bar: it becomes a window that follows the pointer (a window that holds only this tab
-    /// follows the pointer itself).
+    /// follows the pointer itself; a window made earlier in this drag is used again, never a new one each time).
     fn tear_off(&mut self, d: &mut Tear, s: Point<Pixels>, cx: &mut Context<Self>) {
-        let at = gpui_kit::point(s.x - px(BAR_X + 10.) - d.grab.x, s.y - px(BAR_Y + 4.) - d.grab.y);
         let holder = self.wins.holder(&d.piece.kind, &d.piece.id);
         let alone = holder.is_some_and(|h| self.wins.get(h).is_some_and(|w| w.pieces.len() == 1));
-        let tid = if let (true, Some(h)) = (alone, holder) { self.win_place_at(h, at); h } else { self.move_to_new_window(d.piece.clone(), Some(at), cx) };
+        // (the window the drag began in, or one made during it, unseen and empty now)
+        let reuse = [self.wins.spare, self.wins.keep].into_iter().flatten().find(|k| *k != MAIN && self.wins.get(*k).is_some_and(|w| w.pieces.is_empty()));
+        let tid = if let (true, Some(h)) = (alone, holder) { h }
+            else if let Some(k) = reuse { self.move_to_window(d.piece.clone(), k, None, cx); k }
+            else {
+                let at = s - (gpui_kit::point(px(BAR_X), px(BAR_Y + 1.)) + d.grab);
+                let id = self.move_to_new_window(d.piece.clone(), Some(at), cx);
+                self.wins.spare = Some(id);
+                id
+            };
         d.torn = Some(tid); d.joined = None; self.wins.hint = None;
+        // (its tab under the pointer, where the tab was taken: fixed for the rest of the drag, so it never shifts)
+        d.off = Some(self.tab_off(tid, &d.piece) + d.grab);
+        self.win_follow(tid, d, s);
+        if let Some(ns) = self.wins.get(tid).map(|w| w.ns) { mac::show(ns); }
         GHOST_OFF.with(|g| g.set(true));
     }
-    /// Move a window of its own (its top left at `at` on the screen) while it follows the pointer.
+    /// Move a window of its own (its top left at `at` on the desktop) while it follows the pointer.
     fn win_place_at(&mut self, id: u64, at: Point<Pixels>) {
         let Some(w) = self.wins.get_mut(id) else { return };
         w.at = at;
@@ -1128,12 +1321,11 @@ impl Workspace {
     /// The left button is let go: a tab torn off stays a window there (in front); one put in a bar stays there.
     pub fn tear_up(&mut self, pos: Point<Pixels>, _window: &mut Window, cx: &mut Context<Self>) {
         // a drag GPUI began but that never moved again: still a press on its tab (a click, below)
-        if let Some(pd) = PENDING.with(|p| p.borrow_mut().take()) { if self.wins.drag.is_none() && cx.has_active_drag() { if let Some(piece) = self.pending_piece(&pd) { let src_bar = if pd.win == MAIN { main_bar(&piece.kind).to_string() } else { "any".into() }; self.wins.drag = Some(Tear { piece, title: pd.title, src: pd.win, src_bar, grab: pd.grab, torn: None, joined: None, at: pos }); } } }
+        if let Some(pd) = PENDING.with(|p| p.borrow_mut().take()) { if self.wins.drag.is_none() && cx.has_active_drag() { if let Some(piece) = self.pending_piece(&pd) { let src_bar = if pd.win == MAIN { main_bar(&piece.kind).to_string() } else { "any".into() }; self.wins.drag = Some(Tear { piece, title: pd.title, src: pd.win, src_bar, grab: pd.grab, torn: None, joined: None, at: pos, off: None }); } } }
         // (what a drag does is never an event of the window it is in: its context is not in)
-        if self.wins.drag.is_some() || self.wins.keep.is_some() { self.ctx_leave(false); }
-        let keep = self.wins.keep.take();
-        // the window the drag began in goes now if the drag emptied it
-        if let Some(k) = keep { if self.wins.get(k).is_some_and(|w| w.pieces.is_empty()) { self.win_remove(k, cx); } }
+        if self.wins.drag.is_some() || self.wins.keep.is_some() || self.wins.spare.is_some() { self.ctx_leave(false); }
+        // the windows the drag began in or made go now if the drag emptied them
+        self.drag_windows_done(cx);
         let Some(d) = self.wins.drag.take() else { return };
         self.wins.hint = None; GHOST_OFF.with(|g| g.set(false));
         // a drag that never left its bar and ends on its own tab is a click on it (GPUI starts a drag after 2 points of

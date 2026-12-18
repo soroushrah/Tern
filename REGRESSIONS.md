@@ -681,3 +681,21 @@ When a new bug is reported and fixed, add it here in the same change.
     folder's own repository (only worktrees look for the one a folder holds); a linked worktree or a link beside the
     repository is never counted as another repository.
 
+
+## Windows on every display, project windows (0.13.0, plans/0.13.0-plan.md)
+
+175. **Every window place is in one system: the desktop's points** (owner, 0.12.0 on two displays: a tab torn off on
+    the second display jumped to the main one, the dragged window missed the pointer, joining a bar failed and blinked,
+    near the edges it jumped). GPUI's `window.bounds()` is relative to the window's own display and its displays all
+    start at 0,0; it was mixed with macOS' desktop positions. Now windows and displays are read from AppKit (NSWindow
+    frame, NSScreen, the pointer's own location) and GPUI's per-display bounds are used only when a window opens, with
+    its display. The dragged window keeps the tab under the pointer where it was taken (fixed for the drag), stops below
+    a menu bar, and a window made during a drag is kept unseen and used again instead of opened and closed at each
+    crossing. Tests (faked displays right, left and above, each with drag-to-reorder):
+    `tabs_tear_off_and_join_on_a_display_right_of_the_main_one`, `…_left_of_the_main_one`, `…_above_the_main_one`,
+    `windows_open_on_the_display_of_their_point`; live: two displays, one left of or above the main one.
+176. **A tab torn off in full screen stays over it** (owner, 0.12.0: it opened full screen in a new Space). As Chrome
+    (FullScreenAuxiliary, above the others while it follows the drag) and Firefox 155 (no full screen on its first
+    show): a window opened from a full-screen Tern window (a drag, Move Tab to New Window) is shown only after it is told
+    to stay in that Space; an ordinary window again once no Tern window is full screen. Test:
+    `a_tab_torn_off_in_full_screen_stays_over_it`; live: full screen.

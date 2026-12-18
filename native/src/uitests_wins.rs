@@ -18,7 +18,10 @@ fn up(cx: &mut TestAppContext, h: AnyWindowHandle, at: P) { ev(cx, h, PlatformIn
 /// The middle of a drawn element (in its window).
 fn mid(name: &str) -> P { let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn; drawn: {:?}", crate::ui::kit::PROBES.with(|p| p.borrow().keys().filter(|k| k.contains("tab") || k.contains("rail")).cloned().collect::<Vec<_>>()))); point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.) }
 fn left_part(name: &str) -> P { let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn")); point(b.origin.x + px(6.), b.origin.y + b.size.height / 2.) }
-fn wins(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Vec<(u64, Vec<Piece>)> { cx.read(|cx| ws.read(cx).wins.list.iter().map(|w| (w.id, w.pieces.clone())).collect()) }
+/// The windows of their own that are seen (a window made during a drag is kept unseen, and empty, while the drag goes on).
+fn wins(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Vec<(u64, Vec<Piece>)> { cx.read(|cx| ws.read(cx).wins.list.iter().filter(|w| !w.pieces.is_empty()).map(|w| (w.id, w.pieces.clone())).collect()) }
+/// After a drag ended: no window is left over (no empty unseen one either).
+fn none_left_over(cx: &mut TestAppContext, ws: &Entity<Workspace>, what: &str) { let n = cx.read(|cx| ws.read(cx).wins.list.iter().filter(|w| w.pieces.is_empty()).count()); assert_eq!(n, 0, "{what}: no empty window left after the drag"); }
 fn handle(cx: &mut TestAppContext, ws: &Entity<Workspace>, id: u64) -> AnyWindowHandle { cx.read(|cx| ws.read(cx).wins.handle_of(id)).expect("the window is open") }
 /// A window's top left on the test's screen.
 fn at_of(cx: &mut TestAppContext, ws: &Entity<Workspace>, id: u64) -> P { FAKE_AT.with(|f| f.borrow().get(&id).copied()).or_else(|| cx.read(|cx| ws.read(cx).wins.get(id).map(|w| w.at))).unwrap_or(point(px(0.), px(0.))) }
@@ -41,6 +44,7 @@ struct Setup { h: AnyWindowHandle, ws: Entity<Workspace>, a: Piece, b: Piece, c:
 
 fn setup(cx: &mut TestAppContext, k: Kind) -> Setup {
     FAKE_AT.with(|f| { f.borrow_mut().clear(); f.borrow_mut().insert(MAIN, point(px(0.), px(0.))); });
+    crate::ui::wins::FAKE_SCREENS.with(|f| f.borrow_mut().clear()); crate::ui::wins::FAKE_FULL.with(|f| f.borrow_mut().clear());
     let mut st = match k {
         Kind::File => { let (st, root) = files_state(&format!("wins-{k:?}")); std::fs::write(format!("{root}/third.md"), "3").unwrap(); st }
         Kind::Db => db_state(json!([db_conn("c1", "dev")])),
@@ -123,7 +127,7 @@ fn drag_rules(cx: &mut TestAppContext, k: Kind) {
     let at1 = at_of(cx, &ws, t);
     mv(cx, h, out + point(px(50.), px(30.)));
     let at2 = at_of(cx, &ws, t);
-    assert_eq!(at2 - at1, point(px(50.), px(30.)), "{k:?}: the window follows the pointer");
+    let d = at2 - at1; assert!((d.x - px(50.)).abs() < px(0.01) && (d.y - px(30.)).abs() < px(0.01), "{k:?}: the window follows the pointer: {d:?}");
     assert!(!in_main(cx, &ws, &a), "{k:?}: not in the main bar while it is a window");
     clear_probes(); frame_all(cx, &ws, h); frame(cx, h);
     let back = mid(&main_probe(&b));
@@ -134,6 +138,7 @@ fn drag_rules(cx: &mut TestAppContext, k: Kind) {
     let back = mid(&main_probe(&b));
     up(cx, h, back); frame_all(cx, &ws, h);
     assert!(wins(cx, &ws).is_empty(), "{k:?}: let go in the bar: still no window");
+    none_left_over(cx, &ws, &format!("{k:?} back in its bar"));
     if !view { let o = main_order(cx, &ws, &a); assert!(o.iter().position(|x| *x == a.id) < o.iter().position(|x| *x == b.id), "{k:?}: reordered where it was let go: {o:?}"); }
 
     // 3. dropped onto another window's bar: it goes there, at the spot shown
@@ -151,6 +156,7 @@ fn drag_rules(cx: &mut TestAppContext, k: Kind) {
     assert_eq!(wins(cx, &ws).len(), 1, "{k:?}: the window made during the drag went away");
     up(cx, h, target); frame_all(cx, &ws, h);
     assert_eq!(wins(cx, &ws).len(), 1, "{k:?}: nothing new after letting go");
+    none_left_over(cx, &ws, &format!("{k:?} joined another window"));
 
     // 4. reorder inside a window of its own works the same
     frame_win(cx, &ws, w);
@@ -180,6 +186,7 @@ fn drag_rules(cx: &mut TestAppContext, k: Kind) {
         up(cx, wh, local); frame_all(cx, &ws, h);
     }
     assert!(wins(cx, &ws).is_empty(), "{k:?}: the emptied window closed");
+    none_left_over(cx, &ws, &format!("{k:?} back from its window"));
 
     // 6. with Settings → General → "Drag tabs out to new windows" off, leaving the bar does nothing
     cx.update(|cx| ws.update(cx, |w, _| w.saved.settings.drag_out = false));
@@ -460,4 +467,155 @@ fn a_window_with_a_terminal_and_a_console_comes_back(cx: &mut TestAppContext) {
     assert_eq!(w.len(), 1, "the window came back");
     assert_eq!(w[0].1.iter().map(|p| p.id.clone()).collect::<Vec<_>>(), vec!["tq1".to_string(), "dbq1".to_string()], "with its terminal and its console");
     assert_eq!(cx.read(|cx| ws.read(cx).saved.windows.len()), 1, "still saved");
+}
+
+// ---------------------------------------------------------------------------------------------- (0.13.0) displays
+
+use crate::ui::wins::{Screen, FAKE_FULL, FAKE_SCREENS, OPENED};
+#[derive(Clone, Copy, Debug)]
+enum Side { Right, Left, Above }
+fn b(x: f32, y: f32, w: f32, h: f32) -> gpui_kit::Bounds<Pixels> { gpui_kit::Bounds { origin: point(px(x), px(y)), size: gpui_kit::size(px(w), px(h)) } }
+/// The main display (1440×900, its menu bar 25 points) and a second one (1920×1080) on one side of it, in the
+/// desktop's points (the main display's top left is 0,0; y down): left of it has negative x, above it negative y.
+fn displays(side: Side) -> (Screen, Screen) {
+    let main = Screen { id: 1, frame: b(0., 0., 1440., 900.), visible: b(0., 25., 1440., 800.) };
+    let (x, y) = match side { Side::Right => (1440., -60.), Side::Left => (-1920., -180.), Side::Above => (-240., -1080.) };
+    let second = Screen { id: 2, frame: b(x, y, 1920., 1080.), visible: b(x, y + 25., 1920., 1055.) };
+    FAKE_SCREENS.with(|f| *f.borrow_mut() = vec![main, second]);
+    (main, second)
+}
+fn on(s: &Screen, p: P) -> bool { s.frame.contains(&p) }
+/// Two places are the same, give or take float rounding.
+fn same(a: P, b: P) -> bool { (a.x - b.x).abs() < px(0.01) && (a.y - b.y).abs() < px(0.01) }
+
+/// (0.13.0, the owner's report on two displays) With the main window on a second display (right of, left of, or above
+/// the main display): reordering stays a reorder; a tab torn off there opens there under the pointer (it jumped to the
+/// main display); the window keeps the tab under the pointer exactly where it was taken, also crossing to the other
+/// display; near the top it stops below the menu bar; back over the bar it joins it and no window is left; a lone
+/// tab's window is dragged by its tab from where it was taken (no jump) and joins a bar too.
+fn two_displays(cx: &mut TestAppContext, side: Side) {
+    let Setup { h, ws, a, b: bb, c } = setup(cx, Kind::File);
+    let (main, second) = displays(side);
+    let mo = second.visible.origin + point(px(60.), px(40.));
+    FAKE_AT.with(|f| { f.borrow_mut().insert(MAIN, mo); });
+    OPENED.with(|o| o.borrow_mut().clear());
+    // 1. drag to reorder on the second display: only a reorder
+    clear_probes(); frame(cx, h);
+    let (pa, pb) = (mid(&main_probe(&a)), mid(&main_probe(&bb)));
+    down(cx, h, pa); mv(cx, h, pa + point(px(12.), px(3.))); frame(cx, h); mv(cx, h, pb); frame(cx, h); up(cx, h, pb); frame_all(cx, &ws, h);
+    assert!(wins(cx, &ws).is_empty(), "{side:?}: a reorder makes no window");
+    let o = main_order(cx, &ws, &a); assert!(o.iter().position(|x| *x == a.id) > o.iter().position(|x| *x == bb.id), "{side:?}: reordered: {o:?}");
+    // 2. torn off on the second display: its window opens there, under the pointer
+    clear_probes(); frame(cx, h);
+    let pa = mid(&main_probe(&a));
+    down(cx, h, pa); mv(cx, h, pa + point(px(12.), px(3.))); frame(cx, h);
+    let out = point(pa.x + px(40.), pa.y + px(260.));
+    mv(cx, h, out); frame_all(cx, &ws, h);
+    let w = wins(cx, &ws); assert_eq!(w.len(), 1, "{side:?}: torn off"); let t = w[0].0;
+    let at = at_of(cx, &ws, t);
+    assert!(on(&second, at), "{side:?}: the window is on the second display, where the tab was: {at:?}");
+    let opened = OPENED.with(|o| o.borrow().iter().rev().find(|x| x.0 == t).cloned()).expect("opened");
+    assert_eq!(opened.2, Some(second.id), "{side:?}: opened on the second display");
+    assert_eq!(opened.1.origin, at - second.frame.origin, "{side:?}: at its place there (GPUI takes it relative to the display)");
+    let off = (mo + out) - at;
+    assert!(off.x > px(0.) && off.y > px(0.) && off.y < px(60.), "{side:?}: the pointer is on the window's tab: {off:?}");
+    mv(cx, h, out + point(px(50.), px(30.)));
+    let now = at_of(cx, &ws, t); assert!(same(now, at + point(px(50.), px(30.))), "{side:?}: it follows the pointer: {now:?}");
+    // 3. across to the main display: on it, with the tab still under the pointer where it was taken
+    let g = point(px(700.), px(420.));
+    mv(cx, h, g - mo);
+    let now = at_of(cx, &ws, t); assert!(same(now, g - off), "{side:?}: the same place under the pointer on the main display: {now:?}");
+    assert!(on(&main, at_of(cx, &ws, t) + off), "{side:?}: on the main display");
+    // 4. at the top of a display: it stops below the menu bar (never jumps)
+    let top = point(px(700.), px(3.));
+    mv(cx, h, top - mo);
+    let now = at_of(cx, &ws, t);
+    assert!(same(now, point(top.x - off.x, main.visible.origin.y)), "{side:?}: kept below the menu bar, under the pointer sideways: {now:?}");
+    // 5. back over the main window's bar (on the second display): it joins, no window is left; let go: reordered there
+    clear_probes(); frame(cx, h);
+    let back = mid(&main_probe(&c));
+    mv(cx, h, back); frame_all(cx, &ws, h);
+    assert!(wins(cx, &ws).is_empty() && in_main(cx, &ws, &a), "{side:?}: back in the main bar");
+    clear_probes(); frame(cx, h);
+    let back = mid(&main_probe(&c));
+    up(cx, h, back); frame_all(cx, &ws, h);
+    none_left_over(cx, &ws, &format!("{side:?} back in the bar"));
+    // 6. dropped on the main display: a window there
+    clear_probes(); frame(cx, h);
+    let pa = mid(&main_probe(&a));
+    down(cx, h, pa); mv(cx, h, pa + point(px(12.), px(3.))); frame(cx, h);
+    mv(cx, h, out); frame_all(cx, &ws, h);
+    let g2 = point(px(500.), px(380.));
+    mv(cx, h, g2 - mo); up(cx, h, g2 - mo); frame_all(cx, &ws, h);
+    let w = wins(cx, &ws); assert_eq!(w.len(), 1, "{side:?}: a window after letting go away from the bars"); let t2 = w[0].0;
+    assert!(on(&main, at_of(cx, &ws, t2)), "{side:?}: on the main display");
+    none_left_over(cx, &ws, &format!("{side:?} dropped on the main display"));
+    // 7. its only tab drags the window at once, from where it was taken, onto the second display and into a bar
+    frame_win(cx, &ws, t2);
+    let pw = mid(&win_probe(&a)); let wh = handle(cx, &ws, t2); let at0 = at_of(cx, &ws, t2);
+    down(cx, wh, pw); mv(cx, wh, pw + point(px(12.), px(3.))); frame_all(cx, &ws, h);
+    mv(cx, wh, pw + point(px(14.), px(4.)));
+    let now = at_of(cx, &ws, t2); assert!(same(now, at0), "{side:?}: the window does not jump when its drag begins: {now:?}");
+    let g3 = second.visible.origin + point(px(400.), px(500.));
+    let l = g3 - at_of(cx, &ws, t2); mv(cx, wh, l);
+    let now = at_of(cx, &ws, t2); assert!(same(now, g3 - pw - point(px(14.), px(4.))), "{side:?}: the window follows with its tab under the pointer: {now:?}");
+    assert!(on(&second, at_of(cx, &ws, t2)), "{side:?}: on the second display now");
+    clear_probes(); frame(cx, h);
+    let onto = mo + mid(&main_probe(&c));
+    let l = onto - at_of(cx, &ws, t2); mv(cx, wh, l); frame_all(cx, &ws, h);
+    assert!(in_main(cx, &ws, &a), "{side:?}: joined the main window's bar");
+    let l = onto - at_of(cx, &ws, t2); up(cx, wh, l); frame_all(cx, &ws, h);
+    assert!(wins(cx, &ws).is_empty(), "{side:?}: its window closed");
+    none_left_over(cx, &ws, &format!("{side:?} a lone tab's window joined a bar"));
+    FAKE_SCREENS.with(|f| f.borrow_mut().clear()); FAKE_AT.with(|f| f.borrow_mut().clear());
+}
+#[gpui_kit::test] fn tabs_tear_off_and_join_on_a_display_right_of_the_main_one(cx: &mut TestAppContext) { two_displays(cx, Side::Right) }
+#[gpui_kit::test] fn tabs_tear_off_and_join_on_a_display_left_of_the_main_one(cx: &mut TestAppContext) { two_displays(cx, Side::Left) }
+#[gpui_kit::test] fn tabs_tear_off_and_join_on_a_display_above_the_main_one(cx: &mut TestAppContext) { two_displays(cx, Side::Above) }
+
+/// (0.13.0) In full screen a torn-off tab opens over the full-screen window, in its Space (macOS gave it a full-screen
+/// Space of its own), and so does Move Tab to New Window; reordering there stays a reorder; once no Tern window is
+/// in full screen, they are ordinary windows again.
+#[gpui_kit::test]
+fn a_tab_torn_off_in_full_screen_stays_over_it(cx: &mut TestAppContext) {
+    let Setup { h, ws, a, b, c } = setup(cx, Kind::File);
+    FAKE_FULL.with(|f| { f.borrow_mut().insert(MAIN); });
+    clear_probes(); frame(cx, h);
+    let (pa, pb) = (mid(&main_probe(&a)), mid(&main_probe(&b)));
+    down(cx, h, pa); mv(cx, h, pa + point(px(12.), px(3.))); frame(cx, h); mv(cx, h, pb); frame(cx, h); up(cx, h, pb); frame_all(cx, &ws, h);
+    assert!(wins(cx, &ws).is_empty(), "a reorder in full screen makes no window");
+    clear_probes(); frame(cx, h);
+    let pa = mid(&main_probe(&a));
+    down(cx, h, pa); mv(cx, h, pa + point(px(12.), px(3.))); frame(cx, h);
+    let out = point(pa.x + px(40.), pa.y + px(260.));
+    mv(cx, h, out); frame_all(cx, &ws, h); up(cx, h, out); frame_all(cx, &ws, h);
+    let w = wins(cx, &ws); assert_eq!(w.len(), 1);
+    assert!(cx.read(|cx| ws.read(cx).wins.get(w[0].0).unwrap().over_full), "the torn-off window stays over the full-screen one");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.act_in(window, cx); w.open_file(&c.id, window, cx); w.run_keymap_action("Tern.MoveTabToNewWindow", window, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    assert_eq!(wins(cx, &ws).len(), 2);
+    assert!(cx.read(|cx| ws.read(cx).wins.list.iter().all(|w| w.over_full)), "Move Tab to New Window in full screen: over it too");
+    FAKE_FULL.with(|f| f.borrow_mut().clear());
+    cx.update(|cx| ws.update(cx, |w, _| w.wins_full_check()));
+    assert!(cx.read(|cx| ws.read(cx).wins.list.iter().all(|w| !w.over_full)), "out of full screen: ordinary windows");
+}
+
+/// (0.13.0) The desktop's displays: a point finds its display (left of the main one: negative x; above: negative y),
+/// a point between displays the nearest one; a window opens inside what its display shows, relative to it.
+#[gpui_kit::test]
+fn windows_open_on_the_display_of_their_point(_cx: &mut TestAppContext) {
+    for side in [Side::Right, Side::Left, Side::Above] {
+        let (main, second) = displays(side);
+        let p = second.frame.origin + point(px(300.), px(200.));
+        assert_eq!(crate::ui::wins::screen_of(p).map(|s| s.id), Some(2), "{side:?}");
+        assert_eq!(crate::ui::wins::screen_of(point(px(10.), px(10.))).map(|s| s.id), Some(1), "{side:?}");
+        let (bounds, d) = crate::ui::wins::open_place(p, gpui_kit::size(px(800.), px(600.)), None).unwrap();
+        assert_eq!(u64::from(d), 2); assert_eq!(bounds.origin, point(px(300.), px(200.)), "{side:?}: relative to its display");
+        // too near the bottom right: kept inside what the display shows
+        let far = second.visible.origin + second.visible.size.into() - point(px(10.), px(10.));
+        let (bounds, _) = crate::ui::wins::open_place(far, gpui_kit::size(px(800.), px(600.)), None).unwrap();
+        assert!(second.visible.contains(&(second.frame.origin + bounds.origin + point(px(800.), px(600.)) - point(px(1.), px(1.)))), "{side:?}: inside");
+        let _ = main;
+    }
+    FAKE_SCREENS.with(|f| f.borrow_mut().clear());
 }
