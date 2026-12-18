@@ -19,8 +19,8 @@ const PAGE_MS: i64 = 30_000;
 
 pub struct Mongo {
     client: Client,
-    /// the console's database: the connection's own, then the last browsed, or `use <name>`
-    db: String,
+    /// the console's database: the connection's own (or the console's), or `use <name>` (browsing never moves it)
+    pub(crate) db: String,
     /// the database of the connection's form (shown when the user may not list databases)
     home: String,
 }
@@ -813,7 +813,6 @@ impl Mongo {
     }
     /// Collections, views and time series, each with its estimated count (views: none).
     pub async fn tables(&mut self, db: &str) -> Result<Vec<TableInfo>, String> {
-        self.db = db.to_string();
         let d = self.client.database(db);
         // read as plain documents: a collection option this driver does not know never hides the list
         let specs: Vec<Document> = d.run_cursor_command(doc! {"listCollections": 1, "authorizedCollections": true}).await.map_err(err)?.try_collect().await.map_err(err)?;
@@ -857,7 +856,6 @@ impl Mongo {
     }
     /// A page of a collection: `filter` is the query bar's filter in mongosh's syntax (empty: every document).
     pub async fn page(&mut self, db: &str, table: &str, filter: &str, order: Option<(&str, bool)>, offset: u64, limit: usize) -> Result<Rows, String> {
-        self.db = db.to_string();
         let mut f = doc! {"find": table, "filter": parse_filter(filter)?, "skip": offset as i64, "limit": limit as i64 + 1, "batchSize": limit as i64 + 1, "maxTimeMS": PAGE_MS};
         if let Some((c, desc)) = order { f.insert("sort", doc! {c: if desc { -1 } else { 1 }}); }
         let p = Plan { admin: false, db: Some(db.to_string()), cmd: f, out: Out::Cursor, cap: limit, verb: "find".into() };

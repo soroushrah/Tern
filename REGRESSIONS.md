@@ -838,3 +838,22 @@ When a new bug is reported and fixed, add it here in the same change.
 209. **A connection string works through SSH and a Tern machine** (mongodb://, redis:// in the host field): its first
     host and port are what the tunnel reaches; directly, the driver gets the whole string. Test:
     `connection_strings_give_their_first_host`.
+210. **SQL Server text is judged by every statement in it** (review 0.14.0): T-SQL runs `SELECT 1 COMMIT DELETE FROM t`
+    with no `;`, so a "read" committed the user's transaction and deleted; `UPDATE … DROP TABLE x` passed as a data
+    change. Every keyword outside quotes, [names] and comments counts, GO splits, the strongest kind wins. Test:
+    `sql_server_text_is_judged_by_every_statement_in_it`.
+211. **db_show never runs with the console's rights** (review 0.14.0): Claude's query to show runs as the guarded read
+    (read-only, its own session), so a gap in any classifier cannot write.
+212. **A read pragma is one listed pragma only** (review 0.14.0, SQLite): `PRAGMA table_info(t); PRAGMA query_only(0);
+    DELETE FROM t` passed as a read. Test: `a_pragma_read_is_one_listed_pragma_only`.
+213. **A password inside a connection string goes to the Keychain** (review 0.14.0): `mongodb://ann:pw@…` was saved as
+    typed and shown in the connection's name. Test: `a_connection_strings_password_is_taken_out`.
+214. **A held change runs in the database it was written for, and browsing never moves a console's database**
+    (review 0.14.0): a Redis DEL waiting for Commit ran in the db the user browsed meanwhile. Test:
+    `browse_page_run_and_change` (kv).
+215. **A record is changed or deleted by its key, taken when the card opens** (review 0.14.0): a reload under an open
+    card made "Delete it" delete another record.
+216. **Flux that may write in any spelling is a change** (review 0.14.0): `to(…)` unpiped, `w = to`, imports such as
+    http or experimental. Test: `flux_that_writes_in_any_spelling_is_a_change`.
+217. **A result's chart is made once, never per frame; a JSON view draws at most 100 documents; more than 4 series are
+    a dropdown** (review 0.14.0, #158 / #159).

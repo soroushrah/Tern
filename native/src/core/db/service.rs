@@ -14,7 +14,7 @@ pub struct Open { pub db: AMutex<Db>, pub canceller: Canceller, pub ddl_commits:
     pub held: Mutex<Vec<Held>> }
 /// (0.14.0) A change waiting for Commit in Tern (a database without transactions: Redis, MongoDB, InfluxDB, vectors).
 #[derive(Clone, Debug)]
-pub enum Held { Stmt(String), Change { db: String, table: String, change: super::driver::Change } }
+pub enum Held { /** the statement and the database it was written for */ Stmt(String, Option<String>), Change { db: String, table: String, change: super::driver::Change } }
 fn held_rows(n: usize, what: &str) -> Rows { Rows { note: format!("Waits for Commit: this database has no transactions, so Tern runs {what} when you Commit ({n} waiting)."), ..Default::default() } }
 
 static OPEN: Mutex<Option<HashMap<String, Arc<Open>>>> = Mutex::new(None);
@@ -87,9 +87,10 @@ pub async fn run(o: &Arc<Open>, tab: &str, sql: &str, limit: usize) -> Result<Ro
     let manual = !o.cfg.auto_commit();
     // (0.14.0) no transactions in this database: a change waits here for Commit
     if manual && !o.transactional && matches!(st.kind, Kind::Write | Kind::Schema) {
-        drop(d);
-        let n = { let mut h = o.held.lock().unwrap(); h.push(Held::Stmt(sql.to_string())); h.len() };
+        // (pushed while the session is held: a Commit running meanwhile never loses it)
+        let n = { let mut h = o.held.lock().unwrap(); h.push(Held::Stmt(sql.to_string(), d.current_db())); h.len() };
         *o.tx.lock().unwrap() = (true, n as u32);
+        drop(d);
         let _ = tab; return Ok(held_rows(n, "it"))
     }
     // a change joins the transaction (PostgreSQL's schema changes too: they can be rolled back there)
@@ -113,9 +114,9 @@ pub async fn run_held(o: &Arc<Open>, sql: &str, hold: bool) -> Result<Rows, Stri
     let open = o.tx.lock().unwrap().0;
     // (0.14.0) no transactions in this database: held here, run at the user's Commit
     if (hold || open) && !o.transactional && matches!(st.kind, Kind::Write | Kind::Schema) {
-        drop(d);
-        let n = { let mut h = o.held.lock().unwrap(); h.push(Held::Stmt(sql.to_string())); h.len() };
+        let n = { let mut h = o.held.lock().unwrap(); h.push(Held::Stmt(sql.to_string(), d.current_db())); h.len() };
         *o.tx.lock().unwrap() = (true, n as u32);
+        drop(d);
         return Ok(held_rows(n, "it"))
     }
     let joins = st.kind == Kind::Write || (st.kind == Kind::Schema && !o.ddl_commits);
@@ -138,7 +139,10 @@ pub async fn commit(o: &Arc<Open>, keep: bool) -> Result<(), String> {
         let mut done = 0usize;
         if keep {
             for h in &list {
-                let r = match h { Held::Stmt(s) => d.run(s, 50, 0).await.map(|_| ()), Held::Change { db, table, change } => d.change(db, table, change).await.map(|_| ()) };
+                let r = match h {
+                    // in the database it was written for (the session's current one put back after)
+                    Held::Stmt(s, db) => { let was = d.current_db(); if let Some(db) = db { d.set_current_db(db); } let r = d.run(s, 50, 0).await.map(|_| ()); if let Some(w) = was { d.set_current_db(&w); } r }
+                    Held::Change { db, table, change } => d.change(db, table, change).await.map(|_| ()) };
                 if let Err(e) = r { let rest: Vec<Held> = list[done..].to_vec(); let n = rest.len(); *o.held.lock().unwrap() = rest; *o.tx.lock().unwrap() = (true, n as u32); return Err(format!("{done} of {} ran; this one failed and waits with the rest: {e}", list.len())) }
                 done += 1;
             }
@@ -154,13 +158,15 @@ pub async fn commit(o: &Arc<Open>, keep: bool) -> Result<(), String> {
 /// (0.14.0) A record changed (the grid, Claude) on a database without SQL: held for Commit when `hold` or something
 /// already waits, else run now.
 pub async fn change(o: &Arc<Open>, db: &str, table: &str, c: &super::driver::Change, hold: bool) -> Result<Rows, String> {
+    // the session held first: a Commit running meanwhile never loses this change (review 0.14.0)
+    let mut d = o.db.lock().await;
     let open = o.tx.lock().unwrap().0;
     if hold || open {
         let n = { let mut h = o.held.lock().unwrap(); h.push(Held::Change { db: db.into(), table: table.into(), change: c.clone() }); h.len() };
         *o.tx.lock().unwrap() = (true, n as u32);
         return Ok(held_rows(n, "this change"))
     }
-    let n = o.db.lock().await.change(db, table, c).await?;
+    let n = d.change(db, table, c).await?;
     Ok(Rows { affected: n, ..Default::default() })
 }
 /// Stop the running statement of this connection (from a second connection).

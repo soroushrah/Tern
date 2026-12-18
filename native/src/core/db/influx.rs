@@ -73,7 +73,7 @@ impl Influx {
             if v.starts_with('3') { 3 } else if v.starts_with('2') { 2 } else if v.starts_with('1') || v.starts_with("0.") { 1 } else { 3 }
         };
         web.headers = auth(ver, &cfg.user, pass);
-        let mut me = Influx { web, ver, version, org: cfg.user.trim().to_string(), default_db: cfg.database.trim().to_string(), cur_db: String::new(), flux_only: HashSet::new(), said_version: false };
+        let mut me = Influx { web, ver, version, org: cfg.user.trim().to_string(), default_db: cfg.schema.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| cfg.database.trim().to_string()), cur_db: String::new(), flux_only: HashSet::new(), said_version: false };
         // v2 without an organization written: the token's own (the first it sees)
         if ver == 2 && me.org.is_empty() && !pass.is_empty() {
             if let Ok(v) = me.web.get("/api/v2/orgs?limit=1").await { me.org = v.pointer("/orgs/0/name").and_then(|x| x.as_str()).unwrap_or("").to_string(); }
@@ -114,7 +114,6 @@ impl Influx {
     fn org_q(&self) -> String { if self.org.is_empty() { String::new() } else { format!("&org={}", enc(&self.org)) } }
 
     pub async fn tables(&mut self, db: &str) -> Result<Vec<TableInfo>, String> {
-        self.cur_db = db.to_string();
         let names: Vec<String> = match self.ver {
             3 => {
                 let r = self.sql(db, "SHOW TABLES", 100_000, 0).await?;
@@ -133,7 +132,6 @@ impl Influx {
     }
 
     pub async fn describe(&mut self, db: &str, m: &str) -> Result<Describe, String> {
-        self.cur_db = db.to_string();
         let mut tags: Vec<String> = vec![]; let mut fields: Vec<(String, String)> = vec![];
         let mut ddl = format!("{}\nDatabase: {db}\nMeasurement: {m}\n", self.says());
         match self.ver {
@@ -220,7 +218,6 @@ impl Influx {
     /// negative number: that many seconds before now) and a condition in the language used (SQL on v3, InfluxQL on
     /// v1 / v2), joined with AND.
     pub async fn page(&mut self, db: &str, m: &str, filter: &str, order: Option<(&str, bool)>, offset: u64, limit: usize) -> Result<Rows, String> {
-        self.cur_db = db.to_string();
         let t0 = Instant::now();
         let mut r = if self.ver == 3 {
             let w = where_of(filter, Lang::Sql);
@@ -672,13 +669,28 @@ fn point_line(m: &str, v: &Map<String, Value>) -> Result<String, String> {
 /// What a text does: Read (SELECT, SHOW, EXPLAIN, Flux without to()), Write (points in line protocol: verb "WRITE";
 /// INSERT, DELETE, SELECT … INTO, Flux with to()), Schema (DROP, CREATE, ALTER). `no_where`: a DELETE or DROP SERIES
 /// with no WHERE.
+/// (review 0.14.0) Flux that may write or reach out: the names `to` / `wideTo` anywhere outside strings and comments
+/// (piped, called, or given another name), or an import of a package that is not plainly a reading one (http, sql,
+/// experimental, mqtt, slack…).
+pub fn flux_writes(t: &str) -> bool {
+    const READ_IMPORTS: &[&str] = &["strings", "math", "date", "regexp", "array", "dict", "timezone", "types", "join", "interpolate", "universe", "influxdata/influxdb/schema", "influxdata/influxdb/v1", "influxdata/influxdb/monitor"];
+    let c: Vec<char> = t.chars().collect(); let mut i = 0; let mut words: Vec<String> = vec![]; let mut imports: Vec<String> = vec![];
+    while i < c.len() {
+        match c[i] {
+            '"' => { let st = i + 1; i += 1; while i < c.len() && c[i] != '"' { if c[i] == '\\' { i += 1; } i += 1; } let lit: String = c[st..i.min(c.len())].iter().collect(); if words.last().map(String::as_str) == Some("import") { imports.push(lit); } i += 1; }
+            '/' if c.get(i + 1) == Some(&'/') => { while i < c.len() && c[i] != '\n' { i += 1; } }
+            x if x.is_alphanumeric() || x == '_' => { let st = i; while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_') { i += 1; } words.push(c[st..i].iter().collect()); }
+            _ => i += 1,
+        }
+    }
+    words.iter().any(|w| w == "to" || w == "wideTo") || imports.iter().any(|m| !READ_IMPORTS.contains(&m.as_str()))
+}
 pub fn classify(text: &str) -> Statement {
     let body = directives(text).2;
     let t = body.trim();
     if line_protocol(t).is_some() { return Statement { text: text.to_string(), kind: Kind::Write, verb: "WRITE".into(), no_where: false } }
     if is_flux(t) {
-        let s: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-        let writes = s.contains("|>to(") || s.contains(".to(") || s.contains("wideTo(");
+        let writes = flux_writes(t);
         return Statement { text: text.to_string(), kind: if writes { Kind::Write } else { Kind::Read }, verb: "FLUX".into(), no_where: false }
     }
     let mut st = super::safety::classify(t);
@@ -696,6 +708,17 @@ pub fn classify(text: &str) -> Statement {
 mod tests {
     use super::super::web::fake::Fake;
     use super::*;
+
+    #[test]
+    fn flux_that_writes_in_any_spelling_is_a_change() {
+        for t in ["from(bucket: \"b\") |> range(start: -1h) |> to(bucket: \"c\")", "to(tables: from(bucket: \"b\") |> range(start: -1h), bucket: \"c\")", "w = to\nfrom(bucket: \"b\") |> range(start: -1h) |> w(bucket: \"c\")",
+            "import \"http\"\nfrom(bucket: \"b\") |> range(start: -1h) |> map(fn: (r) => ({r with x: http.post(url: \"https://x\")}))", "import \"experimental\"\nfrom(bucket: \"b\") |> range(start: -1h) |> experimental.to(bucket: \"c\")"] {
+            assert_eq!(classify(t).kind, Kind::Write, "{t}");
+        }
+        for t in ["from(bucket: \"b\") |> range(start: -1h) |> filter(fn: (r) => r._measurement == \"to\")", "import \"influxdata/influxdb/schema\"\nschema.measurements(bucket: \"b\")", "from(bucket: \"b\") |> range(start: -1h) // |> to(bucket: \"c\")"] {
+            assert_eq!(classify(t).kind, Kind::Read, "{t}");
+        }
+    }
 
     fn cfg(addr: &str, user: &str, db: &str) -> DbConn {
         serde_json::from_value(json!({ "id": "t-influx", "name": "influx", "engine": "influxdb", "host": addr, "user": user, "database": db })).unwrap()

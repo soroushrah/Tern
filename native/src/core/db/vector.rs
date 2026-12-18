@@ -132,7 +132,7 @@ impl Vector {
 
     /// The database a call works in: the one given, else the console's, else the connection's.
     fn db_name(&self, db: &str) -> String {
-        let d = if !db.is_empty() { db.to_string() } else if !self.cur_db.is_empty() { self.cur_db.clone() } else { self.cfg.database.trim().to_string() };
+        let d = if !db.is_empty() { db.to_string() } else if !self.cur_db.is_empty() { self.cur_db.clone() } else { self.cfg.schema.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| self.cfg.database.trim().to_string()) };
         match self.eng {
             Engine::Chroma => if d.is_empty() || (d == "default" && self.cfg.database.trim().is_empty()) { "default_database".into() } else { d },
             Engine::Milvus => if d.is_empty() { "default".into() } else { d },
@@ -288,7 +288,6 @@ impl Vector {
         }
     }
     pub async fn tables(&mut self, db: &str) -> Result<Vec<TableInfo>, String> {
-        self.cur_db = db.to_string();
         let t = |name: String, rows: Option<u64>| TableInfo { name, kind: "collection".into(), rows, comment: String::new() };
         let mut out = vec![];
         match self.eng {
@@ -343,7 +342,6 @@ impl Vector {
         Ok(out)
     }
     pub async fn describe(&mut self, db: &str, coll: &str) -> Result<Describe, String> {
-        self.cur_db = db.to_string();
         let (settings, dims, metric, mut fields, mut indexes): (Value, u64, String, Vec<(String, String)>, Vec<Index>) = match self.eng {
             Engine::Qdrant => {
                 let v = self.web.get(&format!("/collections/{}", enc(coll))).await?; let r = v["result"].clone();
@@ -767,7 +765,6 @@ impl Vector {
     }
 
     pub async fn page(&mut self, db: &str, coll: &str, filter: &str, _order: Option<(&str, bool)>, offset: u64, limit: usize) -> Result<Rows, String> {
-        self.cur_db = db.to_string();
         let t0 = Instant::now();
         let (recs, more) = self.fetch(db, coll, filter, offset, limit).await?;
         let mut r = self.rows_of(&recs, false);

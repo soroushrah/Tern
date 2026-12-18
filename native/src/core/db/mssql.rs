@@ -136,13 +136,13 @@ pub fn batches(sql: &str) -> Vec<String> {
 fn words_upper(s: &str) -> Vec<String> { s.to_uppercase().split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect() }
 /// A plain SELECT that would fetch a whole table (no TOP, OFFSET / FETCH, or INTO): capped with SET ROWCOUNT.
 pub fn needs_cap(batch: &str) -> bool {
-    let s = super::safety::split(batch);
+    let s = super::safety::split_for(super::config::Engine::Mssql, batch);
     let [one] = s.as_slice() else { return false };
     one.kind == Kind::Read && one.verb == "SELECT" && !words_upper(&one.text).iter().any(|w| matches!(w.as_str(), "TOP" | "OFFSET" | "FETCH" | "INTO"))
 }
 /// Only data changes that answer nothing (no OUTPUT): run through sp_executesql, which counts the rows changed.
 pub fn only_changes(batch: &str) -> bool {
-    let s = super::safety::split(batch);
+    let s = super::safety::split_for(super::config::Engine::Mssql, batch);
     !s.is_empty() && s.iter().all(|x| x.kind == Kind::Write && matches!(x.verb.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE") && !words_upper(&x.text).iter().any(|w| w == "OUTPUT"))
 }
 /// The SQL of a page of a table: OFFSET / FETCH needs an ORDER BY (none chosen: the table's own order).
@@ -310,7 +310,7 @@ impl Ms {
     /// Claude's reads: one plain read, inside a transaction (or a savepoint of the open one) that is always rolled back,
     /// since SQL Server has no read-only transaction (SELECT … INTO would create a table: the rollback takes it back).
     pub async fn read(&mut self, sql: &str, limit: usize, timeout_s: u32) -> Result<Rows, String> {
-        super::safety::read_only_ok(sql)?;
+        super::safety::read_only_for(super::config::Engine::Mssql, sql)?;
         let open = self.trancount().await? > 0;
         self.raw(if open { "SAVE TRANSACTION tern_read" } else { "BEGIN TRANSACTION" }).await?;
         let t0 = std::time::Instant::now();

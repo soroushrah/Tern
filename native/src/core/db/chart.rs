@@ -27,7 +27,7 @@ pub fn parse_time(s: &str) -> Option<i64> {
     if s.is_empty() { return None }
     if s.chars().all(|c| c.is_ascii_digit() || c == '-') && !s.contains('-') || (s.starts_with('-') && s[1..].chars().all(|c| c.is_ascii_digit())) {
         let n: i64 = s.parse().ok()?;
-        let a = n.abs();
+        let a = n.unsigned_abs() as i128;
         return Some(if a < 100_000_000_000 { n * 1000 } else if a < 100_000_000_000_000 { n } else if a < 100_000_000_000_000_000 { n / 1000 } else { n / 1_000_000 })
     }
     let b = s.as_bytes();
@@ -118,7 +118,8 @@ pub fn sql_since(e: super::config::Engine, col: &str, secs: i64) -> String {
         Postgres => format!("{col} >= now() - interval '{secs} seconds'"),
         Oracle => format!("{col} >= SYSTIMESTAMP - NUMTODSINTERVAL({secs}, 'SECOND')"),
         Mssql => format!("{col} >= DATEADD(second, -{secs}, SYSDATETIME())"),
-        Sqlite => format!("{col} >= datetime('now', '-{secs} seconds')"),
+        // (review 0.14.0) as times, not as text: ISO text with a T and a Z compares right
+        Sqlite => format!("julianday({col}) >= julianday('now', '-{secs} seconds')"),
         Duckdb => format!("{col} >= now() - INTERVAL {secs} SECOND"),
         // InfluxDB: its driver turns $range into its own syntax
         _ => format!("$range({},now)", "-".to_string() + &secs.to_string()),
@@ -128,7 +129,9 @@ pub fn sql_since(e: super::config::Engine, col: &str, secs: i64) -> String {
 pub fn sql_between(e: super::config::Engine, col: &str, a: &str, b: &str) -> String {
     use super::config::Engine::*;
     let lit = |s: &str| { let s = s.replace('\'', "''"); if e == Oracle { format!("TIMESTAMP '{s}'") } else { format!("'{s}'") } };
-    match e { Influxdb => format!("$range({},{})", parse_time(a).map(|x| x / 1000).unwrap_or(0), parse_time(b).map(|x| (x / 1000).to_string()).unwrap_or("now".into())), _ => format!("{col} >= {} AND {col} <= {}", lit(a), lit(b)) }
+    match e { Influxdb => format!("$range({},{})", parse_time(a).map(|x| x / 1000).unwrap_or(0), parse_time(b).map(|x| (x / 1000).to_string()).unwrap_or("now".into())),
+        Sqlite => format!("julianday({col}) BETWEEN julianday({}) AND julianday({})", lit(a), lit(b)),
+        _ => format!("{col} >= {} AND {col} <= {}", lit(a), lit(b)) }
 }
 
 #[cfg(test)]
@@ -148,6 +151,7 @@ mod tests {
         assert_eq!(parse_time("1700000000"), Some(1_700_000_000_000));
         assert_eq!(parse_time("1700000000000"), Some(1_700_000_000_000));
         assert_eq!(parse_time("1700000000000000000"), Some(1_700_000_000_000));
+        assert_eq!(parse_time(&i64::MIN.to_string()).is_some(), true, "never overflows");
         assert_eq!(parse_time("hello"), None); assert_eq!(parse_time("2026-13-01"), None);
         assert_eq!(iso(parse_time("2026-02-28T23:59:59Z").unwrap()), "2026-02-28 23:59:59");
         assert_eq!(iso(parse_time("2024-02-29T12:00:00Z").unwrap()), "2024-02-29 12:00:00");

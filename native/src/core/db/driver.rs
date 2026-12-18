@@ -234,8 +234,12 @@ impl Db {
     pub fn transactional(&self) -> bool { match self { Db::Pg(d) => !d.quest, d => matches!(d, Db::My(_) | Db::Ora(_) | Db::Ms(_) | Db::Lite(_) | Db::Duck(_)) } }
     /// (0.14.0) What a statement in this database's language does (read, change, schema change).
     pub fn classify(&self, text: &str) -> super::safety::Statement {
-        match self { Db::Kv(_) => super::kv::classify(text), Db::Mongo(_) => super::mongo::classify(text), Db::Influx(_) => super::influx::classify(text), Db::Vector(_) => super::vector::classify(text), _ => super::safety::classify(text) }
+        match self { Db::Ms(_) => super::safety::classify_mssql(text), Db::Kv(_) => super::kv::classify(text), Db::Mongo(_) => super::mongo::classify(text), Db::Influx(_) => super::influx::classify(text), Db::Vector(_) => super::vector::classify(text), _ => super::safety::classify(text) }
     }
+    /// (review 0.14.0) The database a statement runs in on this session (Redis' SELECT n, MongoDB's use): kept with a
+    /// change held for Commit, so it runs there at Commit.
+    pub fn current_db(&self) -> Option<String> { match self { Db::Kv(d) => Some(format!("db{}", d.cur)), Db::Mongo(d) => Some(d.db.clone()), _ => None } }
+    pub fn set_current_db(&mut self, db: &str) { match self { Db::Kv(d) => { if let Ok(i) = super::kv::db_index(db) { d.cur = i; } } Db::Mongo(d) => d.db = db.to_string(), _ => {} } }
     /// (0.14.0) A record changed in the grid or by Claude (types without SQL).
     pub async fn change(&mut self, db: &str, table: &str, c: &Change) -> Result<u64, String> {
         match self { Db::Kv(d) => d.change(db, table, c).await, Db::Mongo(d) => d.change(db, table, c).await, Db::Vector(d) => d.change(db, table, c).await, Db::Influx(d) => d.change(db, table, c).await,

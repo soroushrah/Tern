@@ -17,15 +17,38 @@ use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, SharedString, Windo
 use serde_json::{json, Value};
 
 /// The record being written as JSON (a new one, or row `row` of `tab`).
-pub struct RecEdit { pub tab: String, pub row: Option<usize>, pub editor: Entity<EditorState>, pub err: Option<String> }
+/// (review 0.14.0) The record's key and its document as they were when the card opened: what is saved goes to that
+/// record whatever the grid shows meanwhile.
+pub struct RecEdit { pub tab: String, pub row: Option<usize>, pub key: Option<String>, pub old: Option<String>, pub editor: Entity<EditorState>, pub err: Option<String> }
 
 /// A tab's time and chart settings.
 #[derive(Clone, Default)]
-pub struct TimeView { pub range: Range, pub chart_off: bool, pub series: usize, pub custom: Option<(Entity<InputState>, Entity<InputState>)> }
+pub struct TimeView { pub range: Range, pub chart_off: bool, pub series: usize, pub custom: Option<(Entity<InputState>, Entity<InputState>)>,
+    /// (review 0.14.0) the chart of the result shown, made once per result (never per frame): (the result's mark, it)
+    pub cache: std::rc::Rc<std::cell::RefCell<Option<(u64, Option<std::rc::Rc<chart::Chart>>)>>> }
+/// A mark of a result, cheap to take: when it changes, its chart is made again.
+fn mark(r: &Rows) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (r.ms, r.rows.len(), r.cols.len(), r.affected).hash(&mut h);
+    for c in &r.cols { c.name.hash(&mut h); }
+    if let Some(f) = r.rows.first() { f.hash(&mut h); } if let Some(l) = r.rows.last() { l.hash(&mut h); }
+    h.finish()
+}
 
 fn now_ms() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
 
 impl Workspace {
+    /// The chart of a tab's result (kept: made again only when the result changes).
+    pub fn db_tab_chart(&self, tab: &str) -> Option<std::rc::Rc<chart::Chart>> {
+        let x = self.db.tabs.iter().find(|x| x.id == tab)?;
+        let r = x.rows.as_ref()?.as_ref().ok()?;
+        let m = mark(r);
+        if let Some((k, c)) = x.time.cache.borrow().as_ref() { if *k == m { return c.clone() } }
+        let c = chart::chart(r).map(std::rc::Rc::new);
+        *x.time.cache.borrow_mut() = Some((m, c.clone()));
+        c
+    }
     fn db_tab_engine(&self, tab: &str) -> Option<Engine> { let t = self.db.tabs.iter().find(|t| t.id == tab)?; self.db_conn(&t.conn).map(|c| c.engine) }
     /// The time column of a table tab, from its structure (type or name), quoted for its database.
     pub fn db_time_col(&self, tab: &str) -> Option<String> {
@@ -61,11 +84,11 @@ impl Workspace {
         let e = self.db_conn(&x.conn).map(|c| c.engine)?;
         let has_docs = x.rows.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|r| !r.docs.is_empty());
         let time_col = table && self.db_time_col(tab).is_some();
-        let console_time = !table && x.rows.as_ref().and_then(|r| r.as_ref().ok()).and_then(chart::chart).is_some();
+        let console_time = !table && self.db_tab_chart(tab).is_some();
         let vector = e.group() == Group::Vector && table;
         let records = !e.sql() && table && e != Engine::Influxdb || e == Engine::Influxdb && table;
         if !(has_docs || time_col || console_time || vector || records) { return None }
-        if vector && x.search.is_none() { let s = cx.new(|cx| InputState::new(window, cx).placeholder("Find similar: a text, a record's id, or [0.1, 0.2, …]")); let tb = tab.to_string(); self.db.subs.push(cx.subscribe(&s, move |w: &mut Workspace, _, ev: &gpui_component::input::InputEvent, cx| if let gpui_component::input::InputEvent::PressEnter { .. } = ev { w.db_search(&tb, cx); })); if let Some(x) = self.db.tabs.iter_mut().find(|x| x.id == tab) { x.search = Some(s); } }
+        if vector && x.search.is_none() { let s = cx.new(|cx| InputState::new(window, cx).placeholder("Find similar: a text, a record's id, or [0.1, 0.2, …]")); let tb = tab.to_string(); let sub = cx.subscribe(&s, move |w: &mut Workspace, _, ev: &gpui_component::input::InputEvent, cx| if let gpui_component::input::InputEvent::PressEnter { .. } = ev { w.db_search(&tb, cx); }); if let Some(x) = self.db.tabs.iter_mut().find(|x| x.id == tab) { x.search = Some(s); x.search_sub = Some(sub); } }
         let x = self.db.tabs.iter().find(|x| x.id == tab)?;
         let (json, range, search, searched, custom) = (x.json, x.time.range, x.search.clone(), x.searched, x.time.custom.clone());
         let chip = |id: String, label: String, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().h(px(24.)).px(px(9.)).flex().items_center().rounded(px(6.)).text_size(px(12.)).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover))).child(label);
@@ -110,17 +133,19 @@ impl Workspace {
     /// The result of a tab: its chart above its grid (a time column), or its records as JSON.
     pub fn db_result_view(&mut self, t: &Theme, tab: &str, editable: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(x) = self.db.tabs.iter().find(|x| x.id == tab) else { return div().into_any_element() };
-        let rows = x.rows.as_ref().and_then(|r| r.as_ref().ok()).cloned();
-        if x.json { if let Some(r) = rows.as_ref().filter(|r| !r.docs.is_empty()) { return self.db_json_list(t, tab, r, editable, cx) } }
+        // (review 0.14.0) nothing copied whole per frame: the first 100 documents for the JSON view, the chart kept
+        if x.json { if let Some(r) = x.rows.as_ref().and_then(|r| r.as_ref().ok()).filter(|r| !r.docs.is_empty()) { let (docs, n) = (r.docs.iter().take(100).cloned().collect::<Vec<_>>(), r.docs.len()); return self.db_json_list(t, tab, docs, n, editable, cx) } }
+        let chart_el = self.db_chart(t, tab, cx);
         let grid = self.db_grid_pub(t, tab, editable, window, cx);
-        let Some(chart_el) = rows.as_ref().and_then(|r| self.db_chart(t, tab, r, cx)) else { return grid };
+        let Some(chart_el) = chart_el else { return grid };
         div().flex_1().min_h_0().flex().flex_col().child(chart_el).child(grid).into_any_element()
     }
 
     /// The chart of a result with a time column (downsampled to the width it has; a result's own range for a console).
-    fn db_chart(&self, t: &Theme, tab: &str, r: &Rows, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn db_chart(&self, t: &Theme, tab: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
         let x = self.db.tabs.iter().find(|x| x.id == tab)?;
-        let c = chart::chart(r)?;
+        let c = self.db_tab_chart(tab)?;
+        let r = x.rows.as_ref()?.as_ref().ok()?;
         let tv = x.time.clone();
         let table = matches!(x.kind, TabKind::Table { .. });
         let hide = { let tb = tab.to_string(); div().id("db-chart-toggle").relative().child(probe("db-chart-toggle")).cursor_pointer().px(px(8.)).h(px(22.)).flex().items_center().rounded(px(6.)).text_size(px(12.)).text_color(t.mu).hover(|s| s.bg(t.hover)).child(if tv.chart_off { "Show chart" } else { "Hide chart" })
@@ -137,29 +162,39 @@ impl Workspace {
         let span = data.last().unwrap().0 - data[0].0;
         let label = move |ms: i64| { let s = chart::iso(ms); if span < 86_400_000 { s[11..16].to_string() } else if span < 365 * 86_400_000 { s[5..16].to_string() } else { s[..10].to_string() } };
         let series_names: Vec<(usize, String)> = c.series.iter().enumerate().map(|(i, &k)| (i, r.cols[k].name.clone())).collect();
-        let mut pick = div().flex().flex_wrap().gap(px(4.));
-        if series_names.len() > 1 { for (i, n) in series_names { let tb = tab.to_string(); let on = i == si;
-            pick = pick.child(div().id(SharedString::from(format!("db-series-{i}"))).relative().child(probe(format!("db-series-{i}"))).cursor_pointer().h(px(22.)).px(px(8.)).flex().items_center().rounded(px(6.)).text_size(px(12.)).when(on, |d| d.bg(t.blue.opacity(0.18)).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover))).child(n)
+        // a few series: chips; more (a list that grows with the result): a dropdown (review 0.14.0)
+        let mut pick = div().flex().flex_wrap().gap(px(4.)).min_w_0();
+        if series_names.len() > 4 { let tb = tab.to_string();
+            pick = pick.child(div().max_w(px(220.)).child(self.dropdown(t, "db-series", &si.to_string(), series_names.iter().map(|(i, n)| crate::ui::dropdown::item(i.to_string(), n.clone())).collect(), "Series", cx, move |w, v, cx| { if let Some(x) = w.db.tabs.iter_mut().find(|x| x.id == tb) { x.time.series = v.parse().unwrap_or(0); } cx.notify(); })));
+        } else if series_names.len() > 1 { for (i, n) in series_names { let tb = tab.to_string(); let on = i == si;
+            pick = pick.child(div().id(SharedString::from(format!("db-series-{i}"))).relative().child(probe(format!("db-series-{i}"))).cursor_pointer().h(px(22.)).max_w(px(160.)).px(px(8.)).flex().items_center().rounded(px(6.)).text_size(px(12.)).when(on, |d| d.bg(t.blue.opacity(0.18)).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover))).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(n))
                 .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.db.tabs.iter_mut().find(|x| x.id == tb) { x.time.series = i; } cx.notify(); }))); } }
         let n = data.len();
         let chart_el = gpui_component::chart::LineChart::new(data).id(SharedString::from(format!("db-chart-{tab}"))).x(move |p: &(i64, f64)| SharedString::from(label(p.0))).y(|p: &(i64, f64)| p.1).stroke(t.blue).linear().x_tick_count(6)
             .tooltip_title(|p: &(i64, f64)| SharedString::from(format!("{} UTC", chart::iso(p.0))));
         Some(div().flex_none().h(px(220.)).flex().flex_col().gap(px(4.)).px(px(10.)).pt(px(6.)).pb(px(4.)).border_b_1().border_color(t.bd)
-            .child(div().relative().child(probe("db-chart")).flex().items_center().gap(px(8.)).text_size(px(12.)).text_color(t.mu)
-                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child(r.cols[col].name.clone())).child(format!("over {} · {} point{}{}", r.cols[c.time_col].name, n, if n == 1 { "" } else { "s" }, if c.points.len() > 400 { " (averaged)" } else { "" }))
-                .child(pick).child(div().flex_1()).child(hide))
+            .child(div().relative().child(probe("db-chart")).flex().items_center().gap(px(8.)).min_w_0().text_size(px(12.)).text_color(t.mu)
+                .child(div().flex_shrink(1.).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child(r.cols[col].name.clone())).child(format!("over {} · {} point{}{}", r.cols[c.time_col].name, n, if n == 1 { "" } else { "s" }, if c.points.len() > 400 { " (averaged)" } else { "" }))
+                .child(pick).child(div().flex_1()).child(div().flex_none().child(hide)))
             .child(div().flex_1().min_h_0().child(chart_el))
             .into_any_element())
     }
 
     /// Studio 3T's JSON view: each record whole, selectable; a tap edits it.
-    fn db_json_list(&self, t: &Theme, tab: &str, r: &Rows, editable: bool, cx: &mut Context<Self>) -> AnyElement {
-        let docs = r.docs.clone();
+    /// Studio 3T's JSON view: each record whole, with Edit, Copy and Delete on it (taps; a double-click edits too). At most
+    /// the first 100 of the page are drawn (said), the table view has them all.
+    fn db_json_list(&self, t: &Theme, tab: &str, docs: Vec<String>, total: usize, editable: bool, cx: &mut Context<Self>) -> AnyElement {
         let mut list = div().id(SharedString::from(format!("db-json-{tab}"))).flex_1().min_h_0().overflow_y_scroll().p(px(10.)).flex().flex_col().gap(px(8.));
-        for (i, d) in docs.into_iter().enumerate() { let tb = tab.to_string();
-            list = list.child(div().id(SharedString::from(format!("db-doc-{i}"))).relative().child(probe(format!("db-doc-{i}"))).p(px(10.)).rounded(px(8.)).bg(t.island2).border_1().border_color(t.bd).font_family(MONO).text_size(px(12.5)).whitespace_normal()
-                .when(editable, |d| d.cursor_pointer().hover(|s| s.border_color(t.bd2)).on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if e.click_count() >= 2 { w.db_rec_open(&tb, Some(i), window, cx); } })))
+        let small = |id: String, label: &str| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().h(px(22.)).px(px(8.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).text_color(t.mu).hover(|s| s.bg(t.hover).text_color(t.tx)).child(label.to_string());
+        for (i, d) in docs.into_iter().enumerate() { let (t1, t2, t3) = (tab.to_string(), tab.to_string(), tab.to_string()); let copy = d.clone();
+            list = list.child(div().id(SharedString::from(format!("db-doc-{i}"))).relative().child(probe(format!("db-doc-{i}"))).p(px(10.)).rounded(px(8.)).bg(t.island2).border_1().border_color(t.bd).font_family(MONO).text_size(px(12.5)).whitespace_normal().flex().flex_col().gap(px(6.))
+                .when(editable, |d| d.hover(|s| s.border_color(t.bd2)).on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if e.click_count() >= 2 { w.db_rec_open(&t1, Some(i), window, cx); } })))
+                .child(div().flex().gap(px(6.)).justify_end()
+                    .when(editable, |d| d.child(small(format!("db-doc-edit-{i}"), "Edit").on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.db_rec_open(&t2, Some(i), window, cx); }))))
+                    .child(small(format!("db-doc-copy-{i}"), "Copy").on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy.clone())); w.flash("Copied", cx); })))
+                    .when(editable, |d| d.child(small(format!("db-doc-del-{i}"), "Delete").on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.db_ask_delete(&t3, i, cx); })))))
                 .child(d)); }
+        if total > 100 { list = list.child(div().text_size(px(12.)).text_color(t.fa).child(format!("The first 100 of {total} records here; Table shows them all."))); }
         list.into_any_element()
     }
 
@@ -167,7 +202,11 @@ impl Workspace {
     pub fn db_rec_open(&mut self, tab: &str, row: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.db.menu = None;
         let Some(e) = self.db_tab_engine(tab) else { return };
-        let doc = row.and_then(|r| self.db.tabs.iter().find(|x| x.id == tab).and_then(|x| x.rows.as_ref()).and_then(|x| x.as_ref().ok()).and_then(|x| x.docs.get(r).cloned()));
+        let rows = self.db.tabs.iter().find(|x| x.id == tab).and_then(|x| x.rows.as_ref()).and_then(|x| x.as_ref().ok());
+        let doc = row.and_then(|r| rows.and_then(|x| x.docs.get(r).cloned()));
+        let key = row.and_then(|r| rows.and_then(|x| x.key_col.and_then(|k| x.rows.get(r).and_then(|w| w.get(k).cloned().flatten()))));
+        if row.is_some() && key.is_none() { self.flash("This record has no key to change it by", cx); return }
+        let old = doc.clone();
         let text = match (doc, e) {
             (Some(d), _) => d,
             (None, Engine::Redis | Engine::Valkey) => "{\n  \"key\": \"\",\n  \"type\": \"string\",\n  \"value\": \"\",\n  \"ttl\": -1\n}".into(),
@@ -177,20 +216,18 @@ impl Workspace {
         };
         let ed = cx.new(|cx| EditorState::new(window, cx).language("json").default_value(text));
         ed.update(cx, |s, cx| s.focus(window, cx));
-        self.db.rec = Some(RecEdit { tab: tab.into(), row, editor: ed, err: None });
+        self.db.rec = Some(RecEdit { tab: tab.into(), row, key, old, editor: ed, err: None });
         cx.notify();
     }
     /// Save the JSON editor's record (held for Commit when the connection is manual, as every change).
     pub fn db_rec_save(&mut self, cx: &mut Context<Self>) {
         let Some(r) = self.db.rec.as_ref() else { return };
-        let (tab, row) = (r.tab.clone(), r.row);
+        let (tab, key, old_doc) = (r.tab.clone(), r.key.clone(), r.old.clone());
         let text = r.editor.read(cx).value().to_string();
         let v: Value = match serde_json::from_str(&text) { Ok(v) => v, Err(e) => { if let Some(r) = self.db.rec.as_mut() { r.err = Some(format!("Not JSON: {e}")); } cx.notify(); return } };
         let Some(e) = self.db_tab_engine(&tab) else { return };
         let Some(x) = self.db.tabs.iter().find(|x| x.id == tab) else { return };
         let TabKind::Table { db, table } = &x.kind else { return };
-        let rows = x.rows.as_ref().and_then(|r| r.as_ref().ok());
-        let key = row.and_then(|i| rows.and_then(|r| r.key_col.and_then(|k| r.rows.get(i).and_then(|row| row.get(k).cloned().flatten()))));
         let mut values = serde_json::Map::new();
         match (e, &key) {
             (Engine::Mongodb, _) => { values.insert(String::new(), v); }
@@ -199,7 +236,7 @@ impl Workspace {
             (_, None) => { if let Value::Object(m) = v { values = m; } }
             (_, Some(_)) => {
                 // a vector record: its metadata (properties) as edited; a field taken out is removed
-                let old: Option<Value> = row.and_then(|i| rows.and_then(|r| r.docs.get(i)).and_then(|d| serde_json::from_str(d).ok()));
+                let old: Option<Value> = old_doc.as_deref().and_then(|d| serde_json::from_str(d).ok());
                 let pick = |o: &Value| o.get("metadata").or_else(|| o.get("properties")).or_else(|| o.get("payload")).cloned().unwrap_or(json!({}));
                 if let Value::Object(m) = pick(&v) { values = m; }
                 if let Some(Value::Object(o)) = old.as_ref().map(pick) { for k in o.keys() { if !values.contains_key(k) { values.insert(k.clone(), Value::Null); } } }
@@ -211,12 +248,18 @@ impl Workspace {
         self.db_req_pub(format!("rec\u{1}{tab}"), &conn, DbOp::Change { db, table, change: ch });
         cx.notify();
     }
-    /// Delete a record (asked first).
-    pub fn db_rec_delete(&mut self, tab: &str, row: usize, cx: &mut Context<Self>) {
+    /// Ask before deleting row `row`'s record: the question names its key, and the key (not the row) is what is deleted.
+    pub fn db_ask_delete(&mut self, tab: &str, row: usize, cx: &mut Context<Self>) {
+        self.db.menu = None;
+        let Some(key) = self.db.tabs.iter().find(|x| x.id == tab).and_then(|x| x.rows.as_ref()).and_then(|r| r.as_ref().ok()).and_then(|r| r.key_col.and_then(|k| r.rows.get(row).and_then(|w| w.get(k).cloned().flatten()))) else { self.flash("This record has no key to delete it by", cx); return };
+        self.db.confirm = Some(crate::ui::db::Confirm { title: "Delete this record?".into(), body: format!("{} is deleted from the database (on a manual-commit connection it waits for Commit).", key.chars().take(120).collect::<String>()), tab: tab.into(), sql: String::new(), danger: true, act: crate::ui::db::Act::DeleteRec(key) });
+        cx.notify();
+    }
+    /// Delete a record by its key (after the question).
+    pub fn db_rec_delete(&mut self, tab: &str, key: &str, cx: &mut Context<Self>) {
         let Some(x) = self.db.tabs.iter().find(|x| x.id == tab) else { return };
         let TabKind::Table { db, table } = &x.kind else { return };
-        let Some(key) = x.rows.as_ref().and_then(|r| r.as_ref().ok()).and_then(|r| r.key_col.and_then(|k| r.rows.get(row).and_then(|w| w.get(k).cloned().flatten()))) else { self.flash("This record has no key to delete it by", cx); return };
-        let ch = Change { op: "delete".into(), key: Some(key), values: Default::default() };
+        let ch = Change { op: "delete".into(), key: Some(key.to_string()), values: Default::default() };
         let (db, table, conn) = (db.clone(), table.clone(), x.conn.clone());
         self.db_req_pub(format!("rec\u{1}{tab}"), &conn, DbOp::Change { db, table, change: ch });
         cx.notify();
@@ -271,6 +314,7 @@ impl Workspace {
         let title = if r.row.is_some() { "Edit the record" } else { "Add a record" };
         let ed = r.editor.clone(); let err = r.err.clone();
         Some(div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center()
+            .on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "escape" { w.db.rec = None; cx.notify(); } }))
             .child(div().w(fit_w(620.)).h(px(460.)).max_h(gpui_kit::relative(0.9)).p(px(16.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().flex().flex_col().gap(px(10.))
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(title))
                 .child(div().flex_1().min_h_0().rounded(px(8.)).border_1().border_color(t.bd).font_family(MONO).text_size(px(13.)).child(Editor::new(&ed).bordered(false).h_full()))

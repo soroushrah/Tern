@@ -101,6 +101,18 @@ pub const FLAVORS: &[Flavor] = &[
     Flavor { id: "pinecone", label: "Pinecone", engine: Engine::Pinecone, port: 0, group: Group::Vector, top: false, note: "" },
     Flavor { id: "pgvector", label: "pgvector", engine: Engine::Postgres, port: 5432, group: Group::Vector, top: false, note: "PostgreSQL" },
 ];
+/// (review 0.14.0) A connection string's password taken out (it goes to the Keychain, never into Tern's files or the
+/// connection's name): `mongodb://ann:secret@h/db` → (`mongodb://ann@h/db`, Some("secret")). Percent-escapes are read.
+pub fn split_url_password(s: &str) -> (String, Option<String>) {
+    let Some((scheme, rest)) = s.split_once("://") else { return (s.to_string(), None) };
+    let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let Some(at) = rest[..auth_end].rfind('@') else { return (s.to_string(), None) };
+    let creds = &rest[..at];
+    let Some((user, pw)) = creds.split_once(':') else { return (s.to_string(), None) };
+    let dec = |x: &str| { let b = x.as_bytes(); let mut o = vec![]; let mut i = 0; while i < b.len() { if b[i] == b'%' && i + 2 < b.len() { if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..(i + 3).min(b.len())]).unwrap_or("zz"), 16) { o.push(v); i += 3; continue } } o.push(b[i]); i += 1; } String::from_utf8_lossy(&o).to_string() };
+    let user_part = if user.is_empty() { String::new() } else { format!("{user}@") };
+    (format!("{scheme}://{user_part}{}", &rest[at + 1..]), Some(dec(pw)).filter(|p| !p.is_empty()))
+}
 pub fn flavor(id: &str) -> Option<&'static Flavor> { FLAVORS.iter().find(|f| f.id == id) }
 /// The picker's entries matching what was typed (name, group or note), the often-used first.
 pub fn flavors_matching(q: &str) -> Vec<&'static Flavor> {
@@ -207,5 +219,17 @@ impl DbConn {
             (_, None) => format!("{}:{}", self.host, self.port()),
         };
         format!("{} · {} · {}", self.type_label(), at, self.env.label())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_connection_strings_password_is_taken_out() {
+        use super::split_url_password as s;
+        assert_eq!(s("mongodb://ann:se%40cret@db.x:27017/app?authSource=admin"), ("mongodb://ann@db.x:27017/app?authSource=admin".into(), Some("se@cret".into())));
+        assert_eq!(s("redis://:pw@cache.x:6379/2"), ("redis://cache.x:6379/2".into(), Some("pw".into())));
+        assert_eq!(s("mongodb+srv://ann@c.x/"), ("mongodb+srv://ann@c.x/".into(), None));
+        assert_eq!(s("127.0.0.1"), ("127.0.0.1".into(), None));
     }
 }

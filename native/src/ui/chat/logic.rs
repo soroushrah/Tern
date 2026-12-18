@@ -569,7 +569,7 @@ impl Workspace {
     }
     pub fn set_model(&mut self, sid: &str, alias: &str, cx: &mut Context<Self>) {
         // (0.14.0) what runs is unknown until Claude Code says it again (its next init or reply): until then the choice shows
-        if let Some(s) = self.sess_mut(sid) { let new = Some(alias.to_string()).filter(|a| !a.is_empty()); if !crate::core::models::same(new.as_deref().unwrap_or(""), s.model_pref.as_deref().unwrap_or("")) || new.is_none() { s.convo.model = None; } s.model_pref = new; }
+        if let Some(s) = self.sess_mut(sid) { let new = Some(alias.to_string()).filter(|a| !a.is_empty()); if new.as_deref().map(str::to_lowercase) != s.model_pref.as_deref().map(str::to_lowercase) || new.is_none() { s.convo.model = None; } s.model_pref = new; }
         if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) { if self.chat.live.contains(sid) { self.restart_session(sid, cx); } return }
         // (0.14.0) Default too ("default", Claude Code's own value for it): it was never sent, so a running session kept the model
         if self.chat.live.contains(sid) { let _ = self.write_line(sid, &control(json!({ "subtype": "set_model", "model": if alias.is_empty() { "default" } else { alias } }))); }

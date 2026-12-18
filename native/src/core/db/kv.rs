@@ -32,14 +32,15 @@ pub struct Kv {
     /// one multiplexed connection per database index, opened when first used (SELECT never changes a shared one)
     conns: HashMap<i64, MultiplexedConnection>,
     /// the console's database: the connection's own, then the last browsed, or a SELECT typed in the console
-    cur: i64,
+    pub(crate) cur: i64,
 }
 
 /// The database index of "", "3" or "db3".
 pub fn db_index(s: &str) -> Result<i64, String> {
     let t = s.trim();
     if t.is_empty() { return Ok(0) }
-    let n = if t.len() > 2 && t[..2].eq_ignore_ascii_case("db") { &t[2..] } else { t };
+    // (review 0.14.0) by characters: a name with an accent never cuts a letter in two
+    let n = if t.len() > 2 && t.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("db")) { &t[2..] } else { t };
     n.parse::<i64>().ok().filter(|n| *n >= 0).ok_or_else(|| format!("Not a database number: {t} (for example db0 or 3)"))
 }
 
@@ -401,7 +402,6 @@ impl Kv {
     /// up to 20,000 keys: "sampled" when there were more).
     pub async fn tables(&mut self, db: &str) -> Result<Vec<TableInfo>, String> {
         let i = db_index(db)?;
-        self.cur = i;
         let total = self.int(i, &redis::cmd("DBSIZE")).await?.max(0) as u64;
         let (mut groups, mut seen, mut cursor, mut early) = (BTreeMap::<String, u64>::new(), 0usize, "0".to_string(), false);
         loop {
@@ -471,7 +471,6 @@ impl Kv {
     pub async fn page(&mut self, db: &str, table: &str, filter: &str, _order: Option<(&str, bool)>, offset: u64, limit: usize) -> Result<Rows, String> {
         let t0 = Instant::now();
         let i = db_index(db)?;
-        self.cur = i;
         let pat = pattern(table, filter);
         let (keys, unfinished) = self.collect(i, &pat, offset as usize + limit + 1, PAGE_SCAN).await?;
         let more = keys.len() > offset as usize + limit || (unfinished && keys.len() >= offset as usize + limit);
@@ -820,7 +819,10 @@ mod tests {
         assert_eq!(k.count("db0", "*", "").await.unwrap(), 5);
         assert_eq!(k.page("db3", "*", "", None, 0, 10).await.unwrap().rows[0][0].as_deref(), Some("other"));
 
-        // the console: in the last browsed database (db3), then SELECT 0
+        // the console: browsing never moves it (review 0.14.0: a change held for Commit ran in the browsed database);
+        // SELECT 3 does
+        assert_eq!(k.run("GET other", 100, 0).await.unwrap().rows, vec![vec![Some("(nil)".into())]], "still db0 after browsing db3");
+        k.run("SELECT 3", 100, 0).await.unwrap();
         assert_eq!(k.run("GET other", 100, 0).await.unwrap().rows, vec![vec![Some("in db3".into())]]);
         k.run("SELECT 0", 100, 0).await.unwrap();
         assert_eq!(k.run("GET nothing", 100, 0).await.unwrap().rows, vec![vec![Some("(nil)".into())]]);

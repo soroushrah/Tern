@@ -92,7 +92,8 @@ impl Workspace {
         let mut pending = false;
         for n in needs {
             let key = match &n { Need::Schemas => format!("acdbs\u{1}{conn}"), Need::Tables(s) => format!("actables\u{1}{conn}\u{1}{s}"), Need::Columns(s, t) => format!("accols\u{1}{conn}\u{1}{s}\u{1}{t}"), Need::Routines(s) => format!("acrout\u{1}{conn}\u{1}{s}") };
-            if self.db.ac_failed.contains(&key) { continue }
+            // a load that failed is asked again after 20 s (never at every key)
+            if self.db.ac_failed.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(20)) { continue }
             pending = true;
             if self.db.ac_asked.get(&key).is_some_and(|at| at.elapsed() < Duration::from_secs(20)) { continue }
             self.db.ac_asked.insert(key.clone(), Instant::now());
@@ -109,7 +110,7 @@ impl Workspace {
     /// An answer to a completion load ("acdbs", "actables", "accols", "acrout").
     pub fn db_on_complete_load(&mut self, parts: &[&str], r: Result<serde_json::Value, String>) {
         let key = parts.join("\u{1}");
-        let Ok(v) = r else { self.db.ac_failed.insert(key); return };
+        let Ok(v) = r else { self.db.ac_failed.insert(key, Instant::now()); return };
         match parts {
             ["acdbs", conn] => { if !matches!(self.db.databases.get(*conn), Some(Ok(_))) { self.db.databases.insert(conn.to_string(), Ok(v["databases"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default())); } }
             ["actables", conn, db] => { if let Ok(t) = serde_json::from_value::<Vec<TableInfo>>(v) { self.db.tables.entry(k2(conn, db)).or_insert(t); } }
@@ -125,7 +126,7 @@ impl Workspace {
         self.db.ac_cols.retain(|k, _| !k.starts_with(&pre));
         self.db.ac_routines.retain(|k, _| !k.starts_with(&pre));
         let hit = |k: &String| k.split('\u{1}').nth(1) == Some(conn);
-        self.db.ac_failed.retain(|k| !hit(k));
+        self.db.ac_failed.retain(|k, _| !hit(k));
         self.db.ac_asked.retain(|k, _| !hit(k));
     }
 

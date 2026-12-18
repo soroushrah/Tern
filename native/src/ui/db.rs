@@ -66,7 +66,7 @@ pub struct DbState {
     /// "conn\u{1}db"; loads that failed and when each load was asked (by its request tag)
     pub ac_cols: HashMap<String, crate::core::db::complete::TableCols>,
     pub ac_routines: HashMap<String, Vec<(String, String)>>,
-    pub ac_failed: HashSet<String>,
+    pub ac_failed: HashMap<String, std::time::Instant>,
     pub ac_asked: HashMap<String, std::time::Instant>,
     /// (0.14.0) Enter in the type picker's search
     pub pick_sub: Option<gpui_kit::Subscription>,
@@ -113,10 +113,12 @@ pub struct DbTab {
     /// (0.14.0) the records as JSON (Studio 3T's JSON view); a vector database's "find similar" box and whether the
     /// rows shown are its answer; the time range and chart
     pub json: bool, pub search: Option<Entity<InputState>>, pub searched: bool, pub time: crate::ui::dbkinds::TimeView,
+    /// the "find similar" box's Enter (goes with the tab)
+    pub search_sub: Option<gpui_kit::Subscription>,
 }
 
 #[derive(Clone, PartialEq, Default, Debug)]
-pub enum Act { #[default] Run, Quit, Disconnect(String), CloseTab(String), RunAll, /** cell edits, asked first on prod */ Submit, /** (0.14.0) a record of a database without SQL */ DeleteRec(usize) }
+pub enum Act { #[default] Run, Quit, Disconnect(String), CloseTab(String), RunAll, /** cell edits, asked first on prod */ Submit, /** (0.14.0) a record of a database without SQL, by its key (never its row: the rows may change meanwhile) */ DeleteRec(String) }
 pub struct Confirm { pub title: String, pub body: String, pub tab: String, pub sql: String, pub danger: bool, pub act: Act }
 
 /// The Add / Edit connection popup.
@@ -178,7 +180,8 @@ impl Workspace {
         match (remote, mac) {
             (true, Some(mac)) => {
                 // shown at once; the other Mac's answer (its whole store) replaces it
-                if let Some(s) = self.db.remote_store.get_mut(&mac) { let _ = dbstore::apply(s, &a); }
+                // (review 0.14.0) also before that machine's list has come (a file opened from the tree shows at once)
+                { let s = self.db.remote_store.entry(mac.clone()).or_default(); let _ = dbstore::apply(s, &a); }
                 let root = crate::core::remote::join(&mac, "/");
                 std::thread::spawn(move || { let r = crate::core::remote::call(&root, "dbstore", a); crate::core::remote::emit_db(format!("store\u{1}{mac}"), r); });
             }
@@ -265,7 +268,7 @@ impl Workspace {
         };
         let project = self.saved.active_id.clone().unwrap_or_default();
         self.db.hide_tabs = false;
-        self.db.tabs.push(DbTab { id: id.clone(), project, conn: conn.into(), auto: None, title, kind, rows: None, loading: false, total: None, offset: 0, order: None, filter, editor, edits: BTreeMap::new(), sel: None, editing: None, describe: None, view: "data", msg: None, running: None, json: false, search: None, searched: false, time: Default::default() });
+        self.db.tabs.push(DbTab { id: id.clone(), project, conn: conn.into(), auto: None, title, kind, rows: None, loading: false, total: None, offset: 0, order: None, filter, editor, edits: BTreeMap::new(), sel: None, editing: None, describe: None, view: "data", msg: None, running: None, json: false, search: None, searched: false, time: Default::default(), search_sub: None });
         if let Some(ed) = self.db.tabs.last().and_then(|t| t.editor.clone()) { self.db_attach_completion(&id, &ed, cx); }
         self.db.active = Some(id.clone());
         self.center = crate::ui::shell::Center::Database;
@@ -350,6 +353,12 @@ impl Workspace {
         self.db.show_history.remove(tab);
         self.db.history.insert(0, (conn.to_string(), sql.clone(), true, 0)); self.db.history.truncate(200);
         match self.db_tab_cfg(tab) { Some(cfg) => self.db_req_cfg(format!("run\u{1}{tab}"), cfg, DbOp::Run { sql, limit: PAGE }), None => self.db_req(format!("run\u{1}{tab}"), conn, DbOp::Run { sql, limit: PAGE }) }
+        cx.notify();
+    }
+    /// (review 0.14.0) A read Claude asked to show: Claude's guarded read (each database's own read-only rules).
+    fn db_exec_read(&mut self, tab: &str, sql: String, cx: &mut Context<Self>) {
+        if let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == tab) { t.loading = true; t.msg = None; t.running = None; }
+        if let Some(cfg) = self.db_tab_cfg(tab) { self.db_req_cfg(format!("run\u{1}{tab}"), cfg, DbOp::Read { sql, limit: PAGE }); }
         cx.notify();
     }
     /// Changes waiting for Commit, on every connection.
@@ -512,7 +521,7 @@ impl Workspace {
                     t.loading = false; conn = Some(t.conn.clone());
                     ddl = r.is_ok() && t.running.take().is_some_and(|s| safety::classify_for(eng, &s).kind == Kind::Schema);
                     match r {
-                        Ok(v) => { let rows: Option<Rows> = serde_json::from_value(v["rows"].clone()).ok();
+                        Ok(v) => { let rows: Option<Rows> = serde_json::from_value(v["rows"].clone()).ok().or_else(|| v.get("cols").and_then(|_| serde_json::from_value(v.clone()).ok()));
                             if let Some(rw) = &rows { t.msg = Some((if rw.cols.is_empty() { format!("{} row{} changed · {} ms", rw.affected, if rw.affected == 1 { "" } else { "s" }, rw.ms) } else { format!("{}{} row{} · {} ms", rw.rows.len(), if rw.more { "+" } else { "" }, if rw.rows.len() == 1 { "" } else { "s" }, rw.ms) }, false)); }
                             if rows.as_ref().is_some_and(|x| !x.cols.is_empty()) { t.rows = rows.map(Ok); }
                             if let (Some(o), Some(p)) = (v["tx"]["open"].as_bool(), v["tx"]["pending"].as_u64()) { self.db.tx.insert(key.clone(), (o, p as u32)); } }
@@ -561,7 +570,9 @@ impl Workspace {
         if let Some(sql) = input["sql"].as_str().filter(|s| !s.trim().is_empty()) {
             let tab = self.db_open_console(&c.id, &db, Some(sql.to_string()), window, cx);
             if let (Some(t), Some(title)) = (self.db.tabs.iter_mut().find(|t| t.id == tab), input["title"].as_str()) { t.title = title.chars().take(40).collect(); }
-            self.db_exec(&tab, &c.id, sql.to_string(), cx);
+            // (review 0.14.0) Claude's query is shown through the guarded read (read-only, its own session), never run
+            // with the console's full rights
+            self.db_exec_read(&tab, sql.to_string(), cx);
         } else if let Some(table) = input["table"].as_str() {
             self.db_open_table(&c.id, &db, table, input["filter"].as_str().map(str::to_string).filter(|f| !f.is_empty()), window, cx);
         }
@@ -607,7 +618,7 @@ impl Workspace {
                 // (0.14.0) a record of a database without SQL: its JSON, and Delete (asked first)
                 .when(self.db.tabs.iter().any(|x| x.id == tab && matches!(x.kind, TabKind::Table { .. }) && x.rows.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|r| r.key_col.is_some())), |d| { let (t8, t9) = (tab.clone(), tab.clone());
                     d.child(it("dbm-json", "Edit as JSON…").on_click(cx.listener(move |w, _, window, cx| w.db_rec_open(&t8, Some(r), window, cx))))
-                     .child(it("dbm-delete", "Delete record…").on_click(cx.listener(move |w, _, _, cx| { w.db.menu = None; w.db.confirm = Some(Confirm { title: "Delete this record?".into(), body: "It is deleted from the database (on a manual-commit connection it waits for Commit).".into(), tab: t9.clone(), sql: String::new(), danger: true, act: Act::DeleteRec(r) }); cx.notify(); }))) })
+                     .child(it("dbm-delete", "Delete record…").on_click(cx.listener(move |w, _, _, cx| w.db_ask_delete(&t9, r, cx)))) })
                 .when(self.db.tabs.iter().any(|x| x.id == tab && matches!(x.kind, TabKind::Table { .. }) && self.db_conn(&x.conn).is_some_and(|c| c.engine.sql())), |d| { let t5 = tab.clone(); d.child(it("dbm-null", "Set to NULL").on_click(cx.listener(move |w, _, _, cx| { if let Some(t) = w.db.tabs.iter_mut().find(|t| t.id == t5) { t.edits.insert((r, c), None); t.editing = None; } w.db.menu = None; cx.notify(); }))) })
                 .child(it("dbm-row", "Copy row").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t2, "row", r, c, cx))))
                 .child(it("dbm-csv", "Copy all rows as CSV").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t3, "csv", r, c, cx))))
@@ -1047,7 +1058,7 @@ impl Workspace {
                             Act::Disconnect(id) => w.db_disconnect(&id, cx),
                             Act::CloseTab(tab) => w.db_close_tab(&tab, false, cx),
                             Act::RunAll => w.db_next_in_queue(&c.tab, cx),
-                            Act::DeleteRec(r) => w.db_rec_delete(&c.tab, r, cx),
+                            Act::DeleteRec(k) => w.db_rec_delete(&c.tab, &k, cx),
                         } } })))))
             .into_any_element())
     }
@@ -1093,6 +1104,8 @@ impl Workspace {
     fn db_dlg_conn(&self, cx: &gpui_kit::App) -> Option<DbConn> {
         let d = self.db.dlg.as_ref()?;
         let v = |e: &Entity<InputState>| e.read(cx).value().trim().to_string();
+        // (review 0.14.0) a password typed inside a connection string never stays in it (it goes to the Keychain)
+        let v = |e: &Entity<InputState>| { let x = v(e); if std::ptr::eq(e, &d.host) { crate::core::db::config::split_url_password(&x).0 } else { x } };
         let name = v(&d.name);
         let ssh = d.ssh.then(|| crate::core::db::tunnel::Ssh { host: v(&d.ssh_host), user: v(&d.ssh_user), port: v(&d.ssh_port).parse().unwrap_or(0), key: v(&d.ssh_key) });
         { let here = self.project().is_none_or(|p| !crate::core::remote::is_remote(&p.root)) || d.from_here; Some(DbConn { id: d.editing.clone().unwrap_or_else(|| format!("db{}", crate::core::store::uid())), name: if !name.is_empty() { name } else if d.engine.form() == crate::core::db::config::Form::File { std::path::Path::new(&v(&d.file)).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default() } else if v(&d.host).is_empty() { format!("{} · {}", d.engine.label(), d.env.label()) } else { format!("{} · {}", v(&d.host).trim_start_matches("https://").trim_start_matches("http://"), d.env.label()) }, engine: d.engine, host: v(&d.host), port: v(&d.port).parse().unwrap_or(0), user: v(&d.user), database: v(&d.database), ssh, env: d.env, auto_commit: d.commit, allow: d.allow, from_here: d.from_here, global: d.global, hidden: d.editing.as_ref().and_then(|id| self.db_conn(id)).map(|c| c.hidden).unwrap_or_default(), session: None, schema: None, flavor: d.flavor.clone(), file: if d.engine.form() == crate::core::db::config::Form::File { v(&d.file) } else { String::new() },
@@ -1101,9 +1114,16 @@ impl Workspace {
             // keeps a hidden machine (its choices are not shown there)
             via: if here { d.via.clone() } else { String::new() }, via_name: if here { self.saved.settings.remote_macs.iter().find(|m| m.id == d.via).map(|m| m.name.clone()).unwrap_or_default() } else { String::new() } }) }
     }
+    /// The password typed, else one written inside the connection string (review 0.14.0).
+    fn db_dlg_pass(&self, cx: &gpui_kit::App) -> String {
+        let Some(d) = self.db.dlg.as_ref() else { return String::new() };
+        let typed = d.pass.read(cx).value().to_string();
+        if !typed.is_empty() { return typed }
+        crate::core::db::config::split_url_password(d.host.read(cx).value().trim()).1.unwrap_or_default()
+    }
     fn db_dlg_test(&mut self, cx: &mut Context<Self>) {
         let Some(cfg) = self.db_dlg_conn(cx) else { return };
-        let pass = self.db.dlg.as_ref().map(|d| d.pass.read(cx).value().to_string()).unwrap_or_default();
+        let pass = self.db_dlg_pass(cx);
         let ssh_pass = self.db.dlg.as_ref().filter(|d| d.ssh).map(|d| d.ssh_pass.read(cx).value().to_string()).unwrap_or_default();
         // editing with the SSH password left empty: the saved one is used
         let saved_ssh = cfg.id.clone();
@@ -1170,7 +1190,7 @@ impl Workspace {
             _ => {}
         }
         if !cfg.engine.ready() { self.flash(&format!("{} comes in a next version", cfg.engine.label()), cx); return }
-        let pass = self.db.dlg.as_ref().map(|d| d.pass.read(cx).value().to_string()).unwrap_or_default();
+        let pass = self.db_dlg_pass(cx);
         let editing = self.db.dlg.as_ref().and_then(|d| d.editing.clone());
         // where it is kept: the Mac that owns the folder (for a remote project, the other Mac), in this folder or in every
         // project; this Mac's own global connections stay on this Mac
@@ -1362,8 +1382,8 @@ impl Workspace {
                 .when(!ssh && self.db.dlg.as_ref().is_some_and(|d| !d.via.is_empty()), |d| d.child(div().pl(px(140.)).text_size(px(12.)).text_color(t.fa).child("Host and port as that machine reaches it.")))
                 // (0.10.0) SSH itself through one of your machines (a jump host): for a server only that machine reaches
                 .when_some(ssh_dd, |d, x| d.child(line("SSH goes", x)))
-                .when(ssh, |d| d.child(line("SSH host", Input::new(&sh).small().into_any_element())).child(line("SSH user · port", div().flex().gap(px(6.)).child(div().flex_1().min_w_0().child(Input::new(&su).small())).child(div().w(px(80.)).child(Input::new(&sp).small())).into_any_element())).child(line("SSH password", Input::new(&spw).small().into_any_element())).child(line("SSH key", Input::new(&sk).small().into_any_element()))
-                    .child(div().pl(px(140.)).text_size(px(12.)).text_color(t.fa).child(format!("Host and port as the SSH server sees it (often 127.0.0.1 : {}).", engine.default_port()))))
+                .when(ssh && form != Form::File, |d| d.child(line("SSH host", Input::new(&sh).small().into_any_element())).child(line("SSH user · port", div().flex().gap(px(6.)).child(div().flex_1().min_w_0().child(Input::new(&su).small())).child(div().w(px(80.)).child(Input::new(&sp).small())).into_any_element())).child(line("SSH password", Input::new(&spw).small().into_any_element())).child(line("SSH key", Input::new(&sk).small().into_any_element()))
+                    .child(div().pl(px(140.)).text_size(px(12.)).text_color(t.fa).child(format!("Host and port as the SSH server sees it (often 127.0.0.1 : {}).", crate::core::db::config::flavor(&flavor_id).filter(|f| f.engine == engine).map(|f| f.port).unwrap_or(engine.default_port())))))
                 .child(line("Environment", seg!("dbenv", [(Env::Local, "local", true), (Env::Dev, "dev", true), (Env::Staging, "staging", true), (Env::Prod, "prod", true)], env, |d: &mut ConnDlg, v| d.env = v)))
                 .child(line("Commit", seg!("dbcm", [(None, "By environment", true), (Some(true), "Auto", true), (Some(false), "Manual", true)], commit, |d: &mut ConnDlg, v| d.commit = v)))
                 .child(div().pl(px(140.)).pb(px(4.)).text_size(px(12.)).text_color(t.fa).child(format!("Now: {} commit{}{}", if commit.unwrap_or(env.auto_commit()) { "auto" } else { "manual" }, if matches!(env, Env::Staging | Env::Prod) { " · Claude's changes always wait for your Commit here" } else { "" }, if engine.transactional() { "" } else { " · no transactions here: a change waiting for Commit waits in Tern and runs at Commit" })))

@@ -71,7 +71,9 @@ fn read_pragma(sql: &str) -> bool {
     let w: Vec<String> = sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|x| !x.is_empty()).map(|x| x.to_lowercase()).collect();
     const OK: [&str; 16] = ["table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo", "foreign_key_list", "foreign_key_check", "database_list", "collation_list",
         "function_list", "compile_options", "integrity_check", "quick_check", "page_count", "page_size"];
-    w.first().map(String::as_str) == Some("pragma") && !sql.contains('=') && w.iter().skip(1).take(2).any(|x| OK.contains(&x.as_str()))
+    // (review) one statement only, the pragma itself on the list (main.table_info too), never a value set with = or ( ) on another
+    let one = super::safety::split(sql).len() == 1 && !sql.trim().trim_end_matches(';').contains(';');
+    one && w.first().map(String::as_str) == Some("pragma") && !sql.contains('=') && (w.get(1).is_some_and(|x| OK.contains(&x.as_str())) || (w.get(2).is_some_and(|x| OK.contains(&x.as_str())) && sql.to_lowercase().split_whitespace().nth(1).is_some_and(|x| x.contains('.'))))
 }
 
 /// One text (one statement or several), run in order: the rows of the last that has columns, at most `limit`.
@@ -262,6 +264,12 @@ fn plan_tree(rows: &[(i64, i64, String)]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pragma_read_is_one_listed_pragma_only() {
+        assert!(super::read_pragma("PRAGMA table_info(t)") && super::read_pragma("pragma main.index_list(t)"));
+        assert!(!super::read_pragma("PRAGMA table_info(t); PRAGMA query_only(0); DELETE FROM t"), "a read pragma cannot carry others (review 0.14.0)");
+        assert!(!super::read_pragma("PRAGMA query_only(0)") && !super::read_pragma("PRAGMA journal_mode = WAL"));
+    }
     use super::*;
     fn rt() -> &'static tokio::runtime::Runtime { crate::core::remote::rt() }
     /// A fresh file in the temp folder, removed when dropped.
