@@ -22,12 +22,16 @@ impl Workspace {
             if w.update(cx, |w, cx| w.fs_remote_poll(cx)).is_err() { break }
         }).detach();
     }
-    /// Watch the shown project (the one before stops being watched).
+    /// Watch the shown project. (0.13.0) Every whole window's shown project is watched (the main window's, each project
+    /// window's); one no window shows any longer stops being watched.
     pub fn fs_watch(&mut self, root: &str) {
-        if self.tree.watched.as_deref() == Some(root) { return }
-        if let Some(old) = self.tree.watched.take() { fswatch::unwatch(&old); }
         if remote::is_remote(root) || root.is_empty() { return }
-        if fswatch::watch(root).is_ok() { self.tree.watched = Some(root.to_string()); self.tree.seq = fswatch::changes(root, u64::MAX).seq; }
+        if !self.tree.watched_all.contains_key(root) && fswatch::watch(root).is_ok() { self.tree.watched_all.insert(root.to_string(), fswatch::changes(root, u64::MAX).seq); }
+        if let Some(s) = self.tree.watched_all.get(root) { self.tree.watched = Some(root.to_string()); self.tree.seq = *s; }
+        let shown: std::collections::HashSet<String> = std::iter::once(crate::ui::wins::MAIN).chain(self.wins.list.iter().filter(|w| w.full).map(|w| w.id))
+            .filter_map(|w| self.win_active_project(w)).filter_map(|pid| self.saved.projects.iter().find(|p| p.id == pid).map(|p| p.root.clone())).chain(std::iter::once(root.to_string())).collect();
+        let gone: Vec<String> = self.tree.watched_all.keys().filter(|r| !shown.contains(*r)).cloned().collect();
+        for r in gone { fswatch::unwatch(&r); self.tree.watched_all.remove(&r); }
     }
     /// The watcher saw a change: read the batch a moment later (a storm of changes is one read).
     pub fn fs_wake(&mut self, cx: &mut Context<Self>) {
@@ -35,14 +39,17 @@ impl Workspace {
         self.tree.due = true;
         cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(250)).await; let _ = w.update(cx, |w, cx| { w.tree.due = false; w.fs_flush(cx); }); }).detach();
     }
-    /// Read what changed in the watched project since the last read and show it.
+    /// Read what changed in the watched projects since the last read and show it.
     pub fn fs_flush(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.tree.watched.clone() else { return };
-        let c = fswatch::changes(&root, self.tree.seq);
-        // its watcher started again (numbers from 0): read everything shown
-        if c.seq < self.tree.seq { self.tree.seq = c.seq; self.fs_resync(cx); return }
-        self.tree.seq = c.seq;
-        self.fs_apply(&root, &c.paths, c.git, c.all, cx);
+        let roots: Vec<(String, u64)> = self.tree.watched_all.iter().map(|(r, s)| (r.clone(), *s)).collect();
+        for (root, seq) in roots {
+            let c = fswatch::changes(&root, seq);
+            self.tree.watched_all.insert(root.clone(), c.seq);
+            if self.tree.watched.as_deref() == Some(root.as_str()) { self.tree.seq = c.seq; }
+            // its watcher started again (numbers from 0): read everything shown
+            if c.seq < seq { self.fs_resync(cx); continue }
+            self.fs_apply(&root, &c.paths, c.git, c.all, cx);
+        }
     }
     /// Changed paths: their folders that the tree shows are read again (a removed folder leaves it), open files reload
     /// (unsaved edits are kept and the file says it changed on disk; a deleted one says so), git's colours follow.
@@ -74,7 +81,7 @@ impl Workspace {
         let dirs: Vec<String> = self.tree.dirs.keys().filter(|d| **d == root || d.starts_with(&format!("{root}/"))).cloned().collect();
         for d in &dirs { self.tree.load(d); }
         if !self.tree.dirs.contains_key(&root) { self.tree.load(&root); }
-        if self.tree.watched.as_deref() == Some(root.as_str()) { self.tree.seq = fswatch::changes(&root, u64::MAX).seq; }
+        if self.tree.watched_all.contains_key(&root) { let n = fswatch::changes(&root, u64::MAX).seq; self.tree.watched_all.insert(root.clone(), n); if self.tree.watched.as_deref() == Some(root.as_str()) { self.tree.seq = n; } }
         for p in self.editors.views.keys().cloned().collect::<Vec<_>>() { self.view_changed(&p, cx); }
         self.editors.failed.clear();
         self.refresh_git(); self.reload_clean(cx); cx.notify();

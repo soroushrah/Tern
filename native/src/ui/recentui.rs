@@ -23,6 +23,10 @@ gpui_kit::actions!(tern, [ClearRecent]);
 
 /// What File → Open Recent lists now (label, root): set by the workspace when the list changes, read by `app::menus`.
 pub static MENU: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+    /// (tests) the menu this thread's workspace made last (MENU is the process's, shared by tests running side by side)
+    pub static MENU_HERE: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 #[derive(Default)]
 pub struct RecentUi {
@@ -107,6 +111,8 @@ impl Workspace {
     pub fn project_show(&mut self, pid: &str, cx: &mut Context<Self>) {
         let w = self.wins.project_win(pid);
         if w == crate::ui::wins::MAIN { if self.wins.cur.is_some() { self.ctx_leave(false); } self.switch_project(pid); }
+        // (its context is in now: the window shows it through its own context, written back when it goes out)
+        else if w == self.wins.cur_id() { self.switch_project(pid); }
         else if let Some(x) = self.wins.get_mut(w) { if let Some(i) = x.pieces.iter().position(|p| p.id == pid) { x.active = i; } x.ctx.active_id = Some(pid.to_string()); }
         self.win_front(w, cx);
         self.persist(); cx.notify();
@@ -123,14 +129,14 @@ impl Workspace {
     pub fn machine_connect(&mut self, id: &str, cx: &mut Context<Self>) {
         remote::reconnect(id);
         if let Ok(l) = remote::link(id) { let st = l.state(); if !st.online() { l.retry(None); } self.remote.states.insert(id.to_string(), st); }
-        if let Some(m) = self.saved.settings.remote_macs.iter_mut().find(|m| m.id == id) { if !m.linked { m.linked = true; self.persist(); } }
+        if let Some(m) = self.saved.settings.remote_macs.iter_mut().find(|m| m.id == id) { if !m.linked || m.disconnected { m.linked = true; m.disconnected = false; self.persist(); } }
         cx.notify();
     }
     /// Disconnect a machine (the globe's ⏏): its projects stay; Claude and terminals keep running there; nothing
     /// connects to it again by itself (also not at the next start) until Connect.
     pub fn machine_disconnect(&mut self, id: &str, cx: &mut Context<Self>) {
         remote::disconnect(id);
-        if let Some(m) = self.saved.settings.remote_macs.iter_mut().find(|m| m.id == id) { m.linked = false; }
+        if let Some(m) = self.saved.settings.remote_macs.iter_mut().find(|m| m.id == id) { m.linked = false; m.disconnected = true; }
         self.remote.recent.wait.remove(id);
         self.persist();
         self.flash("Disconnected: Claude and terminals keep running there until you connect again", cx);
@@ -150,6 +156,7 @@ impl Workspace {
     pub fn recent_menu_sync(&self, cx: &mut Context<Self>) {
         let list = &self.saved.recent;
         let items: Vec<(String, String)> = list.iter().take(recent::MENU).map(|r| (recent::menu_label(list, r, recent::machine_of(&r.root).map(|id| self.machine_label(&id)).as_deref()), r.root.clone())).collect();
+        if cfg!(test) { MENU_HERE.with(|m| *m.borrow_mut() = items.clone()); }
         let changed = { let mut m = MENU.lock().unwrap_or_else(|e| e.into_inner()); if *m != items { *m = items; true } else { false } };
         if changed { cx.set_menus(crate::app::menus()); }
     }

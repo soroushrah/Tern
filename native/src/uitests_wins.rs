@@ -820,3 +820,24 @@ fn project_windows_are_remembered_and_restored(cx: &mut TestAppContext) {
     assert_eq!(saved["windows"][1]["owner"], json!("p2"), "saved with a project of the window it belongs to");
     for r in roots { let _ = std::fs::remove_dir_all(r); }
 }
+
+/// (review 0.13.0) Opening a project that is already open in the project window in use switches to it there (its
+/// context was in, and the switch was written to a copy and lost).
+#[gpui_kit::test]
+fn opening_a_project_of_the_window_in_use_shows_it(cx: &mut TestAppContext) {
+    FAKE_AT.with(|f| f.borrow_mut().clear());
+    let (st, roots) = three_projects("show");
+    let (h, ws) = open(cx, st);
+    let w = cx.update(|cx| ws.update(cx, |w, cx| w.move_to_new_window(proj("p2"), None, cx)));
+    cx.update(|cx| ws.update(cx, |x, cx| x.move_to_window(proj("p3"), w, None, cx)));
+    frame_all(cx, &ws, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).win_active_project(w)), Some("p3".into()));
+    let wh = handle(cx, &ws, w);
+    let r2 = roots[1].clone();
+    cx.update_window(wh, |_, window, cx| ws.update(cx, |x, cx| { x.act_in(window, cx); x.open_project_asking(&r2, cx); })).unwrap();
+    frame_all(cx, &ws, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).win_active_project(w)), Some("p2".into()), "the window shows it");
+    assert!(cx.read(|cx| ws.read(cx).wins.where_ask.is_none()), "nothing asked: it is open");
+    assert_eq!(main_projects(cx, &ws), vec!["p1".to_string()]);
+    for r in roots { let _ = std::fs::remove_dir_all(r); }
+}

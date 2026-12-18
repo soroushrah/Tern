@@ -164,17 +164,18 @@ impl Workspace {
     pub fn team_turn_end_ex(&mut self, sid: &str, failed: bool, stopped: bool, cx: &mut Context<Self>) {
         let Some(p) = self.proj_of(sid).cloned() else { return };
         // the machine runs this project's team: its tasks, reports and checks happen there (the mirror shows them)
-        if self.team_elsewhere(&p.id) { self.auto_session_done(&p.id, sid, cx); let _ = (failed, stopped); return }
+        // (0.13.0) "when a session finishes" counts a turn that finished, never a stopped or failed one (as on a machine)
+        if self.team_elsewhere(&p.id) { if !failed && !stopped { self.auto_session_done(&p.id, sid, cx); } return }
         let Some(s) = self.sess(sid).cloned() else { return };
         if stopped {
             // a task stopped by the user stays its task for a moment: a correction sent now (Esc, then a new message) goes
             // on with it, as in the CLI; else the sweep ends it as stopped within a minute (its files kept)
             if let Some(t) = p.team.iter().find(|t| t.to == sid && t.status == "working") { self.claim_checkpoint(sid, &t.id.clone()); self.chat.user_stopped.insert(sid.to_string()); self.auto.suspect.remove(&t.id); }
             if self.chat.cancel_deliver.remove(sid) { self.team_deliver(sid, cx); }
-            self.auto_session_done(&p.id, sid, cx); return
+            return
         }
         // a turn started by Tern's own message (a report) while the user's Stop stands: the stopped task stays stopped
-        if self.chat.user_stopped.contains(sid) && p.team.iter().any(|t| t.to == sid && t.status == "working") { self.team_task_died(sid, "Stopped before it finished.", cx); self.auto_session_done(&p.id, sid, cx); return }
+        if self.chat.user_stopped.contains(sid) && p.team.iter().any(|t| t.to == sid && t.status == "working") { self.team_task_died(sid, "Stopped before it finished.", cx); return }
         if let Some(t) = p.team.iter().find(|t| t.to == sid && t.status == "working").cloned() {
             let report = team::last_answer(&s.convo.msgs);
             if let Some(x) = self.project_by_id_mut(&p.id).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.status = if failed { "failed".into() } else { "done".into() }; x.done_at = Some(team::now()); x.report = Some(report.clone()); }
@@ -200,7 +201,7 @@ impl Workspace {
             if !self.window_active { crate::core::files::notify(&format!("{} finished", s.title), &t.title); }
         }
         // a session finishing can start automations (When … finishes)
-        self.auto_session_done(&p.id, sid, cx);
+        if !failed { self.auto_session_done(&p.id, sid, cx); }
         self.team_deliver(sid, cx);
     }
 

@@ -144,7 +144,7 @@ impl Workspace {
             review += runs.iter().filter(|r| r.status == "review" && (!here.contains(&r.sid.as_str()) || crate::core::remote::localengine::is_engine(mid))).count();
         }
         for m in self.agents.machines.values() {
-            if !m.member { needs += m.connectors.iter().filter(|c| c.waits()).count(); }
+            if !m.member { needs += m.connectors.iter().filter(|c| c.waiting).count(); }
             needs += m.outbox.iter().filter(|o| o.state == "held" || o.state == "waiting").count();
         }
         (needs, review)
@@ -278,7 +278,8 @@ impl Workspace {
                         if w.agents.confirm_delete.as_deref() != Some(&k) { w.agents.confirm_delete = Some(k); cx.notify(); return }
                         w.agents.confirm_delete = None; w.agents2_call(&m2, "conn_delete", json!({ "id": c2 }), "Removed", cx); }))));
             if !c.needs_setup.is_empty() { card = card.child(div().text_size(px(12.5)).text_color(t.amber).child(c.needs_setup.clone())); }
-            else if c.waits() && !m.member { card = card.child(div().text_size(px(12.5)).text_color(t.amber).child("Waits for your Approve (under Needs you) before it gets its variables")); }
+            if !c.note.is_empty() { card = card.child(div().min_w_0().text_size(px(12.5)).text_color(t.amber).child(c.note.clone())); }
+            else if c.waiting && !m.member { card = card.child(div().text_size(px(12.5)).text_color(t.amber).child("Waits for your Approve (under Needs you) before it gets its variables")); }
             // its variables: set or not, and Set (hidden; never shown again)
             for (name, set) in m.secrets.get(&c.id).cloned().unwrap_or_default() {
                 let key = format!("{}:{name}", c.id);
@@ -411,8 +412,8 @@ impl Workspace {
         } }
         // (0.8.1) a connector Claude made or changed that would give variables to a program or an address nobody
         // approved yet: it waits for the person
-        for (mid, m) in self.agents.machines.clone() { for c in m.connectors.iter().filter(|c| c.waits() && !m.member) {
-            let (m1, i1, sig) = (mid.clone(), c.id.clone(), c.sig());
+        for (mid, m) in self.agents.machines.clone() { for c in m.connectors.iter().filter(|c| c.waiting && !m.member) {
+            let (m1, i1, sig) = (mid.clone(), c.id.clone(), c.sig_now.clone());
             // all of where they go: the program and its arguments, the address, the server's command, environment and
             // headers as written (with {{NAME}} where a value is filled in)
             let to = match c.kind.as_str() {

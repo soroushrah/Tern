@@ -238,7 +238,10 @@ impl Workspace {
             for m in &saved.settings.remote_macs { if !m.addr.is_empty() { crate::core::remote::set_addr(&m.id, &m.addr); } }
             crate::core::awake::apply(&saved.settings.keep_awake);
             // (0.13.0) and the machines left connected (no project of them needed), until Disconnect
-            for id in saved.projects.iter().filter_map(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())).chain(saved.settings.remote_macs.iter().filter(|m| m.linked).map(|m| m.id.clone())).collect::<std::collections::BTreeSet<_>>() { let _ = crate::core::remote::link(&id); }
+            // (a machine disconnected by the person stays so, also with a project of it open)
+            let off: std::collections::HashSet<String> = saved.settings.remote_macs.iter().filter(|m| m.disconnected).map(|m| m.id.clone()).collect();
+            for id in &off { crate::core::remote::disconnect(id); }
+            for id in saved.projects.iter().filter_map(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())).chain(saved.settings.remote_macs.iter().filter(|m| m.linked).map(|m| m.id.clone())).filter(|id| !off.contains(id)).collect::<std::collections::BTreeSet<_>>() { let _ = crate::core::remote::link(&id); }
         }
         // Claude's database tools ask this Tern (a local socket)
         if std::env::var("TERN_NO_ENGINE").is_err() { crate::core::db::mcp::listen(); }
@@ -1060,7 +1063,8 @@ impl Workspace {
         crate::ui::chat::rows::DARK.with(|d| d.set(!self.light())); crate::ui::chat::rows::md_new_frame();
         if main && self.saved.layout.claude_open != self.show_claude { self.saved.layout.claude_open = self.show_claude; self.persist(); }
         if self.retheme { self.retheme = false; crate::ui::kit::set_zoom(self.saved.settings.ui_zoom); crate::ui::ctheme::apply(&self.theme(), cx); for u in self.panes_ui.values_mut() { u.ui_ver += 1; } }
-        if let Some(f) = self.focus_later.take() { f.update(cx, |s, cx| s.focus(window, cx)); }
+        // (0.13.0) only in the window in use (a project window draws here too)
+        if self.full_of(self.wins.in_use) == win { if let Some(f) = self.focus_later.take() { f.update(cx, |s, cx| s.focus(window, cx)); } }
         let t = self.theme();
         let body: AnyElement = match self.project() {
             None => self.welcome(&t, window, cx),

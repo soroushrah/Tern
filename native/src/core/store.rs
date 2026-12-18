@@ -200,7 +200,10 @@ pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub l
     #[serde(rename = "csAgain", default, skip_serializing_if = "std::ops::Not::not")] pub cs_again: bool,
     /// (0.13.0) connected (Connect, or a project of it opened) and not disconnected since: the link stays with no
     /// project of it open, and comes back at the next start, until Disconnect
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub linked: bool }
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub linked: bool,
+    /// (0.13.0, review) ⏏ Disconnect was tapped and Connect not since: nothing connects to it by itself, also not at
+    /// the next start with a project of it open
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub disconnected: bool }
 fn is_zero(n: &u32) -> bool { *n == 0 }
 fn is_zero_u(n: &u32) -> bool { *n == 0 }
 fn is_zero64(n: &u64) -> bool { *n == 0 }

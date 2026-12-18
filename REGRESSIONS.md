@@ -711,74 +711,86 @@ When a new bug is reported and fixed, add it here in the same change.
 179. **A project window is a whole window with its own context** (0.13.0): what shows the active project in the main
     window (the editor's tabs, the terminal, Claude, panels) shows the project window's own project there; anything
     that looks at "the window drawing now" must count a project window as a whole window (`Wins::is_full`), never as a
-    window holding one tab (its editor tabs were hidden as a tab window's). Tests: as #177; `project_windows_are_remembered_and_restored`.
+    window holding one tab (its editor tabs were hidden as a tab window's). Tests: as #177; `project_windows_are_remembered_and_restored` Each whole window keeps its own file tree scroll and revealed file, its Review (what
+    it compares and the view made of it), the focus asked for later, and every shown project folder is watched (review
+    0.13.0: they were shared and flipped at every frame between two windows, and only one project's folder was
+    watched); a question card (This Window / New Window) hides a web page under it, as every card does (#8).
 180. **Opening a folder asks where only when a person opens it** (This Window / New Window, PhpStorm's question, with
     "Remember my choice" and Settings → General → "Open projects in"): never for Claude's tools, `tern .`, Finder or an
     empty window, so nothing waits on a question nobody sees. Test: `new_window_and_where_a_project_opens`.
 
 ## Machines and recent projects (0.13.0)
 
-220. **Every way of opening a project goes through one function** (`Workspace::open_project_from`): the "+", File →
+181. **Every way of opening a project goes through one function** (`Workspace::open_project_from`): the "+", File →
     Open Folder… and Open Recent, the welcome screen, Switch Project (open and recent rows), the globe's menu, a
     machine's folder dialog, Claude's `tern_remote` open, `tern .` and Finder. A new way to open a project calls it,
     never `add_project` directly, so a choice about where a project opens (a window) is made once. Tests:
     `recent_projects_open_from_the_welcome_switch_project_and_the_menu`,
     `a_machine_stays_connected_with_no_project_and_the_globe_lists_it`.
-221. **A machine stays connected until Disconnect** (closing its last project dropped its link, so its Docker, a
+182. **A machine stays connected until Disconnect** (closing its last project dropped its link, so its Docker, a
     database or a project's network "Through <machine>" stopped working): closing a project never ends a link; a
     machine left connected is connected again at the next start; ⏏ Disconnect is kept (nothing connects to it by
     itself, also not after a restart). Test: `a_machine_stays_connected_with_no_project_and_the_globe_lists_it`.
-222. **Connecting never forces a folder**: after Connect the dialog says "Connected to <name>" with Done; a tap on a
+183. **Connecting never forces a folder**: after Connect the dialog says "Connected to <name>" with Done; a tap on a
     machine that is not connected connects it in place. Test: `a_machine_stays_connected_with_no_project_and_the_globe_lists_it`.
-223. **A machine's state and a recent project's state are never looked up while drawing**: "offline" comes from the
+184. **A machine's state and a recent project's state are never looked up while drawing**: "offline" comes from the
     links Tern has (`remote.states`), never a test of each machine; "not found" for a gone folder is looked for in the
     background when a list opens (10 s apart at most). Test: `recent_projects_open_from_the_welcome_switch_project_and_the_menu`.
-224. **Everything about machines and recent projects works by touch**: ⏏ Disconnect, Open Folder…, Terminal, Docker
+185. **Everything about machines and recent projects works by touch**: ⏏ Disconnect, Open Folder…, Terminal, Docker
     are visible buttons on the machine's row; Remove from Recent is a visible ✕ on every recent row (right-click is
     only a second way); Clear Recent is a button. Tests: the two above.
-225. **A recent project says where it is and what happens when tapped**: a machine's name with each remote entry; a
+186. **A recent project says where it is and what happens when tapped**: a machine's name with each remote entry; a
     machine not connected: dimmed "offline", a tap connects and opens it, and a failure ("did not answer", "not let
     in") is said on its row and in the status bar; a gone folder: dimmed "not found", nothing opens. Test:
     `recent_projects_open_from_the_welcome_switch_project_and_the_menu`.
-226. **A machine is usable with no project of it open**: Docker lists every connected machine (`m:<id>` places, not
+187. **A machine is usable with no project of it open**: Docker lists every connected machine (`m:<id>` places, not
     only the active project's), and a terminal on it opens with the active project's terminals or below the welcome
     screen. Tests: `a_machine_stays_connected_with_no_project_and_the_globe_lists_it`,
     `a_remote_projects_docker_is_the_other_macs`.
 
 ## Automations by words and connectors as MCP servers (0.13.0)
 
-200. **An old state file always opens** (0.13.0): the window's own automations ("automations", "automationsPaused")
+188. **An old state file always opens** (0.13.0): the window's own automations ("automations", "automationsPaused")
     are gone; a state that has them opens with everything else kept, is never set aside as unreadable, and writes
     nothing of them back. Test: `a_state_with_old_automations_still_opens`.
-201. **One kind of automation, said in words** (owner, 0.13.0: "no form, like n8n"): New automation is one page (the
+189. **One kind of automation, said in words** (owner, 0.13.0: "no form, like n8n"): New automation is one page (the
     words, Set it up, Ideas with Suggest more, Examples), never a form or "Step by step"; Claude builds it with
     `tern_automate`, saves it Off and says in a few lines what it does and costs; only the person turns it On and
     approves its programs (Claude's tool refuses on / off / approve). Tests: `ideas_are_kept_and_new_automation_is_one_page`,
     `a_machines_automations_and_what_waits_are_shown`, `claude_sets_up_agents_from_the_chat`.
-202. **One AUTOMATIONS list**: every machine's automations in one list, grouped under the machine's name only when they
+190. **One AUTOMATIONS list**: every machine's automations in one list, grouped under the machine's name only when they
     live on more than one place; Pause all on its header pauses every machine the person owns. Tests:
     `the_automations_list_groups_by_machine_only_when_there_are_two`, `pause_all_also_pauses_the_machines_automations`.
-203. **"When a session finishes" never loops**: a session of the project finishing a turn starts the automation (also a
+191. **"When a session finishes" never loops**: a session of the project finishing a turn starts the automation (also a
     session of this device's window: the window tells its engine), never a session an automation's own run started or
-    keeps ready, never another project's. Test: `a_session_finishing_starts_its_automation_never_its_own_runs`.
-204. **A time is the person's time**: "at 09:00" runs in the maker's own time zone (or its `tz`), a time skipped or
+    keeps ready, never another project's. Test: `a_session_finishing_starts_its_automation_never_its_own_runs`. A stopped or failed turn starts nothing, on this device and on a machine alike (review 0.13.0).
+192. **A time is the person's time**: "at 09:00" runs in the maker's own time zone (or its `tz`), a time skipped or
     repeated by daylight saving runs once, a time already past when it is made waits for the next day, and a time that
     is not one of the day never runs and never panics; made or turned on after its time it waits for the next day. Tests: `a_schedule_runs_at_the_users_time_in_their_zone`, `a_daily_time_made_after_its_time_waits_for_the_next_day`.
-205. **A connector is a plain MCP server, and no connector is ever dropped**: saved ones of the older kinds are converted
+193. **A connector is a plain MCP server, and no connector is ever dropped**: saved ones of the older kinds are converted
     when the machine reads them (an MCP server under them becomes one and waits for an Approve again), the rest stay
     listed with their name as "Needs setting up again", are never tried or given to a run, and their automations say
     why. Test: `old_connectors_become_mcp_servers_or_say_so`.
-206. **A pasted server is read whatever app it was written for, and its token never stays in it**: a URL, a command,
+194. **A pasted server is read whatever app it was written for, and its token never stays in it**: a URL, a command,
     `mcpServers` / `servers` / `context_servers` JSON, a `claude mcp add` / `codex mcp add` line or Codex TOML; a token
     in env, headers or arguments becomes a variable and the entry says `{{NAME}}`; what cannot be read is said and the
     pasted text comes back. Tests: `every_apps_way_of_writing_a_server_is_read`,
     `tokens_typed_into_an_entry_become_variables`, `a_pasted_server_is_added_its_token_kept_aside_and_tried`.
-207. **Try it starts the server as a run would, and never hangs**: its variables filled in, a plain environment, every
+195. **Try it starts the server as a run would, and never hangs**: its variables filled in, a plain environment, every
     page of tools, each marked reads or changes; a server that never answers is given up after its time with its last
     lines. Tests: `try_it_lists_a_servers_tools`, `mcp_connectors_and_automations_work_over_the_link`.
-208. **What a run may change is send, ask or never, and ask is never a silent yes**: ask becomes Claude Code's own ask
+196. **What a run may change is send, ask or never, and ask is never a silent yes**: ask becomes Claude Code's own ask
     rule (the run waits under Needs you); in Everything mode, where nobody is asked, it is refused instead. Test:
     `what_runs_may_change_is_send_ask_or_never`.
-209. **"Tell me while I am away" keeps working and keeps its secret off command lines**: a webhook address with
+197. **"Tell me while I am away" keeps working and keeps its secret off command lines**: a webhook address with
     `{{NAME}}` headers sent with Tern's own HTTPS; a token typed in is refused; one that chose an old web connector is
     read from it. Tests: `review_v2_a_web_connectors_secret_is_on_no_command_line`, `old_connectors_become_mcp_servers_or_say_so`.
+198. **A device never works out what lives on the machine** (review 0.13.0): the Agents view computed a connector's
+    "waits for Approve" and its signature on the device, reading files while drawing and, for a connector on another
+    machine, hashing the device's own files (it waited for ever, and Approve was refused as "changed"). The machine
+    sends both (`sigNow`, `waiting`) when it lists its connectors; the device only shows them.
+199. **A server whose tools are not sorted yet cannot change things unasked** (review 0.13.0): a pasted MCP server had
+    no reads and no changes listed, so "never" and "ask" held nothing back. Until Try it → Use this list, only runs that
+    may send changes get it. A token typed onto a server's command line is kept aside as a variable and the connector
+    says that others on the machine could see it there while it runs. Tests: `what_runs_may_change_is_send_ask_or_never`,
+    `a_pasted_server_is_added_its_token_kept_aside_and_tried`.

@@ -466,8 +466,9 @@ automation's list waits for a person).
 - Each connector: its name and entry (command and arguments, or address), **Try it** (Tern starts it once on the
   machine, as a run would, and lists its tools, each marked **reads** or **changes** — the tool's own readOnlyHint,
   else its name: get / list / search / read… — with **Use this list**: its reads are allowed for runs, its changes only
-  where an automation allows them; a remote server is asked over Streamable HTTP; the older SSE transport is not
-  tried), **Remove** (tap again; automations that used it lose it), each variable it gets with "set" / "not set", a
+  where an automation allows them; until its tools are sorted this way, only automations whose changes are "send" get
+  the server at all (with "ask" or "never" nothing would hold its changing tools back); a remote server is asked over
+  Streamable HTTP; the older SSE transport is not tried), **Remove** (tap again; automations that used it lose it), each variable it gets with "set" / "not set", a
   hidden box and **Set** (the owner sets a variable of the machine, reused by name in Variables; a member a value for
   this connector only; never shown again), and "Reads: … · changes: …".
 - **Approve**: a connector Claude made or changed that gets a variable waits under Needs you ("Approve the connector

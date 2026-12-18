@@ -3804,7 +3804,7 @@ fn the_tree_and_open_files_follow_changes_made_outside_tern(cx: &mut TestAppCont
     cx.update(|cx| ws.update(cx, |w, cx| { let _ = w.editors.save(&a, cx); }));
     assert!(std::path::Path::new(&a).exists() && !cx.read(|cx| ws.read(cx).editors.gone.contains(&a)), "saved back");
     // not watched (as on an older Mac): Reload All from Disk (⌥⌘Y) and coming back to Tern read it all again
-    cx.update(|cx| ws.update(cx, |w, _| { if let Some(r) = w.tree.watched.take() { crate::core::fswatch::unwatch(&r); } }));
+    cx.update(|cx| ws.update(cx, |w, _| { w.tree.watched.take(); for (r, _) in w.tree.watched_all.drain() { crate::core::fswatch::unwatch(&r); } }));
     std::fs::write(format!("{root}/later.ts"), "x").unwrap();
     frame(cx, h);
     assert!(!shows(cx, &format!("{root}/later.ts")));
@@ -10233,7 +10233,7 @@ fn recent_projects_open_from_the_welcome_switch_project_and_the_menu(cx: &mut Te
     let (h, ws) = open(cx, st);
     frame(cx, h);
     // the open project is known to Recent; File → Open Recent lists them by name, then Clear Menu
-    let menu: Vec<String> = crate::ui::recentui::MENU.lock().unwrap().iter().map(|x| x.0.clone()).collect();
+    let menu: Vec<String> = crate::ui::recentui::MENU_HERE.with(|m| m.borrow().iter().map(|x| x.0.clone()).collect());
     assert_eq!(menu, vec!["shop", "api", "gone", "proj"], "the menu's names");
     // closing the project: the welcome screen, with it first in Recent
     cx.update(|cx| ws.update(cx, |w, cx| { w.close_project_pub("p"); cx.notify(); }));
@@ -10249,7 +10249,7 @@ fn recent_projects_open_from_the_welcome_switch_project_and_the_menu(cx: &mut Te
     // a tap opens one
     click(cx, h, "wr-1");
     assert_eq!(cx.read(|cx| ws.read(cx).project().map(|p| p.root.clone())), Some(s(&shop)));
-    assert_eq!(crate::ui::recentui::MENU.lock().unwrap()[0].0, "shop", "the menu follows");
+    assert_eq!(crate::ui::recentui::MENU_HERE.with(|m| m.borrow()[0].0.clone()), "shop", "the menu follows");
     // Switch Project: the open one first, then Recent; typing filters; Enter opens the first row
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("switcher", window, cx))).unwrap();
     frame(cx, h);
@@ -10271,7 +10271,7 @@ fn recent_projects_open_from_the_welcome_switch_project_and_the_menu(cx: &mut Te
     // Clear Recent (the welcome screen's Clear, the menu's Clear Menu): the list and the menu are empty
     cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; w.close_project_pub(&w.saved.active_id.clone().unwrap()); w.close_project_pub(&w.saved.active_id.clone().unwrap()); cx.notify(); }));
     click(cx, h, "wr-clear");
-    assert!(cx.read(|cx| ws.read(cx).saved.recent.is_empty()) && crate::ui::recentui::MENU.lock().unwrap().is_empty());
+    assert!(cx.read(|cx| ws.read(cx).saved.recent.is_empty()) && crate::ui::recentui::MENU_HERE.with(|m| m.borrow().is_empty()));
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -10350,6 +10350,8 @@ fn a_machine_stays_connected_with_no_project_and_the_globe_lists_it(cx: &mut Tes
     click(cx, h, &format!("rmac-off-{i}"));
     wait_for(cx, h, "disconnected", |cx| !online(cx));
     assert!(crate::core::remote::is_disconnected(&home.id) && cx.read(|cx| !ws.read(cx).saved.settings.remote_macs.iter().any(|m| m.id == home.id && m.linked)), "not connected again by itself, also at the next start");
+    // (review 0.13.0) kept in the saved state, so the next start does not connect it even with a project of it open
+    assert!(cx.read(|cx| ws.read(cx).saved.settings.remote_macs.iter().any(|m| m.id == home.id && m.disconnected)), "Disconnect is saved");
     // its recent project, offline: dimmed "offline"; a tap connects and opens it
     let r = cx.read(|cx| ws.read(cx).saved.recent.iter().find(|r| r.root == shop_path).cloned().unwrap());
     assert_eq!(cx.read(|cx| ws.read(cx).recent_state(&r)).as_deref(), Some("offline"));

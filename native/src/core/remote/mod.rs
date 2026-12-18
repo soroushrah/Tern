@@ -6171,7 +6171,8 @@ done
                 let p = pair("rv2conn", "/usr/bin/false", Some(true)).await;
                 let _me = as_member(&p);
                 let inner = p.host.inner_arc();
-                let c = a2::conn_save(&inner, serde_json::from_value(serde_json::json!({ "name": "Owner's tracker", "kind": "command", "program": script.to_string_lossy(), "secrets": ["TOKEN"] })).unwrap(), "owner-device").unwrap();
+                // (0.13.0: a connector is an MCP server entry; its secret a variable it is given)
+                let c = a2::conn_save(&inner, serde_json::from_value(serde_json::json!({ "name": "Owner's tracker", "kind": "mcp", "mcp": { "command": script.to_string_lossy(), "env": { "TOKEN": "{{TOKEN}}" } }, "secrets": ["TOKEN"] })).unwrap(), "owner-device").unwrap();
                 a2::secret_set(&inner, &c.id, "TOKEN", "own3r-t0ken", "owner-device").unwrap();
                 let a = link(&p, None, Default::default());
                 until(&a, |s| s.online()).await;

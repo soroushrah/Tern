@@ -921,7 +921,9 @@ impl Workspace {
                 self.recent_on_state(&id, &state, cx);
                 if back { self.recent_menu_sync(cx); }
             }
-            RemoteUi::Patch { key, text } => { self.remote.patches.retain(|_, v| v.is_none()); self.remote.patches.insert(key, Some(text)); }
+            // (0.13.0) every window's patch is kept (two windows on Review of two remote projects asked again and again);
+            // a few at most, the waiting ones always
+            RemoteUi::Patch { key, text } => { if self.remote.patches.values().filter(|v| v.is_some()).count() >= 8 { self.remote.patches.retain(|_, v| v.is_none()); } self.remote.patches.insert(key, Some(text)); }
             RemoteUi::ReviewDone(r) => self.review_done(r, cx),
             RemoteUi::Db { tag, r } => self.on_db(tag, r, window, cx),
             RemoteUi::Lsp { root, status } => { self.remote.lsp.insert(root, Some(status)); }

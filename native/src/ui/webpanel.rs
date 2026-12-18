@@ -309,7 +309,8 @@ impl Workspace {
     fn web_sync_for(&mut self, win: u64) {
         if win == crate::ui::wins::MAIN { if let Some(h) = crate::core::webtrust::take_refused().into_iter().last() { if !crate::core::webtrust::allowed(&h) { self.web.cert = Some(h); } } }
         // popups are drawn in the window in use: only its page hides under them
-        let over = self.wins.layer == win && (self.web.cert.is_some() || self.gh_signin.is_some() || self.cs_claude_ask.is_some() || self.cs_stop_note.is_some() || self.cs_stop_ask.is_some() || self.team_dlg.is_some() || self.dd.is_some() || self.copy_ask.is_some() || self.overlay.is_some() || self.choice.is_some() || self.popup.is_some() || self.db.confirm.is_some() || self.docker.confirm.is_some() || self.quit_ask
+        // (0.13.0) every card modal_open() knows (the This Window / New Window question too), and the menus
+        let over = self.wins.layer == win && (self.modal_open() || self.web.cert.is_some() || self.gh_signin.is_some() || self.cs_claude_ask.is_some() || self.cs_stop_note.is_some() || self.cs_stop_ask.is_some() || self.team_dlg.is_some() || self.dd.is_some() || self.copy_ask.is_some() || self.overlay.is_some() || self.choice.is_some() || self.popup.is_some() || self.db.confirm.is_some() || self.docker.confirm.is_some() || self.quit_ask
             || self.remote.menu || self.remote.ask.is_some() || self.files.menu.is_some() || self.files.ask.is_some() || self.files.mover.is_some() || self.files.ai_new.is_some() || self.db.picker.is_some() || self.db.menu.is_some() || self.chat.sess_menu.is_some() || self.ask_pop.is_some() || self.upd.card || self.wins.tab_menu.is_some());
         // (0.13.0) a project window shows its pages as the main window does
         let full = self.wins.is_full(win);

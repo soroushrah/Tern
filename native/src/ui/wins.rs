@@ -52,9 +52,18 @@ pub struct Ctx {
     pub show_claude: bool,
     pub show_term: bool,
     pub term_max: bool,
+    /// (0.13.0) its file tree's scroll and the file it last showed (each whole window keeps its own: they flipped
+    /// between windows at every frame)
+    pub tree_scroll: Option<gpui_kit::UniformListScrollHandle>,
+    pub tree_revealed: Option<String>,
+    pub tree_reveal_for: Option<String>,
+    /// (0.13.0) its Review (what it compares, and the view made of it): two windows on Review made their diffs again
+    /// in turn at every frame
+    pub review: Option<crate::ui::review::ReviewReq>,
+    pub review_ui: Option<crate::ui::review::ReviewUi>,
 }
 impl Default for Ctx {
-    fn default() -> Self { Ctx { active_id: None, center: Center::Editor, db_active: None, web_active: None, active_term: None, show_dbg: false, web_urlbox: None, web_urlbox_for: None, web_find: None, web_find_count: None, web_shown: None, web_url_force: false, full: false, show_claude: false, show_term: false, term_max: false } }
+    fn default() -> Self { Ctx { active_id: None, center: Center::Editor, db_active: None, web_active: None, active_term: None, show_dbg: false, web_urlbox: None, web_urlbox_for: None, web_find: None, web_find_count: None, web_shown: None, web_url_force: false, full: false, show_claude: false, show_term: false, term_max: false, tree_scroll: None, tree_revealed: None, tree_reveal_for: None, review: None, review_ui: None } }
 }
 
 /// A window of its own.
@@ -558,8 +567,11 @@ impl Workspace {
             active_id: self.saved.active_id.clone(), center: self.center, db_active: self.db.active.take(), web_active: self.web.active.take(), active_term: self.active_term.take(), show_dbg: self.dbg.shown,
             web_urlbox: self.web.urlbox.take(), web_urlbox_for: self.web.urlbox_for.take(), web_find: self.web.find.take(), web_find_count: self.web.find_count.take(), web_shown: self.web.shown.take(), web_url_force: self.web.url_force,
             full, show_claude: self.show_claude, show_term: self.show_term, term_max: self.term_max,
+            tree_scroll: if full { Some(std::mem::take(&mut self.tree.scroll)) } else { None }, tree_revealed: if full { self.tree.revealed.take() } else { None }, tree_reveal_for: if full { self.tree.reveal_for.take() } else { None },
+            review: if full { self.review.take() } else { None }, review_ui: if full { self.review_ui.take() } else { None },
         };
-        if full { self.saved.active_id = c.active_id.filter(|a| self.saved.projects.iter().any(|p| &p.id == a)); self.show_claude = c.show_claude; self.show_term = c.show_term; self.term_max = c.term_max; }
+        if full { self.saved.active_id = c.active_id.filter(|a| self.saved.projects.iter().any(|p| &p.id == a)); self.show_claude = c.show_claude; self.show_term = c.show_term; self.term_max = c.term_max;
+            self.tree.scroll = c.tree_scroll.unwrap_or_else(gpui_kit::UniformListScrollHandle::new); self.tree.revealed = c.tree_revealed; self.tree.reveal_for = c.tree_reveal_for; self.review = c.review; self.review_ui = c.review_ui; }
         else if c.active_id.as_ref().is_some_and(|a| self.saved.projects.iter().any(|p| &p.id == a)) { self.saved.active_id = c.active_id; }
         self.center = c.center; self.db.active = c.db_active; self.web.active = c.web_active; self.active_term = c.active_term; self.dbg.shown = c.show_dbg;
         self.web.urlbox = c.web_urlbox; self.web.urlbox_for = c.web_urlbox_for; self.web.find = c.web_find; self.web.find_count = c.web_find_count; self.web.shown = c.web_shown; self.web.url_force = c.web_url_force;
@@ -1499,6 +1511,8 @@ impl Workspace {
     /// The tab leaves every bar: it becomes a window that follows the pointer (a window that holds only this tab
     /// follows the pointer itself; a window made earlier in this drag is used again, never a new one each time).
     fn tear_off(&mut self, d: &mut Tear, s: Point<Pixels>, cx: &mut Context<Self>) {
+        // (the window made now opens on the display the pointer is on now)
+        d.at = s; if let Some(x) = self.wins.drag.as_mut() { x.at = s; }
         let holder = self.wins.holder(&d.piece.kind, &d.piece.id);
         let alone = holder.is_some_and(|h| self.wins.get(h).is_some_and(|w| w.pieces.len() == 1));
         // (the window the drag began in, or one made during it, unseen and empty now)

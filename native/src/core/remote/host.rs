@@ -633,7 +633,9 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, .. } if f == "auto2_list" => {
             let owner = is_owner(inner, guest);
             let autos: Vec<super::serverauto2::Auto2> = super::serverauto2::automations(inner).into_iter().filter(|a| owner || a.by == guest).map(|mut a| { a.when.secret.clear(); a }).collect();
-            let conns: Vec<super::serverauto2::Connector> = super::serverauto2::connectors(inner).into_iter().filter(|c| super::serverauto2::may_use(inner, c, guest)).collect();
+            let conns: Vec<super::serverauto2::Connector> = super::serverauto2::connectors(inner).into_iter().filter(|c| super::serverauto2::may_use(inner, c, guest))
+                // (0.13.0) worked out here, where its programs are; the device only shows it
+                .map(|mut c| { c.sig_now = c.sig(); c.waiting = c.waits(); c }).collect();
             // what waits to go out: only the automation's maker (and the owner) see it and may send it
             let mine: Vec<String> = autos.iter().filter(|a| owner || a.by == guest).map(|a| a.id.clone()).collect();
             let outbox: Vec<super::serverauto2::Out> = super::serverauto2::outbox(inner).into_iter().filter(|o| mine.contains(&o.automation)).collect();

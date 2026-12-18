@@ -43,8 +43,16 @@ pub struct Connector {
     /// (0.8.1) what a person approved: which program or address gets which variables (see `sig`); a change Claude
     /// makes waits for an Approve
     #[serde(default, skip_serializing_if = "String::is_empty")] pub approved: String,
+    /// (0.13.0) told to a device by the machine when it lists its connectors (never kept in the file): what the
+    /// connector is now (`sig`, read where its programs are) and whether it waits for an Approve. A device never works
+    /// these out itself: it cannot read the machine's files, and reading them while drawing is slow.
+    #[serde(default, skip_serializing_if = "String::is_empty", rename = "sigNow")] pub sig_now: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub waiting: bool,
     /// (0.13.0) why it does not run: an entry of an older kind that could not become an MCP server (set it up again)
     #[serde(default, skip_serializing_if = "String::is_empty")] pub needs_setup: String,
+    /// (0.13.0, review) said under it: a token that goes on the server's command line (`args`) is visible to other
+    /// users of the machine while it runs (environment variables are not)
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub note: String,
 }
 fn mcp_kind() -> String { "mcp".into() }
 /// (0.13.0) What needs setting up again says.
@@ -350,6 +358,8 @@ pub fn conn_save(inner: &Inner, c: Connector, by: &str) -> Result<Connector, Str
 /// The same, said by a person on a device (`person`): what it gets and where is approved by that.
 pub fn conn_save_as(inner: &Inner, mut c: Connector, by: &str, person: bool) -> Result<Connector, String> {
     if c.name.trim().is_empty() { return Err("Give the connector a name".into()) }
+    // (what a device was told is never kept)
+    c.sig_now.clear(); c.waiting = false;
     if c.kind.is_empty() { c.kind = "mcp".into(); }
     // (0.13.0) only MCP servers: the older kinds are gone (one of them saved again stays as it was, set up again)
     if c.kind != "mcp" { return Err("A connector is an MCP server now: give its entry as in .mcp.json ({\"command\", \"args\", \"env\"} or {\"url\", \"headers\"}); a program of your own goes into an automation's folder (a check or a monitor)".into()) }
@@ -460,7 +470,9 @@ pub fn conn_add(inner: &Inner, text: &str, name: &str, by: &str, person: bool) -
         let (entry, moved) = super::mcpentry::lift_secrets(&n, &entry);
         if !moved.is_empty() && !owner { return Err("This server's entry holds a token: ask the machine's owner to add it, or write {{NAME}} where the token goes".into()) }
         for (k, v) in &moved { super::vars::set(&base(inner), k, v, Some(true), Some(&format!("For the MCP server {n}")), None, "", &by.chars().take(80).collect::<String>())?; }
-        let c = Connector { name: n, kind: "mcp".into(), mcp: entry, ..Default::default() };
+        let on_line = entry["args"].as_array().is_some_and(|a| a.iter().any(|x| x.as_str().is_some_and(|s| moved.iter().any(|(k, _)| s.contains(&format!("{{{{{k}}}}}"))))));
+        let note = if on_line { "Its token goes on its command line, where other people on this machine can see it while it runs: use the server's environment variable for it if it has one".to_string() } else { String::new() };
+        let c = Connector { name: n, kind: "mcp".into(), mcp: entry, note, ..Default::default() };
         out.push(conn_save_as(inner, c, by, person)?);
     }
     Ok(out)
@@ -658,7 +670,10 @@ pub fn changes_rule(a: &Auto2) -> &str { match a.changes.as_str() { "send" | "as
 /// turns it on.
 pub fn run_args(inner: &Inner, a: &Auto2) -> Vec<String> {
     let mut args = vec![];
-    let conns: Vec<Connector> = connectors(inner).into_iter().filter(|c| a.mcp.contains(&c.id) && c.kind == "mcp" && c.needs_setup.is_empty()).collect();
+    // (0.13.0) a server whose tools are not sorted yet into reads and changes (Try it → Use this list) could change
+    // anything unasked: only runs that may send changes get it
+    let rule0 = changes_rule(a);
+    let conns: Vec<Connector> = connectors(inner).into_iter().filter(|c| a.mcp.contains(&c.id) && c.kind == "mcp" && c.needs_setup.is_empty() && (rule0 == "send" || !(c.reads.is_empty() && c.writes.is_empty()))).collect();
     let mut settings = serde_json::Map::new();
     if !conns.is_empty() {
         let p = base(inner).join("mcp").join(format!("{}.json", a.id));
@@ -1347,6 +1362,10 @@ done
             let tools = conn_tools(&inner, &c.id, "dev").unwrap();
             assert_eq!(tools.iter().map(|t| (t.name.as_str(), t.reads)).collect::<Vec<_>>(), vec![("list_tasks", true), ("add_comment", false)]);
             assert_eq!(tools[0].description, "token abcdefABCDEF0123456789", "the variable reached the server");
+            assert!(c.note.is_empty(), "a token in its environment is not on its command line");
+            // (review 0.13.0) a token typed on its command line is kept aside too, and the connector says others could see it
+            let on_line = conn_add(&inner, "npx -y some-mcp --token=ghp_abcdefABCDEF0123456789", "Line", "dev", true).unwrap();
+            assert!(on_line[0].note.contains("command line"), "{:?}", on_line[0].note);
             assert!(conn_add(&inner, "nothing here", "", "dev", true).is_ok(), "a lone word is a command");
             assert!(conn_add(&inner, "{ \"x\": 1 }", "", "dev", true).is_err());
         });
@@ -1369,6 +1388,13 @@ done
             assert_eq!(val(&never, "--disallowedTools"), "mcp__tracker__add_comment");
             let bypass = run_args(&inner, &mk("ask", "bypassPermissions", false));
             assert_eq!(val(&bypass, "--disallowedTools"), "mcp__tracker__add_comment", "nobody is asked in Everything mode: refused");
+            // (review 0.13.0) a server added but not sorted yet (no reads, no changes known): only a run that may send
+            // changes gets it; "never" and "ask" would have let every tool through
+            let raw = conn_save_as(&inner, Connector { name: "Raw".into(), mcp: json!({ "command": "raw-mcp" }), ..Default::default() }, "dev", true).unwrap();
+            let mk2 = |changes: &str| save(&inner, Auto2 { name: format!("B {changes}"), root: root.clone(), what: "x".into(), mode: "acceptEdits".into(), changes: changes.into(), when: When { kind: "hand".into(), ..Default::default() }, mcp: vec![raw.id.clone()], ..Default::default() }, "dev", true).unwrap();
+            assert!(!run_args(&inner, &mk2("never")).contains(&"--mcp-config".to_string()), "an unsorted server is not given to a run that may not change things");
+            assert!(!run_args(&inner, &mk2("ask")).contains(&"--mcp-config".to_string()));
+            assert!(run_args(&inner, &mk2("send")).contains(&"--mcp-config".to_string()), "nor kept from one that may");
             // before 0.13.0: the yes/no
             assert_eq!(changes_rule(&Auto2 { mcp_writes: true, ..Default::default() }), "send");
             assert_eq!(changes_rule(&Auto2::default()), "never");
