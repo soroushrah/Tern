@@ -255,7 +255,7 @@ impl Workspace {
         if let Some(b) = &p.branch { s.push_str(&format!("Git branch: {b} · {} changed file(s)\n", p.git.len())); }
         // (0.12.0) tabs and panels the user put in windows of their own (often on another monitor)
         if !self.wins.list.is_empty() {
-            let ws: Vec<String> = self.wins.list.iter().filter(|w| !w.pieces.is_empty()).map(|w| format!("{}[{}]", if w.full { "project window " } else { "" }, w.pieces.iter().enumerate().map(|(i, x)| format!("{} {}{}", x.kind, if x.kind == "file" { Self::claude_path(&x.id) } else { self.piece_title(x) }, if i == w.active { " (shown)" } else { "" })).collect::<Vec<_>>().join(", "))).collect();
+            let ws: Vec<String> = self.wins.list.iter().filter(|w| !w.pieces.is_empty()).map(|w| format!("{}[{}]", if w.kind.whole() { "project window " } else { "" }, w.pieces.iter().enumerate().map(|(i, x)| format!("{} {}{}", x.kind, if x.kind == "file" { Self::claude_path(&x.id) } else { self.piece_title(x) }, if i == w.active { " (shown)" } else { "" })).collect::<Vec<_>>().join(", "))).collect();
             s.push_str(&format!("Windows of their own (beside the main window): {}\n", ws.join(" ")));
         }
         s

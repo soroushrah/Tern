@@ -113,6 +113,12 @@ pub struct Live {
     pub proc_from: HashMap<String, usize>,
     /// Sessions whose restart waits for your OK because Claude may still have background work running.
     pub restart_wait: HashSet<String>,
+    /// (0.14.1) Sessions whose running Claude was already told to switch to the chosen model (once per start)
+    pub model_fixed: HashSet<String>,
+    /// (0.14.1) the other model Claude Code answered with that the chat said last, by session (said once per change)
+    pub model_said: HashMap<String, String>,
+    /// (0.14.1) a model change asked of a running Claude, by session, and where it is (`core::models::Change`)
+    pub model_change: HashMap<String, crate::core::models::Change>,
     /// sessions whose folder Claude Code does not trust yet (its allow rules, plugins and hooks are off): session → folder
     pub untrusted: std::collections::HashMap<String, String>,
     /// a Trust this folder in progress
@@ -276,14 +282,6 @@ impl Workspace {
         for o in others { self.close_session(&o, cx); }
         self.set_session(keep, cx);
     }
-    /// Put session `from` where `to` is (its tab order).
-    pub fn move_session(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
-        let Some(q) = self.project_mut() else { return };
-        let (Some(i), Some(j)) = (q.sessions.iter().position(|x| x.id == from), q.sessions.iter().position(|x| x.id == to)) else { return };
-        if i == j { return }
-        let s = q.sessions.remove(i); q.sessions.insert(j, s);
-        self.chat.dirty = true; cx.notify();
-    }
     /// Another device wrote into this session: its message shows here too, a question it answered is answered here.
     fn remote_echo(&mut self, sid: &str, line: &str) {
         let Ok(j) = serde_json::from_str::<Value>(line) else { return };
@@ -368,18 +366,23 @@ impl Workspace {
     }
     pub fn ensure_live(&mut self, sid: &str) -> Result<(), String> {
         if self.chat.live.contains(sid) && self.engines.alive(sid) { return Ok(()) }
-        let p = self.proj_of(sid).ok_or("session not found")?; let s = self.sess(sid).ok_or("session not found")?;
-        let st = &self.saved.settings;
-        // Tern's tools (databases, Docker, web) are in every session
-        let o = StartOpts { db_tools: true, cwd: cwd_of(p, Some(s)), resume: s.convo.cli_id.clone(), mode: s.mode.clone(), model: s.model_pref.clone(), effort: s.effort.clone(), fork: s.fork,
-            suggest: st.suggest_prompts, add_dirs: s.add_dirs.clone(), chrome: st.chrome, engine_cli: s.engine.as_deref() == Some("cli") && !crate::core::remote::is_remote(&cwd_of(p, Some(s))), tap: st.cli_live != Some(false), sid: String::new(), project: p.root.clone(), title: if s.named { s.title.clone() } else { String::new() }, role: s.role.clone().unwrap_or_default() };
+        let o = self.start_opts(sid)?;
         let cli = o.engine_cli;
         self.engines.start(sid, o, self.tx.clone())?;
-        self.chat.live.insert(sid.to_string());
+        self.chat.live.insert(sid.to_string()); self.chat.model_fixed.remove(sid); self.chat.model_said.remove(sid);
         let n = self.sess(sid).map(|s| s.convo.msgs.len()).unwrap_or(0); self.chat.proc_from.insert(sid.to_string(), n);
         if cli { self.chat.cli_ready.remove(sid); } else { self.chat.cli_ready.insert(sid.to_string()); }
         if let Some(s) = self.sess_mut(sid) { s.fork = false; s.convo.last_total = 0.0; s.restart = false; }
         Ok(())
+    }
+    /// How a session's Claude starts (or resumes): its folder, conversation, mode, model and effort (`start_choice`)…
+    pub fn start_opts(&self, sid: &str) -> Result<StartOpts, String> {
+        let p = self.proj_of(sid).ok_or("session not found")?; let s = self.sess(sid).ok_or("session not found")?;
+        let st = &self.saved.settings;
+        // Tern's tools (databases, Docker, web) are in every session
+        let (model, effort) = self.start_choice(sid);
+        Ok(StartOpts { db_tools: true, cwd: cwd_of(p, Some(s)), resume: s.convo.cli_id.clone(), mode: s.mode.clone(), model, effort, fork: s.fork,
+            suggest: st.suggest_prompts, add_dirs: s.add_dirs.clone(), chrome: st.chrome, engine_cli: s.engine.as_deref() == Some("cli") && !crate::core::remote::is_remote(&cwd_of(p, Some(s))), tap: st.cli_live != Some(false), sid: String::new(), project: p.root.clone(), title: if s.named { s.title.clone() } else { String::new() }, role: s.role.clone().unwrap_or_default() })
     }
     /// Start Claude ahead of the first message (on focus), so MCP servers are connected by the time you send.
     pub fn warm(&mut self, sid: &str) { if !self.chat.live.contains(sid) { self.touch(sid); let _ = self.ensure_live(sid); } }
@@ -400,7 +403,7 @@ impl Workspace {
         let started = if std::env::var("TERN_NO_ENGINE").is_ok() { Ok(()) } else if via_helper {
             if !self.engines.alive(&target) {
                 let Some(p) = self.proj_of(sid) else { let _ = tx.send(Err("session not found".into())); return rx };
-                let s = self.sess(sid); let o = StartOpts { db_tools: false, cwd: cwd_of(p, s), resume: None, mode: "default".into(), model: s.and_then(|s| s.model_pref.clone()), effort: None, fork: false, suggest: false, add_dirs: vec![], chrome: false, engine_cli: false, tap: false, sid: String::new(), ..Default::default() };
+                let s = self.sess(sid); let o = StartOpts { db_tools: false, cwd: cwd_of(p, s), resume: None, mode: "default".into(), model: self.start_choice(sid).0, effort: None, fork: false, suggest: false, add_dirs: vec![], chrome: false, engine_cli: false, tap: false, sid: String::new(), ..Default::default() };
                 self.engines.start(&target, o, self.tx.clone()).map(|_| { self.chat.helpers.insert(target.clone()); })
             } else { Ok(()) }
         } else { self.ensure_live(sid) };
@@ -567,16 +570,82 @@ impl Workspace {
         }
         cx.notify();
     }
+    /// (0.14.1) The one answer to "what does this session's Claude start with": its own model and effort, else the app's
+    /// defaults (`core::models::start_model`). Every start of its Claude (a message, a resume after a restart or an
+    /// update, a restart for a new effort or mode, its hidden helper, the CLI engine, a machine) uses it.
+    pub fn start_choice(&self, sid: &str) -> (Option<String>, Option<String>) {
+        let st = &self.saved.settings;
+        let s = self.sess(sid);
+        (crate::core::models::start_model(s.and_then(|s| s.model_pref.as_deref()), &st.model), crate::core::models::start_effort(s.and_then(|s| s.effort.as_deref()), &st.effort))
+    }
+    /// (0.14.1) The model a session shows (chip, /model, tern_sessions): what Claude Code reports running, else what it
+    /// starts with; None: Default (Claude Code decides, not started yet).
+    pub fn session_model(&self, sid: &str) -> Option<String> {
+        let running = self.sess(sid).and_then(|s| s.convo.model.clone());
+        crate::core::models::shown(running.as_deref(), self.start_choice(sid).0.as_deref())
+    }
+    /// Choose a session's model (/model, the picker, Claude's tools). The choice is kept at once (every later start uses
+    /// it); a running Claude is told, and the choice is said once Claude Code confirms it, or that it applies from the
+    /// next start when it does not.
     pub fn set_model(&mut self, sid: &str, alias: &str, cx: &mut Context<Self>) {
-        // (0.14.0) what runs is unknown until Claude Code says it again (its next init or reply): until then the choice shows
-        if let Some(s) = self.sess_mut(sid) { let new = Some(alias.to_string()).filter(|a| !a.is_empty()); if new.as_deref().map(str::to_lowercase) != s.model_pref.as_deref().map(str::to_lowercase) || new.is_none() { s.convo.model = None; } s.model_pref = new; }
-        if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) { if self.chat.live.contains(sid) { self.restart_session(sid, cx); } return }
-        // (0.14.0) Default too ("default", Claude Code's own value for it): it was never sent, so a running session kept the model
-        if self.chat.live.contains(sid) { let _ = self.write_line(sid, &control(json!({ "subtype": "set_model", "model": if alias.is_empty() { "default" } else { alias } }))); }
+        // (0.14.1) Default picked on purpose is a choice too ("default": Claude Code decides), never "no choice", which
+        // would start with the app's default
+        let new = if alias.trim().is_empty() { "default".to_string() } else { alias.trim().to_string() };
+        use crate::core::models::Change;
+        // (0.14.0) what runs is unknown until Claude Code says it again (its next reply): until then the choice shows
+        if let Some(s) = self.sess_mut(sid) { if !s.model_pref.as_deref().is_some_and(|p| crate::core::models::same(p, &new)) { s.convo.model = None; } s.model_pref = Some(new.clone()); }
+        self.persist();
+        // not running: the choice is its next start's
+        if !self.chat.live.contains(sid) { self.model_change_to(sid, Change::Confirmed(new), cx); return }
+        if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) { self.restart_session(sid, cx); self.model_change_to(sid, Change::Confirmed(new), cx); return }
+        self.chat.model_fixed.insert(sid.to_string());
+        self.model_change_to(sid, Change::Requested(new.clone()), cx);
+        let rx = self.ctl(sid, "set_model", json!({ "model": new }));
+        let sid = sid.to_string();
+        cx.spawn(async move |w, cx| { let ok = confirmed(rx, cx).await; let _ = w.update(cx, |w, cx| {
+            // (a newer request meanwhile has its own answer)
+            if w.chat.model_change.get(&sid) != Some(&Change::Requested(new.clone())) { return }
+            w.model_change_to(&sid, if ok { Change::Confirmed(new) } else { Change::NotConfirmed(new) }, cx);
+        }); }).detach();
+    }
+    /// A model change moves on: kept by session, said in a toast.
+    fn model_change_to(&mut self, sid: &str, c: crate::core::models::Change, cx: &mut Context<Self>) {
+        self.flash(&c.said(), cx);
+        self.chat.model_change.insert(sid.to_string(), c);
+        cx.notify();
+    }
+    /// (0.14.1) Claude Code said which model answers (its own report: each reply's `model`). When it is not the
+    /// session's choice (a start that came back on another model, or Claude Code switching by itself, as it does
+    /// without a word when a model's usage limit is reached), the chat says so plainly, once per change; and Claude
+    /// Code is asked once per start to use the session's model again (said when it confirms).
+    fn model_check(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let Some(running) = self.sess(sid).and_then(|s| s.convo.model.clone()) else { return };
+        let Some(chosen) = self.start_choice(sid).0 else { return };
+        if crate::core::models::runs(&chosen, &running) { self.chat.model_said.remove(sid); return }
+        if self.chat.model_said.get(sid).is_some_and(|m| crate::core::models::same(m, &running)) { return }
+        self.chat.model_said.insert(sid.to_string(), running.clone());
+        let (r, c) = (crate::core::models::short(&running), crate::core::models::short(&chosen));
+        if let Some(s) = self.sess_mut(sid) { s.convo.msgs.push(Msg::Notice { text: format!("Claude Code switched to {r}: this session's model is {c}. Claude Code gave no reason (a usage limit of {c} is the usual one: /usage)") }); }
+        if !self.chat.live.contains(sid) || !self.chat.model_fixed.insert(sid.to_string()) { cx.notify(); return }
+        // the CLI engine takes a model only at its start: it starts again with it (after this turn when busy)
+        if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) {
+            let busy = self.sess(sid).is_some_and(is_busy);
+            if let Some(s) = self.sess_mut(sid) { s.convo.msgs.push(Msg::Notice { text: format!("Claude starts again with {c}") }); if busy { s.restart = true; } }
+            if !busy { self.restart_session(sid, cx); }
+            return
+        }
+        let rx = self.ctl(sid, "set_model", json!({ "model": chosen }));
+        let sid = sid.to_string();
+        cx.spawn(async move |w, cx| { let ok = confirmed(rx, cx).await; let _ = w.update(cx, |w, cx| {
+            let text = if ok { format!("Asked Claude Code to use {c} again: it confirmed (the next answers say which model answers)") } else { format!("Claude Code did not take {c}: it applies from the next start") };
+            if let Some(s) = w.sess_mut(&sid) { s.convo.msgs.push(Msg::Notice { text }); }
+            cx.notify();
+        }); }).detach();
     }
     pub fn set_effort(&mut self, sid: &str, effort: &str, cx: &mut Context<Self>) {
         let live = self.chat.live.contains(sid); let busy = self.sess(sid).is_some_and(is_busy);
-        if let Some(s) = self.sess_mut(sid) { s.effort = Some(effort.to_string()).filter(|e| !e.is_empty()); s.restart = live; }
+        // (0.14.1) Default picked on purpose is a choice ("default"), not "none" (which starts with the app's default)
+        if let Some(s) = self.sess_mut(sid) { s.effort = Some(if effort.trim().is_empty() { "default".to_string() } else { effort.to_string() }); s.restart = live; }
         if live && !busy { if self.bg_work(sid) { self.chat.restart_wait.insert(sid.to_string()); cx.notify(); return } self.kill(sid); if let Some(s) = self.sess_mut(sid) { s.restart = false; } }
         else if live { self.flash("Effort applies from the next message", cx); }
     }
@@ -977,7 +1046,9 @@ impl Workspace {
             }
             _ => {}
         }
+        let reports_model = matches!(ev, Ev::Init { .. } | Ev::Model { .. });
         if let Some(s) = self.sess_mut(id) { session::reduce(&mut s.convo, ev, claude::now_ms()); }
+        if reports_model { self.model_check(id, cx); }
         if let Some(rid) = db_auto { self.answer_card(id, &rid, Some("allow"), Some("auto (database setting)".into()), None, cx); }
         if let Some((failed, stopped)) = after { self.on_turn_end(id, failed, cx); self.team_turn_end_ex(id, failed, stopped, cx); }
     }
@@ -1057,3 +1128,10 @@ impl Workspace {
 
 /// (0.11.0) The last message the person wrote in a conversation (to tell that a transcript is the same conversation).
 fn last_user(msgs: &[Msg]) -> Option<String> { msgs.iter().rev().find_map(|m| if let Msg::User { text, .. } = m { Some(text.trim().to_string()) } else { None }) }
+
+/// (0.14.1) A control request's answer: true when Claude Code confirmed it; false when it refused, is gone, or did not
+/// answer within 8 seconds (the UI never waits silently).
+async fn confirmed(rx: oneshot::Receiver<Result<Value, String>>, cx: &mut gpui_kit::AsyncApp) -> bool {
+    let timer = cx.background_executor().timer(std::time::Duration::from_secs(8));
+    match futures::future::select(Box::pin(rx), Box::pin(timer)).await { futures::future::Either::Left((Ok(Ok(_)), _)) => true, _ => false }
+}

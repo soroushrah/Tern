@@ -138,6 +138,10 @@ pub enum Ev {
     /// Anthropic answered with an error and Claude Code is retrying (None = the retry got through)
     Retry { retry: Option<Retry> },
     Result { error: bool, interrupted: bool, text: String, cost: f64, ms: u64, turns: u64, usage: Usage, windows: HashMap<String, u64>, denials: Vec<Denial>, model: Option<String> },
+    /// (0.14.1) The model the session's own replies come from (a main-thread assistant message says it). The result's
+    /// modelUsage lists every model the turn used (subagents, Claude Code's own small calls): its last key showed a
+    /// session on Opus as Sonnet.
+    Model { model: String },
     Rate { five: Option<Window5>, week: Option<Window5> },
     Perm { request_id: String, tool: String, input: Value, tool_use_id: Option<String>, suggestions: Vec<Value> },
     Notice { text: String },
@@ -296,7 +300,10 @@ pub fn parse_value(j: &Value, root: &str) -> Vec<Ev> {
             }
             let uu = &j["message"]["usage"];
             let ctx = (uu.is_object() && parent.is_none()).then(|| u(&uu["input_tokens"]) + u(&uu["cache_read_input_tokens"]) + u(&uu["cache_creation_input_tokens"]));
-            if blocks.is_empty() && ctx.is_none() { vec![] } else { vec![Ev::Blocks { blocks, parent, ctx, touched, streamed: j["tern_streamed"] == true }] }
+            let model = j["message"]["model"].as_str().filter(|m| parent.is_none() && !m.is_empty() && !m.starts_with('<')).map(|m| Ev::Model { model: m.to_string() });
+            let mut out = if blocks.is_empty() && ctx.is_none() { vec![] } else { vec![Ev::Blocks { blocks, parent, ctx, touched, streamed: j["tern_streamed"] == true }] };
+            out.extend(model);
+            out
         }
         "user" => {
             if j["isReplay"] == true && j["parent_tool_use_id"].is_null() {
@@ -310,8 +317,11 @@ pub fn parse_value(j: &Value, root: &str) -> Vec<Ev> {
         }
         "result" => {
             let mut windows = HashMap::new();
-            let mut model = None;
-            if let Some(m) = j["modelUsage"].as_object() { for (k, v) in m { if let Some(w) = v["contextWindow"].as_u64().filter(|w| *w > 0) { windows.insert(k.clone(), w); } model = Some(k.clone()); } }
+            // (0.14.1) which model answered is never read here: modelUsage lists every model the turn used (subagents,
+            // web search, titles…) and its last key flipped the chip to Sonnet at each turn's end. It gives each model's
+            // context window only; the session's model is its main replies' (`Ev::Model`) or its start's (`Ev::Init`).
+            let model: Option<String> = None;
+            if let Some(m) = j["modelUsage"].as_object() { for (k, v) in m { if let Some(w) = v["contextWindow"].as_u64().filter(|w| *w > 0) { windows.insert(k.clone(), w); } } }
             let aborted = j["terminal_reason"].as_str().is_some_and(|r| r.starts_with("aborted")); // aborted_streaming, aborted_tools
             vec![Ev::Result {
                 error: j["is_error"] == true && !aborted, interrupted: aborted, text: j["result"].as_str().unwrap_or("").to_string(),

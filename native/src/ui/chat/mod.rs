@@ -46,14 +46,16 @@ fn status_color(t: &Theme, s: Status) -> Hsla { match s { Status::Working => t.c
 /// A pane being dragged by its grip (drop it on another pane to swap them).
 #[derive(Clone)]
 pub struct PaneDrag { pub from: usize, pub title: String }
-/// A tab being dragged to a new place: `kind` is "session", "file", "project" or "term".
-pub struct TabDrag { pub kind: &'static str, pub id: String, pub title: String }
+/// Something dragged inside Tern: a tab (`piece`: what it is, so a drag can take it to any window; 0.14.1), a row of
+/// the file tree ("tree"), a bookmark ("bookmark").
+#[derive(Clone)]
+pub struct TabDrag { pub kind: &'static str, pub id: String, pub title: String, pub piece: Option<crate::core::store::Piece> }
+impl TabDrag { pub fn tab(piece: crate::core::store::Piece, title: String) -> TabDrag { TabDrag { kind: "tab", id: format!("{}:{}", piece.kind, piece.id), title, piece: Some(piece) } } }
 pub struct DragGhost { pub title: String, pub t: Theme }
 impl gpui_kit::Render for DragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        // (0.12.0) a tab torn off into its own window: the window is the picture
-        let t = self.t; let off = crate::ui::wins::GHOST_OFF.with(|g| g.get());
-        div().when(!off, |d| d.px(px(10.)).py(px(5.)).rounded(px(8.)).bg(t.island2).border_1().border_color(t.clay).text_color(t.tx).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).shadow_lg().child(self.title.clone()))
+        let t = self.t;
+        div().child(div().px(px(10.)).py(px(5.)).rounded(px(8.)).bg(t.island2).border_1().border_color(t.clay).text_color(t.tx).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).shadow_lg().child(self.title.clone()))
     }
 }
 #[derive(Clone)]
@@ -413,7 +415,7 @@ impl Workspace {
         let cli = self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli"));
         match name {
             "resume" => { clear(self, window, cx); self.open_choice("resume", sid, window, cx); }
-            "model" if !rest.is_empty() => { clear(self, window, cx); self.set_model(sid, rest, cx); self.flash(&format!("Model: {rest}"), cx); }
+            "model" if !rest.is_empty() => { clear(self, window, cx); self.set_model(sid, rest, cx); }
             "model" => { clear(self, window, cx); self.open_choice("model", sid, window, cx); }
             "effort" => { clear(self, window, cx); if ["low", "medium", "high", "xhigh", "max"].contains(&rest) { self.set_effort(sid, rest, cx); } else { self.open_choice("effort", sid, window, cx); } }
             "vim" => { clear(self, window, cx); self.saved.settings.vim_input = !self.saved.settings.vim_input; let on = self.saved.settings.vim_input; self.flash(if on { "Vim keys on — Esc for normal mode" } else { "Vim keys off" }, cx); }
@@ -600,17 +602,17 @@ impl Workspace {
         let Some(p) = self.project().cloned() else { return div().into_any_element() };
         // (0.12.0) sessions in windows of their own are not tabs or panes here
         let ids: Vec<String> = pane_ids(&p).into_iter().filter(|x| !self.wins.elsewhere("session", x)).collect();
-        let hint = self.wins.hint.clone().filter(|h| h.0 == crate::ui::wins::MAIN && h.1 == "session").map(|h| h.2);
+        let hint = self.wins.hint_at(gw, "session");
         let shown_n = p.sessions.iter().filter(|x| !self.wins.elsewhere("session", &x.id)).count();
         if self.slash_cache.get(&p.root).is_none() { let root = p.root.clone();
             // a project on another Mac: its own / commands come a moment later (drawing never waits for the network)
             if crate::core::remote::is_remote(&root) { crate::core::remote::slash_async(&root); self.slash_cache.insert(root, vec![]); } else { let v = crate::core::files::slash(&root); self.slash_cache.insert(root, v); } }
         let tabs = p.sessions.iter().filter(|x| !self.wins.elsewhere("session", &x.id)).enumerate().map(|(si, x)| {
             let on = Some(&x.id) == p.active_session.as_ref(); let shown = ids.contains(&x.id); let (id, close, ren, menu) = (x.id.clone(), x.id.clone(), x.id.clone(), x.id.clone());
-            let (drag_id, drop_id, over_id, tt, order) = (x.id.clone(), x.id.clone(), x.id.clone(), *t, p.sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>());
+            let drag_id = x.id.clone();
             let renaming = self.chat.sess_rename.as_ref().filter(|(s, _)| *s == x.id).map(|(_, i)| i.clone());
             let busy = is_busy(x);
-            div().id(SharedString::from(format!("stab-{}", x.id))).group(SharedString::from(format!("stab-{}", x.id))).relative().child(probe(format!("stab-{}", x.id))).child(crate::ui::wins::geo(gw, crate::ui::wins::main_key("session", &x.id)))
+            div().id(SharedString::from(format!("stab-{}", x.id))).group(SharedString::from(format!("stab-{}", x.id))).relative().child(probe(format!("stab-{}", x.id))).child(self.wins.geo(gw, crate::ui::wins::main_key("session", &x.id)))
                 .when(hint == Some(si), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(shown_n) && si + 1 == shown_n, |d| d.border_r_2().border_color(t.clay)).h(px(30.)).max_w(px(150.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).flex_none()
                 .text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
                 .when(shown && !on, |d| d.border_b_2().border_color(t.clay.opacity(0.55))).when_some(x.color.clone(), |d, c| d.border_b_2().border_color(hex(&c)))
@@ -628,19 +630,14 @@ impl Workspace {
                 .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = Some((menu.clone(), e.position)); cx.notify(); }))
                 // drag a tab onto another to put it there (left of it when moving left, right of it when moving right)
                 // (0.12.0) out of the bar, into a window of its own
-                .on_drag(TabDrag { kind: "session", id: drag_id, title: x.title.clone() }, |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
-                .drag_over::<TabDrag>(move |st, d: &TabDrag, _, _| {
-                    let (from, to) = (order.iter().position(|x| *x == d.id), order.iter().position(|x| *x == over_id));
-                    match (d.kind, from, to) { ("session", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st }
-                })
-                .on_drop(cx.listener(move |w, d: &TabDrag, _, cx| { if d.kind == "session" { w.move_session(&d.id, &drop_id, cx); } }))
+                .on_drag(TabDrag::tab(crate::core::store::Piece { kind: "session".into(), id: drag_id, pid: p.id.clone() }, x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
         }).collect::<Vec<_>>();
         let splits = ["1", "2c", "2r", "3", "4"].map(|s| { let on = p.split == s; div().id(SharedString::from(format!("sp-{s}"))).relative().child(probe(format!("sp-{s}"))).w(px(28.)).h(px(24.)).rounded(px(7.)).flex().items_center().justify_center()
             .when(on, |d| d.bg(t.clay)).when(!on, |d| d.hover(|x| x.bg(t.hover))).child(gpui_kit::svg().path(SharedString::from(format!("tern/sp{s}.svg"))).w(px(18.)).h(px(14.)).text_color(if on { t.on_clay } else { t.mu }))
             .on_click(cx.listener(move |w, _, _, cx| w.set_split(s, cx))) });
         let can_max = self.saved.layout.claude_dock == "side" && !p.tabs.is_empty(); let max = self.saved.layout.claude_max; let side = self.saved.layout.claude_dock == "side";
         let head = div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd)
-            .child(div().id("stabs").relative().child(crate::ui::wins::geo(gw, "bar:session".into())).flex().items_center().gap(px(4.)).min_w_0().overflow_x_scroll().children(tabs)
+            .child(div().id("stabs").relative().child(self.wins.geo(gw, "bar:session".into())).flex().items_center().gap(px(4.)).min_w_0().overflow_x_scroll().children(tabs)
                 .child(iconbtn(t).id("new-session").relative().child(probe("new-session")).hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.new_session_ui(cx); })))
                 .child(iconbtn(t).id("new-wt").hover(|s| s.bg(t.hover)).text_color(t.green).child("⎇").on_click(cx.listener(|w, _, _, cx| w.new_worktree_session(cx)))))
             .child(div().flex_1())
@@ -1082,7 +1079,8 @@ impl Workspace {
         // (0.10.0) the chip says the model; with none chosen yet "Model" (it said "model", which a newcomer took for a label)
         let comp_w = self.panes_ui.get(&sid).map(|u| u.comp_w.clone()).unwrap_or_default();
         let fit = toolbar_fit(comp_w.get());
-        let model = crate::core::models::shown(s.convo.model.as_deref(), s.model_pref.as_deref()).or(Some(self.saved.settings.model.clone()).filter(|m| !m.is_empty())).unwrap_or("Model".into()); static MODEL_TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"-\d.*$").unwrap()); let model = MODEL_TAIL.replace(model.trim_start_matches("claude-"), "").to_string();
+        // (0.14.1) a change asked of a running Claude and not confirmed yet: "→ <model>"
+        let model = match self.chat.model_change.get(&s.id) { Some(crate::core::models::Change::Requested(m)) => format!("→ {}", crate::core::models::label(m)), _ => self.session_model(&s.id).unwrap_or("Model".into()) }; static MODEL_TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"-\d.*$").unwrap()); let model = MODEL_TAIL.replace(model.trim_start_matches("claude-"), "").to_string();
         let mode_full = mode.clone();
         let mode = s.pending_mode.as_ref().map(|m| format!("{} → {}", mode_chip(&s.mode), mode_chip(m))).unwrap_or(mode_chip(&s.mode).to_string());
         // one wrapping row: an item that does not fit moves to the next line by itself; send stays at the right end of the last line
@@ -1115,7 +1113,7 @@ impl Workspace {
             ;
         let row = left
             .child(chipb("model").child(model).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Model").build(window, cx)).on_click(on!(|w, s, window, cx| w.open_choice("model", s, window, cx))))
-            .child(chipb("effort").child(s.effort.clone().or(Some(self.saved.settings.effort.clone()).filter(|e| !e.is_empty())).unwrap_or("Effort".into())).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Effort (how hard Claude thinks)").build(window, cx)).on_click(on!(|w, s, window, cx| w.open_choice("effort", s, window, cx))))
+            .child(chipb("effort").child(self.start_choice(&s.id).1.unwrap_or("Effort".into())).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Effort (how hard Claude thinks)").build(window, cx)).on_click(on!(|w, s, window, cx| w.open_choice("effort", s, window, cx))))
             .when_some(s.convo.ctx.zip(s.convo.window).filter(|(u, w)| *u > 0 && *w > 0), |d, (u, w)| d.child(context_ring(t, u, w).flex_none().relative().child(probe(format!("ring-{sid}"))).id(SharedString::from(format!("ring-{sid}"))).on_click(on!(|w, s, _, cx| w.open_screen(s, "context", cx)))))
             .when_some(rate, |d, r| d.child(chipb("meter").child(format!("{}%", if r.used > 1.0 { r.used.round() } else { (r.used * 100.).round() })).on_click(on!(|w, s, _, cx| w.open_screen(s, "usage", cx)))))
             .when(s.convo.cost > 0.0, |d| d.child(div().id(SharedString::from(format!("cost-{sid}"))).relative().child(probe(format!("cost-{sid}"))).flex_none().whitespace_nowrap().mr(px(8.)).text_size(px(12.5)).text_color(t.fa).child(fmt_cost(s.convo.cost))

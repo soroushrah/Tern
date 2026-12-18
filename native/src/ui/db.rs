@@ -216,12 +216,6 @@ impl Workspace {
         if let Some(pc) = self.wins.cur_piece().filter(|pc| pc.kind == "db") { return self.db.tabs.iter().filter(|t| t.id == pc.id).collect() }
         self.db.tabs.iter().filter(|t| t.project == p && !self.wins.elsewhere("db", &t.id)).collect()
     }
-    /// (0.12.0) A database tab dropped onto another: it takes that place.
-    pub fn db_move_tab(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
-        let (Some(i), Some(j)) = (self.db.tabs.iter().position(|x| x.id == from), self.db.tabs.iter().position(|x| x.id == to)) else { return };
-        if i == j { return }
-        let t = self.db.tabs.remove(i); self.db.tabs.insert(j, t); cx.notify();
-    }
     /// The tab shown: the active one if it is this project's, else this project's last.
     pub fn db_shown(&self) -> Option<String> { let v = self.db_visible(); self.db.active.clone().filter(|a| v.iter().any(|t| &t.id == a)).or_else(|| v.last().map(|t| t.id.clone())) }
     /// Nothing to show in the middle: no tab of this project, or the tabs hidden.
@@ -802,11 +796,11 @@ impl Workspace {
         let gw = self.wins.cur_id();
         let active = self.db_shown();
         let order: Vec<String> = self.db_visible().iter().map(|x| x.id.clone()).collect(); let n = order.len();
-        let hint = self.wins.hint.clone().filter(|h| h.0 == crate::ui::wins::MAIN && h.1 == "db").map(|h| h.2);
+        let hint = self.wins.hint_at(gw, "db");
         let conns = self.db_conns();
         div().h(px(42.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd)
-            .child(div().id("db-tabs").relative().child(crate::ui::wins::geo(gw, "bar:db".into())).flex_1().min_w_0().flex().items_center().gap(px(4.)).overflow_x_scroll().children(self.db_visible().into_iter().enumerate().map(|(i, x)| { let on = active.as_deref() == Some(&x.id); let (id1, id2) = (x.id.clone(), x.id.clone());
-                let (drag_id, drop_id, over_id, menu_id, pid, order, tt) = (x.id.clone(), x.id.clone(), x.id.clone(), x.id.clone(), x.project.clone(), order.clone(), *t);
+            .child(div().id("db-tabs").relative().child(self.wins.geo(gw, "bar:db".into())).flex_1().min_w_0().flex().items_center().gap(px(4.)).overflow_x_scroll().children(self.db_visible().into_iter().enumerate().map(|(i, x)| { let on = active.as_deref() == Some(&x.id); let (id1, id2) = (x.id.clone(), x.id.clone());
+                let (drag_id, menu_id, pid) = (x.id.clone(), x.id.clone(), x.project.clone());
                 let env = conns.iter().find(|c| c.id == x.conn).map(|c| c.env).unwrap_or_default();
                 div().id(SharedString::from(format!("dbtab-{}", x.id))).relative().child(probe(format!("dbtab-{}", x.id))).flex_none().cursor_pointer().h(px(30.)).max_w(px(220.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(8.)).text_size(px(13.))
                     .when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
@@ -815,12 +809,11 @@ impl Workspace {
                     .child(div().id(SharedString::from(format!("dbtabx-{}", x.id))).relative().child(probe(format!("dbtabx-{}", x.id))).flex_none().rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 11., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.db_close_tab(&id2, true, cx); })))
                     .on_click(cx.listener(move |w, _, _, cx| { w.db.active = Some(id1.clone()); cx.notify(); }))
                     // (0.12.0) drag onto another tab to put it there; out of the bar, into a window of its own; a right-click: its menu
-                    .child(crate::ui::wins::geo(gw, crate::ui::wins::main_key("db", &x.id)))
+                    .child(self.wins.geo(gw, crate::ui::wins::main_key("db", &x.id)))
                     .when(hint == Some(i), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(n) && i + 1 == n, |d| d.border_r_2().border_color(t.clay))
                     .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.wins.tab_menu = Some((crate::core::store::Piece { kind: "db".into(), id: menu_id.clone(), pid: pid.clone() }, e.position)); cx.notify(); }))
-                    .on_drag(crate::ui::chat::TabDrag { kind: "db", id: drag_id, title: x.title.clone() }, |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
-                    .drag_over::<crate::ui::chat::TabDrag>(move |st, d: &crate::ui::chat::TabDrag, _, _| { let (f, t2) = (order.iter().position(|x| *x == d.id), order.iter().position(|x| *x == over_id)); match (d.kind, f, t2) { ("db", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st } })
-                    .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "db" { w.db_move_tab(&d.id, &drop_id, cx); } })) })))
+                    .on_drag(crate::ui::chat::TabDrag::tab(crate::core::store::Piece { kind: "db".into(), id: drag_id, pid: x.project.clone() }, x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
+                     })))
             .when(!conns.is_empty(), |d| d.child(div().id("db-tab-new").relative().child(probe("db-tab-new")).cursor_pointer().size(px(28.)).flex_none().flex().items_center().justify_center().rounded(px(8.)).hover(|s| s.bg(t.hover)).child(icon("plus", 14., t.mu))
                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("New SQL console").build(window, cx))
                 .on_click(cx.listener(|w, _, window, cx| w.db_new_console(window, cx)))))

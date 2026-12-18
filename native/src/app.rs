@@ -292,7 +292,7 @@ pub fn run() {
     // (0.12.0) the main window (with the windows of their own), not whichever window GPUI lists first
     app.on_reopen(|cx| { cx.activate(true);
         let ws = cx.try_global::<ui::shell::WsHandle>().and_then(|h| h.0.upgrade());
-        let main = ws.as_ref().and_then(|ws| ws.read(cx).wins.main).or_else(|| cx.windows().first().copied());
+        let main = ws.as_ref().and_then(|ws| ws.read(cx).wins.main.gpui).or_else(|| cx.windows().first().copied());
         if let Some(ws) = ws { ws.read(cx).wins_reopen(); }
         if let Some(w) = main { let _ = w.update(cx, |_, window, _| window.activate_window()); } });
     app.run(move |cx: &mut App| {
@@ -307,6 +307,9 @@ pub fn run() {
             window_bounds: Some(bounds), display_id: display,
             titlebar: Some(TitlebarOptions { title: Some(if core::instance::is_main() { "Tern".into() } else { format!("Tern {}", core::instance::n()).into() }), appears_transparent: true, traffic_light_position: Some(point(px(18.), px(10.))) }),
             window_min_size: Some(size(px(800.), px(500.))),
+            // (0.14.1) Tern moves its windows from its own bars (`Workspace::drag_area`): macOS no longer drags the strip
+            // where the project tabs are too
+            app_owns_titlebar_drag: true,
             ..Default::default()
         };
         let task = gpui_kit::open_window(opts, cx, move |window, cx| {

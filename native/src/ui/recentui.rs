@@ -84,24 +84,49 @@ impl Workspace {
         // the window in use already shows a project: This Window (a project tab here) or New Window, as PhpStorm asks
         let here = self.full_of(self.wins.in_use);
         let has = if here == crate::ui::wins::MAIN { self.saved.projects.iter().any(|p| self.wins.holder("project", &p.id).is_none()) } else { self.wins.get(here).is_some_and(|w| !w.pieces.is_empty()) };
-        match (has, self.saved.settings.open_in.as_str()) {
-            (true, "new") => self.open_project_in(&root, true, cx),
-            (true, "") if ask => { self.wins.where_ask = Some((root, false)); cx.notify(); }
-            _ => self.open_project_in(&root, false, cx),
+        match (has, ask, OpenIn::from_setting(&self.saved.settings.open_in)) {
+            // not asked (Claude's tools, the `tern` command, a folder dropped on Tern): a project tab of the window in
+            // use; nothing of yours closes, whatever "Open projects in" says
+            (true, false, _) => self.open_project_in(&root, OpenIn::NewTab, cx),
+            (true, true, Some(how)) => self.open_project_in(&root, how, cx),
+            (true, true, None) => { self.wins.where_ask = Some((root, false)); cx.notify(); }
+            // a window that shows no project: there
+            (false, _, _) => self.open_project_in(&root, OpenIn::ThisWindow, cx),
         }
     }
-    /// (0.13.0) Open a folder as a project in the window in use (`new`: in a project window of its own).
-    pub fn open_project_in(&mut self, root: &str, new: bool, cx: &mut Context<Self>) {
+    /// (0.13.0, 0.14.1) Open a folder as a project, the one way a project is added to a window (as JetBrains' Open
+    /// Project): This Window — the window in use's shown project closes (as closing it does: its files are saved; one
+    /// that needs you keeps it open, and then nothing is replaced) and the new one takes its place; a window showing
+    /// none opens it there. New Window — a project window of its own, a separate window.
+    pub fn open_project_in(&mut self, root: &str, how: OpenIn, cx: &mut Context<Self>) {
+        // (worked out in the main window's context; the window that shows it is told explicitly)
+        self.ctx_leave(false);
         let here = self.full_of(self.wins.in_use);
-        let me = self.wins.cur_id();
-        if me != here && !new { self.ctx_enter(here); }
+        let old = self.win_active_project(here).filter(|o| self.saved.projects.iter().any(|p| &p.id == o));
+        let slot = old.as_ref().and_then(|o| self.bar_items(here, "project").iter().position(|x| x == o));
+        let slot = if how == OpenIn::ThisWindow { slot } else { None };
+        let then = crate::ui::wins::AfterClose::Open { root: root.to_string(), how, here, slot };
+        // (work going on there asks first: Close Project goes on with the opening, Cancel leaves everything as it was)
+        if let (OpenIn::ThisWindow, Some(o)) = (how, old.clone()) { if !self.project_close_then(&o, then, cx) { cx.notify(); return } }
+        self.open_project_put(root, how, here, slot, cx);
+    }
+    /// The second half of opening a project: it is added and put in its window (the shown one closed already when it
+    /// takes its place).
+    pub fn open_project_put(&mut self, root: &str, how: OpenIn, here: u64, slot: Option<usize>, cx: &mut Context<Self>) {
+        let was = self.saved.active_id.clone().filter(|a| self.saved.projects.iter().any(|p| &p.id == a));
         crate::ui::shell::add_project(&mut self.saved, root);
-        let pid = self.saved.projects.iter().find(|p| p.root == root.trim_end_matches('/')).map(|p| p.id.clone());
-        if me != here && !new { self.ctx_leave(true); if me != crate::ui::wins::MAIN { self.ctx_enter(me); } }
-        if let (true, Some(pid)) = (new, pid.clone()) {
-            // its own project window (the window it was opened from keeps what it showed)
-            if self.wins.cur.is_none() && self.saved.active_id.as_deref() == Some(pid.as_str()) { self.saved.active_id = self.win_projects().into_iter().filter(|x| *x != pid).last(); }
-            self.move_to_new_window(crate::core::store::Piece { kind: "project".into(), id: pid.clone(), pid }, None, cx);
+        let Some(pid) = self.saved.projects.iter().find(|p| p.root == root.trim_end_matches('/')).map(|p| p.id.clone()) else { return };
+        // (the main window keeps what it showed until the window that gets the project shows it)
+        self.saved.active_id = was;
+        let piece = crate::core::store::Piece { kind: "project".into(), id: pid.clone(), pid };
+        match how {
+            OpenIn::NewWindow => { self.move_to_new_window_as(piece, None, crate::ui::wins::Opening::NewWindow, cx); }
+            OpenIn::ThisWindow | OpenIn::NewTab => {
+                // (a project window keeps its place for it: the closed project's piece goes, the new one takes its index)
+                if let Some(w) = self.wins.get_mut(here) { let alive: Vec<String> = self.saved.projects.iter().map(|p| p.id.clone()).collect(); w.pieces.retain(|p| p.kind != "project" || alive.contains(&p.id)); }
+                self.move_to_window(piece, here, slot, cx);
+                self.win_front(here, cx);
+            }
         }
         self.refresh_project(); self.persist();
         self.recent_menu_sync(cx);
@@ -307,3 +332,15 @@ impl Workspace {
 }
 
 #[allow(dead_code)] fn _unused(_: &Window) {}
+
+/// (0.14.1) Where a project opens (the "Open “name”" question, Settings → General → "Open projects in"): This Window
+/// replaces the project the window shows; New Window opens a window of its own; a project opened without asking
+/// (Claude's tools, the `tern` command) is a new project tab of the window in use (nothing of yours closes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenIn { ThisWindow, NewWindow, NewTab }
+impl OpenIn {
+    /// Settings → General → "Open projects in": Ask (None) / This window / New window. ("this", remembered before
+    /// 0.14.1, meant "a project tab here": it asks again rather than closing projects it never closed.)
+    pub fn from_setting(s: &str) -> Option<OpenIn> { match s { "replace" => Some(OpenIn::ThisWindow), "new" => Some(OpenIn::NewWindow), _ => None } }
+    pub fn setting(self) -> &'static str { match self { OpenIn::ThisWindow => "replace", OpenIn::NewWindow => "new", OpenIn::NewTab => "" } }
+}

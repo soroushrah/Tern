@@ -394,8 +394,8 @@ impl Workspace {
             let checking = p.inbox.iter().any(|i| i.sid.as_deref() == Some(s.id.as_str()) && self.agents.checks_running.contains(&i.id));
             let state = match s.convo.status { Status::Working => format!("working{}", crate::ui::agents::activity_of(s).map(|a| format!(" ({a})")).unwrap_or_default()), Status::Waiting => "waiting for the user".into(), Status::Error => "stopped with an error".into(), _ if checking => "done; Tern is running the checks on its work (its report follows)".into(), _ => "free".into() };
             let task = p.team.iter().filter(|t| t.to == s.id && (t.status == "working" || t.status == "sent")).map(|t| format!("{} ({})", t.title, t.status)).collect::<Vec<_>>();
-            out.push_str(&format!("- {}{} · id {} · {}{}{} · {} · cost ${:.2}{}{}\n", s.title, if me == Some(s.id.as_str()) { " (you)" } else { "" }, s.id, crate::core::models::shown(s.convo.model.as_deref(), s.model_pref.as_deref()).unwrap_or("default model".into()),
-                s.effort.as_ref().map(|e| format!(" · {e} effort")).unwrap_or_default(), s.role.as_ref().map(|r| format!(" · {r}")).unwrap_or_default(), state, s.convo.cost,
+            out.push_str(&format!("- {}{} · id {} · {}{}{} · {} · cost ${:.2}{}{}\n", s.title, if me == Some(s.id.as_str()) { " (you)" } else { "" }, s.id, self.session_model(&s.id).unwrap_or("default model".into()),
+                self.start_choice(&s.id).1.map(|e| format!(" · {e} effort")).unwrap_or_default(), s.role.as_ref().map(|r| format!(" · {r}")).unwrap_or_default(), state, s.convo.cost,
                 s.wt.as_ref().map(|w| format!(" · own worktree {}", w.branch)).unwrap_or_default(), if task.is_empty() { String::new() } else { format!(" · tasks: {}", task.join("; ")) }));
         }
         let open: Vec<&TeamTask> = p.team.iter().filter(|t| t.status == "sent" || t.status == "working").collect();

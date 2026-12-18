@@ -148,12 +148,6 @@ impl Workspace {
         if let Some(pc) = self.wins.cur_piece().filter(|pc| pc.kind == "web") { return self.web.tabs.iter().filter(|t| t.id == pc.id).collect() }
         self.web.tabs.iter().filter(|t| t.project == p && !self.wins.elsewhere("web", &t.id)).collect()
     }
-    /// (0.12.0) A page's tab dropped onto another: it takes that place.
-    pub fn web_move_tab(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
-        let (Some(i), Some(j)) = (self.web.tabs.iter().position(|x| x.id == from), self.web.tabs.iter().position(|x| x.id == to)) else { return };
-        if i == j { return }
-        let t = self.web.tabs.remove(i); self.web.tabs.insert(j, t); cx.notify();
-    }
     pub fn web_shown(&self) -> Option<String> { let v = self.web_visible(); self.web.active.clone().filter(|a| v.iter().any(|t| &t.id == a)).or_else(|| v.last().map(|t| t.id.clone())) }
     pub fn web_mid_empty(&self) -> bool { self.web.hide_tabs || self.web_visible().is_empty() }
     /// Open a page in a tab (the tab of that address if it is open already).
@@ -198,10 +192,10 @@ impl Workspace {
     /// (0.12.0) A window of its own closes: its pages go back into the main window, hidden (a page is always in a window).
     pub fn web_rehome(&mut self, win: u64, ns: usize) {
         self.web.shown_by.remove(&win);
-        if cfg!(test) || ns == 0 || self.wins.main_ns == 0 { return }
+        if cfg!(test) || ns == 0 || self.wins.main.ns == 0 { return }
         use wry::WebViewExtMacOS;
         for v in self.web.views.borrow().values() {
-            if v.webview().window().is_some_and(|w| objc2::rc::Retained::as_ptr(&w) as usize == ns) { let _ = v.set_visible(false); let _ = v.reparent(self.wins.main_ns as *mut objc2_app_kit::NSWindow); }
+            if v.webview().window().is_some_and(|w| objc2::rc::Retained::as_ptr(&w) as usize == ns) { let _ = v.set_visible(false); let _ = v.reparent(self.wins.main.ns as *mut objc2_app_kit::NSWindow); }
         }
     }
     /// A port of a Docker container: this Mac's localhost, or (the other Mac's) through it.
@@ -313,7 +307,7 @@ impl Workspace {
         let over = self.wins.layer == win && (self.modal_open() || self.web.cert.is_some() || self.gh_signin.is_some() || self.cs_claude_ask.is_some() || self.cs_stop_note.is_some() || self.cs_stop_ask.is_some() || self.team_dlg.is_some() || self.dd.is_some() || self.copy_ask.is_some() || self.overlay.is_some() || self.choice.is_some() || self.popup.is_some() || self.db.confirm.is_some() || self.docker.confirm.is_some() || self.quit_ask
             || self.remote.menu || self.remote.ask.is_some() || self.files.menu.is_some() || self.files.ask.is_some() || self.files.mover.is_some() || self.files.ai_new.is_some() || self.db.picker.is_some() || self.db.menu.is_some() || self.chat.sess_menu.is_some() || self.ask_pop.is_some() || self.upd.card || self.wins.tab_menu.is_some());
         // (0.13.0) a project window shows its pages as the main window does
-        let full = self.wins.is_full(win);
+        let full = self.wins.is_whole(win);
         let mine = full || self.wins.cur_piece().is_some_and(|p| p.kind == "web" || (p.kind == "view" && p.id == "web"));
         let show = (mine && self.center == crate::ui::shell::Center::Web && (!full || !self.web.hide_tabs) && !over).then(|| self.web_shown()).flatten();
         let before: HashSet<String> = self.web.shown_by.values().flatten().cloned().collect();
@@ -515,7 +509,7 @@ impl Workspace {
                     if e.click_count() >= 2 { let name = w.web_bookmarks().into_iter().find(|x| x.0.id == id3).map(|x| x.0.name).unwrap_or_default(); let inp = cx.new(|cx| { let mut s = InputState::new(window, cx); s.set_value(name, window, cx); s }); inp.update(cx, |s, cx| s.focus(window, cx)); w.web.renaming = Some((id3.clone(), inp)); cx.notify(); return }
                     w.web_open(&u1, cx); }))
                 // drag one onto another to put it there
-                .on_drag(crate::ui::chat::TabDrag { kind: "bookmark", id: id4.clone(), title: b.name.clone() }, { let tt = *t; move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }) })
+                .on_drag(crate::ui::chat::TabDrag { kind: "bookmark", id: id4.clone(), title: b.name.clone(), piece: None }, { let tt = *t; move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }) })
                 .drag_over::<crate::ui::chat::TabDrag>({ let tt = *t; move |st, d: &crate::ui::chat::TabDrag, _, _| if d.kind == "bookmark" { st.border_t_2().border_color(tt.clay) } else { st } })
                 .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, _| { if d.kind == "bookmark" && d.id != id5 { let remote = w.web_mac().is_some() && !w.db.store.bookmarks.iter().any(|b| b.id == d.id); w.web_bm_edit(remote, json!({"op": "bm_move", "id": d.id, "before": id5})); } })));
         }
@@ -530,6 +524,7 @@ impl Workspace {
     }
 
     pub fn web_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let desk = self.wins.desk.clone();
         let gw = self.wins.cur_id();
         let Some(id) = self.web_shown() else {
             return div().flex_1().flex().flex_col().items_center().justify_center().gap(px(10.)).rounded(px(14.)).bg(t.island).border_1().border_color(t.bd).text_color(t.mu).text_size(px(13.5)).child(div().max_w(px(440.)).text_center().child("Open a page from the list, or type an address in its search box. Claude can open pages here, read them and see their errors.")).into_any_element()
@@ -547,22 +542,21 @@ impl Workspace {
         let wseg = |v: &'static str, l: &str| { let on = width == v; div().id(SharedString::from(format!("webw-{v}"))).relative().child(probe(format!("webw-{v}"))).cursor_pointer().h(px(22.)).px(px(8.)).flex().items_center().rounded(px(6.)).text_size(px(11.5)).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l.to_string()).on_click(cx.listener(move |w, _, _, cx| { w.web.width = v; cx.notify(); })) };
         let errs = self.web.console.get(&id).map(|l| l.iter().filter(|x| x.starts_with("error")).count()).unwrap_or(0);
         let order: Vec<String> = self.web_visible().iter().map(|x| x.id.clone()).collect(); let n = order.len();
-        let hint = self.wins.hint.clone().filter(|h| h.0 == crate::ui::wins::MAIN && h.1 == "web").map(|h| h.2);
+        let hint = self.wins.hint_at(gw, "web");
         let tabs_bar = div().h(px(40.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd)
-            .child(div().id("web-tabs").relative().child(crate::ui::wins::geo(gw, "bar:web".into())).flex_shrink(1.).min_w_0().flex().items_center().gap(px(4.)).overflow_x_scroll().children(self.web_visible().into_iter().enumerate().map(|(i, x)| { let on = x.id == id; let (a, c) = (x.id.clone(), x.id.clone());
-                let (drag_id, drop_id, over_id, menu_id, pid, order, tt) = (x.id.clone(), x.id.clone(), x.id.clone(), x.id.clone(), x.project.clone(), order.clone(), *t);
+            .child(div().id("web-tabs").relative().child(self.wins.geo(gw, "bar:web".into())).flex_shrink(1.).min_w_0().flex().items_center().gap(px(4.)).overflow_x_scroll().children(self.web_visible().into_iter().enumerate().map(|(i, x)| { let on = x.id == id; let (a, c) = (x.id.clone(), x.id.clone());
+                let (drag_id, menu_id, pid) = (x.id.clone(), x.id.clone(), x.project.clone());
                 div().id(SharedString::from(format!("webtab-{}", x.id))).relative().child(probe(format!("webtab-{}", x.id))).flex_shrink(1.).min_w(px(96.)).w(px(200.)).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(8.)).text_size(px(12.5))
                     .when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
                     .child(if x.loading { spin(11., t.mu).into_any_element() } else { icon("web", 11., t.mu).into_any_element() }).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone()))
                     .child(div().id(SharedString::from(format!("webtabx-{}", x.id))).relative().child(probe(format!("webtabx-{}", x.id))).flex_none().rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 10., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.web_close(&c, cx); })))
                     .on_click(cx.listener(move |w, _, _, cx| { w.web.active = Some(a.clone()); w.web.url_force = true; cx.notify(); }))
                     // (0.12.0) drag onto another tab to put it there; out of the bar, into a window of its own; a right-click: its menu
-                    .child(crate::ui::wins::geo(gw, crate::ui::wins::main_key("web", &x.id)))
+                    .child(self.wins.geo(gw, crate::ui::wins::main_key("web", &x.id)))
                     .when(hint == Some(i), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(n) && i + 1 == n, |d| d.border_r_2().border_color(t.clay))
                     .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.wins.tab_menu = Some((crate::core::store::Piece { kind: "web".into(), id: menu_id.clone(), pid: pid.clone() }, e.position)); cx.notify(); }))
-                    .on_drag(crate::ui::chat::TabDrag { kind: "web", id: drag_id, title: x.title.clone() }, |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
-                    .drag_over::<crate::ui::chat::TabDrag>(move |st, d: &crate::ui::chat::TabDrag, _, _| { let (f, t2) = (order.iter().position(|x| *x == d.id), order.iter().position(|x| *x == over_id)); match (d.kind, f, t2) { ("web", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st } })
-                    .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "web" { w.web_move_tab(&d.id, &drop_id, cx); } })) })))
+                    .on_drag(crate::ui::chat::TabDrag::tab(crate::core::store::Piece { kind: "web".into(), id: drag_id, pid: x.project.clone() }, x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
+                     })))
             .child(div().id("web-newtab").relative().child(probe("web-newtab")).flex_none().cursor_pointer().size(px(28.)).flex().items_center().justify_center().rounded(px(7.)).hover(|s| s.bg(t.hover)).child(icon("plus", 14., t.mu))
                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("New Tab (⌘T)").build(window, cx))
                 .on_click(cx.listener(|w, _, window, cx| w.web_new_tab(window, cx))))
@@ -604,7 +598,7 @@ impl Workspace {
                 .child(gpui_kit::canvas(|_, _, _| {}, move |b, _, window, _| {
                     if let Some(v) = views.borrow().get(&pid) {
                         // (0.12.0) a page shown in another window than before moves into it, live (it does not load again)
-                        host_in(v, window);
+                        host_in(v, desk.ns_of(window));
                         let _ = v.set_bounds(wry::Rect { position: wry::dpi::LogicalPosition::new(f32::from(b.origin.x) as f64, f32::from(b.origin.y) as f64).into(), size: wry::dpi::LogicalSize::new(f32::from(b.size.width) as f64, f32::from(b.size.height) as f64).into() });
                     }
                 }).absolute().inset_0())
@@ -646,10 +640,9 @@ impl Workspace {
 }
 
 /// (0.12.0) Put a page into the window drawing it, if it is in another one (wry's reparent: the same live page).
-fn host_in(v: &wry::WebView, window: &gpui_kit::Window) {
+fn host_in(v: &wry::WebView, ns: usize) {
     if cfg!(test) { return }
     use wry::WebViewExtMacOS;
-    let ns = crate::ui::wins::ns_window(window);
     if ns == 0 { return }
     let now = v.webview().window().map(|w| objc2::rc::Retained::as_ptr(&w) as usize).unwrap_or(0);
     if now != ns { let _ = v.reparent(ns as *mut objc2_app_kit::NSWindow); }

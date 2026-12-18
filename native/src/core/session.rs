@@ -268,6 +268,7 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
             s.compact_t0 = if s.compacting { Some(s.compact_t0.unwrap_or(now)) } else { None };
         }
         Ev::Retry { retry } => s.retry = retry.map(|r| (r, s.retry.as_ref().map(|x| x.1).unwrap_or(now))),
+        Ev::Model { model } => { s.model = Some(model); }
         Ev::Compact { before } => {
             s.compacting = false; s.compact_t0 = None;
             s.msgs.push(Msg::Notice { text: match before { Some(b) => format!("Conversation compacted (was {}k tokens)", (b as f64 / 1000.0).round() as u64), None => "Conversation compacted".into() } });
@@ -275,7 +276,8 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
         }
         Ev::Result { error, interrupted, text, cost, ms, turns, usage, windows, model, .. } => {
             let delta = (cost - s.last_total).max(0.0);
-            let win = match &model { Some(m) => windows.get(m).copied(), None => windows.values().next().copied() };
+            let model = model.or(s.model.clone());
+            let win = match &model { Some(m) => windows.get(m).copied().or_else(|| windows.iter().find(|(k, _)| crate::core::models::same(k, m)).map(|x| *x.1)), None => windows.values().next().copied() };
             settle(&mut s.msgs);
             if interrupted { s.msgs.push(Msg::Notice { text: "Interrupted".into() }); }
             else if error { s.msgs.push(Msg::Error { text: if text.is_empty() { "Claude stopped with an error".into() } else { text } }); }
@@ -284,7 +286,7 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
             s.last_total = cost; s.cost += delta; s.turns += 1;
             s.usage.input += usage.input; s.usage.output += usage.output; s.usage.cache_read += usage.cache_read; s.usage.cache_write += usage.cache_write; s.usage.thinking += usage.thinking;
             if win.is_some() { s.window = win; }
-            if model.is_some() { s.model = model; }
+            // (0.14.1: a turn's end never says which model runs: its start and its main replies do)
             s.thinking_tokens = None; s.compacting = false; s.compact_t0 = None; s.retry = None;
         }
         Ev::Perm { request_id, tool, input, tool_use_id, suggestions } => {

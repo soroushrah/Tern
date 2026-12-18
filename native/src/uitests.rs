@@ -472,6 +472,110 @@ fn the_model_list_ticks_the_model_that_runs(cx: &mut TestAppContext) {
     assert_eq!(ticked(cx), vec!["Haiku 5.5"], "the model that really runs");
 }
 
+/// (0.14.1, the owner's report: "it changed by itself to Sonnet") A session's own model and effort start its Claude
+/// every time (a restart as after an update, a resume, a restart for a new effort), never the app's default; a session
+/// with no choice starts with the app's default, and that is what it shows; Default picked on purpose lets Claude Code
+/// decide.
+#[gpui_kit::test]
+fn a_session_starts_with_its_own_model_every_time(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({"modelPref": "opus", "effort": "medium", "cliId": "cid-1"}));
+    st["settings"]["model"] = json!("sonnet"); st["settings"]["effort"] = json!("high");
+    let (h, ws) = open(cx, st);
+    let opts = |cx: &mut TestAppContext, ws: &Entity<Workspace>| cx.read(|cx| { let o = ws.read(cx).start_opts("s").unwrap(); (o.model, o.effort, o.resume) });
+    assert_eq!(opts(cx, &ws), (Some("opus".into()), Some("medium".into()), Some("cid-1".into())), "resumed with its own model and effort");
+    let args = cx.read(|cx| crate::core::engine::live_args(&ws.read(cx).start_opts("s").unwrap()));
+    assert!(args.windows(2).any(|a| a[0] == "--model" && a[1] == "opus") && args.windows(2).any(|a| a[0] == "--effort" && a[1] == "medium"), "{args:?}");
+    // Tern restarted (an update): the saved state opens again
+    let saved = cx.read(|cx| serde_json::to_value(&ws.read(cx).saved).unwrap());
+    let (_h2, ws2) = open(cx, saved);
+    assert_eq!(opts(cx, &ws2).0, Some("opus".into()), "after a restart");
+    // a new effort restarts its Claude: same model
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.live.insert("s".into()); w.set_effort("s", "max", cx); }));
+    assert_eq!(opts(cx, &ws).0, Some("opus".into())); assert_eq!(opts(cx, &ws).1, Some("max".into()));
+    // the chip says what it starts with
+    frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).session_model("s")), Some("opus".into()));
+    // no choice of its own: the app's default, shown and started alike
+    cx.update(|cx| ws.update(cx, |w, _| { let s = w.sess_mut("s").unwrap(); s.model_pref = None; s.effort = None; }));
+    assert_eq!(opts(cx, &ws).0, Some("sonnet".into())); assert_eq!(opts(cx, &ws).1, Some("high".into()));
+    assert_eq!(cx.read(|cx| ws.read(cx).session_model("s")), Some("sonnet".into()));
+    // Default picked on purpose: Claude Code decides (no --model), not the app's default
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.live.remove("s"); w.set_model("s", "", cx); w.set_effort("s", "", cx); }));
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().model_pref.clone()), Some("default".into()));
+    assert_eq!(opts(cx, &ws).0, None); assert_eq!(opts(cx, &ws).1, None);
+}
+
+/// (0.14.1) A /model click is kept at once and said when Claude Code confirms it (running, busy); before the first
+/// message it is simply the next start's model. When Claude Code does not confirm, the choice stays and the toast says
+/// it applies from the next start. A start that comes back on another model is switched once, and the chat says so. A
+/// turn that also used another model (a subagent) does not change the session's model.
+#[gpui_kit::test]
+fn a_model_click_is_kept_confirmed_and_never_lost(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    frame(cx, h);
+    let sent = |cx: &mut TestAppContext, m: &str| cx.read(|cx| ws.read(cx).chat.test_sent.iter().filter(|l| l.contains("\"set_model\"") && l.contains(&format!("\"model\":\"{m}\""))).count());
+    let toast = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).toast.clone().map(|t| t.to_string()).unwrap_or_default());
+    // before the first message: kept, nothing to tell
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_model("s", "opus", cx)));
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().model_pref.clone()), Some("opus".into()));
+    assert_eq!(sent(cx, "opus"), 0); assert_eq!(toast(cx), "Model: Opus");
+    // running: told, and said once Claude Code confirms
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.live.insert("s".into()); w.chat.test_answers.insert("set_model".into(), json!({})); w.set_model("s", "sonnet", cx); }));
+    cx.run_until_parked();
+    assert_eq!(sent(cx, "sonnet"), 1); assert_eq!(toast(cx), "Model: Sonnet");
+    assert_eq!(cx.read(|cx| ws.read(cx).chat.model_change.get("s").cloned()), Some(crate::core::models::Change::Confirmed("sonnet".into())), "requested, then confirmed");
+    // busy, and no confirmation: still kept, and said to apply from the next start
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.test_answers.remove("set_model"); w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Working; w.set_model("s", "opus", cx); }));
+    cx.run_until_parked();
+    assert_eq!(sent(cx, "opus"), 1);
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().model_pref.clone()), Some("opus".into()));
+    assert!(toast(cx).contains("from the next start"), "{}", toast(cx));
+    assert_eq!(cx.read(|cx| ws.read(cx).chat.model_change.get("s").cloned()), Some(crate::core::models::Change::NotConfirmed("opus".into())), "not confirmed: kept for the next start");
+    assert_eq!(cx.read(|cx| ws.read(cx).start_opts("s").unwrap().model), Some("opus".into()));
+    // a new start that comes back on another model: switched once, said in the chat
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.model_fixed.remove("s"); w.chat.test_answers.insert("set_model".into(), json!({})); w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Done; }));
+    let init = crate::core::claude::Ev::Init { session_id: "cid".into(), model: Some("claude-sonnet-5-5".into()), info: Default::default() };
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.apply_ev("s", init.clone(), window, cx))).unwrap();
+    cx.run_until_parked();
+    assert_eq!(sent(cx, "opus"), 2, "told to switch to its model");
+    let notices = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.iter().filter_map(|m| match m { crate::core::claude::Msg::Notice { text } => Some(text.clone()), _ => None }).collect::<Vec<_>>());
+    let n = notices(cx);
+    assert!(n.iter().any(|t| t.starts_with("Claude Code switched to Sonnet 5.5: this session's model is Opus")), "said plainly: {n:?}");
+    assert!(n.iter().any(|t| t.starts_with("Asked Claude Code to use Opus again: it confirmed")), "and said once confirmed: {n:?}");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.apply_ev("s", init.clone(), window, cx))).unwrap();
+    cx.run_until_parked();
+    assert_eq!(sent(cx, "opus"), 2, "once per start, never a loop");
+    assert_eq!(notices(cx).len(), n.len(), "the same switch is said once");
+    // (0.14.1, Claude Code's own fallback: an Opus usage limit reached, it answers with Sonnet without a word) back on
+    // Opus, then a reply from Sonnet in the middle of the session: said plainly, once; each turn shows its model
+    let opus = crate::core::claude::Ev::Model { model: "claude-opus-5-5".into() };
+    let sonnet = crate::core::claude::Ev::Model { model: "claude-sonnet-5-5".into() };
+    for e in [opus.clone(), sonnet.clone(), sonnet.clone()] { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.apply_ev("s", e, window, cx))).unwrap(); }
+    cx.run_until_parked();
+    let n2 = notices(cx);
+    assert_eq!(n2.len(), n.len() + 1, "one more notice for the fallback: {n2:?}");
+    assert!(n2.last().unwrap().starts_with("Claude Code switched to Sonnet 5.5"));
+    assert_eq!(cx.read(|cx| ws.read(cx).session_model("s")), Some("claude-sonnet-5-5".into()), "the chip shows what really answers");
+    // its replies come from Opus; the turn also used Sonnet (a subagent): the session's model stays Opus
+    for line in [r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"hi"}]}}"#,
+        r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"model":"claude-sonnet-5-5","content":[{"type":"text","text":"sub"}]}}"#,
+        r#"{"type":"result","total_cost_usd":0.01,"duration_ms":10,"num_turns":1,"usage":{},"modelUsage":{"claude-haiku-5-5":{"contextWindow":200000},"claude-opus-5-5":{"contextWindow":1000000},"claude-sonnet-5-5":{"contextWindow":200000}}}"#] {
+        let evs = crate::core::claude::parse(line, "/tmp");
+        for e in evs { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.apply_ev("s", e, window, cx))).unwrap(); }
+    }
+    // (the manager's report: the chip showed Opus during the turn and Sonnet after it: the result's modelUsage {haiku,
+    // opus, sonnet} never says which model answered)
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.model.clone()), Some("claude-opus-5-5".into()));
+    assert_eq!(cx.read(|cx| ws.read(cx).session_model("s")), Some("claude-opus-5-5".into()), "the chip and /model's Current show Opus after the turn");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.window), Some(1_000_000), "its own model's window");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_choice("model", "s", window, cx))).unwrap(); cx.run_until_parked();
+    assert!(cx.read(|cx| ws.read(cx).choice.as_ref().map(|c| c.note.clone()).unwrap_or_default()).contains("opus-5-5"), "/model's Current: Opus");
+    cx.update(|cx| ws.update(cx, |w, _| w.choice = None));
+    clear_probes(); frame(cx, h);
+    let turn = cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.iter().rposition(|m| matches!(m, crate::core::claude::Msg::Turn { .. }))).unwrap();
+    assert!(drawn(&format!("s:{turn}:model")), "each answer shows the model that really answered");
+}
+
 #[gpui_kit::test]
 fn effort_and_model_pickers_work_by_keyboard(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, state(json!([]), json!({})));
@@ -770,6 +874,37 @@ fn settings_fit_named(cx: &mut TestAppContext, width: f32, name: &str) {
     assert!(total > 20, "settings rows are drawn ({total})");
 }
 
+
+/// (0.14.1) A tab drag reads the pointer on the desktop, never a window's event: a test that drags gives the window a
+/// fake desktop (the main window at its top left, so its points are the desktop's) and moves its pointer with each
+/// event, as a hand moves the real one.
+pub fn fake_desk(cx: &mut TestAppContext) -> std::rc::Rc<crate::ui::desk::FakeDesk> {
+    let d = std::rc::Rc::new(crate::ui::desk::FakeDesk::new(vec![crate::ui::desk::one_display()]));
+    d.set_frame(crate::ui::wins::MAIN, crate::ui::desk::drect(0., 0., 1440., 900.));
+    let d2 = d.clone();
+    cx.update(|cx| { if let Some(ws) = cx.try_global::<crate::ui::shell::WsHandle>().and_then(|h| h.0.upgrade()) { ws.update(cx, |w, _| w.wins.desk = d2); } });
+    d
+}
+/// Drag from one point of the main window to another (press, moves, let go), the desktop's pointer with it.
+pub fn drag_on_desk(cx: &mut TestAppContext, h: AnyWindowHandle, from: gpui_kit::Point<gpui_kit::Pixels>, to: gpui_kit::Point<gpui_kit::Pixels>) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    let d = fake_desk(cx);
+    let at = |p: gpui_kit::Point<gpui_kit::Pixels>| crate::ui::desk::dpt(f32::from(p.x), f32::from(p.y));
+    let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); cx.run_until_parked(); };
+    d.press(at(from));
+    ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: from, modifiers: Modifiers::default(), click_count: 1, first_mouse: false }));
+    for i in 1..=4 { let t = i as f32 / 4.; let p = point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t); d.point(at(p)); ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: p, pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() })); frame(cx, h); }
+    d.release();
+    ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: to, modifiers: Modifiers::default(), click_count: 1 }));
+    frame(cx, h);
+}
+
+/// The left end (`-1`) or right end (`1`) of a drawn element, a little inside it: where a hand lets a tab go to put it
+/// before or after another (tabs move live while dragged, so their middles move).
+fn end_of(name: &str, side: f32) -> gpui_kit::Point<gpui_kit::Pixels> {
+    let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn"));
+    point(if side < 0. { b.origin.x + px(4.) } else { b.origin.x + b.size.width - px(4.) }, b.origin.y + b.size.height / 2.)
+}
 fn center_of(name: &str) -> gpui_kit::Point<gpui_kit::Pixels> {
     let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn"));
     point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.)
@@ -783,12 +918,12 @@ fn session_tabs_reorder_by_dragging(cx: &mut TestAppContext) {
     frame(cx, h);
     let order = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).project().unwrap().sessions.iter().map(|x| x.id.clone()).collect::<Vec<_>>());
     // the third tab onto the first: it becomes first
-    let (from, to) = (center_of("stab-s3"), center_of("stab-s"));
-    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    let (from, to) = (center_of("stab-s3"), end_of("stab-s", -1.));
+    drag_on_desk(cx, h, from, to);
     assert_eq!(order(cx), ["s3", "s", "s2"]);
     // and the (now first) tab back onto the last: it becomes last
-    let (from, to) = (center_of("stab-s3"), center_of("stab-s2"));
-    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    let (from, to) = (center_of("stab-s3"), end_of("stab-s2", 1.));
+    drag_on_desk(cx, h, from, to);
     assert_eq!(order(cx), ["s", "s2", "s3"]);
     // a click is still a click
     click(cx, h, "stab-s2");
@@ -806,12 +941,12 @@ fn file_tabs_reorder_by_dragging(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, st);
     frame(cx, h);
     let names = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).project().unwrap().tabs.iter().map(|t| t.path.rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>());
-    let (from, to) = (center_of(&format!("tab:{root}/c.py")), center_of(&format!("tab:{root}/a.py")));
-    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    let (from, to) = (center_of(&format!("tab:{root}/c.py")), end_of(&format!("tab:{root}/a.py"), -1.));
+    drag_on_desk(cx, h, from, to);
     assert_eq!(names(cx), ["c.py", "a.py", "b.py"]);
     // a file tab cannot be dropped onto a session tab (or the other way round)
     let (from, to) = (center_of(&format!("tab:{root}/b.py")), center_of("stab-s"));
-    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    drag_on_desk(cx, h, from, to);
     assert_eq!(names(cx), ["c.py", "a.py", "b.py"]);
 }
 
@@ -2566,8 +2701,8 @@ fn project_and_terminal_tabs_reorder_by_dragging(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, st);
     frame(cx, h);
     let projects = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).saved.projects.iter().map(|p| p.id.clone()).collect::<Vec<_>>());
-    let (from, to) = (center_of("ptab-p3"), center_of("ptab-p"));
-    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    let (from, to) = (center_of("ptab-p3"), end_of("ptab-p", -1.));
+    drag_on_desk(cx, h, from, to);
     assert_eq!(projects(cx), ["p3", "p", "p2"], "the third project moved first");
     click(cx, h, "ptab-p2");
     assert_eq!(cx.read(|cx| ws.read(cx).saved.active_id.clone()), Some("p2".into()), "a click switches");
@@ -2578,8 +2713,8 @@ fn project_and_terminal_tabs_reorder_by_dragging(cx: &mut TestAppContext) {
     let terms = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).proj_terms().map(|t| t.title.clone()).collect::<Vec<_>>());
     assert_eq!(terms(cx), ["Terminal 1", "Terminal 2", "Terminal 3"]);
     let ids: Vec<String> = cx.read(|cx| ws.read(cx).proj_terms().map(|t| t.id.clone()).collect());
-    let (from, to) = (center_of(&format!("tt-{}", ids[0])), center_of(&format!("tt-{}", ids[2])));
-    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    let (from, to) = (center_of(&format!("tt-{}", ids[0])), end_of(&format!("tt-{}", ids[2]), 1.));
+    drag_on_desk(cx, h, from, to);
     assert_eq!(terms(cx), ["Terminal 2", "Terminal 3", "Terminal 1"], "the first terminal moved last");
 }
 
@@ -9133,11 +9268,17 @@ fn drag_out(cx: &mut TestAppContext, h: AnyWindowHandle, probe_name: &str, dx: f
     frame(cx, h);
     let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(probe_name).copied()).unwrap_or_else(|| panic!("{probe_name} not drawn"));
     let at = point(b.origin.x + px(dx), b.origin.y + b.size.height / 2.);
+    let d = fake_desk(cx);
+    let dp = |p: gpui_kit::Point<gpui_kit::Pixels>| crate::ui::desk::dpt(f32::from(p.x), f32::from(p.y));
     let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); };
+    d.press(dp(at));
     ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at, modifiers: Modifiers::default(), click_count: 1, first_mouse: false }));
+    d.point(dp(point(at.x + px(12.), at.y + px(3.))));
     ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: point(at.x + px(12.), at.y + px(3.)), pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() }));
     frame(cx, h);
+    d.point(dp(point(px(-4.), at.y)));
     ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: point(px(-4.), at.y), pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() }));
+    d.release();
     ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: point(px(-4.), at.y), modifiers: Modifiers::default(), click_count: 1 }));
     frame(cx, h);
 }
@@ -9183,7 +9324,6 @@ fn rows_and_tabs_dragged_out_of_the_window_become_a_finder_drag(cx: &mut TestApp
     std::fs::create_dir_all(format!("{root}-finder")).unwrap(); std::fs::rename(&app, format!("{root}-finder/app.ts")).unwrap();
     crate::ui::dragout::ended(true);
     let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(format!("{root}-finder"));
-    crate::ui::wins::FAKE_AT.with(|f| f.borrow_mut().clear());
 }
 
 /// Bug (0.9.1): "Download to this Mac" put files in ~/Downloads without saying so or letting you choose. Now: the
@@ -10451,8 +10591,9 @@ fn recent_projects_open_from_the_welcome_switch_project_and_the_menu(cx: &mut Te
     let s = |p: &std::path::PathBuf| p.to_string_lossy().to_string();
     let mut st = state(json!([]), json!({}));
     st["recentProjects"] = json!([{"root": s(&shop), "name": "shop", "at": 3}, {"root": s(&api), "name": "api", "at": 2}, {"root": s(&gone), "name": "gone", "at": 1}]);
-    // (0.13.0: these opens are about recent projects; where they open (This Window / New Window) is tested in uitests_wins)
-    st["settings"]["openIn"] = json!("this");
+    // (0.13.0: these opens are about recent projects; where they open (This Window / New Window) is tested in
+    // uitests_wins; 0.14.1: This Window takes the place of the project shown, which goes to Recent)
+    st["settings"]["openIn"] = json!("replace");
     let (h, ws) = open(cx, st);
     frame(cx, h);
     // the open project is known to Recent; File → Open Recent lists them by name, then Clear Menu
@@ -10485,14 +10626,14 @@ fn recent_projects_open_from_the_welcome_switch_project_and_the_menu(cx: &mut Te
     assert_eq!(cx.read(|cx| ws.read(cx).project().map(|p| p.name.clone())), Some("api".into()), "Enter opens it");
     // Remove from Recent: ✕ on the row, and right-click → Remove from Recent
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("switcher", window, cx))).unwrap();
-    assert_eq!(rows(cx), vec!["open:shop", "open:api", "recent:proj", "recent:gone", "folder"]);
-    click(cx, h, "swr-1-x");
+    assert_eq!(rows(cx), vec!["open:api", "recent:shop", "recent:proj", "recent:gone", "folder"], "api took shop's place (This Window)");
+    click(cx, h, "swr-2-x");
     assert!(!cx.read(|cx| ws.read(cx).saved.recent.iter().any(|r| r.name == "gone")), "removed by ✕");
-    mouse(cx, h, "swr-0", gpui_kit::MouseButton::Right, 1);
+    mouse(cx, h, "swr-1", gpui_kit::MouseButton::Right, 1);
     click(cx, h, "rm-remove");
     assert!(!cx.read(|cx| ws.read(cx).saved.recent.iter().any(|r| r.name == "proj")), "removed by right-click");
     // Clear Recent (the welcome screen's Clear, the menu's Clear Menu): the list and the menu are empty
-    cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; w.close_project_pub(&w.saved.active_id.clone().unwrap()); w.close_project_pub(&w.saved.active_id.clone().unwrap()); cx.notify(); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; while let Some(a) = w.saved.active_id.clone() { w.close_project_pub(&a); } cx.notify(); }));
     click(cx, h, "wr-clear");
     assert!(cx.read(|cx| ws.read(cx).saved.recent.is_empty()) && crate::ui::recentui::MENU_HERE.with(|m| m.borrow().is_empty()));
     let _ = std::fs::remove_dir_all(&base);
@@ -10507,7 +10648,7 @@ fn a_machine_stays_connected_with_no_project_and_the_globe_lists_it(cx: &mut Tes
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = crate::core::remote::testkit::home("ui-machines", "/usr/bin/false");
     let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
-    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({})); st["settings"]["openIn"] = json!("this");
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({})); st["settings"]["openIn"] = json!("replace");
     let (h, ws) = open(cx, st);
     frame(cx, h);
     let _ = crate::core::remote::take_ui();
