@@ -15,7 +15,10 @@ pub fn app_menu(cx: &mut App) {
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &ui::update::CheckUpdates, cx| ui::shell::with_ws(cx, |w, _, cx| { w.overlay = None; w.check_updates(true, cx); }));
     cx.on_action(|_: &ui::update::AboutTern, cx| ui::shell::with_ws(cx, |w, _, cx| w.flash(&format!("Tern {} · a light IDE with Claude Code built in", core::update::current()), cx)));
-    cx.on_action(|_: &ui::update::NewWindow, cx| ui::shell::with_ws(cx, |w, _, cx| match core::instance::open_new_window() { Ok(n) => w.flash(&format!("Tern {n} is opening: open a project there"), cx), Err(e) => w.flash(&format!("Could not open a new window: {e}"), cx) }));
+    // (0.13.0) New Window: an empty project window in this Tern; New Tern Instance: Tern opened a second time (its own
+    // projects and sessions, as File → New Window did before)
+    cx.on_action(|_: &ui::update::NewWindow, cx| ui::shell::with_ws(cx, |w, _, cx| { w.new_project_window(cx); }));
+    cx.on_action(|_: &ui::update::NewInstance, cx| ui::shell::with_ws(cx, |w, _, cx| match core::instance::open_new_window() { Ok(n) => w.flash(&format!("Tern {n} is opening: open a project there"), cx), Err(e) => w.flash(&format!("Could not open a new Tern instance: {e}"), cx) }));
     // (0.11.1) the Window and Help menus
     // (0.12.0) the window in use; from the main window, the windows of their own go with it
     cx.on_action(|_: &ui::update::MinimizeWindow, cx| ui::shell::with_ws(cx, |w, window, _| w.wins_minimize(window)));
@@ -75,6 +78,7 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         run("New File…", "Tern.NewFile"),
         MenuItem::action("New Window", ui::update::NewWindow),
         run("Open Folder…", "Tern.OpenFolder"),
+        MenuItem::action("New Tern Instance", ui::update::NewInstance),
         MenuItem::separator(),
         run("Save", "SaveAll"),
         MenuItem::action("Close Tab", ui::actions::RunAction { id: "CloseContent".into() }),

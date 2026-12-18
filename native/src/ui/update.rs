@@ -26,7 +26,7 @@ pub enum St {
 #[derive(Default)]
 pub struct Upd { pub st: St, pub card: bool, /** update as soon as found (asked from another Mac) */ pub auto: bool, /** the first-launch offer of the `tern` command is showing */ pub cli_card: bool }
 
-gpui_kit::actions!(tern, [CheckUpdates, AboutTern, InstallCli, ToggleAwake, NewWindow, MinimizeWindow, ZoomWindow, HelpAsk, HelpNews]);
+gpui_kit::actions!(tern, [CheckUpdates, AboutTern, InstallCli, ToggleAwake, NewWindow, NewInstance, MinimizeWindow, ZoomWindow, HelpAsk, HelpNews]);
 
 const EVERY: Duration = Duration::from_secs(4 * 3600);
 

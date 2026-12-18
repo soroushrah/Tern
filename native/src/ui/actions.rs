@@ -197,7 +197,8 @@ impl Workspace {
     }
     /// (0.9.3) Next / Previous Project (⌃⌘→ / ⌃⌘←): the project tabs at the top, in their order, round.
     fn cycle_project(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let ids: Vec<String> = self.saved.projects.iter().map(|p| p.id.clone()).collect();
+        // (0.13.0) the projects of this window
+        let ids: Vec<String> = self.win_projects();
         if ids.len() < 2 { return }
         let n = ids.len() as isize; let i = self.saved.active_id.as_ref().and_then(|a| ids.iter().position(|x| x == a)).unwrap_or(0) as isize;
         let j = ids[(((i + if next { 1 } else { -1 }) % n + n) % n) as usize].clone();

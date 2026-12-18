@@ -237,7 +237,11 @@ pub struct WinPlace { #[serde(default)] pub display: String, pub x: f32, pub y: 
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub full: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub max: bool }
 /// (0.12.0) A window of its own as saved: its tabs (in order), the one shown, its place.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct SavedWin { pub pieces: Vec<Piece>, #[serde(default)] pub active: usize, #[serde(default, skip_serializing_if = "Option::is_none")] pub place: Option<WinPlace> }
+pub struct SavedWin { pub pieces: Vec<Piece>, #[serde(default)] pub active: usize, #[serde(default, skip_serializing_if = "Option::is_none")] pub place: Option<WinPlace>,
+    /// (0.13.0) a project window (its pieces are its projects)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub full: bool,
+    /// (0.13.0) a window of its own torn out of a project window: a project of that window (it belongs to it again)
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub owner: String }
 /// (0.12.0) The main window's saved place, read before the window opens (without reading the whole state).
 pub fn main_window_place() -> Option<WinPlace> {
     #[derive(Deserialize)] struct Peek { #[serde(rename = "mainWindow", default)] main_window: Option<WinPlace> }

@@ -607,12 +607,15 @@ impl Workspace {
 
     fn title_bar(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let active = self.saved.active_id.clone();
-        let order: Vec<String> = self.saved.projects.iter().map(|p| p.id.clone()).collect(); let tt = *t;
-        let tabs = self.saved.projects.iter().map(|p| {
+        // (0.13.0) this window's projects: a project in a project window shows there only
+        let gw = self.wins.cur_id();
+        let mine = self.win_projects();
+        let order: Vec<String> = mine.clone(); let tt = *t;
+        let tabs = mine.iter().filter_map(|id| self.saved.projects.iter().find(|p| &p.id == id)).map(|p| {
             let on = Some(&p.id) == active.as_ref(); let id = p.id.clone(); let close = p.id.clone();
             let (drag_id, drop_id, over_id, order) = (p.id.clone(), p.id.clone(), p.id.clone(), order.clone());
             let ren = self.proj_rename.as_ref().filter(|(r, _)| *r == p.id).map(|(_, i)| i.clone()); let menu = p.id.clone();
-            div().id(SharedString::from(format!("ptab-{}", p.id))).relative().child(probe(format!("ptab-{}", p.id))).h(px(32.)).px(px(12.)).rounded(px(10.)).flex().items_center().gap(px(8.))
+            div().id(SharedString::from(format!("ptab-{}", p.id))).relative().child(probe(format!("ptab-{}", p.id))).child(crate::ui::wins::geo(gw, crate::ui::wins::main_key("project", &p.id))).h(px(32.)).px(px(12.)).rounded(px(10.)).flex().items_center().gap(px(8.))
                 .text_size(px(14.)).font_weight(FontWeight::MEDIUM).border_1()
                 .when(on, |d| d.bg(t.island2).border_color(t.bd2).text_color(t.tx)).when(!on, |d| d.border_color(gpui_kit::transparent_black()).text_color(t.mu).hover(|s| s.bg(t.hover)))
                 .child(div().size(px(8.)).rounded(px(4.)).bg(hex(&p.color)))
@@ -628,10 +631,13 @@ impl Workspace {
                 // renamed: the folder it stands for on hover
                 // (0.10.0) where it is, in short: "~/Projects/shop", or "Office server: /home/me/api" (a remote tab said nothing)
                 .when(ren.is_none(), |d| { let words = self.root_words(&p.root); d.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(words.clone()).build(window, cx)) })
+                .when(on && ren.is_none(), |d| { let m2 = p.id.clone(); d.child(div().id(SharedString::from(format!("pmenu-{}", p.id))).relative().child(probe(format!("pmenu-{}", p.id))).opacity(0.6).rounded(px(5.)).px(px(2.)).hover(|s| s.opacity(1.).bg(t.bd2)).text_color(t.mu).child("⋯")
+                    .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = None; w.proj_menu = Some((m2.clone(), e.position())); cx.notify(); }))) })
                 .when(on, |d| d.child(div().id(SharedString::from(format!("pclose-{close}"))).opacity(0.5).rounded(px(5.)).hover(|s| s.opacity(1.).bg(t.bd2))
                     .child(icon("x", 12., t.mu)).on_click(cx.listener(move |w, _, _, cx| { w.close_project(&close); cx.notify(); }))))
                 // drag a project onto another to put it there, like session tabs
-                .on_drag(crate::ui::chat::TabDrag { kind: "project", id: drag_id, title: p.name.clone() }, move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }))
+                // (0.13.0) out of the bar it becomes a project window of its own; onto another window's project tabs it joins them
+                .on_drag(crate::ui::chat::TabDrag { kind: "project", id: drag_id, title: p.name.clone() }, |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
                 .drag_over::<crate::ui::chat::TabDrag>(move |st, d: &crate::ui::chat::TabDrag, _, _| { let (f, t2) = (order.iter().position(|x| *x == d.id), order.iter().position(|x| *x == over_id)); match (d.kind, f, t2) { ("project", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st } })
                 .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "project" { w.move_project(&d.id, &drop_id, cx); } }))
                 // a double-click renames the tab in place; a right-click: Rename…, Use the folder's name, Close
@@ -641,7 +647,7 @@ impl Workspace {
         div().h(px(48.)).flex_none().flex().items_center().gap(px(14.)).pl(px(86.)).pr(px(14.))
             // Tern open a second time: say which window this is (each has its own projects)
             .when(!crate::core::instance::is_main(), |d| d.child(div().px(px(8.)).h(px(22.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.mu).child(format!("Window {}", crate::core::instance::n()))))
-            .child(div().flex().gap(px(4.)).items_center().children(tabs)
+            .child(div().relative().flex().gap(px(4.)).items_center().child(crate::ui::wins::geo(gw, "bar:project".into())).children(tabs)
                 .child(iconbtn(t).id("open-folder").hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| w.pick_folder(cx))))
                 // the globe: your Macs (menu), or Connect to a Mac
                 .child(div().relative().child(iconbtn(t).id("connect-mac").relative().child(probe("connect-mac")).hover(|s| s.bg(t.hover)).child(icon("globe", 15., t.mu)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Machines: open a folder on another machine").build(window, cx)).on_click(cx.listener(|w, e: &gpui_kit::ClickEvent, window, cx| { if w.saved.settings.remote_macs.is_empty() { w.open_remote(window, cx); } else { w.remote.menu = !w.remote.menu; if w.remote.menu { w.remote_read_loads(cx); } w.remote.menu_at = Some(e.position()); cx.notify(); } })))))
@@ -887,7 +893,8 @@ impl Workspace {
         if let Some(r) = self.saved.projects.iter().find(|p| p.id == id).map(|p| p.root.clone()) { if !crate::core::remote::is_remote(&r) && !self.saved.projects.iter().any(|p| p.id != id && p.root == r) { crate::core::findex::forget(&r); } }
         self.saved.projects.retain(|p| p.id != id);
         if let Some(m) = mac { if !self.saved.projects.iter().any(|p| p.root.starts_with(&crate::core::remote::join(&m, ""))) { crate::core::remote::drop_link(&m); } }
-        self.saved.active_id = self.saved.projects.last().map(|p| p.id.clone());
+        // (0.13.0) the window's next project (a project window's own; the main window's), when it was the one shown
+        if self.saved.active_id.as_deref() == Some(id) || self.saved.active_id.as_ref().is_some_and(|a| !self.saved.projects.iter().any(|p| &p.id == a)) { self.saved.active_id = self.win_projects().last().cloned(); }
         self.refresh_project(); self.persist();
     }
     /// Settings → Shortcuts: give an action these keys (Some), none (Some(None) via clear), or its default (reset).
@@ -922,6 +929,9 @@ impl Workspace {
     }
     /// A project tab dropped onto another: it takes that place.
     pub fn move_project(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        // (0.13.0) in a project window: its own order
+        let gw = self.wins.cur_id();
+        if gw != crate::ui::wins::MAIN { if let Some(w) = self.wins.get_mut(gw) { let (Some(i), Some(j)) = (w.pieces.iter().position(|x| x.id == from), w.pieces.iter().position(|x| x.id == to)) else { return }; let p = w.pieces.remove(i); w.pieces.insert(j, p); w.active = j; } self.wins_changed(cx); cx.notify(); return }
         let ps = &mut self.saved.projects;
         let (Some(i), Some(j)) = (ps.iter().position(|x| x.id == from), ps.iter().position(|x| x.id == to)) else { return };
         if i == j { return }
@@ -987,7 +997,14 @@ gpui_kit::actions!(tern, [Save]);
 pub fn bind_keys(cx: &mut App) { cx.bind_keys([gpui_kit::KeyBinding::new("cmd-s", Save, None)]); }
 
 impl Render for Workspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement { self.full_root(crate::ui::wins::MAIN, window, cx) }
+}
+
+impl Workspace {
+    /// A whole Tern window: the main window, or (0.13.0) a project window (its context is in while it draws): its
+    /// project tabs, rail, panels, Claude and status line.
+    pub fn full_root(&mut self, win: u64, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let main = win == crate::ui::wins::MAIN;
         // edits a language server asked for (a quick fix's command)
         self.lang_apply_pending(window, cx);
         // (0.9.1) recently used tabs, the split's groups, the bookmarks' marks (ui/editx.rs)
@@ -996,9 +1013,9 @@ impl Render for Workspace {
         self.pkg_tick(cx);
         self.debug_tick(cx);
         // (0.12.0) the main window's own context; what lives in a window of its own is not shown here (ui/wins.rs)
-        self.wins_main_frame(window, cx);
+        if main { self.wins_main_frame(window, cx); } else { self.wins_full_frame(win, cx); }
         // native web pages: only the one to show now is visible (never over a popup or another view)
-        self.web_sync();
+        if main { self.web_sync(); } else { self.web_sync_win(); }
         crate::ui::kit::set_view_width(window.viewport_size().width);
         // restore the open file of the active project (tabs are opened lazily, like today's Tern)
         if let Some(path) = self.project().and_then(|p| p.active.clone()) {
@@ -1020,7 +1037,7 @@ impl Render for Workspace {
             // files of another Mac: asked for again (shown when they come, unless edited here)
             for p in self.editors.docs.keys().filter(|p| crate::core::remote::is_remote(p)).cloned().collect::<Vec<_>>() { if !self.editors.is_dirty(&p, cx) { crate::core::remote::read_async(&p); } } }
         crate::ui::chat::rows::DARK.with(|d| d.set(!self.light())); crate::ui::chat::rows::md_new_frame();
-        if self.saved.layout.claude_open != self.show_claude { self.saved.layout.claude_open = self.show_claude; self.persist(); }
+        if main && self.saved.layout.claude_open != self.show_claude { self.saved.layout.claude_open = self.show_claude; self.persist(); }
         if self.retheme { self.retheme = false; crate::ui::kit::set_zoom(self.saved.settings.ui_zoom); crate::ui::ctheme::apply(&self.theme(), cx); for u in self.panes_ui.values_mut() { u.ui_ver += 1; } }
         if let Some(f) = self.focus_later.take() { f.update(cx, |s, cx| s.focus(window, cx)); }
         let t = self.theme();
@@ -1066,10 +1083,12 @@ impl Render for Workspace {
             }
         };
         // (0.12.0) the popups, cards and menus are drawn in the window in use (this one, or a window of its own)
-        let layers = if self.wins.layer == crate::ui::wins::MAIN || self.wins.get(self.wins.layer).is_none() { self.layers(&t, window, cx) } else { vec![] };
+        let layers = if self.wins.layer == win || (main && self.wins.get(self.wins.layer).is_none()) { self.layers(&t, window, cx) } else { vec![] };
+        // (0.13.0) the window's title (Window menu, ⌘`, Mission Control): its project's name
+        self.win_title(win, window);
         let root = div().size_full().relative().flex().flex_col().bg(t.bg).text_color(t.tx).font_family(SANS).text_size(px(14.))
             // (0.12.0) every event of the window: the window in use, and tab drags across windows (ui/wins.rs)
-            .child(self.win_events(crate::ui::wins::MAIN, cx))
+            .child(self.win_events(win, cx))
             .child(self.title_bar(&t, cx))
             .children(self.remote_banner(&t, cx))
             .child(body)
@@ -1077,9 +1096,6 @@ impl Render for Workspace {
             .children(layers);
         self.root_behavior(root, cx)
     }
-}
-
-impl Workspace {
     /// (0.12.0) What every Tern window does with keys, actions and the mouse (the main window and windows of their own
     /// alike): each action acts in the window it came from (ui/wins.rs `act_in`).
     pub fn root_behavior(&self, d: gpui_kit::Div, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -1171,6 +1187,10 @@ impl Workspace {
                 .child(item("pm-rename", "Rename…").on_click(cx.listener(move |w, _, window, cx| w.start_proj_rename(&p1, window, cx))))
                 .when(renamed, |d| d.child(item("pm-folder-name", "Use the folder's name").on_click(cx.listener(move |w, _, _, cx| { w.proj_menu = None; w.set_proj_name(&p2, ""); cx.notify(); }))))
                 .child({ let p4 = pid.clone(); item("pm-settings", "Project Settings…").on_click(cx.listener(move |w, _, _, cx| w.open_proj_dlg(&p4, cx))) })
+                // (0.13.0) a project in a window of its own: a whole window with its own project tabs, in this Tern
+                .child(div().h(px(1.)).my(px(4.)).bg(t.bd))
+                .when(self.win_projects().len() > 1, |d| { let p5 = pid.clone(); d.child(item("pm-new-window", "Move to New Window").on_click(cx.listener(move |w, _, _, cx| { w.proj_menu = None; let pc = crate::core::store::Piece { kind: "project".into(), id: p5.clone(), pid: p5.clone() }; w.move_to_new_window(pc, None, cx); cx.notify(); }))) })
+                .when(self.wins.holder("project", &pid).is_some(), |d| { let p6 = pid.clone(); d.child(item("pm-main-window", "Move to Main Window").on_click(cx.listener(move |w, _, _, cx| { w.proj_menu = None; let pc = crate::core::store::Piece { kind: "project".into(), id: p6.clone(), pid: p6.clone() }; w.move_to_window(pc, crate::ui::wins::MAIN, None, cx); w.win_front(crate::ui::wins::MAIN, cx); cx.notify(); }))) })
                 .child(div().h(px(1.)).my(px(4.)).bg(t.bd))
                 .child(item("pm-close", "Close project").on_click(cx.listener(move |w, _, _, cx| { w.proj_menu = None; w.close_project(&p3); cx.notify(); })))
         });
