@@ -1539,14 +1539,13 @@ impl Workspace {
                 for sid in &closed { if remote::call(&r2, "sess_forget", serde_json::json!({ "sid": sid })).is_ok() { forgot.push(sid.clone()); } }
                 // the project's team, when the machine runs it (0.6.5)
                 let team: Option<crate::core::remote::serverteam::TeamState> = remote::link(&mid).ok().filter(|l| l.has("server_team")).and_then(|_| remote::call(&r2, "team_state", serde_json::json!({ "root": r2 })).ok()).and_then(|v| serde_json::from_value(v).ok());
-                let autos: Option<crate::core::remote::serverauto::AutoState> = remote::link(&mid).ok().filter(|l| l.has("server_auto")).and_then(|_| remote::call(&r2, "auto_state", serde_json::json!({ "root": r2 })).ok()).and_then(|v| serde_json::from_value(v).ok());
                 // terminal tabs the machine opened itself (Claude's tern_run while no window showed the session)
                 let tabs: Vec<serde_json::Value> = remote::call(&r2, "srv_tabs", serde_json::json!({ "root": r2 })).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-                Ok::<_, String>((list, msgs, forgot, tabs, team, autos))
+                Ok::<_, String>((list, msgs, forgot, tabs, team))
             }).await;
             let _ = w.update(cx, |w, cx| {
                 w.remote.syncing.remove(&root);
-                if let Ok((list, msgs, forgot, tabs, team, autos)) = got { for f in forgot { w.chat.remote_closed.remove(&f); } w.apply_remote_sessions(&root, list, msgs, cx); w.apply_server_tabs(&root, tabs, cx); if let Some(t) = team { w.apply_server_team(&root, t, cx); } if let Some(a) = autos { w.apply_server_autos(&root, a, cx); } }
+                if let Ok((list, msgs, forgot, tabs, team)) = got { for f in forgot { w.chat.remote_closed.remove(&f); } w.apply_remote_sessions(&root, list, msgs, cx); w.apply_server_tabs(&root, tabs, cx); if let Some(t) = team { w.apply_server_team(&root, t, cx); } }
             });
         }).detach();
     }
@@ -1561,12 +1560,9 @@ impl Workspace {
         // items this window made (an automation's run, a review) stay: the machine's list is the team's part
         let mine: Vec<crate::core::team::InboxItem> = p.inbox.iter().filter(|i| i.kind != "task" && !t.inbox.iter().any(|x| x.id == i.id)).cloned().collect();
         let mut inbox = t.inbox.clone(); inbox.extend(mine); inbox.sort_by(|a, b| b.created.cmp(&a.created));
-        // tasks an automation of this window waits on that finished there: the run goes on with the report
-        let runs: Vec<(String, String, bool)> = t.tasks.iter().filter(|x| x.run.is_some() && ["done", "failed", "stopped", "cancelled"].contains(&x.status.as_str()) && p.team.iter().any(|o| o.id == x.id && o.status != x.status)).map(|x| (x.run.clone().unwrap(), x.report.clone().unwrap_or_default(), x.status != "done")).collect();
         let changed = p.team != t.tasks || p.inbox != inbox || p.checks != t.checks || p.checks_fix != t.checks_fix || p.checks_limit != t.checks_limit;
         p.team = t.tasks.clone(); p.inbox = inbox; p.checks = t.checks.clone(); p.checks_fix = t.checks_fix; p.checks_limit = t.checks_limit;
         let pname = p.name.clone();
-        for (run, report, failed) in runs { self.auto_report(&run, &report, failed, cx); }
         if let Some(n) = t.notices.first() {
             if seen.is_some() && seen.as_deref() != Some(n.id.as_str()) {
                 let fresh: Vec<_> = t.notices.iter().take_while(|x| Some(x.id.as_str()) != seen.as_deref()).take(5).cloned().collect();
@@ -1672,8 +1668,9 @@ pub fn send_my_key_keep(list: Vec<(String, Option<(String, String)>, bool)>) {
     if list.is_empty() { return }
     std::thread::spawn(move || { for (id, key, keep) in list {
         let Ok(l) = remote::link(&id) else { continue };
-        // this Mac's time zone: automations Claude makes there for this person keep their hours (0.6.6)
-        if l.has("server_auto") { let _ = remote::call(&remote::join(&id, "/"), "my_zone", serde_json::json!({ "tz": crate::core::remote::serverauto::here_zone() })); }
+        // this device's time zone: automations made there for this person keep their hours (0.6.6; 0.13.0 the
+        // machine's automations)
+        if l.has("server_auto") || l.has("agents2") { let _ = remote::call(&remote::join(&id, "/"), "my_zone", serde_json::json!({ "tz": crate::core::remote::serverauto::here_zone() })); }
         if !l.has("server_team") { continue }
         let (label, k) = key.unwrap_or_default();
         let root = remote::join(&id, "/");

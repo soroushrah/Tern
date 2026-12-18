@@ -79,16 +79,10 @@ pub fn notice_quiet(inner: &Inner, root: &str, title: &str, text: &str) {
     let n = Notice { id: format!("n{}", crate::core::store::uid()), title: title.into(), text: text.chars().take(300).collect(), at: team::now(), sid: String::new() };
     edit(inner, root, |st| st.notices.insert(0, n));
 }
-/// An automation's task to a session (from the machine itself), carrying its run.
-pub fn send_run(inner: &Arc<Inner>, root: &str, to: &str, title: &str, brief: &str, rid: &str) -> Result<TeamTask, String> {
-    if !host::reg_load(host::dir_of(inner)).iter().any(|e| e.sid == to) { return Err("No such session in this project".into()) }
-    let rid = rid.to_string();
-    send_ex_checked(inner, root, "", to, title, brief, move |x| x.run = Some(rid))
-}
 /// A task an automation waits on ended: its run goes on (or fails).
 fn tell_run(inner: &Arc<Inner>, root: &str, t: &TeamTask, report: &str, failed: bool) {
-    // a run of Agents → Runs (0.8.1) moves on by itself (its beat looks at the task); an automation's run hears it
-    if let Some(rid) = t.run.clone().filter(|r| !r.starts_with("r2-")) { let (i, r, rep, f) = (inner.clone(), root.to_string(), report.to_string(), failed); std::thread::spawn(move || super::serverauto::report(&i, &r, &rid, &rep, f)); }
+    // a run of Agents → Runs (0.8.1) moves on by itself (its beat looks at the task)
+    let _ = (root, report, failed);
     if t.run.as_deref().is_some_and(|r| r.starts_with("r2-")) { let i = inner.clone(); std::thread::spawn(move || super::serverruns::step(&i)); }
 }
 /// A question waits in a session and no device shows it: whoever opens the project next hears it.
@@ -250,8 +244,8 @@ fn git_changed(task: &str, dir: &str) -> Vec<String> {
 /// A session's turn ended here: its working task is done (its answer is the report), its work is checked, the report
 /// goes to whoever asked, and its next task starts.
 pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool) {
-    // automations started "when a session finishes"
-    if !failed && !stopped { let (i, s2) = (inner.clone(), sid.to_string()); std::thread::spawn(move || super::serverauto::session_done(&i, &s2)); }
+    // (0.13.0) automations started "when a session finishes" (never by a session of their own runs)
+    if !failed && !stopped { let (i, s2) = (inner.clone(), sid.to_string()); std::thread::spawn(move || super::serverauto2::session_done(&i, &s2)); }
     let Some(root) = root_of(inner, sid).or_else(|| roots(inner).into_iter().find(|r| load(inner, r).tasks.iter().any(|t| t.to == sid && t.status == "working"))) else { return };
     let st = load(inner, &root);
     let Some(t) = st.tasks.iter().find(|t| t.to == sid && t.status == "working").cloned() else {

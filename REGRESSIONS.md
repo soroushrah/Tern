@@ -728,3 +728,41 @@ When a new bug is reported and fixed, add it here in the same change.
     only the active project's), and a terminal on it opens with the active project's terminals or below the welcome
     screen. Tests: `a_machine_stays_connected_with_no_project_and_the_globe_lists_it`,
     `a_remote_projects_docker_is_the_other_macs`.
+
+## Automations by words and connectors as MCP servers (0.13.0)
+
+200. **An old state file always opens** (0.13.0): the window's own automations ("automations", "automationsPaused")
+    are gone; a state that has them opens with everything else kept, is never set aside as unreadable, and writes
+    nothing of them back. Test: `a_state_with_old_automations_still_opens`.
+201. **One kind of automation, said in words** (owner, 0.13.0: "no form, like n8n"): New automation is one page (the
+    words, Set it up, Ideas with Suggest more, Examples), never a form or "Step by step"; Claude builds it with
+    `tern_automate`, saves it Off and says in a few lines what it does and costs; only the person turns it On and
+    approves its programs (Claude's tool refuses on / off / approve). Tests: `ideas_are_kept_and_new_automation_is_one_page`,
+    `a_machines_automations_and_what_waits_are_shown`, `claude_sets_up_agents_from_the_chat`.
+202. **One AUTOMATIONS list**: every machine's automations in one list, grouped under the machine's name only when they
+    live on more than one place; Pause all on its header pauses every machine the person owns. Tests:
+    `the_automations_list_groups_by_machine_only_when_there_are_two`, `pause_all_also_pauses_the_machines_automations`.
+203. **"When a session finishes" never loops**: a session of the project finishing a turn starts the automation (also a
+    session of this device's window: the window tells its engine), never a session an automation's own run started or
+    keeps ready, never another project's. Test: `a_session_finishing_starts_its_automation_never_its_own_runs`.
+204. **A time is the person's time**: "at 09:00" runs in the maker's own time zone (or its `tz`), a time skipped or
+    repeated by daylight saving runs once, a time already past when it is made waits for the next day, and a time that
+    is not one of the day never runs and never panics; made or turned on after its time it waits for the next day. Tests: `a_schedule_runs_at_the_users_time_in_their_zone`, `a_daily_time_made_after_its_time_waits_for_the_next_day`.
+205. **A connector is a plain MCP server, and no connector is ever dropped**: saved ones of the older kinds are converted
+    when the machine reads them (an MCP server under them becomes one and waits for an Approve again), the rest stay
+    listed with their name as "Needs setting up again", are never tried or given to a run, and their automations say
+    why. Test: `old_connectors_become_mcp_servers_or_say_so`.
+206. **A pasted server is read whatever app it was written for, and its token never stays in it**: a URL, a command,
+    `mcpServers` / `servers` / `context_servers` JSON, a `claude mcp add` / `codex mcp add` line or Codex TOML; a token
+    in env, headers or arguments becomes a variable and the entry says `{{NAME}}`; what cannot be read is said and the
+    pasted text comes back. Tests: `every_apps_way_of_writing_a_server_is_read`,
+    `tokens_typed_into_an_entry_become_variables`, `a_pasted_server_is_added_its_token_kept_aside_and_tried`.
+207. **Try it starts the server as a run would, and never hangs**: its variables filled in, a plain environment, every
+    page of tools, each marked reads or changes; a server that never answers is given up after its time with its last
+    lines. Tests: `try_it_lists_a_servers_tools`, `mcp_connectors_and_automations_work_over_the_link`.
+208. **What a run may change is send, ask or never, and ask is never a silent yes**: ask becomes Claude Code's own ask
+    rule (the run waits under Needs you); in Everything mode, where nobody is asked, it is refused instead. Test:
+    `what_runs_may_change_is_send_ask_or_never`.
+209. **"Tell me while I am away" keeps working and keeps its secret off command lines**: a webhook address with
+    `{{NAME}}` headers sent with Tern's own HTTPS; a token typed in is refused; one that chose an old web connector is
+    read from it. Tests: `review_v2_a_web_connectors_secret_is_on_no_command_line`, `old_connectors_become_mcp_servers_or_say_so`.

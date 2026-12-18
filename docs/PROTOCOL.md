@@ -45,8 +45,11 @@ up when the other is newer. Fields are added, never renamed; a reader ignores fi
 Words never change meaning. Current words: `tolerant`, `caps`, `fs_changes`, `write_base`, `host_exe`,
 `auto_answers` (the destination answers Claude's database and Docker questions set to Auto), `text_files`
 (text_get / text_put / json_patch), `server_team` (the destination runs teams, tasks, the Inbox and checks),
-`server_auto` (it runs automations), `typed_start` (it builds Claude's arguments from a Start's `opts`),
-`conversations` (it serves a session's conversation), `machine_load` (it says its load and disk).
+`typed_start` (it builds Claude's arguments from a Start's `opts`), `conversations` (it serves a session's
+conversation), `machine_load` (it says its load and disk), `agents2` (runs and automations: the machine's queue, its
+automations and connectors), `auto2_set_on` (On / Off alone), `mcp_connectors` (0.13.0: connectors are plain MCP
+servers, added from a pasted entry; "Tell me while I am away" is a webhook; an automation can start when a session
+finishes). `server_auto` (the older automations of steps) is no longer said since 0.13.0; its calls are gone.
 
 ## Letting a device in
 
@@ -113,8 +116,18 @@ Paths are the destination's own (absolute). `text_hash(t)` = `"s1:" + hex(SHA-25
 - **Work with no window:** `srv_tabs`, `srv_tab_close`. Not calls (answered by the destination itself, for Claude):
   Claude's own tools tern_run, tern_terminal, tern_tasks, tern_files, tern_help and tern_sessions.
 - **Teams (`server_team`):** `team_state`, `team_send`, `team_new_session` (`worktree`), `team_cancel`, `inbox_act`.
-- **Automations (`server_auto`):** `auto_state`, `auto_save`, `auto_act` (delete, on, off, run, test, check, run_from,
-  answer, stop, pause).
+- **Runs (`agents2`):** `agents_list`, `agents_task`, `agents_act` (done, discard, go_on, stop), `agents_limits`,
+  `agents_trail`, `agents_usage`, `agents_notify` (get, or `set` {url, headers, to, quiet, what}: how a person is told
+  while away, a webhook since 0.13.0).
+- **Automations and connectors (`agents2`):** `auto2_list` (automations, connectors, outbox, paused, hook port; 0.13.0
+  also each connector's `secrets` [[name, set]], each automation's `spent` today and the person's `notify`),
+  `auto2_save` {automation, person}, `auto2_set_on` {id, on}, `auto2_run` {id, card}, `auto2_delete`, `auto2_secret`,
+  `auto2_folder` (list, read, write, approve), `auto2_pause` {on}, `auto2_session_done` {root, sid, title, answer,
+  files} (0.13.0, the owner's device: a session of its window finished a turn), `outbox_act` {id, op}. Connectors:
+  `conn_save` {connector: {name, mcp: {command, args, env} | {type, url, headers}, reads, writes}}, `conn_add` {text,
+  name} (0.13.0: what a person pasted — a URL, a command, any app's JSON, a `claude mcp add` line, Codex TOML),
+  `conn_try` {id} (0.13.0: its tools, `[{name, description, reads}]`), `conn_delete` {id} (0.13.0), `conn_approve` {id,
+  sig}, `conn_secret_set` {id, name, value}. Variables: `vars_list`, `vars_set`, `vars_describe`, `vars_remove`.
 - **Worktrees:** `wt` (create, merge, remove, pr).
 - **Showing a session:** `conversation` {sid}: its messages, as `core/claude.rs` `Msg` serializes them: objects with
   `kind` = user, text, thinking, tool, error, notice, perm, ask, plan, turn or checkpoint and that kind's fields. A

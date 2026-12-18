@@ -1,6 +1,6 @@
-//! Agents v2 in the window (0.8.2): a machine's connectors and automations (cards from anywhere become runs; results go
-//! back), set up by hand in a short form or by asking Claude; what waits for a person (a message to send, a card from
-//! someone not on the list) under Needs you. Everything lives on the machine: this only shows it and asks it.
+//! Agents in the window (0.8.2; 0.13.0): a machine's automations (said in words, built by Claude, run there with no
+//! device connected) and its connectors (plain MCP servers); what waits for a person (an Approve, a card from someone
+//! not on the list) under Needs you. Everything lives on the machine: this only shows it and asks it.
 use crate::core::remote::serverauto2::{Auto2, Connector, Out};
 use crate::theme::Theme;
 use crate::ui::kit::*;
@@ -8,7 +8,7 @@ use crate::ui::shell::Workspace;
 use gpui_component::input::{Input, InputState};
 use gpui_component::Sizable;
 use gpui_kit::prelude::*;
-use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, SharedString, Window};
+use gpui_kit::{div, AnyElement, Context, FontWeight, SharedString, Window};
 use crate::ui::kit::px;
 use serde_json::json;
 
@@ -16,40 +16,39 @@ use serde_json::json;
 #[derive(Clone, Default)]
 pub struct Machine2 { pub automations: Vec<Auto2>, pub connectors: Vec<Connector>, pub outbox: Vec<Out>, pub paused: bool, pub hook_port: u16,
     /// this device is a member there, not its owner (the owner's switches are not shown)
-    pub member: bool }
+    pub member: bool,
+    /// (0.13.0) each connector's variables, set or not (never a value); each automation's spend today; how this
+    /// person is told while away
+    pub secrets: std::collections::HashMap<String, Vec<(String, bool)>>,
+    pub spent: std::collections::HashMap<String, f64>,
+    pub notify: serde_json::Value }
 
-/// The form (a new automation or connector) being filled in.
-#[derive(Default)]
-pub struct Form2 {
-    pub machine: String,
-    /// "auto" or "conn"
-    pub what: String,
-    pub name: Option<Entity<InputState>>,
-    pub text: Option<Entity<InputState>>,
-    pub extra: Option<Entity<InputState>>,
-    pub rule: Option<Entity<InputState>>,
-    pub people: Option<Entity<InputState>>,
-    pub set_status: Option<Entity<InputState>>,
-    pub when: String,
-    pub conn: String,
-    pub project: String,
-    pub reply: String,
-    pub publish: bool,
-    pub conn_kind: String,
-    /// (0.8.3) what Claude looks for (Let Claude look), an MCP connector's read and write tools, the MCP connectors
-    /// its runs get, what a permission does ("ask" or "deny")
-    pub look: Option<Entity<InputState>>,
-    pub reads: Option<Entity<InputState>>,
-    pub writes: Option<Entity<InputState>>,
-    pub mcp: Vec<String>,
-    pub on_ask: String,
-    /// (0.8.4) "change" or "answer" (Answer a message), and the rooms whose answers go by themselves
-    pub template: String,
-    pub rooms: Option<Entity<InputState>>,
-    /// (0.11.0) a check's or a monitor's program (in its folder), what Claude may do (Claude Code's modes), and its path
-    pub cmd: Option<Entity<InputState>>,
-    pub mode: String,
-    pub plan: bool, pub review: bool, pub worktree: bool, pub tern_tools: bool, pub keep_ready: bool,
+/// An interval in words: "10 s", "5 min", "2 h".
+fn every_words(a: &Auto2) -> String {
+    let ms = a.every_ms(); let s = ms / 1000;
+    if s < 60 { format!("{s} s") } else if s % 3600 == 0 { format!("{} h", s / 3600) } else { format!("{} min", s / 60) }
+}
+/// (0.13.0) When an automation starts, in plain words.
+pub fn when_words(a: &Auto2, conns: &[Connector]) -> String {
+    let conn = conns.iter().find(|c| c.id == a.when.connector).map(|c| c.name.clone()).unwrap_or_else(|| "its MCP server".into());
+    match a.when.kind.as_str() {
+        "time" if a.when.at.is_empty() => format!("Every {}", every_words(a)),
+        "time" => { let days = if a.when.days.is_empty() { "Every day".to_string() } else { a.when.days.iter().map(|d| { let d = d.to_lowercase(); let d: String = d.chars().take(3).collect(); let mut c = d.chars(); c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default() }).collect::<Vec<_>>().join(", ") }; format!("{days} at {}{}", a.when.at, if a.when.tz.is_empty() { String::new() } else { format!(" ({})", a.when.tz) }) }
+        "check" => format!("Every {}, its program looks", every_words(a)),
+        "monitor" => "When its program sees something".into(),
+        "web" => "When its web address is called".into(),
+        "look" => format!("Every {}, Claude looks with {conn}", every_words(a)),
+        "session" => if a.when.session.is_empty() { "When a session of the project finishes".into() } else { format!("When the session {} finishes", a.when.session) },
+        "connector" => "Needs setting up again (ask Claude to change it)".into(),
+        _ => "When you run it".into(),
+    }
+}
+/// What its runs may change through its MCP servers, in words.
+fn changes_words(a: &Auto2) -> &'static str { match crate::core::remote::serverauto2::changes_rule(a) { "send" => "changes allowed", "ask" => "changes ask you first", _ => "reading only" } }
+/// A connector's entry in one line: its command and arguments, or its address.
+pub fn entry_words(c: &Connector) -> String {
+    if !c.needs_setup.is_empty() { return if c.url.is_empty() { format!("{} {}", c.program, c.args.join(" ")) } else { c.url.clone() } }
+    match c.mcp["url"].as_str() { Some(u) => u.to_string(), None => format!("{} {}", c.mcp["command"].as_str().unwrap_or(""), c.mcp["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default()).trim().to_string() }
 }
 
 impl Workspace {
@@ -61,7 +60,8 @@ impl Workspace {
                 let i2 = id.clone();
                 let r = cx.background_executor().spawn(async move { crate::core::remote::call(&crate::core::remote::join(&i2, "/"), "auto2_list", json!({})) }).await;
                 if let Ok(v) = r {
-                    let m = Machine2 { automations: serde_json::from_value(v["automations"].clone()).unwrap_or_default(), connectors: serde_json::from_value(v["connectors"].clone()).unwrap_or_default(), outbox: serde_json::from_value(v["outbox"].clone()).unwrap_or_default(), paused: v["paused"] == true, hook_port: v["hook_port"].as_u64().unwrap_or(47491) as u16, member: v["owner"] == false };
+                    let m = Machine2 { automations: serde_json::from_value(v["automations"].clone()).unwrap_or_default(), connectors: serde_json::from_value(v["connectors"].clone()).unwrap_or_default(), outbox: serde_json::from_value(v["outbox"].clone()).unwrap_or_default(), paused: v["paused"] == true, hook_port: v["hook_port"].as_u64().unwrap_or(47491) as u16, member: v["owner"] == false,
+                        secrets: serde_json::from_value(v["secrets"].clone()).unwrap_or_default(), spent: serde_json::from_value(v["spent"].clone()).unwrap_or_default(), notify: v["notify"].clone() };
                     let _ = w.update(cx, |w, cx| { w.agents.machines.insert(id.clone(), m); cx.notify(); });
                     let i3 = id.clone();
                     if let Ok(l) = cx.background_executor().spawn(async move { crate::core::remote::call(&crate::core::remote::join(&i3, "/"), "agents_limits", json!({})) }).await { if let Ok(l) = serde_json::from_value(l) { let _ = w.update(cx, |w, cx| { w.agents.limits.insert(id, l); cx.notify(); }); } }
@@ -78,34 +78,44 @@ impl Workspace {
             let _ = w.update(cx, |w, cx| { match r { Ok(v) => { if !done.is_empty() { w.flash(done, cx); } else if let Some(s) = v.as_str() { w.flash(s, cx); } } Err(e) => w.flash(&e, cx) } w.agents2_tick(cx); w.agents_runs_tick(cx); });
         }).detach();
     }
-    /// The left list's part: each machine's automations, its connectors, and New.
-    pub fn agents2_list(&mut self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// (0.13.0) The one AUTOMATIONS list: every machine's automations (this device's engine, servers), grouped under
+    /// the machine's name only when there is more than one place; New automation; each machine's connectors and
+    /// variables. Pause all on its header pauses them all (one switch, one meaning).
+    pub fn agents2_list(&mut self, t: &Theme, new_on: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out: Vec<AnyElement> = vec![];
-        let row = |id: String| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().min_h(px(30.)).px(px(8.)).py(px(3.)).flex().items_center().gap(px(8.)).rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover));
-        let machines: Vec<(String, Machine2)> = self.agents.machines.clone().into_iter().collect();
-        // (0.10.0) one stop switch: "Pause all" pauses this window's automations, This Mac's engine and every machine
-        // this person owns (auto_pause_all). Drawn here only when the AUTOMATIONS header has none (no window
-        // automations), so it is always in reach and never twice.
-        if self.saved.automations.is_empty() && machines.iter().any(|(_, m)| !m.member) {
-            let paused = self.saved.automations_paused || machines.iter().any(|(_, m)| !m.member && m.paused);
-            out.push(row("ag2-pause-all".into()).mt(px(10.)).text_color(if paused { t.amber } else { t.mu }).child(icon(if paused { "play" } else { "stop" }, 13., if paused { t.amber } else { t.mu })).child(if paused { "Resume all" } else { "Pause all" })
-                .on_click(cx.listener(move |w, _, _, cx| w.auto_pause_all(!paused, cx))).into_any_element());
-        }
-        for (mid, m) in machines {
-            let name = self.machine_name(&crate::core::remote::join(&mid, "/"));
-            out.push(div().px(px(8.)).pt(px(14.)).pb(px(2.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(format!("AUTOMATIONS ON {}", name.to_uppercase())).into_any_element());
-            for (i, a) in m.automations.iter().enumerate() {
+        let page = self.agents.page.clone();
+        let row = |id: String, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().min_h(px(30.)).px(px(8.)).py(px(3.)).flex().items_center().gap(px(8.)).rounded(px(7.)).text_size(px(13.)).when(on, |d| d.bg(t.sel)).when(!on, |d| d.hover(|s| s.bg(t.hover)));
+        let mut machines: Vec<(String, Machine2)> = self.agents.machines.clone().into_iter().collect();
+        // this device's engine first, then the others by name
+        machines.sort_by_key(|(i, _)| (!crate::core::remote::localengine::is_engine(i), self.machine_name(&crate::core::remote::join(i, "/"))));
+        let owned = machines.iter().any(|(_, m)| !m.member);
+        let paused = machines.iter().any(|(_, m)| !m.member && m.paused);
+        out.push(div().flex().items_center().pr(px(6.)).child(div().flex_1().min_w_0().px(px(8.)).pt(px(14.)).pb(px(2.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("AUTOMATIONS"))
+            .when(owned, |d| d.child(div().id("ag-pause").relative().child(probe("ag-pause")).mt(px(12.)).cursor_pointer().text_size(px(11.)).text_color(if paused { t.amber } else { t.fa }).hover(|s| s.text_color(t.tx)).child(if paused { "Resume all" } else { "Pause all" })
+                .on_click(cx.listener(move |w, _, _, cx| w.auto_pause_all(!paused, cx))))).into_any_element());
+        let grouped = machines.len() > 1;
+        let mut n = 0usize;
+        for (mid, m) in &machines {
+            if grouped { out.push(div().relative().child(probe(format!("ag2-group-{mid}"))).px(px(8.)).pt(px(8.)).pb(px(1.)).text_size(px(11.)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(self.machine_name(&crate::core::remote::join(mid, "/"))).into_any_element()); }
+            for a in &m.automations {
                 let (m2, id) = (mid.clone(), a.id.clone());
-                let sub = if !a.last_error.is_empty() { format!("Error: {}", a.last_error.chars().take(50).collect::<String>()) } else if !a.on { "Off".into() } else if m.paused { "Paused".into() } else { match a.when.kind.as_str() { "connector" => format!("Every {} min", a.when.every_min.max(1)), "web" => "When its address is called".into(), "time" => if a.when.at.is_empty() { format!("Every {} min", a.when.every_min) } else { format!("At {}", a.when.at) }, _ => "By hand".into() } };
-                out.push(row(format!("ag2-a-{i}")).child(sdot(if a.on && !m.paused { t.green } else { t.bd2 })).child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(a.name.clone())).child(div().text_size(px(11.)).text_color(if a.last_error.is_empty() { t.fa } else { t.red }).overflow_hidden().whitespace_nowrap().text_ellipsis().child(sub)))
-                    .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = crate::ui::agents::Page::Auto2(m2.clone(), id.clone()); cx.notify(); })).into_any_element());
+                let on = page == crate::ui::agents::Page::Auto2(mid.clone(), a.id.clone());
+                let sub = if !a.last_error.is_empty() { format!("Error: {}", a.last_error.chars().take(50).collect::<String>()) } else if !a.on { "Off".into() } else if m.paused { "Paused".into() } else { when_words(a, &m.connectors) };
+                out.push(row(format!("ag2-a-{n}"), on).child(sdot(if a.on && !m.paused { t.green } else { t.bd2 })).child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(a.name.clone())).child(div().text_size(px(11.)).text_color(if a.last_error.is_empty() { t.fa } else { t.red }).overflow_hidden().whitespace_nowrap().text_ellipsis().child(sub)))
+                    .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = crate::ui::agents::Page::Auto2(m2.clone(), id.clone()); w.agents.confirm_delete = None; w.agents.trail = None; cx.notify(); })).into_any_element());
+                n += 1;
             }
-            let (m3, m4) = (mid.clone(), mid.clone());
-            out.push(row(format!("ag2-new-{mid}")).text_color(t.mu).child(icon("plus", 13., t.mu)).child("New automation").on_click(cx.listener(move |w, _, window, cx| w.agents2_form(&m3, "auto", window, cx))).into_any_element());
-            out.push(row(format!("ag2-conns-{mid}")).text_color(t.mu).child(icon("globe", 13., t.mu)).child(format!("Connectors ({})", m.connectors.len())).on_click(cx.listener(move |w, _, _, cx| { w.agents.page = crate::ui::agents::Page::Conns(m4.clone()); cx.notify(); })).into_any_element());
-            { let m5 = mid.clone(); let n = self.vars.lists.get(&mid).map(|l| l.len()).unwrap_or(0); out.push(row(format!("ag2-vars-{mid}")).text_color(t.mu).child(icon("lock", 13., t.mu)).child(if n > 0 { format!("Variables ({n})") } else { "Variables".to_string() }).on_click(cx.listener(move |w, _, _, cx| { w.agents.page = crate::ui::agents::Page::Vars(m5.clone()); w.vars_refresh(&m5, cx); cx.notify(); })).into_any_element()); }
-            // (0.10.0) no stop switch per machine: "Pause all" at the top of AUTOMATIONS pauses this one too (one
-            // switch, one meaning); its automations say "Paused" while it is
+        }
+        out.push(row("ag-new".into(), new_on).text_color(t.mu).child(icon("plus", 13., t.mu)).child("New automation").on_click(cx.listener(|w, _, _, cx| { w.agents.page = crate::ui::agents::Page::New; cx.notify(); })).into_any_element());
+        for (mid, m) in &machines {
+            let place = if grouped { format!(" · {}", self.machine_name(&crate::core::remote::join(mid, "/"))) } else { String::new() };
+            let (m4, m5) = (mid.clone(), mid.clone());
+            let need = m.connectors.iter().filter(|c| !c.needs_setup.is_empty()).count();
+            out.push(row(format!("ag2-conns-{mid}"), page == crate::ui::agents::Page::Conns(mid.clone())).text_color(t.mu).child(icon("globe", 13., t.mu)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("Connectors ({}){place}", m.connectors.len())))
+                .when(need > 0, |d| d.child(div().flex_none().px(px(6.)).rounded(px(8.)).bg(t.amber.opacity(0.2)).text_color(t.amber).text_size(px(11.)).child(format!("{need} to set up"))))
+                .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = crate::ui::agents::Page::Conns(m4.clone()); w.agents.tried = None; cx.notify(); })).into_any_element());
+            let nv = self.vars.lists.get(mid).map(|l| l.len()).unwrap_or(0);
+            out.push(row(format!("ag2-vars-{mid}"), page == crate::ui::agents::Page::Vars(mid.clone())).text_color(t.mu).child(icon("lock", 13., t.mu)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(if nv > 0 { format!("Variables ({nv}){place}") } else { format!("Variables{place}") })).on_click(cx.listener(move |w, _, _, cx| { w.agents.page = crate::ui::agents::Page::Vars(m5.clone()); w.vars_refresh(&m5, cx); cx.notify(); })).into_any_element());
         }
         out
     }
@@ -163,171 +173,58 @@ impl Workspace {
         if changed.is_empty() { return }
         self.agents2_call(machine, "agents_limits", json!({ "limits": changed }), "Saved", cx);
     }
-    /// Open the form for a new automation ("auto") or connector ("conn") on a machine.
-    pub fn agents2_form(&mut self, machine: &str, what: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let mk = |ph: &str, window: &mut Window, cx: &mut Context<Self>| Some(cx.new(|cx| InputState::new(window, cx).placeholder(ph.to_string())));
-        let project = if crate::core::remote::localengine::is_engine(machine) {
-            // this Mac's engine: the open project when it is on this Mac, else the first one on this Mac
-            self.project().filter(|p| !crate::core::remote::is_remote(&p.root)).or_else(|| self.saved.projects.iter().find(|p| !crate::core::remote::is_remote(&p.root))).map(|p| crate::core::remote::join(machine, &p.root)).unwrap_or_default()
-        } else { self.saved.projects.iter().find(|p| crate::core::remote::split(&p.root).is_some_and(|(i, _)| i == machine)).map(|p| p.root.clone()).unwrap_or_default() };
-        let conn = self.agents.machines.get(machine).and_then(|m| m.connectors.first().map(|c| c.id.clone())).unwrap_or_default();
-        self.agents.form = Some(Form2 { machine: machine.into(), what: what.into(),
-            name: mk(if what == "auto" { "Name (Tracker cards to Claude)" } else { "Name (Our tracker)" }, window, cx),
-            text: mk(if what == "auto" { "What to do with each card (your instructions; the card is attached as data)" } else { "Program and arguments on that machine (/home/me/bin/tracker.sh) — or the web address (https://…)" }, window, cx),
-            extra: mk(if what == "auto" { "Every N minutes, or a time HH:MM" } else { "Its secrets' names (TOKEN, API_KEY), comma separated" }, window, cx),
-            rule: mk("Only when: field is value (status is To do) — empty: every card", window, cx),
-            people: mk("People whose cards start work by themselves (emails, comma separated; empty: anyone)", window, cx),
-            set_status: mk("Then set its status to (empty: leave it)", window, cx),
-            when: if conn.is_empty() { "hand".into() } else { "connector".into() }, conn, project, reply: "send".into(), publish: false, conn_kind: "mcp".into(),
-            look: mk("What Claude looks for (e.g. open tasks assigned to me in the list Sprint)", window, cx),
-            reads: mk("Tools that only read (list_tasks, get_task), comma separated", window, cx),
-            writes: mk("Tools that change something (add_comment, update_task), comma separated", window, cx),
-            mcp: vec![], on_ask: "ask".into(), template: "change".into(), rooms: mk("Rooms whose answers go by themselves (empty: every answer asks you first)", window, cx),
-            cmd: mk("Its program, in its folder (./watch.sh)", window, cx), mode: "manual".into(), plan: false, review: false, worktree: false, tern_tools: false, keep_ready: false });
-        self.agents.page = crate::ui::agents::Page::Form2; cx.notify();
-    }
-    /// Save the form.
-    pub fn agents2_save(&mut self, cx: &mut Context<Self>) {
-        let Some(f) = self.agents.form.as_ref() else { return };
-        let v = |e: &Option<Entity<InputState>>| e.as_ref().map(|x| x.read(cx).value().trim().to_string()).unwrap_or_default();
-        let (name, text, extra, rule, people, set_status) = (v(&f.name), v(&f.text), v(&f.extra), v(&f.rule), v(&f.people), v(&f.set_status));
-        let m = f.machine.clone();
-        let (look, reads, writes, rooms, cmd) = (v(&f.look), v(&f.reads), v(&f.writes), v(&f.rooms), v(&f.cmd));
-        let list = |s: &str| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>();
-        if f.what == "conn" && f.conn_kind == "mcp" {
-            let mcp = if text.starts_with("http://") || text.starts_with("https://") { json!({ "type": "http", "url": text }) } else { let mut p = text.split_whitespace().map(str::to_string); json!({ "command": p.next().unwrap_or_default(), "args": p.collect::<Vec<_>>() }) };
-            let conn = json!({ "name": name, "kind": "mcp", "mcp": mcp, "secrets": extra.split(',').map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()).collect::<Vec<_>>(), "reads": list(&reads), "writes": list(&writes) });
-            self.agents2_call(&m, "conn_save", json!({ "connector": conn, "person": true }), "MCP connector saved: set its secrets (Tern gives them to the server when a run starts)", cx);
-            self.agents.page = crate::ui::agents::Page::Conns(m); self.agents.form = None; cx.notify(); return
-        }
-        if f.what == "conn" {
-            let web = text.starts_with("http://") || text.starts_with("https://");
-            // (0.11.0) command connectors are retired: a web address only
-            if !web { self.flash("A web address (https://…); for a program, ask Claude to write it into an automation's folder", cx); return }
-            let mut parts = text.split_whitespace().map(str::to_string);
-            let conn = if web { json!({ "name": name, "kind": "web", "url": text }) } else { json!({ "name": name, "kind": "command", "program": parts.next().unwrap_or_default(), "args": parts.collect::<Vec<_>>() }) };
-            let mut conn = conn; conn["secrets"] = json!(extra.split(',').map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()).collect::<Vec<_>>());
-            self.agents2_call(&m, "conn_save", json!({ "connector": conn, "person": true }), "Connector saved: set its secrets, then Try it", cx);
-            self.agents.page = crate::ui::agents::Page::Conns(m); self.agents.form = None; cx.notify(); return
-        }
-        let host_root = crate::core::remote::split(&f.project).map(|x| x.1.to_string()).unwrap_or_default();
-        let mut when = json!({ "kind": f.when, "connector": f.conn });
-        if f.when == "time" { if extra.contains(':') { when["at"] = json!(extra); } else { when["every_min"] = json!(extra.parse::<u32>().unwrap_or(60)); } } else if f.when == "connector" { when["every_min"] = json!(extra.parse::<u32>().unwrap_or(5)); }
-        let only: Vec<serde_json::Value> = rule.split_once(" is ").map(|(a, b)| vec![json!({ "field": a.trim(), "op": "is", "value": b.trim() })]).or_else(|| rule.split_once(" has ").map(|(a, b)| vec![json!({ "field": a.trim(), "op": "has", "value": b.trim() })])).unwrap_or_default();
-        let then = json!({ "reply": f.reply, "set": if set_status.is_empty() { json!(null) } else { json!({ "status": set_status }) }, "publish": f.publish });
-        if f.when == "look" { when["every_min"] = json!(extra.parse::<u32>().unwrap_or(10)); }
-        // (0.11.0) any interval: "10s", "5m", "2h" or minutes; a check's or a monitor's program
-        let secs = |e: &str| { let e = e.trim().to_lowercase(); let num = |s: &str| s.trim().parse::<u32>().ok(); if let Some(x) = e.strip_suffix("sec").or(e.strip_suffix('s')) { num(x) } else if let Some(x) = e.strip_suffix("min").or(e.strip_suffix('m')) { num(x).map(|m| m * 60) } else if let Some(x) = e.strip_suffix('h') { num(x).map(|h| h * 3600) } else { num(&e).map(|m| m * 60) } };
-        if matches!(f.when.as_str(), "check" | "look" | "connector") || (f.when == "time" && !extra.contains(':')) { if let Some(sv) = secs(&extra) { when["every_sec"] = json!(sv); } }
-        if f.when == "check" || f.when == "monitor" { when["command"] = json!(cmd); }
-        let a = json!({ "name": name, "on": true, "root": host_root, "what": text, "when": when, "only": only, "mode": f.mode, "plan": f.plan, "review": f.review, "worktree": f.worktree, "tern_tools": f.tern_tools, "keep_ready": f.keep_ready, "people": people.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>(), "then": then, "look": look, "mcp": f.mcp, "on_ask": f.on_ask, "template": if f.template == "answer" { "answer" } else { "" }, "rooms": list(&rooms) });
-        self.agents2_call(&m, "auto2_save", json!({ "automation": a, "person": true }), "Automation saved and on", cx);
-        self.agents.form = None; self.agents.page = crate::ui::agents::Page::Overview; cx.notify();
-    }
-    /// The form's page.
-    pub fn agents2_form_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(f) = self.agents.form.as_ref() else { return div().into_any_element() };
-        let chip = |id: String, label: String, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(12.5)).when(on, |d| d.bg(t.sel_soft).text_color(t.tx)).when(!on, |d| d.bg(t.chip).text_color(t.mu)).child(label);
-        let field = |label: &str, el: AnyElement| div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(label.to_string())).child(el).into_any_element();
-        let inp = |e: &Option<Entity<InputState>>| e.as_ref().map(|x| Input::new(x).small().into_any_element()).unwrap_or(div().into_any_element());
-        let m = self.agents.machines.get(&f.machine).cloned().unwrap_or_default();
-        let mut col = div().flex().flex_col().gap(px(14.)).child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(if f.what == "auto" { "New automation" } else { "New connector" }));
-        if f.what == "conn" {
-            let mut krow = div().flex().flex_wrap().gap(px(6.));
-            for (k, l) in [("mcp", "An MCP server"), ("web", "A web address")] { let k2 = k.to_string(); krow = krow.child(chip(format!("ag2-kind-{k}"), l.into(), f.conn_kind == k).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.conn_kind = k2.clone(); } cx.notify(); }))); }
-            let mcpk = f.conn_kind == "mcp";
-            col = col.child(div().text_size(px(12.5)).text_color(t.mu).child("A connector is how this machine reaches something outside: a program (a script or a CLI on that machine that answers list / get / reply / set / send / publish with JSON lines), a web address Tern calls, or an MCP server (what runs can use while they work). Ask Claude to set one up for your tool."))
-                .child(field("Kind", krow.into_any_element()))
-                .child(field("Name", inp(&f.name))).child(field(if mcpk { "Its command and arguments (npx -y some-mcp), or its https address" } else { "Program, or web address" }, inp(&f.text))).child(field("Secrets (names; their values are set after, hidden)", inp(&f.extra)))
-                .when(mcpk, |d| d.child(field("Tools that only read (allowed for runs)", inp(&f.reads))).child(field("Tools that change something (off unless an automation turns them on)", inp(&f.writes))));
-        } else {
-            let whens = [("check", "A program, every so often"), ("monitor", "A program that keeps running"), ("time", "A time"), ("web", "A web address is called"), ("connector", "A connector's cards"), ("look", "Let Claude look (MCP)"), ("hand", "Only when I start it")];
-            let mut wrow = div().flex().flex_wrap().gap(px(6.));
-            for (k, l) in whens { let k2 = k.to_string(); wrow = wrow.child(chip(format!("ag2-when-{k}"), l.into(), f.when == k).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.when = k2.clone(); } cx.notify(); }))); }
-            // (0.11.3) dropdowns: connectors and projects are lists that grow
-            let citems: Vec<crate::ui::dropdown::Item> = m.connectors.iter().filter(|c| (f.when == "look") == (c.kind == "mcp")).map(|c| crate::ui::dropdown::item(c.id.clone(), c.name.clone())).collect();
-            let mut crow = div().flex().flex_wrap().gap(px(6.));
-            if !citems.is_empty() { crow = crow.child(self.dropdown(t, "ag2-conn", &f.conn, citems, "Choose…", cx, |w, v, cx| { if let Some(f) = w.agents.form.as_mut() { f.conn = v; } cx.notify(); })); }
-            let mut mrow = div().flex().flex_wrap().gap(px(6.));
-            for c in m.connectors.iter().filter(|c| c.kind == "mcp") { let (id, on) = (c.id.clone(), f.mcp.contains(&c.id)); mrow = mrow.child(chip(format!("ag2-mcp-{}", c.id), c.name.clone(), on).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { if f.mcp.contains(&id) { f.mcp.retain(|x| x != &id); } else { f.mcp.push(id.clone()); } } cx.notify(); }))); }
-            let mut arow = div().flex().flex_wrap().gap(px(6.));
-            for (k, l) in [("ask", "Ask me (Needs you)"), ("deny", "Deny it (never ask)")] { let k2 = k.to_string(); arow = arow.child(chip(format!("ag2-ask-{k}"), l.into(), f.on_ask == k).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.on_ask = k2.clone(); } cx.notify(); }))); }
-            if m.connectors.is_empty() { crow = crow.child(div().text_size(px(12.)).text_color(t.fa).child("No connector yet: add one under Connectors (or ask Claude)")); }
-            let mut prow = div().flex().flex_wrap().gap(px(6.));
-            // this Mac's engine: the projects on this Mac (named as the engine has them)
-            let engine = crate::core::remote::localengine::is_engine(&f.machine);
-            let pitems: Vec<crate::ui::dropdown::Item> = self.saved.projects.iter().filter_map(|p| if crate::core::remote::split(&p.root).is_some_and(|(i, _)| i == f.machine) { Some((p, p.root.clone())) } else if engine && !crate::core::remote::is_remote(&p.root) { Some((p, crate::core::remote::join(&f.machine, &p.root))) } else { None }).map(|(p, full)| crate::ui::dropdown::item(full, p.name.clone())).collect();
-            if !pitems.is_empty() { prow = prow.child(self.dropdown(t, "ag2-proj", &f.project, pitems, "Choose…", cx, |w, v, cx| { if let Some(f) = w.agents.form.as_mut() { f.project = v; } cx.notify(); })); }
-            let mut rrow = div().flex().flex_wrap().gap(px(6.));
-            for (k, l) in [("send", "Reply on the card by itself"), ("ask", "Ask me before replying"), ("never", "No reply")] { let k2 = k.to_string(); rrow = rrow.child(chip(format!("ag2-reply-{k}"), l.into(), f.reply == k).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.reply = k2.clone(); } cx.notify(); }))); }
-            let pubon = f.publish;
-            rrow = rrow.child(chip("ag2-publish".into(), "Open a draft pull request".into(), pubon).on_click(cx.listener(|w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.publish = !f.publish; } cx.notify(); })));
-            let mut trow = div().flex().flex_wrap().gap(px(6.));
-            for (k, l) in [("change", "Change code (plan, work, checks, review)"), ("answer", "Answer a message (read only; the answer asks you first)")] { let k2 = k.to_string(); trow = trow.child(chip(format!("ag2-tpl-{k}"), l.into(), f.template == k).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.template = k2.clone(); } cx.notify(); }))); }
-            let answer = f.template == "answer";
-            // (0.11.0) what its Claude may do (Claude Code's own modes) and its path, each a choice
-            let mut mdrow = div().flex().flex_wrap().gap(px(6.));
-            for (k, l) in [("manual", "Ask me"), ("acceptEdits", "Accept edits"), ("auto", "Auto"), ("bypassPermissions", "Everything")] { let k2 = k.to_string(); mdrow = mdrow.child(chip(format!("ag2-mode-{k}"), l.into(), f.mode == k).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.mode = k2.clone(); } cx.notify(); }))); }
-            let mut ptrow = div().flex().flex_wrap().gap(px(6.));
-            for (k, l, on) in [("plan", "Plan first", f.plan), ("review", "A second Claude reviews", f.review), ("worktree", "Its own worktree", f.worktree), ("tools", "Tern's tools", f.tern_tools), ("ready", "Keep ready", f.keep_ready)] { ptrow = ptrow.child(chip(format!("ag2-path-{k}"), l.into(), on).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { match k { "plan" => f.plan = !f.plan, "review" => f.review = !f.review, "worktree" => f.worktree = !f.worktree, "ready" => f.keep_ready = !f.keep_ready, _ => f.tern_tools = !f.tern_tools } } cx.notify(); }))); }
-            let program = f.when == "check" || f.when == "monitor";
-            let everything = f.mode == "bypassPermissions";
-            col = col.child(field("Name", inp(&f.name))).child(field("Kind", trow.into_any_element())).when(answer, |d| d.child(field("Rooms", inp(&f.rooms)))).child(field("When", wrow.into_any_element()))
-                .when(f.when == "connector" || f.when == "look", |d| d.child(field("From", crow.into_any_element())))
-                .when(f.when == "look", |d| d.child(field("What Claude looks for (a small read-only call with only that server)", inp(&f.look))))
-                .when(program, |d| d.child(field("Program (Claude writes it into its folder)", inp(&f.cmd))))
-                .when(f.when == "connector" || f.when == "time" || f.when == "look" || f.when == "check", |d| d.child(field(if f.when == "time" { "At (HH:MM), or every 10s / 5m / 2h" } else { "Every 10s / 5m / 2h" }, inp(&f.extra))))
-                .when(f.when != "hand" && f.when != "time", |d| d.child(field("Only when (optional)", inp(&f.rule))).child(field("People (optional)", inp(&f.people))))
-                .child(field("Where", prow.into_any_element())).child(field("What to do", inp(&f.text)))
-                .child(field("MCP servers its runs may use (only these)", mrow.into_any_element()))
-                // (0.11.0) what it costs a day, before it is saved (a Claude look or a timed run, as often as asked)
-                .children({ let e = f.extra.as_ref().map(|x| x.read(cx).value().trim().to_lowercase()).unwrap_or_default(); let n = |x: &str| x.trim().parse::<u64>().ok();
-                    let sec = if let Some(x) = e.strip_suffix('s') { n(x) } else if let Some(x) = e.strip_suffix('m') { n(x).map(|v| v * 60) } else if let Some(x) = e.strip_suffix('h') { n(x).map(|v| v * 3600) } else if e.contains(':') { None } else { n(&e).map(|v| v * 60) };
-                    sec.filter(|_| f.when == "look" || f.when == "time").filter(|s| *s > 0).map(|s| div().relative().child(probe("ag2-cost")).text_size(px(12.)).text_color(t.amber).child(format!("About {} times a day; at most $20.00 a day (its daily budget).", 86_400 / s)).into_any_element()) })
-                .child(field("What Claude may do", mdrow.into_any_element()))
-                .when(everything, |d| d.child(div().text_size(px(12.)).text_color(t.red).child("Everything: any tool and any command without asking, as the CLI with permissions skipped.")))
-                .child(field("Its path", ptrow.into_any_element()))
-                .child(field("Then", rrow.into_any_element())).child(inp(&f.set_status))
-                ;
-        }
-        col.child(div().flex().gap(px(8.)).child(primary(t).id("ag2-save").relative().child(probe("ag2-save")).child("Save").on_click(cx.listener(|w, _, _, cx| w.agents2_save(cx))))
-            .child(ghost(t).id("ag2-cancel").child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.agents.form = None; w.agents.page = crate::ui::agents::Page::Overview; cx.notify(); })))).into_any_element()
-    }
-    /// One automation's page: what it does, On/Off, Run now, its web address, its runs, Delete.
+    /// (0.13.0) One automation's page: what it does in plain words, its On/Off switch and Run now, Approve for its
+    /// programs (only the person), its budget, its runs and their results, and Ask Claude to change it.
     pub fn agents2_auto_view(&mut self, t: &Theme, machine: &str, id: &str, cx: &mut Context<Self>) -> AnyElement {
         let Some(m) = self.agents.machines.get(machine).cloned() else { return div().child("Reading…").into_any_element() };
         let Some(a) = m.automations.iter().find(|a| a.id == id).cloned() else { return div().text_color(t.fa).child("This automation is gone").into_any_element() };
         let (m1, m2, m3, a1, a2, a3) = (machine.to_string(), machine.to_string(), machine.to_string(), a.clone(), a.id.clone(), a.id.clone());
         let host = self.machine_name(&crate::core::remote::join(machine, "/"));
-        let conn = m.connectors.iter().find(|c| c.id == a.when.connector).map(|c| c.name.clone()).unwrap_or_default();
-        let when = match a.when.kind.as_str() { "connector" => format!("Every {} min: cards from {conn}", a.when.every_min.max(1)), "web" => "When its web address is called".into(), "time" => if a.when.at.is_empty() { format!("Every {} min", a.when.every_min) } else { format!("Every day at {}", a.when.at) }, _ => "Only when started by hand".into() };
-        let runs: Vec<crate::core::remote::serverruns::RunRec> = self.remote.runs.get(machine).map(|v| v.iter().filter(|r| r.automation == a.id).take(10).cloned().collect()).unwrap_or_default();
+        let project = a.root.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+        let runs: Vec<crate::core::remote::serverruns::RunRec> = self.remote.runs.get(machine).map(|v| v.iter().filter(|r| r.automation == a.id).take(20).cloned().collect()).unwrap_or_default();
         let url = format!("http://<{host}'s address>:{}/hook/{}", m.hook_port, a.when.token);
         let (u2, ms, ids) = (url.clone(), machine.to_string(), a.id.clone());
-        div().flex().flex_col().gap(px(14.))
-            .child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(a.name.clone()))
-                .child(div().id("ag2-onoff").relative().child(probe("ag2-onoff")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(if a.on { t.green.opacity(0.18) } else { t.chip }).text_size(px(12.5)).child(if a.on { "On" } else { "Off" })
-                    .on_click(cx.listener(move |w, _, _, cx| { let on = !a1.on; let word = if on { "On" } else { "Off" };
-                        // (0.10.0) only On / Off goes (a copy seconds old would undo another device's edit); an older
-                        // machine: its automation read again first, then saved
-                        if crate::core::remote::link(&m1).ok().is_some_and(|l| l.has("auto2_set_on")) { w.agents2_call(&m1, "auto2_set_on", json!({ "id": a1.id, "on": on }), word, cx); }
-                        else { w.agents2_toggle_fresh(&m1, &a1.id, on, word, cx); } })))
-                .child(ghost(t).id("ag2-run").relative().child(probe("ag2-run")).child("Run now").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m2, "auto2_run", json!({ "id": a2 }), "", cx))))
+        let on = a.on;
+        let section = |s: &str| div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(s.to_string());
+        // a standard switch (touch: the whole switch and its word)
+        let switch = div().id("ag2-onoff").relative().child(probe("ag2-onoff")).cursor_pointer().flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(t.mu)
+            .child(div().w(px(32.)).h(px(18.)).rounded(px(9.)).bg(if on { t.green } else { t.bd2 }).flex().items_center().when(on, |d| d.justify_end()).px(px(2.)).child(div().size(px(14.)).rounded(px(7.)).bg(gpui_kit::white())))
+            .child(if on { "On" } else { "Off" })
+            .on_click(cx.listener(move |w, _, _, cx| { let on = !a1.on; let word = if on { "On" } else { "Off" };
+                // (0.10.0) only On / Off goes (a copy seconds old would undo another device's edit); an older machine:
+                // its automation read again first, then saved
+                if crate::core::remote::link(&m1).ok().is_some_and(|l| l.has("auto2_set_on")) { w.agents2_call(&m1, "auto2_set_on", json!({ "id": a1.id, "on": on }), word, cx); }
+                else { w.agents2_toggle_fresh(&m1, &a1.id, on, word, cx); } }));
+        let uses: Vec<String> = a.mcp.iter().filter_map(|i| m.connectors.iter().find(|c| &c.id == i).map(|c| c.name.clone())).collect();
+        let spent = m.spent.get(&a.id).copied().unwrap_or(0.0);
+        let cost = crate::core::remote::serverauto2::cost_words(&a);
+        let mroot = (machine.to_string(), a.root.clone());
+        let change = format!("Change my automation \"{}\" (id {}) on {host}: (ask me what to change)", a.name, a.id);
+        div().flex().flex_col().gap(px(16.))
+            .child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().min_w(px(180.)).text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(a.name.clone()))
+                .child(switch)
+                .child(ghost(t).id("ag2-run").relative().child(probe("ag2-run")).flex().items_center().gap(px(6.)).child(icon("play", 11., t.mu)).child("Run now").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m2, "auto2_run", json!({ "id": a2 }), "Started: its run shows below", cx))))
                 .child({ let asking = self.agents.confirm_delete.as_deref() == Some(&format!("a2:{}", a.id));
                     ghost(t).id("ag2-del").relative().child(probe("ag2-del")).text_color(if asking { t.red } else { t.mu }).child(if asking { "Delete it? Tap again" } else { "Delete" }).on_click(cx.listener(move |w, _, _, cx| {
                         let k = format!("a2:{a3}");
                         if w.agents.confirm_delete.as_deref() != Some(&k) { w.agents.confirm_delete = Some(k); cx.notify(); return }
                         w.agents.confirm_delete = None; w.agents2_call(&m3, "auto2_delete", json!({ "id": a3 }), "Deleted", cx); w.agents.page = crate::ui::agents::Page::Overview; })) }))
-            .child(div().text_size(px(13.)).text_color(t.mu).child(format!("{when} · in {} on {host}", a.root.rsplit('/').next().unwrap_or(""))))
+            // what it does, in plain words: when · where, then its own words
+            .child(div().relative().child(probe("ag2-what")).flex().flex_col().gap(px(4.)).child(section("WHAT IT DOES"))
+                .child(div().text_size(px(13.)).text_color(t.mu).child(format!("{} · in {project} on {host}", when_words(&a, &m.connectors))))
+                .child(div().text_size(px(13.)).child(a.what.clone()))
+                .when(!uses.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.mu).child(format!("Uses {} · {}", uses.join(", "), changes_words(&a)))))
+                .when(!a.people.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.mu).child(format!("Starts by itself for {}; others ask you", a.people.join(", "))))))
             .when(!a.last_error.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.red).child(a.last_error.clone())))
+            .when(!on, |d| d.child(div().text_size(px(12.5)).text_color(t.amber).child("Off: turn it on with the switch above when it looks right.")))
             // (0.11.0) its folder: what Claude wrote for it, Approve (its programs run only as approved), their last lines
             .children(self.agents2_folder_view(t, machine, &a, cx))
-            .child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("WHAT TO DO")).child(div().text_size(px(13.)).child(a.what.clone())))
-            .when(!a.only.is_empty() || !a.people.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.mu).child(format!("Only when: {}{}", a.only.iter().map(|r| format!("{} {} {}", r.field, r.op, r.value)).collect::<Vec<_>>().join(", "), if a.people.is_empty() { String::new() } else { format!(" · cards from {} start by themselves; others ask you", a.people.join(", ")) }))))
-            .child(div().text_size(px(12.5)).text_color(t.mu).child(format!("Then: {}{}{}", match a.then.reply.as_str() { "send" => "reply on the card", "ask" => "reply on the card after you say Send", _ => "no reply" }, a.then.set.get("status").and_then(|s| s.as_str()).map(|s| format!(", set its status to {s}")).unwrap_or_default(), if a.then.publish { ", open a draft pull request" } else { "" })))
+            .child(div().relative().child(probe("ag2-budget")).flex().flex_col().gap(px(4.)).child(section("BUDGET"))
+                .child(div().text_size(px(13.)).child(if a.day_usd > 0.0 { format!("Today ${spent:.2} of ${:.2} a day · at most {} runs an hour", a.day_usd, a.per_hour) } else { format!("Today ${spent:.2} · no daily limit · at most {} runs an hour", a.per_hour) }))
+                .children(cost.map(|c| div().text_size(px(12.)).text_color(t.fa).child(c))))
             .when(a.when.kind == "web", |d| d.child(div().flex().flex_col().gap(px(6.)).p(px(10.)).rounded(px(8.)).bg(t.island2)
                 .child(div().text_size(px(12.5)).child("Its web address (POST, with the secret as the header X-Tern-Secret):")).child(div().font_family(crate::theme::MONO).text_size(px(12.)).child(url))
-                .child(div().flex().gap(px(8.)).child(ghost(t).id("ag2-copy-url").child("Copy address").on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(u2.clone()))))
+                .child(div().flex().flex_wrap().gap(px(8.)).child(ghost(t).id("ag2-copy-url").child("Copy address").on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(u2.clone()))))
                     // the secret is never in the list: asked of the machine when tapped (its maker and the owner may)
                     .child(ghost(t).id("ag2-copy-secret").relative().child(probe("ag2-copy-secret")).child("Copy secret").on_click(cx.listener(move |_, _, _, cx| {
                         let (m2, id) = (ms.clone(), ids.clone());
@@ -336,31 +233,98 @@ impl Workspace {
                             let _ = w.update(cx, |w, cx| match r { Ok(v) => { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(v.as_str().unwrap_or("").to_string())); w.flash("Secret copied", cx); } Err(e) => w.flash(&e, cx) });
                         }).detach();
                     }))))))
-            .child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(format!("RUNS ({})", runs.len())))
+            .child(div().flex().flex_col().gap(px(4.)).child(section(&format!("RUNS ({})", runs.len())))
+                .when(runs.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child(if on { "None yet: Run now tries it." } else { "None yet." })))
                 .children(runs.into_iter().map(|r| { let (m5, rid, open) = (machine.to_string(), r.id.clone(), self.agents.trail.as_ref().is_some_and(|x| x.0 == r.id));
-                    div().flex().flex_col().child(div().id(SharedString::from(format!("ag2-r-{}", r.id))).relative().child(probe(format!("ag2-r-{}", r.id))).cursor_pointer().flex().items_center().gap(px(8.)).text_size(px(12.5)).child(sdot(match r.status.as_str() { "review" | "done" => t.green, "failed" | "stopped" => t.red, "needs" => t.amber, _ => t.clay })).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(r.title.clone())).child(div().text_color(t.fa).child(r.note.clone()))
+                    div().flex().flex_col().child(div().id(SharedString::from(format!("ag2-r-{}", r.id))).relative().child(probe(format!("ag2-r-{}", r.id))).cursor_pointer().min_h(px(26.)).flex().items_center().gap(px(8.)).text_size(px(12.5)).child(sdot(match r.status.as_str() { "review" | "done" => t.green, "failed" | "stopped" => t.red, "needs" => t.amber, _ => t.clay })).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(r.title.clone())).child(div().flex_none().max_w(px(260.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.fa).child(format!("{}{} · {}", r.note, if r.cost > 0.0 { format!(" · ${:.2}", r.cost) } else { String::new() }, crate::ui::agents::ago(r.created))))
                         .on_click(cx.listener(move |w, _, _, cx| { if w.agents.trail.as_ref().is_some_and(|x| x.0 == rid) { w.agents.trail = None; cx.notify(); return } let (m6, r6) = (m5.clone(), rid.clone()); cx.spawn(async move |w, cx| { let r2 = r6.clone(); let v = cx.background_executor().spawn(async move { crate::core::remote::call(&crate::core::remote::join(&m6, "/"), "agents_trail", json!({ "id": r2 })) }).await; let lines: Vec<String> = v.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().map(|l| format!("{} · {}", crate::ui::agents::ago(l["t"].as_u64().unwrap_or(0)), l["what"].as_str().unwrap_or(""))).collect(); let _ = w.update(cx, |w, cx| { w.agents.trail = Some((r6, lines)); cx.notify(); }); }).detach(); })))
                         .when(open, |d| d.child(div().relative().child(probe("ag2-trail")).ml(px(16.)).p(px(8.)).rounded(px(6.)).bg(t.island2).font_family(crate::theme::MONO).text_size(px(11.5)).text_color(t.mu).flex().flex_col().children(self.agents.trail.as_ref().map(|x| x.1.clone()).unwrap_or_default().into_iter().map(|l| div().child(l)))))
                         .into_any_element() })))
+            .child(div().flex().child(primary(t).id("ag2-change").relative().child(probe("ag2-change")).flex().items_center().gap(px(6.)).child(icon("spark", 12., t.on_clay)).child("Ask Claude to change it").on_click(cx.listener(move |w, _, _, cx| {
+                // Claude changes it from its own project (tern_automate acts on the project's machine), when it is open here
+                let full = if crate::core::remote::localengine::is_engine(&mroot.0) { mroot.1.clone() } else { crate::core::remote::join(&mroot.0, &mroot.1) };
+                if let Some(pid) = w.saved.projects.iter().find(|p| p.root.trim_end_matches('/') == full.trim_end_matches('/')).map(|p| p.id.clone()) { if w.saved.active_id.as_deref() != Some(pid.as_str()) { w.switch_project(&pid); } }
+                w.agents_ask_claude(&change, cx) }))))
             .into_any_element()
     }
-    /// A machine's connectors: each with its kind, Try it, its secrets (set hidden); Add.
+    /// (0.13.0) A machine's connectors: plain MCP servers. Add (paste a URL, a command, any app's JSON or a
+    /// `claude mcp add` line), Ask Claude to set one up; each with its entry, Try it (its tools), its secrets with Set,
+    /// Remove; how this person is told while away; the machine's limits.
     pub fn agents2_conns_view(&mut self, t: &Theme, machine: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let m = self.agents.machines.get(machine).cloned().unwrap_or_default();
-        let sec = self.agents.secret_input.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("Secret's value (hidden; never shown again)").masked(true))).clone();
-        let mut col = div().flex().flex_col().gap(px(12.)).child(div().flex().items_center().gap(px(10.)).child(div().flex_1().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Connectors"))
-            .child({ let m2 = machine.to_string(); primary(t).id("ag2-conn-new").relative().child(probe("ag2-conn-new")).child("Add connector").on_click(cx.listener(move |w, _, window, cx| w.agents2_form(&m2, "conn", window, cx))) })
-            .child({ let need = "Connect this machine to my tracker (or chat, or CI) as a Tern connector: look at what is installed here (CLIs, MCP servers), write a small script for Tern's command contract if needed, save it with tern_automate op connector_save, ask me for each secret, then Try it."; let n = need.to_string(); ghost(t).id("ag2-conn-claude").child("Ask Claude to set one up").on_click(cx.listener(move |w, _, _, cx| w.agents_ask_claude(&n, cx))) }))
-            .child(div().text_size(px(12.5)).text_color(t.mu).child("A program on that machine (a script or a CLI that answers list / get / reply / set / send / publish with JSON lines) or a web address. Its secrets stay on that machine and only it gets them."));
+        let paste = self.agents.conn_paste.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("Paste its URL, its command (npx -y …), a claude mcp add line, or its JSON"))).clone();
+        let section = |s: &str| div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(s.to_string());
+        let m0 = machine.to_string();
+        let mut col = div().flex().flex_col().gap(px(12.)).child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().min_w(px(160.)).text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Connectors"))
+            .child({ let need = "Set up an MCP server on this machine for the app I name (ask me which, if I did not say): find its official MCP server, add it with tern_automate op connector_add (its URL, command or JSON entry), ask me for each token with tern_vars (never in the entry), then Try it (op connector_try) and tell me its tools."; let n = need.to_string(); ghost(t).id("ag2-conn-claude").relative().child(probe("ag2-conn-claude")).flex().items_center().gap(px(6.)).child(icon("spark", 11., t.clay)).child("Ask Claude to set one up").on_click(cx.listener(move |w, _, _, cx| w.agents_ask_claude(&n, cx))) }))
+            .child(div().text_size(px(12.5)).text_color(t.mu).child("MCP servers this machine's automations may use. Their tokens stay on this machine."))
+            .child(div().flex().flex_wrap().items_center().gap(px(8.)).child(div().flex_1().min_w(px(240.)).on_key_down(cx.listener({ let (m, p) = (m0.clone(), paste.clone()); move |w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" && !e.keystroke.modifiers.shift { w.agents2_conn_add(&m, &p, window, cx); } } })).child(Input::new(&paste)))
+                .child(primary(t).id("ag2-conn-add").relative().child(probe("ag2-conn-add")).child("Add").on_click(cx.listener({ let (m, p) = (m0.clone(), paste.clone()); move |w, _, window, cx| w.agents2_conn_add(&m, &p, window, cx) }))));
         if m.connectors.is_empty() { col = col.child(div().text_size(px(13.)).text_color(t.fa).child("None yet.")); }
-        // (0.8.4) how this person is told while away
-        let (to, quiet) = (self.agents.notify_to.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("To (a room, a person, an address)"))).clone(), self.agents.notify_quiet.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("Quiet hours (22:00-07:00)"))).clone());
-        let mut nrow = div().flex().flex_wrap().items_center().gap(px(6.)).child(div().text_size(px(12.5)).text_color(t.mu).child("Through:"));
-        for c in m.connectors.iter().filter(|c| c.kind != "mcp") { let (m1, id, to2, q2) = (machine.to_string(), c.id.clone(), to.clone(), quiet.clone()); nrow = nrow.child(div().id(SharedString::from(format!("ag2-tell-{}", c.id))).relative().child(probe(format!("ag2-tell-{}", c.id))).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(12.5)).child(c.name.clone())
-            .on_click(cx.listener(move |w, _, _, cx| { let (t2, q) = (to2.read(cx).value().to_string(), q2.read(cx).value().to_string()); w.agents2_call(&m1, "agents_notify", json!({ "set": { "connector": id, "to": t2, "quiet": q } }), "You are told there while away", cx); }))); }
-        col = col.child(div().relative().child(probe("ag2-notify")).p(px(10.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.)).child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("TELL ME WHILE I AM AWAY"))
-            .child(div().flex().flex_wrap().gap(px(6.)).child(div().w(px(220.)).child(Input::new(&to).small())).child(div().w(px(180.)).child(Input::new(&quiet).small()))).child(nrow)
-            .child(div().text_size(px(11.5)).text_color(t.fa).child("When this device is not connected: a run needs you, is ready to review, or failed — once each. Quiet hours hold all but what needs you. A reply typed there approves nothing.")));
+        let tried = self.agents.tried.clone();
+        for (i, c) in m.connectors.iter().enumerate() {
+            let (m1, c1, m2, c2) = (machine.to_string(), c.id.clone(), machine.to_string(), c.id.clone());
+            let asking = self.agents.confirm_delete.as_deref() == Some(&format!("conn:{}", c.id));
+            let mut card = div().relative().child(probe(format!("ag2-c-{i}"))).p(px(12.)).rounded(px(10.)).bg(t.island2).flex().flex_col().gap(px(6.))
+                .child(div().flex().flex_wrap().items_center().gap(px(8.)).min_w_0().child(div().flex_none().max_w(px(220.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::SEMIBOLD).child(c.name.clone())).child(div().flex_1().min_w(px(120.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(crate::theme::MONO).text_size(px(12.)).text_color(t.fa).child(entry_words(c)))
+                    .when(c.needs_setup.is_empty(), |d| d.child(ghost(t).id(SharedString::from(format!("ag2-try-{i}"))).relative().child(probe(format!("ag2-try-{i}"))).child("Try it").on_click(cx.listener(move |w, _, _, cx| {
+                        let (m2, id) = (m1.clone(), c1.clone());
+                        w.agents.tried = Some((id.clone(), Err("Starting it…".into()))); cx.notify();
+                        cx.spawn(async move |w, cx| { let id2 = id.clone(); let r = cx.background_executor().spawn(async move { crate::core::remote::call(&crate::core::remote::join(&m2, "/"), "conn_try", json!({ "id": id2 })) }).await;
+                            let _ = w.update(cx, |w, cx| { w.agents.tried = Some((id, r.and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string())))); cx.notify(); }); }).detach();
+                    }))))
+                    .child(ghost(t).id(SharedString::from(format!("ag2-rm-{i}"))).relative().child(probe(format!("ag2-rm-{i}"))).text_color(if asking { t.red } else { t.mu }).child(if asking { "Remove it? Tap again" } else { "Remove" }).on_click(cx.listener(move |w, _, _, cx| {
+                        let k = format!("conn:{c2}");
+                        if w.agents.confirm_delete.as_deref() != Some(&k) { w.agents.confirm_delete = Some(k); cx.notify(); return }
+                        w.agents.confirm_delete = None; w.agents2_call(&m2, "conn_delete", json!({ "id": c2 }), "Removed", cx); }))));
+            if !c.needs_setup.is_empty() { card = card.child(div().text_size(px(12.5)).text_color(t.amber).child(c.needs_setup.clone())); }
+            else if c.waits() && !m.member { card = card.child(div().text_size(px(12.5)).text_color(t.amber).child("Waits for your Approve (under Needs you) before it gets its variables")); }
+            // its variables: set or not, and Set (hidden; never shown again)
+            for (name, set) in m.secrets.get(&c.id).cloned().unwrap_or_default() {
+                let key = format!("{}:{name}", c.id);
+                let inp = self.agents.secret_input.entry(key.clone()).or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("Its value (hidden)").masked(true))).clone();
+                let (m1, c1, s1, i2) = (machine.to_string(), c.id.clone(), name.clone(), inp.clone());
+                card = card.child(div().flex().flex_wrap().items_center().gap(px(8.)).child(div().w(px(170.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(crate::theme::MONO).text_size(px(12.)).child(name.clone()))
+                    .child(div().w(px(56.)).text_size(px(12.)).text_color(if set { t.green } else { t.amber }).child(if set { "set" } else { "not set" }))
+                    .child(div().w(px(200.)).child(Input::new(&inp).small()))
+                    .child(ghost(t).id(SharedString::from(format!("ag2-sec-{i}-{name}"))).relative().child(probe(format!("ag2-sec-{i}-{name}"))).child("Set").on_click(cx.listener(move |w, _, window, cx| { let v = i2.read(cx).value().to_string(); if v.is_empty() { return } i2.update(cx, |x, cx| x.set_value("", window, cx)); w.agents2_call(&m1, "conn_secret_set", json!({ "id": c1, "name": s1, "value": v }), "Set", cx); }))));
+            }
+            if !c.reads.is_empty() || !c.writes.is_empty() { card = card.child(div().text_size(px(12.)).text_color(t.fa).child(format!("Reads: {}{}", if c.reads.is_empty() { "none".to_string() } else { c.reads.join(", ") }, if c.writes.is_empty() { String::new() } else { format!(" · changes: {}", c.writes.join(", ")) }))); }
+            if let Some((_, r)) = tried.as_ref().filter(|x| x.0 == c.id) {
+                let mut box_ = div().relative().child(probe("ag2-tried")).p(px(10.)).rounded(px(8.)).bg(t.island).flex().flex_col().gap(px(3.)).text_size(px(12.5));
+                match r {
+                    Ok(v) if v.is_empty() => box_ = box_.child(div().child("It has no tools")),
+                    Ok(v) => {
+                        for x in v.iter().take(60) { box_ = box_.child(div().flex().items_center().gap(px(8.)).min_w_0().child(div().flex_none().px(px(5.)).rounded(px(5.)).text_size(px(10.5)).bg(if x.reads { t.green.opacity(0.15) } else { t.amber.opacity(0.18) }).text_color(if x.reads { t.green } else { t.amber }).child(if x.reads { "reads" } else { "changes" })).child(div().flex_none().font_family(crate::theme::MONO).child(x.name.clone())).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.fa).child(x.description.clone()))); }
+                        let (mut cc, m1) = (c.clone(), machine.to_string());
+                        cc.reads = v.iter().filter(|x| x.reads).map(|x| x.name.clone()).collect(); cc.writes = v.iter().filter(|x| !x.reads).map(|x| x.name.clone()).collect();
+                        let same = cc.reads == c.reads && cc.writes == c.writes;
+                        if !same { box_ = box_.child(div().pt(px(4.)).child(ghost(t).id("ag2-use-tools").relative().child(probe("ag2-use-tools")).child("Use this list").on_click(cx.listener(move |w, _, _, cx| { w.agents2_call(&m1, "conn_save", json!({ "connector": cc, "person": true }), "Its reads are allowed for runs; its changes only where an automation allows them", cx); })))); }
+                    }
+                    Err(e) => box_ = box_.child(div().text_color(if e == "Starting it…" { t.mu } else { t.red }).child(e.clone())),
+                }
+                card = card.child(box_);
+            }
+            col = col.child(card);
+        }
+        // (0.8.4; 0.13.0 a webhook) how this person is told while away
+        let n = m.notify.clone();
+        let url = self.agents.notify_url.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("Webhook address (https://…)"))).clone();
+        let to = self.agents.notify_to.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("To (a room or a person; optional)"))).clone();
+        let quiet = self.agents.notify_quiet.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("Quiet hours (22:00-07:00)"))).clone();
+        // what the machine has, shown once (never typed over)
+        if self.agents.notify_filled.as_deref() != Some(machine) && n.is_object() {
+            self.agents.notify_filled = Some(machine.to_string());
+            let get = |k: &str| n[k].as_str().unwrap_or("").to_string();
+            let (u, tt, q) = (get("url"), get("to"), get("quiet"));
+            url.update(cx, |x, cx| x.set_value(u, window, cx)); to.update(cx, |x, cx| x.set_value(tt, window, cx)); quiet.update(cx, |x, cx| x.set_value(q, window, cx));
+        }
+        let headers = n["headers"].clone();
+        let (m1, u2, t2, q2) = (machine.to_string(), url.clone(), to.clone(), quiet.clone());
+        col = col.child(div().relative().child(probe("ag2-notify")).p(px(10.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.)).child(section("TELL ME WHILE I AM AWAY"))
+            .child(div().flex().flex_wrap().items_center().gap(px(6.)).child(div().w(px(260.)).child(Input::new(&url).small())).child(div().w(px(170.)).child(Input::new(&to).small())).child(div().w(px(150.)).child(Input::new(&quiet).small()))
+                .child(ghost(t).id("ag2-notify-save").relative().child(probe("ag2-notify-save")).child("Save").on_click(cx.listener(move |w, _, _, cx| { let (u, tt, q) = (u2.read(cx).value().trim().to_string(), t2.read(cx).value().to_string(), q2.read(cx).value().to_string()); w.agents2_call(&m1, "agents_notify", json!({ "set": { "url": u, "to": tt, "quiet": q, "headers": headers } }), if u.is_empty() { "Not told while away" } else { "You are told there while away" }, cx); }))))
+            .child(div().text_size(px(11.5)).text_color(t.fa).child("A chat's incoming webhook (Slack, Teams, Discord, Mattermost) or your own: told when this device is not connected and a run needs you, is ready to review, or failed. Quiet hours hold all but what needs you.")));
         // this machine's limits (its owner changes them)
         let l = self.agents.limits.get(machine).cloned().unwrap_or_default();
         let chipl = |id: String, label: String, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(12.5)).when(on, |d| d.bg(t.sel_soft).text_color(t.tx)).when(!on, |d| d.bg(t.chip).text_color(t.mu)).child(label);
@@ -369,27 +333,26 @@ impl Workspace {
         let (m1, l1, m2, l2) = (machine.to_string(), l.clone(), machine.to_string(), l.clone());
         lrow = lrow.child(chipl("ag2-reviewer".into(), "A second Claude reviews".into(), l.reviewer).on_click(cx.listener(move |w, _, _, cx| { let mut x = l1.clone(); x.reviewer = !x.reviewer; w.agents2_limits(&m1, x, cx); })))
             .child(chipl("ag2-sandbox".into(), "Sandbox for runs".into(), l.sandbox).on_click(cx.listener(move |w, _, _, cx| { let mut x = l2.clone(); x.sandbox = !x.sandbox; w.agents2_limits(&m2, x, cx); })));
-        col = col.child(div().relative().child(probe("ag2-limits")).p(px(10.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.)).child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("THIS MACHINE (its owner sets these)")).child(lrow)
+        col = col.child(div().relative().child(probe("ag2-limits")).p(px(10.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.)).child(section("THIS MACHINE (its owner sets these)")).child(lrow)
             .child(div().text_size(px(11.5)).text_color(t.fa).child("More than 5 at once is more than one person can review. The sandbox keeps a run's commands inside its folder (a build that writes elsewhere may need its folders listed).")));
-        let tried = self.agents.tried.clone();
-        for (i, c) in m.connectors.iter().enumerate() {
-            let (m1, c1) = (machine.to_string(), c.id.clone());
-            let mut card = div().relative().child(probe(format!("ag2-c-{i}"))).p(px(12.)).rounded(px(10.)).bg(t.island2).flex().flex_col().gap(px(6.))
-                .child(div().flex().items_center().gap(px(8.)).min_w_0().child(div().flex_none().max_w(px(220.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::SEMIBOLD).child(c.name.clone())).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.)).text_color(t.fa).child(if c.kind == "web" { c.url.clone() } else if c.kind == "mcp" { "MCP server".to_string() } else { format!("{} {}", c.program, c.args.join(" ")) }))
-                    .child(ghost(t).id(SharedString::from(format!("ag2-try-{i}"))).relative().child(probe(format!("ag2-try-{i}"))).child("Try it").on_click(cx.listener(move |_, _, _, cx| {
-                        let (m2, id) = (m1.clone(), c1.clone());
-                        cx.spawn(async move |w, cx| { let r = cx.background_executor().spawn(async move { crate::core::remote::call(&crate::core::remote::join(&m2, "/"), "conn_try", json!({ "id": id })) }).await;
-                            let _ = w.update(cx, |w, cx| { w.agents.tried = Some(r.map(|v| v.as_array().into_iter().flatten().map(|c| format!("{} · {}", c["id"].as_str().unwrap_or(""), c["title"].as_str().unwrap_or(""))).collect())); cx.notify(); }); }).detach();
-                    }))));
-            for s in &c.secrets {
-                let (m1, c1, s1, inp) = (machine.to_string(), c.id.clone(), s.clone(), sec.clone());
-                card = card.child(div().flex().items_center().gap(px(8.)).child(div().w(px(120.)).font_family(crate::theme::MONO).text_size(px(12.)).child(s.clone())).child(div().w(px(220.)).child(Input::new(&sec).small()))
-                    .child(ghost(t).id(SharedString::from(format!("ag2-sec-{i}-{s}"))).child("Set").on_click(cx.listener(move |w, _, window, cx| { let v = inp.read(cx).value().to_string(); if v.is_empty() { return } inp.update(cx, |x, cx| x.set_value("", window, cx)); w.agents2_call(&m1, "conn_secret_set", json!({ "id": c1, "name": s1, "value": v }), "Secret set", cx); }))));
-            }
-            col = col.child(card);
-        }
-        if let Some(r) = tried { col = col.child(div().relative().child(probe("ag2-tried")).p(px(10.)).rounded(px(8.)).bg(t.island2).text_size(px(12.5)).font_family(crate::theme::MONO).flex().flex_col().children(match r { Ok(v) if v.is_empty() => vec![div().child("No cards now").into_any_element()], Ok(v) => v.into_iter().take(20).map(|l| div().child(l).into_any_element()).collect(), Err(e) => vec![div().text_color(t.red).child(e).into_any_element()] })); }
         col.into_any_element()
+    }
+    /// (0.13.0) Add what was pasted: the machine reads it (any app's way of writing a server) and keeps its tokens.
+    fn agents2_conn_add(&mut self, machine: &str, paste: &gpui_kit::Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) {
+        let text = paste.read(cx).value().trim().to_string();
+        if text.is_empty() { self.flash("Paste a server's URL, its command or its JSON first", cx); return }
+        if !crate::core::remote::link(machine).ok().is_some_and(|l| l.has("mcp_connectors")) { self.flash("That machine's Tern is older: update it to add MCP servers here (or ask Claude)", cx); return }
+        paste.update(cx, |x, cx| x.set_value("", window, cx));
+        let (m, p2) = (machine.to_string(), paste.clone());
+        cx.spawn_in(window, async move |w, cx| {
+            let m2 = m.clone(); let t2 = text.clone();
+            let r = cx.background_executor().spawn(async move { crate::core::remote::call(&crate::core::remote::join(&m2, "/"), "conn_add", json!({ "text": t2, "person": true })) }).await;
+            let _ = w.update_in(cx, |w, window, cx| { match r {
+                Ok(v) => { let names: Vec<String> = v.as_array().into_iter().flatten().filter_map(|c| c["name"].as_str().map(String::from)).collect(); w.flash(&format!("Added {}: Try it to see its tools", names.join(", ")), cx); }
+                // nothing lost: what was pasted comes back to fix
+                Err(e) => { p2.update(cx, |x, cx| x.set_value(text.clone(), window, cx)); w.flash(&e, cx); }
+            } w.agents2_tick(cx); });
+        }).detach();
     }
     /// Open a machine's run: its project there (connected the usual way), its session's chat.
     pub fn agents2_open_run(&mut self, machine: &str, root: &str, sid: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -453,9 +416,8 @@ impl Workspace {
             // all of where they go: the program and its arguments, the address, the server's command, environment and
             // headers as written (with {{NAME}} where a value is filled in)
             let to = match c.kind.as_str() {
-                "web" => format!("the address {}", c.url),
                 "mcp" => format!("the MCP server {} {}{}{}", c.mcp["command"].as_str().or(c.mcp["url"].as_str()).unwrap_or(""), c.mcp["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default(), c.mcp["env"].as_object().map(|o| format!(" · env {}", o.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(""))).collect::<Vec<_>>().join(" "))).unwrap_or_default(), c.mcp["headers"].as_object().map(|o| format!(" · headers {}", o.iter().map(|(k, v)| format!("{k}: {}", v.as_str().unwrap_or(""))).collect::<Vec<_>>().join("; "))).unwrap_or_default()),
-                _ => format!("the program {} {}", c.program, c.args.join(" ")),
+                _ => entry_words(c),
             };
             v.push(div().id(SharedString::from(format!("ag2-approve-{}", c.id))).relative().child(probe(format!("ag2-approve-{}", c.id))).p(px(12.)).rounded(px(12.)).bg(t.island2).border_1().border_color(t.amber.opacity(0.6)).flex().flex_col().gap(px(6.))
                 .child(div().flex().items_center().gap(px(8.)).child(icon("lock", 14., t.amber)).child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Approve the connector {}?", c.name))))

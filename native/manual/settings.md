@@ -24,7 +24,7 @@ Settings is a popup with its sections on the left, in groups (0.10.0): General, 
 - "Interface size": Small / Comfortable / Large / Extra large (default Comfortable). "scales the whole IDE" (all text and controls).
 - "Chat text size": 13 / 14 / 15 / 16 / 18 (default 14). Text size in the Claude chat. (The chat's font family — sans, serif or mono — is chosen in the chat's own screen, not here.)
 - "Keep awake" (0.10.1: was "Keep this Mac awake"): Off / On / "On, screen may sleep". "While Tern is open, so long Claude work and builds are not cut off by sleep (macOS caffeinate). Also ☕ in the status bar. While another Mac is connected to this one, it stays awake by itself." On keeps display and system awake; "On, screen may sleep" lets the display sleep. Topic app.
-- "Run tasks in the background": On / Off (On by default; 0.8.0). "New task and automations of the projects on this device go through Tern's engine here, as on a server: planned, worked on in their own copy, checked and reviewed, and they go on when Tern is closed. Off: a task is a plain chat." Topic agents (This Mac's engine).
+- "Run tasks in the background": On / Off (On by default; 0.8.0). "New task and automations of the projects on this device go through Tern's engine here, as on a server: planned, worked on in their own copy, checked and reviewed, and they go on when Tern is closed. Off: a task is a plain chat." (0.13.0) The automations of this device's projects run there only: Off pauses them, and New automation offers to turn it on. Topic agents (This Mac's engine).
 
 ## Editor
 

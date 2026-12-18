@@ -241,7 +241,7 @@ impl Workspace {
             for id in saved.projects.iter().filter_map(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())).chain(saved.settings.remote_macs.iter().filter(|m| m.linked).map(|m| m.id.clone())).collect::<std::collections::BTreeSet<_>>() { let _ = crate::core::remote::link(&id); }
         }
         // Claude's database tools ask this Tern (a local socket)
-        if std::env::var("TERN_NO_ENGINE").is_err() { crate::core::db::mcp::listen(); crate::core::automation::listen_hooks(crate::core::automation::HOOK_PORT); }
+        if std::env::var("TERN_NO_ENGINE").is_err() { crate::core::db::mcp::listen(); }
         // (0.11.0) every conversation shown whole again, from Claude Code's own transcripts
         { let w2 = cx.entity().downgrade(); cx.spawn(async move |_, cx| { let _ = w2.update(cx, |w, cx| w.restore_from_transcripts(cx)); }).detach(); }
         // developer aid: TERN_OPEN_SCREEN=usage opens that chat screen in the active session (screenshots, checks)
@@ -306,7 +306,7 @@ impl Workspace {
         w.search_settings_changed();
         // database connections: this Mac's store
         w.db_refresh_store();
-        w.auto.boot = crate::core::automation::now();
+        w.auto.boot = crate::core::team::now();
         // what a quit left behind is settled as soon as the window is up (not at the first 20 s tick)
         cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(1500)).await; let _ = w.update(cx, |w, cx| { if !w.auto.reconciled { w.auto.reconciled = true; w.team_reconcile(cx); } }); }).detach();
         let (km, src) = crate::core::keymap::load(); w.keymap = km; w.keymap_source = src;
@@ -595,9 +595,6 @@ impl Workspace {
                 .children(lines.into_iter().map(|l| div().text_size(px(13.)).text_color(t.mu).child(l)))
                 .child(div().flex().justify_end().gap(px(8.)).pt(px(4.))
                     .child(div().id("quit-cancel").relative().child(probe("quit-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.quit_ask = false; cx.notify(); })))
-                    // automations on: they keep running when Tern is hidden (not when it quits)
-                    .when(self.saved.automations.iter().any(|a| a.enabled) && !self.saved.automations_paused, |d| d.child(div().id("quit-hide").relative().child(probe("quit-hide")).child(ghost(t).child("Keep running in the background"))
-                        .on_click(cx.listener(|w, _, _, cx| { w.quit_ask = false; cx.hide(); cx.notify(); }))))
                     .child(div().id("quit-yes").relative().child(probe("quit-yes")).child(div().h(px(28.)).px(px(14.)).flex().items_center().rounded(px(8.)).cursor_pointer().bg(if danger { t.red } else { t.clay }).text_color(gpui_kit::white()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Quit"))
                         .on_click(cx.listener(|w, _, _, cx| { w.quit_ask = false; w.db.quit_ok = true; cx.quit(); })))))
             .into_any_element())

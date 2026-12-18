@@ -279,12 +279,10 @@ impl Host {
         // of before stay approved as they are (one saved a moment later is not approved with them)
         super::vars::migrate(&super::serverauto2::agents_dir(&inner)); super::serverauto2::approve_old(&inner);
         let h = Host { inner, ep };
-        // the team's work a stop cut off (any host: the tasks of the sessions it runs), and runs of automations
+        // the team's work a stop cut off (any host: the tasks of the sessions it runs)
         h.reconcile_team();
-        { let i = h.inner.clone(); std::thread::spawn(move || super::serverauto::reconcile(&i)); }
-        // the automations of its projects: every 20 s (schedules, watchers, files, waits); a panic in one round never
-        // stops the next
-        { let w = Arc::downgrade(&h.inner); std::thread::spawn(move || loop { std::thread::sleep(std::time::Duration::from_secs(if cfg!(test) { 2 } else { 20 })); let Some(i) = w.upgrade() else { break }; let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| watch_disk(&i))); let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::serverpeople::tick(&i))); if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::serverauto::tick(&i))).is_err() { eprintln!("tern: an automation round failed; the next one goes on"); } }); }
+        // every 20 s: the disk watch and the people's upkeep; a panic in one round never stops the next
+        { let w = Arc::downgrade(&h.inner); std::thread::spawn(move || loop { std::thread::sleep(std::time::Duration::from_secs(if cfg!(test) { 2 } else { 20 })); let Some(i) = w.upgrade() else { break }; let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| watch_disk(&i))); let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::serverpeople::tick(&i))); }); }
         let h2 = h.clone();
         super::rt().spawn(async move {
             while let Some(inc) = h2.ep.accept().await {
@@ -317,7 +315,7 @@ impl Host {
     /// A guest's Claude is in a turn here (an update waits for it).
     /// (0.11.0) A terminal printed in the last 2 minutes (a build, a dev server's output): an update waits for it.
     pub fn terminals_busy(&self) -> bool { now_ms().saturating_sub(TERM_OUT.load(Ordering::Relaxed)) < 120_000 }
-    pub fn busy(&self) -> bool { self.inner.sess.lock().unwrap().iter().any(|(k, s)| !s.done && (s.busy || k.starts_with("srv/"))) || super::serverteam::busy(&self.inner) || super::serverauto::busy() || super::serverruns::busy(&self.inner) }
+    pub fn busy(&self) -> bool { self.inner.sess.lock().unwrap().iter().any(|(k, s)| !s.done && (s.busy || k.starts_with("srv/"))) || super::serverteam::busy(&self.inner) || super::serverruns::busy(&self.inner) }
     /// When the server starts: the team's unfinished work (see serverteam::reconcile).
     pub fn reconcile_team(&self) { let i = self.inner.clone(); let before = super::serverteam::working_at_start(&i); std::thread::spawn(move || super::serverteam::reconcile(&i, &before)); }
     /// Disconnect everyone (access turned off, or a new ID).
@@ -639,7 +637,10 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             // what waits to go out: only the automation's maker (and the owner) see it and may send it
             let mine: Vec<String> = autos.iter().filter(|a| owner || a.by == guest).map(|a| a.id.clone()).collect();
             let outbox: Vec<super::serverauto2::Out> = super::serverauto2::outbox(inner).into_iter().filter(|o| mine.contains(&o.automation)).collect();
-            json!({ "automations": autos, "connectors": conns, "outbox": outbox, "paused": super::serverauto2::paused(inner), "hook_port": crate::core::server::hook_port(), "owner": owner })
+            // (0.13.0) each connector's secrets (set or not, never a value) and each automation's spend today
+            let secrets: serde_json::Map<String, serde_json::Value> = conns.iter().map(|c| (c.id.clone(), json!(super::serverauto2::secrets_state(inner, c)))).collect();
+            let spent: serde_json::Map<String, serde_json::Value> = autos.iter().map(|a| (a.id.clone(), json!(super::serverauto2::spent_today(inner, a)))).collect();
+            json!({ "automations": autos, "connectors": conns, "outbox": outbox, "paused": super::serverauto2::paused(inner), "hook_port": crate::core::server::hook_port(), "owner": owner, "secrets": secrets, "spent": spent, "notify": super::serverauto2::notify_of(inner, guest) })
         }
         Op::Call { f, args } if f == "auto2_secret" => {
             let a = super::serverauto2::get(inner, args["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
@@ -744,7 +745,23 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             } else { r }
         }
         Op::Call { f, args } if f == "conn_secret_set" => { super::serverauto2::secret_set(inner, args["id"].as_str().unwrap_or(""), args["name"].as_str().unwrap_or(""), args["value"].as_str().unwrap_or(""), guest)?; json!(true) }
-        Op::Call { f, args } if f == "conn_try" => { let (i2, g2) = (inner.clone(), guest.to_string()); let id = args["id"].as_str().unwrap_or("").to_string(); json!(blocking(move || super::serverauto2::try_conn(&i2, &id, &g2)).await?) }
+        // (0.13.0) Try it: the MCP server's tools, each marked reads or changes
+        Op::Call { f, args } if f == "conn_try" => { let (i2, g2) = (inner.clone(), guest.to_string()); let id = args["id"].as_str().unwrap_or("").to_string(); json!(blocking(move || super::serverauto2::conn_tools(&i2, &id, &g2)).await?) }
+        // (0.13.0) Add: what the person pasted (a URL, a command, any app's JSON, a claude mcp add line, Codex TOML)
+        Op::Call { f, args } if f == "conn_add" => {
+            if is_viewer(inner, guest) { return Err(VIEWER_NO.into()) }
+            json!(super::serverauto2::conn_add(inner, args["text"].as_str().unwrap_or(""), args["name"].as_str().unwrap_or(""), guest, args["person"] == true)?)
+        }
+        // (0.13.0) a session in a window of this machine's own device finished a turn ("when a session finishes")
+        Op::Call { f, args } if f == "auto2_session_done" => {
+            if !is_owner(inner, guest) || is_viewer(inner, guest) { return Err("Only the machine's owner says that".into()) }
+            let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
+            let files: Vec<String> = args["files"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(500).collect()).unwrap_or_default();
+            let (i2, root, sid, title, answer) = (inner.clone(), s("root"), s("sid"), s("title"), s("answer"));
+            std::thread::spawn(move || super::serverauto2::session_ended(&i2, &root, &sid, &title, &answer, &files));
+            json!(true)
+        }
+        Op::Call { f, args } if f == "conn_delete" => { super::serverauto2::conn_delete(inner, args["id"].as_str().unwrap_or(""), guest)?; json!(true) }
         Op::Call { f, args } if f == "outbox_act" => json!(super::serverauto2::out_act(inner, args["id"].as_str().unwrap_or(""), args["op"].as_str().unwrap_or(""), guest)?),
         // (0.8.1) runs: the machine's queue and path (Agents → Runs); each device sees every run here
         Op::Call { f, .. } if f == "agents_list" => {
@@ -877,40 +894,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let (added, kept) = blocking(move || crate::core::serversetup::apply_setup(&home, &files)).await?;
             json!({ "added": added, "kept": kept })
         }
-        // the project's automations on this machine (0.6.6)
-        Op::Call { f, args } if f == "auto_state" => json!(super::serverauto::load(inner, args["root"].as_str().unwrap_or(""))),
-        Op::Call { f, args } if f == "auto_save" => {
-            let a: crate::core::automation::Automation = serde_json::from_value(args["automation"].clone()).map_err(|e| format!("Not a Tern automation: {e}"))?;
-            json!(super::serverauto::save(inner, args["root"].as_str().unwrap_or(""), a, guest)?)
-        }
-        Op::Call { f, args } if f == "auto_act" => {
-            let (i2, a2, g2) = (inner.clone(), args.clone(), guest.to_string());
-            json!(blocking(move || { let (r, id, rid) = (a2["root"].as_str().unwrap_or(""), a2["id"].as_str().unwrap_or(""), a2["run"].as_str().unwrap_or(""));
-                let op = a2["op"].as_str().unwrap_or("");
-                // (0.11.0) an automation is changed by who made it (their person) or the owner; Pause all by a member
-                // pauses only their own automations
-                if op != "pause" { if let Some(x) = super::serverauto::load(&i2, r).automations.iter().find(|x| x.id == id) { if !may_change_auto(&i2, &g2, &x.by_id) { return Err("Only who made it (or the server's owner) changes it".into()) } } }
-                if op == "pause" && !is_owner(&i2, &g2) {
-                    let on = a2["paused"].as_bool().unwrap_or(true);
-                    let mine: Vec<String> = super::serverauto::load(&i2, r).automations.iter().filter(|x| may_change_auto(&i2, &g2, &x.by_id) && !x.by_id.is_empty()).map(|x| x.id.clone()).collect();
-                    for id in &mine { super::serverauto::set_on(&i2, r, id, !on); }
-                    return Ok(format!("{} of your automations {}", mine.len(), if on { "paused" } else { "on again" }))
-                }
-                match op {
-                    "delete" => Ok(super::serverauto::delete(&i2, r, id).to_string()),
-                    "on" => { if let Some(why) = super::serverauto::load(&i2, r).automations.iter().find(|x| x.id == id).and_then(crate::core::automation::consent_needed) { return Err(why) } Ok(super::serverauto::set_on(&i2, r, id, true).to_string()) }
-                    // (0.9.5) the person's Allow, from a device (Claude's tool has no way to it)
-                    "consent" => Ok(super::serverauto::give_consent(&i2, r, id).to_string()),
-                    "off" => Ok(super::serverauto::set_on(&i2, r, id, false).to_string()),
-                    "run" | "test" => { let it = &a2["item"]; let item = crate::core::automation::Item { id: format!("manual-{}", now_ms()), title: it["title"].as_str().unwrap_or("Run now").into(), text: it["text"].as_str().unwrap_or("").into(), url: it["url"].as_str().unwrap_or("").into() }; super::serverauto::start(&i2, r, id, item, a2["op"] == "test").ok_or("Could not start it".to_string()) }
-                    "answer" => super::serverauto::answer(&i2, r, id, rid, a2["go"].as_bool().unwrap_or(true)),
-                    "stop" => { super::serverauto::stop(&i2, r, id, rid); Ok("Stopped".into()) }
-                    "pause" => { super::serverauto::edit(&i2, r, |st| st.paused = a2["paused"].as_bool().unwrap_or(true)); Ok("ok".into()) }
-                    "run_from" => super::serverauto::run_from(&i2, r, id, rid, a2["step"].as_u64().unwrap_or(1).max(1) as usize - 1),
-                    "check" => super::serverauto::check_now(&i2, r, id).map(|_| "Checking now".to_string()),
-                    o => Err(format!("No automation action {o}")),
-                } }).await?)
-        }
+        // (0.13.0) auto_state / auto_save / auto_act (the older automations of steps, 0.6.6) are gone
         Op::Call { f, args } if f == "team_new_session" => {
             let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
             { let sid = super::serverteam::new_session_in(inner, &s("root"), &s("title"), &s("model"), &s("effort"), &s("mode"), &s("role"), guest, args["sid"].as_str(), args["worktree"] == true, &s("repo"))?;
@@ -1127,8 +1111,6 @@ pub async fn ask_guest(sid: &str, tool: &str, args: &serde_json::Value, secs: u6
     // the team of a project on this machine lives here: its tools are answered here, window or not
     if let Some(i) = inner.upgrade() {
         if let Some(r) = super::serverteam::tool(&i, sid, tool, args).await { return r }
-        // the project's automations live here too
-        if tool == "tern_automation" { let (i2, s2, a2) = (i.clone(), sid.to_string(), args.clone()); if let Ok(Some(r)) = tokio::task::spawn_blocking(move || super::serverauto::tool(&i2, &s2, &a2)).await { return r } }
     }
     let n = ASK_NEXT.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = oneshot::channel();
@@ -1334,7 +1316,7 @@ pub const VIEWER_NO: &str = "You can open and watch here (viewer). Ask the serve
 fn viewer_may(op: &Op) -> bool {
     match op {
         Op::Ping | Op::ListDir { .. } | Op::Read { .. } | Op::GitStatus { .. } | Op::GitBranch { .. } | Op::GitShowHead { .. } | Op::Patch { .. } | Op::Attach { .. } => true,
-        Op::Call { f, .. } => ["sessions", "conversation", "machine", "my_zone", "usage", "team_state", "history", "transcript", "files", "index", "search_text", "outline", "health", "fs_changes", "proc_rss", "auto2_list", "agents_list", "auto_state", "srv_tabs", "tools", "team", "my_account"].contains(&f.as_str()),
+        Op::Call { f, .. } => ["sessions", "conversation", "machine", "my_zone", "usage", "team_state", "history", "transcript", "files", "index", "search_text", "outline", "health", "fs_changes", "proc_rss", "auto2_list", "agents_list", "srv_tabs", "tools", "team", "my_account"].contains(&f.as_str()),
         _ => false,
     }
 }
@@ -1853,9 +1835,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         if !answered_here { fan_out(s, &sid, seq, &ev, None); keep(s, seq, ev); }
         drop(m);
         // a turn ended: the machine's team goes on (its task's report, checks, the next task), with or without a window
-        if cost_now > 0.0 && key == sid { let e = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid); if let Some(e) = e { add_usage(&inner, &e.by_id, &e.account, cost_now); }
-            // a turn an automation's run asked for counts toward that automation's day
-            let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverauto::session_cost(&i, &s2, cost_now)); }
+        if cost_now > 0.0 && key == sid { let e = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid); if let Some(e) = e { add_usage(&inner, &e.by_id, &e.account, cost_now); } }
         if let Some((failed, stopped)) = turn_end { if key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::turn_end(&i, &s2, failed, stopped)); } }
         // B1: its Claude ended (with a task working it ends as failed); a question nobody can answer now is announced
         if ended && key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::claude_ended(&i, &s2)); }

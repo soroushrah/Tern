@@ -1621,104 +1621,8 @@ fn wait_live(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, f: impl Fn
     }
     panic!("never happened: {what}");
 }
-/// Automations of a server project (0.6.6): saved there, shown here, Run now runs there; one this window had for that
-/// project before moves there by itself.
-#[gpui_kit::test]
-fn a_server_projects_automations_live_on_the_server(cx: &mut TestAppContext) {
-    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let home = crate::core::remote::testkit::home("auto-ui", "/usr/bin/false");
-    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
-    let root_h = shop.to_string_lossy().to_string();
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
-    frame(cx, h);
-    let _ = crate::core::remote::link(&home.id);
-    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
-    let root = crate::core::remote::join(&home.id, &root_h);
-    cx.update(|cx| ws.update(cx, |w, cx| w.remote_open_folder(&root, cx)));
-    frame(cx, h);
-    // one made in this window before 0.6.6 for that project
-    let old: crate::core::automation::Automation = serde_json::from_value(json!({ "id": "au-old", "name": "Old one", "enabled": false, "project": root, "trigger": { "kind": "manual" }, "steps": [{ "kind": "notify", "text": "hi" }] })).unwrap();
-    cx.update(|cx| ws.update(cx, |w, _| w.saved.automations.push(old)));
-    let sync = |cx: &mut TestAppContext| { cx.update(|cx| ws.update(cx, |w, cx| { w.remote.synced.clear(); w.remote_sessions_sync(&root, cx); })); wait_for(cx, h, "read", |cx| cx.read(|cx| !ws.read(cx).remote.syncing.contains(&root))); };
-    sync(cx);
-    let there = || crate::core::remote::serverauto::load(&home.host.inner_arc(), &root_h);
-    for _ in 0..50 { if !there().automations.is_empty() { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
-    assert!(there().automations.iter().any(|a| a.id == "au-old" && a.project.as_deref() == Some(root_h.as_str())), "moved to the machine: {:?}", there().automations);
-    // a new one saved from here: on the machine, with this Mac's time zone
-    let new: crate::core::automation::Automation = serde_json::from_value(json!({ "id": "", "name": "Nightly", "enabled": false, "project": root, "trigger": { "kind": "manual" }, "steps": [{ "kind": "notify", "text": "done" }] })).unwrap();
-    let id = cx.update(|cx| ws.update(cx, |w, cx| w.auto_save(new, cx)));
-    let a = there().automations.into_iter().find(|a| a.id == id).expect("saved on the machine");
-    assert!(!a.tz.is_empty(), "its time zone kept");
-    // shown here as it is there, and Run now runs there
-    sync(cx);
-    assert!(cx.read(|cx| ws.read(cx).saved.automations.iter().any(|a| a.id == id && a.project.as_deref() == Some(root.as_str()))));
-    let rid = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start(&id, crate::core::automation::Item { id: "x".into(), title: "Now".into(), ..Default::default() }, false, cx))).expect("started there");
-    for _ in 0..100 { if there().automations.iter().find(|a| a.id == id).is_some_and(|a| a.runs.iter().any(|r| r.id == rid && r.status == "done")) { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
-    assert!(there().automations.iter().find(|a| a.id == id).is_some_and(|a| a.runs.iter().any(|r| r.id == rid && r.status == "done")), "the run ran on the machine");
-    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
-}
 
 // ------------------------------------------------------------------ review 0.6.6 (tests only; all ignored)
-/// B9. An automation deleted on the machine (by Claude there with tern_automation delete, or from another device)
-/// comes back: the window still has its copy, takes it for one "from before 0.6.6" and saves it on the machine again
-/// (`apply_server_autos`: `moved` only remembers what this window moved since it started).
-#[gpui_kit::test]
-fn review_066_an_automation_deleted_on_the_machine_stays_deleted(cx: &mut TestAppContext) {
-    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let home = crate::core::remote::testkit::home("rv66-del", "/usr/bin/false");
-    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
-    let root_h = shop.to_string_lossy().to_string();
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
-    frame(cx, h);
-    let _ = crate::core::remote::link(&home.id);
-    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
-    let root = crate::core::remote::join(&home.id, &root_h);
-    cx.update(|cx| ws.update(cx, |w, cx| w.remote_open_folder(&root, cx)));
-    frame(cx, h);
-    let sync = |cx: &mut TestAppContext| { cx.update(|cx| ws.update(cx, |w, cx| { w.remote.synced.clear(); w.remote_sessions_sync(&root, cx); })); wait_for(cx, h, "read", |cx| cx.read(|cx| !ws.read(cx).remote.syncing.contains(&root))); };
-    let there = || crate::core::remote::serverauto::load(&home.host.inner_arc(), &root_h);
-    // made on the machine (as another device or Claude there would), shown here
-    let a: crate::core::automation::Automation = serde_json::from_value(json!({ "id": "", "name": "Nightly", "enabled": true, "trigger": { "kind": "schedule", "at": "03:00" }, "steps": [{ "kind": "notify", "text": "done" }] })).unwrap();
-    let id = crate::core::remote::serverauto::save(&home.host.inner_arc(), &root_h, a, "").unwrap();
-    sync(cx);
-    assert!(cx.read(|cx| ws.read(cx).saved.automations.iter().any(|a| a.id == id)), "shown here");
-    // deleted there
-    assert!(crate::core::remote::serverauto::delete(&home.host.inner_arc(), &root_h, &id));
-    sync(cx); std::thread::sleep(std::time::Duration::from_millis(300)); sync(cx);
-    let (on_machine, here) = (there().automations.iter().any(|a| a.id == id), cx.read(|cx| ws.read(cx).saved.automations.iter().any(|a| a.id == id)));
-    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
-    println!("OBS after it was deleted on the machine and the window read the machine twice: on the machine again: {on_machine}; in the window: {here}");
-    assert!(!on_machine && !here, "the deleted automation is back (on the machine: {on_machine}, in the window: {here}), enabled, with its schedule");
-}
-/// B10. An automation of that project the machine does not take (here: one with no steps yet; the same for a call
-/// that fails as the link drops) is lost: the window notes it as moved before it asks, ignores the answer, says "now
-/// runs on the other machine", and at the next read replaces its list for that project with the machine's.
-#[gpui_kit::test]
-fn review_066_an_automation_the_machine_does_not_take_is_not_lost(cx: &mut TestAppContext) {
-    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let home = crate::core::remote::testkit::home("rv66-lost", "/usr/bin/false");
-    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
-    let root_h = shop.to_string_lossy().to_string();
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
-    frame(cx, h);
-    let _ = crate::core::remote::link(&home.id);
-    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
-    let root = crate::core::remote::join(&home.id, &root_h);
-    cx.update(|cx| ws.update(cx, |w, cx| w.remote_open_folder(&root, cx)));
-    frame(cx, h);
-    // from before 0.6.6: a draft with its schedule set and no steps yet
-    let old: crate::core::automation::Automation = serde_json::from_value(json!({ "id": "au-draft", "name": "Draft", "describe": "Every morning, sum up yesterday's commits", "enabled": false, "project": root, "trigger": { "kind": "schedule", "at": "09:00" }, "steps": [] })).unwrap();
-    cx.update(|cx| ws.update(cx, |w, _| w.saved.automations.push(old)));
-    let sync = |cx: &mut TestAppContext| { cx.update(|cx| ws.update(cx, |w, cx| { w.remote.synced.clear(); w.remote_sessions_sync(&root, cx); })); wait_for(cx, h, "read", |cx| cx.read(|cx| !ws.read(cx).remote.syncing.contains(&root))); };
-    sync(cx);
-    let said = cx.read(|cx| ws.read(cx).saved.automations.iter().any(|a| a.id == "au-draft"));
-    std::thread::sleep(std::time::Duration::from_millis(300)); sync(cx);
-    let on_machine = crate::core::remote::serverauto::load(&home.host.inner_arc(), &root_h).automations.iter().any(|a| a.id == "au-draft");
-    let here = cx.read(|cx| ws.read(cx).saved.automations.iter().any(|a| a.id == "au-draft"));
-    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
-    println!("OBS the draft after the first read: in the window: {said}; after the second: on the machine: {on_machine}, in the window: {here}");
-    assert!(on_machine || here, "the automation is nowhere any more: the machine refused it and the window dropped its own copy");
-}
 
 /// The machine runs the team (0.6.5): a task handed out there shows on the laptop as it goes, with its Inbox item;
 /// approving it on the laptop approves it there.
@@ -3549,66 +3453,7 @@ fn a_manager_hands_out_tasks_and_reports_come_back(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// (0.10.0) A window automation of a project the user closed does not open its tab again (it came back at every run):
-/// the run fails with "<project> is closed in Tern: open it to run this automation", and no project is added.
-#[gpui_kit::test]
-fn an_automation_does_not_reopen_a_closed_project(cx: &mut TestAppContext) {
-    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe { std::env::set_var("TERN_AUTOMATION_FAKE", "YES - it is a bug"); }
-    let (st, _root) = agents_state("auto-closed");
-    let (h, ws) = open(cx, st);
-    frame(cx, h);
-    let closed = std::env::temp_dir().join(format!("tern-auto-closed-shop-{}", std::process::id())); std::fs::create_dir_all(&closed).unwrap();
-    let a: crate::core::automation::Automation = serde_json::from_value(json!({"id": "auc", "name": "Nightly", "enabled": true, "project": closed.to_string_lossy(), "trigger": {"kind": "manual"},
-        "steps": [{"kind": "session", "title": "Night worker", "model": "sonnet", "worktree": false}]})).unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(a, cx); }));
-    let before = cx.read(|cx| ws.read(cx).saved.projects.len());
-    let _ = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("auc", crate::core::automation::Item { id: "n1".into(), title: "Now".into(), ..Default::default() }, false, cx)));
-    for _ in 0..100 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); if cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "auc").is_some_and(|a| a.runs.first().is_some_and(|r| r.status == "failed"))) { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
-    let run = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "auc").unwrap().runs[0].clone());
-    assert_eq!(run.status, "failed", "{:?}", run.log);
-    assert!(run.log.iter().any(|l| l.contains("is closed in Tern: open it to run this automation")), "{:?}", run.log);
-    assert_eq!(cx.read(|cx| ws.read(cx).saved.projects.len()), before, "no project tab opened for it");
-    let _ = std::fs::remove_dir_all(&closed);
-}
 
-/// An automation's run goes through its steps: Decide (Claude says yes), a new session, the task handed over, its
-/// report waited for, a notification; the run is in the history, the Inbox has it, and its page shows the flow.
-#[gpui_kit::test]
-fn an_automation_runs_its_steps_and_reports(cx: &mut TestAppContext) {
-    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe { std::env::set_var("TERN_AUTOMATION_FAKE", "YES - it is a bug"); }
-    let (st, root) = agents_state("auto");
-    let (h, ws) = open(cx, st);
-    frame(cx, h);
-    let a: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au1", "name": "Bugs to a worker", "enabled": true, "project": root.clone(), "trigger": {"kind": "manual"},
-        "steps": [{"kind": "filter", "prompt": "Go on only for bugs"}, {"kind": "session", "title": "Bug worker", "model": "sonnet", "worktree": false},
-                  {"kind": "send", "text": "Fix this bug:\n{{item}}"}, {"kind": "wait_report", "minutes": 0}, {"kind": "notify", "text": "Fixed {{item.title}}"}]})).unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(a, cx); }));
-    let rid = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("au1", crate::core::automation::Item { id: "c1".into(), title: "Login crashes".into(), text: "Steps: open login".into(), url: String::new() }, false, cx))).unwrap();
-    // Decide runs on a background thread: its answer comes back as an event
-    for _ in 0..200 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); let st = cx.read(|cx| ws.read(cx).saved.automations[0].runs[0].status.clone()); if st == "waiting" { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
-    let run = cx.read(|cx| ws.read(cx).saved.automations[0].runs.iter().find(|r| r.id == rid).cloned().unwrap());
-    assert_eq!(run.status, "waiting", "waiting for the report: {:?}", run.log);
-    assert_eq!(&run.steps[..4], &["done", "done", "done", "waiting"]);
-    let worker = run.session.clone().expect("a session was started");
-    assert_eq!(cx.read(|cx| ws.read(cx).sess(&worker).unwrap().title.clone()), "Bug worker");
-    finish_turn(cx, h, &ws, &worker, "Fixed the crash in login.");
-    let run = cx.read(|cx| ws.read(cx).saved.automations[0].runs.iter().find(|r| r.id == rid).cloned().unwrap());
-    assert_eq!(run.status, "done", "{:?}", run.log);
-    assert_eq!(run.report.as_deref(), Some("Fixed the crash in login."));
-    assert!(cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().any(|i| i.kind == "run" && i.summary.contains("Fixed the crash"))), "the run is in the Inbox");
-    // a Decide that says no: the run ends quietly (history only)
-    unsafe { std::env::set_var("TERN_AUTOMATION_FAKE", "NO - a greeting"); }
-    let rid2 = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("au1", crate::core::automation::Item { id: "c2".into(), title: "Hello".into(), ..Default::default() }, false, cx))).unwrap();
-    for _ in 0..200 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); if cx.read(|cx| ws.read(cx).saved.automations[0].runs.iter().any(|r| r.id == rid2 && r.status == "skipped")) { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
-    assert!(cx.read(|cx| ws.read(cx).saved.automations[0].runs.iter().any(|r| r.id == rid2 && r.status == "skipped")));
-    // its page
-    cx.update(|cx| ws.update(cx, |w, cx| { w.open_agents(cx); w.agents.page = crate::ui::agents::Page::Automation("au1".into()); }));
-    frame(cx, h);
-    assert!(drawn("au-toggle") && drawn("au-run") && drawn("au-edit"), "the automation's page");
-    let _ = std::fs::remove_dir_all(&root);
-}
 
 /// Everything in Agents can be done by Claude from the chat: the team, tasks, automations, the Inbox, checks.
 #[gpui_kit::test]
@@ -3636,25 +3481,11 @@ fn claude_sets_up_agents_from_the_chat(cx: &mut TestAppContext) {
     assert!(ask(cx, "tern_session_update", json!({"session": "Worker 1", "role": "manager"})).is_ok());
     assert_eq!(cx.read(|cx| ws.read(cx).sess("s-w1").unwrap().role.clone()).as_deref(), Some("manager"));
     assert_eq!(cx.read(|cx| ws.read(cx).sess("s-mgr").unwrap().role.clone()), None, "one manager");
-    let saved = ask(cx, "tern_automation", json!({"op": "save", "automation": {"name": "ClickUp to Claude", "enabled": true,
-        "trigger": {"kind": "watch", "prompt": "With ClickUp: tasks assigned to me", "every_min": 5},
-        "steps": [{"kind": "session", "title": "ClickUp worker", "worktree": false}, {"kind": "send", "text": "Do: {{item}}"}, {"kind": "wait_report"}]}})).unwrap();
-    assert!(saved.contains("Made automation ClickUp to Claude") && saved.contains("It is on"), "{saved}");
-    let a = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.name == "ClickUp to Claude").cloned().unwrap());
-    assert_eq!(a.project.as_deref(), Some(root.as_str()), "works in this project");
-    // a change gives only what changes: the rest (on, its steps) stays
-    assert!(ask(cx, "tern_automation", json!({"op": "save", "automation": {"id": a.id, "trigger": {"kind": "watch", "prompt": "With ClickUp: tasks assigned to me", "every_min": 10}}})).is_ok());
-    let b = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|x| x.id == a.id).cloned().unwrap());
-    assert!(b.enabled && b.steps.len() == 3 && matches!(b.trigger, crate::core::automation::Trigger::Watch { every_min: 10, .. }), "a partial change keeps it on and keeps its steps");
-    assert_eq!(cx.read(|cx| ws.read(cx).saved.automations.len()), 1, "changed, not added");
-    assert!(ask(cx, "tern_automation", json!({"op": "pause_all"})).is_ok() && cx.read(|cx| ws.read(cx).saved.automations_paused));
-    assert!(ask(cx, "tern_automation", json!({"op": "resume_all"})).is_ok() && !cx.read(|cx| ws.read(cx).saved.automations_paused));
-    assert!(ask(cx, "tern_automation", json!({"op": "answer", "id": a.id, "go": true})).is_err(), "nothing waits at an Ask me step");
-    assert!(ask(cx, "tern_automation", json!({"op": "disable", "id": "ClickUp to Claude"})).is_ok());
-    assert!(!cx.read(|cx| ws.read(cx).saved.automations[0].enabled));
-    assert!(ask(cx, "tern_automation", json!({"op": "save", "automation": {"name": "bad", "trigger": {"kind": "nope"}}})).is_err(), "checked before saved");
+    // (0.13.0) automations are the machine's (tern_automate); turning one on and approving it is the person's alone
+    assert!(ask(cx, "tern_automate", json!({"op": "on", "id": "x"})).unwrap_err().contains("Only the person"));
+    assert!(ask(cx, "tern_automation", json!({"op": "save", "automation": {"name": "x"}})).is_err(), "the older kind is gone");
     let all = ask(cx, "tern_agents", json!({})).unwrap();
-    assert!(all.contains("ClickUp to Claude") && all.contains("off") && all.contains("Opus worker"), "{all}");
+    assert!(all.contains("Opus worker") && all.contains("Automations: none yet"), "{all}");
     assert!(ask(cx, "tern_project_checks", json!({"checks": ["npm test"]})).unwrap().contains("npm test"));
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().checks.clone()), vec!["npm test".to_string()]);
     assert!(ask(cx, "tern_inbox", json!({})).unwrap().contains("empty"));
@@ -3677,80 +3508,12 @@ fn claude_sets_up_agents_from_the_chat(cx: &mut TestAppContext) {
 }
 
 
-/// A test run decides for real but sends and starts nothing; a watcher's first check only notes what is there; an
-/// Ask me step waits for the user (from the Inbox) and the item goes away when answered.
-#[gpui_kit::test]
-fn automations_test_runs_first_checks_and_ask_me(cx: &mut TestAppContext) {
-    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe { std::env::set_var("TERN_AUTOMATION_FAKE", "YES"); }
-    let (st, root) = agents_state("auto2");
-    let (h, ws) = open(cx, st);
-    frame(cx, h);
-    let _ = crate::core::remote::take_ui();
-    let pump = |cx: &mut TestAppContext, done: &dyn Fn(&Workspace) -> bool| { for _ in 0..200 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); if cx.read(|cx| done(ws.read(cx))) { return } std::thread::sleep(std::time::Duration::from_millis(20)); } };
-    let a: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au2", "name": "Reply drafts", "enabled": true, "project": root.clone(), "trigger": {"kind": "manual"},
-        "steps": [{"kind": "filter", "prompt": "only questions"}, {"kind": "session", "title": "Drafts", "reuse": true}, {"kind": "send", "text": "Draft a reply to {{item}}"}, {"kind": "wait_report"}, {"kind": "ask_me", "text": "Send this? {{report}}"}, {"kind": "act", "prompt": "Send {{report}}", "tools": ["mcp__chat__send_message"]}]})).unwrap();
-    // (0.9.5) its Act step is done for the person only after their Allow
-    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(a, cx); w.auto_allow("au2", cx); }));
-    let sessions_before = cx.read(|cx| ws.read(cx).project().unwrap().sessions.len());
-    // a test run: every step only says what it would do
-    let rid = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("au2", crate::core::automation::Item { id: "t1".into(), title: "Can we meet?".into(), ..Default::default() }, true, cx))).unwrap();
-    pump(cx, &|w| w.saved.automations[0].runs.iter().any(|r| r.id == rid && r.status != "running"));
-    let run = cx.read(|cx| ws.read(cx).saved.automations[0].runs.iter().find(|r| r.id == rid).cloned().unwrap());
-    assert_eq!(run.status, "done", "{:?}", run.log);
-    assert!(run.log.iter().any(|l| l.starts_with("Would start the session")) && run.log.iter().any(|l| l.starts_with("Would do: Send")), "{:?}", run.log);
-    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().sessions.len()), sessions_before, "a test run starts no session");
-    assert!(cx.read(|cx| ws.read(cx).project().unwrap().inbox.is_empty()), "nor an Inbox item");
-    // a real run stops at Ask me; the Inbox item answers it
-    let rid = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("au2", crate::core::automation::Item { id: "t2".into(), title: "Can we meet?".into(), ..Default::default() }, false, cx))).unwrap();
-    pump(cx, &|w| w.saved.automations[0].runs.iter().any(|r| r.id == rid && r.status == "waiting"));
-    let worker = cx.read(|cx| ws.read(cx).saved.automations[0].runs.iter().find(|r| r.id == rid).unwrap().session.clone().unwrap());
-    finish_turn(cx, h, &ws, &worker, "Sure, 3pm works.");
-    let ask = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.kind == "ask").cloned()).expect("Ask me is in the Inbox");
-    assert!(ask.summary.contains("3pm"));
-    // (0.8.0) the question is under Needs you in the one list, answered on its row
-    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
-    frame(cx, h);
-    click(cx, h, &format!("ag-go-{rid}"));
-    pump(cx, &|w| w.saved.automations[0].runs.iter().any(|r| r.id == rid && r.status == "done"));
-    assert_eq!(cx.read(|cx| ws.read(cx).saved.automations[0].runs.iter().find(|r| r.id == rid).unwrap().status.clone()), "done");
-    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.id == ask.id).unwrap().state.clone()), "approved", "answered: not waiting any more");
-    // a watcher: the first check only notes the items there; the next starts runs for new ones
-    let w: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au3", "name": "Watch", "enabled": true, "project": root.clone(), "trigger": {"kind": "watch", "prompt": "x", "every_min": 5}, "steps": [{"kind": "notify", "text": "{{item.title}}"}]})).unwrap();
-    cx.update(|cx| ws.update(cx, |ws2, cx| { ws2.auto_save(w, cx); }));
-    cx.update(|cx| ws.update(cx, |w, cx| w.on_auto(&["watch", "au3"], Ok(json!({"text": "[{\"id\":\"a\",\"title\":\"old one\"}]", "cost": 0.01})), cx)));
-    let a3 = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au3").cloned().unwrap());
-    assert!(a3.runs.is_empty() && a3.seen == vec!["a".to_string()] && a3.primed, "the first check only notes it");
-    cx.update(|cx| ws.update(cx, |w, cx| w.on_auto(&["watch", "au3"], Ok(json!({"text": "[{\"id\":\"a\",\"title\":\"old one\"},{\"id\":\"b\",\"title\":\"new one\"}]", "cost": 0.01})), cx)));
-    let a3 = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au3").cloned().unwrap());
-    assert_eq!(a3.runs.len(), 1, "one run, for the new item");
-    assert_eq!(a3.runs[0].item.title, "new one");
-    assert_eq!(a3.last_found, Some((2, 1)));
-    assert!((a3.cost - 0.02).abs() < 1e-9, "its checks are costed");
-    // 7 new items: 5 runs now, the other 2 at the next check (none lost)
-    let seven: Vec<serde_json::Value> = (0..7).map(|k| json!({"id": format!("n{k}"), "title": format!("item {k}")})).collect();
-    let text = serde_json::to_string(&seven).unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| w.on_auto(&["watch", "au3"], Ok(json!({"text": text.clone(), "cost": 0.0})), cx)));
-    assert_eq!(cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au3").unwrap().runs.len()), 6);
-    cx.update(|cx| ws.update(cx, |w, cx| w.on_auto(&["watch", "au3"], Ok(json!({"text": text.clone(), "cost": 0.0})), cx)));
-    let titles: Vec<String> = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au3").unwrap().runs.iter().map(|r| r.item.title.clone()).collect());
-    assert_eq!(titles.len(), 8, "the 2 left start at the next check: {titles:?}");
-    for k in 0..7 { assert!(titles.contains(&format!("item {k}")), "item {k} ran"); }
-    // a Go on for a run that is not waiting at Ask me any more does nothing
-    let before = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au2").unwrap().runs.iter().find(|r| r.id == rid).cloned().unwrap());
-    cx.update(|cx| ws.update(cx, |w, cx| w.auto_answer("au2", &rid, true, cx)));
-    let after = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au2").unwrap().runs.iter().find(|r| r.id == rid).cloned().unwrap());
-    assert_eq!((after.status.clone(), after.log.len()), (before.status.clone(), before.log.len()), "a finished run is not started again");
-    let _ = std::fs::remove_dir_all(&root);
-}
 
-/// Round 3: what a quit leaves behind ends as interrupted; a daily job made after its time waits for tomorrow; an Inbox
-/// item gets the files its turn changed (also by shell commands); a run ends once and its task with it; a check that
-/// comes back after Pause all starts nothing.
+/// Round 3: what a quit leaves behind ends as interrupted; an Inbox item gets the files its turn changed (also by shell
+/// commands).
 #[gpui_kit::test]
 fn agents_recover_after_a_quit_and_runs_end_once(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe { std::env::set_var("TERN_AUTOMATION_FAKE", "YES"); }
     let (st, root) = agents_state("auto3");
     let (h, ws) = open(cx, st);
     frame(cx, h);
@@ -3758,80 +3521,29 @@ fn agents_recover_after_a_quit_and_runs_end_once(cx: &mut TestAppContext) {
     let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
     // a task that was working when Tern quit, and one still waiting behind it
     let (t1, t2) = cx.update(|cx| ws.update(cx, |w, cx| (w.team_send(&pid, Some("s-mgr"), "s-w1", "Fix login", "Fix it", None, cx).unwrap(), w.team_send(&pid, Some("s-mgr"), "s-w1", "Add tests", "Add them", None, cx).unwrap())));
-    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s-w1") { s.convo.status = crate::core::session::Status::Done; } w.auto.boot = crate::core::automation::now() + 1000; w.team_reconcile(cx); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s-w1") { s.convo.status = crate::core::session::Status::Done; } w.auto.boot = crate::core::team::now() + 1000; w.team_reconcile(cx); }));
     let p = cx.read(|cx| ws.read(cx).project().unwrap().clone());
     let a = p.team.iter().find(|t| t.id == t1.id).unwrap();
     assert_eq!(a.status, "failed"); assert!(a.report.as_deref().unwrap_or("").starts_with("Interrupted"));
     assert!(p.inbox.iter().any(|i| i.task.as_deref() == Some(t1.id.as_str()) && i.failed), "the Inbox says so");
     assert_eq!(p.team.iter().find(|t| t.id == t2.id).unwrap().status, "working", "the waiting task is handed out");
-    // a daily job made after today's time does not run now
-    let ((hh, mm), _, _) = crate::ui::automations::local_now();
-    let past = if (hh, mm) >= (0, 1) { format!("{:02}:{:02}", if mm == 0 { hh.saturating_sub(1) } else { hh }, if mm == 0 { 59 } else { mm - 1 }) } else { "00:00".into() };
-    let d: crate::core::automation::Automation = serde_json::from_value(json!({"id": "", "name": "Daily", "enabled": true, "project": root.clone(), "trigger": {"kind": "schedule", "at": past}, "steps": [{"kind": "notify", "text": "hi"}]})).unwrap();
-    let did = cx.update(|cx| ws.update(cx, |w, cx| w.auto_save(d, cx)));
-    cx.update(|cx| ws.update(cx, |w, cx| w.auto_tick(cx)));
-    assert!(cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == did).unwrap().runs.is_empty()), "a daily job made after its time waits for tomorrow");
-    assert!(cx.read(|cx| { let w = ws.read(cx); w.auto_next(w.saved.automations.iter().find(|a| a.id == did).unwrap()) }).is_some_and(|n| !n.starts_with("today") && n != "soon"));
     // the files a turn changed (its checkpoint, made after the turn ended) go on its Inbox item
     cx.update(|cx| ws.update(cx, |w, _| { w.chat.verify_task.entry("s-w1".into()).or_default().push_back(None); }));
     finish_turn(cx, h, &ws, "s-w1", "Tests added.");
     cx.update(|cx| ws.update(cx, |w, cx| w.team_checkpoint("s-w1", &root, &["tests/login_test.sh".to_string()], cx)));
     let item = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.task.as_deref() == Some(t2.id.as_str())).cloned().unwrap());
     assert!(item.files.iter().any(|f| f.ends_with("/tests/login_test.sh")), "{:?}", item.files);
-    // a run stopped while its session works: the task is cancelled; ending it again changes nothing
-    let r: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au4", "name": "Work", "enabled": true, "project": root.clone(), "trigger": {"kind": "manual"}, "steps": [{"kind": "session", "title": "Run worker"}, {"kind": "send", "text": "Do {{item}}"}, {"kind": "wait_report"}]})).unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(r, cx); }));
-    let rid = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("au4", crate::core::automation::Item { id: "x".into(), title: "x".into(), ..Default::default() }, false, cx))).unwrap();
-    let task = cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.run.as_deref() == Some(rid.as_str())).cloned()).expect("the run gave a session a task");
-    cx.update(|cx| ws.update(cx, |w, cx| w.auto_stop("au4", &rid, cx)));
-    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == task.id).unwrap().status.clone()), "cancelled");
-    let inbox_n = cx.read(|cx| ws.read(cx).project().unwrap().inbox.len());
-    cx.update(|cx| ws.update(cx, |w, cx| w.auto_finish("au4", &rid, "failed", "late error", cx)));
-    let run = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au4").unwrap().runs[0].clone());
-    assert_eq!(run.status, "stopped", "a run ends once");
-    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().inbox.len()), inbox_n, "and files nothing twice");
-    // a check that comes back after Pause all starts nothing
-    let wa: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au5", "name": "W", "enabled": true, "skip_existing": false, "project": root.clone(), "trigger": {"kind": "watch", "prompt": "x", "every_min": 5}, "steps": [{"kind": "notify", "text": "{{item.title}}"}]})).unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(wa, cx); w.saved.automations_paused = true; w.on_auto(&["watch", "au5"], Ok(json!({"text": "[{\"id\":\"a\",\"title\":\"one\"}]", "cost": 0.0})), cx); w.saved.automations_paused = false; }));
-    let a5 = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au5").cloned().unwrap());
-    assert!(a5.runs.is_empty() && a5.seen.is_empty(), "nothing started, nothing marked seen");
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Round 4: a stopped run ignores a late Decide answer; a flow that hands work over without a Wait still files the
-/// report; turning a daily job on from the chat does not run it at once; failing checks send the work back by themselves.
+/// Round 4: failing checks send the work back by themselves; a fix round that changes nothing waits in the Inbox.
 #[gpui_kit::test]
 fn runs_stay_stopped_and_reports_always_land(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe { std::env::set_var("TERN_AUTOMATION_FAKE", "YES"); }
     let (st, root) = agents_state("auto4");
     let (h, ws) = open(cx, st);
     frame(cx, h);
     let _ = crate::core::remote::take_ui();
-    // a run stopped while its Decide call is out: the answer coming back later changes nothing
-    let a: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au6", "name": "Decide", "enabled": true, "project": root.clone(), "trigger": {"kind": "manual"}, "steps": [{"kind": "filter", "prompt": "yes?"}, {"kind": "notify", "text": "sent"}]})).unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(a, cx); }));
-    let rid = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("au6", crate::core::automation::Item { id: "1".into(), title: "x".into(), ..Default::default() }, false, cx))).unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_stop("au6", &rid, cx); w.on_auto(&["step", "au6", &rid, "filter"], Ok(json!({"text": "YES", "cost": 0.01})), cx); }));
-    let r = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au6").unwrap().runs[0].clone());
-    assert_eq!(r.status, "stopped", "{:?}", r.log);
-    assert!(!r.log.iter().any(|l| l.starts_with("Decided yes")), "the late answer is ignored");
-    // Hand over without Wait: the run waits at its end and the report lands in the Inbox
-    let b: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au7", "name": "Handover", "enabled": true, "project": root.clone(), "trigger": {"kind": "manual"}, "steps": [{"kind": "session", "title": "H worker"}, {"kind": "send", "text": "Do {{item}}"}]})).unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(b, cx); }));
-    let rid = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("au7", crate::core::automation::Item { id: "2".into(), title: "y".into(), ..Default::default() }, false, cx))).unwrap();
-    let run = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au7").unwrap().runs[0].clone());
-    assert_eq!(run.status, "waiting", "it waits for the report: {:?}", run.log);
-    finish_turn(cx, h, &ws, run.session.as_deref().unwrap(), "Did y.");
-    let run = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au7").unwrap().runs[0].clone());
-    assert_eq!(run.status, "done"); assert_eq!(run.report.as_deref(), Some("Did y."));
-    assert!(cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().any(|i| i.kind == "run" && i.summary.contains("Did y."))), "the report is in the Inbox");
-    let _ = rid;
-    // a daily job off since its time passed, turned on from the chat: no run now
-    let ((hh, mm), _, _) = crate::ui::automations::local_now();
-    let past = format!("{:02}:{:02}", if mm == 0 { hh.saturating_sub(1) } else { hh }, if mm == 0 { 59 } else { mm - 1 });
-    let d: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au8", "name": "Daily2", "enabled": false, "last_check": 1, "project": root.clone(), "trigger": {"kind": "schedule", "at": past}, "steps": [{"kind": "notify", "text": "hi"}]})).unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.automations.push(d); w.persist(); cx.notify(); }));
     let ask = |cx: &mut TestAppContext, tool: &str, args: serde_json::Value| -> Result<String, String> {
         let mut a = args; a["_cwd"] = json!(root.clone()); a["_sid"] = json!("s-mgr");
         let t = tool.to_string();
@@ -3839,10 +3551,6 @@ fn runs_stay_stopped_and_reports_always_land(cx: &mut TestAppContext) {
         for _ in 0..400 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); cx.run_until_parked(); if th.is_finished() { break } std::thread::sleep(std::time::Duration::from_millis(10)); }
         th.join().unwrap()
     };
-    assert!(ask(cx, "tern_automation", json!({"op": "enable", "id": "au8"})).is_ok());
-    cx.update(|cx| ws.update(cx, |w, cx| w.auto_tick(cx)));
-    assert!(cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au8").unwrap().runs.is_empty()), "turned on after its time: waits for tomorrow");
-    assert!(ask(cx, "tern_automation", json!({"op": "save", "automation": {"name": "Bad files", "trigger": {"kind": "files", "pattern": "src/{a,b"}, "steps": [{"kind": "notify", "text": "x"}]}})).is_err(), "an unreadable pattern is refused");
     // fix until the checks pass: a failing check sends the work back once
     assert!(ask(cx, "tern_project_checks", json!({"checks": ["false"], "fix_tries": 2})).unwrap().contains("up to 2"));
     let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
@@ -4108,12 +3816,11 @@ fn the_tree_and_open_files_follow_changes_made_outside_tern(cx: &mut TestAppCont
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 0.5.12: ideas are general and the user's own (kept by Claude or from an automation, shared in the project or not),
-/// and a run shows what each step did, and can run again from a step.
+/// 0.5.12: ideas are general and the user's own (kept by Claude, shared in the project or not); (0.13.0) New automation
+/// is one page of words, ideas and examples, with no form.
 #[gpui_kit::test]
-fn ideas_are_kept_and_runs_show_each_step(cx: &mut TestAppContext) {
+fn ideas_are_kept_and_new_automation_is_one_page(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe { std::env::set_var("TERN_AUTOMATION_FAKE", "YES"); }
     let (st, root) = agents_state("ideas");
     let _ = std::fs::remove_file(crate::core::automation::ideas_file(&root));
     let (h, ws) = open(cx, st);
@@ -4127,13 +3834,13 @@ fn ideas_are_kept_and_runs_show_each_step(cx: &mut TestAppContext) {
         th.join().unwrap()
     };
     // Claude keeps ideas for the user: one private, one shared with the team in the project
-    assert!(ask(cx, "tern_automation", json!({"op": "save_idea", "title": "Morning summary", "words": "Every weekday at 9:00, summarize yesterday's commits into the Inbox."})).is_ok());
-    let r = ask(cx, "tern_automation", json!({"op": "save_idea", "title": "Lint on push", "words": "When files under src/ change, run the linter and report problems.", "share": true})).unwrap();
+    assert!(ask(cx, "tern_automate", json!({"op": "save_idea", "title": "Morning summary", "words": "Every weekday at 9:00, summarize yesterday's commits into the Inbox."})).is_ok());
+    let r = ask(cx, "tern_automate", json!({"op": "save_idea", "title": "Lint on push", "words": "When files under src/ change, run the linter and report problems.", "share": true})).unwrap();
     assert!(r.contains(".tern/automation-ideas.json"), "{r}");
     assert!(std::fs::read_to_string(crate::core::automation::ideas_file(&root)).unwrap().contains("Lint on push"));
-    let list = ask(cx, "tern_automation", json!({"op": "ideas"})).unwrap();
+    let list = ask(cx, "tern_automate", json!({"op": "ideas"})).unwrap();
     assert!(list.contains("Morning summary") && list.contains("shared in the project") && list.contains("Flaky test hunt"), "{list}");
-    assert!(ask(cx, "tern_automation", json!({"op": "save_idea", "title": "", "words": "x"})).is_err());
+    assert!(ask(cx, "tern_automate", json!({"op": "save_idea", "title": "", "words": "x"})).is_err());
     // the New automation page shows them; × removes one
     cx.update(|cx| ws.update(cx, |w, cx| { w.agents.page = crate::ui::agents::Page::New; w.open_agents(cx); }));
     frame(cx, h); frame(cx, h);
@@ -4141,30 +3848,11 @@ fn ideas_are_kept_and_runs_show_each_step(cx: &mut TestAppContext) {
     assert!(drawn.iter().any(|k| k == "au-my-1") && drawn.iter().any(|k| k == "au-ideas-me"), "{drawn:?}");
     click(cx, h, "au-my-x-0");
     assert!(!cx.read(|cx| ws.read(cx).saved.ideas.iter().any(|i| i.title == "Morning summary")), "removed");
-    assert!(ask(cx, "tern_automation", json!({"op": "delete_idea", "idea": "Lint on push"})).is_ok());
+    assert!(ask(cx, "tern_automate", json!({"op": "delete_idea", "idea": "Lint on push"})).is_ok());
     assert!(!std::fs::read_to_string(crate::core::automation::ideas_file(&root)).unwrap().contains("Lint on push"));
-    // a run: each step says what it did; "Run again from here" goes on from that step with the same item
-    let a: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au9", "name": "Tell me", "enabled": true, "project": root.clone(), "trigger": {"kind": "manual"},
-        "steps": [{"kind": "notify", "text": "First {{item.title}}"}, {"kind": "notify", "text": "Second {{item.title}}"}]})).unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(a, cx); }));
-    let rid = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("au9", crate::core::automation::Item { id: "x".into(), title: "Hello".into(), ..Default::default() }, true, cx))).unwrap();
-    for _ in 0..100 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); if cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au9").unwrap().runs[0].status != "running") { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
-    let run = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au9").unwrap().runs.iter().find(|r| r.id == rid).cloned().unwrap());
-    assert_eq!(run.status, "done", "{:?}", run.log);
-    assert_eq!(run.notes.len(), 2, "{:?}", run.notes);
-    assert!(run.notes[1].contains("Second \"Hello\""), "(0.8.0: a card's title is one quoted line) {:?}", run.notes);
-    let got = ask(cx, "tern_automation", json!({"op": "get", "id": "au9"})).unwrap();
-    assert!(got.contains("2:done (") && got.contains("Second \"Hello\""), "{got}");
-    // open the second step in the flow and run again from it
-    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.page = crate::ui::agents::Page::Automation("au9".into()); w.agents.sel_run = Some(rid.clone()); w.open_agents(cx); }));
-    frame(cx, h);
-    click(cx, h, "flow-au9-1");
-    click(cx, h, "au-again-1");
-    for _ in 0..100 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); if cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au9").unwrap().runs.len() == 2 && ws.read(cx).saved.automations.iter().find(|a| a.id == "au9").unwrap().runs[0].status != "running") { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
-    let again = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au9").unwrap().runs[0].clone());
-    assert!(again.id != rid && again.status == "done" && again.dry && again.item.title == "Hello", "{again:?}");
-    assert!(again.notes[0] == run.notes[0] && again.notes[1].contains("Second \"Hello\"") && again.log[0].contains("Again from step 2"), "{:?} {:?}", again.notes, again.log);
-    assert!(ask(cx, "tern_automation", json!({"op": "run_from", "id": "au9", "step": 9})).is_err(), "no step 9");
+    // (0.13.0) New automation is one page: the words, Set it up, Ideas with Suggest more, Examples; no form
+    assert!(drawn.iter().any(|k| k == "au-build") && drawn.iter().any(|k| k == "au-tpl-0") && !drawn.iter().any(|k| k == "au-steps"), "{drawn:?}");
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 0.6.0: a save to another machine that was refused because the file changed there meanwhile (Claude worked on it
@@ -7638,47 +7326,68 @@ fn a_new_task_starts_a_session_in_the_chosen_project(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| ws.read(cx).agents.task.as_ref().unwrap().read(cx).value().is_empty()), "the box is cleared");
 }
 
-/// Agents v2 in the window (0.8.2): a machine's automations and connectors are listed with New automation; its page
-/// says what it does and has On/Off and Run now; a message waiting for a person is under Needs you with Send / Drop;
-/// the form opens with When, Where, What to do and Then.
+/// Agents in the window (0.8.2; 0.13.0): one AUTOMATIONS list (no machine headers while there is one place), New
+/// automation (one page, no form); an automation's page says what it does in plain words and has the On/Off switch,
+/// Run now, its budget, its runs and Ask Claude to change it; Connectors lists MCP servers with Add (paste), Try it,
+/// their secrets with Set, Remove; an old connector says it needs setting up again; Tell me while I am away is a
+/// webhook; a card waiting for a person is under Needs you.
 #[gpui_kit::test]
 fn a_machines_automations_and_what_waits_are_shown(cx: &mut TestAppContext) {
     let (st, _root) = agents_state("auto2ui");
     let (h, ws) = open(cx, st);
     frame(cx, h);
     let mid = "f".repeat(64);
-    let a: crate::core::remote::serverauto2::Auto2 = serde_json::from_value(json!({"id": "a1", "name": "Tracker to Claude", "on": true, "root": "/srv/shop", "what": "Fix this card", "when": {"kind": "connector", "connector": "c1", "every_min": 5}, "people": ["ann@x.io"], "then": {"reply": "send", "set": {"status": "In review"}}})).unwrap();
-    let c: crate::core::remote::serverauto2::Connector = serde_json::from_value(json!({"id": "c1", "name": "Our tracker", "kind": "command", "program": "/srv/tracker.sh", "secrets": ["TOKEN"]})).unwrap();
-    let o: crate::core::remote::serverauto2::Out = serde_json::from_value(json!({"id": "o1", "automation": "a1", "verb": "send", "input": {"to": "#support", "text": "Login fix is ready"}, "state": "held", "created": 1})).unwrap();
+    let a: crate::core::remote::serverauto2::Auto2 = serde_json::from_value(json!({"id": "a1", "name": "Tracker to Claude", "on": false, "root": "/srv/shop", "what": "Fix this card", "mode": "acceptEdits", "when": {"kind": "time", "at": "09:00", "days": ["mon", "wed"]}, "mcp": ["c1"], "changes": "ask", "day_usd": 5.0})).unwrap();
+    let c: crate::core::remote::serverauto2::Connector = serde_json::from_value(json!({"id": "c1", "name": "Tracker", "mcp": {"command": "npx", "args": ["-y", "tracker-mcp"], "env": {"TRACKER_TOKEN": "{{TRACKER_TOKEN}}"}}, "reads": ["list_tasks"]})).unwrap();
+    let old: crate::core::remote::serverauto2::Connector = crate::core::remote::serverauto2::convert(serde_json::from_value(json!({"id": "c2", "name": "Old chat", "kind": "command", "program": "/srv/chat.sh"})).unwrap());
+    let o: crate::core::remote::serverauto2::Out = serde_json::from_value(json!({"id": "o1", "automation": "a1", "verb": "start", "input": {"title": "Card 7"}, "state": "waiting", "note": "From someone: start this?", "created": 1})).unwrap();
     cx.update(|cx| ws.update(cx, |w, cx| {
-        w.agents.machines.insert(mid.clone(), crate::ui::agents2::Machine2 { automations: vec![a], connectors: vec![c], outbox: vec![o], paused: false, hook_port: 47491, member: false });
+        let mut m = crate::ui::agents2::Machine2 { automations: vec![a], connectors: vec![c, old], outbox: vec![o], paused: false, hook_port: 47491, member: false, ..Default::default() };
+        m.secrets.insert("c1".into(), vec![("TRACKER_TOKEN".into(), false)]); m.spent.insert("a1".into(), 1.25);
+        w.agents.machines.insert(mid.clone(), m);
         w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx);
     }));
     frame(cx, h); frame(cx, h);
-    assert!(drawn("ag2-a-0") && drawn(&format!("ag2-new-{mid}")) && drawn(&format!("ag2-conns-{mid}")), "the machine's automation, New automation and Connectors are listed");
-    assert!(drawn("ag2-out-o1") && drawn("ag2-send-o1"), "the held message waits under Needs you with Send");
+    assert!(drawn("ag2-a-0") && drawn("ag-new") && drawn(&format!("ag2-conns-{mid}")) && drawn("ag-pause"), "the automation, New automation, Connectors and Pause all are listed");
+    assert!(drawn("ag2-out-o1") && drawn("ag2-send-o1"), "a card from someone not on the list waits under Needs you with Start");
     click(cx, h, "ag2-a-0"); frame(cx, h);
-    assert!(drawn("ag2-onoff") && drawn("ag2-run"), "its page: On/Off and Run now");
+    assert!(drawn("ag2-onoff") && drawn("ag2-run") && drawn("ag2-what") && drawn("ag2-budget") && drawn("ag2-change") && drawn("ag2-del"), "its page");
+    let words = crate::ui::agents2::when_words(&cx.read(|cx| ws.read(cx).agents.machines[&mid].automations[0].clone()), &[]);
+    assert_eq!(words, "Mon, Wed at 09:00", "when, in plain words");
+    click(cx, h, "ag-new"); frame(cx, h);
+    assert!(drawn("au-build") && drawn("au-ideas-me") && drawn("au-tpl-0") && !drawn("au-steps") && !drawn("ag2-save"), "New automation: words, Set it up, Ideas, Examples; no form");
     click(cx, h, &format!("ag2-conns-{mid}")); frame(cx, h);
-    assert!(drawn("ag2-c-0") && drawn("ag2-try-0"), "the connector with Try it");
+    assert!(drawn("ag2-conn-add") && drawn("ag2-conn-claude") && drawn("ag2-c-0") && drawn("ag2-try-0") && drawn("ag2-rm-0") && drawn("ag2-sec-0-TRACKER_TOKEN"), "an MCP server with Try it, Remove and its secret with Set");
+    assert!(drawn("ag2-c-1") && !drawn("ag2-try-1"), "an old connector is kept, said to need setting up again, and not tried");
     assert!(drawn("ag2-limits") && drawn("ag2-once-3") && drawn("ag2-sandbox"), "this machine's limits: runs at once, the reviewer, the sandbox");
-    assert!(drawn("ag2-notify") && drawn("ag2-tell-c1"), "Tell me while I am away, through a connector");
-    click(cx, h, "ag2-conn-new"); frame(cx, h);
-    // (0.11.0) command connectors are retired: an MCP server or a web address
-    assert!(drawn("ag2-kind-mcp") && drawn("ag2-kind-web") && !drawn("ag2-kind-command"), "a connector is an MCP server or a web address");
-    click(cx, h, &format!("ag2-new-{mid}")); frame(cx, h);
-    assert!(drawn("ag2-when-connector") && drawn("ag2-when-look") && drawn("ag2-conn") && drawn("ag2-reply-send") && drawn("ag2-save"), "the form");
-    // (0.11.3) the connector is a dropdown (a list that grows)
-    click(cx, h, "ag2-conn"); assert!(drawn("ag2-conn:c1"), "its connectors in the list");
-    click(cx, h, "ag2-conn:c1"); assert_eq!(cx.read(|cx| ws.read(cx).agents.form.as_ref().map(|f| f.conn.clone())).as_deref(), Some("c1"));
-    // (0.11.0) programs (a check, a monitor), Claude Code's own modes, the path's parts as choices
-    assert!(drawn("ag2-when-check") && drawn("ag2-when-monitor") && drawn("ag2-mode-manual") && drawn("ag2-mode-auto") && drawn("ag2-mode-bypassPermissions") && drawn("ag2-path-plan") && drawn("ag2-path-review") && drawn("ag2-path-worktree") && drawn("ag2-path-tools"), "the 0.11.0 choices");
-    assert!(drawn("ag2-tpl-change") && drawn("ag2-tpl-answer"), "Change code or Answer a message");
+    assert!(drawn("ag2-notify") && drawn("ag2-notify-save") && !drawn("ag2-tell-c1"), "Tell me while I am away: a webhook, no connector");
+    // Remove asks first
+    click(cx, h, "ag2-rm-0"); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).agents.confirm_delete.clone()).as_deref(), Some("conn:c1"), "a second tap removes it");
     // a run that reached its budget waits under Needs you with Go on and Stop
     let r: crate::core::remote::serverruns::RunRec = serde_json::from_value(json!({"id": "r2-b", "root": "/srv/shop", "title": "Big refactor", "text": "x", "stage": "work", "status": "needs", "note": "Reached $5.00 for this run: go on, or stop"})).unwrap();
     cx.update(|cx| ws.update(cx, |w, cx| { w.remote.runs.insert(mid.clone(), vec![r]); w.agents.page = crate::ui::agents::Page::Overview; cx.notify(); }));
     frame(cx, h); frame(cx, h);
     assert!(drawn("ag2-budget-r2-b") && drawn("ag2-goon-r2-b"), "the budget question");
+}
+/// (0.13.0) One AUTOMATIONS list, grouped by where it runs only when there is more than one place: one machine, no
+/// header of its name; two, each machine's name above its automations (and its Connectors say where).
+#[gpui_kit::test]
+fn the_automations_list_groups_by_machine_only_when_there_are_two(cx: &mut TestAppContext) {
+    let (st, _root) = agents_state("auto2group");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let auto = |id: &str, name: &str| -> crate::core::remote::serverauto2::Auto2 { serde_json::from_value(json!({"id": id, "name": name, "on": true, "root": "/srv/shop", "what": "x", "when": {"kind": "hand"}})).unwrap() };
+    let (m1, m2) = ("a".repeat(64), "b".repeat(64));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.machines.insert(m1.clone(), crate::ui::agents2::Machine2 { automations: vec![auto("x1", "Nightly")], ..Default::default() }); w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
+    frame(cx, h); frame(cx, h);
+    assert!(drawn("ag2-a-0") && !drawn("ag2-a-1"));
+    assert!(!drawn(&format!("ag2-group-{m1}")), "no machine header with one place");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.machines.insert(m2.clone(), crate::ui::agents2::Machine2 { automations: vec![auto("y1", "Deploy check")], ..Default::default() }); cx.notify(); }));
+    frame(cx, h); frame(cx, h);
+    assert!(drawn("ag2-a-0") && drawn("ag2-a-1"), "both machines' automations in the one list");
+    assert!(drawn(&format!("ag2-group-{m1}")) && drawn(&format!("ag2-group-{m2}")), "each under its machine's name");
+    assert!(drawn(&format!("ag2-conns-{m1}")) && drawn(&format!("ag2-conns-{m2}")), "each machine's connectors");
 }
 
 // ---- Review of Agents v2 (plans/review-agents-v2.md): each fails today for the reason in its doc.
@@ -7723,7 +7432,7 @@ fn review_v2_pause_everything_is_in_reach(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, st);
     frame(cx, h);
     let a: crate::core::remote::serverauto2::Auto2 = serde_json::from_value(json!({"id": "a1", "name": "Tracker to Claude", "on": true, "root": "/srv/shop", "what": "Fix this card", "when": {"kind": "connector", "connector": "c1", "every_min": 5}})).unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.automations.clear(); w.agents.machines.insert("e".repeat(64), crate::ui::agents2::Machine2 { automations: vec![a], connectors: vec![], outbox: vec![], paused: false, hook_port: 47491, member: false }); w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.machines.insert("e".repeat(64), crate::ui::agents2::Machine2 { automations: vec![a], connectors: vec![], outbox: vec![], paused: false, hook_port: 47491, member: false, ..Default::default() }); w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
     frame(cx, h); frame(cx, h);
     assert!(drawn("ag2-a-0"), "the machine's automation is listed");
     assert!(rv2_any("pause"), "no way to stop every automation of the machine by a tap");
@@ -7743,17 +7452,16 @@ fn pause_all_also_pauses_the_machines_automations(cx: &mut TestAppContext) {
     for _ in 0..50 { if crate::core::remote::link(&home.id).ok().is_some_and(|l| l.has("agents2")) { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
     let gone = "f".repeat(64);
     cx.update(|cx| ws.update(cx, |w, cx| {
-        for id in [home.id.clone(), gone.clone()] { w.agents.machines.insert(id, crate::ui::agents2::Machine2 { automations: vec![], connectors: vec![], outbox: vec![], paused: false, hook_port: 47491, member: false }); }
+        for id in [home.id.clone(), gone.clone()] { w.agents.machines.insert(id, crate::ui::agents2::Machine2 { automations: vec![], connectors: vec![], outbox: vec![], paused: false, hook_port: 47491, member: false, ..Default::default() }); }
         w.auto_pause_all(true, cx);
     }));
     let inner = home.host.inner_arc();
     wait_for(cx, h, "the machine paused", |_| crate::core::remote::serverauto2::paused(&inner));
     wait_for(cx, h, "the message", |cx| cx.read(|cx| ws.read(cx).toast.as_ref().is_some_and(|t| t.contains("not reached"))));
     let msg = cx.read(|cx| ws.read(cx).toast.clone().unwrap().to_string());
-    assert!(msg.starts_with("Paused: here") && msg.contains("not reached"), "says where it paused and what it could not reach: {msg}");
+    assert!(msg.starts_with("Paused: ") && msg.contains("not reached"), "says where it paused and what it could not reach: {msg}");
     cx.update(|cx| ws.update(cx, |w, cx| w.auto_pause_all(false, cx)));
     wait_for(cx, h, "the machine resumed", |_| !crate::core::remote::serverauto2::paused(&inner));
-    assert!(!cx.read(|cx| ws.read(cx).saved.automations_paused));
     crate::core::remote::drop_link(&home.id); crate::core::remote::drop_link(&gone); let _ = crate::core::remote::take_ui();
 }
 /// (0.10.0) The Agents button's number counts what waits on the machines and This Mac's engine too (a run to review, an
@@ -7766,7 +7474,7 @@ fn the_agents_badge_counts_what_waits_on_the_machines(cx: &mut TestAppContext) {
     let o: crate::core::remote::serverauto2::Out = serde_json::from_value(json!({"id": "o1", "automation": "a1", "verb": "reply", "input": {"title": "Card 7"}, "state": "waiting", "note": "From someone: start this?", "created": 1})).unwrap();
     cx.update(|cx| ws.update(cx, |w, cx| {
         w.remote.runs.insert("e".repeat(64), vec![rv2_run("r-rev", "review", "Ready (reviewed)")]);
-        w.agents.machines.insert("e".repeat(64), crate::ui::agents2::Machine2 { automations: vec![], connectors: vec![], outbox: vec![o], paused: false, hook_port: 47491, member: false });
+        w.agents.machines.insert("e".repeat(64), crate::ui::agents2::Machine2 { automations: vec![], connectors: vec![], outbox: vec![o], paused: false, hook_port: 47491, member: false, ..Default::default() });
         w.center = crate::ui::shell::Center::Editor; cx.notify();
     }));
     frame(cx, h);
@@ -7782,8 +7490,8 @@ fn review_v2_a_long_connector_program_keeps_try_it_in_its_card(cx: &mut TestAppC
     let (h, ws) = open_sized(cx, st, 1000., 800.);
     frame(cx, h);
     let mid = "e".repeat(64);
-    let c: crate::core::remote::serverauto2::Connector = serde_json::from_value(json!({"id": "c1", "name": "Our tracker", "kind": "command", "program": "/home/someone/.local/share/tern/connectors/our-company-issue-tracker-connector-for-the-sprint-board.sh", "args": ["--workspace=engineering-platform-and-infrastructure", "--board=sprint-planning-2027-q1"], "secrets": ["TOKEN"]})).unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.machines.insert(mid.clone(), crate::ui::agents2::Machine2 { automations: vec![], connectors: vec![c], outbox: vec![], paused: false, hook_port: 47491, member: false }); w.agents.page = crate::ui::agents::Page::Conns(mid.clone()); w.open_agents(cx); }));
+    let c: crate::core::remote::serverauto2::Connector = serde_json::from_value(json!({"id": "c1", "name": "Our tracker", "mcp": {"command": "/home/someone/.local/share/tern/connectors/our-company-issue-tracker-mcp-server-for-the-sprint-board.sh", "args": ["--workspace=engineering-platform-and-infrastructure", "--board=sprint-planning-2027-q1"]}, "secrets": ["TOKEN"]})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.machines.insert(mid.clone(), crate::ui::agents2::Machine2 { automations: vec![], connectors: vec![c], outbox: vec![], paused: false, hook_port: 47491, member: false, ..Default::default() }); w.agents.page = crate::ui::agents::Page::Conns(mid.clone()); w.open_agents(cx); }));
     frame(cx, h); frame(cx, h);
     let (card, tr) = (probe_at("ag2-c-0").expect("the connector's card"), probe_at("ag2-try-0").expect("Try it"));
     assert!(tr.origin.x + tr.size.width <= card.origin.x + card.size.width + px(1.), "Try it is pushed out of its card: {tr:?} (card {card:?})");
@@ -9977,28 +9685,6 @@ fn a_background_tasks_card_says_what_runs_and_for_how_long(cx: &mut TestAppConte
     assert_eq!(l("local_bash", 0, now), "Shell command", "not known when it started: no time");
 }
 
-/// (0.9.5) An automation that acts for the person waits for their one Allow: it cannot be turned on before, the page
-/// shows what it would do, and Allow turns it on.
-#[gpui_kit::test]
-fn an_automation_that_acts_for_you_waits_for_your_allow(cx: &mut TestAppContext) {
-    let (st, root) = agents_state("consent");
-    let (h, ws) = open(cx, st);
-    frame(cx, h);
-    let a: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au9", "name": "Reply for me", "enabled": true, "project": root.clone(), "trigger": {"kind": "manual"},
-        "steps": [{"kind": "act", "prompt": "Reply to {{item}}", "tools": ["mcp__claude_ai_Chat__send_message"]}]})).unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(a, cx); w.open_agents(cx); w.agents.page = crate::ui::agents::Page::Automation("au9".into()); cx.notify(); }));
-    frame(cx, h);
-    let on = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).saved.automations.iter().find(|x| x.id == "au9").unwrap().enabled);
-    assert!(!on(cx), "saved on, but it waits for the person's Allow");
-    assert!(probe_at("au-consent").is_some(), "its page asks for the Allow");
-    click(cx, h, "au-toggle");
-    assert!(!on(cx), "the switch does not turn it on before the Allow");
-    click(cx, h, "au-allow");
-    assert!(on(cx), "Allow turns it on");
-    assert!(cx.read(|cx| ws.read(cx).saved.automations.iter().find(|x| x.id == "au9").unwrap().missing_consent().is_empty()));
-    clear_probes(); frame(cx, h);
-    assert!(probe_at("au-consent").is_none(), "the card is gone");
-}
 
 /// (0.9.6) A project's network goes through a machine: right-click its tab → Network…, pick the machine, Save. The tab
 /// says so, the engines see it, and "This computer" takes it back.
