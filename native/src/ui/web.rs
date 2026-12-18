@@ -11,16 +11,8 @@ use std::cell::RefCell;
 
 thread_local! {
     static WINDOWS: RefCell<Vec<Retained<NSWindow>>> = const { RefCell::new(Vec::new()) };
-    static MERMAID: RefCell<Option<Retained<WKWebView>>> = const { RefCell::new(None) };
     static SNAP: RefCell<Vec<Retained<WKWebView>>> = const { RefCell::new(Vec::new()) };
-    static MERMAID_USED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
-fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
-/// The diagram engine goes away after a minute without diagrams (its web process gives back its memory).
-fn release_mermaid_later() {
-    later(65., || { if now() - MERMAID_USED.with(|u| u.get()) >= 60 { MERMAID.with(|m| m.borrow_mut().take()); } });
-}
-const MERMAID_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mermaid.js.gz"));
 
 fn mtm() -> Option<MainThreadMarker> { MainThreadMarker::new() }
 fn rect(w: f64, h: f64) -> NSRect { NSRect::new(NSPoint::new(0., 0.), NSSize::new(w, h)) }
@@ -84,22 +76,6 @@ fn call_once(wv: &WKWebView, body: &str, args: &[(&str, &str)], done: impl FnOnc
     unsafe { wv.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(&NSString::from_str(body), Some(&dict), None, &WKContentWorld::pageWorld(mtm), Some(&block)); }
 }
 
-/// Mermaid → SVG (labels as SVG text, so the native renderer draws them).
-pub fn render_mermaid(code: &str, dark: bool, done: impl FnOnce(Result<String, String>) + 'static) {
-    let Some(mtm) = mtm() else { done(Err("not on the main thread".into())); return };
-    let wv = MERMAID.with(|m| m.borrow_mut().get_or_insert_with(|| {
-        let wv = webview(mtm, 1200., 900.);
-        let mut js = String::new(); let _ = std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(MERMAID_GZ), &mut js);
-        let html = format!("<!doctype html><html><head><meta charset=utf-8></head><body><script>{js}</script></body></html>");
-        unsafe { wv.loadHTMLString_baseURL(&NSString::from_str(&html), None); }
-        wv
-    }).clone());
-    let body = format!("await new Promise(r=>{{const t=()=>window.mermaid?r():setTimeout(t,20);t()}});
-        mermaid.initialize({{startOnLoad:false,theme:'{}',securityLevel:'strict',fontFamily:'Inter, system-ui, sans-serif',htmlLabels:false,flowchart:{{htmlLabels:false}},class:{{htmlLabels:false}}}});
-        window.__n=(window.__n||0)+1; const r=await mermaid.render('m'+window.__n, code); return r.svg;", if dark { "dark" } else { "default" });
-    MERMAID_USED.with(|u| u.set(now())); release_mermaid_later();
-    call_async(&wv, &body, &[("code", code)], done);
-}
 
 /// Preview a file Claude wrote or read (Rich.tsx FilePreview): pages and SVG run, images show, text is shown as is.
 pub fn preview_file(path: &str) {

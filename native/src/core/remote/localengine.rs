@@ -39,8 +39,6 @@ pub fn id_in(d: &std::path::Path) -> String { super::auth::secret_key_in(&remote
 pub fn id() -> Option<String> { get() }
 /// The machine ID is this Mac's engine.
 pub fn is_engine(machine: &str) -> bool { get().as_deref() == Some(machine) }
-/// A path on this Mac's engine (`tern://<engine>/…`).
-pub fn is_engine_path(path: &str) -> bool { super::split(path).is_some_and(|(i, _)| is_engine(i)) }
 /// Use this machine as this Mac's engine (tests: a stand-in server; the window: the one it started).
 #[cfg(not(test))] pub fn set_id(id: Option<String>) { *ID.lock().unwrap() = id; }
 #[cfg(test)] pub fn set_id(id: Option<String>) { ID.with(|c| *c.borrow_mut() = id); }

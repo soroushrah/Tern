@@ -3,7 +3,7 @@
 //! which `/` commands exist now, and what the screens' data requests answer. It records those answers
 //! (personal details removed) in native/tests/claude-cli/, so `cargo test` keeps checking them later.
 //! --update: when nothing is wrong, writes the checked version and date into the list.
-use super::commands::{self, has_path, Kind};
+use super::commands::{self, has_path};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};

@@ -42,7 +42,6 @@ pub struct WebState {
     /// the page shown last frame (so hiding is only done when it changes)
     pub shown: Option<String>,
     pub renaming: Option<(String, Entity<InputState>)>,
-    pub drag: Option<String>,
     pub order: Vec<String>,
     /// the address bar shows the page's address again (a new page, another tab), even if the box had the focus
     pub url_force: bool,

@@ -35,7 +35,7 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
 }
 
 /// (`hits`: a fixed list of places put in by Find Usages and the like; `sr`: Search Everywhere's and Find in Files' rows)
-pub struct Overlay { pub kind: String, pub input: Option<Entity<InputState>>, pub tab: String, pub sel: usize, pub hits: Vec<Value>, pub sr: crate::ui::search::Sr, pub include: bool, pub tasks: Vec<(String, String, String)>, pub focus: gpui_kit::FocusHandle, pub fixed: bool, pub scope: Option<String>, pub inputs: std::collections::HashMap<String, Entity<InputState>>, pub _subs: Vec<Subscription> }
+pub struct Overlay { pub kind: String, pub input: Option<Entity<InputState>>, pub tab: String, pub sel: usize, pub hits: Vec<Value>, pub sr: crate::ui::search::Sr, pub include: bool, pub focus: gpui_kit::FocusHandle, pub fixed: bool, pub scope: Option<String>, pub inputs: std::collections::HashMap<String, Entity<InputState>>, pub _subs: Vec<Subscription> }
 
 impl Workspace {
     pub fn open_overlay(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -57,21 +57,12 @@ impl Workspace {
             subs.push(cx.subscribe(i, |w: &mut Workspace, _, ev: &InputEvent, cx| { if let InputEvent::Change = ev { if let Some(o) = w.overlay.as_mut() { o.sel = 0; } w.search_changed(cx); cx.notify(); } }));
         }
         let focus = cx.focus_handle(); if input.is_none() { window.focus(&focus, cx); }
-        let tasks = vec![]; let _ = &root;
-        self.overlay = Some(Overlay { kind: kind.to_string(), input, tab: tab.to_string(), sel: if kind == "switcher" { self.saved.projects.iter().position(|p| Some(&p.id) == self.saved.active_id.as_ref()).unwrap_or(0) } else { 0 }, hits: vec![], sr: Default::default(), include: false, tasks, focus, fixed: false, scope: None, inputs: Default::default(), _subs: subs });
+        let _ = &root;
+        self.overlay = Some(Overlay { kind: kind.to_string(), input, tab: tab.to_string(), sel: if kind == "switcher" { self.saved.projects.iter().position(|p| Some(&p.id) == self.saved.active_id.as_ref()).unwrap_or(0) } else { 0 }, hits: vec![], sr: Default::default(), include: false, focus, fixed: false, scope: None, inputs: Default::default(), _subs: subs });
         if kind == "search" { self.search_start(cx); }
         // (0.11.0) Commit: its files, read where the project is
         if kind == "commit" { self.commit_files = None; self.commit_amend = false; if let Some(root) = self.project().map(|p| p.root.clone()) {
             cx.spawn(async move |w, cx| { let r = cx.background_executor().spawn(async move { crate::core::files::commit_plan(&root) }).await; let _ = w.update(cx, |w, cx| { match r { Ok(v) => w.commit_files = Some(v), Err(e) => { w.commit_files = Some(vec![]); w.flash(&e.chars().take(120).collect::<String>(), cx); } } cx.notify(); }); }).detach(); } }
-        cx.notify();
-    }
-    pub fn run_action(&mut self, a: &str, window: &mut Window, cx: &mut Context<Self>) {
-        match a {
-            "save" => self.save_active(cx), "search" => self.open_overlay("search", window, cx), "text" => self.open_overlay("text", window, cx), "switch" => self.open_overlay("switcher", window, cx),
-            "claude" => self.show_claude = !self.show_claude, "term" => self.show_term = !self.show_term, "tree" => { self.saved.show_tree = !self.saved.show_tree; self.persist(); }
-            "session" => { self.new_session_ui(cx); } "commit" => self.open_overlay("commit", window, cx), "settings" => self.open_overlay("settings", window, cx),
-            "review" => { self.center = crate::ui::shell::Center::Review; self.review = None; } "run" => self.open_overlay("run", window, cx), "updates" => self.check_updates(true, cx), _ => {}
-        }
         cx.notify();
     }
     pub(crate) fn ov_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {

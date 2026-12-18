@@ -59,11 +59,6 @@ impl Workspace {
         let rx = self.ctl(sid, "apply_flag_settings", json!({ "settings": { "fastMode": on } })); let s2 = sid.to_string();
         cx.spawn(async move |w, cx| { let r = rx.await.unwrap_or(Err("cancelled".into())); let _ = w.update(cx, |w, cx| { match r { Ok(_) => { w.flash(if on { "Fast mode is on for this session" } else { "Fast mode is off" }, cx); w.load_screen(&s2, cx); } Err(e) => w.flash(&format!("Fast mode: {e}"), cx) } }); }).detach();
     }
-    pub fn load_screen_models(&mut self, sid: &str, cx: &mut Context<Self>) {
-        if let Some(u) = self.panes_ui.get_mut(sid) { u.screen_data = None; }
-        let rx = self.ctl(sid, "list_models", json!({})); let sid = sid.to_string();
-        cx.spawn(async move |w, cx| { let r = rx.await.unwrap_or(Err("cancelled".into())); let _ = w.update(cx, |w, cx| { if let Some(u) = w.panes_ui.get_mut(&sid) { if u.picker == Some("model") { u.screen_data = Some(r); } } cx.notify(); }); }).detach();
-    }
     /// A stream session has no CLI screen: the interactive command runs in the terminal panel, resuming this conversation.
     fn show_cli_for(&mut self, sid: &str, name: &str, cx: &mut Context<Self>) {
         let dir = self.cwd_for(sid).replace('\'', "'\\''");
@@ -217,7 +212,7 @@ impl Workspace {
                     // Save (as Enter): by a tap too
                     let (s2, k2) = (sid.clone(), sc.to_string());
                     body.push(div().flex().justify_end().child(div().id("sc-save").relative().child(probe("sc-save")).cursor_pointer().px(px(12.)).h(px(28.)).flex().items_center().rounded(px(8.)).bg(t.clay).text_color(t.on_clay).text_size(px(13.)).child("Save")
-                        .on_click(cx.listener(move |w, _, _, cx| { if let Some(inp) = w.panes_ui.get(&s2).and_then(|u| u.screen_input.clone()) { inp.update(cx, |st, cx| cx.emit(InputEvent::PressEnter { secondary: false, shift: false })); let _ = &k2; } }))).into_any_element());
+                        .on_click(cx.listener(move |w, _, _, cx| { if let Some(inp) = w.panes_ui.get(&s2).and_then(|u| u.screen_input.clone()) { inp.update(cx, |_, cx| cx.emit(InputEvent::PressEnter { secondary: false, shift: false })); let _ = &k2; } }))).into_any_element());
                     body.push(small("Or press Enter.".into()).into_any_element());
                 }
             }
@@ -228,7 +223,7 @@ impl Workspace {
                     .on_click(cx.listener(move |w, _, _, cx| { w.set_session_cwd(&s1, None, cx); w.close_screen(&s1, cx); })).into_any_element());
                 if cwd != root { body.push(div().flex().items_center().gap(px(10.)).p(px(8.)).rounded(px(10.)).bg(t.sel_soft).child(icon("folder", 14., t.mu)).child(div().flex_1().flex().flex_col().child(cwd.rsplit('/').next().unwrap_or("").to_string()).child(div().text_size(px(12.)).text_color(t.fa).child(cwd.clone()))).child("✓").into_any_element()); }
                 if s.wt.is_none() && !is_busy(s) { body.push(div().id("fold-pick").flex().items_center().gap(px(10.)).p(px(8.)).rounded(px(10.)).hover(|s| s.bg(t.hover)).child(icon("plus", 14., t.mu)).child(div().flex().flex_col().child("Choose another folder…").child(div().text_size(px(12.)).text_color(t.fa).child("starts a new conversation there")))
-                    .on_click(cx.listener(move |w, _, _, cx| { let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Choose".into()) }); let s3 = s2.clone();
+                    .on_click(cx.listener(move |_, _, _, cx| { let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Choose".into()) }); let s3 = s2.clone();
                         cx.spawn(async move |w, cx| { if let Ok(Ok(Some(p))) = rx.await { if let Some(p) = p.first() { let d = p.to_string_lossy().to_string(); let _ = w.update(cx, |w, cx| { w.set_session_cwd(&s3, Some(d), cx); w.close_screen(&s3, cx); }); } } }).detach(); })).into_any_element()); }
             }
             "task" => { let out = match &data { Some(Ok(d)) => d["output"].as_str().unwrap_or("").to_string(), _ => String::new() }; let (s1, id) = (sid.clone(), self.panes_ui.get(&sid).and_then(|u| u.task.clone()).unwrap_or_default());

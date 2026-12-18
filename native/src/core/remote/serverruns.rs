@@ -113,8 +113,6 @@ pub fn save(inner: &Inner, r: &RunRec) {
     let tmp = p.with_extension("tmp");
     if std::fs::write(&tmp, serde_json::to_vec_pretty(r).unwrap_or_default()).is_ok() { let _ = std::fs::rename(tmp, p); }
 }
-/// A run started by an automation: which, and its card.
-pub fn link(inner: &Inner, id: &str, automation: &str, card: &impl Serialize) { edit(inner, id, |x| { x.automation = automation.into(); x.card = serde_json::to_value(card).unwrap_or_default(); }); }
 /// An answer to a message (read only, no worktree, no checks, no reviewer).
 pub fn set_template(inner: &Inner, id: &str, t: &str) { edit(inner, id, |x| { x.template = t.into(); x.worktree = false; }); }
 /// A person was told about it (once per state).

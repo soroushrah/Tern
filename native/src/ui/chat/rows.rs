@@ -103,14 +103,22 @@ thread_local! {
 }
 fn h64(s: &str) -> u64 { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); s.hash(&mut h); h.finish() }
 fn ready() { RICH_READY.with(|r| { if let Some(tx) = r.borrow().as_ref() { let _ = tx.unbounded_send(()); } }); }
+/// Diagrams drawn off the window's thread, waiting to be taken in (their key, the SVG or what is wrong).
+static DIAGRAMS: std::sync::Mutex<Vec<(u64, Result<String, String>)>> = std::sync::Mutex::new(Vec::new());
 fn rich_state(kind: &'static str, code: &str) -> RichState {
+    for (k, r) in std::mem::take(&mut *DIAGRAMS.lock().unwrap_or_else(|e| e.into_inner())) {
+        let s = match r { Ok(svg) if !svg.is_empty() => RichState::Image(std::sync::Arc::new(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Svg, svg.clone().into_bytes())), svg), Ok(_) => RichState::Err("empty diagram".into()), Err(e) => RichState::Err(e.lines().next().unwrap_or("").to_string()) };
+        RICH.with(|m| m.borrow_mut().insert(k, s));
+    }
     let dark = DARK.with(|d| d.get()); let k = h64(&format!("{kind}{dark}{code}"));
     if let Some(s) = RICH.with(|r| r.borrow().get(&k).cloned()) { return s }
     RICH.with(|r| r.borrow_mut().insert(k, RichState::Pending));
     let store = move |s: RichState| { RICH.with(|r| r.borrow_mut().insert(k, s)); ready(); };
     match kind {
         "svg" => store(RichState::Image(std::sync::Arc::new(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Svg, code.as_bytes().to_vec())), code.to_string())),
-        "mermaid" => crate::ui::web::render_mermaid(code, dark, move |r| store(match r { Ok(svg) if !svg.is_empty() => RichState::Image(std::sync::Arc::new(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Svg, svg.clone().into_bytes())), svg), Ok(_) => RichState::Err("empty diagram".into()), Err(e) => RichState::Err(e.lines().next().unwrap_or("").to_string()) })),
+        // (0.11.4) drawn in Rust (core of it: ui::mermaid), off the window's thread; the picture comes back through DIAGRAMS
+        "mermaid" => { let tx = RICH_READY.with(|r| r.borrow().clone()); let code = code.to_string();
+            std::thread::spawn(move || { let r = crate::ui::mermaid::render(&code, dark); DIAGRAMS.lock().unwrap_or_else(|e| e.into_inner()).push((k, r)); if let Some(tx) = tx { let _ = tx.unbounded_send(()); } }); }
         _ => crate::ui::web::snapshot_html(code, 900., 280., move |r| store(match r { Ok(png) => RichState::Image(std::sync::Arc::new(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png)), String::new()), Err(e) => RichState::Err(e) })),
     }
     RichState::Pending

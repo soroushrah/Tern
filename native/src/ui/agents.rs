@@ -11,7 +11,6 @@ use crate::theme::Theme;
 use crate::ui::kit::*;
 use crate::ui::shell::{Center, Workspace};
 use gpui_component::input::{Input, InputState};
-use gpui_component::Sizable;
 use gpui_kit::prelude::*;
 use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, Hsla, SharedString, Window};
 use crate::ui::kit::px;
@@ -27,7 +26,6 @@ pub enum Page { #[default] Overview, Inbox(Option<String>), Automation(String), 
 pub struct AgentsState {
     pub page: Page,
     /// the box "What should happen by itself?" and the New automation box
-    pub ask: Option<Entity<InputState>>,
     pub words: Option<Entity<InputState>>,
     /// a run picked in an automation's history (else its latest)
     pub sel_run: Option<String>,
@@ -39,7 +37,6 @@ pub struct AgentsState {
     pub confirm_delete: Option<String>,
     /// (0.11.0) the open automation's folder as its machine says (id, files, approved, running, last lines), and when read
     pub folder: Option<(String, serde_json::Value, u64)>,
-    pub helpers_open: bool,
     /// (0.8.0) the New task box, the project it starts in (else the one shown), and "own worktree"
     pub task: Option<Entity<InputState>>,
     pub task_project: Option<String>,
@@ -57,7 +54,6 @@ pub struct AgentsState {
     pub notify_to: Option<Entity<InputState>>,
     pub notify_quiet: Option<Entity<InputState>>,
     pub limits: std::collections::HashMap<String, crate::core::remote::serverruns::Limits>,
-    pub building: bool,
     /// the Inbox shows its done items too
     pub show_done: bool,
     /// Inbox items whose checks are running now
@@ -108,19 +104,6 @@ pub fn activity(s: &Session) -> Option<String> {
 }
 /// What a working session is doing now (its todo step or last tool), for Claude's tools.
 pub fn activity_of(s: &Session) -> Option<String> { activity(s) }
-/// A session's state in words: (word, colour, pulsing). `review`: its finished work waits in the Inbox.
-fn state_of_r(t: &Theme, s: &Session, review: bool) -> (String, Hsla, bool) {
-    if review && !matches!(s.convo.status, Status::Working | Status::Waiting | Status::Error) { return ("done · to review".into(), t.green, false) }
-    state_of(t, s)
-}
-fn state_of(t: &Theme, s: &Session) -> (String, Hsla, bool) {
-    match s.convo.status {
-        Status::Working => (format!("working {}", took(crate::core::team::now().saturating_sub(s.convo.turn_t0.unwrap_or(crate::core::team::now())))), t.clay, true),
-        Status::Waiting => ("needs you".into(), t.amber, true),
-        Status::Error => ("stopped with an error".into(), t.red, false),
-        _ => ("free".into(), t.fa, false),
-    }
-}
 
 /// What Claude is told when the user asks for something in Agents: find the need, plan, build, test, show.
 pub fn setup_prompt(need: &str) -> String {
@@ -154,9 +137,7 @@ impl Workspace {
     }
 
     // ---------------------------------------------------------------- the left list
-    pub fn agents_panel(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.agents.ask.is_none() { self.agents.ask = Some(cx.new(|cx| InputState::new(window, cx).placeholder("What should happen by itself? Ask Claude…"))); }
-        let ask = self.agents.ask.clone().unwrap();
+    pub fn agents_panel(&mut self, t: &Theme, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (working, needs, review) = self.agents_counts();
         let page = self.agents.page.clone();
         let paused = self.saved.automations_paused;
@@ -619,38 +600,6 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn agents_session(&mut self, t: &Theme, sid: &str, cx: &mut Context<Self>) -> AnyElement {
-        let Some(s) = self.sess(sid).cloned() else { return div().text_color(t.mu).child("This session is closed").into_any_element() };
-        let Some(p) = self.proj_of(sid).cloned() else { return div().into_any_element() };
-        let (s1, s2, s3) = (sid.to_string(), sid.to_string(), sid.to_string());
-        let mgr = s.role.as_deref() == Some("manager");
-        let (word, col, _) = state_of(t, &s);
-        let tasks: Vec<crate::core::team::TeamTask> = p.team.iter().rev().filter(|x| x.to == sid || x.from == sid).take(30).cloned().collect();
-        let busy = s.convo.status == Status::Working;
-        div().flex().flex_col().gap(px(16.))
-            .child(div().flex().flex_wrap().items_center().gap(px(10.))
-                .child(div().flex_1().min_w(px(200.)).flex().flex_col().gap(px(2.)).child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(s.title.clone()))
-                    .child(div().flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(t.mu).child(sdot(col)).child(div().text_color(col).child(word)).child(format!("· {}{} · ${:.2}{}", s.model_pref.clone().or(s.convo.model.clone()).unwrap_or("default model".into()), s.effort.as_ref().map(|e| format!(" · {e} effort")).unwrap_or_default(), s.convo.cost, s.wt.as_ref().map(|w| format!(" · worktree {}", w.branch)).unwrap_or_default()))))
-                .child(div().id("ag-role").relative().child(probe("ag-role")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(if mgr { t.blue.opacity(0.15) } else { t.chip }).text_color(if mgr { t.blue } else { t.mu }).text_size(px(12.5)).child(if mgr { "Manager" } else { "Make manager" })
-                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("The manager hands the others tasks and gets their reports").build(window, cx))
-                    .on_click(cx.listener(move |w, _, _, cx| { let pid = w.proj_of(&s1).map(|p| p.id.clone()); let on = w.sess(&s1).is_some_and(|s| s.role.as_deref() == Some("manager"));
-                        if let Some(pid) = pid { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == pid) { for x in p.sessions.iter_mut() { if x.id == s1 { x.role = if on { None } else { Some("manager".into()) }; } else if !on && x.role.as_deref() == Some("manager") { x.role = None; } } } }
-                        w.persist(); cx.notify(); })))
-                .when(busy, |d| d.child(ghost(t).id("ag-stop-s").relative().child(probe("ag-stop-s")).child("Stop").on_click(cx.listener(move |w, _, _, cx| w.stop(&s2, cx))))))
-            .when_some(if busy { activity(&s) } else { None }, |d, a| d.child(div().text_size(px(13.)).text_color(t.clay).child(format!("Now: {a}"))))
-            .when(mgr, |d| d.child(div().text_size(px(12.5)).text_color(t.mu).child("Tell it what you need in its chat (on the right); it hands tasks to the others and their reports come back to it by themselves.")))
-            .child(self.section(t, "Tasks", Some(tasks.len())))
-            .when(tasks.is_empty(), |d| d.child(div().text_size(px(13.)).text_color(t.fa).child(if mgr { "No tasks handed out yet." } else { "No tasks yet. A manager session hands them out, or an automation does." })))
-            .children(tasks.into_iter().map(|x| { let incoming = x.to == s3; let other = if incoming { x.from.clone() } else { x.to.clone() }; let who = self.sess(&other).map(|o| o.title.clone()).unwrap_or(if incoming { "an automation".into() } else { "a session".into() });
-                let col = match x.status.as_str() { "done" => t.green, "failed" => t.red, "working" => t.clay, _ => t.fa };
-                let (rid, rid2) = (x.id.clone(), x.id.clone()); let shown = self.agents.asked.contains(&x.id);
-                self.card(t, format!("ag-t-{}", x.id)).child(div().flex().items_center().gap(px(8.)).child(sdot(col)).child(div().flex_1().min_w_0().font_weight(FontWeight::MEDIUM).overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone())))
-                    .child(div().text_size(px(12.)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{} {who} · {} · {}", if incoming { "from" } else { "to" }, x.status, ago(x.created))))
-                    .child(div().id(SharedString::from(format!("ag-ta-{}", x.id))).cursor_pointer().text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(if shown { "▾ What was asked" } else { "▸ What was asked" }).on_click(cx.listener(move |w, _, _, cx| { if !w.agents.asked.remove(&rid2) { w.agents.asked.insert(rid2.clone()); } cx.notify(); })))
-                    .when(shown, |d| d.child(div().pl(px(10.)).border_l_2().border_color(t.bd2).text_size(px(12.5)).text_color(t.mu).child(x.brief.chars().take(3000).collect::<String>())))
-                    .when_some(x.report.clone(), |d, r| d.child(crate::ui::chat::rows::markdown(gpui_kit::ElementId::Name(SharedString::from(format!("ag-tr-{rid}"))), &r.chars().take(3000).collect::<String>(), t, 12.5, cx))).into_any_element() }))
-            .into_any_element()
-    }
 
     /// Finished work of one project (its Inbox items): one row each, the open one with its proof and actions.
     fn inbox_rows(&mut self, t: &Theme, p: crate::core::store::Project, items: Vec<crate::core::team::InboxItem>, sel: Option<String>, cx: &mut Context<Self>) -> gpui_kit::Div {

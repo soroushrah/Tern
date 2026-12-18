@@ -35,11 +35,6 @@ pub struct List {
 }
 
 impl List {
-    /// Set the sizing behavior for the list.
-    pub fn with_sizing_behavior(mut self, behavior: ListSizingBehavior) -> Self {
-        self.sizing_behavior = behavior;
-        self
-    }
 }
 
 /// The list state that views must hold on behalf of the list element.
@@ -193,15 +188,6 @@ impl ListMeasuringBehavior {
     }
 }
 
-/// The horizontal sizing behavior to apply during layout.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ListHorizontalSizingBehavior {
-    /// List items' width can never exceed the width of the list.
-    #[default]
-    FitList,
-    /// List items' width may go over the width of the list, if any item is wider.
-    Unconstrained,
-}
 
 struct LayoutItemsResponse {
     max_item_width: Pixels,

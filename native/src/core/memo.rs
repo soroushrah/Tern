@@ -28,7 +28,6 @@ impl<V: Clone> Memo<V> {
         v
     }
     pub fn forget(&self, key: &str) { self.forgets.fetch_add(1, std::sync::atomic::Ordering::SeqCst); if let Some(m) = self.m.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.remove(key); } }
-    pub fn clear(&self) { self.forgets.fetch_add(1, std::sync::atomic::Ordering::SeqCst); if let Some(m) = self.m.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.clear(); } }
 }
 
 impl<V: Clone> Default for Memo<V> { fn default() -> Self { Self::new() } }

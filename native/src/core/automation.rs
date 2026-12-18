@@ -401,9 +401,6 @@ pub fn tool_args(t: &Tools) -> Result<Vec<String>, String> {
         }
     })
 }
-/// A one-off Claude call (a watch check, a Decide or Act step): `claude -p` in the folder, the user's connectors and
-/// settings, the model given (default Haiku: quick and cheap), with only the tools `tools` allows. Returns its answer.
-pub fn claude_once(prompt: &str, model: Option<&str>, cwd: &str, tools: &Tools) -> Result<String, String> { claude_call(prompt, model, cwd, 600, tools).map(|x| x.0) }
 /// The same with a time limit (seconds), and what it cost (dollars, as Claude Code reports it).
 pub fn claude_call(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u64, tools: &Tools) -> Result<(String, f64), String> { claude_call_with(prompt, model, cwd, limit_s, &[], false, tools) }
 /// The same with an account of its own: `env` set (a key), and when `only` the other credentials taken out.
@@ -473,29 +470,6 @@ fn call_env(dir: &str, env: &[(String, String)], only: bool, local: bool) -> Res
     Ok(out)
 }
 
-/// The sentence → an automation: Claude writes it in Tern's format (checked before it is shown to the user).
-pub fn from_words_prompt(words: &str, projects: &[String]) -> String {
-    format!(r#"Turn this request into a Tern automation. Request: "{words}"
-
-Projects open in Tern (folders): {projects}
-
-Answer ONLY with one JSON object, no other words:
-{{"name": short name,
- "project": one of the folders above or null,
- "trigger": one of
-   {{"kind":"schedule","every_min":N}} | {{"kind":"schedule","at":"HH:MM"}} |
-   {{"kind":"watch","prompt":"what to check in which app (the user's connectors do it), e.g. tasks assigned to me in list X created or changed recently","every_min":N,"tools":["the read tools it needs, e.g. mcp__<server>__<tool>"]}} |
-   {{"kind":"webhook","token":"a-short-word"}} | {{"kind":"files","pattern":"glob"}} | {{"kind":"session_done","session":"session title"}} | {{"kind":"manual"}},
- "steps": a list of
-   {{"kind":"filter","prompt":"plain-words rule: go on only if ..."}} |
-   {{"kind":"session","title":"...","model":"opus|sonnet|haiku" or null,"effort":"low|medium|high|xhigh" or null,"mode":"default|acceptEdits|plan" or null,"worktree":true|false,"reuse":true}} |
-   {{"kind":"send","text":"the task, with {{{{item}}}} where the item goes"}} | {{"kind":"wait_report","minutes":0}} |
-   {{"kind":"ask_me","text":"...","via":"where the user wants to be asked and to answer (any connected app or a file) or null for Tern only","tools":["the tools that ask there and read the answer"]}} | {{"kind":"act","prompt":"what to do in which app, e.g. comment {{{{report}}}} on card {{{{item.url}}}}","tools":["the exact tool names it needs, e.g. an MCP server's mcp__<server>__<tool>"]}} |
-   {{"kind":"notify","text":"..."}} | {{"kind":"run_task","task":"task title"}},
- "on_fail": only when the user says what to do if it fails: a list of act or notify steps (as above) done once when a run fails, with {{{{error}}}} where the reason goes; otherwise []
-}}
-Use the user's own words for rules and messages. Do not add steps the user did not ask for."#, projects = if projects.is_empty() { "(none)".into() } else { projects.join(", ") })
-}
 pub fn parse_automation(answer: &str) -> Result<Automation, String> {
     let s = answer.trim();
     let (a, b) = (s.find('{'), s.rfind('}'));

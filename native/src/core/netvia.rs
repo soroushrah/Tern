@@ -28,7 +28,6 @@ static MAP: Mutex<Option<HashMap<String, NetVia>>> = Mutex::new(None);
 static LAST: Mutex<Option<HashMap<String, (u64, String)>>> = Mutex::new(None);
 /// (0.9.9) A connection went through a machine (for "Last connection through it: 2 min ago (Claude)").
 fn used(machine: &str, what: &str) { LAST.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(machine.to_string(), (crate::core::team::now(), what.to_string())); }
-pub fn last_used(machine: &str) -> Option<(u64, String)> { LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(machine).cloned() }
 
 /// What the window knows (every project with a choice): set again whenever it changes.
 pub fn set_all(v: impl IntoIterator<Item = (String, NetVia)>) {
@@ -156,8 +155,6 @@ pub fn command_env_or_block(dir: &str) -> Vec<(String, String)> {
 /// For the web panel's pages of the project: the machine they load through.
 pub fn web_machine(dir: &str) -> Option<String> { for_dir(dir).filter(|v| v.web).map(|v| v.machine) }
 
-/// Whether any project has a choice (nothing to look up otherwise).
-pub fn any() -> bool { MAP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| !m.is_empty()) }
 
 /// (0.10.0) Sessions whose Claude goes through a machine: told in a plain line when that machine goes offline (Claude
 /// Code itself only says "Connection error" after its retries). machine → (its name, [(session, how to tell it)]).

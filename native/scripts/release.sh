@@ -34,7 +34,7 @@ TAG="v$NEW"
 # Claude's manual (manual/*.md, read by Claude through tern_help) must be checked against every release
 [ "$(tr -d ' \n' < manual/CHECKED)" = "$NEW" ] || { echo "Check Claude's manual (native/manual/*.md) against $NEW: every new or changed feature in its topic, then write $NEW in native/manual/CHECKED." >&2; exit 1; }
 git rev-parse "$TAG" >/dev/null 2>&1 && { echo "$TAG already exists" >&2; exit 1; }
-[ -z "$(git status --porcelain -- . ../src-tauri/src)" ] || { echo "Commit or stash your changes first (native/ and src-tauri/src must be clean)." >&2; exit 1; }
+[ -z "$(git status --porcelain -- .)" ] || { echo "Commit or stash your changes first (native/ must be clean)." >&2; exit 1; }
 
 NOTES=$(mktemp)
 if [ $# -gt 0 ]; then
@@ -43,7 +43,7 @@ else
   LAST=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
   { echo "# What's new in Tern $NEW — one change per line, starting with '- '. Lines starting with # are ignored."
     echo "# Commits since ${LAST:-the beginning}:"
-    git log --format='#   %s' ${LAST:+$LAST..}HEAD -- . ../src-tauri/src | head -40
+    git log --format='#   %s' ${LAST:+$LAST..}HEAD -- . | head -40
     echo ""; echo "- "; } > "$NOTES"
   ${EDITOR:-vi} "$NOTES"
   grep -v '^#' "$NOTES" | sed '/^- *$/d' > "$NOTES.clean"; mv "$NOTES.clean" "$NOTES"

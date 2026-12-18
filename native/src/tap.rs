@@ -59,8 +59,6 @@ fn make_certs(d: &Path) -> Result<(), String> {
 /// A running proxy for one CLI session. Dropping `stop` ends it.
 pub struct Tap { pub port: u16, pub stop: Arc<AtomicBool> }
 
-/// Start the proxy; parsed `data:` events of the main conversation's answer streams go to `out`.
-pub fn start(certs: Certs, out: Sender<Value>) -> Result<Tap, String> { start_via(certs, out, None) }
 /// The same, with every connection out going through another proxy on this machine (its port; HTTP CONNECT): Tern's
 /// "network through a machine", whose proxy carries it over the encrypted link to that machine.
 pub fn start_via(certs: Certs, out: Sender<Value>, upstream: Option<u16>) -> Result<Tap, String> {

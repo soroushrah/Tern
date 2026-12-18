@@ -201,7 +201,7 @@ async fn once(inner: &Arc<LInner>) -> Result<(), Fail> {
     let host_id = conn.remote_id().to_string();
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| o(&e))?;
     write_msg(&mut send, &Msg::Hello { name: inner.name.clone(), version: VERSION, proof: None, caps: super::proto::caps(), app: crate::core::update::current().to_string() }).await.map_err(|e| o(&e))?;
-    let mut no_pw = false; let mut host_name = String::new(); let mut host_version = String::new();
+    let mut no_pw = false; let host_name: String; let host_version: String;
     let home = loop {
         // anything a newer Tern says before its Welcome that this one does not know is skipped
         let got = read_any(&mut recv, MAX_MSG).await.map_err(|_| Fail::Other("The other machine closed the connection".into()))?;

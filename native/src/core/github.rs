@@ -148,8 +148,6 @@ pub fn machines(repo: &str) -> Result<Vec<(String, String)>, String> {
     repo_ok(repo)?;
     Ok(api("GET", &format!("/repos/{repo}/codespaces/machines"), None)?["machines"].as_array().into_iter().flatten().map(|m| (m["name"].as_str().unwrap_or("").to_string(), m["display_name"].as_str().unwrap_or("").to_string())).filter(|m| !m.0.is_empty()).collect())
 }
-/// The user's repositories (newest first): owner/name.
-pub fn repos() -> Result<Vec<String>, String> { Ok(api("GET", "/user/repos?per_page=100&sort=updated", None)?.as_array().into_iter().flatten().filter_map(|r| r["full_name"].as_str().map(str::to_string)).collect()) }
 /// A codespace from Tern's configuration, idle for at most `idle_min` minutes (GitHub allows 5 to 240).
 pub fn create(repo: &str, branch: &str, machine: &str, idle_min: u32) -> Result<Codespace, String> {
     repo_ok(repo)?;

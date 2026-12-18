@@ -51,7 +51,7 @@ impl Workspace {
         out.push(div().id("tools-gh").relative().child(probe("tools-gh")).mt(px(10.)).py(px(8.)).border_b_1().border_color(t.bd).flex().items_center().gap(px(10.))
             .child(div().size(px(8.)).rounded(px(4.)).bg(if gh { t.green } else { t.fa }))
             .child(div().flex_1().flex().flex_col().child(div().font_weight(FontWeight::SEMIBOLD).child("GitHub")).child(div().text_size(px(12.)).text_color(t.fa).child(if gh { "Signed in: pull requests open in your name; codespaces" } else { "Not signed in: needed for pull requests and codespaces (no gh program needed)" })))
-            .child(if gh { ghost(t).id("tools-gh-out").child("Sign out").on_click(cx.listener(|w, _, _, cx| { crate::core::github::sign_out(); cx.notify(); })).into_any_element() }
+            .child(if gh { ghost(t).id("tools-gh-out").child("Sign out").on_click(cx.listener(|_, _, _, cx| { crate::core::github::sign_out(); cx.notify(); })).into_any_element() }
                 else { div().id("tools-gh-in").relative().child(probe("tools-gh-in")).cursor_pointer().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child("Sign in with GitHub")
                     .on_click(cx.listener(|w, _, window, cx| { w.overlay = None; w.gh_sign_in(window, cx); })).into_any_element() }).into_any_element());
         let mut machines: Vec<(String, String)> = vec![(String::new(), "This device".into())];

@@ -22,7 +22,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{div, AnyElement, App, Context, ElementId, Entity, FontWeight, Hsla, SharedString, Subscription, Window};
 use crate::ui::kit::px;
 use logic::{cwd_of, is_busy, pane_ids};
-use rows::{act, fmt_cost, fmt_k, fmt_ms, AskUi, RowCtx};
+use rows::{fmt_cost, fmt_k, fmt_ms, AskUi, RowCtx};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -91,7 +91,6 @@ pub struct PaneUi {
     /// (0.9.1) the @ list: the answer shown (for what followed the @: each file, relative, with its matched letters),
     /// what was asked last (an older answer is dropped), and its scroll (the selected row kept in view)
     pub mention: Option<(String, Vec<(String, Vec<u32>)>)>, pub mention_ask: Option<String>, pub fm_scroll: gpui_kit::ScrollHandle,
-    pub folder_menu: bool,
     /// this pane's own text selection: a drag in one chat never selects in the one beside it
     pub sel_scope: gpui_base::TextSelectionScopeId,
     pub status_line: String, pub status_key: (u64, Status),
@@ -217,7 +216,7 @@ impl Workspace {
         });
         self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, list: cx.new(|_| ChatList::default()), rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, tapped: None, press: None, hover_msg: None, press_hover: None, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
             find: None, find_only: false, find_cur: 0, agent: None, task: None, sel: 0, dismissed: false, menu_key: String::new(), hist_idx: -1, hist_draft: String::new(), imgs: vec![], improving: false, undo_text: None,
-            hide_changed: 0, show_done: false, screen: None, picker: None, ask: HashMap::new(), ask_inputs: HashMap::new(), plan_fb: HashMap::new(), chord_x: 0, vim_normal: false, vim_pending: false, mention: None, mention_ask: None, fm_scroll: Default::default(), folder_menu: false, status_line: String::new(), status_key: (u64::MAX, Status::Idle),
+            hide_changed: 0, show_done: false, screen: None, picker: None, ask: HashMap::new(), ask_inputs: HashMap::new(), plan_fb: HashMap::new(), chord_x: 0, vim_normal: false, vim_pending: false, mention: None, mention_ask: None, fm_scroll: Default::default(), status_line: String::new(), status_key: (u64::MAX, Status::Idle),
             screen_input: None, admin: Default::default(), screen_data: None, placeholder: "Ask Claude…", _subs: vec![sub], comp_w: Rc::new(std::cell::Cell::new(0.)), more_menu: false, sel_scope: gpui_base::TextSelectionScopeId::new() });
     }
     fn ui(&mut self, sid: &str) -> Option<&mut PaneUi> { self.panes_ui.get_mut(sid) }
@@ -1083,7 +1082,7 @@ impl Workspace {
             // attach a picture or a file from anywhere (as a drop or a paste does): the standard file picker
             // a new line in the message (Enter sends; ⇧Enter or ⌥Enter add a line): by a tap too
             .child(ghostb("newline", "New line (⇧Enter)").child("↵").on_click(on!(|w, s, window, cx| { let d = w.draft(s); w.set_text(s, &format!("{d}\n"), window, cx); })))
-            .child(ghostb("attach", "Attach a picture or a file").child("📎").on_click(on!(|w, s, _, cx| {
+            .child(ghostb("attach", "Attach a picture or a file").child("📎").on_click(on!(|_w, s, _, cx| {
                 let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
                 let s2 = s.to_string();
                 cx.spawn(async move |w, cx| { if let Ok(Ok(Some(paths))) = rx.await { let _ = w.update(cx, |w, cx| w.attach_paths(&s2, &paths, cx)); } }).detach();

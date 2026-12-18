@@ -36,7 +36,6 @@ pub struct Form2 {
     pub reply: String,
     pub publish: bool,
     pub conn_kind: String,
-    pub tried: Option<Result<Vec<String>, String>>,
     /// (0.8.3) what Claude looks for (Let Claude look), an MCP connector's read and write tools, the MCP connectors
     /// its runs get, what a permission does ("ask" or "deny")
     pub look: Option<Entity<InputState>>,
@@ -179,7 +178,7 @@ impl Workspace {
             rule: mk("Only when: field is value (status is To do) — empty: every card", window, cx),
             people: mk("People whose cards start work by themselves (emails, comma separated; empty: anyone)", window, cx),
             set_status: mk("Then set its status to (empty: leave it)", window, cx),
-            when: if conn.is_empty() { "hand".into() } else { "connector".into() }, conn, project, reply: "send".into(), publish: false, conn_kind: "mcp".into(), tried: None,
+            when: if conn.is_empty() { "hand".into() } else { "connector".into() }, conn, project, reply: "send".into(), publish: false, conn_kind: "mcp".into(),
             look: mk("What Claude looks for (e.g. open tasks assigned to me in the list Sprint)", window, cx),
             reads: mk("Tools that only read (list_tasks, get_task), comma separated", window, cx),
             writes: mk("Tools that change something (add_comment, update_task), comma separated", window, cx),
@@ -377,7 +376,7 @@ impl Workspace {
             let (m1, c1) = (machine.to_string(), c.id.clone());
             let mut card = div().relative().child(probe(format!("ag2-c-{i}"))).p(px(12.)).rounded(px(10.)).bg(t.island2).flex().flex_col().gap(px(6.))
                 .child(div().flex().items_center().gap(px(8.)).min_w_0().child(div().flex_none().max_w(px(220.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::SEMIBOLD).child(c.name.clone())).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.)).text_color(t.fa).child(if c.kind == "web" { c.url.clone() } else if c.kind == "mcp" { "MCP server".to_string() } else { format!("{} {}", c.program, c.args.join(" ")) }))
-                    .child(ghost(t).id(SharedString::from(format!("ag2-try-{i}"))).relative().child(probe(format!("ag2-try-{i}"))).child("Try it").on_click(cx.listener(move |w, _, _, cx| {
+                    .child(ghost(t).id(SharedString::from(format!("ag2-try-{i}"))).relative().child(probe(format!("ag2-try-{i}"))).child("Try it").on_click(cx.listener(move |_, _, _, cx| {
                         let (m2, id) = (m1.clone(), c1.clone());
                         cx.spawn(async move |w, cx| { let r = cx.background_executor().spawn(async move { crate::core::remote::call(&crate::core::remote::join(&m2, "/"), "conn_try", json!({ "id": id })) }).await;
                             let _ = w.update(cx, |w, cx| { w.agents.tried = Some(r.map(|v| v.as_array().into_iter().flatten().map(|c| format!("{} · {}", c["id"].as_str().unwrap_or(""), c["title"].as_str().unwrap_or(""))).collect())); cx.notify(); }); }).detach();
