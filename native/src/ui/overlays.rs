@@ -2,7 +2,7 @@
 //! Symbols, Actions, Text, Recent), the project switcher, the commit dialog, settings and the run picker.
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
-use crate::ui::shell::{add_project, Workspace};
+use crate::ui::shell::Workspace;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::Sizable;
 use gpui_kit::prelude::*;
@@ -35,6 +35,12 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
 }
 
 /// (`hits`: a fixed list of places put in by Find Usages and the like; `sr`: Search Everywhere's and Find in Files' rows)
+/// Pointing at a Switch Project row selects it (as the arrows do).
+fn sw_hover(d: gpui_kit::Stateful<gpui_kit::Div>, k: usize, cx: &mut Context<Workspace>) -> gpui_kit::Stateful<gpui_kit::Div> { d.on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != k { o.sel = k; cx.notify(); } } })) }
+/// (0.13.0) A row of Switch Project: an open project (its index), a recent one, or Open Folder….
+#[derive(Clone)]
+pub enum SwRow { Open(usize), Recent(crate::core::recent::RecentProject), OpenFolder }
+
 pub struct Overlay { pub kind: String, pub input: Option<Entity<InputState>>, pub tab: String, pub sel: usize, pub hits: Vec<Value>, pub sr: crate::ui::search::Sr, pub include: bool, pub focus: gpui_kit::FocusHandle, pub fixed: bool, pub scope: Option<String>, pub inputs: std::collections::HashMap<String, Entity<InputState>>, pub _subs: Vec<Subscription> }
 
 impl Workspace {
@@ -46,9 +52,11 @@ impl Workspace {
         // (what had the keyboard: Find Action's Edit commands go there)
         if kind == "search" { self.focus_before = window.focused(cx); }
         if kind == "run" { self.load_run_info(cx); }
+        // (0.13.0) Switch Project lists Recent too: folders gone are looked for (in the background)
+        if kind == "switcher" { self.recent_check_gone(cx); }
         // Settings → Shortcuts looks at the editors on this Mac again when it opens
         if kind == "settings" { self.keys.sc_found = None; }
-        let input = if ["search", "commit", "gotoline", "rename", "run", "structure", "pkgadd", "pkgremove"].contains(&kind) { Some(cx.new(|cx| InputState::new(window, cx).placeholder(match kind { "commit" => "Commit message", "pkgadd" => "axios, or axios@1.7", "pkgremove" => "Package name to remove", "structure" => "Type to filter: a class, a function…", "gotoline" => "Line[:column]", "rename" => "New name", "run" => "Run a task or a command…", _ => "Type to search files, classes, symbols, actions…" }))) } else { None };
+        let input = if ["search", "commit", "gotoline", "rename", "run", "structure", "pkgadd", "pkgremove", "switcher"].contains(&kind) { Some(cx.new(|cx| InputState::new(window, cx).placeholder(match kind { "commit" => "Commit message", "pkgadd" => "axios, or axios@1.7", "pkgremove" => "Package name to remove", "structure" => "Type to filter: a class, a function…", "gotoline" => "Line[:column]", "rename" => "New name", "run" => "Run a task or a command…", "switcher" => "Type to filter open and recent projects", _ => "Type to search files, classes, symbols, actions…" }))) } else { None };
         // the name from the open editor (unsaved edits included; positions in UTF-16 like the server's)
         if kind == "rename" { if let (Some(i), Some((path, line, ch))) = (input.as_ref(), self.rename_at.clone()) { let word = self.rename_word(&path, line, ch, cx); i.update(cx, |st, cx| { st.set_value(word, window, cx); }); } }
         let mut subs = vec![];
@@ -68,14 +76,14 @@ impl Workspace {
     pub(crate) fn ov_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = self.overlay.as_ref().map(|o| o.kind.clone()) else { return };
         if kind == "run" { if let Some(o) = self.overlay.as_mut() { let _ = o; } }
-        let n = match kind.as_str() { "search" => self.search_len(), "switcher" => self.saved.projects.len() + 1, "run" => self.run_tasks_shown(cx).len(), "structure" | "problems" | "callhier" => self.lang_overlay_len(&kind, cx), "pkgadd" => self.pkg_results_len(), _ => 0 };
+        let n = match kind.as_str() { "search" => self.search_len(), "switcher" => self.switcher_rows(cx).len(), "run" => self.run_tasks_shown(cx).len(), "structure" | "problems" | "callhier" => self.lang_overlay_len(&kind, cx), "pkgadd" => self.pkg_results_len(), _ => 0 };
         match key {
             "up" => { if let Some(o) = self.overlay.as_mut() { o.sel = o.sel.saturating_sub(1); } self.search_moved(); }
             "down" => { if let Some(o) = self.overlay.as_mut() { o.sel = (o.sel + 1).min(n.saturating_sub(1)); } self.search_moved(); }
             "tab" | "shifttab" if kind == "search" => self.search_tab(key == "tab", window, cx),
             "enter" => match kind.as_str() {
                 "search" => self.search_enter(window, cx),
-                "switcher" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); self.switch_to(sel, cx); }
+                "switcher" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); self.switch_pick(sel, window, cx); }
                 "commit" => self.do_commit(cx),
                 "gotoline" => { let v = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()).unwrap_or_default(); self.overlay = None;
                     let mut it = v.split(':'); let line: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0); let col: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(1);
@@ -92,12 +100,27 @@ impl Workspace {
     }
     fn switch_to(&mut self, i: usize, cx: &mut Context<Self>) {
         self.overlay = None;
-        if i >= self.saved.projects.len() {
-            let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Open".into()) });
-            cx.spawn(async move |w, cx| { if let Ok(Ok(Some(p))) = rx.await { if let Some(p) = p.first() { let r = p.to_string_lossy().to_string(); let _ = w.update(cx, |w, cx| { add_project(&mut w.saved, &r); w.refresh_project(); w.persist(); cx.notify(); }); } } }).detach();
-            return
+        let Some(id) = self.saved.projects.get(i).map(|p| p.id.clone()) else { return };
+        self.switch_project(&id); cx.notify();
+    }
+    /// (0.13.0) Switch Project's rows, filtered by what is typed: the open projects, then Recent (not open), then
+    /// Open Folder….
+    pub fn switcher_rows(&self, cx: &App) -> Vec<SwRow> {
+        let q = self.overlay.as_ref().filter(|o| o.kind == "switcher").and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().trim().to_lowercase()).unwrap_or_default();
+        let hit = |hay: String| q.split_whitespace().all(|w| hay.to_lowercase().contains(w));
+        let mut v: Vec<SwRow> = self.saved.projects.iter().enumerate().filter(|(_, p)| hit(format!("{} {}", p.name, self.root_words(&p.root)))).map(|(i, _)| SwRow::Open(i)).collect();
+        let open: Vec<String> = self.saved.projects.iter().map(|p| p.root.clone()).collect();
+        v.extend(crate::core::recent::not_open(&self.saved.recent, &open).into_iter().filter(|r| crate::core::recent::matches(r, &crate::core::recent::machine_of(&r.root).map(|id| self.machine_label(&id)).unwrap_or_default(), &q)).map(|r| SwRow::Recent(r.clone())));
+        v.push(SwRow::OpenFolder);
+        v
+    }
+    fn switch_pick(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match self.switcher_rows(cx).get(i).cloned() {
+            Some(SwRow::Open(n)) => self.switch_to(n, cx),
+            Some(SwRow::Recent(r)) => self.open_project_from(&r.root, cx),
+            Some(SwRow::OpenFolder) => { self.overlay = None; self.open_folder(window, cx); }
+            None => {}
         }
-        let id = self.saved.projects[i].id.clone(); self.switch_project(&id); cx.notify();
     }
     fn do_commit(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
@@ -124,19 +147,32 @@ impl Workspace {
         let inner: AnyElement = match kind.as_str() {
             "search" => self.search_view(t, window, cx),
             "switcher" => {
-                let sel = o.sel; let active = self.saved.active_id.clone();
-                let rows = self.saved.projects.iter().enumerate().map(|(i, p)| { let working = p.sessions.iter().filter(|s| s.convo.status == crate::core::session::Status::Working).count();
-                    div().id(SharedString::from(format!("sw-{i}"))).h(px(58.)).flex().items_center().gap(px(12.)).px(px(14.)).rounded(px(10.)).when(i == sel, |d| d.bg(t.sel))
-                        .child(div().size(px(10.)).rounded(px(5.)).bg(crate::ui::shell::hex(&p.color)))
-                        .child(div().flex_1().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).child(p.name.clone())).child(div().text_size(px(12.5)).text_color(t.mu).child(self.root_words(&p.root))))
-                        .child(if working > 0 { div().flex().items_center().gap(px(6.)).text_color(t.clay).text_size(px(12.5)).child(pulse(t.clay)).child("Claude working").into_any_element() } else if Some(&p.id) == active.as_ref() { div().text_color(t.green).text_size(px(12.5)).child("Active").into_any_element() } else { div().flex().items_center().gap(px(5.)).text_color(t.fa).text_size(px(12.5)).child(icon("moon", 13., t.fa)).child("Sleeping").into_any_element() })
-                        .child(kbd(t, format!("{}", i + 1)))
-                        .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }))
-                        .on_click(cx.listener(move |w, _, _, cx| w.switch_to(i, cx))) }).collect::<Vec<_>>();
-                let n = self.saved.projects.len();
-                modal(640.).child(div().h(px(52.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Switch project")).child(kbd(t, "esc")))
-                    .child(div().id("sw-list").p(px(8.)).overflow_y_scroll().flex().flex_col().child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows))
-                        .child(div().id("sw-open").h(px(58.)).flex().items_center().gap(px(12.)).px(px(14.)).rounded(px(10.)).when(sel == n, |d| d.bg(t.sel)).child(icon("plus", 16., t.mu)).child("Open folder…").on_click(cx.listener(move |w, _, _, cx| w.switch_to(n, cx)))))
+                let sel = o.sel; let active = self.saved.active_id.clone(); let inp = o.input.clone();
+                let filtering = inp.as_ref().is_some_and(|i| !i.read(cx).value().trim().is_empty());
+                let all = self.switcher_rows(cx); let n_open = all.iter().filter(|r| matches!(r, SwRow::Open(_))).count();
+                let mut list = div().flex_none().flex().flex_col().gap(px(2.));
+                let mut said_recent = false;
+                for (k, row) in all.iter().enumerate() {
+                    match row {
+                        SwRow::Open(i) => { let i = *i; let p = &self.saved.projects[i]; let working = p.sessions.iter().filter(|s| s.convo.status == crate::core::session::Status::Working).count();
+                            list = list.child(sw_hover(div().id(SharedString::from(format!("sw-{i}"))).relative().child(probe(format!("sw-{i}"))).cursor_pointer().h(px(58.)).flex().items_center().gap(px(12.)).px(px(14.)).rounded(px(10.)).when(k == sel, |d| d.bg(t.sel))
+                                .child(div().size(px(10.)).flex_none().rounded(px(5.)).bg(crate::ui::shell::hex(&p.color)))
+                                .child(div().flex_1().min_w_0().flex().flex_col().child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::MEDIUM).child(p.name.clone())).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.5)).text_color(t.mu).child(self.root_words(&p.root))))
+                                .child(if working > 0 { div().flex().items_center().gap(px(6.)).text_color(t.clay).text_size(px(12.5)).child(pulse(t.clay)).child("Claude working").into_any_element() } else if Some(&p.id) == active.as_ref() { div().text_color(t.green).text_size(px(12.5)).child("Active").into_any_element() } else { div().flex().items_center().gap(px(5.)).text_color(t.fa).text_size(px(12.5)).child(icon("moon", 13., t.fa)).child("Sleeping").into_any_element() })
+                                .when(i < 9 && !filtering, |d| d.child(kbd(t, format!("{}", i + 1))))
+                                .on_click(cx.listener(move |w, _, _, cx| w.switch_to(i, cx))), k, cx)); }
+                        SwRow::Recent(r) => {
+                            if !said_recent { said_recent = true; list = list.child(div().px(px(14.)).pt(px(10.)).pb(px(4.)).flex().items_center().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(div().flex_1().child("RECENT"))
+                                .child(div().id("sw-clear").relative().child(probe("sw-clear")).cursor_pointer().text_color(t.fa).hover(|s| s.text_color(t.tx)).child("Clear Recent").on_click(cx.listener(|w, _, _, cx| w.recent_clear(cx))))); }
+                            list = list.child(sw_hover(self.recent_row(t, &format!("swr-{}", k - n_open), r, k == sel, false, cx), k, cx));
+                        }
+                        SwRow::OpenFolder => { list = list.child(sw_hover(div().id("sw-open").relative().child(probe("sw-open")).cursor_pointer().h(px(48.)).flex().items_center().gap(px(12.)).px(px(14.)).rounded(px(10.)).when(k == sel, |d| d.bg(t.sel)).child(icon("plus", 16., t.mu)).child("Open Folder…").on_click(cx.listener(move |w, _, window, cx| w.switch_pick(k, window, cx))), k, cx)); }
+                    }
+                }
+                if filtering && all.len() == 1 { list = list.child(div().px(px(14.)).py(px(8.)).text_color(t.fa).text_size(px(13.)).child("No project matches")); }
+                modal(640.).child(div().h(px(52.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Switch Project")).child(kbd(t, "esc")))
+                    .when_some(inp, |d, i| d.child(div().px(px(12.)).pt(px(10.)).child(Input::new(&i))))
+                    .child(div().id("sw-list").p(px(8.)).overflow_y_scroll().flex().flex_col().child(list))
                     .into_any_element()
             }
             "commit" => {
@@ -191,7 +227,7 @@ impl Workspace {
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { w.overlay = None; cx.notify(); }))
             .on_action(cx.listener(|w, _: &OvUp, window, cx| w.ov_key("up", window, cx))).on_action(cx.listener(|w, _: &OvDown, window, cx| w.ov_key("down", window, cx)))
             .on_action(cx.listener(|w, _: &OvEnter, window, cx| w.ov_key("enter", window, cx))).on_action(cx.listener(|w, _: &OvTab, window, cx| w.ov_key("tab", window, cx))).on_action(cx.listener(|w, _: &OvShiftTab, window, cx| w.ov_key("shifttab", window, cx)))
-            .on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, _, cx| { if w.overlay.as_ref().is_some_and(|o| o.kind == "switcher") { if let Ok(n) = e.keystroke.key.parse::<usize>() { if n >= 1 && n <= w.saved.projects.len() { w.switch_to(n - 1, cx); } } } }))
+            .on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, _, cx| { if w.overlay.as_ref().is_some_and(|o| o.kind == "switcher" && o.input.as_ref().is_none_or(|i| i.read(cx).value().is_empty())) { if let Ok(n) = e.keystroke.key.parse::<usize>() { if n >= 1 && n <= w.saved.projects.len().min(9) { w.switch_to(n - 1, cx); } } } }))
             .child(div().on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(inner)).into_any_element())
     }
 

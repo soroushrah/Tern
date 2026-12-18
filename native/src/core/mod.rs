@@ -31,6 +31,8 @@ pub mod xfer;
 pub mod downloads;
 pub mod manual;
 pub mod memo;
+/// (0.13.0) recent projects, here and on machines
+pub mod recent;
 #[cfg(feature = "ui")] pub mod webtrust;
 pub mod team;
 pub mod automation;

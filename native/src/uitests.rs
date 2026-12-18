@@ -3085,8 +3085,8 @@ fn a_remote_projects_docker_is_the_other_macs(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
     click(cx, h, "rail-docker");
     // the first ask can come before the link is up: the panel asks again every few seconds
-    for _ in 0..400 { if cx.read(|cx| matches!(ws.read(cx).docker.snaps.get("mac"), Some(Ok(_)))) { break } cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.pump_remote(window, cx); w.dk_refresh(false); })).unwrap(); std::thread::sleep(std::time::Duration::from_millis(30)); }
-    wait_for(cx, h, "the other Mac's containers", |cx| cx.read(|cx| matches!(ws.read(cx).docker.snaps.get("mac"), Some(Ok(_)))));
+    for _ in 0..400 { if cx.read(|cx| matches!(ws.read(cx).docker.snaps.get(&format!("m:{}", home.id)), Some(Ok(_)))) { break } cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.pump_remote(window, cx); w.dk_refresh(false); })).unwrap(); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    wait_for(cx, h, "the other Mac's containers", |cx| cx.read(|cx| matches!(ws.read(cx).docker.snaps.get(&format!("m:{}", home.id)), Some(Ok(_)))));
     assert!(std::fs::read_to_string(&log).unwrap_or_default().contains("ps -a"), "docker ran on the other Mac's side");
     frame(cx, h);
     assert!(drawn("dkc-web1") && drawn("dkp-1"), "its containers; This Mac is a place too");
@@ -10526,4 +10526,148 @@ fn find_in_files_ignores_characters_nobody_sees(cx: &mut TestAppContext) {
     let n = cx.read(|cx| ws.read(cx).overlay.as_ref().unwrap().sr.hits.len());
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(n, 1, "found: the unseen characters filter nothing");
+}
+
+// ---------------------------------------------------------------- (0.13.0) recent projects and machines
+
+/// (0.13.0) Recent projects: a closed project is first in Recent; the welcome screen shows the last 5 and More…;
+/// Switch Project lists the open ones, then Recent, filtered as you type; File → Open Recent has the last 10 by name
+/// and Clear Menu; Remove from Recent by ✕ (touch) and by right-click; Clear Recent; a folder that is gone says "not
+/// found" and does not open; the list is in the saved state.
+#[gpui_kit::test]
+fn recent_projects_open_from_the_welcome_switch_project_and_the_menu(cx: &mut TestAppContext) {
+    let base = std::env::temp_dir().join(format!("tern-recent-{}", std::process::id())); let _ = std::fs::remove_dir_all(&base);
+    let (shop, api, gone) = (base.join("shop"), base.join("api"), base.join("gone"));
+    for d in [&shop, &api] { std::fs::create_dir_all(d).unwrap(); }
+    let s = |p: &std::path::PathBuf| p.to_string_lossy().to_string();
+    let mut st = state(json!([]), json!({}));
+    st["recentProjects"] = json!([{"root": s(&shop), "name": "shop", "at": 3}, {"root": s(&api), "name": "api", "at": 2}, {"root": s(&gone), "name": "gone", "at": 1}]);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    // the open project is known to Recent; File → Open Recent lists them by name, then Clear Menu
+    let menu: Vec<String> = crate::ui::recentui::MENU.lock().unwrap().iter().map(|x| x.0.clone()).collect();
+    assert_eq!(menu, vec!["shop", "api", "gone", "proj"], "the menu's names");
+    // closing the project: the welcome screen, with it first in Recent
+    cx.update(|cx| ws.update(cx, |w, cx| { w.close_project_pub("p"); cx.notify(); }));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).project().is_none()));
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.recent[0].name.clone()), "proj", "a closed project comes first");
+    assert!(drawn("wr-0") && drawn("wr-3") && drawn("wr-more") && drawn("open-folder-big"), "the welcome screen's recent projects");
+    // the folder that is gone: "not found" (looked for in the background), and it does not open
+    wait_for(cx, h, "the gone folder looked for", |cx| cx.read(|cx| ws.read(cx).remote.recent.gone.contains(&s(&gone))));
+    assert_eq!(cx.read(|cx| ws.read(cx).recent_state(&ws.read(cx).saved.recent[3].clone())).as_deref(), Some("not found"));
+    click(cx, h, "wr-3");
+    assert!(cx.read(|cx| ws.read(cx).project().is_none()), "nothing opened for a folder that is gone");
+    // a tap opens one
+    click(cx, h, "wr-1");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().map(|p| p.root.clone())), Some(s(&shop)));
+    assert_eq!(crate::ui::recentui::MENU.lock().unwrap()[0].0, "shop", "the menu follows");
+    // Switch Project: the open one first, then Recent; typing filters; Enter opens the first row
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("switcher", window, cx))).unwrap();
+    frame(cx, h);
+    let rows = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).switcher_rows(cx).iter().map(|r| match r { crate::ui::overlays::SwRow::Open(i) => format!("open:{}", ws.read(cx).saved.projects[*i].name), crate::ui::overlays::SwRow::Recent(r) => format!("recent:{}", r.name), crate::ui::overlays::SwRow::OpenFolder => "folder".into() }).collect::<Vec<_>>());
+    assert_eq!(rows(cx), vec!["open:shop", "recent:proj", "recent:api", "recent:gone", "folder"]);
+    assert!(drawn("swr-0") && drawn("swr-0-x") && drawn("sw-clear"), "Recent rows with their ✕ and Clear Recent");
+    input(cx, h, "api");
+    assert_eq!(rows(cx), vec!["recent:api", "folder"], "filtered as you type");
+    press(cx, h, "enter");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().map(|p| p.name.clone())), Some("api".into()), "Enter opens it");
+    // Remove from Recent: ✕ on the row, and right-click → Remove from Recent
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("switcher", window, cx))).unwrap();
+    assert_eq!(rows(cx), vec!["open:shop", "open:api", "recent:proj", "recent:gone", "folder"]);
+    click(cx, h, "swr-1-x");
+    assert!(!cx.read(|cx| ws.read(cx).saved.recent.iter().any(|r| r.name == "gone")), "removed by ✕");
+    mouse(cx, h, "swr-0", gpui_kit::MouseButton::Right, 1);
+    click(cx, h, "rm-remove");
+    assert!(!cx.read(|cx| ws.read(cx).saved.recent.iter().any(|r| r.name == "proj")), "removed by right-click");
+    // Clear Recent (the welcome screen's Clear, the menu's Clear Menu): the list and the menu are empty
+    cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; w.close_project_pub(&w.saved.active_id.clone().unwrap()); w.close_project_pub(&w.saved.active_id.clone().unwrap()); cx.notify(); }));
+    click(cx, h, "wr-clear");
+    assert!(cx.read(|cx| ws.read(cx).saved.recent.is_empty()) && crate::ui::recentui::MENU.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// (0.13.0) A machine is connected with no folder forced and stays connected (also when its last project closes)
+/// until Disconnect; the globe's menu is the one machine list (Open Folder…, Terminal, Docker, ⏏ Disconnect, its own
+/// recent projects); Open Folder… asks "Where"; Docker lists it with no project of it open; a recent project of a
+/// machine not connected connects it and opens.
+#[gpui_kit::test]
+fn a_machine_stays_connected_with_no_project_and_the_globe_lists_it(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("ui-machines", "/usr/bin/false");
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::take_ui();
+    // Connect: "Connected to Home Mac" over its folders, Done leaves it connected with no project of it
+    click(cx, h, "connect-mac");
+    let idi = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().unwrap().id.clone());
+    let hid = home.id.clone();
+    cx.update_window(h, |_, window, cx| idi.update(cx, |s, cx| s.set_value(hid.clone(), window, cx))).unwrap();
+    click(cx, h, "rc-go");
+    wait_for(cx, h, "its folders", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.browse.as_ref()).is_some_and(|b| b.1.as_ref().is_some_and(|r| r.is_ok()))));
+    click(cx, h, "rb-done");
+    assert!(cx.read(|cx| ws.read(cx).overlay.is_none()));
+    let online = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online()));
+    assert!(online(cx) && cx.read(|cx| ws.read(cx).saved.settings.remote_macs.iter().any(|m| m.id == home.id && m.linked)), "connected, and kept so for the next start");
+    assert!(!cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| crate::core::remote::is_remote(&p.root))), "no folder forced");
+    // Docker lists it though no project of it is open
+    assert!(cx.read(|cx| ws.read(cx).dk_places().iter().any(|p| p.0 == format!("m:{}", home.id))), "a Docker place");
+    // the globe's menu: its row with Open Folder…, Terminal, Docker, ⏏ Disconnect
+    let i = cx.read(|cx| ws.read(cx).saved.settings.remote_macs.iter().position(|m| m.id == home.id)).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote.menu = true; cx.notify(); }));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    for k in ["open", "term", "docker", "off"] { assert!(drawn(&format!("rmac-{k}-{i}")), "rmac-{k}-{i}"); }
+    click(cx, h, &format!("rmac-term-{i}"));
+    assert!(cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.cwd.starts_with(&crate::core::remote::join(&home.id, "/")))), "a terminal on the machine");
+    // Open Folder… on it: "Where" chooses the place; open its shop folder
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote.menu = true; cx.notify(); }));
+    click(cx, h, &format!("rmac-open-{i}"));
+    assert!(drawn("rb-where") && cx.read(|cx| ws.read(cx).remote.dlg.as_ref().is_some_and(|d| d.pick)), "Where");
+    let shop_path = crate::core::remote::join(&home.id, &shop.to_string_lossy());
+    cx.update(|cx| ws.update(cx, |w, cx| w.remote_browse(&shop_path, cx)));
+    wait_for(cx, h, "the shop folder", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.browse.as_ref()).is_some_and(|b| b.0 == shop_path && b.1.is_some())));
+    click(cx, h, "rb-open");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().map(|p| p.root.clone())), Some(shop_path.clone()));
+    let r0 = cx.read(|cx| ws.read(cx).saved.recent[0].clone());
+    assert_eq!((r0.root.as_str(), r0.machine.as_str()), (shop_path.as_str(), "Home Mac"), "remembered with its machine");
+    // "Where" → this device: its folders, read in the background
+    let local = home.dir.join("here"); std::fs::create_dir_all(local.join("inside")).unwrap();
+    let lp = local.to_string_lossy().to_string();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_folder_on(None, window, cx); w.local_browse(&lp, cx); })).unwrap();
+    wait_for(cx, h, "this device's folders", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.browse.as_ref()).is_some_and(|b| b.1.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|v| v.iter().any(|e| e.name == "inside"))))));
+    assert!(drawn("rb-finder"), "Choose in Finder… for this device");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; w.remote.dlg = None; cx.notify(); }));
+    // its last project closes: the machine stays connected
+    let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    cx.update(|cx| ws.update(cx, |w, cx| { w.close_project_pub(&pid); cx.notify(); }));
+    for _ in 0..20 { wait_for(cx, h, "", |_| true); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    assert!(online(cx) && !crate::core::remote::is_disconnected(&home.id), "still connected with no project of it");
+    // no project open at all: its Docker and a terminal on it, from the globe, on the welcome screen
+    cx.update(|cx| ws.update(cx, |w, cx| { w.close_project_pub("p"); w.terms.clear(); w.show_term = false; w.remote.menu = true; cx.notify(); }));
+    click(cx, h, &format!("rmac-docker-{i}"));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).project().is_none()) && drawn("welcome-back") && drawn("dkp-1"), "its Docker with no project open");
+    click(cx, h, "welcome-back");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote.menu = true; cx.notify(); }));
+    click(cx, h, &format!("rmac-term-{i}"));
+    let tid = cx.read(|cx| ws.read(cx).terms.last().map(|t| t.id.clone())).expect("a terminal");
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    assert!(drawn(&format!("tt-{tid}")) && drawn("open-folder-big"), "a terminal on it below the welcome screen");
+    // its recent project is under it in the globe's menu; ⏏ Disconnect
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote.menu = true; cx.notify(); }));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    assert!(drawn(&format!("rmac-r-{i}-0")), "its own recent project");
+    click(cx, h, &format!("rmac-off-{i}"));
+    wait_for(cx, h, "disconnected", |cx| !online(cx));
+    assert!(crate::core::remote::is_disconnected(&home.id) && cx.read(|cx| !ws.read(cx).saved.settings.remote_macs.iter().any(|m| m.id == home.id && m.linked)), "not connected again by itself, also at the next start");
+    // its recent project, offline: dimmed "offline"; a tap connects and opens it
+    let r = cx.read(|cx| ws.read(cx).saved.recent.iter().find(|r| r.root == shop_path).cloned().unwrap());
+    assert_eq!(cx.read(|cx| ws.read(cx).recent_state(&r)).as_deref(), Some("offline"));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote.menu = true; cx.notify(); }));
+    click(cx, h, &format!("rmac-r-{i}-0"));
+    wait_for(cx, h, "connected again and opened", |cx| cx.read(|cx| ws.read(cx).project().is_some_and(|p| p.root == shop_path)));
+    assert!(online(cx));
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+    let _ = std::fs::remove_dir_all(&home.dir);
 }

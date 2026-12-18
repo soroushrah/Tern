@@ -194,7 +194,10 @@ pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub l
     /// (0.11.0) a codespace seen running since (ms; 0 not running): the globe's row says how long it has run
     #[serde(rename = "upMs", default, skip_serializing_if = "is_zero64")] pub up_ms: u64,
     /// (0.11.0) a codespace GitHub stops is started again at once while this device needs it (Start again; off by default)
-    #[serde(rename = "csAgain", default, skip_serializing_if = "std::ops::Not::not")] pub cs_again: bool }
+    #[serde(rename = "csAgain", default, skip_serializing_if = "std::ops::Not::not")] pub cs_again: bool,
+    /// (0.13.0) connected (Connect, or a project of it opened) and not disconnected since: the link stays with no
+    /// project of it open, and comes back at the next start, until Disconnect
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub linked: bool }
 fn is_zero(n: &u32) -> bool { *n == 0 }
 fn is_zero_u(n: &u32) -> bool { *n == 0 }
 fn is_zero64(n: &u64) -> bool { *n == 0 }
@@ -223,7 +226,10 @@ pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub
     /// (0.12.0) where the main window was (display, place, size), opened there again at the next start
     #[serde(rename = "mainWindow", default, skip_serializing_if = "Option::is_none")] pub main_window: Option<WinPlace>,
     /// (0.12.0) the tabs moved into windows of their own, with each window's place: opened again at the next start
-    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub windows: Vec<SavedWin> }
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub windows: Vec<SavedWin>,
+    /// (0.13.0) the projects opened last, here and on machines (core/recent.rs): File → Open Recent, Switch Project,
+    /// the welcome screen and the globe's menu
+    #[serde(rename = "recentProjects", default, skip_serializing_if = "Vec::is_empty")] pub recent: Vec<crate::core::recent::RecentProject> }
 
 /// (0.12.0) What a window of its own holds: a tab or a panel. `kind`: "file" (id = its path), "session", "db" (a
 /// database tab), "web" (a page), "term" (a terminal), "view" (a whole panel: id = "database", "web", "docker",
@@ -357,7 +363,7 @@ pub fn run_dir(p: &Project, cwd: &str) -> String {
 }
 pub fn uid() -> String { let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0); format!("{:08x}", (n as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 32) }
 
-impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, automations: vec![], automations_paused: false, ideas: vec![], terms: vec![], main_window: None, windows: vec![] } } }
+impl Default for Saved { fn default() -> Self { Saved { recent: vec![], projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, automations: vec![], automations_paused: false, ideas: vec![], terms: vec![], main_window: None, windows: vec![] } } }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct SavedTerm { /** (0.12.0) its tab's id, kept (a window of its own holding it opens again with it) */ #[serde(default, skip_serializing_if = "String::is_empty")] pub id: String, pub proj: String, pub title: String, pub cwd: String, #[serde(default)] pub text: String }
 

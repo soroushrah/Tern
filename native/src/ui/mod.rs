@@ -43,6 +43,8 @@ pub mod downloads;
 pub mod dragout;
 pub mod treereload;
 pub mod thismac;
+// (0.13.0) opening projects from anywhere, recent projects, Open Folder with "Where"
+pub mod recentui;
 pub mod varsui;
 pub mod editx;
 pub mod wins;

@@ -82,7 +82,7 @@ pub fn from_web() -> Option<Saved> {
         show_tree = l["treeOpen"].as_bool().unwrap_or(true); show_claude = l["claudeOpen"].as_bool().unwrap_or(true);
     }
     let _ = show_claude;
-    Some(Saved { terms: vec![], main_window: None, windows: vec![], projects, active_id: pj["activeId"].as_str().map(String::from), settings, layout, show_tree, automations: vec![], automations_paused: false, ideas: vec![] })
+    Some(Saved { recent: vec![], terms: vec![], main_window: None, windows: vec![], projects, active_id: pj["activeId"].as_str().map(String::from), settings, layout, show_tree, automations: vec![], automations_paused: false, ideas: vec![] })
 }
 
 #[cfg(test)]
