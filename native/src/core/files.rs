@@ -1,11 +1,11 @@
 //! Backend helpers reused from today's Tern (src-tauri), copied at build time by build.rs without the Tauri wrappers:
 //! worktrees and checkpoints (agents.rs), slash commands, past sessions, transcripts and rewind (extras.rs).
 #![allow(dead_code)]
-pub mod agents { include!(concat!(env!("OUT_DIR"), "/agents.rs")); }
-pub mod claude_files { include!(concat!(env!("OUT_DIR"), "/claude_files.rs")); }
-pub mod run { include!(concat!(env!("OUT_DIR"), "/run.rs")); }
-pub mod formatters { include!(concat!(env!("OUT_DIR"), "/formatters.rs")); }
-pub mod search { include!(concat!(env!("OUT_DIR"), "/search.rs")); }
+pub mod agents;
+pub mod claude_files;
+pub mod run;
+pub mod formatters;
+pub mod search;
 pub use claude_files::{Hist, Slash};
 
 /// A project's files as search lists them (findex's scope rules; `include_ignored`: an older device's "Include vendor &

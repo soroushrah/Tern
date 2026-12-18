@@ -88,17 +88,11 @@ jobs:
           # 3. the commit messages since the previous version
           if [ ! -s notes.md ]; then
             PREV=$(git describe --tags --abbrev=0 --match 'v*' "$TAG^" 2>/dev/null || true)
-            git log --no-merges --format='- %s' ${PREV:+$PREV..}"$TAG" -- native src-tauri/src | head -30 > notes.md
+            git log --no-merges --format='- %s' ${PREV:+$PREV..}"$TAG" -- native | head -30 > notes.md
           fi
           [ -s notes.md ] || echo "Tern $V" > notes.md
           cat notes.md
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - name: Mermaid (diagrams are built into the app)
-        run: npm ci --ignore-scripts
 
       - uses: dtolnay/rust-toolchain@stable
       # the dependencies come compiled from main's cache (ci.yml keeps it warm): only Tern itself is compiled here

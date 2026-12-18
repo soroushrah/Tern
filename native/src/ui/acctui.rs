@@ -18,12 +18,6 @@ impl Workspace {
         if name.is_empty() { return self.remote.mac_signin.clone().filter(|w| w.contains('@')).unwrap_or_else(|| "This device's sign-in".into()) }
         match crate::core::claude_keys::get(name) { Some(k) if crate::core::claude_keys::is_token(&k) => format!("{name} (token: no claude.ai connectors)"), Some(_) => format!("{name} (API key)"), None => format!("{name} (not saved here)") }
     }
-    /// (0.9.10) The three answers of a project in one line: where it runs, its network, its Claude account.
-    pub fn project_summary(&self, p: &crate::core::store::Project) -> String {
-        let runs = match crate::core::remote::split(&p.root) { Some((id, _)) => self.saved.settings.remote_macs.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| "another machine".into()), None => "this device".into() };
-        let net = match crate::core::remote::split(&p.root) { Some(_) => format!("{runs}'s"), None => self.net_of(p).0 };
-        format!("Runs on {runs} · network: {net} · account: {}", self.acct_of(p))
-    }
     /// The account a project's Claude uses, in words (for the chip and the dialog).
     pub fn acct_of(&self, p: &crate::core::store::Project) -> String {
         if let Some((id, _)) = crate::core::remote::split(&p.root) {
@@ -80,7 +74,6 @@ impl Workspace {
             .child(div().min_h(px(30.)).flex().items_center().gap(px(14.)).child(div().flex_1().min_w_0().child(label.to_string())).child(div().flex_none().max_w_full().child(ctl)))
             .when(!hint.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child(hint)));
         let b = |id: String, label: &str| div().id(SharedString::from(id.clone())).cursor_pointer().relative().child(probe(id)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).hover(|s| s.bg(t.hover)).child(label.to_string());
-        let chip = |id: String, label: String, sel: bool| div().id(SharedString::from(id.clone())).cursor_pointer().relative().child(probe(id)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(12.5)).when(sel, |d| d.bg(t.clay).text_color(t.on_clay)).when(!sel, |d| d.bg(t.chip).hover(|s| s.bg(t.hover))).child(label);
         out.push(div().pt(px(6.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Account").into_any_element());
         // this Mac's own sign-in
         out.push(row("This device's sign-in", self.remote.mac_signin.clone().unwrap_or_default(), b("acct-signin".into(), "Sign in / Switch").on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.mac_signin = None; w.fix_claude("signin", cx); })).into_any_element()).into_any_element());

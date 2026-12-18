@@ -17,7 +17,6 @@ pub struct AutoState {
     pub checking: std::collections::HashSet<String>,
     /// webhook deliveries already run (X-GitHub-Delivery), so a retry does not run twice
     pub hook_seen: Vec<String>,
-    pub tick: u64,
     /// the start of today on this Mac (ms), kept by the 20 s tick (the views read it, never the clock)
     pub day0: u64,
     /// "Check now" results not to start runs: automation id → its found items, for the page
@@ -86,7 +85,7 @@ impl Workspace {
         self.pr_watch(false, cx);
         if std::env::var("TERN_NO_ENGINE").is_ok() && std::env::var("TERN_AUTOMATION_FAKE").is_err() { return }
         let now = au::now();
-        let (hm, day0, wd) = local_now();
+        let (hm, day0, _) = local_now();
         self.auto.day0 = day0;
         // a "Wait for the report" with a time limit that ran out (also while paused or off)
         let all: Vec<Automation> = self.saved.automations.iter().filter(|a| !self.auto_elsewhere(a)).cloned().collect();

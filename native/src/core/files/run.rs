@@ -1,5 +1,4 @@
-//! Project tasks: package.json scripts, Capacitor (Android / iOS) and the toolchain they need.
-//! Everything is detected per machine (no hard-coded paths), so the same Tern works on any Mac.
+//! What a project is and how it runs (package managers, scripts, toolchains). (0.11.4) Moved here from the earlier web-view app (src-tauri), where Tern's first backend lived.
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -111,8 +110,6 @@ pub fn project_info_impl(root: &str) -> ProjectInfo {
     info
 }
 
-#[tauri::command]
-pub fn project_info(root: String) -> ProjectInfo { project_info_impl(&root) }
 
 // ---------------------------------------------------------------- toolchain
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -213,10 +210,6 @@ pub fn toolchain_impl(root: &str, java_override: &str, android_override: &str) -
     }
 }
 
-#[tauri::command]
-pub async fn toolchain(root: String, java_home: Option<String>, android_home: Option<String>) -> Toolchain {
-    toolchain_impl(&root, &java_home.unwrap_or_default(), &android_home.unwrap_or_default())
-}
 
 /// Environment for a build: the detected JDK / SDK / Xcode so Gradle and xcodebuild work without any shell setup.
 pub fn task_env(tc: &Toolchain) -> Vec<(String, String)> {
@@ -234,18 +227,9 @@ pub fn task_env(tc: &Toolchain) -> Vec<(String, String)> {
     env
 }
 
-#[tauri::command]
-pub async fn task_environment(root: String, java_home: Option<String>, android_home: Option<String>) -> Vec<(String, String)> {
-    task_env(&toolchain_impl(&root, &java_home.unwrap_or_default(), &android_home.unwrap_or_default()))
-}
 
 // ---------------------------------------------------------------- notifications
 /// macOS notification via osascript (no extra dependency or permission prompt of our own).
-#[tauri::command]
-pub async fn notify(title: String, body: String) {
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let _ = Command::new("osascript").args(["-e", &format!("display notification \"{}\" with title \"{}\"", esc(&body), esc(&title))]).output();
-}
 
 // ---------------------------------------------------------------- memory
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -258,119 +242,4 @@ pub fn parse_vm_stat(text: &str, total_bytes: f64) -> u32 {
     let used = (n("Pages active") + n("Pages wired down") + n("Pages occupied by compressor")) * page;
     if total_bytes <= 0.0 { 0 } else { ((used / total_bytes) * 100.0).round().min(100.0) as u32 }
 }
-#[tauri::command]
-pub async fn sys_memory() -> Mem {
-    let total = mem_gb() * 1_073_741_824.0;
-    let used = out("vm_stat", &[]).map(|t| parse_vm_stat(&t, total)).unwrap_or(0);
-    Mem { total_gb: total / 1_073_741_824.0, used_pct: used }
-}
 
-#[cfg(test)]
-mod java_tests {
-    use super::*;
-    #[test]
-    fn spring_boot_maven_project_is_recognised() {
-        let d = std::env::temp_dir().join(format!("tern-java-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join("src/main/java/com/acme")).unwrap(); std::fs::create_dir_all(d.join("src/main/resources")).unwrap();
-        std::fs::write(d.join("pom.xml"), "<project><properties><java.version>21</java.version></properties><dependencies><dependency><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>").unwrap();
-        std::fs::write(d.join("mvnw"), "#!/bin/sh").unwrap();
-        std::fs::write(d.join("src/main/resources/application-dev.yml"), "a: 1").unwrap(); std::fs::write(d.join("src/main/resources/application-prod.properties"), "a=1").unwrap();
-        std::fs::write(d.join("src/main/java/com/acme/ShopApplication.java"), "@SpringBootApplication\npublic class ShopApplication {}").unwrap();
-        let j = java_info_impl(&d).unwrap();
-        assert_eq!((j.build.as_str(), j.wrapper, j.spring_boot, j.java_version.as_str()), ("maven", true, true, "21"));
-        assert_eq!(j.profiles, vec!["dev", "prod"]); assert_eq!(j.main_class, "ShopApplication");
-        let g = std::env::temp_dir().join(format!("tern-gradle-{}", std::process::id())); std::fs::create_dir_all(&g).unwrap();
-        std::fs::write(g.join("build.gradle.kts"), "plugins { id(\"org.springframework.boot\") version \"3.3.0\"\n kotlin(\"jvm\") }").unwrap();
-        let k = java_info_impl(&g).unwrap(); assert!(k.spring_boot && k.kotlin && k.build == "gradle" && !k.wrapper);
-        assert!(java_info_impl(&std::env::temp_dir().join("tern-nothing-here")).is_none());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    fn tmp(n: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("tern-run-{n}-{}", std::process::id())); let _ = fs::remove_dir_all(&d); fs::create_dir_all(&d).unwrap(); d }
-
-    #[test]
-    fn reads_scripts_in_file_order_and_detects_package_manager() {
-        let d = tmp("pkg");
-        fs::write(d.join("package.json"), r#"{"name":"x","scripts":{"dev":"vite","build:prod":"vite build --mode production","build":"vite build"},"dependencies":{"vue":"^3"}}"#).unwrap();
-        let i = project_info_impl(d.to_str().unwrap());
-        assert_eq!(i.scripts.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["dev", "build:prod", "build"]);
-        assert!(i.vue && i.pm == "npm" && i.capacitor.is_none());
-        fs::write(d.join("pnpm-lock.yaml"), "").unwrap();
-        assert_eq!(project_info_impl(d.to_str().unwrap()).pm, "pnpm");
-        fs::remove_file(d.join("pnpm-lock.yaml")).unwrap(); fs::write(d.join("yarn.lock"), "").unwrap();
-        assert_eq!(project_info_impl(d.to_str().unwrap()).pm, "yarn");
-    }
-
-    #[test]
-    fn detects_capacitor_projects_from_ts_and_json_configs() {
-        let d = tmp("cap");
-        fs::write(d.join("package.json"), "{}").unwrap();
-        fs::write(d.join("capacitor.config.ts"), "const config: CapacitorConfig = {\n  appId: 'com.acme.shop',\n  appName: 'Acme Shop',\n  webDir: 'dist'\n};\n").unwrap();
-        fs::create_dir_all(d.join("android")).unwrap(); fs::write(d.join("android/gradlew"), "").unwrap();
-        fs::create_dir_all(d.join("ios/App/App.xcworkspace")).unwrap();
-        let c = project_info_impl(d.to_str().unwrap()).capacitor.unwrap();
-        assert_eq!((c.app_id.as_str(), c.app_name.as_str(), c.web_dir.as_str()), ("com.acme.shop", "Acme Shop", "dist"));
-        assert!(c.android && c.gradlew && c.ios == "workspace");
-        fs::remove_file(d.join("capacitor.config.ts")).unwrap();
-        fs::write(d.join("capacitor.config.json"), r#"{"appId":"io.x.y","appName":"Y"}"#).unwrap();
-        fs::remove_dir_all(d.join("ios/App/App.xcworkspace")).unwrap(); fs::create_dir_all(d.join("ios/App/App.xcodeproj")).unwrap();
-        let c = project_info_impl(d.to_str().unwrap()).capacitor.unwrap();
-        assert_eq!((c.app_id.as_str(), c.web_dir.as_str(), c.ios.as_str()), ("io.x.y", "dist", "project"));
-    }
-
-    #[test]
-    fn finds_a_jdk_including_the_one_inside_android_studio() {
-        let d = tmp("jdk");
-        let apps = vec![d.join("Applications")];
-        assert!(detect_java(d.to_str().unwrap(), &apps, None, None).is_none());
-        let jbr = d.join("Applications/Android Studio.app/Contents/jbr/Contents/Home/bin");
-        fs::create_dir_all(&jbr).unwrap(); fs::write(jbr.join("java"), "").unwrap();
-        assert!(detect_java(d.to_str().unwrap(), &apps, None, None).unwrap().to_string_lossy().contains("Android Studio.app/Contents/jbr"));
-        // an explicit JAVA_HOME wins
-        let mine = d.join("jdk17/bin"); fs::create_dir_all(&mine).unwrap(); fs::write(mine.join("java"), "").unwrap();
-        assert_eq!(detect_java(d.to_str().unwrap(), &apps, Some(d.join("jdk17").to_string_lossy().to_string()), None).unwrap(), d.join("jdk17"));
-    }
-
-    #[test]
-    fn finds_the_android_sdk_from_env_local_properties_or_defaults() {
-        let d = tmp("sdk");
-        let root = d.join("app"); fs::create_dir_all(root.join("android")).unwrap();
-        assert!(detect_android_sdk(root.to_str().unwrap(), d.to_str().unwrap(), &[]).is_none());
-        let sdk = d.join("Library/Android/sdk/platform-tools"); fs::create_dir_all(&sdk).unwrap();
-        assert!(detect_android_sdk(root.to_str().unwrap(), d.to_str().unwrap(), &[]).unwrap().ends_with("Library/Android/sdk"));
-        let other = d.join("custom/platforms"); fs::create_dir_all(&other).unwrap();
-        fs::write(root.join("android/local.properties"), format!("sdk.dir={}\n", d.join("custom").display())).unwrap();
-        assert!(detect_android_sdk(root.to_str().unwrap(), d.to_str().unwrap(), &[]).unwrap().ends_with("custom"));
-        assert!(detect_android_sdk(root.to_str().unwrap(), d.to_str().unwrap(), &[Some(d.join("custom").to_string_lossy().to_string())]).unwrap().ends_with("custom"));
-    }
-
-    #[test]
-    fn uses_a_real_xcode_even_when_command_line_tools_are_selected() {
-        let d = tmp("xc");
-        let apps = vec![d.join("Applications")];
-        assert!(detect_xcode(Some("/Library/Developer/CommandLineTools".into()), &apps).is_none());
-        let x = d.join("Applications/Xcode.app/Contents/Developer/usr/bin"); fs::create_dir_all(&x).unwrap(); fs::write(x.join("xcodebuild"), "").unwrap();
-        assert!(detect_xcode(Some("/Library/Developer/CommandLineTools".into()), &apps).unwrap().ends_with("Xcode.app/Contents/Developer"));
-    }
-
-    #[test]
-    fn task_env_exports_the_detected_toolchain() {
-        let tc = Toolchain { java_home: "/jdk".into(), android_home: "/sdk".into(), developer_dir: "/xc".into(), ..Default::default() };
-        let env: std::collections::HashMap<_, _> = task_env(&tc).into_iter().collect();
-        assert_eq!(env["JAVA_HOME"], "/jdk"); assert_eq!(env["ANDROID_HOME"], "/sdk"); assert_eq!(env["DEVELOPER_DIR"], "/xc");
-        assert!(env["PATH"].starts_with("/jdk/bin:/sdk/platform-tools:"));
-        assert!(task_env(&Toolchain::default()).is_empty());
-    }
-
-    #[test]
-    fn parses_vm_stat_like_activity_monitor() {
-        let t = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:   1000.\nPages active:  200000.\nPages wired down:  100000.\nPages occupied by compressor:  50000.\n";
-        // (200000+100000+50000) pages * 16384 = 5.73 GB of 8 GB
-        assert_eq!(parse_vm_stat(t, 8.0 * 1_073_741_824.0), 67);
-    }
-}

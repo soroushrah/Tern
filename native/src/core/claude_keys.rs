@@ -92,8 +92,6 @@ pub fn macs_keep_own(s: &mut Settings) -> bool {
     for m in s.remote_macs.iter_mut().filter(|m| !m.server && m.claude.is_empty()) { m.claude = "off".into(); }
     true
 }
-/// What a server's choice is, in words ("As the default (Personal)", "Off", "Work client").
-pub fn choice(m: &RemoteMac) -> &'static str { match m.claude.as_str() { "" => "default", "off" => "off", _ => "key" } }
 /// The key sessions on this server use: (its name, the key), or None for the server's own account. A key that is gone
 /// counts as the default.
 pub fn effective(s: &Settings, m: &RemoteMac) -> Option<(String, String)> {

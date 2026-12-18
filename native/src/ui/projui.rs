@@ -9,7 +9,7 @@ use crate::ui::kit::px;
 use crate::ui::netui::NetDlg;
 use crate::ui::shell::Workspace;
 use gpui_kit::prelude::*;
-use gpui_kit::{div, AnyElement, Context, FontWeight, SharedString};
+use gpui_kit::{div, AnyElement, Context, FontWeight};
 
 impl Workspace {
     pub fn open_proj_dlg(&mut self, pid: &str, cx: &mut Context<Self>) {

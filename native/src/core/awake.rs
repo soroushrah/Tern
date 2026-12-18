@@ -22,7 +22,6 @@ pub fn apply(mode: &str) {
     #[allow(unreachable_code)]
     if let Ok(c) = std::process::Command::new("/usr/bin/caffeinate").args([f, "-w", &std::process::id().to_string()]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() { *g = Some((c, f.to_string())); }
 }
-pub fn is_on() -> bool { CHILD.lock().unwrap().as_mut().is_some_and(|(c, _)| matches!(c.try_wait(), Ok(None))) }
 
 #[cfg(test)]
 mod tests {

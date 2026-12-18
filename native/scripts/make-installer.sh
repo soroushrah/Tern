@@ -10,7 +10,7 @@ VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
 APP="target/release/Tern.app"
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/tern-native "$APP/Contents/MacOS/Tern"
-cp ../src-tauri/icons/icon.icns "$APP/Contents/Resources/Tern.icns"
+cp assets/Tern.icns "$APP/Contents/Resources/Tern.icns"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -38,7 +38,7 @@ codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true
 OUT="installer"; STAGE="$OUT/.stage"; rm -rf "$STAGE"; mkdir -p "$STAGE/pkgroot/Applications" "$STAGE/pkgroot/usr/local/bin" "$STAGE/scripts" "$STAGE/dmg"
 cp -R "$APP" "$STAGE/pkgroot/Applications/Tern.app"
 # the `tern` command: `tern .` opens the current folder (the same script as the web-view app's)
-cp ../scripts/tern "$STAGE/pkgroot/usr/local/bin/tern"; chmod 755 "$STAGE/pkgroot/usr/local/bin/tern"
+cp scripts/tern "$STAGE/pkgroot/usr/local/bin/tern"; chmod 755 "$STAGE/pkgroot/usr/local/bin/tern"
 # The old app is removed first: installing over it would mix its files into the new bundle.
 cat > "$STAGE/scripts/preinstall" <<'PRE'
 #!/bin/sh

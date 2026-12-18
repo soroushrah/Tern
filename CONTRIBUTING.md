@@ -3,13 +3,11 @@
 ## Where the code is
 
 - `native/`: the native Tern app (Rust and GPUI, drawn on the GPU). This is the app people install.
-- `src/` and `src-tauri/`: the earlier web-view app. The native app reuses some of its Rust backend
-  (`src-tauri/src/clieng.rs`, `tap.rs`, `agents.rs`, `extras.rs`, `run.rs`), so changes there affect both.
+- `site/`: the website (and `install-server.sh`, which the releases carry); `docs/PROTOCOL.md`: how Tern machines talk.
 
 ## Build and test the native app
 
 ```sh
-npm ci                     # Mermaid, which is built into the app
 cd native
 cargo test                 # unit tests and headless UI tests
 cargo run --release        # run it

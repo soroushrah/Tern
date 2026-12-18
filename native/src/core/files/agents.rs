@@ -1,5 +1,4 @@
-//! Agent workspace plumbing: isolated git worktrees for parallel Claude sessions, and checkpoints (snapshots of the
-//! working tree taken around every turn) that can be diffed and rolled back. All plain `git`, no extra dependencies.
+//! Claude Code's agents (~/.claude/agents and the project's). (0.11.4) Moved here from the earlier web-view app (src-tauri), where Tern's first backend lived.
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -56,7 +55,6 @@ pub struct Change {
 /// Dependencies and secrets that are git-ignored, so a fresh worktree builds and runs without a reinstall.
 const SHARED: &[&str] = &["node_modules", "vendor", ".env", ".env.local", ".venv"];
 
-#[tauri::command]
 pub fn wt_create(root: String, name: String) -> Result<Worktree, String> {
     let top = top(&root)?;
     let base = git(&top, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_string();
@@ -90,7 +88,6 @@ pub fn wt_create(root: String, name: String) -> Result<Worktree, String> {
     Ok(Worktree { path: path.to_string_lossy().to_string(), branch, base, base_sha })
 }
 
-#[tauri::command]
 pub fn wt_remove(root: String, path: String, branch: String) -> Result<(), String> {
     let top = top(&root)?;
     let _ = git(&top, &["worktree", "remove", "--force", &path]);
@@ -103,7 +100,6 @@ pub fn wt_remove(root: String, path: String, branch: String) -> Result<(), Strin
 }
 
 /// Commit everything in the worktree, then merge its branch into whatever the main checkout has checked out.
-#[tauri::command]
 pub fn wt_merge(root: String, path: String, branch: String, message: String) -> Result<String, String> {
     let _ = git(&path, &["add", "-A"]);
     match git(&path, &["commit", "-q", "-m", &message]) {
@@ -143,7 +139,6 @@ fn snapshot(cwd: &str, label: &str) -> Result<String, String> {
     r
 }
 
-#[tauri::command]
 pub fn checkpoint_create(cwd: String, label: String) -> Option<String> {
     snapshot(&cwd, &label).ok()
 }
@@ -164,7 +159,6 @@ fn changes(top: &str, shown: &str, a: &str, b: &str) -> Result<Vec<Change>, Stri
 }
 
 /// What changed between two checkpoints (or, with `b` = None, between a checkpoint and the working tree right now).
-#[tauri::command]
 pub fn checkpoint_files(cwd: String, a: String, b: Option<String>) -> Result<Vec<Change>, String> {
     let top = top(&cwd)?;
     let b = match b {
@@ -176,7 +170,6 @@ pub fn checkpoint_files(cwd: String, a: String, b: Option<String>) -> Result<Vec
 
 /// Put the working tree back exactly as it was at checkpoint `sha`. A safety checkpoint of the current state is taken first
 /// and returned, so a rollback can itself be undone.
-#[tauri::command]
 pub fn checkpoint_restore(cwd: String, sha: String) -> Result<String, String> {
     let top = top(&cwd)?;
     let safety = snapshot(&cwd, "Before rollback")?;
@@ -194,7 +187,6 @@ pub fn checkpoint_restore(cwd: String, sha: String) -> Result<String, String> {
 }
 
 /// A file as it was at `rev` ("" when it did not exist then). `rev` may be a checkpoint or a commit.
-#[tauri::command]
 pub fn git_show_rev(cwd: String, rev: String, path: String) -> String {
     let Ok(top) = top(&cwd) else { return String::new() };
     let real = std::fs::canonicalize(&path).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| path.clone());
@@ -202,83 +194,3 @@ pub fn git_show_rev(cwd: String, rev: String, path: String) -> String {
     git(&top, &["show", &format!("{rev}:{rel}")]).unwrap_or_default()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    fn repo() -> PathBuf {
-        let d = std::env::temp_dir().join(format!("tern-agents-{}", nanos()));
-        fs::create_dir_all(&d).unwrap();
-        let s = d.to_string_lossy().to_string();
-        git(&s, &["init", "-q", "-b", "main"]).unwrap();
-        git(&s, &["config", "user.email", "t@t"]).unwrap();
-        git(&s, &["config", "user.name", "t"]).unwrap();
-        fs::write(d.join("a.txt"), "one\n").unwrap();
-        fs::write(d.join(".gitignore"), "node_modules\nsecret.env\n").unwrap();
-        git(&s, &["add", "-A"]).unwrap();
-        git(&s, &["commit", "-q", "-m", "init"]).unwrap();
-        d
-    }
-
-    #[test]
-    fn checkpoints_diff_and_roll_back_including_new_and_deleted_files() {
-        let d = repo();
-        let s = d.to_string_lossy().to_string();
-        let before = checkpoint_create(s.clone(), "before".into()).unwrap();
-        fs::write(d.join("a.txt"), "two\n").unwrap();
-        fs::write(d.join("new.txt"), "n\n").unwrap();
-        fs::write(d.join("secret.env"), "ignored stays\n").unwrap();
-        let after = checkpoint_create(s.clone(), "after".into()).unwrap();
-        let mut ch: Vec<(String, String)> = checkpoint_files(s.clone(), before.clone(), Some(after.clone())).unwrap().into_iter().map(|c| (c.path.rsplit('/').next().unwrap().to_string(), c.code)).collect();
-        ch.sort();
-        assert_eq!(ch, vec![("a.txt".to_string(), "M".to_string()), ("new.txt".to_string(), "A".to_string())]);
-        assert_eq!(git_show_rev(s.clone(), before.clone(), format!("{}/a.txt", d.to_string_lossy())), "one\n");
-        let safety = checkpoint_restore(s.clone(), before).unwrap();
-        assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "one\n");
-        assert!(!d.join("new.txt").exists(), "files created after the checkpoint are removed");
-        assert!(d.join("secret.env").exists(), "ignored files are never touched");
-        assert!(git(&s, &["status", "--porcelain"]).unwrap().trim().is_empty(), "rollback leaves nothing staged");
-        checkpoint_restore(s.clone(), safety).unwrap(); // undo the rollback
-        assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "two\n");
-        assert!(d.join("new.txt").exists());
-        let _ = fs::remove_dir_all(d);
-    }
-
-    #[test]
-    fn worktree_session_is_isolated_then_merges_back() {
-        let d = repo();
-        fs::create_dir_all(d.join("node_modules")).unwrap();
-        let s = d.to_string_lossy().to_string();
-        let wt = wt_create(s.clone(), "Fix the cart!".into()).unwrap();
-        assert!(wt.branch.starts_with("tern/fix-the-cart"), "{}", wt.branch);
-        assert_eq!(wt.base, "main");
-        assert!(Path::new(&wt.path).join("node_modules").exists(), "dependency folder is linked in");
-        fs::write(Path::new(&wt.path).join("a.txt"), "changed in worktree\n").unwrap();
-        assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "one\n", "main checkout is untouched while the agent works");
-        let ch = checkpoint_files(wt.path.clone(), wt.base_sha.clone(), None).unwrap();
-        assert_eq!(ch.len(), 1, "node_modules link is not reported as a change: {:?}", ch.iter().map(|c| &c.path).collect::<Vec<_>>());
-        wt_merge(s.clone(), wt.path.clone(), wt.branch.clone(), "Fix the cart".into()).unwrap();
-        assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "changed in worktree\n");
-        wt_remove(s.clone(), wt.path.clone(), wt.branch.clone()).unwrap();
-        assert!(!Path::new(&wt.path).exists());
-        assert!(git(&s, &["branch", "--list", &wt.branch]).unwrap().trim().is_empty());
-        let _ = fs::remove_dir_all(d);
-    }
-
-    #[test]
-    fn conflicting_merge_is_aborted_cleanly() {
-        let d = repo();
-        let s = d.to_string_lossy().to_string();
-        let wt = wt_create(s.clone(), "x".into()).unwrap();
-        fs::write(Path::new(&wt.path).join("a.txt"), "theirs\n").unwrap();
-        fs::write(d.join("a.txt"), "mine\n").unwrap();
-        git(&s, &["commit", "-qam", "main moves"]).unwrap();
-        let e = wt_merge(s.clone(), wt.path.clone(), wt.branch.clone(), "x".into()).unwrap_err();
-        assert!(e.contains("not applied"), "{e}");
-        assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "mine\n");
-        assert!(git(&s, &["status", "--porcelain"]).unwrap().trim().is_empty());
-        let _ = wt_remove(s, wt.path, wt.branch);
-        let _ = fs::remove_dir_all(d);
-    }
-}

@@ -718,18 +718,6 @@ pub fn proc_kill(tid: &str) { if let Some((tx, _)) = PROCS.lock().unwrap().as_mu
 pub fn pty_input(tid: &str, b: &[u8]) { if let Some(tx) = RPTY.lock().unwrap().as_ref().and_then(|m| m.get(tid)) { let _ = tx.send(PtyCmd::In(b.to_vec())); } }
 pub fn pty_resize(tid: &str, rows: u16, cols: u16) { if let Some(tx) = RPTY.lock().unwrap().as_ref().and_then(|m| m.get(tid)) { let _ = tx.send(PtyCmd::Resize(rows, cols)); } }
 pub fn pty_kill(tid: &str) { if let Some(tx) = RPTY.lock().unwrap().as_mut().and_then(|m| m.remove(tid)) { let _ = tx.send(PtyCmd::Kill); } }
-/// Which language servers the other Mac has for this project (comes back as RemoteUi::Lsp).
-pub fn lsp_status_async(root: &str) {
-    let root = root.to_string();
-    std::thread::spawn(move || {
-        let mut status = HashMap::new();
-        for l in ["php", "ts", "py", "rs"] {
-            let r = call(&root, "lsp_server", serde_json::json!({"lang": l, "root": root}));
-            status.insert(l.to_string(), match r { Ok(_) => None, Err(e) => Some(e.split("not-installed:").nth(1).map(str::trim).unwrap_or(&e).to_string()) });
-        }
-        emit(RemoteUi::Lsp { root, status });
-    });
-}
 pub fn slash_async(root: &str) {
     let root = root.to_string();
     std::thread::spawn(move || { let list = crate::core::files::slash(&root); emit(RemoteUi::Slash { root, list }); });

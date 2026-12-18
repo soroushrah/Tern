@@ -580,14 +580,6 @@ impl Workspace {
                     .child(div().id("cs-stop-ok").relative().child(probe("cs-stop-ok")).child(primary(t).child("OK")).on_click(cx.listener(|w, _, _, cx| { w.cs_stop_note = None; cx.notify(); })))))
             .into_any_element())
     }
-    /// A codespace's Tern Server remembered as a codespace: the globe's menu starts it again later.
-    pub fn cs_remember(&mut self, pairing: &str, name: &str, idle_min: u32) {
-        let Some((id, _, _)) = crate::core::server::parse_pairing(pairing) else { return };
-        let macs = &mut self.saved.settings.remote_macs;
-        match macs.iter_mut().find(|m| m.id == id) { Some(m) => { m.codespace = name.into(); m.idle_min = idle_min; m.server = true; }
-            None => macs.push(crate::core::store::RemoteMac { id: id.clone(), name: name.into(), last_ms: crate::core::claude::now_ms(), server: true, codespace: name.into(), idle_min, ..Default::default() }) }
-        self.persist();
-    }
     /// New codespace: first the sizes GitHub offers (and the question), then create, set up and connect.
     fn cs_new(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) else { return };
@@ -1323,16 +1315,10 @@ impl Workspace {
                 .when(cfg.pw.is_some(), |d| d.child(b("rm-nopw", "Remove").on_click(cx.listener(|w, _, _, cx| { remote::update_host(|c| c.set_password(None)); w.flash("No password: you are asked about each new device", cx); cx.notify(); })))).into_any_element()).into_any_element(),
         ];
         if machines { out.clear(); }
-        // (0.7.5) which Claude account sessions on each Tern Server use: this person's named keys, a default (off: a
-        // server's own account), and a choice per server (as the default, off, or one of the keys)
         if crate::core::claude_keys::move_old(&mut self.saved.settings) { self.persist(); }
-        let keys = self.saved.settings.claude_keys.clone();
-        let def = self.saved.settings.claude_default.clone();
         // (0.9.10) every machine: Tern Servers and other Macs running Tern alike
         if crate::core::claude_keys::macs_keep_own(&mut self.saved.settings) { self.persist(); }
         let servers_list: Vec<crate::core::store::RemoteMac> = self.saved.settings.remote_macs.clone();
-        let roles = SERVER_ROLE.lock().unwrap().clone();
-        let chipb = |id: String, label: String, sel: bool| div().id(SharedString::from(id.clone())).cursor_pointer().relative().child(probe(id)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(13.)).max_w(px(200.)).overflow_hidden().whitespace_nowrap().text_ellipsis().when(sel, |d| d.bg(t.sel_soft).text_color(t.tx)).when(!sel, |d| d.bg(t.chip).text_color(t.mu)).child(label);
         if machines {
         if servers_list.is_empty() { out.push(div().py(px(8.)).text_color(t.mu).child("No machines yet").into_any_element()); }
         // (0.11.0) the machines themselves; which Claude account each uses is in Settings → Claude
@@ -1609,9 +1595,6 @@ impl Workspace {
 
 /// What each server said of this device when it got its key: (this device owns it, a company key is set there).
 pub static SERVER_ROLE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (bool, bool)>>> = std::sync::LazyLock::new(Default::default);
-/// Tell these servers the key chosen for each (None: none, the server's own account), with its name; in the
-/// background, quietly (an older Tern does not know it). Only Tern Servers get one (another person's Mac never does).
-pub fn send_my_key(list: Vec<(String, Option<(String, String)>)>) { send_my_key_keep(list.into_iter().map(|(i, k)| (i, k, false)).collect()) }
 pub fn send_my_key_keep(list: Vec<(String, Option<(String, String)>, bool)>) {
     if list.is_empty() { return }
     std::thread::spawn(move || { for (id, key, keep) in list {

@@ -2,7 +2,7 @@
 //! Tern menu → Install 'tern' Command… does the same (asking for the password when that folder is not writable).
 use std::process::Command;
 
-pub const SCRIPT: &str = include_str!("../../../scripts/tern");
+pub const SCRIPT: &str = include_str!("../../scripts/tern");
 pub const DEST: &str = "/usr/local/bin/tern";
 
 pub fn install() -> Result<String, String> {

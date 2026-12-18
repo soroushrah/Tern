@@ -18,7 +18,6 @@ pub struct Ssh {
 /// A running tunnel: 127.0.0.1:`port` reaches the database; it closes when dropped.
 pub struct Tunnel { pub port: u16, child: Child }
 impl Drop for Tunnel { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
-impl Tunnel { pub fn alive(&mut self) -> bool { matches!(self.child.try_wait(), Ok(None)) } }
 
 fn free_port() -> std::io::Result<u16> { Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port()) }
 
@@ -55,9 +54,6 @@ pub fn explain(stderr: &str) -> String {
     if e.is_empty() { "SSH stopped without saying why".into() } else { format!("SSH: {e}") }
 }
 
-/// Open a tunnel and wait until the database is reachable through it.
-/// `askpass`: the Keychain entry with the SSH password / key passphrase; ssh asks Tern for it (never on a command line).
-pub fn open(s: &Ssh, db_host: &str, db_port: u16, askpass: Option<&str>) -> Result<Tunnel, String> { open_via(s, db_host, db_port, askpass, None) }
 /// `via`: the port of Tern's proxy for a machine the SSH connection goes through.
 pub fn open_via(s: &Ssh, db_host: &str, db_port: u16, askpass: Option<&str>, via: Option<u16>) -> Result<Tunnel, String> {
     let port = free_port().map_err(|e| e.to_string())?;

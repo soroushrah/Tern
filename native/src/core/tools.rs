@@ -67,8 +67,6 @@ pub fn check() -> Vec<Tool> {
         help: Some("https://docs.docker.com/get-docker/".into()) });
     v
 }
-/// Whether everything required is there.
-pub fn ready(v: &[Tool]) -> bool { v.iter().all(|t| !t.required || t.found.is_some()) }
 
 #[cfg(test)]
 mod tests {

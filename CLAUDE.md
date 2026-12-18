@@ -8,14 +8,13 @@ A light macOS IDE built around Claude Code: you and your agents work in one plac
   - `src/core/`: no UI (sessions, Claude engines, language servers, keymap, store, updater).
   - `src/ui/`: the Workspace and its parts; `src/ui/chat/` is the Claude panel.
   - `src/uitests.rs`: headless UI tests with real mouse and keyboard events; elements are found through `probe()` names.
-- `src-tauri/` and `src/`: the earlier web-view app. `native/` reuses `src-tauri/src/clieng.rs` and `tap.rs` through
-  `#[path]`, and `agents.rs`, `extras.rs`, `run.rs` through `native/build.rs`. A change there affects both apps;
-  check `cargo check` in `src-tauri/` too.
+  - `src/clieng.rs`, `src/tap.rs` (the CLI engine and its proxy) and `src/core/files/` came from the earlier web-view
+    app (Tauri + React), removed in 0.11.4; Tern is Rust only, with no Node or npm step.
+- `site/`: the website and `install-server.sh`; `docs/PROTOCOL.md`: the protocol between Tern machines.
 
 ## Build and test
 
 ```sh
-npm ci                        # once: Mermaid is built into the app
 cd native
 cargo test -- <names>         # locally: only the tests of what you changed (seconds); CI runs everything
 cargo build --release
@@ -133,7 +132,7 @@ bug is reported and fixed, add it to the list in the same change.
   it). `core::db::keychain::get` is already kept that way.
 - **A fix covers the whole app (rule, owner 2026-12-18).** When a bug is fixed, search the whole app for the same
   pattern and fix every place in the same change, with one shared solution, not piece by piece as each is reported.
-- Match the web-view app's behaviour unless the change is an improvement; no feature may get worse.
+- No feature may get worse than it was.
 - Stability over features: test with real data before calling something done.
 - **Never rely on the maintainer's Mac (rule for code and tests).** People's Macs differ (shell files, PATH, Homebrew or
   not, which tools are installed) and a Tern Server is Linux. Code never assumes a tool is on the PATH of a

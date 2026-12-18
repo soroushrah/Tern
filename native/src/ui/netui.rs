@@ -63,17 +63,6 @@ impl Workspace {
         let sids: Vec<String> = self.saved.projects.iter().find(|p| p.id == pid).map(|p| p.sessions.iter().map(|s| s.id.clone()).collect()).unwrap_or_default();
         for s in sids { let busy = self.sess(&s).is_some_and(|x| matches!(x.convo.status, crate::core::session::Status::Working | crate::core::session::Status::Waiting)); if busy { if let Some(x) = self.sess_mut(&s) { x.restart = true; } } else { self.restart_session(&s, cx); } }
     }
-    /// Save the dialog's choice for its project; Claude sessions of the project start again on the new network.
-    pub fn net_save(&mut self, cx: &mut Context<Self>) {
-        let Some(d) = self.remote.net_dlg.take() else { return };
-        if let Some(p) = self.saved.projects.iter_mut().find(|p| p.id == d.pid) { p.net = d.v.clone(); }
-        self.remote.net_for_now.remove(&d.pid);
-        self.net_sync(); self.persist();
-        self.restart_project_sessions(&d.pid, cx);
-        let words = self.saved.projects.iter().find(|p| p.id == d.pid).map(|p| self.net_of(p).0).unwrap_or_default();
-        self.flash(&format!("This project uses {words}"), cx);
-        cx.notify();
-    }
     /// "Use this computer's network for now": until Tern quits, or until a network is chosen again.
     pub fn net_use_here_for_now(&mut self, pid: &str, cx: &mut Context<Self>) {
         self.remote.net_for_now.insert(pid.to_string());
@@ -155,5 +144,3 @@ impl Workspace {
         cx.notify();
     }
 }
-/// "2 min", "3 h".
-fn ago_words(ms: u64) -> String { let s = ms / 1000; if s < 60 { format!("{s} s") } else if s < 3600 { format!("{} min", s / 60) } else { format!("{} h", s / 3600) } }

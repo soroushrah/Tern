@@ -2,8 +2,8 @@
 #[cfg(feature = "ui")] mod assets;
 mod backend;
 pub use backend::{claude_bin, extras, net_for_cli};
-#[path = "../../src-tauri/src/clieng.rs"] #[allow(dead_code)] mod clieng;
-#[path = "../../src-tauri/src/tap.rs"] #[allow(dead_code)] mod tap;
+mod clieng;
+mod tap;
 mod core;
 #[cfg(feature = "ui")] mod theme;
 #[cfg(feature = "ui")] mod ui;
