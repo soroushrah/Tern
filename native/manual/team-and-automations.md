@@ -7,6 +7,8 @@ when something new appears in an app such as ClickUp, Teams, Slack, Jira or Tele
 session finishing). Users are not expected to configure any of it by hand: they say what they need, and Claude (you)
 sets it up with Tern's tools. Tern adds no rules of its own: what an automation does is what the user asked for.
 
+(0.12.0) Agents, with its Inbox, can be in a window of its own: drag its rail button (the spark) out of the rail, or right-click it → "Move to New Window" (topic app: Tabs and panels in windows of their own).
+
 ## Claude as the setup assistant (how to handle a request)
 
 When the user asks for work to happen by itself, for several sessions to work together, or for something to be done
@@ -59,10 +61,17 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   the workers without `task` and have the manager hand out the tasks (a message to the manager asking it to).
 - `tern_answer` {session, allow | answers, feedback}: answer what another session waits on for the user (its
   permission request, its plan, or its question card) — only when the user asked this session to look after the team.
-- `tern_new_session` {title, model, effort, mode, worktree, role, task}: add a worker as a new tab (the session shown
+- `tern_new_session` {title, model, effort, mode, worktree, repo, role, task}: add a worker as a new tab (the session shown
   does not change). Without `mode` the worker gets the permission mode of the session that adds it (a manager in Auto
   makes workers in Auto); `bypassPermissions` only comes from a manager that has it itself (otherwise: the manager's). `worktree: true` gives it its own git worktree and branch (on the machine of the project, 0.6.7): its
-  edits never mix with the others'; the Inbox then offers "Approve and merge". A worker in a worktree is its project's
+  edits never mix with the others'; the Inbox then offers "Approve and merge". (0.12.0) A worktree is Claude's choice,
+  not a rule: worth it when several sessions change the same repository at once; a lone worker or a short task does not
+  need one. `repo` (0.12.0): the repository folder inside the project to branch from (relative to the project, e.g.
+  "tern"; never outside it: no "..", no other absolute path, no link leading out). Left out: the project's own
+  repository, or, when the project folder is not a repository but holds exactly one (a folder around a checkout), that
+  one; holding several, the answer names them ("This folder holds several git repositories (a, b): say which one
+  (repo)"); none: "This folder is not a git repository". Workers, automations' session steps and a Tern Server's team
+  all branch this way. A worker in a worktree is its project's
   session (0.10.0): Tern's window tools, the project's databases, network, Claude account and runtimes all work for it,
   and its `tern_run` runs in its worktree, also while the user looks at another project.
 - `tern_session_update` {session, title, model, effort, mode, role}: change one (a model, mode or effort change restarts it
@@ -310,7 +319,7 @@ Steps (`steps`), with `{{item}}`, `{{item.title}}`, `{{item.text}}`, `{{item.url
 - `{"kind":"session","title":"ClickUp worker","model":"sonnet","effort":"medium","mode":"acceptEdits","worktree":true,"reuse":false}`
   — a new session (a tab) or, with reuse, the session of that title (kept between runs). One automation has at most
   3 sessions of its own (`"max_sessions"` changes it): past that, a free one of them is used again, or the task waits for the least busy
-  one. "Use" (reuse) means the session of exactly that title.
+  one. "Use" (reuse) means the session of exactly that title. (0.12.0) `"repo":"tern"` with worktree: the repository folder inside the project to branch from (as tern_new_session's repo).
 - `{"kind":"send","text":"Work on this ClickUp task:\n{{item}}"}` — Hand over: the session gets it as a task.
 - `{"kind":"wait_report","minutes":0}` — wait for that session's report (it is then `{{report}}`); minutes > 0: the
   run fails when no report came in that long. A flow that hands work over and has no Wait still waits for the report

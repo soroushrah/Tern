@@ -122,7 +122,7 @@ impl Workspace {
         if !own.is_empty() {
             out.push(div().mt(px(14.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("PROJECTS WITH THEIR OWN NETWORK").into_any_element());
             for (pid, name, words) in own { let p2 = pid.clone();
-                out.push(div().py(px(6.)).border_b_1().border_color(t.bd).flex().items_center().gap(px(10.)).child(div().flex_1().child(format!("{name}: {words}")))
+                out.push(div().py(px(6.)).border_b_1().border_color(t.bd).flex().items_center().gap(px(10.)).child(div().flex_1().min_w_0().child(format!("{name}: {words}")))
                     .child(ghost(t).id(SharedString::from(format!("netd-reset-{pid}"))).child("Use the default").on_click(cx.listener(move |w, _, _, cx| { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == p2) { p.net = None; } w.net_sync(); w.persist(); w.restart_project_sessions(&p2, cx); cx.notify(); }))).into_any_element()); }
         }
         // machines you own: may their members use their network?

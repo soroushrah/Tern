@@ -10,6 +10,8 @@ The Web panel shows web pages inside Tern (native macOS WebKit, Safari's engine)
 - Other ways in: a Docker port chip; a terminal's "Open <host:port>" chip (shown when a dev-server address like `http://localhost:3000`, 127.0.0.1, 0.0.0.0 or [::1] is printed in the active terminal; tooltip "Open it in Tern's web panel"); Claude's web_open; tern_open with view "web".
 - No zoom.
 
+- (0.12.0) In a window of its own: drag the Web rail button out of the rail, or a page's tab out of its tab bar (right-click: "Move Tab to New Window"); the page moves live (it does not load again). Topic app: Tabs and panels in windows of their own. Page tabs can be dragged onto each other to reorder.
+
 ## Saved pages (left panel)
 
 - Header "Web" and "+ Add" (opens "Add a page" filled with the shown tab's address and title).

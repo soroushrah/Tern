@@ -430,7 +430,7 @@ impl Workspace {
             .child(div().h(px(50.)).flex_none().flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("box", 16., t.blue)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(if editing { "Edit Docker server" } else { "Add a Docker server (over SSH)" })).child(kbd(t, "esc")))
             .child(div().id("dkdlg-body").flex_1().min_h_0().overflow_y_scroll().px(px(18.)).py(px(10.)).flex().flex_col()
                 .child(line("Name", Input::new(&name).small().into_any_element()))
-                .child(line("Host · port", div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&host).small())).child(div().w(px(80.)).child(Input::new(&port).small())).into_any_element()))
+                .child(line("Host · port", div().flex().gap(px(6.)).child(div().flex_1().min_w_0().child(Input::new(&host).small())).child(div().w(px(80.)).child(Input::new(&port).small())).into_any_element()))
                 .child(line("User", Input::new(&user).small().into_any_element()))
                 .child(line("Password", Input::new(&pass).small().into_any_element()))
                 .child(line("Key", Input::new(&key).small().into_any_element()))

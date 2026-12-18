@@ -234,7 +234,7 @@ impl Workspace {
         let dl_dir = (sec == "files").then(|| self.download_dir_ctl(t, cx));
         macro_rules! seg { ($id:expr, $opts:expr, $cur:expr, $set:expr) => {{
             let cur = $cur; let mut d = div().flex().flex_wrap().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2);
-            for (v, l) in $opts { let on = cur == v; let v2 = v.clone(); d = d.child(div().id(SharedString::from(format!("{}-{}", $id, l))).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l)
+            for (v, l) in $opts { let on = cur == v; let v2 = v.clone(); d = d.child(div().id(SharedString::from(format!("{}-{}", $id, l))).relative().child(probe(format!("seg-{}-{}", $id, l))).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l)
                 .on_click(cx.listener(move |w, _, _, cx| { let f: &dyn Fn(&mut Workspace, _) = &$set; f(w, v2.clone()); w.persist(); cx.notify(); }))); }
             d }}; }
         // the name and the control on one line, the hint under them across the whole row: a full-width hint is measured
@@ -272,6 +272,8 @@ impl Workspace {
                 .when_some(snips, |d, x| d.child(x))
                 .when(sec == "general", |d| d.child(row("Theme", "", seg!("theme", [("system".to_string(), "System"), ("dark".to_string(), "Dark"), ("light".to_string(), "Light")], st.theme.clone(), |w: &mut Workspace, v: String| { w.saved.settings.theme = v; let th = w.theme(); let _ = th; w.retheme = true; }).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Auto-save", "Saves as you type", seg!("autosave", onoff, st.auto_save, |w: &mut Workspace, v: bool| w.saved.settings.auto_save = v).into_any_element())))
+                // (0.12.0) VS Code's workbench.editor.dragToOpenWindow: off, a tab dragged out of its bar stays in it
+                .when(sec == "general", |d| d.child(row("Drag tabs out to new windows", "", seg!("dragout", onoff, st.drag_out, |w: &mut Workspace, v: bool| w.saved.settings.drag_out = v).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Copy on select", "Claude chat & terminal, like the Claude Code CLI", seg!("cos", onoff, st.copy_on_select, |w: &mut Workspace, v: bool| w.saved.settings.copy_on_select = v).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Editor font size", "", seg!("fs", [(12.0f32, "12"), (13., "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.font_size, |w: &mut Workspace, v: f32| w.saved.settings.font_size = v).into_any_element())))
                 .when(sec == "editor", |d| d.child(row("Skip files listed in .gitignore", "In search, Go to File and the chat's @ list", seg!("sgi", onoff, st.search_skip_gitignored, |w: &mut Workspace, v: bool| { w.saved.settings.search_skip_gitignored = v; w.search_settings_changed(); }).into_any_element())))
@@ -413,7 +415,7 @@ impl Workspace {
         let scripts: Vec<String> = data.as_ref().map(|d| d.0.scripts.iter().map(|s| s.name.clone()).collect()).unwrap_or_default();
         let web = p.web_build.clone().or_else(|| crate::core::tasks::pick_web_build(&scripts));
         div().w(fit_w(720.)).max_h(ov_max(640.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
-            .child(div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("play", 17., t.green)).child(div().flex_1().child(Input::new(&inp).appearance(false))).child(kbd(t, "esc")))
+            .child(div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("play", 17., t.green)).child(div().flex_1().min_w_0().child(Input::new(&inp).appearance(false))).child(kbd(t, "esc")))
             .when_some(data.clone(), |d, (info, tc)| d.child(div().flex().flex_wrap().items_center().gap(px(6.)).px(px(14.)).py(px(8.)).border_b_1().border_color(t.bd).children(chips)
                 .when(info.capacitor.is_some(), |d| d.child(div().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(999.)).bg(t.chip).text_size(px(12.)).text_color(t.mu).child(format!("{} · {} GB", if low { "Low-RAM builds" } else { "Fast builds" }, tc.mem_gb.round()))))
                 .child(div().flex_1()).child(div().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(999.)).bg(t.chip).text_size(px(12.)).text_color(t.mu).child(format!("{}{}", if info.pm.is_empty() { "npm".into() } else { info.pm.clone() }, if info.vue { " · Vue" } else { "" })))))

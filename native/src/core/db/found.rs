@@ -20,8 +20,10 @@ pub fn from_url(name: &str, url: &str) -> Option<DbConn> {
 }
 
 /// The same, read again at most every 5 seconds (the Databases panel asks on every frame it draws).
+static CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, (std::time::Instant, Vec<(String, DbConn)>)>>> = std::sync::Mutex::new(None);
+/// (0.12.0) Read a folder's again at the next ask (its .env changed; tests that share a folder start clean).
+pub fn forget(root: &str) { if let Some(m) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.remove(root); } }
 pub fn found_cached(root: &str) -> Vec<(String, DbConn)> {
-    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, (std::time::Instant, Vec<(String, DbConn)>)>>> = std::sync::Mutex::new(None);
     if let Some((t, v)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(root).cloned()) { if t.elapsed() < std::time::Duration::from_secs(5) { return v } }
     let v = found(root);
     CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(root.to_string(), (std::time::Instant::now(), v.clone()));

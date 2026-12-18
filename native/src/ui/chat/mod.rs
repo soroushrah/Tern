@@ -51,7 +51,9 @@ pub struct TabDrag { pub kind: &'static str, pub id: String, pub title: String }
 pub struct DragGhost { pub title: String, pub t: Theme }
 impl gpui_kit::Render for DragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let t = self.t; div().px(px(10.)).py(px(5.)).rounded(px(8.)).bg(t.island2).border_1().border_color(t.clay).text_color(t.tx).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).shadow_lg().child(self.title.clone())
+        // (0.12.0) a tab torn off into its own window: the window is the picture
+        let t = self.t; let off = crate::ui::wins::GHOST_OFF.with(|g| g.get());
+        div().when(!off, |d| d.px(px(10.)).py(px(5.)).rounded(px(8.)).bg(t.island2).border_1().border_color(t.clay).text_color(t.tx).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).shadow_lg().child(self.title.clone()))
     }
 }
 #[derive(Clone)]
@@ -594,17 +596,22 @@ impl Workspace {
 
     // ---------------------------------------------------------------- drawing
     pub fn claude_panel(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let gw = self.wins.cur_id();
         let Some(p) = self.project().cloned() else { return div().into_any_element() };
-        let ids = pane_ids(&p);
+        // (0.12.0) sessions in windows of their own are not tabs or panes here
+        let ids: Vec<String> = pane_ids(&p).into_iter().filter(|x| !self.wins.elsewhere("session", x)).collect();
+        let hint = self.wins.hint.clone().filter(|h| h.0 == crate::ui::wins::MAIN && h.1 == "session").map(|h| h.2);
+        let shown_n = p.sessions.iter().filter(|x| !self.wins.elsewhere("session", &x.id)).count();
         if self.slash_cache.get(&p.root).is_none() { let root = p.root.clone();
             // a project on another Mac: its own / commands come a moment later (drawing never waits for the network)
             if crate::core::remote::is_remote(&root) { crate::core::remote::slash_async(&root); self.slash_cache.insert(root, vec![]); } else { let v = crate::core::files::slash(&root); self.slash_cache.insert(root, v); } }
-        let tabs = p.sessions.iter().map(|x| {
+        let tabs = p.sessions.iter().filter(|x| !self.wins.elsewhere("session", &x.id)).enumerate().map(|(si, x)| {
             let on = Some(&x.id) == p.active_session.as_ref(); let shown = ids.contains(&x.id); let (id, close, ren, menu) = (x.id.clone(), x.id.clone(), x.id.clone(), x.id.clone());
             let (drag_id, drop_id, over_id, tt, order) = (x.id.clone(), x.id.clone(), x.id.clone(), *t, p.sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>());
             let renaming = self.chat.sess_rename.as_ref().filter(|(s, _)| *s == x.id).map(|(_, i)| i.clone());
             let busy = is_busy(x);
-            div().id(SharedString::from(format!("stab-{}", x.id))).group(SharedString::from(format!("stab-{}", x.id))).relative().child(probe(format!("stab-{}", x.id))).h(px(30.)).max_w(px(150.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).flex_none()
+            div().id(SharedString::from(format!("stab-{}", x.id))).group(SharedString::from(format!("stab-{}", x.id))).relative().child(probe(format!("stab-{}", x.id))).child(crate::ui::wins::geo(gw, crate::ui::wins::main_key("session", &x.id)))
+                .when(hint == Some(si), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(shown_n) && si + 1 == shown_n, |d| d.border_r_2().border_color(t.clay)).h(px(30.)).max_w(px(150.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).flex_none()
                 .text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
                 .when(shown && !on, |d| d.border_b_2().border_color(t.clay.opacity(0.55))).when_some(x.color.clone(), |d, c| d.border_b_2().border_color(hex(&c)))
                 .child(if busy { pulse(status_color(t, x.convo.status)).into_any_element() } else { sdot(status_color(t, x.convo.status)).into_any_element() })
@@ -620,7 +627,8 @@ impl Workspace {
                 .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.chat.sess_rename.as_ref().is_some_and(|(s, _)| *s == ren) { return } if e.click_count() >= 2 { w.start_rename(&ren, window, cx); } else { w.set_session(&id, cx); } }))
                 .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = Some((menu.clone(), e.position)); cx.notify(); }))
                 // drag a tab onto another to put it there (left of it when moving left, right of it when moving right)
-                .on_drag(TabDrag { kind: "session", id: drag_id, title: x.title.clone() }, move |d, _, _, cx| cx.new(|_| DragGhost { title: d.title.clone(), t: tt }))
+                // (0.12.0) out of the bar, into a window of its own
+                .on_drag(TabDrag { kind: "session", id: drag_id, title: x.title.clone() }, |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
                 .drag_over::<TabDrag>(move |st, d: &TabDrag, _, _| {
                     let (from, to) = (order.iter().position(|x| *x == d.id), order.iter().position(|x| *x == over_id));
                     match (d.kind, from, to) { ("session", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st }
@@ -632,7 +640,7 @@ impl Workspace {
             .on_click(cx.listener(move |w, _, _, cx| w.set_split(s, cx))) });
         let can_max = self.saved.layout.claude_dock == "side" && !p.tabs.is_empty(); let max = self.saved.layout.claude_max; let side = self.saved.layout.claude_dock == "side";
         let head = div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd)
-            .child(div().id("stabs").flex().items_center().gap(px(4.)).min_w_0().overflow_x_scroll().children(tabs)
+            .child(div().id("stabs").relative().child(crate::ui::wins::geo(gw, "bar:session".into())).flex().items_center().gap(px(4.)).min_w_0().overflow_x_scroll().children(tabs)
                 .child(iconbtn(t).id("new-session").relative().child(probe("new-session")).hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.new_session_ui(cx); })))
                 .child(iconbtn(t).id("new-wt").hover(|s| s.bg(t.hover)).text_color(t.green).child("⎇").on_click(cx.listener(|w, _, _, cx| w.new_worktree_session(cx)))))
             .child(div().flex_1())
@@ -665,12 +673,17 @@ impl Workspace {
         island(t).size_full().child(head).child(grid).into_any_element()
     }
 
+    /// (0.12.0) One session's pane by itself (a window of its own).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pane_pub(&mut self, t: &Theme, p: &crate::core::store::Project, sid: Option<String>, index: usize, multi: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement { self.pane(t, p, sid, index, multi, window, cx) }
     fn pane(&mut self, t: &Theme, p: &crate::core::store::Project, sid: Option<String>, index: usize, multi: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(sid) = sid else {
             return div().flex_1().flex().items_center().justify_center().text_color(t.fa).child(div().flex().flex_col().items_center().gap(px(6.)).child(div().mb(px(8.)).child(claude_mark(44., None))).child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child("Claude"))
                 .child(div().child(format!("Start a session. Each session is its own Claude Code process in {}.", p.name))).child(primary(t).id("new-sess-big").mt(px(14.)).child("New session").on_click(cx.listener(|w, _, _, cx| { w.new_session_ui(cx); })))).into_any_element();
         };
         self.ensure_pane(&sid, window, cx);
+        // (0.12.0) its box works in whichever window shows it
+        { let inp = self.panes_ui[&sid].input.clone(); self.adopt_textarea(&inp, window, cx); }
         let Some(s) = self.sess(&sid).cloned() else { return div().into_any_element() };
         let focused = p.active_session.as_deref() == Some(sid.as_str());
         // apply a text set from outside (Edit on a message, rewind) where the window is at hand
@@ -855,7 +868,7 @@ impl Workspace {
         let cur = u.find_cur.min(n.saturating_sub(1));
         Some(div().flex_none().flex().items_center().gap(px(6.)).px(px(8.)).py(px(4.)).border_b_1().border_color(t.bd).text_size(px(13.))
             .child(icon("search", 13., t.fa))
-            .child(div().flex_1().child(gpui_component::input::Input::new(&f).small()))
+            .child(div().flex_1().min_w_0().child(gpui_component::input::Input::new(&f).small()))
             .child(div().min_w(px(62.)).text_size(px(12.)).text_color(t.fa).flex().justify_end().child(if q.is_empty() { String::new() } else if n == 0 { "No results".into() } else { format!("{} / {}", cur + 1, n) }))
             .child(iconbtn(t).id("fprev").size(px(26.)).hover(|s| s.bg(t.hover)).child("↑").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { u.find_cur = u.find_cur.saturating_sub(1); } w.find_scroll(&s1, cx); })))
             .child(iconbtn(t).id("fnext").size(px(26.)).hover(|s| s.bg(t.hover)).child("↓").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s2) { u.find_cur += 1; } w.find_scroll(&s2, cx); })))
@@ -975,7 +988,7 @@ impl Workspace {
             let done = todos.iter().filter(|x| x.status == "completed").count(); let cur = todos.iter().find(|x| x.status == "in_progress");
             let key = "todos".to_string(); let open = self.panes_ui[&sid].open.get(&key).copied().unwrap_or(true); let s1 = sid.clone();
             d = d.child(wrap(div().flex().flex_col().px(px(10.)).py(px(4.)).rounded(px(10.)).bg(t.island2).border_1().border_color(t.bd).text_size(px(13.))
-                .child(div().id("todos-h").flex().items_center().gap(px(6.)).py(px(2.)).text_color(t.mu).child(icon("list", 12., t.mu)).child(div().flex_1().child(format!("{done}/{} {}", todos.len(), cur.map(|c| format!("· {}", c.active_form.clone().unwrap_or(c.content.clone()))).unwrap_or("done".into())))).child(icon(if open { "chevd" } else { "chev" }, 12., t.mu))
+                .child(div().id("todos-h").flex().items_center().gap(px(6.)).py(px(2.)).text_color(t.mu).child(icon("list", 12., t.mu)).child(div().flex_1().min_w_0().child(format!("{done}/{} {}", todos.len(), cur.map(|c| format!("· {}", c.active_form.clone().unwrap_or(c.content.clone()))).unwrap_or("done".into())))).child(icon(if open { "chevd" } else { "chev" }, 12., t.mu))
                     .on_click(cx.listener(move |w, _, _, cx| w.toggle_open(&s1, "todos", open, cx))))
                 .when(open, |d| d.children(todos.iter().map(|td| div().flex().gap(px(7.)).py(px(1.)).text_color(match td.status.as_str() { "in_progress" => t.tx, "completed" => t.fa, _ => t.mu }).when(td.status == "completed", |d| d.line_through())
                     .child(div().w(px(12.)).flex().justify_center().child(match td.status.as_str() { "completed" => "✓", "in_progress" => "›", _ => "○" })).child(td.content.clone())))).into_any_element()));

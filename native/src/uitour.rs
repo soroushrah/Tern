@@ -19,6 +19,17 @@ impl Tour {
             Err(e) => eprintln!("tour: {name}: {e}"),
         }
     }
+    /// (0.12.0) Draw a window of its own and save it.
+    pub fn shot_win(&mut self, id: u64, name: &str) {
+        let ws = self.ws.clone();
+        let Some(h) = self.cx.read(|cx| ws.read(cx).wins.handle_of(id)) else { eprintln!("tour: {name}: no window {id}"); return };
+        for _ in 0..3 { let _ = self.cx.update_window(h, |_, window, _| window.refresh()); self.cx.run_until_parked(); }
+        self.n += 1;
+        match self.cx.capture_screenshot(h) {
+            Ok(img) => { let p = self.dir.join(format!("{:02}-{name}.png", self.n)); if let Err(e) = img.save(&p) { eprintln!("tour: {name}: {e}") } else { println!("tour: {}", p.display()) } }
+            Err(e) => eprintln!("tour: {name}: {e}"),
+        }
+    }
     pub fn ws<R>(&mut self, f: impl FnOnce(&mut Workspace, &mut gpui_kit::Window, &mut gpui_kit::Context<Workspace>) -> R) -> R {
         let ws = self.ws.clone();
         self.cx.update_window(self.h, |_, window, cx| ws.update(cx, |w, cx| f(w, window, cx))).unwrap()
@@ -139,5 +150,21 @@ fn steps(t: &mut Tour) {
     reset(t); t.ws(|w, _, cx| { let f = w.project().map(|p| format!("{}/README.md", p.root)).unwrap_or_default(); w.files.sel = vec![f.clone()]; w.files.menu = Some((vec![f], point(px(300.), px(860.)))); cx.notify(); }); t.shot("tree-menu-at-the-bottom");
     t.ws(|w, _, cx| { w.files.menu = None; cx.notify(); });
     reset(t); t.ws(|w, _, cx| { w.saved.settings.tool_one_line = false; cx.notify(); });
+    // (0.12.0) a Claude session and the Databases view in a window of their own (the owner's main case); the main window
+    // without them; a tab's menu; the update card with long notes in a narrow window
+    reset(t);
+    let id = t.ws(|w, _, cx| { let pid = w.saved.active_id.clone().unwrap_or_default();
+        let s2 = w.new_session(cx);
+        let id = w.move_to_new_window(crate::core::store::Piece { kind: "view".into(), id: "database".into(), pid: pid.clone() }, None, cx);
+        w.move_to_window(crate::core::store::Piece { kind: "session".into(), id: s2, pid }, id, None, cx); id });
+    for _ in 0..5 { t.cx.run_until_parked(); }
+    t.shot("windows-main-without-them");
+    t.shot_win(id, "windows-database-and-session");
+    t.ws(move |w, _, cx| { if let Some(x) = w.wins.get_mut(id) { x.active = 0; } cx.notify(); });
+    t.shot_win(id, "windows-database-shown");
+    t.ws(|w, _, cx| { let f = w.project().map(|p| format!("{}/README.md", p.root)).unwrap_or_default(); w.wins.tab_menu = Some((crate::core::store::Piece { kind: "view".into(), id: "docker".into(), pid: "p".into() }, point(px(30.), px(330.)))); let _ = f; cx.notify(); });
+    t.shot("windows-rail-menu");
+    t.ws(|w, _, cx| { w.wins.tab_menu = None; w.merge_all_windows(cx); cx.notify(); });
+    t.shot("windows-merged-back");
 
 }

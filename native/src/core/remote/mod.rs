@@ -455,12 +455,16 @@ pub mod wt {
     }
     pub fn create(root: &str, name: &str) -> Result<Worktree, String> { create_for(root, name, "") }
     /// Made for a session (`sid`): on another machine it keeps the session's worktree, so every device has it.
-    pub fn create_for(root: &str, name: &str, sid: &str) -> Result<Worktree, String> {
-        if is_remote(root) { let v = call(root, "wt", serde_json::json!({ "op": "create", "root": host(root), "name": name, "sid": sid }))?; return serde_json::from_value(v).map(|w| back(root, w)).map_err(|e| e.to_string()) }
-        local_create(root, name)
+    pub fn create_for(root: &str, name: &str, sid: &str) -> Result<Worktree, String> { create_for_in(root, name, sid, "") }
+    /// (0.12.0) Branched from `repo`, a repository folder inside the project (empty: the project's own, or the one it
+    /// holds); checked on the machine that has the project.
+    pub fn create_for_in(root: &str, name: &str, sid: &str, repo: &str) -> Result<Worktree, String> {
+        if is_remote(root) { let v = call(root, "wt", serde_json::json!({ "op": "create", "root": host(root), "name": name, "sid": sid, "repo": repo }))?; return serde_json::from_value(v).map(|w| back(root, w)).map_err(|e| e.to_string()) }
+        local_create_in(root, name, repo)
     }
-    pub fn local_create(root: &str, name: &str) -> Result<Worktree, String> {
-        let w = crate::core::files::agents::wt_create(root.to_string(), name.to_string())?;
+    pub fn local_create(root: &str, name: &str) -> Result<Worktree, String> { local_create_in(root, name, "") }
+    pub fn local_create_in(root: &str, name: &str, repo: &str) -> Result<Worktree, String> {
+        let w = crate::core::files::agents::wt_create_in(root.to_string(), name.to_string(), repo)?;
         Ok(Worktree { path: w.path, branch: w.branch, base: w.base, base_sha: w.base_sha, merged: false })
     }
     pub fn merge(root: &str, path: &str, branch: &str, msg: &str) -> Result<String, String> {
@@ -485,7 +489,7 @@ pub mod wt {
     /// Commit what is left, push the branch, and open its pull request (or find the open one) with GitHub's API in
     /// the person's name (0.9.8: no `gh`).
     pub fn local_pr(path: &str, base: &str, branch: &str, title: &str, body: &str, token: &str) -> Result<(String, bool), String> {
-        let run = |cmd: &str, args: &[&str]| std::process::Command::new(cmd).args(args).current_dir(path).env("PATH", crate::backend::extras::full_path()).output().map_err(|e| e.to_string());
+        let run = |cmd: &str, args: &[&str]| std::process::Command::new(cmd).args(args).current_dir(path).env("PATH", crate::backend::extras::full_path()).env("LC_ALL", "C").output().map_err(|e| e.to_string());
         let out = |o: &std::process::Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).trim().to_string();
         let _ = run("git", &["add", "-A"]);
         let c = run("git", &["commit", "-q", "-m", title])?; if !c.status.success() && !out(&c).contains("nothing to commit") && !out(&c).is_empty() { return Err(out(&c)) }
@@ -2496,6 +2500,31 @@ while read l; do :; done
         git(&["init", "-q", "-b", "main"]); git(&["config", "user.email", "t@t"]); git(&["config", "user.name", "t"]);
         std::fs::write(dir.join("a.txt"), "one\n").unwrap(); git(&["add", "-A"]); git(&["commit", "-q", "-m", "first"]);
         dir.to_string_lossy().to_string()
+    }
+    /// Bug (0.12.0): a worker with its own worktree failed with "not a git repository" when the project folder only
+    /// holds the repository (~/IDE holding ~/IDE/tern). On the machine running the team: the repository inside is
+    /// used; `repo` chooses one of several and never leads out of the project.
+    #[test]
+    fn a_worker_gets_a_worktree_in_a_project_folder_that_holds_the_repository() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let p = pair("wt-holds", "/usr/bin/false", Some(true)).await;
+            let root = p.hdir.join("ide"); rv67_repo(&root.join("tern"));
+            let root = root.to_string_lossy().to_string();
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            let r = a.call(Op::Call { f: "team_new_session".into(), args: serde_json::json!({ "root": root, "title": "Fixer", "worktree": true }) }).await;
+            let r2 = a.call(Op::Call { f: "team_new_session".into(), args: serde_json::json!({ "root": root, "title": "Chosen", "worktree": true, "repo": "tern" }) }).await;
+            let bad = a.call(Op::Call { f: "team_new_session".into(), args: serde_json::json!({ "root": root, "title": "Out", "worktree": true, "repo": "../x" }) }).await;
+            let wts: Vec<crate::core::store::Worktree> = [&r, &r2].iter().filter_map(|x| x.as_ref().ok()).filter_map(|v| serde_json::from_value(v["wt"].clone()).ok()).collect();
+            for w in &wts { let _ = a.call(Op::Call { f: "wt".into(), args: serde_json::json!({ "op": "remove", "root": root, "path": w.path, "branch": w.branch }) }).await; }
+            a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            assert!(r.is_ok() && r2.is_ok(), "workers with worktrees: {r:?} {r2:?}");
+            assert_eq!(wts.len(), 2, "both have their worktree: {r:?} {r2:?}");
+            assert!(wts.iter().all(|w| w.path.contains("tern-")), "branched from the repository inside (its name): {:?}", wts.iter().map(|w| w.path.clone()).collect::<Vec<_>>());
+            assert!(bad.is_err_and(|e| e.contains("inside the project")), "repo never leads out of the project");
+        });
     }
     /// B1. The machine lists a project's sessions by their folder being inside the project (`host::sessions_of`). A
     /// worktree is in ~/.tern/worktrees, so a worktree session is in no project's list: no other device shows it, and

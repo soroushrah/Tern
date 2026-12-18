@@ -151,10 +151,11 @@ impl Workspace {
             St::Checking => ("Checking for updates…".into(), vec![div().flex().items_center().gap(px(8.)).text_color(t.mu).child(spin(13., t.clay)).child("Asking GitHub for the latest release").into_any_element()], vec![]),
             St::UpToDate | St::Idle => return None,
         };
-        Some(div().absolute().occlude().right(px(16.)).bottom(px(40.)).w(fit_w(380.)).p(px(16.)).flex().flex_col().gap(px(10.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+        // (0.12.0) never wider than the window (a window of its own can be narrow), every line wraps inside it
+        Some(div().absolute().occlude().right(px(16.)).bottom(px(40.)).w(fit_w(380.)).overflow_hidden().child(probe("upd-card")).p(px(16.)).flex().flex_col().gap(px(10.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().flex().items_center().gap(px(10.)).child(div().size(px(28.)).rounded(px(8.)).bg(t.clay.opacity(0.15)).flex().items_center().justify_center().child(icon("up", 15., t.clay)))
-                .child(div().flex().flex_col().child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).text_color(t.tx).child(title)).child(div().text_size(px(12.)).text_color(t.fa).child(format!("You have {}", update::current())))))
+            .child(div().flex().items_center().gap(px(10.)).child(div().size(px(28.)).flex_none().rounded(px(8.)).bg(t.clay.opacity(0.15)).flex().items_center().justify_center().child(icon("up", 15., t.clay)))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).text_color(t.tx).child(title)).child(div().text_size(px(12.)).text_color(t.fa).child(format!("You have {}", update::current())))))
             .children(body)
             .when(!actions.is_empty(), |d| d.child(div().flex().justify_end().gap(px(8.)).pt(px(4.)).children(actions)))
             .into_any_element())
@@ -171,7 +172,7 @@ impl Workspace {
         let btn = |id: &str, label: &str, primary_btn: bool| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).h(px(30.)).px(px(14.)).flex().items_center().rounded(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
             .when(primary_btn, |d| d.bg(t.clay).text_color(t.on_clay)).when(!primary_btn, |d| d.bg(t.chip).text_color(t.tx).hover(|s| s.bg(t.hover))).child(label.to_string());
         let done = |w: &mut Workspace, cx: &mut Context<Workspace>| { w.upd.cli_card = false; w.saved.settings.cli_asked = true; w.persist(); cx.notify(); };
-        Some(div().absolute().occlude().right(px(16.)).bottom(px(40.)).w(fit_w(380.)).p(px(16.)).flex().flex_col().gap(px(10.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+        Some(div().absolute().occlude().right(px(16.)).bottom(px(40.)).w(fit_w(380.)).overflow_hidden().p(px(16.)).flex().flex_col().gap(px(10.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().flex().items_center().gap(px(10.)).child(div().size(px(28.)).rounded(px(8.)).bg(t.clay.opacity(0.15)).flex().items_center().justify_center().child(icon("term", 15., t.clay)))
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).text_color(t.tx).child("Open folders from Terminal")))
@@ -206,10 +207,10 @@ fn progress_view(t: &Theme) -> AnyElement {
         .when(slow, |d| d.child(div().text_size(px(12.)).text_color(t.fa).child("The connection is slow. You can keep working; if you close Tern, the download continues next time.")))
         .into_any_element()
 }
-fn line(t: &Theme, s: &str) -> AnyElement { div().text_size(px(13.)).text_color(t.mu).child(s.to_string()).into_any_element() }
+fn line(t: &Theme, s: &str) -> AnyElement { div().min_w_0().text_size(px(13.)).text_color(t.mu).child(s.to_string()).into_any_element() }
 /// What changed: the release notes, a few lines.
 fn notes(t: &Theme, l: &Latest) -> Vec<AnyElement> {
     let lines: Vec<String> = l.notes.lines().map(|x| x.trim()).filter(|x| !x.is_empty() && !x.starts_with('#')).map(|x| x.trim_start_matches(['-', '*', '•']).trim().to_string()).take(6).collect();
     if lines.is_empty() { return vec![line(t, "A new version of Tern.")] }
-    vec![div().flex().flex_col().gap(px(3.)).children(lines.into_iter().map(|x| div().flex().gap(px(7.)).text_size(px(13.)).text_color(t.mu).child(div().text_color(t.clay).child("•")).child(div().flex_1().child(x)))).into_any_element()]
+    vec![div().flex().flex_col().gap(px(3.)).children(lines.into_iter().map(|x| div().flex().gap(px(7.)).text_size(px(13.)).text_color(t.mu).child(div().flex_none().text_color(t.clay).child("•")).child(div().flex_1().min_w_0().child(x)))).into_any_element()]
 }

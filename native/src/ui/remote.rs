@@ -954,9 +954,9 @@ impl Workspace {
                         .on_click(cx.listener(move |w, _, window, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_open = k == 1; if k != 2 { d.cs = None; } } if k == 2 { w.cs_open(window, cx); } cx.notify(); })))))
                 .when(tab == 0, |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child("Tern with a window: its ID from Settings → Sharing there. Tern Server: the pairing string from tern-server pair.")))
                 // Paste (⌘V as well): the ID or pairing string is what a tablet user pastes first
-                .when(tab == 0, |d| d.child(div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&idi))).child({ let i2 = idi.clone(); btn("rc-paste", "").flex_none().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).child("Paste")
+                .when(tab == 0, |d| d.child(div().flex().gap(px(6.)).child(div().flex_1().min_w_0().child(Input::new(&idi))).child({ let i2 = idi.clone(); btn("rc-paste", "").flex_none().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).child("Paste")
                     .on_click(cx.listener(move |_, _, window, cx| { if let Some(v) = cx.read_from_clipboard().and_then(|c| c.text()) { i2.update(cx, |s, cx| s.set_value(v.trim().to_string(), window, cx)); } })) }))
-                .child(div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&pwi))).child({ let p2 = pwi.clone(); btn("rc-pastepw", "").flex_none().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).child("Paste")
+                .child(div().flex().gap(px(6.)).child(div().flex_1().min_w_0().child(Input::new(&pwi))).child({ let p2 = pwi.clone(); btn("rc-pastepw", "").flex_none().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).child("Paste")
                     .on_click(cx.listener(move |_, _, window, cx| { if let Some(v) = cx.read_from_clipboard().and_then(|c| c.text()) { p2.update(cx, |s, cx| s.set_value(v.trim().to_string(), window, cx)); } })) })))
                 .when_some(status, |d, (s, c)| {
                     // a message that names a page on GitHub (an organization's approval, …): a button opens it, and Copy
@@ -1075,7 +1075,7 @@ impl Workspace {
             }
         }
         col = col.child(div().pt(px(4.)).text_size(px(12.5)).text_color(t.mu).child("New codespace"))
-            .child(div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&c.repo))).child(div().w(px(170.)).child(Input::new(&c.branch))));
+            .child(div().flex().gap(px(6.)).child(div().flex_1().min_w_0().child(Input::new(&c.repo))).child(div().w(px(170.)).child(Input::new(&c.branch))));
         match &c.machines {
             None => { col = col.child(div().flex().justify_end().child(btn("rc-cs-new".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child(if busy.as_deref() == Some("new") { "Creating…" } else { "Next…" }).on_click(cx.listener(|w, _, _, cx| w.cs_new(cx))))); }
             Some(Err(e)) => { col = col.child(div().text_size(px(13.)).text_color(t.red).child(e.clone())); }
@@ -1212,7 +1212,7 @@ impl Workspace {
     pub fn remote_ask_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (ask, name, id) = self.remote.ask.clone()?;
         Some(div().absolute().occlude().top(px(56.)).left_0().right_0().flex().justify_center()
-            .child(div().w(px(460.)).p(px(16.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.amber).shadow_lg().flex().flex_col().gap(px(8.))
+            .child(div().w(px(460.)).p(px(16.)).max_w(gpui_kit::relative(0.94)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.amber).shadow_lg().flex().flex_col().gap(px(8.))
                 .child(div().flex().items_center().gap(px(8.)).child(icon("globe", 16., t.amber)).child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{name} wants to connect"))))
                 .child(div().text_size(px(13.)).text_color(t.mu).child(format!("ID {} · If you allow it, it can open and change your files and run Claude here, now and later (until you remove it in Settings → Sharing).", remote::short(&id))))
                 .child(div().flex().justify_end().gap(px(8.))

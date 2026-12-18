@@ -193,6 +193,8 @@ impl Workspace {
         id
     }
     pub fn set_session(&mut self, sid: &str, cx: &mut Context<Self>) {
+        // (0.12.0) a session in a window of its own: that window comes to the front with it
+        if self.wins.holder("session", sid).is_some_and(|h| h != self.wins.cur_id()) { if let Some(s) = self.sess_mut(sid) { s.unread = false; } self.reveal_piece("session", sid, cx); return }
         if let Some(q) = self.project_mut() {
             let vis = pane_ids(q);
             if !vis.iter().any(|x| x == sid) {

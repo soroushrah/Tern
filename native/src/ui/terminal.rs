@@ -74,7 +74,7 @@ impl Workspace {
         let local: std::collections::HashSet<String> = self.saved.projects.iter().filter(|p| !crate::core::remote::is_remote(&p.root)).map(|p| p.id.clone()).collect();
         // their screens are not kept: a token or a password shown there would land in Tern's files (only the Keychain
         // holds secrets)
-        let v: Vec<crate::core::store::SavedTerm> = self.terms.iter().filter(|t| t.cmd.is_none() && local.contains(&t.proj)).map(|t| crate::core::store::SavedTerm { proj: t.proj.clone(), title: t.title.clone(), cwd: t.cwd.clone(), text: String::new() }).collect();
+        let v: Vec<crate::core::store::SavedTerm> = self.terms.iter().filter(|t| t.cmd.is_none() && local.contains(&t.proj)).map(|t| crate::core::store::SavedTerm { id: t.id.clone(), proj: t.proj.clone(), title: t.title.clone(), cwd: t.cwd.clone(), text: String::new() }).collect();
         if v == self.saved.terms { return false }
         self.saved.terms = v; true
     }
@@ -82,7 +82,8 @@ impl Workspace {
     pub fn restore_terms(&mut self, cx: &mut Context<Self>) {
         for s in self.saved.terms.clone() {
             if !self.saved.projects.iter().any(|p| p.id == s.proj && !crate::core::remote::is_remote(&p.root)) || !std::path::Path::new(&s.cwd).is_dir() { continue }
-            let id = format!("t{}", crate::core::store::uid());
+            // (0.12.0) its id of last time (a window of its own holding it opens again with it)
+            let id = if s.id.is_empty() || self.terms.iter().any(|t| t.id == s.id) { format!("t{}", crate::core::store::uid()) } else { s.id.clone() };
             let mut surf = TermSurface::new(cx);
             if !s.text.trim().is_empty() { surf.parser.process(format!("{}\r\n\x1b[2m── restored ──\x1b[0m\r\n", s.text.replace('\n', "\r\n")).as_bytes()); }
             self.terms.push(TermTab { id, proj: s.proj.clone(), title: s.title.clone(), cmd: None, cwd: s.cwd.clone(), surf, pty: None, run: None, heavy: false, after: None, env: vec![], url: None });
@@ -205,7 +206,9 @@ impl Workspace {
     /// The active project's terminals (each project keeps its own).
     pub fn proj_terms(&self) -> impl Iterator<Item = &TermTab> {
         let p = self.saved.active_id.clone().unwrap_or_default();
-        self.terms.iter().filter(move |t| t.proj == p)
+        // (0.12.0) not those in another window; a window holding one terminal shows that one
+        let only = self.wins.cur_piece().filter(|pc| pc.kind == "term").map(|pc| pc.id.clone());
+        self.terms.iter().filter(move |t| match &only { Some(o) => &t.id == o, None => t.proj == p && !self.wins.elsewhere("term", &t.id) })
     }
     /// The terminal shown for the active project: the one picked last in it, or its first.
     pub fn active_term_id(&self) -> Option<String> {
@@ -257,7 +260,8 @@ impl Workspace {
         cx.notify();
     }
     pub fn terminal_panel(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.proj_terms().next().is_none() { self.open_term(cx); }
+        let gw = self.wins.cur_id();
+        if self.proj_terms().next().is_none() { if self.wins.cur.is_some() { return div().flex_1().into_any_element() } self.open_term(cx); }
         let active = self.active_term_id();
         // start the active tab's process at the size it has on screen
         if let Some(a) = active.clone() {
@@ -272,7 +276,9 @@ impl Workspace {
         }
         let renaming = self.term_rename.clone();
         let order: Vec<String> = self.proj_terms().map(|x| x.id.clone()).collect(); let tt = *t;
-        let tabs = self.proj_terms().map(|x| { let on = Some(&x.id) == active.as_ref(); let (id, cl) = (x.id.clone(), x.id.clone());
+        let hint = self.wins.hint.clone().filter(|h| h.0 == crate::ui::wins::MAIN && h.1 == "term").map(|h| h.2); let n = order.len();
+        let tabs = self.proj_terms().enumerate().map(|(i, x)| { let on = Some(&x.id) == active.as_ref(); let (id, cl) = (x.id.clone(), x.id.clone());
+            let (menu_id, pid) = (x.id.clone(), x.proj.clone());
             let (drag_id, drop_id, over_id, order) = (x.id.clone(), x.id.clone(), x.id.clone(), order.clone());
             let ren = renaming.as_ref().filter(|(r, _)| *r == x.id).map(|(_, i)| i.clone());
             div().id(SharedString::from(format!("tt-{}", x.id))).h(px(30.)).max_w(px(200.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).text_size(px(13.)).font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -281,9 +287,11 @@ impl Workspace {
                 .when(ren.is_none(), |d| d.child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone())))
                 .when_some(ren.clone(), |d, inp| d.max_w(px(240.)).child(div().w(px(150.)).child(gpui_component::input::Input::new(&inp).xsmall().appearance(false))))
                 .child(div().id(SharedString::from(format!("ttx-{}", x.id))).rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 12., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.close_term(&cl, cx); })))
-                .relative().child(probe(format!("tt-{}", x.id)))
-                // drag a tab onto another to put it there, like session tabs
-                .on_drag(crate::ui::chat::TabDrag { kind: "term", id: drag_id, title: x.title.clone() }, move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }))
+                .relative().child(probe(format!("tt-{}", x.id))).child(crate::ui::wins::geo(gw, crate::ui::wins::main_key("term", &x.id)))
+                .when(hint == Some(i), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(n) && i + 1 == n, |d| d.border_r_2().border_color(t.clay))
+                .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.wins.tab_menu = Some((crate::core::store::Piece { kind: "term".into(), id: menu_id.clone(), pid: pid.clone() }, e.position)); cx.notify(); }))
+                // drag a tab onto another to put it there, like session tabs; (0.12.0) out of the bar, into a window of its own
+                .on_drag(crate::ui::chat::TabDrag { kind: "term", id: drag_id, title: x.title.clone() }, |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
                 .drag_over::<crate::ui::chat::TabDrag>(move |st, d: &crate::ui::chat::TabDrag, _, _| { let (f, t2) = (order.iter().position(|x| *x == d.id), order.iter().position(|x| *x == over_id)); match (d.kind, f, t2) { ("term", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st } })
                 .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "term" { w.move_term(&d.id, &drop_id, cx); } }))
                 .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.term_rename.as_ref().is_some_and(|(r, _)| *r == id) { return } if e.click_count() >= 2 { w.start_term_rename(&id, window, cx); } else { w.pick_term(&id, cx); } })) }).collect::<Vec<_>>();
@@ -294,7 +302,9 @@ impl Workspace {
         let a2 = active.clone().unwrap_or_default(); let a3 = a2.clone(); let a4 = a2.clone();
         // a dev server's address printed here: open it in Tern's web panel (through the other Mac in a remote project)
         let devurl = active.as_ref().and_then(|a| self.terms.iter().find(|x| &x.id == a)).and_then(|x| x.url.clone());
-        let head = div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd).children(tabs)
+        let own_bar = !self.wins.own_bar_hidden();
+        let head = div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd)
+            .when(own_bar, |d| d.child(div().id("term-tabs").relative().child(crate::ui::wins::geo(gw, "bar:term".into())).flex().items_center().gap(px(4.)).min_w_0().children(tabs)))
             .child(iconbtn(t).id("new-term").hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| w.open_term(cx))))
             .child(div().flex_1())
             // keys for a screen with no keyboard (Esc, Tab, ^C, arrows, Paste, paging back)

@@ -359,7 +359,7 @@ impl Workspace {
             let list = self.snip_pick_list(cx);
             let sel = p.sel.min(list.len().saturating_sub(1));
             let title = if p.kind == "surround" { "Surround With" } else { "Insert Live Template" };
-            let card = div().id("sn-pick").relative().child(probe("sn-pick")).occlude().key_context("SnipPick").w(px(440.)).max_h(px(380.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().flex().flex_col().overflow_hidden()
+            let card = div().id("sn-pick").relative().child(probe("sn-pick")).occlude().key_context("SnipPick").w(px(440.)).max_w(gpui_kit::relative(0.94)).max_h(px(380.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().flex().flex_col().overflow_hidden()
                 .on_action(cx.listener(|w, _: &PkUp, _, cx| { if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = p.sel.saturating_sub(1); } cx.notify(); }))
                 .on_action(cx.listener(|w, _: &PkDown, _, cx| { let n = w.snip_pick_list(cx).len(); if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = (p.sel + 1).min(n.saturating_sub(1)); } cx.notify(); }))
                 .on_action(cx.listener(move |w, _: &PkEnter, window, cx| { let i = w.gx.snip.pick.as_ref().map(|p| p.sel).unwrap_or(0); w.snip_pick_choose(i, window, cx); }))
@@ -418,7 +418,7 @@ impl Workspace {
             let boxed = |el: AnyElement| div().rounded(px(8.)).border_1().border_color(t.bd2).px(px(8.)).py(px(4.)).child(el).into_any_element();
             out = out.child(div().id("sn-form").relative().child(probe("sn-form")).flex().flex_col().gap(px(8.)).p(px(12.)).rounded(px(10.)).bg(t.island2)
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child(if f.idx.is_some() { "Change snippet" } else { "New snippet" }))
-                .child(div().flex().gap(px(8.)).child(div().flex_1().child(field("Name", boxed(Input::new(&f.name).appearance(false).into_any_element())))).child(div().w(px(160.)).child(field("Prefix (what you type)", boxed(Input::new(&f.prefix).appearance(false).into_any_element())))))
+                .child(div().flex().gap(px(8.)).child(div().flex_1().min_w_0().child(field("Name", boxed(Input::new(&f.name).appearance(false).into_any_element())))).child(div().w(px(160.)).child(field("Prefix (what you type)", boxed(Input::new(&f.prefix).appearance(false).into_any_element())))))
                 .child(field("Body", div().h(px(150.)).rounded(px(8.)).border_1().border_color(t.bd2).font_family(MONO).text_size(px(13.)).child(Textarea::new(&f.body).appearance(false).h_full()).into_any_element()))
                 .child(field("Description", boxed(Input::new(&f.desc).appearance(false).into_any_element())))
                 .when_some(f.err.clone(), |d, e| d.child(div().text_size(px(12.5)).text_color(t.red).child(e)))

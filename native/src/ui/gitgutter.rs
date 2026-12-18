@@ -491,7 +491,7 @@ impl Workspace {
                     .into_any_element()
             }
         };
-        let card = div().id("gx-commit").relative().child(probe("gx-commit")).occlude().w(px(460.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().p(px(12.)).text_size(px(13.))
+        let card = div().id("gx-commit").relative().child(probe("gx-commit")).occlude().w(px(460.)).max_w(gpui_kit::relative(0.94)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().p(px(12.)).text_size(px(13.))
             .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.gx.commit = None; cx.notify(); }))
             .child(body);
         gpui_kit::deferred(gpui_kit::anchored().position(c.at).child(card)).with_priority(2).into_any_element()

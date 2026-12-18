@@ -109,7 +109,7 @@ impl Workspace {
             .on_action(cx.listener(|w, _: &ChUp, window, cx| w.choice_key("up", window, cx))).on_action(cx.listener(|w, _: &ChDown, window, cx| w.choice_key("down", window, cx)))
             .on_action(cx.listener(|w, _: &ChEnter, window, cx| w.choice_key("enter", window, cx))).on_action(cx.listener(|w, _: &ChEsc, window, cx| w.choice_key("esc", window, cx)))
             .child(div().on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).w(fit_w(640.)).max_h(px(560.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
-                .child(div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(claude_mark(20., None)).child(div().flex_1().child(Input::new(&inp).appearance(false))).child(kbd(t, "esc")))
+                .child(div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(claude_mark(20., None)).child(div().flex_1().min_w_0().child(Input::new(&inp).appearance(false))).child(kbd(t, "esc")))
                 .when(!note.is_empty(), |d| d.child(div().px(px(16.)).pt(px(6.)).text_size(px(12.5)).text_color(t.mu).child(note)))
                 .child(div().id("ch-list").flex_1().min_h(px(60.)).overflow_y_scroll().p(px(8.)).flex().flex_col().child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows))
                     .when(empty, |d| d.child(div().p(px(14.)).text_color(t.mu).child(if kind == "resume" && total == 0 { "No earlier sessions for this project yet" } else if kind == "resume" { "No matching sessions" } else { "Nothing matches" }))))

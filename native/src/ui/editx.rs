@@ -407,7 +407,7 @@ impl Workspace {
     }
     /// The editor area: one group, or the groups of a split side by side (Split Right) or one above the other.
     pub fn editx_groups(&mut self, t: &Theme, p: &crate::core::store::Project, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(sp) = p.editor_split.clone().filter(|s| s.groups.len() > 1) else { return self.editor_area(t, p, cx) };
+        let Some(sp) = p.editor_split.clone().filter(|s| s.groups.len() > 1 && self.wins.cur.is_none()) else { return self.editor_area(t, p, cx) };
         let mut shown: Vec<String> = p.active.iter().cloned().collect();
         let mut row = div().flex_1().flex().min_w_0().min_h_0().gap(px(6.)).when(sp.down, |d| d.flex_col());
         for (i, g) in sp.groups.iter().enumerate() {
@@ -425,10 +425,15 @@ impl Workspace {
         let dirty: Vec<String> = g.tabs.iter().filter(|x| self.editors.is_dirty(x, cx)).cloned().collect();
         let on = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| d.on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, _, window, cx| { w.editx_focus_group(i, window, cx); w.open_file(&path, window, cx); }));
         let close = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| d.on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.group_close_tab(i, &path, cx); }));
-        let mut a = island(t).flex_1().child(crate::ui::editor::tabs_bar(t, &p.root, &g.tabs, &self.editors.gone, active.as_deref(), &|x| dirty.iter().any(|d| d == x), &p.touched, &on, &close));
+        let gtabs: Vec<String> = g.tabs.iter().filter(|x| !self.wins.elsewhere("file", x)).cloned().collect();
+        let mut a = island(t).flex_1().child(crate::ui::editor::tabs_bar(t, &p.root, &gtabs, &self.editors.gone, active.as_deref(), &|x| dirty.iter().any(|d| d == x), &p.touched, &on, &close));
         let body: AnyElement = match active {
             None => div().flex_1().into_any_element(),
             // a file shows in one group at a time (one editor per file): here it says so, a tap shows it here
+            // (0.12.0) in a window of its own: a tap brings that window
+            Some(path) if self.wins.holder("file", &path).is_some() => { let p2 = path.clone(); div().id(SharedString::from(format!("egroup-out-{i}"))).relative().child(probe(format!("egroup-out-{i}"))).flex_1().flex().flex_col().items_center().justify_center().gap(px(10.)).text_color(t.mu).cursor_pointer()
+                .child(name_of(&path)).child(ghost(t).child("In its own window"))
+                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, _, _, cx| { w.reveal_piece("file", &p2, cx); })).into_any_element() }
             Some(path) if shown.contains(&path) => div().id(SharedString::from(format!("egroup-here-{i}"))).relative().child(probe(format!("egroup-here-{i}"))).flex_1().flex().flex_col().items_center().justify_center().gap(px(10.)).text_color(t.mu).cursor_pointer()
                 .child(format!("{} is shown in the other group", name_of(&path))).child(ghost(t).child("Show Here"))
                 .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, _, window, cx| { w.editx_focus_group(i, window, cx); w.focus_active(window, cx); })).into_any_element(),
@@ -484,7 +489,7 @@ impl Workspace {
                 // the switcher: ⌃ let go opens the chosen tab
                 .on_modifiers_changed(cx.listener(|w, e: &gpui_kit::ModifiersChangedEvent, window, cx| { if w.editx.pick.as_ref().is_some_and(|p| p.kind == "switcher" && p.held) && !e.modifiers.control { let i = w.editx.pick.as_ref().map(|p| p.sel).unwrap_or(0); w.pick_open(i, window, cx); } }))
                 .child(div().id("pick").relative().child(probe(format!("pick:{kind}"))).on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).w(fit_w(560.)).max_h(crate::ui::overlays::ov_max(560.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
-                    .child(div().h(px(46.)).flex_none().flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child(div().flex_1().child(p.title.clone())).child(kbd(t, "esc")))
+                    .child(div().h(px(46.)).flex_none().flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child(div().flex_1().min_w_0().child(p.title.clone())).child(kbd(t, "esc")))
                     .child(div().id("pick-list").p(px(6.)).flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.)).children(rows))
                     .child(div().flex_none().px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu).child(hint)))
                 .into_any_element());

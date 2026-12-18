@@ -1,6 +1,6 @@
 # The app
 
-How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, Git, Project, View, Web, Window, Help), quitting, updates, the `tern` command for opening folders from a shell, setting up Claude Code (install, update, sign in, folder trust), keeping the Mac awake, more windows, importing data from the earlier Tern, the files Tern keeps, and environment variables. Settings in topic settings.
+How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, Git, Project, View, Web, Window, Help), quitting, updates, the `tern` command for opening folders from a shell, setting up Claude Code (install, update, sign in, folder trust), keeping the Mac awake, tabs and panels in windows of their own (0.12.0), more windows, importing data from the earlier Tern, the files Tern keeps, and environment variables. Settings in topic settings.
 
 ## The menu bar
 
@@ -12,14 +12,14 @@ How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, Gi
 - Project (0.8.5): "Run Tasks…", "Install Dependencies", "Add Package…", "Remove Package…", "Check for Outdated Packages", "Runtimes…" (topic run: Packages, Runtimes).
 - View (0.9.1): (0.11.1) "Zoom In", "Zoom Out", "Actual Size"; the editor's layout and panels, "Split Right", "Split Down", "Move Tab to Other Group", "Close Group", "Hide All Panels (zen)", "Toggle Project Panel" (topic editor: Tabs, places and the split editor).
 - Web (0.11.1; before: Reload Page in View, and the History and Bookmarks menus): "New Tab" (⌘T, a new web page tab; opens the Web panel), "Open Location…" (⌘L, the address bar), "Reload Page" (⌘R), "Back" (⌘[), "Forward" (⌘]), "Add Bookmark…" (⌘D); topic web.
-- Window (0.11.1): "Minimize" (⌘M), "Zoom", and the list of Tern's windows (macOS adds it).
+- Window (0.11.1): "Minimize" (⌘M), "Zoom"; (0.12.0) "Move Tab to New Window" (⌥⌘⇧N), "Move to Main Window", "Merge All Windows", "Reset Layout"; and the list of Tern's windows (macOS adds it). See "Tabs and panels in windows of their own" below.
 - (0.11.1) "Zoom In", "Zoom Out" and "Actual Size" (Find Action; ⌘= ⌘- ⌘0 in the VS Code and Zed presets: Tern's own keys keep ⌘= ⌘- for folding) make the whole window bigger or smaller in steps (80%–160% of Settings → General → Interface size, which shows the result; a toast "Interface size N%"). Settings → General → Theme also has "System" (follows the device's light or dark, as it changes).
 - Help (0.11.1): macOS's search of every menu item at the top, "Ask Claude about Tern…" (the Claude panel with "In Tern, how do I " in its box; Claude answers from this manual), "Keyboard Shortcuts…", "What's New in Tern" (the release notes on GitHub).
-- Clicking the Dock icon brings the window back.
+- Clicking the Dock icon brings the main window back (with the windows of their own).
 
 ## Quitting
 
-- The red window button asks "Quit Tern?" (it lists Claude sessions that are working, uncommitted database changes and, 0.11.0, codespaces that keep running on GitHub; Cancel / Quit).
+- The red button of the main window asks "Quit Tern?" (the red button of a window of its own closes only that window and its tabs: see below) (it lists Claude sessions that are working, uncommitted database changes and, 0.11.0, codespaces that keep running on GitHub; Cancel / Quit).
 - ⌘Q (Tern menu → "Quit Tern") while Claude works in any session asks the same "Quit Tern?" question. Otherwise it quits at once, unless database changes are not committed: then the Databases view opens with "N changes not committed" / "Quitting rolls them back. Commit them first to keep them." and "Quit and roll back".
 - On quit: an update download is paused (it resumes next time), unsaved files are saved if auto-save is on, and projects, sessions and layout are kept for next time. Claude conversations continue on the next message after restart; running terminal tasks end.
 
@@ -58,6 +58,28 @@ How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, Gi
 - The ☕ in the status bar, Tern menu → "Keep Awake (on / off)", or Settings → General → "Keep awake" (0.10.1: was "Keep this Mac awake") (Off / On / "On, screen may sleep"). Uses macOS `caffeinate` tied to Tern: On keeps display and system awake, "On, screen may sleep" lets the display sleep. Ends when Tern quits.
 - Status bar shows "Awake"; tooltip "Kept awake while Tern is open. Click to let it sleep." (or "Keep awake while Tern is open" when off). Toasts "Kept awake while Tern is open" / "Keep awake is off".
 - While another Mac is connected to this one (remote access), this Mac stays awake by itself (screen may sleep), shown as "Awake · connected". Turning it off then keeps it off until that Mac leaves.
+
+## Tabs and panels in windows of their own (0.12.0)
+
+All in one Tern, as in Chrome, VS Code and JetBrains: put a tab or a panel in a window of its own, for example the database next to a Claude session on a second monitor. Quitting Tern closes them all; the main window is the one with the project tabs.
+
+- What can go into a window of its own: every tab (a file, a Claude session, a database tab, a web page, a terminal) and every panel of the rail (Databases, Web, Docker, Agents with its Inbox, Review, Debug). A window of its own holds tabs: drop more tabs on its tab bar to put them together (a database and a session side by side in one window).
+- How:
+  - Drag a tab out of its tab bar (a rail button out of the rail): it becomes a window at once and follows the pointer (carry it to the other monitor); let go anywhere away from a tab bar and it stays there.
+  - Inside its tab bar a drag reorders, as before; a small wobble outside the bar (a little margin) still reorders and never makes a window.
+  - Over any Tern tab bar during the same drag (its own, the main window's, another window's), the tab joins that bar at the place shown by a line; the window made during the drag goes away. A bar only takes tabs it can hold: the main window's file tabs take files, its session tabs sessions, its database tabs database tabs, its pages pages, its terminal tabs terminals, its rail the panels; a window of its own takes any tab.
+  - Right-click a tab (file, database, web page, terminal) → "Move Tab to New Window" (a rail button of a panel → "Move to New Window"); a session tab's menu (right-click or its ⋯) has it too. Also Window → "Move Tab to New Window" and its key ⌥⌘⇧N (Find Action too): the tab in use (the terminal or Claude's box when it has the keyboard, else the view in the middle).
+- Back: drag the tab onto a tab bar of the main window (a window with one tab: its tab is at its top, so this is like dragging the window itself; dragging by the title bar only moves the window, as macOS does). Or right-click it → "Move to Main Window" (also Window → "Move to Main Window" in that window), or Window → "Merge All Windows" (every tab of every window back in the main window). A window left without tabs closes.
+- The red button of a window of its own closes the window and its tabs, as closing each tab would: a file is saved first (a file with an open "which version to keep" question and a console with changes not committed stay, and say why); a session closes; a panel just goes back to the main window's rail. To keep the tabs, bring them back first (Move to Main Window or Merge All Windows).
+- In a window of its own everything works as in the main window: ⌘S saves its file, ⌘F finds in it (in a session window: in the conversation), ⌘W closes its tab (the window with its last tab; in a Web or Databases panel window: its page or database tab, as in the main window), Search Everywhere, Settings, questions and messages open in the window in use. Opening something that is in a window of its own (a file from the tree, a session from a notification, Databases from the rail or from Claude) brings that window to the front with it instead of a second copy; a rail button of a panel in a window of its own has a small blue mark.
+- What opens from a window of its own: a file opened from a file window (⌘B, a search hit…) joins that window; a page opened from a page window, a database tab from a database window and a terminal from a terminal window too; anything else (a file from a chat window, Review…) opens in the main window.
+- One Tern: the windows come to the front together with Tern; ⌘M on the main window minimizes its windows too (on a window of its own, only that window); clicking the Dock icon brings them back; ⌘` (macOS' key for the next window) moves between them, except in the Tern classic keys, where ⌘` is "Toggle Claude Panel" (use the Window menu's list there). A panel in a window of its own (Databases, Web, Review, Debug) shows the project the main window shows. Tern counts as "in front" (for notifications) while any of its windows is.
+- A window of its own has a ⋯ on its shown tab (the same menu as a right-click, by a tap). Its tabs scroll sideways when many.
+- Remembered: each window's display, place, size and tabs, and the main window's place too, are kept (`mainWindow`, `windows` in the state file) and opened again at the next start. A display that is gone: the window opens on the main display, inside it. Terminals and database consoles come back with their windows; a window whose tabs are not ready yet (a session of another machine) waits up to 20 seconds; a tab that is gone (a closed session) is left out, and a window with none left is not opened.
+- Window → "Reset Layout": every tab back in the main window, the main window back to 1440×900 in the middle of its display, and the panels to their first sizes.
+- Off switch: Settings → General → "Drag tabs out to new windows" (On by default). Off: a tab dragged out of its bar stays in it (the menus still move tabs).
+- Not offered (on purpose): docking anywhere (free docking), named layouts, the file tree or the rail in a window of their own. A web page moves to its window live (it does not load again).
+- Claude's tools: tern_view lists the windows of their own and what each holds (`windows`); tern_open and db_show / web_open of something in a window of its own bring that window to the front.
 
 ## More windows (New Window)
 

@@ -1,0 +1,1265 @@
+//! (0.12.0) Tabs and panels in windows of their own, all in one Tern (plans/0.12.0-windows.md).
+//!
+//! Every window belongs to the running Tern: the main window, and windows of their own that hold tabs ("pieces"): a
+//! file, a Claude session, a database tab, a web page, a terminal, or a whole panel (Databases, Web, Docker, Agents,
+//! Review, Debug). A piece is not copied: it stays where it lives (the project's tabs, sessions, the database tabs…),
+//! and the main window leaves out what another window holds.
+//!
+//! How a window of its own draws: the same Workspace draws it, with that window's own context put in for the time it
+//! draws or handles an event (its project, its shown tab, its page's address bar…), and the main window's put back
+//! after (`enter` / `leave`). So every panel's code works there unchanged, and acts on what that window shows.
+//!
+//! Dragging (Chrome's rules, the owner's): inside a tab bar a drag reorders; out of it (beyond a small margin) the
+//! tab becomes a window that follows the drag; over any tab bar of a Tern window that can hold it, it joins that bar
+//! at the place shown; let go away from every bar, it stays a window there. GPUI's drag stays in the window it began
+//! in, so where the pointer is on the screen is worked out here (`tear_move`), from each window's place.
+use crate::core::store::{Piece, SavedWin, WinPlace};
+use crate::theme::{Theme, SANS};
+use crate::ui::kit::*;
+use crate::ui::shell::{Center, Workspace};
+use gpui_kit::prelude::*;
+use gpui_kit::{div, AnyElement, AnyWindowHandle, App, Bounds, Context, Entity, FontWeight, Pixels, Point, SharedString, WeakEntity, Window};
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+/// The main window's id in this module (windows of their own count from 1).
+pub const MAIN: u64 = 0;
+/// How far a tab may wobble outside its bar while reordering before it tears off (Sublime Text's one pixel is a known
+/// complaint; Chrome keeps a margin too).
+pub const MARGIN: f32 = 28.;
+/// Where a window of its own has its first tab (after the traffic lights) and how tall its bar is.
+pub const BAR_X: f32 = 84.;
+pub const BAR_Y: f32 = 6.;
+pub const BAR_H: f32 = 40.;
+
+/// What differs per window: put into the Workspace while that window draws or handles an event.
+pub struct Ctx {
+    pub active_id: Option<String>,
+    pub center: Center,
+    pub db_active: Option<String>,
+    pub web_active: Option<String>,
+    pub active_term: Option<String>,
+    pub show_dbg: bool,
+    pub web_urlbox: Option<Entity<gpui_component::input::InputState>>,
+    pub web_urlbox_for: Option<String>,
+    pub web_find: Option<Entity<gpui_component::input::InputState>>,
+    pub web_find_count: Option<usize>,
+    pub web_shown: Option<String>,
+    pub web_url_force: bool,
+}
+impl Default for Ctx {
+    fn default() -> Self { Ctx { active_id: None, center: Center::Editor, db_active: None, web_active: None, active_term: None, show_dbg: false, web_urlbox: None, web_urlbox_for: None, web_find: None, web_find_count: None, web_shown: None, web_url_force: false } }
+}
+
+/// A window of its own.
+pub struct Win {
+    pub id: u64,
+    pub handle: Option<AnyWindowHandle>,
+    pub pieces: Vec<Piece>,
+    pub active: usize,
+    /// its own context (see `Ctx`), kept between its frames
+    pub ctx: Ctx,
+    /// where it is on the screen (its top left) until the window says so itself; and its size
+    pub at: Point<Pixels>,
+    pub size: gpui_kit::Size<Pixels>,
+    /// its saved place (display, bounds, full screen), written when it moves or resizes
+    pub place: Option<WinPlace>,
+    /// the macOS window (to move it while a tab is dragged, and to host web pages)
+    pub ns: usize,
+    /// the title last given to macOS (only set again when it changes)
+    pub title: String,
+}
+
+/// A tab being dragged by the pointer (from any Tern window).
+#[derive(Clone, Debug)]
+pub struct Tear {
+    pub piece: Piece,
+    pub title: String,
+    /// the window the drag began in (GPUI's drag stays there) and its bar
+    pub src: u64,
+    pub src_bar: String,
+    /// where the pointer is on the tab (so the window follows the tab where it was taken)
+    pub grab: Point<Pixels>,
+    /// the window following the pointer
+    pub torn: Option<u64>,
+    /// the bar (window, bar) it was dropped into meanwhile (not its own bar)
+    pub joined: Option<(u64, String)>,
+    /// the pointer on the screen
+    pub at: Point<Pixels>,
+}
+
+/// A press on a tab: the drag it may start (GPUI calls the ghost's constructor when it does).
+#[derive(Clone, Debug)]
+pub struct Pending { pub kind: &'static str, pub id: String, pub title: String, pub win: u64, pub grab: Point<Pixels> }
+
+thread_local! {
+    /// The drag GPUI just began (set by `ghost`, taken by the next mouse move of the window).
+    pub static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
+    /// The tab is a window of its own now: GPUI's small picture is not drawn (the window is the picture).
+    pub static GHOST_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Each window's tab bars and tabs as drawn last (window, key) → bounds inside that window.
+    pub static GEO: RefCell<HashMap<(u64, String), Bounds<Pixels>>> = RefCell::new(HashMap::new());
+    /// (tests) each window's top left on the "screen" (a test window cannot move).
+    pub static FAKE_AT: RefCell<HashMap<u64, Point<Pixels>>> = RefCell::new(HashMap::new());
+}
+
+/// What the Workspace knows about its windows.
+#[derive(Default)]
+pub struct Wins {
+    pub list: Vec<Win>,
+    pub next: u64,
+    pub main: Option<AnyWindowHandle>,
+    pub main_ns: usize,
+    /// the window used last (a click, a key, brought to the front): popups, Settings and messages open there
+    pub in_use: u64,
+    /// the window that draws the popups and messages now (stays while a popup is open)
+    pub layer: u64,
+    /// the window whose context is in the Workspace now (None: the main window's)
+    pub cur: Option<Entered>,
+    pub drag: Option<Tear>,
+    /// a tab dragged over another window's bar: where it would go (window, bar, before this index)
+    pub hint: Option<(u64, String, usize)>,
+    /// the Tern windows that are active (in front with the keyboard)
+    pub active: std::collections::HashSet<u64>,
+    /// windows saved last time, opened once the main window is up
+    pub restore: Option<Vec<SavedWin>>,
+    /// a window of its own was closed by its red button: its tabs were closed (or asked about)
+    pub closing: std::collections::HashSet<u64>,
+    /// a tab's right-click menu for windows (the tab, where)
+    pub tab_menu: Option<(Piece, Point<Pixels>)>,
+    /// the window a tab drag began in: kept while the drag lasts even when emptied (it owns the drag), hidden
+    pub keep: Option<u64>,
+    /// an input's first window (where it was made) and the other windows it got focus hooks for (see `adopt_*`)
+    pub home: HashMap<gpui_kit::EntityId, gpui_kit::WindowId>,
+    pub adopted: std::collections::HashSet<(gpui_kit::EntityId, gpui_kit::WindowId)>,
+    pub adopt_subs: Vec<gpui_kit::Subscription>,
+    /// windows minimized with the main window (they come back with it; one minimized by itself stays)
+    pub min_with_main: Vec<u64>,
+    /// saved windows whose tabs are not there yet (database consoles made when their view first draws, sessions coming
+    /// from another machine): tried again for a while, and kept in the saved state meanwhile
+    pub pending: Vec<SavedWin>,
+    pub pending_until: Option<std::time::Instant>,
+    /// after an event of a window of its own: the main window comes to the front (something opened there)
+    pub front_main: bool,
+    pub pending_tick: bool,
+}
+
+/// The main window's values while another window's are in.
+pub struct Entered {
+    pub win: u64,
+    main: Ctx,
+    /// the piece's project and what it showed before (its file, its session)
+    proj: Option<(String, Option<String>, Option<String>)>,
+    /// what was put in for the piece (to tell what an event changed)
+    set_file: Option<String>,
+    set_sess: Option<String>,
+    set_center: Center,
+    set_db: Option<String>,
+    set_web: Option<String>,
+    set_term: Option<String>,
+    piece: Piece,
+}
+
+impl Wins {
+    pub fn idx(&self, id: u64) -> Option<usize> { self.list.iter().position(|w| w.id == id) }
+    pub fn get(&self, id: u64) -> Option<&Win> { self.list.iter().find(|w| w.id == id) }
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut Win> { self.list.iter_mut().find(|w| w.id == id) }
+    /// The window holding this piece (a window of its own), if any.
+    pub fn holder(&self, kind: &str, id: &str) -> Option<u64> { self.list.iter().find(|w| w.pieces.iter().any(|p| p.kind == kind && p.id == id)).map(|w| w.id) }
+    /// The window whose context is in now (MAIN when none).
+    pub fn cur_id(&self) -> u64 { self.cur.as_ref().map(|e| e.win).unwrap_or(MAIN) }
+    /// Held by a window other than the one drawing now: the one drawing leaves it out.
+    pub fn elsewhere(&self, kind: &str, id: &str) -> bool { self.holder(kind, id).is_some_and(|w| w != self.cur_id()) }
+    /// The piece the window drawing now shows (None: the main window).
+    pub fn cur_piece(&self) -> Option<&Piece> { self.cur.as_ref().map(|e| &e.piece) }
+    /// A window of its own showing one tab of a panel (not the whole panel): the panel's own tab bar is left out
+    /// (the window's bar is its tab bar).
+    pub fn own_bar_hidden(&self) -> bool { self.cur.as_ref().is_some_and(|e| e.piece.kind != "view") }
+    /// The id of this GPUI window (MAIN for the main window and anything unknown).
+    pub fn id_of(&self, h: AnyWindowHandle) -> u64 { self.list.iter().find(|w| w.handle == Some(h)).map(|w| w.id).unwrap_or(MAIN) }
+    pub fn handle_of(&self, id: u64) -> Option<AnyWindowHandle> { if id == MAIN { self.main } else { self.get(id).and_then(|w| w.handle) } }
+    /// A panel (Databases, Web…) is in a window of its own.
+    pub fn view_out(&self, v: &str) -> Option<u64> { self.holder("view", v) }
+}
+
+/// The view name of a center view.
+pub fn view_of(c: Center) -> &'static str { match c { Center::Database => "database", Center::Web => "web", Center::Docker => "docker", Center::Agents => "agents", Center::Review => "review", Center::Editor => "" } }
+pub fn center_of(v: &str) -> Option<Center> { match v { "database" => Some(Center::Database), "web" => Some(Center::Web), "docker" => Some(Center::Docker), "agents" => Some(Center::Agents), "review" => Some(Center::Review), _ => None } }
+pub fn view_title(v: &str) -> &'static str { match v { "database" => "Databases", "web" => "Web", "docker" => "Docker", "agents" => "Agents", "review" => "Review", "debug" => "Debug", _ => "Panel" } }
+fn view_icon(v: &str) -> &'static str { match v { "database" => "database", "web" => "web", "docker" => "box", "agents" => "spark", "review" => "diff", "debug" => "dbg-bug", _ => "files" } }
+/// The tab bar of the main window that holds this kind of tab.
+pub fn main_bar(kind: &str) -> &'static str { match kind { "file" => "file", "session" => "session", "db" => "db", "web" => "web", "term" => "term", _ => "view" } }
+
+/// Record where a tab bar or a tab is drawn in its window (for drags that cross windows).
+pub fn geo(win: u64, key: String) -> AnyElement {
+    gpui_kit::canvas(move |b, _, _| { GEO.with(|g| g.borrow_mut().insert((win, key.clone()), b)); }, |_, _, _, _| {}).absolute().inset_0().into_any_element()
+}
+
+/// The picture under the pointer while a tab is dragged inside its window; it also tells this module a tab drag began
+/// (and where the tab was taken). Every tab that can move to a window of its own starts its drag with it.
+pub fn ghost(d: &crate::ui::chat::TabDrag, grab: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<crate::ui::chat::DragGhost> {
+    let win = cx.try_global::<crate::ui::shell::WsHandle>().and_then(|h| h.0.upgrade()).map(|ws| ws.read(cx).wins.id_of(window.window_handle())).unwrap_or(MAIN);
+    PENDING.with(|p| *p.borrow_mut() = Some(Pending { kind: d.kind, id: d.id.clone(), title: d.title.clone(), win, grab }));
+    GHOST_OFF.with(|g| g.set(false));
+    let t = cx.try_global::<crate::ui::shell::WsHandle>().and_then(|h| h.0.upgrade()).map(|ws| ws.read(cx).theme()).unwrap_or_else(Theme::dark);
+    cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t })
+}
+
+/// A window's top left on the screen.
+fn origin(window: &Window, id: u64) -> Point<Pixels> {
+    if let Some(p) = FAKE_AT.with(|f| f.borrow().get(&id).copied()) { return p }
+    window.bounds().origin
+}
+
+/// The root view of a window of its own: the Workspace draws it.
+pub struct PanelWin { pub ws: WeakEntity<Workspace>, pub id: u64 }
+impl gpui_kit::Render for PanelWin {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = self.id;
+        match self.ws.upgrade() { Some(ws) => ws.update(cx, |w, cx| w.win_view(id, window, cx)), None => div().into_any_element() }
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+mod mac {
+    use objc2_app_kit::{NSScreen, NSView, NSWindow, NSWindowTabbingMode};
+    use objc2_foundation::{MainThreadMarker, NSPoint};
+    /// The macOS window of a GPUI window.
+    pub fn ns_window(window: &gpui_kit::Window) -> usize {
+        use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Ok(h) = HasWindowHandle::window_handle(window) else { return 0 };
+        let RawWindowHandle::AppKit(h) = h.as_raw() else { return 0 };
+        let view: &NSView = unsafe { h.ns_view.cast::<NSView>().as_ref() };
+        view.window().map(|w| objc2::rc::Retained::as_ptr(&w) as usize).unwrap_or(0)
+    }
+    /// Put a window's top left at this point of the screen (GPUI's coordinates: from the main display's top left, y down).
+    pub fn move_to(ns: usize, x: f64, y: f64) {
+        if ns == 0 { return }
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let screens = NSScreen::screens(mtm);
+        let Some(main) = screens.iter().next() else { return };
+        let h = main.frame().size.height;
+        let w: &NSWindow = unsafe { &*(ns as *const NSWindow) };
+        w.setFrameTopLeftPoint(NSPoint::new(x, h - y));
+    }
+    /// A window of its own is never made a native tab of another (macOS' "Prefer tabs" in full screen).
+    pub fn no_tabbing(ns: usize) {
+        if ns == 0 { return }
+        let w: &NSWindow = unsafe { &*(ns as *const NSWindow) };
+        w.setTabbingMode(NSWindowTabbingMode::Disallowed);
+    }
+    /// Unseen but still on the screen (ordered out, it might stop getting the drag's events).
+    pub fn hide(ns: usize) { if ns == 0 { return } let w: &NSWindow = unsafe { &*(ns as *const NSWindow) }; w.setAlphaValue(0.0); w.setIgnoresMouseEvents(true); }
+    pub fn order_front(ns: usize) { if ns == 0 { return } let w: &NSWindow = unsafe { &*(ns as *const NSWindow) }; w.orderFront(None); }
+    pub fn miniaturize(ns: usize, on: bool) {
+        if ns == 0 { return }
+        let w: &NSWindow = unsafe { &*(ns as *const NSWindow) };
+        if on { w.miniaturize(None); } else if w.isMiniaturized() { w.deminiaturize(None); }
+    }
+}
+#[cfg(not(all(target_os = "macos", not(test))))]
+mod mac {
+    pub fn ns_window(_: &gpui_kit::Window) -> usize { 0 }
+    pub fn move_to(_: usize, _: f64, _: f64) {}
+    pub fn no_tabbing(_: usize) {}
+    pub fn order_front(_: usize) {}
+    pub fn hide(_: usize) {}
+    pub fn miniaturize(_: usize, _: bool) {}
+}
+pub fn ns_window(window: &Window) -> usize { mac::ns_window(window) }
+
+impl Workspace {
+    // ------------------------------------------------------------------------------------------------ context
+
+    /// Put window `id`'s context in (its project, its shown tab, its address bar…). False when it has nothing to show.
+    pub fn ctx_enter(&mut self, id: u64) -> bool {
+        if self.wins.cur.as_ref().is_some_and(|e| e.win == id) { return true }
+        self.ctx_leave(false);
+        let Some(i) = self.wins.idx(id) else { return false };
+        let n = self.wins.list[i].pieces.len(); if n == 0 { return false }
+        if self.wins.list[i].active >= n { self.wins.list[i].active = n - 1; }
+        let piece = self.wins.list[i].pieces[self.wins.list[i].active].clone();
+        let own = std::mem::take(&mut self.wins.list[i].ctx);
+        let main = self.ctx_swap(own);
+        // (a panel shows the project the main window shows; a tab its own project)
+        if piece.kind != "view" && !piece.pid.is_empty() && self.saved.projects.iter().any(|p| p.id == piece.pid) { self.saved.active_id = Some(piece.pid.clone()); }
+        let pid = self.saved.active_id.clone();
+        let proj = pid.as_ref().and_then(|pid| self.saved.projects.iter().find(|p| &p.id == pid)).map(|p| (p.id.clone(), p.active.clone(), p.active_session.clone()));
+        let (mut set_file, mut set_sess) = (proj.as_ref().and_then(|p| p.1.clone()), proj.as_ref().and_then(|p| p.2.clone()));
+        match piece.kind.as_str() {
+            "file" => { self.center = Center::Editor; if let Some(p) = self.project_mut() { p.active = Some(piece.id.clone()); } set_file = Some(piece.id.clone()); }
+            "session" => { if let Some(p) = self.project_mut() { p.active_session = Some(piece.id.clone()); } set_sess = Some(piece.id.clone()); }
+            "db" => { self.center = Center::Database; self.db.active = Some(piece.id.clone()); }
+            "web" => { self.center = Center::Web; self.web.active = Some(piece.id.clone()); }
+            "term" => { self.active_term = Some(piece.id.clone()); }
+            "view" => { if let Some(c) = center_of(&piece.id) { self.center = c; } if piece.id == "debug" { self.dbg.shown = true; } }
+            _ => {}
+        }
+        self.wins.cur = Some(Entered { win: id, main, proj, set_file, set_sess, set_center: self.center, set_db: self.db.active.clone(), set_web: self.web.active.clone(), set_term: self.active_term.clone(), piece });
+        true
+    }
+    /// Put the main window's context back. After an event (`from_event`), what the event opened goes where it belongs:
+    /// a tab of the same kind as the window's (a file opened from a file window…) joins that window; anything else
+    /// (a file opened from a chat window, Review…) opens in the main window, as it would have there.
+    pub fn ctx_leave(&mut self, from_event: bool) { let _ = self.ctx_leave_changed(from_event); }
+    /// The same; true when the event changed what a window shows (a tab joined, something opened in the main window).
+    pub fn ctx_leave_changed(&mut self, from_event: bool) -> bool {
+        let Some(e) = self.wins.cur.take() else { return false };
+        let (c0, a0, db0, web0, t0) = (e.main.center, e.main.active_id.clone(), e.main.db_active.clone(), e.main.web_active.clone(), e.main.active_term.clone());
+        let win = e.win;
+        // the window's tab closed in this event: what became active is not "opened" there
+        let from_event = from_event && self.piece_alive(&e.piece);
+        let pid = e.proj.as_ref().map(|p| p.0.clone());
+        let now_file = pid.as_ref().and_then(|pid| self.saved.projects.iter().find(|p| &p.id == pid)).and_then(|p| p.active.clone());
+        let now_sess = pid.as_ref().and_then(|pid| self.saved.projects.iter().find(|p| &p.id == pid)).and_then(|p| p.active_session.clone());
+        let (now_center, now_db, now_web, now_term) = (self.center, self.db.active.clone(), self.web.active.clone(), self.active_term.clone());
+        let now_active_id = self.saved.active_id.clone();
+        // what the window keeps for itself
+        let mut own = self.ctx_swap(e.main);
+        own.active_id = None;
+        if let Some(w) = self.wins.get_mut(win) { w.ctx = own; }
+        let mut join: Vec<Piece> = vec![];
+        let p = pid.clone().unwrap_or_default();
+        let kind = e.piece.kind.as_str();
+        // the piece's project as it was for the main window (unless the event meant the main window)
+        if let Some((pid, f0, s0)) = e.proj.clone() {
+            let file_changed = from_event && now_file != e.set_file;
+            let sess_changed = from_event && now_sess != e.set_sess;
+            if file_changed && kind == "file" { if let Some(f) = now_file.clone() { join.push(Piece { kind: "file".into(), id: f, pid: p.clone() }); } }
+            if sess_changed && kind == "session" { if let Some(s) = now_sess.clone() { join.push(Piece { kind: "session".into(), id: s, pid: p.clone() }); } }
+            if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == pid) {
+                if !file_changed || kind == "file" { q.active = f0; }
+                if !sess_changed || kind == "session" { q.active_session = s0; }
+            }
+            // opened from this window for the main window (a file from a chat window, a session from Agents): the main
+            // window shows it, in its project, and comes to the front
+            let fwd_file = file_changed && kind != "file" && now_file.is_some();
+            let fwd_sess = sess_changed && kind != "session" && now_sess.is_some();
+            if fwd_file || fwd_sess {
+                if self.saved.active_id.as_deref() != Some(pid.as_str()) { self.switch_project(&pid); }
+                if fwd_file { self.center = Center::Editor; }
+                if fwd_sess { self.show_claude = true; }
+                self.wins.front_main = true;
+            }
+        }
+        if from_event {
+            if now_db != e.set_db && kind == "db" { if let Some(d) = now_db.clone() { join.push(Piece { kind: "db".into(), id: d, pid: p.clone() }); } }
+            else if now_db != e.set_db && kind != "view" { self.db.active = now_db; }
+            if now_web != e.set_web && kind == "web" { if let Some(d) = now_web.clone() { join.push(Piece { kind: "web".into(), id: d, pid: p.clone() }); } }
+            else if now_web != e.set_web && kind != "view" { self.web.active = now_web; }
+            if now_term != e.set_term && kind == "term" { if let Some(d) = now_term.clone() { join.push(Piece { kind: "term".into(), id: d, pid: p.clone() }); } }
+            else if now_term != e.set_term { self.active_term = now_term; }
+            // another view asked for (Review from a file window, a page from Docker…): the main window shows it
+            if now_center != e.set_center && !(kind == "view" && center_of(&e.piece.id) == Some(now_center)) { self.center = now_center; }
+            // a project chosen there (one that is still open): the main window follows
+            if now_active_id != pid && now_active_id.as_ref().is_some_and(|a| self.saved.projects.iter().any(|p| &p.id == a)) { self.saved.active_id = now_active_id; }
+        }
+        let changed = !join.is_empty() || self.wins.front_main || self.center != c0 || self.saved.active_id != a0 || self.db.active != db0 || self.web.active != web0 || self.active_term != t0;
+        for j in join { if !self.wins.list.iter().any(|w| w.pieces.contains(&j)) { if let Some(w) = self.wins.get_mut(win) { let at = (w.active + 1).min(w.pieces.len()); w.pieces.insert(at, j); w.active = at; } } else if let Some(h) = self.wins.holder(&j.kind, &j.id).filter(|h| *h == win) { if let Some(w) = self.wins.get_mut(h) { if let Some(i) = w.pieces.iter().position(|x| *x == j) { w.active = i; } } } }
+        changed
+    }
+    /// Swap the per-window values with `c`; returns what was in.
+    fn ctx_swap(&mut self, c: Ctx) -> Ctx {
+        let old = Ctx {
+            active_id: self.saved.active_id.clone(), center: self.center, db_active: self.db.active.take(), web_active: self.web.active.take(), active_term: self.active_term.take(), show_dbg: self.dbg.shown,
+            web_urlbox: self.web.urlbox.take(), web_urlbox_for: self.web.urlbox_for.take(), web_find: self.web.find.take(), web_find_count: self.web.find_count.take(), web_shown: self.web.shown.take(), web_url_force: self.web.url_force,
+        };
+        if c.active_id.as_ref().is_some_and(|a| self.saved.projects.iter().any(|p| &p.id == a)) { self.saved.active_id = c.active_id; }
+        self.center = c.center; self.db.active = c.db_active; self.web.active = c.web_active; self.active_term = c.active_term; self.dbg.shown = c.show_dbg;
+        self.web.urlbox = c.web_urlbox; self.web.urlbox_for = c.web_urlbox_for; self.web.find = c.web_find; self.web.find_count = c.web_find_count; self.web.shown = c.web_shown; self.web.url_force = c.web_url_force;
+        old
+    }
+    /// An event (or a menu action) arrives in this window: it becomes the window in use, and its context is in until
+    /// the event is handled (put back right after, also after what the event deferred).
+    pub fn act_in(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let id = self.wins.id_of(window.window_handle());
+        self.set_in_use(id);
+        if id == MAIN { self.ctx_leave(false); return }
+        if self.wins.cur_id() == id { return }
+        if !self.ctx_enter(id) { return }
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| cx.defer(move |cx| { let _ = weak.update(cx, |w, cx| { if w.wins.cur_id() == id { w.ctx_leave(true); w.after_event(cx); cx.notify(); } }); }));
+    }
+    /// After an event of a window of its own: what it changed is saved; the main window comes to the front when
+    /// something opened there.
+    fn after_event(&mut self, cx: &mut Context<Self>) {
+        self.wins_changed(cx);
+        if std::mem::take(&mut self.wins.front_main) { self.win_front(MAIN, cx); }
+    }
+    /// An event that does not make the window the one in use (the pointer moving over it, a scroll): its context only.
+    pub fn ctx_for(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let id = self.wins.id_of(window.window_handle());
+        if id == MAIN { self.ctx_leave(false); return }
+        if self.wins.cur_id() == id || !self.ctx_enter(id) { return }
+        let weak = cx.weak_entity();
+        // (the pointer moving or a scroll redraws nothing by itself: only when it changed what a window shows)
+        cx.defer(move |cx| cx.defer(move |cx| { let _ = weak.update(cx, |w, cx| { if w.wins.cur_id() == id && w.ctx_leave_changed(true) { w.after_event(cx); cx.notify(); } }); }));
+    }
+    /// The window in use changes: popups follow it unless one is open (it stays where it was asked for).
+    pub fn set_in_use(&mut self, id: u64) {
+        if self.wins.in_use == id { return }
+        self.wins.in_use = id;
+        if !self.modal_open() { self.wins.layer = id; }
+    }
+    /// A card, popup or menu is drawn over the window now.
+    pub fn modal_open(&self) -> bool {
+        self.web.cert.is_some() || self.gh_signin.is_some() || self.cs_claude_ask.is_some() || self.cs_stop_ask.is_some() || self.team_dlg.is_some() || self.dd.is_some() || self.copy_ask.is_some() || self.overlay.is_some() || self.choice.is_some() || self.popup.is_some() || self.db.confirm.is_some() || self.docker.confirm.is_some() || self.quit_ask
+            || self.remote.ask.is_some() || self.files.ask.is_some() || self.files.mover.is_some() || self.files.ai_new.is_some() || self.db.dlg.is_some() || self.web.dlg.is_some()
+    }
+
+    // ------------------------------------------------------------------------------------------------ inputs
+
+    /// A text box hears focus and blur only in the window it was made in (gpui-component hooks them there): drawn in
+    /// another window, its caret would not show when focused there, and its Focus / Blur events (the chat's warm-up,
+    /// renames kept on blur) would not come. Here it gets that window's hooks too (once per box and window), so a box
+    /// moved with its tab keeps working, its text, cursor and undo history kept.
+    fn adopt_any(&mut self, id: gpui_kit::EntityId, fh: gpui_kit::FocusHandle, window: &mut Window, cx: &mut Context<Self>, on_focus: impl Fn(&mut Window, &mut App) + 'static, on_blur: impl Fn(&mut App) + 'static) {
+        let wid = window.window_handle().window_id();
+        let home = *self.wins.home.entry(id).or_insert(wid);
+        if home == wid || !self.wins.adopted.insert((id, wid)) { return }
+        let s1 = cx.on_focus(&fh, window, move |_, window, cx| on_focus(window, cx));
+        let s2 = cx.on_blur(&fh, window, move |_, _, cx| on_blur(cx));
+        self.wins.adopt_subs.push(s1); self.wins.adopt_subs.push(s2);
+    }
+}
+macro_rules! adopt_fn { ($name:ident, $t:ty) => {
+    impl Workspace {
+        pub fn $name(&mut self, e: &Entity<$t>, window: &mut Window, cx: &mut Context<Self>) {
+            let fh = gpui_kit::Focusable::focus_handle(e.read(cx), cx);
+            let (w1, w2) = (e.downgrade(), e.downgrade());
+            self.adopt_any(e.entity_id(), fh, window, cx,
+                move |window, cx| { let _ = w1.update(cx, |s, cx| { s.focus(window, cx); cx.emit(gpui_component::input::InputEvent::Focus); }); },
+                move |cx| { let _ = w2.update(cx, |_, cx| cx.emit(gpui_component::input::InputEvent::Blur)); });
+        }
+    }
+}; }
+adopt_fn!(adopt_input, gpui_component::input::InputState);
+adopt_fn!(adopt_textarea, gpui_component::input::TextareaState);
+adopt_fn!(adopt_editor, gpui_component::input::EditorState);
+
+impl Workspace {
+    // ------------------------------------------------------------------------------------------------ moving tabs
+
+    /// The project a piece belongs to.
+    pub fn piece_pid(&self, kind: &str, id: &str) -> String {
+        match kind {
+            "file" => self.saved.projects.iter().filter(|p| p.tabs.iter().any(|t| t.path == id)).map(|p| p.id.clone()).find(|pid| Some(pid) == self.saved.active_id.as_ref()).or_else(|| self.saved.projects.iter().find(|p| p.tabs.iter().any(|t| t.path == id)).map(|p| p.id.clone())),
+            "session" => self.saved.projects.iter().find(|p| p.sessions.iter().any(|s| s.id == id)).map(|p| p.id.clone()),
+            "db" => self.db.tabs.iter().find(|t| t.id == id).map(|t| t.project.clone()),
+            "web" => self.web.tabs.iter().find(|t| t.id == id).map(|t| t.project.clone()),
+            "term" => self.terms.iter().find(|t| t.id == id).map(|t| t.proj.clone()),
+            _ => None,
+        }.or_else(|| self.saved.active_id.clone()).unwrap_or_default()
+    }
+    /// The piece still exists (its tab is open, its session there…).
+    pub fn piece_alive(&self, p: &Piece) -> bool {
+        let proj = self.saved.projects.iter().find(|x| x.id == p.pid);
+        match p.kind.as_str() {
+            "file" => proj.is_some_and(|x| x.tabs.iter().any(|t| t.path == p.id)),
+            "session" => proj.is_some_and(|x| x.sessions.iter().any(|s| s.id == p.id)),
+            "db" => self.db.tabs.iter().any(|t| t.id == p.id),
+            "web" => self.web.tabs.iter().any(|t| t.id == p.id),
+            "term" => self.terms.iter().any(|t| t.id == p.id),
+            "view" => ["database", "web", "docker", "agents", "review", "debug"].contains(&p.id.as_str()),
+            _ => false,
+        }
+    }
+    /// A piece's name on its tab.
+    pub fn piece_title(&self, p: &Piece) -> String {
+        match p.kind.as_str() {
+            "file" => p.id.rsplit('/').next().unwrap_or(&p.id).to_string(),
+            "session" => self.saved.projects.iter().flat_map(|x| x.sessions.iter()).find(|s| s.id == p.id).map(|s| s.title.clone()).unwrap_or_else(|| "Claude".into()),
+            "db" => self.db.tabs.iter().find(|t| t.id == p.id).map(|t| t.title.clone()).unwrap_or_else(|| "Database".into()),
+            "web" => self.web.tabs.iter().find(|t| t.id == p.id).map(|t| t.title.clone()).unwrap_or_else(|| "Page".into()),
+            "term" => self.terms.iter().find(|t| t.id == p.id).map(|t| t.title.clone()).unwrap_or_else(|| "Terminal".into()),
+            _ => view_title(&p.id).to_string(),
+        }
+    }
+    /// The piece of the tab in use, for "Move Tab to New Window" (⌘ key, menu): in a window of its own its shown tab;
+    /// in the main window the tab of what has the keyboard (the terminal, Claude's box), else of the view in the middle.
+    pub fn piece_in_use(&self, window: &Window, cx: &App) -> Option<Piece> {
+        let id = self.wins.id_of(window.window_handle());
+        if id != MAIN { return self.wins.get(id).and_then(|w| w.pieces.get(w.active).cloned()) }
+        let p = self.project()?;
+        let pid = p.id.clone();
+        if self.show_term && self.proj_terms().any(|t| t.surf.focus.is_focused(window)) { return self.active_term_id().map(|t| Piece { kind: "term".into(), id: t, pid }) }
+        if p.sessions.iter().any(|x| self.panes_ui.get(&x.id).is_some_and(|u| gpui_kit::Focusable::focus_handle(u.input.read(cx), cx).is_focused(window))) { return p.active_session.clone().map(|s| Piece { kind: "session".into(), id: s, pid }) }
+        match self.center {
+            Center::Database => self.db_shown().map(|d| Piece { kind: "db".into(), id: d, pid }),
+            Center::Web => self.web_shown().map(|d| Piece { kind: "web".into(), id: d, pid }),
+            Center::Docker | Center::Agents | Center::Review => Some(Piece { kind: "view".into(), id: view_of(self.center).into(), pid: String::new() }),
+            Center::Editor => p.active.clone().map(|f| Piece { kind: "file".into(), id: f, pid }).or_else(|| p.active_session.clone().filter(|_| self.show_claude).map(|s| Piece { kind: "session".into(), id: s, pid: p.id.clone() })),
+        }
+    }
+    /// Take a piece out of the window holding it (a window left empty closes, unless `keep` is that window).
+    fn piece_take(&mut self, piece: &Piece, keep: Option<u64>, cx: &mut Context<Self>) {
+        let Some(h) = self.wins.holder(&piece.kind, &piece.id) else { return };
+        let held = self.wins.keep == Some(h);
+        let Some(w) = self.wins.get_mut(h) else { return };
+        if let Some(i) = w.pieces.iter().position(|p| p.kind == piece.kind && p.id == piece.id) { w.pieces.remove(i); if w.active > i || w.active >= w.pieces.len() { w.active = w.active.saturating_sub(1); } }
+        if w.pieces.is_empty() && keep != Some(h) && !held { self.win_remove(h, cx); }
+        else if w.pieces.is_empty() { mac::hide(w.ns); }
+    }
+    /// The main window shows a piece again (its panel, its tab chosen).
+    fn piece_show_in_main(&mut self, p: &Piece, cx: &mut Context<Self>) {
+        match p.kind.as_str() {
+            "file" => { if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == p.pid) { q.active = Some(p.id.clone()); } if self.saved.active_id.as_ref() == Some(&p.pid) { self.center = Center::Editor; } }
+            "session" => { if self.saved.active_id.as_ref() == Some(&p.pid) { self.set_session(&p.id, cx); } else if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == p.pid) { q.active_session = Some(p.id.clone()); } self.show_claude = true; }
+            "db" => { self.db.active = Some(p.id.clone()); self.center = Center::Database; self.db.hide_tabs = false; }
+            "web" => { self.web.active = Some(p.id.clone()); self.center = Center::Web; self.web.hide_tabs = false; self.web.url_force = true; }
+            "term" => { self.active_term = Some(p.id.clone()); self.show_term = true; }
+            "view" => { if let Some(c) = center_of(&p.id) { self.center = c; } if p.id == "debug" { self.dbg.shown = true; } }
+            _ => {}
+        }
+    }
+    /// The main window stops showing a piece that leaves it: its next tab of that kind (none for a panel).
+    fn main_forget(&mut self, p: &Piece) {
+        let held = |w: &Wins, k: &str, id: &str| w.holder(k, id).is_some() || (k == p.kind && id == p.id);
+        match p.kind.as_str() {
+            "file" => if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == p.pid) { if q.active.as_deref() == Some(&p.id) { q.active = q.tabs.iter().map(|t| t.path.clone()).find(|x| !held(&self.wins, "file", x)); } },
+            "session" => if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == p.pid) { if q.active_session.as_deref() == Some(&p.id) { q.active_session = q.sessions.iter().map(|s| s.id.clone()).find(|x| !held(&self.wins, "session", x)); } },
+            "db" => if self.db.active.as_deref() == Some(&p.id) { self.db.active = None; },
+            "web" => if self.web.active.as_deref() == Some(&p.id) { self.web.active = None; },
+            "term" => if self.active_term.as_deref() == Some(&p.id) { self.active_term = None; },
+            _ => {}
+        }
+    }
+    /// Move a tab or panel into a new window of its own, with its top left at `at` on the screen (None: beside the
+    /// main window). The main window shows the next tab of that kind. Returns the new window's id.
+    pub fn move_to_new_window(&mut self, piece: Piece, at: Option<Point<Pixels>>, cx: &mut Context<Self>) -> u64 {
+        self.ctx_leave(false);
+        if self.wins.holder(&piece.kind, &piece.id).is_none() { self.main_forget(&piece); }
+        self.piece_take(&piece, None, cx);
+        self.wins.next = self.wins.next.max(1); let id = self.wins.next; self.wins.next += 1;
+        // the views' own size: a chat or a terminal narrow, a database or page wide
+        // (window sizes and places are the screen's points, not Tern's zoomed sizes)
+        let rp = gpui_kit::px;
+        let size = match (piece.kind.as_str(), piece.id.as_str()) { ("session", _) | ("term", _) => gpui_kit::size(rp(560.), rp(760.)), ("view", "database") | ("view", "web") | ("view", "agents") | ("view", "docker") => gpui_kit::size(rp(1180.), rp(780.)), _ => gpui_kit::size(rp(980.), rp(720.)) };
+        let at = at.unwrap_or_else(|| { let n = self.wins.list.len() as f32; gpui_kit::point(rp(160. + 36. * n), rp(120. + 36. * n)) });
+        if piece.kind == "view" && center_of(&piece.id) == Some(self.center) { self.center = Center::Editor; }
+        let title = self.piece_title(&piece);
+        self.wins.list.push(Win { id, handle: None, pieces: vec![piece], active: 0, ctx: Ctx::default(), at, size, place: None, ns: 0, title });
+        self.win_open(id, cx);
+        self.wins_changed(cx);
+        id
+    }
+    /// Move a piece into window `to` (MAIN: back to the main window), before `index` of that window's bar (None: at
+    /// the end); the window it left closes when empty.
+    pub fn move_to_window(&mut self, piece: Piece, to: u64, index: Option<usize>, cx: &mut Context<Self>) {
+        self.ctx_leave(false);
+        let from = self.wins.holder(&piece.kind, &piece.id);
+        if to == MAIN {
+            self.piece_take(&piece, None, cx);
+            if let Some(i) = index { self.main_reorder(&piece, i, cx); }
+            self.piece_show_in_main(&piece, cx);
+        } else {
+            if from == Some(to) {
+                if let (Some(w), Some(i)) = (self.wins.get_mut(to), index) { if let Some(j) = w.pieces.iter().position(|p| *p == piece) { let x = w.pieces.remove(j); let i = if i > j { i - 1 } else { i }.min(w.pieces.len()); w.pieces.insert(i, x); w.active = i; } }
+            } else {
+                if from.is_none() { self.main_forget(&piece); }
+                self.piece_take(&piece, Some(to), cx);
+                if piece.kind == "view" && center_of(&piece.id) == Some(self.center) { self.center = Center::Editor; }
+                if let Some(w) = self.wins.get_mut(to) { let i = index.unwrap_or(w.pieces.len()).min(w.pieces.len()); w.pieces.insert(i, piece); w.active = i; }
+            }
+        }
+        self.wins_changed(cx);
+        cx.notify();
+    }
+    /// Put `piece` before the `i`-th tab the main window shows in its bar (the order of the project's tabs, sessions…).
+    fn main_reorder(&mut self, piece: &Piece, i: usize, cx: &mut Context<Self>) {
+        let shown: Vec<String> = self.main_bar_items(main_bar(&piece.kind)).into_iter().filter(|x| *x != piece.id).collect();
+        let before = shown.get(i).cloned();
+        let id = piece.id.clone();
+        fn put<T>(v: &mut Vec<T>, key: impl Fn(&T) -> &str, id: &str, before: Option<&String>) { let Some(j) = v.iter().position(|x| key(x) == id) else { return }; let x = v.remove(j); let at = before.and_then(|b| v.iter().position(|x| key(x) == b.as_str())).unwrap_or(v.len()); v.insert(at, x); }
+        match piece.kind.as_str() {
+            "file" => if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == piece.pid) { put(&mut q.tabs, |t| t.path.as_str(), &id, before.as_ref()); },
+            "session" => if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == piece.pid) { put(&mut q.sessions, |s| s.id.as_str(), &id, before.as_ref()); },
+            "db" => put(&mut self.db.tabs, |t| t.id.as_str(), &id, before.as_ref()),
+            "web" => put(&mut self.web.tabs, |t| t.id.as_str(), &id, before.as_ref()),
+            "term" => put(&mut self.terms, |t| t.id.as_str(), &id, before.as_ref()),
+            _ => {}
+        }
+        self.persist(); cx.notify();
+    }
+    /// The ids the main window shows in a bar, in order.
+    pub fn main_bar_items(&self, bar: &str) -> Vec<String> {
+        let saved = self.wins.cur.is_none();
+        let out = |k: &str, id: &str| !saved || self.wins.holder(k, id).is_none();
+        let Some(p) = self.project() else { return vec![] };
+        match bar {
+            "file" => p.tabs.iter().map(|t| t.path.clone()).filter(|x| out("file", x)).collect(),
+            "session" => p.sessions.iter().map(|s| s.id.clone()).filter(|x| out("session", x)).collect(),
+            "db" => self.db.tabs.iter().filter(|t| t.project == p.id).map(|t| t.id.clone()).filter(|x| out("db", x)).collect(),
+            "web" => self.web.tabs.iter().filter(|t| t.project == p.id).map(|t| t.id.clone()).filter(|x| out("web", x)).collect(),
+            "term" => self.terms.iter().filter(|t| t.proj == p.id).map(|t| t.id.clone()).filter(|x| out("term", x)).collect(),
+            _ => vec![],
+        }
+    }
+    /// Every tab of every window of its own back into the main window (macOS' Window → Merge All Windows).
+    pub fn merge_all_windows(&mut self, cx: &mut Context<Self>) {
+        self.ctx_leave(false);
+        let ids: Vec<u64> = self.wins.list.iter().map(|w| w.id).collect();
+        let mut last = None;
+        for id in ids { let pieces = self.wins.get(id).map(|w| w.pieces.clone()).unwrap_or_default(); for p in pieces { last = Some(p.clone()); self.piece_take(&p, None, cx); } self.win_remove(id, cx); }
+        if let Some(p) = last { self.piece_show_in_main(&p, cx); }
+        self.wins_changed(cx);
+        cx.notify();
+    }
+    /// Reset Layout: everything back in the main window, which goes back to its first size in the middle of its display,
+    /// and the panels to their first sizes.
+    pub fn reset_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.merge_all_windows(cx);
+        let d = crate::core::store::Layout::default();
+        let l = &mut self.saved.layout; l.tree = d.tree; l.claude = d.claude; l.term = d.term; l.claude_h = d.claude_h; l.db = d.db; l.claude_dock = d.claude_dock; l.claude_max = false;
+        self.dbg.h = crate::ui::debugui::DebugUi::default().h;
+        if let Some(main) = self.wins.handle_of(MAIN) {
+            let disp = if main == window.window_handle() { window.display(cx) } else { None }.or_else(|| cx.primary_display());
+            if let Some(d) = disp { let b = d.visible_bounds(); let s = gpui_kit::size(gpui_kit::px(1440.).min(b.size.width), gpui_kit::px(900.).min(b.size.height));
+                let at = gpui_kit::point(b.origin.x + (b.size.width - s.width) / 2., b.origin.y + (b.size.height - s.height) / 2.);
+                if main == window.window_handle() { window.resize(s); mac::move_to(self.wins.main_ns, f32::from(at.x) as f64, f32::from(at.y) as f64); } }
+        }
+        self.saved.main_window = None;
+        self.persist(); self.flash("Layout reset", cx); cx.notify();
+    }
+    /// Bring the window holding a piece to the front with that tab shown.
+    pub fn reveal_piece(&mut self, kind: &str, id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(h) = self.wins.holder(kind, id) else { return false };
+        if let Some(w) = self.wins.get_mut(h) { if let Some(i) = w.pieces.iter().position(|p| p.kind == kind && p.id == id) { w.active = i; } }
+        self.win_front(h, cx);
+        cx.notify();
+        true
+    }
+    pub fn win_front(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(h) = self.wins.handle_of(id) else { return };
+        let ns = if id == MAIN { self.wins.main_ns } else { self.wins.get(id).map(|w| w.ns).unwrap_or(0) };
+        mac::miniaturize(ns, false);
+        cx.defer(move |cx| { let _ = h.update(cx, |_, window, _| window.activate_window()); });
+        self.set_in_use(id);
+    }
+
+    // ------------------------------------------------------------------------------------------------ the windows
+
+    /// Open window `id` (its entry is in the list): at its place, beside the others, never a native tab.
+    fn win_open(&mut self, id: u64, cx: &mut Context<Self>) { self.win_open_as(id, false, cx) }
+    fn win_open_as(&mut self, id: u64, restoring: bool, cx: &mut Context<Self>) {
+        let Some(w) = self.wins.get(id) else { return };
+        let (at, size, place) = (w.at, w.size, w.place.clone());
+        // a panel with its side list (Databases, Web, Docker, Agents) keeps room for both
+        let wide = w.pieces.iter().any(|p| p.kind == "view" && ["database", "web", "docker", "agents"].contains(&p.id.as_str()));
+        let min = if wide { gpui_kit::size(gpui_kit::px(720.), gpui_kit::px(420.)) } else { gpui_kit::size(gpui_kit::px(380.), gpui_kit::px(260.)) };
+        // on its saved display when that display is there (else the main display, inside what it shows)
+        let (bounds, display, full) = self.place_bounds(place.as_ref(), at, size, cx);
+        let opts = gpui_kit::WindowOptions {
+            window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)),
+            titlebar: Some(gpui_kit::TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(gpui_kit::point(gpui_kit::px(14.), gpui_kit::px(14.))) }),
+            window_min_size: Some(min),
+            display_id: display,
+            focus: false,
+            ..Default::default()
+        };
+        let weak = cx.weak_entity();
+        let task = gpui_kit::open_window(opts, cx, move |window, cx| {
+            let ns = mac::ns_window(window); mac::no_tabbing(ns);
+            // the red button closes the window and its tabs, as closing them would (an unsaved file asks first)
+            { let weak = weak.clone(); window.on_window_should_close(cx, move |window, cx| { weak.update(cx, |w, cx| w.win_should_close(id, window, cx)).unwrap_or(true) }); }
+            if let Some(ws) = weak.upgrade() { ws.update(cx, |w, cx| {
+                if let Some(x) = w.wins.get_mut(id) { x.handle = Some(window.window_handle()); x.ns = ns; }
+                cx.observe_window_activation(window, move |w: &mut Workspace, window, cx| w.win_activation(id, window.is_window_active(), cx)).detach();
+                cx.observe_window_bounds(window, move |w: &mut Workspace, window, cx| w.win_moved(id, window, cx)).detach();
+            }); }
+            cx.new(|_| PanelWin { ws: weak.clone(), id })
+        });
+        let weak2 = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            match task.await {
+                Ok((h, _)) => { let _ = weak2.update(cx, |w, cx| { if w.wins.get(id).is_none() { let _ = h.update(cx, |_, window, _| window.remove_window()); return } if let Some(x) = w.wins.get_mut(id) { x.handle = Some(h); }
+                    if full { let _ = h.update(cx, |_, window, _| window.toggle_fullscreen()); }
+                    // opened by a command or at start (not by a drag still going on): in front, as a new window is
+                    if w.wins.drag.is_none() && w.wins.restore.is_none() && !restoring { w.set_in_use(id); let _ = h.update(cx, |_, window, _| window.activate_window()); }
+                    cx.notify(); }); }
+                Err(e) => { let _ = weak2.update(cx, |w, cx| { w.wins.list.retain(|x| x.id != id); w.flash(&format!("Could not open a window: {e}"), cx); }); }
+            }
+        }).detach();
+    }
+    /// Where a window opens: its saved place on its display, or `at` (a point of the screen) on the display there.
+    fn place_bounds(&self, place: Option<&WinPlace>, at: Point<Pixels>, size: gpui_kit::Size<Pixels>, cx: &App) -> (Bounds<Pixels>, Option<gpui_kit::DisplayId>, bool) {
+        let displays = cx.displays();
+        if let Some(pl) = place {
+            let d = displays.iter().find(|d| d.uuid().ok().map(|u| u.to_string()) == Some(pl.display.clone())).cloned().or_else(|| cx.primary_display());
+            if let Some(d) = d {
+                let vb = d.visible_bounds(); let db = d.bounds();
+                let rp = gpui_kit::px;
+                let s = gpui_kit::size(rp(pl.w).min(vb.size.width), rp(pl.h).min(vb.size.height));
+                // inside what the display shows (a display that is gone: on the main one, kept inside it)
+                let mut o = gpui_kit::point(db.origin.x + rp(pl.x), db.origin.y + rp(pl.y));
+                o.x = o.x.max(vb.origin.x).min(vb.origin.x + vb.size.width - s.width);
+                o.y = o.y.max(vb.origin.y).min(vb.origin.y + vb.size.height - s.height);
+                return (Bounds { origin: gpui_kit::point(o.x - db.origin.x, o.y - db.origin.y), size: s }, Some(d.id()), pl.full)
+            }
+        }
+        // a point of the screen: on the display that has it
+        if let Some(d) = displays.iter().find(|d| d.bounds().contains(&at)).cloned().or_else(|| cx.primary_display()) {
+            let db = d.bounds();
+            return (Bounds { origin: gpui_kit::point(at.x - db.origin.x, at.y - db.origin.y), size }, Some(d.id()), false)
+        }
+        (Bounds { origin: at, size }, None, false)
+    }
+    /// Close a window of its own (its tabs stay where they live, unless they were closed first).
+    pub fn win_remove(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.wins.cur_id() == id { self.ctx_leave(false); }
+        let Some(i) = self.wins.idx(id) else { return };
+        let w = self.wins.list.remove(i);
+        // its web pages go back into the main window first (a page must always be in a window)
+        self.web_rehome(id, w.ns);
+        self.wins.active.remove(&id);
+        if self.wins.in_use == id { self.wins.in_use = MAIN; }
+        if self.wins.layer == id { self.wins.layer = MAIN; }
+        FAKE_AT.with(|f| { f.borrow_mut().remove(&id); });
+        GEO.with(|g| g.borrow_mut().retain(|(wi, _), _| *wi != id));
+        if let Some(h) = w.handle { if !self.wins.closing.remove(&id) { cx.defer(move |cx| { let _ = h.update(cx, |_, window, _| window.remove_window()); }); } }
+        self.wins_changed(cx);
+    }
+    /// The red button of a window of its own: its tabs close as closing them would (an unsaved file is saved, a file
+    /// with an open question or a console with changes not committed stays and says why). True: the window closes.
+    pub fn win_should_close_pub(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> bool { self.win_should_close(id, window, cx) }
+    fn win_should_close(&mut self, id: u64, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.ctx_leave(false);
+        let pieces = self.wins.get(id).map(|w| w.pieces.clone()).unwrap_or_default();
+        for p in &pieces { self.piece_close(p, cx); }
+        let left: Vec<Piece> = pieces.into_iter().filter(|p| p.kind != "view" && self.piece_alive(p)).collect();
+        if left.is_empty() {
+            self.wins.closing.insert(id);
+            self.win_remove(id, cx);
+            cx.notify();
+            return true
+        }
+        if let Some(w) = self.wins.get_mut(id) { w.pieces = left; w.active = 0; }
+        cx.notify();
+        false
+    }
+    /// Close a piece as its tab's ✕ would.
+    pub fn piece_close(&mut self, p: &Piece, cx: &mut Context<Self>) {
+        match p.kind.as_str() {
+            "file" => {
+                let was = self.saved.active_id.clone();
+                if self.saved.projects.iter().any(|q| q.id == p.pid) { self.saved.active_id = Some(p.pid.clone()); }
+                self.close_tab(&p.id, cx);
+                self.saved.active_id = was;
+            }
+            "session" => { let was = self.saved.active_id.clone(); if self.saved.projects.iter().any(|q| q.id == p.pid) { self.saved.active_id = Some(p.pid.clone()); } self.close_session(&p.id, cx); self.saved.active_id = was; }
+            "db" => self.db_close_tab(&p.id, true, cx),
+            "web" => self.web_close(&p.id, cx),
+            "term" => self.close_term(&p.id, cx),
+            _ => { if let Some(h) = self.wins.holder(&p.kind, &p.id) { if let Some(w) = self.wins.get_mut(h) { w.pieces.retain(|x| x != p); } } }
+        }
+        // a closed tab leaves its window (the window closes when it was the last)
+        if p.kind != "view" && !self.piece_alive(p) { self.piece_take(p, None, cx); }
+        else if p.kind == "view" { if let Some(h) = self.wins.list.iter().find(|w| w.pieces.is_empty()).map(|w| w.id) { self.win_remove(h, cx); } }
+        self.wins_changed(cx);
+    }
+    /// A Tern window came to the front or went to the back: Tern is "in front" while any of its windows is.
+    pub fn win_activation(&mut self, id: u64, on: bool, cx: &mut Context<Self>) {
+        let before = !self.wins.active.is_empty();
+        if on { self.wins.active.insert(id); self.set_in_use(id); } else { self.wins.active.remove(&id); }
+        // the windows minimized with the main window come back with it (one minimized by itself stays)
+        if on && id == MAIN { for wid in std::mem::take(&mut self.wins.min_with_main) { if let Some(w) = self.wins.get(wid) { mac::miniaturize(w.ns, false); } } }
+        // Tern comes to the front from the back (not from one of its windows to another: that is still "in front")
+        if on && !self.window_active { self.window_active = true; self.became_active(cx); }
+        if !on && !before { return }
+        if !on {
+            // another Tern window takes the keyboard right after: wait a moment before saying Tern is in the back
+            cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(150)).await; let _ = w.update(cx, |w, cx| { if w.wins.active.is_empty() && w.window_active { w.window_active = false; w.became_inactive(cx); } }); }).detach();
+        }
+        cx.notify();
+    }
+    /// A window of its own moved or changed size: its place is kept.
+    fn win_moved(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let place = win_place(window, cx);
+        if let Some(w) = self.wins.get_mut(id) { w.place = Some(place); w.at = window.bounds().origin; w.size = window.bounds().size; }
+        self.wins_changed(cx);
+    }
+    /// The main window moved or changed size: its place is kept (it was not before 0.12.0).
+    pub fn main_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let place = win_place(window, cx);
+        if self.saved.main_window.as_ref() != Some(&place) { self.saved.main_window = Some(place); self.persist(); }
+    }
+    /// The windows changed: what they hold and where is saved.
+    pub fn wins_changed(&mut self, _cx: &mut Context<Self>) {
+        let now: Vec<SavedWin> = self.wins.list.iter().filter(|w| !w.pieces.is_empty()).map(|w| SavedWin { pieces: w.pieces.clone(), active: w.active, place: w.place.clone() }).collect();
+        // (windows still waiting for their tabs stay saved)
+        let now: Vec<SavedWin> = now.into_iter().chain(self.wins.pending.iter().cloned()).collect();
+        if self.wins.restore.is_none() && self.saved.windows != now { self.saved.windows = now; self.persist(); }
+    }
+    /// Open the windows saved last time (once, after the main window is up). A window whose tabs are not there yet
+    /// (database consoles come when their project's view is first made, sessions of another machine when it answers)
+    /// waits a while (kept in the saved state meanwhile); tabs that never come are left out.
+    pub fn wins_restore(&mut self, cx: &mut Context<Self>) {
+        let Some(list) = self.wins.restore.take() else { return };
+        self.wins.pending = list;
+        self.wins.pending_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(20));
+        self.wins_pending(cx);
+    }
+    /// Open the saved windows whose tabs are there now; the rest wait until their time is up.
+    fn wins_pending(&mut self, cx: &mut Context<Self>) {
+        if self.wins.pending.is_empty() { self.wins.pending_until = None; return }
+        let late = self.wins.pending_until.is_none_or(|t| std::time::Instant::now() > t);
+        let list = std::mem::take(&mut self.wins.pending);
+        for sw in list {
+            let ready = sw.pieces.iter().all(|p| self.piece_alive(p));
+            if !ready && !late { self.wins.pending.push(sw); continue }
+            let pieces: Vec<Piece> = sw.pieces.into_iter().filter(|p| self.piece_alive(p) && self.wins.holder(&p.kind, &p.id).is_none()).collect();
+            if pieces.is_empty() { continue }
+            self.wins.next = self.wins.next.max(1); let id = self.wins.next; self.wins.next += 1;
+            let title = self.piece_title(&pieces[0]);
+            let rp = gpui_kit::px;
+            let size = sw.place.as_ref().map(|p| gpui_kit::size(rp(p.w), rp(p.h))).unwrap_or(gpui_kit::size(rp(980.), rp(720.)));
+            if pieces.iter().any(|p| p.kind == "view" && center_of(&p.id) == Some(self.center)) { self.center = Center::Editor; }
+            self.wins.list.push(Win { id, handle: None, active: sw.active.min(pieces.len() - 1), pieces, ctx: Ctx::default(), at: gpui_kit::point(rp(160.), rp(120.)), size, place: sw.place, ns: 0, title });
+            self.win_open_as(id, true, cx);
+        }
+        if self.wins.pending.is_empty() { self.wins.pending_until = None; }
+        self.wins_changed(cx);
+    }
+    /// Drop pieces that are gone (a closed session, a closed tab…); a window left with none closes.
+    fn wins_prune(&mut self, cx: &mut Context<Self>) {
+        if self.wins.cur.is_some() { return }
+        let mut gone = vec![];
+        for w in &self.wins.list { for p in &w.pieces { if !self.piece_alive(p) { gone.push((w.id, p.clone())); } } }
+        if gone.is_empty() { return }
+        for (wid, p) in gone { if let Some(w) = self.wins.get_mut(wid) { w.pieces.retain(|x| *x != p); if w.active >= w.pieces.len() { w.active = w.pieces.len().saturating_sub(1); } } }
+        let empty: Vec<u64> = self.wins.list.iter().filter(|w| w.pieces.is_empty() && self.wins.keep != Some(w.id)).map(|w| w.id).collect();
+        for id in empty { self.win_remove(id, cx); }
+        self.wins_changed(cx);
+    }
+    /// Before the main window draws: its context is in, gone pieces are dropped, and a panel or tab that lives in a
+    /// window of its own is never shown here: asked for here (a click on its rail button, Claude showing a table…),
+    /// that window comes to the front with it.
+    pub fn wins_main_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ctx_leave(false);
+        if self.wins.main.is_none() { self.wins.main = Some(window.window_handle()); self.wins.main_ns = mac::ns_window(window); }
+        if self.wins.restore.is_some() { let weak = cx.weak_entity(); cx.defer(move |cx| { let _ = weak.update(cx, |w, cx| w.wins_restore(cx)); }); }
+        // saved windows waiting for their tabs: the database consoles of a waiting window's project are made now (they
+        // are otherwise made when Databases is first shown)
+        if !self.wins.pending.is_empty() {
+            let pid = self.saved.active_id.clone();
+            if self.wins.pending.iter().any(|w| w.pieces.iter().any(|p| p.kind == "db" && Some(&p.pid) == pid.as_ref())) { self.db_restore(window, cx); }
+            let weak = cx.weak_entity(); cx.defer(move |cx| { let _ = weak.update(cx, |w, cx| w.wins_pending(cx)); });
+            // (one look again every half second while they wait, never more)
+            if !self.wins.pending_tick && self.wins.pending_until.is_some_and(|t| std::time::Instant::now() < t) { self.wins.pending_tick = true; let weak = cx.weak_entity(); cx.spawn(async move |_, cx| { cx.background_executor().timer(std::time::Duration::from_millis(500)).await; let _ = weak.update(cx, |w, cx| { w.wins.pending_tick = false; cx.notify(); }); }).detach(); }
+        }
+        self.wins_prune(cx);
+        let v = view_of(self.center);
+        if !v.is_empty() { if let Some(h) = self.wins.view_out(v) {
+            // what the main window was about to show there goes to that window
+            let (db, web) = (self.db.active.clone(), self.web.active.clone());
+            if let Some(w) = self.wins.get_mut(h) { if let Some(i) = w.pieces.iter().position(|p| p.kind == "view" && p.id == v) { w.active = i; } if v == "database" && db.is_some() { w.ctx.db_active = db; } if v == "web" && web.is_some() { w.ctx.web_active = web; w.ctx.web_url_force = true; } }
+            self.center = Center::Editor;
+            self.win_front(h, cx);
+        } }
+        if self.dbg.shown { if let Some(h) = self.wins.view_out("debug") { self.dbg.shown = false; self.win_front(h, cx); } }
+        for (k, cur) in [("db", self.db.active.clone()), ("web", self.web.active.clone()), ("term", self.active_term.clone())] {
+            let Some(id) = cur else { continue };
+            if self.wins.holder(k, &id).is_some() { match k { "db" => self.db.active = None, "web" => self.web.active = None, _ => self.active_term = None } self.reveal_piece(k, &id, cx); }
+        }
+        // the file, session or terminal the main window shows is not one in another window
+        let pid = self.saved.active_id.clone().unwrap_or_default();
+        let hold = |w: &Wins, k: &str, id: &str| w.holder(k, id).is_some();
+        if let Some(p) = self.saved.projects.iter_mut().find(|p| p.id == pid) {
+            if p.active.as_ref().is_some_and(|a| hold(&self.wins, "file", a)) { p.active = p.tabs.iter().map(|t| t.path.clone()).find(|x| !hold(&self.wins, "file", x)); }
+            if p.active_session.as_ref().is_some_and(|a| hold(&self.wins, "session", a)) { p.active_session = p.sessions.iter().map(|s| s.id.clone()).find(|x| !hold(&self.wins, "session", x)); }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------ drawing
+
+    /// A window of its own: its tab bar at the top (beside the traffic lights), the tab's view, a slim status line.
+    pub fn win_view(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme();
+        if self.wins.get(id).is_none() { return div().size_full().bg(t.bg).into_any_element() }
+        // (never draw inside another window's event: its context would be in)
+        let entered = self.ctx_enter(id);
+        crate::ui::kit::set_view_width(window.viewport_size().width);
+        // (empty while a drag that began in it goes on: it still hears the drag's last events)
+        let el = if entered { self.win_body(id, &t, window, cx) } else { div().size_full().bg(t.bg).child(self.win_events(id, cx)).into_any_element() };
+        if entered { self.ctx_leave(false); }
+        el
+    }
+    fn win_body(&mut self, id: u64, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (pieces, active) = self.wins.get(id).map(|w| (w.pieces.clone(), w.active)).unwrap_or_default();
+        let Some(piece) = pieces.get(active).cloned() else { return div().into_any_element() };
+        // the macOS title (Window menu, Mission Control): "project · tab"
+        let pname = self.project().map(|p| p.name.clone()).filter(|_| piece.kind == "view").or_else(|| self.saved.projects.iter().find(|p| p.id == piece.pid).map(|p| p.name.clone()));
+        let title = match pname { Some(n) => format!("{n} · {}", self.piece_title(&piece)), None => self.piece_title(&piece) };
+        if self.wins.get(id).is_some_and(|w| w.title != title) { window.set_window_title(&title); if let Some(w) = self.wins.get_mut(id) { w.title = title; } }
+        let body = self.piece_view(&piece, t, window, cx);
+        let layer = self.wins.layer == id;
+        let layers = if layer { self.layers(t, window, cx) } else { vec![] };
+        let toast = if layer { self.toast.clone() } else { None };
+        let root = div().size_full().relative().flex().flex_col().bg(t.bg).text_color(t.tx).font_family(SANS).text_size(px(14.))
+            .child(self.win_events(id, cx))
+            .child(self.win_bar(id, &pieces, active, t, cx))
+            .child(div().flex_1().min_h_0().flex().px(px(8.)).pb(px(4.)).child(body))
+            .child(div().h(px(26.)).flex_none().flex().items_center().gap(px(10.)).px(px(14.)).text_size(px(12.5)).text_color(t.mu)
+                .when_some(toast, |d, x| d.child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.green).child(x))))
+            .children(layers);
+        self.root_behavior(root, cx).into_any_element()
+    }
+    /// What a piece shows in its window.
+    fn piece_view(&mut self, piece: &Piece, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // its page is shown (or none): every window says so each frame
+        self.web_sync_win();
+        let p = self.project().cloned();
+        match (piece.kind.as_str(), p) {
+            ("file", Some(p)) => {
+                if !self.editors.docs.contains_key(&piece.id) && !self.editors.views.contains_key(&piece.id) && !self.editors.failed.contains(&piece.id) && !crate::core::remote::is_remote(&piece.id) { if self.tab_content(&piece.id, window, cx).is_err() { self.editors.failed.insert(piece.id.clone()); } }
+                // a file of another machine not here yet (a window restored at start): asked for, shown when it comes
+                if crate::core::remote::is_remote(&piece.id) && !self.editors.docs.contains_key(&piece.id) && !self.editors.views.contains_key(&piece.id) { let _ = self.tab_content(&piece.id, window, cx); }
+                if let Some(st) = self.editors.docs.get(&piece.id).map(|d| d.state.clone()) { self.adopt_editor(&st, window, cx); }
+                self.gx_frame(window, cx); self.run_frame(window, cx);
+                self.editor_area(t, &p, cx)
+            }
+            ("session", Some(p)) => island(t).size_full().flex().flex_col().child(self.pane_pub(t, &p, Some(piece.id.clone()), 0, false, window, cx)).into_any_element(),
+            ("db", _) => self.db_view(t, window, cx),
+            ("web", _) => self.web_view(t, window, cx),
+            ("term", _) => self.terminal_panel(t, window, cx),
+            ("view", _) => {
+                match piece.id.as_str() {
+                    "database" => div().size_full().flex().gap(px(0.)).child(self.db_panel(t, window, cx)).child(self.resizer(t, "db", true, cx)).child(self.db_view(t, window, cx)).into_any_element(),
+                    "web" => div().size_full().flex().child(self.web_panel(t, window, cx)).child(self.resizer(t, "db", true, cx)).child(self.web_view(t, window, cx)).into_any_element(),
+                    "docker" => { if self.center == Center::Docker { self.dk_refresh(false); } div().size_full().flex().child(self.docker_panel(t, window, cx)).child(self.resizer(t, "db", true, cx)).child(self.docker_view(t, window, cx)).into_any_element() }
+                    "agents" => div().size_full().flex().child(self.agents_panel(t, window, cx)).child(self.resizer(t, "db", true, cx)).child(self.agents_view(t, window, cx)).into_any_element(),
+                    "review" => self.review_view(t, window, cx),
+                    "debug" => self.debug_panel(t, window, cx).unwrap_or_else(|| div().flex_1().flex().items_center().justify_center().text_color(t.fa).child("Open a project to debug").into_any_element()),
+                    _ => div().into_any_element(),
+                }
+            }
+            _ => div().flex_1().flex().items_center().justify_center().text_color(t.fa).child("Nothing to show").into_any_element(),
+        }
+    }
+    /// The tab bar of a window of its own: its tabs (drag them to reorder, out to another window or onto any Tern tab
+    /// bar), their ✕, a right-click menu.
+    fn win_bar(&mut self, id: u64, pieces: &[Piece], active: usize, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let tt = *t;
+        let hint = self.wins.hint.clone().filter(|(w, _, _)| *w == id).map(|x| x.2);
+        let order: Vec<Piece> = pieces.to_vec();
+        let tabs = pieces.iter().enumerate().map(|(i, p)| {
+            let on = i == active; let title = self.piece_title(p);
+            let key = format!("{}:{}", p.kind, p.id);
+            let (p1, p2, p3, p4) = (p.clone(), p.clone(), p.clone(), p.clone());
+            let order = order.clone(); let over = p.clone();
+            let ic: AnyElement = match p.kind.as_str() { "session" => claude_mark(13., None).into_any_element(), "file" => crate::ui::tree::file_badge(&p.id, 16.).into_any_element(), "db" => icon("table", 12., t.mu).into_any_element(), "web" => icon("web", 12., t.mu).into_any_element(), "term" => icon("term", 12., t.mu).into_any_element(), _ => icon(view_icon(&p.id), 13., t.mu).into_any_element() };
+            let dirty = p.kind == "file" && self.editors.is_dirty(&p.id, cx);
+            div().id(SharedString::from(format!("wtab-{key}"))).relative().child(probe(format!("wtab-{key}"))).child(geo(id, format!("tab:{key}")))
+                .flex_shrink(1.).min_w(px(80.)).max_w(px(220.)).h(px(30.)).px(px(10.)).flex().items_center().gap(px(7.)).rounded(px(9.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM)
+                .when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
+                .when(hint == Some(i), |d| d.border_l_2().border_color(t.clay))
+                .when(hint == Some(pieces.len()) && i + 1 == pieces.len(), |d| d.border_r_2().border_color(t.clay))
+                .child(ic)
+                .child(div().min_w_0().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title.clone()))
+                .when(dirty, |d| d.child(div().size(px(6.)).flex_none().rounded(px(3.)).bg(t.amber)))
+                .when(on, |d| { let p5 = p.clone(); d.child(div().id(SharedString::from(format!("wtabm-{key}"))).relative().child(probe(format!("wtabm-{key}"))).flex_none().rounded(px(4.)).px(px(2.)).text_color(t.fa).hover(|s| s.bg(t.bd2)).child("⋯")
+                    .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { cx.stop_propagation(); w.wins.tab_menu = Some((p5.clone(), e.position())); cx.notify(); }))) })
+                .child(div().id(SharedString::from(format!("wtabx-{key}"))).relative().child(probe(format!("wtabx-{key}"))).flex_none().rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 11., t.fa))
+                    .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.piece_close(&p1, cx); cx.notify(); })))
+                .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.wins.get_mut(id) { if let Some(i) = x.pieces.iter().position(|q| *q == p2) { x.active = i; } } w.wins_changed(cx); cx.notify(); }))
+                .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.wins.tab_menu = Some((p3.clone(), e.position)); cx.notify(); }))
+                .on_drag(crate::ui::chat::TabDrag { kind: "wtab", id: key.clone(), title }, |d, grab, window, cx| ghost(d, grab, window, cx))
+                .drag_over::<crate::ui::chat::TabDrag>(move |st, d: &crate::ui::chat::TabDrag, _, _| {
+                    let from = order.iter().position(|x| format!("{}:{}", x.kind, x.id) == d.id); let to = order.iter().position(|x| *x == over);
+                    match (d.kind, from, to) { ("wtab", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st } })
+                .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind != "wtab" { return } let Some((k, x)) = d.id.split_once(':') else { return }; let Some(pos) = w.wins.get(id).and_then(|win| win.pieces.iter().position(|q| *q == p4)) else { return };
+                    let from = w.wins.get(id).and_then(|win| win.pieces.iter().position(|q| q.kind == k && q.id == x)); if let Some(f) = from { let piece = w.wins.get(id).unwrap().pieces[f].clone(); w.move_to_window(piece, id, Some(if f < pos { pos + 1 } else { pos }), cx); } }))
+        }).collect::<Vec<_>>();
+        div().h(px(BAR_H)).flex_none().flex().items_center().pl(px(BAR_X)).pr(px(10.)).pt(px(4.))
+            .child(div().id("wbar").relative().child(probe(format!("wbar-{id}"))).child(geo(id, "bar:any".into())).flex_1().min_w_0().h_full().flex().items_center().gap(px(4.)).overflow_x_scroll().children(tabs)
+                .child(div().flex_1().h_full()))
+            .into_any_element()
+    }
+    /// Every Tern window listens to all its mouse and key events first: its context goes in (a window of its own),
+    /// it becomes the window in use, and a tab drag is followed across windows.
+    pub fn win_events(&self, id: u64, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.weak_entity();
+        // (prepaint: before the bars and tabs of this frame record where they are, in their own prepaint)
+        gpui_kit::canvas(move |_, _, _| { GEO.with(|g| g.borrow_mut().retain(|(w, _), _| *w != id)); }, move |_, _, window, _| {
+            use gpui_kit::{DispatchPhase, KeyDownEvent, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollEvent};
+            macro_rules! listen { ($ev:ty, $use:expr, $f:expr) => {{ let weak = weak.clone(); window.on_mouse_event(move |e: &$ev, phase, window, cx| { if phase != DispatchPhase::Capture { return } let _ = weak.update(cx, |w, cx| { if $use { w.act_in(window, cx); } else { w.ctx_for(window, cx); } ($f)(w, e, window, cx) }); }); }}; }
+            listen!(MouseDownEvent, true, |w: &mut Workspace, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Workspace>| { if w.wins.drag.is_some() && !cx.has_active_drag() { w.tear_forget(cx); } });
+            listen!(MouseUpEvent, true, |w: &mut Workspace, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Workspace>| { if e.button == gpui_kit::MouseButton::Left { w.tear_up(e.position, window, cx); } });
+            listen!(MouseMoveEvent, false, |w: &mut Workspace, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Workspace>| { if e.pressed_button == Some(gpui_kit::MouseButton::Left) { w.tear_move(e.position, window, cx); } });
+            listen!(ScrollEvent, false, |_: &mut Workspace, _: &ScrollEvent, _: &mut Window, _: &mut Context<Workspace>| {});
+            { let weak = weak.clone(); window.on_key_event(move |_: &KeyDownEvent, phase, window, cx| { if phase != DispatchPhase::Capture { return } let _ = weak.update(cx, |w, cx| w.act_in(window, cx)); }); }
+            { let weak = weak.clone(); window.on_key_event(move |_: &ModifiersChangedEvent, phase, window, cx| { if phase != DispatchPhase::Capture { return } let _ = weak.update(cx, |w, cx| w.act_in(window, cx)); }); }
+        }).absolute().size_0().into_any_element()
+    }
+
+    // ------------------------------------------------------------------------------------------------ dragging
+
+    /// The screen point of a point of this window.
+    fn screen_at(&self, window: &Window, pos: Point<Pixels>) -> Point<Pixels> { let id = self.wins.id_of(window.window_handle()); origin(window, id) + pos }
+    /// The top left of window `id` on the screen.
+    fn win_origin(&self, id: u64, window: &Window, cx: &mut App) -> Option<Point<Pixels>> {
+        if let Some(p) = FAKE_AT.with(|f| f.borrow().get(&id).copied()) { return Some(p) }
+        let h = self.wins.handle_of(id)?;
+        if h == window.window_handle() { return Some(window.bounds().origin) }
+        if id != MAIN && cfg!(test) { return self.wins.get(id).map(|w| w.at) }
+        cx.update_window(h, |_, w, _| w.bounds().origin).ok()
+    }
+    /// The tab bar under a point of the screen that can hold this piece: (window, bar, its bounds on the screen), the
+    /// front window first; `skip`: the window following the pointer.
+    fn bar_under(&self, s: Point<Pixels>, piece: &Piece, skip: Option<u64>, window: &Window, cx: &mut App) -> Option<(u64, String, Bounds<Pixels>)> {
+        let mut order: Vec<u64> = cx.window_stack().map(|st| st.into_iter().map(|h| self.wins.id_of(h)).collect()).unwrap_or_default();
+        for id in std::iter::once(MAIN).chain(self.wins.list.iter().map(|w| w.id)) { if !order.contains(&id) { order.push(id); } }
+        let bars: Vec<(u64, String, Bounds<Pixels>)> = GEO.with(|g| g.borrow().iter().filter(|((_, k), _)| k.starts_with("bar:")).map(|((w, k), b)| (*w, k[4..].to_string(), *b)).collect());
+        for id in order {
+            if Some(id) == skip || self.wins.handle_of(id).is_none() { continue }
+            let Some(o) = self.win_origin(id, window, cx) else { continue };
+            for (w, bar, b) in &bars {
+                if *w != id { continue }
+                let ok = if id == MAIN { *bar == main_bar(&piece.kind) && (piece.kind != "file" || self.saved.active_id.as_ref() == Some(&piece.pid)) && (piece.kind == "view" || piece.pid == self.saved.active_id.clone().unwrap_or_default()) } else { bar == "any" };
+                if !ok { continue }
+                let sb = Bounds { origin: o + b.origin, size: b.size };
+                if sb.contains(&s) { return Some((id, bar.clone(), sb)) }
+            }
+        }
+        None
+    }
+    /// Where in a bar the piece would go: before the first tab whose middle is right of the pointer.
+    fn index_in_bar(&self, win: u64, bar: &str, s: Point<Pixels>, piece: &Piece, window: &Window, cx: &mut App) -> usize {
+        let Some(o) = self.win_origin(win, window, cx) else { return 0 };
+        let items: Vec<(String, String)> = if win == MAIN { self.main_bar_items(bar).into_iter().filter(|x| *x != piece.id).map(|x| (main_key(bar, &x), x)).collect() }
+            else { self.wins.get(win).map(|w| w.pieces.iter().filter(|p| *p != piece).map(|p| (format!("tab:{}:{}", p.kind, p.id), p.id.clone())).collect()).unwrap_or_default() };
+        GEO.with(|g| { let g = g.borrow(); items.iter().take_while(|(k, _)| g.get(&(win, k.clone())).is_some_and(|b| f32::from(o.x + b.origin.x + b.size.width / 2.) < f32::from(s.x))).count() })
+    }
+    /// A tab is dragged (the left button held), in any Tern window: tear it off, carry its window, or put it in a bar.
+    pub fn tear_move(&mut self, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let s = self.screen_at(window, pos);
+        if self.wins.drag.is_none() {
+            let Some(pd) = PENDING.with(|p| p.borrow_mut().take()) else { return };
+            if !cx.has_active_drag() { return }
+            let Some(piece) = self.pending_piece(&pd) else { return };
+            let src_bar = if pd.win == MAIN { main_bar(&piece.kind).to_string() } else { "any".into() };
+            self.wins.keep = Some(pd.win);
+            self.wins.drag = Some(Tear { piece, title: pd.title, src: pd.win, src_bar, grab: pd.grab, torn: None, joined: None, at: s });
+        }
+        let Some(mut d) = self.wins.drag.clone() else { return };
+        // (a drag whose button-up never came: forgotten, never carried on by the next press)
+        if !cx.has_active_drag() { self.tear_forget(cx); return }
+        self.ctx_leave(false);
+        d.at = s;
+        if !self.saved.settings.drag_out { self.wins.drag = Some(d); return }
+        let over = self.bar_under(s, &d.piece, d.torn, window, cx);
+        // the window following the pointer
+        if let Some(tid) = d.torn {
+            let at = gpui_kit::point(s.x - px(BAR_X + 10.) - d.grab.x, s.y - px(BAR_Y + 4.) - d.grab.y);
+            self.win_place_at(tid, at);
+            if let Some((win, bar, _)) = over {
+                // over a tab bar: the tab joins it at the place shown; the window made for it goes
+                let idx = self.index_in_bar(win, &bar, s, &d.piece, window, cx);
+                let home = win == d.src && bar == d.src_bar;
+                let src_follow = tid == d.src;
+                if home && src_follow { self.wins.hint = None; d.torn = None; d.joined = None; self.wins.drag = Some(d); GHOST_OFF.with(|g| g.set(false)); cx.notify(); return }
+                self.move_to_window(d.piece.clone(), win, if home && win == MAIN { None } else { Some(idx) }, cx);
+                // (the window the drag began in stays, unseen, until the button is let go: it gets the drag's events)
+                if tid != d.src && self.wins.get(tid).is_some_and(|w| w.pieces.is_empty()) { self.win_remove(tid, cx); }
+                d.torn = None; d.joined = if home { None } else { Some((win, bar)) };
+                self.wins.hint = if home { None } else { Some((win, main_or_any(win, &d.piece), idx)) };
+                GHOST_OFF.with(|g| g.set(!home));
+            }
+            self.wins.drag = Some(d); cx.notify(); return
+        }
+        // in another window's bar already: moving along it, or out of it
+        if let Some((jw, jb)) = d.joined.clone() {
+            match over {
+                Some((win, bar, _)) if win == jw && bar == jb => { let idx = self.index_in_bar(win, &bar, s, &d.piece, window, cx); if self.wins.hint.as_ref().map(|h| h.2) != Some(idx) { if win != MAIN { self.move_to_window(d.piece.clone(), win, Some(idx), cx); } else { self.main_reorder(&d.piece, idx, cx); } self.wins.hint = Some((win, bar, idx)); cx.notify(); } self.wins.drag = Some(d); return }
+                Some((win, bar, _)) => {
+                    let home = win == d.src && bar == d.src_bar;
+                    let idx = self.index_in_bar(win, &bar, s, &d.piece, window, cx);
+                    self.move_to_window(d.piece.clone(), win, if home { None } else { Some(idx) }, cx);
+                    d.joined = if home { None } else { Some((win, bar.clone())) };
+                    self.wins.hint = if home { None } else { Some((win, bar, idx)) };
+                    GHOST_OFF.with(|g| g.set(!home));
+                    self.wins.drag = Some(d); cx.notify(); return
+                }
+                None => {}
+            }
+            // out of every bar: a window of its own again
+            if !self.near_bar(jw, &jb, s, window, cx) { self.tear_off(&mut d, s, cx); }
+            self.wins.drag = Some(d); cx.notify(); return
+        }
+        // in its own bar (GPUI's drag reorders there): out of it beyond the margin, it tears off
+        if self.near_bar(d.src, &d.src_bar, s, window, cx) { self.wins.drag = Some(d); return }
+        if let Some((win, bar, _)) = over {
+            let idx = self.index_in_bar(win, &bar, s, &d.piece, window, cx);
+            self.move_to_window(d.piece.clone(), win, Some(idx), cx);
+            d.joined = Some((win, bar.clone())); self.wins.hint = Some((win, bar, idx)); GHOST_OFF.with(|g| g.set(true));
+        } else { self.tear_off(&mut d, s, cx); }
+        self.wins.drag = Some(d); cx.notify();
+    }
+    /// Forget a drag that ended without its button-up (its emptied window goes).
+    fn tear_forget(&mut self, cx: &mut Context<Self>) {
+        self.wins.drag = None; self.wins.hint = None; GHOST_OFF.with(|g| g.set(false)); PENDING.with(|p| p.borrow_mut().take());
+        if let Some(k) = self.wins.keep.take() { if self.wins.get(k).is_some_and(|w| w.pieces.is_empty()) { self.win_remove(k, cx); } }
+    }
+    /// Within a window's bar, give or take the margin.
+    fn near_bar(&self, win: u64, bar: &str, s: Point<Pixels>, window: &Window, cx: &mut App) -> bool {
+        let Some(b) = GEO.with(|g| g.borrow().get(&(win, format!("bar:{bar}"))).copied()) else { return false };
+        let Some(o) = self.win_origin(win, window, cx) else { return false };
+        let m = px(MARGIN);
+        let r = Bounds { origin: gpui_kit::point(o.x + b.origin.x - m, o.y + b.origin.y - m), size: gpui_kit::size(b.size.width + m * 2., b.size.height + m * 2.) };
+        r.contains(&s)
+    }
+    /// The tab leaves every bar: it becomes a window that follows the pointer (a window that holds only this tab
+    /// follows the pointer itself).
+    fn tear_off(&mut self, d: &mut Tear, s: Point<Pixels>, cx: &mut Context<Self>) {
+        let at = gpui_kit::point(s.x - px(BAR_X + 10.) - d.grab.x, s.y - px(BAR_Y + 4.) - d.grab.y);
+        let holder = self.wins.holder(&d.piece.kind, &d.piece.id);
+        let alone = holder.is_some_and(|h| self.wins.get(h).is_some_and(|w| w.pieces.len() == 1));
+        let tid = if let (true, Some(h)) = (alone, holder) { self.win_place_at(h, at); h } else { self.move_to_new_window(d.piece.clone(), Some(at), cx) };
+        d.torn = Some(tid); d.joined = None; self.wins.hint = None;
+        GHOST_OFF.with(|g| g.set(true));
+    }
+    /// Move a window of its own (its top left at `at` on the screen) while it follows the pointer.
+    fn win_place_at(&mut self, id: u64, at: Point<Pixels>) {
+        let Some(w) = self.wins.get_mut(id) else { return };
+        w.at = at;
+        if cfg!(test) { FAKE_AT.with(|f| { f.borrow_mut().insert(id, at); }); }
+        mac::move_to(w.ns, f32::from(at.x) as f64, f32::from(at.y) as f64);
+    }
+    /// The left button is let go: a tab torn off stays a window there (in front); one put in a bar stays there.
+    pub fn tear_up(&mut self, pos: Point<Pixels>, _window: &mut Window, cx: &mut Context<Self>) {
+        // a drag GPUI began but that never moved again: still a press on its tab (a click, below)
+        if let Some(pd) = PENDING.with(|p| p.borrow_mut().take()) { if self.wins.drag.is_none() && cx.has_active_drag() { if let Some(piece) = self.pending_piece(&pd) { let src_bar = if pd.win == MAIN { main_bar(&piece.kind).to_string() } else { "any".into() }; self.wins.drag = Some(Tear { piece, title: pd.title, src: pd.win, src_bar, grab: pd.grab, torn: None, joined: None, at: pos }); } } }
+        // (what a drag does is never an event of the window it is in: its context is not in)
+        if self.wins.drag.is_some() || self.wins.keep.is_some() { self.ctx_leave(false); }
+        let keep = self.wins.keep.take();
+        // the window the drag began in goes now if the drag emptied it
+        if let Some(k) = keep { if self.wins.get(k).is_some_and(|w| w.pieces.is_empty()) { self.win_remove(k, cx); } }
+        let Some(d) = self.wins.drag.take() else { return };
+        self.wins.hint = None; GHOST_OFF.with(|g| g.set(false));
+        // a drag that never left its bar and ends on its own tab is a click on it (GPUI starts a drag after 2 points of
+        // movement, so a slightly shaky click must still act: a rail button always opens its panel)
+        if d.torn.is_none() && d.joined.is_none() {
+            let key = if d.src == MAIN { main_key(main_bar(&d.piece.kind), &d.piece.id) } else { format!("tab:{}:{}", d.piece.kind, d.piece.id) };
+            if GEO.with(|g| g.borrow().get(&(d.src, key)).is_some_and(|b| b.contains(&pos))) { self.tab_click(&d.piece, d.src, cx); }
+        }
+        if let Some(t) = d.torn { self.win_front(t, cx); }
+        else if let Some((w, _)) = d.joined { if w != MAIN { if let Some(x) = self.wins.get_mut(w) { if let Some(i) = x.pieces.iter().position(|p| *p == d.piece) { x.active = i; } } } else { self.piece_show_in_main(&d.piece, cx); } self.win_front(w, cx); }
+        self.wins_changed(cx);
+        cx.notify();
+    }
+    /// A click on a tab or a rail button (also one that moved a little and became a drag).
+    fn tab_click(&mut self, p: &Piece, win: u64, cx: &mut Context<Self>) {
+        if win != MAIN { if let Some(w) = self.wins.get_mut(win) { if let Some(i) = w.pieces.iter().position(|x| x == p) { w.active = i; } } self.wins_changed(cx); cx.notify(); return }
+        if p.kind != "view" { self.piece_show_in_main(p, cx); cx.notify(); return }
+        // the rail buttons' own clicks: each opens its panel, a second click hides it
+        match p.id.as_str() {
+            "debug" => { self.dbg.shown = !self.dbg.shown; if self.dbg.shown { self.debug_load_configs(cx); } }
+            "agents" => { if self.center == Center::Agents { self.center = Center::Editor; } else { self.open_agents(cx); } }
+            v => if let Some(c) = center_of(v) { self.center = if self.center == c { Center::Editor } else { c }; if self.center == Center::Docker { self.dk_refresh(true); } },
+        }
+        cx.notify();
+    }
+    /// The piece a GPUI drag carries.
+    fn pending_piece(&self, pd: &Pending) -> Option<Piece> {
+        let (kind, id) = match pd.kind { "file" | "session" | "db" | "web" | "term" => (pd.kind.to_string(), pd.id.clone()), "view" => ("view".into(), pd.id.clone()), "wtab" => { let (k, x) = pd.id.split_once(':')?; (k.to_string(), x.to_string()) } _ => return None };
+        if pd.win != MAIN { return self.wins.get(pd.win).and_then(|w| w.pieces.iter().find(|p| p.kind == kind && p.id == id).cloned()) }
+        let pid = if kind == "view" { String::new() } else { self.piece_pid(&kind, &id) };
+        Some(Piece { kind, id, pid })
+    }
+
+    /// A rail button of a panel (Review, Agents, Docker, Web, Databases, Debug) is that panel's tab: dragged out of the
+    /// rail it becomes a window of its own; a right-click offers the same.
+    pub fn rail_piece(&self, el: gpui_kit::Stateful<gpui_kit::Div>, view: &'static str, cx: &mut Context<Self>) -> gpui_kit::Stateful<gpui_kit::Div> {
+        // (a panel follows the project the main window shows: it carries none)
+        let pid = String::new();
+        let out = self.wins.view_out(view).is_some();
+        el.child(geo(MAIN, main_key("view", view)))
+            // in a window of its own: a small mark (a tap brings that window to the front)
+            .when(out, |d| d.child(div().absolute().bottom(px(3.)).left(px(15.)).w(px(6.)).h(px(2.)).rounded(px(1.)).bg(self.theme().blue)))
+            .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.wins.tab_menu = Some((Piece { kind: "view".into(), id: view.into(), pid: pid.clone() }, e.position)); cx.notify(); }))
+            .on_drag(crate::ui::chat::TabDrag { kind: "view", id: view.into(), title: view_title(view).into() }, |d, grab, window, cx| ghost(d, grab, window, cx))
+    }
+
+    // ------------------------------------------------------------------------------------------------ menus
+
+    /// A tab's right-click menu items for windows: Move Tab to New Window; Move to Main Window (in a window of its own).
+    pub fn tab_menu_view(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (piece, at) = self.wins.tab_menu.clone()?;
+        let holder = self.wins.holder(&piece.kind, &piece.id);
+        let alone = holder.and_then(|h| self.wins.get(h)).is_some_and(|w| w.pieces.len() == 1);
+        let item = |id: &str, label: &str| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).flex().items_center().px(px(10.)).h(px(28.)).rounded(px(6.)).text_size(px(13.)).text_color(t.tx).cursor_pointer().hover(|s| s.bg(t.clay).text_color(t.on_clay)).child(label.to_string());
+        let (p1, p2, p3) = (piece.clone(), piece.clone(), piece.clone());
+        let vw = window.viewport_size();
+        Some(div().absolute().occlude().left(menu_x(at.x, 224., vw.width)).top(at.y.min(vw.height - px(110.)).max(px(4.))).w(px(224.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(!alone, |d| d.child(item("tm-new-window", if piece.kind == "view" { "Move to New Window" } else { "Move Tab to New Window" }).on_click(cx.listener(move |w, _, _, cx| { w.wins.tab_menu = None; w.move_to_new_window(p1.clone(), None, cx); cx.notify(); }))))
+            .when(holder.is_some(), |d| d.child(item("tm-main-window", "Move to Main Window").on_click(cx.listener(move |w, _, _, cx| { w.wins.tab_menu = None; w.move_to_window(p2.clone(), MAIN, None, cx); if let Some(m) = w.wins.main { cx.defer(move |cx| { let _ = m.update(cx, |_, window, _| window.activate_window()); }); } }))))
+            .when(piece.kind != "view", |d| d.child(div().h(px(1.)).my(px(4.)).bg(t.bd)).child(item("tm-close", "Close Tab").on_click(cx.listener(move |w, _, _, cx| { w.wins.tab_menu = None; w.piece_close(&p3, cx); cx.notify(); }))))
+            .into_any_element())
+    }
+    /// The commands (Window menu, Find Action, their keys).
+    pub fn wins_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match id {
+            "Tern.MoveTabToNewWindow" => {
+                let Some(p) = self.piece_in_use(window, cx) else { self.flash("No tab to move", cx); return true };
+                if self.wins.holder(&p.kind, &p.id).and_then(|h| self.wins.get(h)).is_some_and(|w| w.pieces.len() == 1) { self.flash("This tab has its own window already", cx); return true }
+                self.ctx_leave(false);
+                self.move_to_new_window(p, None, cx);
+            }
+            "Tern.MoveToMainWindow" => {
+                let wid = self.wins.id_of(window.window_handle());
+                let Some(p) = (if wid == MAIN { None } else { self.piece_in_use(window, cx) }) else { self.flash("Already in the main window", cx); return true };
+                self.ctx_leave(false);
+                self.move_to_window(p, MAIN, None, cx);
+                if let Some(m) = self.wins.main { cx.defer(move |cx| { let _ = m.update(cx, |_, window, _| window.activate_window()); }); }
+            }
+            "Tern.MergeAllWindows" => { if self.wins.list.is_empty() { self.flash("There is only the main window", cx); } else { self.merge_all_windows(cx); if let Some(m) = self.wins.main { cx.defer(move |cx| { let _ = m.update(cx, |_, window, _| window.activate_window()); }); } } }
+            "Tern.ResetLayout" => {
+                if self.wins.id_of(window.window_handle()) == MAIN { self.reset_layout(window, cx); }
+                else if let Some(m) = self.wins.main { let weak = cx.weak_entity(); cx.defer(move |cx| { let _ = m.update(cx, |_, window, cx| { let _ = weak.update(cx, |w, cx| w.reset_layout(window, cx)); window.activate_window(); }); }); }
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+    /// Minimize (⌘M): the window in use; from the main window, the windows of their own go with it (they belong to it).
+    pub fn wins_minimize(&mut self, window: &mut Window) {
+        if self.wins.id_of(window.window_handle()) == MAIN { self.wins.min_with_main = self.wins.list.iter().map(|w| w.id).collect(); for w in &self.wins.list { mac::miniaturize(w.ns, true); } }
+        window.minimize_window();
+    }
+    /// Tern comes to the front from the Dock: the main window, with its windows.
+    pub fn wins_reopen(&self) { mac::order_front(self.wins.main_ns); for w in &self.wins.list { mac::order_front(w.ns); } }
+}
+
+fn main_or_any(win: u64, p: &Piece) -> String { if win == MAIN { main_bar(&p.kind).to_string() } else { "any".into() } }
+/// The key a main-window tab records its place under.
+pub fn main_key(bar: &str, id: &str) -> String { format!("tab:{bar}:{id}") }
+
+/// A window's place now: its display (by its lasting id), its bounds on it, full screen or not.
+pub fn win_place(window: &Window, cx: &App) -> WinPlace {
+    let b = window.bounds();
+    let d = window.display(cx);
+    let (uuid, o) = d.map(|d| (d.uuid().ok().map(|u| u.to_string()).unwrap_or_default(), d.bounds().origin)).unwrap_or_default();
+    let (full, max) = match window.window_bounds() { gpui_kit::WindowBounds::Fullscreen(_) => (true, false), gpui_kit::WindowBounds::Maximized(_) => (false, true), _ => (false, false) };
+    let r = match window.window_bounds() { gpui_kit::WindowBounds::Windowed(r) | gpui_kit::WindowBounds::Maximized(r) | gpui_kit::WindowBounds::Fullscreen(r) => r };
+    let r = if full || max { r } else { b };
+    WinPlace { display: uuid, x: f32::from(r.origin.x - o.x), y: f32::from(r.origin.y - o.y), w: f32::from(r.size.width), h: f32::from(r.size.height), full, max }
+}
+
+/// The main window's bounds at start: its saved place on its display (a display that is gone: the main display, kept
+/// inside it), else 1440×900 in the middle.
+pub fn main_bounds(cx: &App) -> (gpui_kit::WindowBounds, Option<gpui_kit::DisplayId>) {
+    let rp = gpui_kit::px;
+    let def = || (gpui_kit::WindowBounds::Windowed(Bounds::centered(None, gpui_kit::size(rp(1440.), rp(900.)), cx)), None);
+    let Some(pl) = crate::core::store::main_window_place() else { return def() };
+    let displays = cx.displays();
+    let Some(d) = displays.iter().find(|d| d.uuid().ok().map(|u| u.to_string()) == Some(pl.display.clone())).cloned().or_else(|| cx.primary_display()) else { return def() };
+    let vb = d.visible_bounds(); let db = d.bounds();
+    let s = gpui_kit::size(rp(pl.w.max(800.)).min(vb.size.width), rp(pl.h.max(500.)).min(vb.size.height));
+    let mut o = gpui_kit::point(db.origin.x + rp(pl.x), db.origin.y + rp(pl.y));
+    o.x = o.x.max(vb.origin.x).min(vb.origin.x + vb.size.width - s.width);
+    o.y = o.y.max(vb.origin.y).min(vb.origin.y + vb.size.height - s.height);
+    let r = Bounds { origin: gpui_kit::point(o.x - db.origin.x, o.y - db.origin.y), size: s };
+    (if pl.full { gpui_kit::WindowBounds::Fullscreen(r) } else if pl.max { gpui_kit::WindowBounds::Maximized(r) } else { gpui_kit::WindowBounds::Windowed(r) }, Some(d.id()))
+}

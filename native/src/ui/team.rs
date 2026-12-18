@@ -63,12 +63,16 @@ impl Workspace {
 
     /// A new session (a tab) in a project, not taking the place of the one shown: a worker, with its model, effort, mode
     /// and, when asked, its own git worktree (so it never edits the same files as the others).
-    pub fn team_new_session(&mut self, pid: &str, title: &str, model: Option<String>, effort: Option<String>, mode: Option<String>, worktree: bool, cx: &mut Context<Self>) -> Result<String, String> {
+    pub fn team_new_session(&mut self, pid: &str, title: &str, model: Option<String>, effort: Option<String>, mode: Option<String>, worktree: bool, cx: &mut Context<Self>) -> Result<String, String> { self.team_new_session_in(pid, title, model, effort, mode, worktree, "", cx) }
+    /// (0.12.0) With its worktree branched from `repo`, a repository folder inside the project (empty: the project's
+    /// own, or the one its folder holds); checked on the machine that has the project.
+    #[allow(clippy::too_many_arguments)]
+    pub fn team_new_session_in(&mut self, pid: &str, title: &str, model: Option<String>, effort: Option<String>, mode: Option<String>, worktree: bool, repo: &str, cx: &mut Context<Self>) -> Result<String, String> {
         let p = self.project_by_id(pid).cloned().ok_or("No such project")?;
         // the machine runs this project's team: the session is made there (tasks can go to it at once), shown here
         if let Some(root) = self.server_team(pid) {
             let host_root = crate::core::remote::split(&root).map(|x| x.1.to_string()).unwrap_or_default();
-            let sid = crate::core::remote::call(&root, "team_new_session", serde_json::json!({ "root": host_root, "title": title, "model": model.clone().unwrap_or_default(), "effort": effort.clone().unwrap_or_default(), "mode": mode.clone().unwrap_or_default(), "worktree": worktree }))?;
+            let sid = crate::core::remote::call(&root, "team_new_session", serde_json::json!({ "root": host_root, "title": title, "model": model.clone().unwrap_or_default(), "effort": effort.clone().unwrap_or_default(), "mode": mode.clone().unwrap_or_default(), "worktree": worktree, "repo": repo }))?;
             // with its own worktree there: (sid, where it works)
             let (sid, wt) = match sid.as_str() { Some(x) => (x.to_string(), None), None => (sid["sid"].as_str().unwrap_or("").to_string(), serde_json::from_value::<store::Worktree>(sid["wt"].clone()).ok()) };
             if sid.is_empty() { return Err("The other machine did not add it".into()) }
@@ -89,7 +93,7 @@ impl Workspace {
         if let Some(e) = effort.filter(|e| !e.is_empty()) { s.effort = Some(e); }
         if let Some(m) = mode.filter(|m| !m.is_empty()) { s.mode = m; }
         if worktree {
-            let w = crate::core::remote::wt::create_for(&p.root, &s.title, &s.id).map_err(|e| e.trim_start_matches("fatal: ").chars().take(200).collect::<String>())?;
+            let w = crate::core::remote::wt::create_for_in(&p.root, &s.title, &s.id, repo).map_err(|e| e.trim_start_matches("fatal: ").chars().take(200).collect::<String>())?;
             s.wt = Some(w);
         }
         let id = s.id.clone();
@@ -407,7 +411,7 @@ impl Workspace {
     pub fn plan_to_team(&mut self, sid: &str, plan_id: &str, cx: &mut Context<Self>) {
         self.answer_card(sid, plan_id, Some("allowAlways"), None, None, cx);
         if let Some(pid) = self.proj_of(sid).map(|p| p.id.clone()) { if let Some(p) = self.project_by_id_mut(&pid) { for x in p.sessions.iter_mut() { if x.id == sid { x.role = Some("manager".into()); } else if x.role.as_deref() == Some("manager") { x.role = None; } } } }
-        self.send("Run this plan as the team's manager instead of doing all of it yourself: split it into independent tasks (each owning its own files), see the team with tern_sessions, add workers with tern_new_session where needed (a strong model for hard parts, a fast one for routine ones, their own worktrees for code), hand each a clear brief with tern_send, then wait for their reports, check them (the Inbox shows the checks Tern ran), and tell me when it is done.".into(), Some(sid.to_string()), vec![], cx);
+        self.send("Run this plan as the team's manager instead of doing all of it yourself: split it into independent tasks (each owning its own files), see the team with tern_sessions, add workers with tern_new_session where needed (a strong model for hard parts, a fast one for routine ones; a worktree of its own for a worker when several change the same repository), hand each a clear brief with tern_send, then wait for their reports, check them (the Inbox shows the checks Tern ran), and tell me when it is done.".into(), Some(sid.to_string()), vec![], cx);
     }
 
     /// A worker in plan mode stopped at its plan: the session that handed it the task gets the plan to approve.

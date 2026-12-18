@@ -12,6 +12,8 @@ Tern shows the project's git state everywhere (branch, changed-file count, color
 - Git status refreshes after saving, switching project, rename / move / trash in the tree, commit, and Review actions. Changes made outside Tern (a commit in a terminal) show after the next of those.
 - A folder that is not a git repository shows no branch and no changes.
 
+- (0.12.0) Review can be in a window of its own: drag its rail button out of the rail, or right-click it → "Move to New Window" (topic app: Tabs and panels in windows of their own).
+
 ## Change bars in the editor (0.9.1)
 
 As in VS Code and JetBrains, the gutter of every file in a git repository shows what changed against HEAD, between the line numbers and the text (breakpoints stay left of the numbers): a green bar for added lines, a blue bar for changed lines, a short red mark where lines were deleted. The same marks show on the left of the scrollbar. Tern compares with HEAD (VS Code compares with the staged version when the file is staged: Tern keeps it simple, always HEAD, like JetBrains' default).

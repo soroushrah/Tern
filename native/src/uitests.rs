@@ -50,7 +50,7 @@ pub fn open_sized(cx: &mut TestAppContext, st: serde_json::Value, w: f32, hgt: f
     (h.into(), ws.unwrap())
 }
 fn id(s: &str) -> ElementId { ElementId::Name(SharedString::from(s.to_string())) }
-fn frame(cx: &mut TestAppContext, h: AnyWindowHandle) { cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); }
+pub(crate) fn frame(cx: &mut TestAppContext, h: AnyWindowHandle) { cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); }
 fn draft(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> String { cx.read(|cx| ws.read(cx).panes_ui.get("s").map(|u| u.input.read(cx).value().to_string()).unwrap_or_default()) }
 fn focus_box(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>) {
     cx.update_window(h, |_, window, cx| { window.activate_window(); window.click(id("input-state"), cx); }).unwrap();
@@ -226,7 +226,7 @@ fn a_question_card_can_be_selected_and_copied(cx: &mut TestAppContext) {
     assert_eq!(r["response"]["response"]["updatedInput"]["answers"], json!({"Which database should the app use?": "MySQL"}));
 }
 
-fn click(cx: &mut TestAppContext, h: AnyWindowHandle, name: &str) {
+pub(crate) fn click(cx: &mut TestAppContext, h: AnyWindowHandle, name: &str) {
     frame(cx, h);
     let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn; drawn: {:?}", crate::ui::kit::PROBES.with(|p| p.borrow().keys().cloned().collect::<Vec<_>>())));
     let c = point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.);
@@ -781,8 +781,8 @@ fn file_tabs_reorder_by_dragging(cx: &mut TestAppContext) {
     assert_eq!(names(cx), ["c.py", "a.py", "b.py"]);
 }
 
-fn drawn(name: &str) -> bool { crate::ui::kit::PROBES.with(|p| p.borrow().contains_key(name)) }
-fn clear_probes() { crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); }
+pub(crate) fn drawn(name: &str) -> bool { crate::ui::kit::PROBES.with(|p| p.borrow().contains_key(name)) }
+pub(crate) fn clear_probes() { crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); }
 
 #[gpui_kit::test]
 fn without_claude_code_the_chat_says_what_to_do(cx: &mut TestAppContext) {
@@ -1606,7 +1606,7 @@ fn switching_projects_shows_the_other_projects_files(cx: &mut TestAppContext) {
 
 /// Wait for something that comes from the network (real threads), drawing meanwhile. Up to 30 seconds by the clock
 /// (a busy CI machine draws frames slowly: counting frames gave up too early there).
-fn wait_for(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, f: impl Fn(&mut TestAppContext) -> bool) {
+pub(crate) fn wait_for(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, f: impl Fn(&mut TestAppContext) -> bool) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < until { cx.update_window(h, |root, window, cx| { if let Ok(ws) = root.downcast::<gpui_component::Root>() { let v = ws.read(cx).view().clone(); if let Ok(w) = v.downcast::<Workspace>() { w.update(cx, |w, cx| w.pump_remote(window, cx)); } } }).unwrap(); frame(cx, h); if f(cx) { return } std::thread::sleep(std::time::Duration::from_millis(30)); }
     panic!("never happened: {what}");
@@ -2712,8 +2712,8 @@ fn language_servers_of_a_remote_project_are_the_other_macs(cx: &mut TestAppConte
 
 // ---------------------------------------------------------------- Databases
 
-fn db_state(dbs: serde_json::Value) -> serde_json::Value { let mut st = state(json!([]), json!({})); st["projects"][0]["dbs"] = dbs; st }
-fn db_conn(id: &str, env: &str) -> serde_json::Value { json!({"id": id, "name": format!("shop {env}"), "engine": "mariadb", "host": "127.0.0.1", "port": 1, "user": "root", "database": "shop", "env": env}) }
+pub(crate) fn db_state(dbs: serde_json::Value) -> serde_json::Value { let mut st = state(json!([]), json!({})); st["projects"][0]["dbs"] = dbs; st }
+pub(crate) fn db_conn(id: &str, env: &str) -> serde_json::Value { json!({"id": id, "name": format!("shop {env}"), "engine": "mariadb", "host": "127.0.0.1", "port": 1, "user": "root", "database": "shop", "env": env}) }
 
 #[gpui_kit::test]
 fn a_database_connection_is_added_by_hand(cx: &mut TestAppContext) {
@@ -3095,7 +3095,7 @@ fn a_remote_projects_docker_is_the_other_macs(cx: &mut TestAppContext) {
 
 // ---------------------------------------------------------------- the file tree: managing files
 
-fn files_state(name: &str) -> (serde_json::Value, String) {
+pub(crate) fn files_state(name: &str) -> (serde_json::Value, String) {
     let root = std::env::temp_dir().join(format!("tern-files-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("src")).unwrap(); std::fs::write(root.join("src/app.ts"), "export const app = 1\n").unwrap(); std::fs::write(root.join("notes.txt"), "n").unwrap();
     let r = root.to_string_lossy().to_string();
@@ -9241,16 +9241,18 @@ fn rows_and_tabs_dragged_out_of_the_window_become_a_finder_drag(cx: &mut TestApp
     drag_out(cx, h, &format!("t:more:{src}"), -60.);
     assert_eq!(started_with(&src), Some(crate::ui::dragout::Out::Files(vec![src.clone(), moved.clone()])));
     crate::ui::dragout::ended(false);
-    // a file tab
+    // (0.12.0, the owner's decision) a file tab dragged out of its bar is a tab like every other: it becomes a window of
+    // its own (uitests_wins.rs); it is no longer a Finder drag. The tree's rows above still are.
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&app, window, cx))).unwrap();
     frame(cx, h);
     drag_out(cx, h, &format!("tab:{app}"), 20.);
-    assert_eq!(started_with(&app), Some(crate::ui::dragout::Out::Files(vec![app.clone()])), "a tab drags its file out");
-    // Finder moved it (⌘): its tab closes and the tree lets it go
+    assert_eq!(started_with(&app), None, "a tab is not a Finder drag");
+    assert_eq!(cx.read(|cx| ws.read(cx).wins.holder("file", &app).is_some()), true, "the tab is a window of its own");
+    // Finder moved a file (⌘): the tree lets it go, and its tab (in its window) closes
     std::fs::create_dir_all(format!("{root}-finder")).unwrap(); std::fs::rename(&app, format!("{root}-finder/app.ts")).unwrap();
     crate::ui::dragout::ended(true);
-    wait_for(cx, h, "the tab of the moved file closed", |cx| cx.read(|cx| !ws.read(cx).project().unwrap().tabs.iter().any(|t| t.path == app)));
     let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(format!("{root}-finder"));
+    crate::ui::wins::FAKE_AT.with(|f| f.borrow_mut().clear());
 }
 
 /// Bug (0.9.1): "Download to this Mac" put files in ~/Downloads without saying so or letting you choose. Now: the
@@ -10167,6 +10169,8 @@ fn databases_are_imported_and_follow_a_moved_folder(cx: &mut TestAppContext) {
     let st = db_state(json!([]));
     let root = st["projects"][0]["root"].as_str().unwrap().to_string();
     std::fs::write(std::path::Path::new(&root).join(".env"), "DATABASE_URL=mysql://shop:pw@127.0.0.1:3310/shop\n").unwrap();
+    // (every UI test of a process shares the project folder: what another test read of it is not this one's)
+    crate::core::db::found::forget(&root);
     let (h, ws) = open(cx, st);
     frame(cx, h);
     cx.update(|cx| ws.update(cx, |w, cx| w.open_db(cx)));

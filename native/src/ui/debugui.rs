@@ -393,7 +393,7 @@ impl Workspace {
         }).detach();
     }
     /// The project's configurations for the open file (read where the project is).
-    fn debug_load_configs(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn debug_load_configs(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.project() else { return };
         let (root, file) = (p.root.clone(), p.active.clone().filter(|a| ad::lang_of_file(a).is_some()));
         let task = cx.background_executor().spawn({ let (r, f) = (root.clone(), file.clone()); async move { dap::call_any(&r, "configs", json!({"file": f})) } });
@@ -565,7 +565,7 @@ impl Workspace {
         }
         if let Some(e) = &self.dbg.edit {
             let field = |label: &str, i: &Entity<InputState>| div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.)).text_color(t.mu).child(label.to_string())).child(Input::new(i).small());
-            out.push(popup_at(e.at, div().id("dbg-bpedit").occlude().w(px(380.)).p(px(12.)).flex().flex_col().gap(px(10.)).rounded(px(12.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+            out.push(popup_at(e.at, div().id("dbg-bpedit").occlude().w(px(380.)).max_w(gpui_kit::relative(0.94)).p(px(12.)).flex().flex_col().gap(px(10.)).rounded(px(12.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(div().relative().child(probe("dbg-bpedit")).font_weight(FontWeight::SEMIBOLD).child(format!("Breakpoint · {}:{}", short(&e.path), e.line)))
                 .child(field("Condition", &e.cond)).child(field("Hit count", &e.hit)).child(field("Log message (a logpoint: logs, never stops)", &e.log))
@@ -580,7 +580,7 @@ impl Workspace {
     pub fn debug_close_popups(&mut self) -> bool { self.dbg.menu.take().is_some() | self.dbg.picker.then(|| { self.dbg.picker = false; }).is_some() }
 
     // ------------------------------------------------------------------------------------------------ the rail, status bar
-    pub fn debug_rail_btn(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub fn debug_rail_btn(&self, t: &Theme, cx: &mut Context<Self>) -> gpui_kit::Stateful<gpui_kit::Div> {
         let st = self.dbg_state();
         let on = self.dbg.shown;
         let dot = st.and_then(|s| s.sess.as_ref().filter(|_| s.active()).map(|x| if x.status == "stopped" { t.amber } else { t.green }));
@@ -589,7 +589,6 @@ impl Workspace {
             .when_some(dot, |d, c| d.child(div().absolute().top(px(5.)).right(px(5.)).size(px(8.)).rounded(px(4.)).bg(c)))
             .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Debug").build(window, cx))
             .on_click(cx.listener(|w, _, _, cx| { w.dbg.shown = !w.dbg.shown; if w.dbg.shown { w.debug_load_configs(cx); } cx.notify(); }))
-            .into_any_element()
     }
     pub fn debug_chip(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let st = self.dbg_state()?; let s = st.sess.as_ref().filter(|_| st.active())?;
@@ -676,7 +675,7 @@ impl Workspace {
     fn debug_picker(&self, t: &Theme, root: &str, cx: &mut Context<Self>) -> AnyElement {
         let (list, err) = self.dbg.configs.get(root).map(|c| (c.1.clone(), c.2.clone())).unwrap_or_default();
         let cur = self.debug_config_name();
-        div().id("dbg-picker").absolute().occlude().top(px(40.)).left(px(10.)).w(px(380.)).max_h(px(260.)).overflow_y_scroll().p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+        div().id("dbg-picker").absolute().occlude().top(px(40.)).left(px(10.)).w(px(380.)).max_w(gpui_kit::relative(0.94)).max_h(px(260.)).overflow_y_scroll().p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(list.is_empty(), |d| d.child(div().px(px(10.)).py(px(8.)).text_size(px(13.)).text_color(t.mu).child("No configurations: open the file to debug, or Add Configuration…")))
             .children(list.into_iter().enumerate().map(|(i, c)| { let on = cur.as_deref() == Some(c.name.as_str()); let n = c.name.clone(); let pid = format!("dbg-cfg-{i}");

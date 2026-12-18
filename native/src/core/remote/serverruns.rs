@@ -172,7 +172,8 @@ pub fn task_with_path(inner: &Arc<Inner>, root: &str, title: &str, text: &str, b
     if text.trim().is_empty() { return Err("Say what Claude should do".into()) }
     if !std::path::Path::new(root).is_dir() { return Err(format!("No project folder {root} on this machine")) }
     // its own worktree needs a git repository: a folder without one works in place
-    let worktree = worktree && std::path::Path::new(root).join(".git").exists();
+    // (0.12.0) also a project folder that holds its repository (the worktree is branched from it)
+    let worktree = worktree && crate::core::files::agents::repo_top(root).is_ok();
     let title: String = if title.trim().is_empty() { text.split_whitespace().take(6).collect::<Vec<_>>().join(" ") } else { title.trim().to_string() }.chars().take(60).collect();
     let r = RunRec { id: format!("r2-{}", crate::core::store::uid()), root: root.into(), title, text: text.into(), by: by.into(), stage: "take".into(), status: "queued".into(), created: team_now(), worktree, model: model.into(), note: "Waiting its turn".into(), automation: automation.into(), card, extra, ..Default::default() };
     let mut r = r;

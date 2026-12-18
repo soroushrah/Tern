@@ -63,6 +63,20 @@ impl Workspace {
     pub fn run_keymap_action(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         // the key types its character here, or a web page shows and the key is the browser's (ui/keys.rs)
         if self.keys_intercepted(id, window, cx) { return }
+        // (0.12.0) windows: Move Tab to New Window, Move to Main Window, Merge All Windows, Reset Layout (ui/wins.rs)
+        if self.wins_command(id, window, cx) { return }
+        // (0.12.0) in a window of its own: ⌘W closes its tab; ⌘F in a chat window finds in that chat
+        if let Some(pc) = self.wins.cur_piece().cloned() {
+            if id == "CloseContent" {
+                // a Web or Databases panel: its page or tab, as ⌘W does in the main window; any other tab: itself
+                if pc.kind == "view" && pc.id == "web" { if let Some(t) = self.web_shown() { self.web_close(&t, cx); return } }
+                if pc.kind == "view" && pc.id == "database" { if let Some(t) = self.db_shown() { self.db_close_tab(&t, true, cx); return } }
+                self.ctx_leave(false); self.piece_close(&pc, cx); cx.notify(); return
+            }
+            if id == "Find" && pc.kind == "session" { self.open_find(&pc.id, window, cx); return }
+            // ⌘⇧] / ⌘⇧[ switch the window's own tabs (as in a Chrome window)
+            if id == "NextTab" || id == "PreviousTab" { let wid = self.wins.cur_id(); self.ctx_leave(false); if let Some(w) = self.wins.get_mut(wid) { let n = w.pieces.len(); if n > 1 { w.active = if id == "NextTab" { (w.active + 1) % n } else { (w.active + n - 1) % n }; } } self.wins_changed(cx); cx.notify(); return }
+        }
         // ⌘F in the web view finds in the page
         if id == "Find" && self.center == Center::Web && self.web_shown().is_some() { self.web_open_find(window, cx); return }
         // ⌘F in the Claude chat (or with no file open) searches the conversation
@@ -129,7 +143,7 @@ impl Workspace {
             "Tern.Keymap" => self.open_keymap_settings(window, cx),
             "Tern.ToggleTheme" => { self.saved.settings.theme = if self.light() { "dark".into() } else { "light".into() }; self.retheme = true; self.persist(); }
             // (0.11.1) the whole window bigger or smaller (Settings → Interface size), as View → Zoom in browsers
-            "Tern.Minimize" => window.minimize_window(),
+            "Tern.Minimize" => self.wins_minimize(window),
             "Tern.ZoomIn" | "Tern.ZoomOut" | "Tern.ZoomReset" => {
                 const STEPS: [f32; 8] = [0.8, 0.9, 0.95, 1.0, 1.1, 1.25, 1.4, 1.6];
                 let z = self.saved.settings.ui_zoom;
