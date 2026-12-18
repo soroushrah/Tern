@@ -415,7 +415,7 @@ impl Workspace {
         let cli = self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli"));
         match name {
             "resume" => { clear(self, window, cx); self.open_choice("resume", sid, window, cx); }
-            "model" if !rest.is_empty() => { clear(self, window, cx); self.set_model(sid, rest, cx); self.flash(&format!("Model: {rest}"), cx); }
+            "model" if !rest.is_empty() => { clear(self, window, cx); self.set_model(sid, rest, cx); }
             "model" => { clear(self, window, cx); self.open_choice("model", sid, window, cx); }
             "effort" => { clear(self, window, cx); if ["low", "medium", "high", "xhigh", "max"].contains(&rest) { self.set_effort(sid, rest, cx); } else { self.open_choice("effort", sid, window, cx); } }
             "vim" => { clear(self, window, cx); self.saved.settings.vim_input = !self.saved.settings.vim_input; let on = self.saved.settings.vim_input; self.flash(if on { "Vim keys on — Esc for normal mode" } else { "Vim keys off" }, cx); }

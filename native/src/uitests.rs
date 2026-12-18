@@ -531,9 +531,10 @@ fn a_model_click_is_kept_confirmed_and_never_lost(cx: &mut TestAppContext) {
     assert!(toast(cx).contains("from the next start"), "{}", toast(cx));
     assert_eq!(cx.read(|cx| ws.read(cx).start_opts("s").unwrap().model), Some("opus".into()));
     // a new start that comes back on another model: switched once, said in the chat
-    cx.update(|cx| ws.update(cx, |w, _| { w.chat.model_fixed.remove("s"); w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Done; }));
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.model_fixed.remove("s"); w.chat.test_answers.insert("set_model".into(), json!({})); w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Done; }));
     let init = crate::core::claude::Ev::Init { session_id: "cid".into(), model: Some("claude-sonnet-5-5".into()), info: Default::default() };
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.apply_ev("s", init.clone(), window, cx))).unwrap();
+    cx.run_until_parked();
     assert_eq!(sent(cx, "opus"), 2, "told to switch to its model");
     assert!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::Notice { text } if text.contains("switched to opus")))));
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.apply_ev("s", init.clone(), window, cx))).unwrap();
@@ -10566,7 +10567,7 @@ fn recent_projects_open_from_the_welcome_switch_project_and_the_menu(cx: &mut Te
     st["recentProjects"] = json!([{"root": s(&shop), "name": "shop", "at": 3}, {"root": s(&api), "name": "api", "at": 2}, {"root": s(&gone), "name": "gone", "at": 1}]);
     // (0.13.0: these opens are about recent projects; where they open (This Window / New Window) is tested in
     // uitests_wins; 0.14.1: This Window takes the place of the project shown, which goes to Recent)
-    st["settings"]["openIn"] = json!("this");
+    st["settings"]["openIn"] = json!("replace");
     let (h, ws) = open(cx, st);
     frame(cx, h);
     // the open project is known to Recent; File → Open Recent lists them by name, then Clear Menu
@@ -10621,7 +10622,7 @@ fn a_machine_stays_connected_with_no_project_and_the_globe_lists_it(cx: &mut Tes
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = crate::core::remote::testkit::home("ui-machines", "/usr/bin/false");
     let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
-    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({})); st["settings"]["openIn"] = json!("this");
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({})); st["settings"]["openIn"] = json!("replace");
     let (h, ws) = open(cx, st);
     frame(cx, h);
     let _ = crate::core::remote::take_ui();

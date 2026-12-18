@@ -84,13 +84,14 @@ impl Workspace {
         // the window in use already shows a project: This Window (a project tab here) or New Window, as PhpStorm asks
         let here = self.full_of(self.wins.in_use);
         let has = if here == crate::ui::wins::MAIN { self.saved.projects.iter().any(|p| self.wins.holder("project", &p.id).is_none()) } else { self.wins.get(here).is_some_and(|w| !w.pieces.is_empty()) };
-        match (has, OpenIn::from_setting(&self.saved.settings.open_in)) {
-            (true, Some(how)) => self.open_project_in(&root, how, cx),
-            (true, None) if ask => { self.wins.where_ask = Some((root, false)); cx.notify(); }
-            // not asked (Claude's tools, the `tern` command): a project tab of the window in use, nothing closes
-            (true, None) => self.open_project_in(&root, OpenIn::NewTab, cx),
+        match (has, ask, OpenIn::from_setting(&self.saved.settings.open_in)) {
+            // not asked (Claude's tools, the `tern` command, a folder dropped on Tern): a project tab of the window in
+            // use; nothing of yours closes, whatever "Open projects in" says
+            (true, false, _) => self.open_project_in(&root, OpenIn::NewTab, cx),
+            (true, true, Some(how)) => self.open_project_in(&root, how, cx),
+            (true, true, None) => { self.wins.where_ask = Some((root, false)); cx.notify(); }
             // a window that shows no project: there
-            (false, _) => self.open_project_in(&root, OpenIn::ThisWindow, cx),
+            (false, _, _) => self.open_project_in(&root, OpenIn::ThisWindow, cx),
         }
     }
     /// (0.13.0, 0.14.1) Open a folder as a project, the one way a project is added to a window (as JetBrains' Open
@@ -331,7 +332,8 @@ impl Workspace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenIn { ThisWindow, NewWindow, NewTab }
 impl OpenIn {
-    /// Settings → General → "Open projects in": Ask (None) / This window / New window.
-    pub fn from_setting(s: &str) -> Option<OpenIn> { match s { "this" => Some(OpenIn::ThisWindow), "new" => Some(OpenIn::NewWindow), _ => None } }
-    pub fn setting(self) -> &'static str { match self { OpenIn::ThisWindow => "this", OpenIn::NewWindow => "new", OpenIn::NewTab => "" } }
+    /// Settings → General → "Open projects in": Ask (None) / This window / New window. ("this", remembered before
+    /// 0.14.1, meant "a project tab here": it asks again rather than closing projects it never closed.)
+    pub fn from_setting(s: &str) -> Option<OpenIn> { match s { "replace" => Some(OpenIn::ThisWindow), "new" => Some(OpenIn::NewWindow), _ => None } }
+    pub fn setting(self) -> &'static str { match self { OpenIn::ThisWindow => "replace", OpenIn::NewWindow => "new", OpenIn::NewTab => "" } }
 }

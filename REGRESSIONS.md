@@ -614,8 +614,8 @@ When a new bug is reported and fixed, add it here in the same change.
 160. **Tearing a tab off never fights reordering** (the owner's key test, Chrome's rules): inside its tab bar, and
     wobbling within a margin around it, a drag only reorders; out of the bar the tab becomes a window at once and
     that window follows the pointer; over any Tern tab bar that can hold it (its own, the main window's, another
-    window's) it joins at the place shown and the window made during the drag goes; let go away from every bar it
-    stays a window; with Settings → General → "Drag tabs out to new windows" off nothing tears off. For every kind of
+    window's) a line shows the place, and let go there it joins it and the window made during the drag goes (0.14.1: a
+    carried window joins only when let go, never live); let go away from every bar it stays a window; with Settings → General → "Drag tabs out to new windows" off nothing tears off. For every kind of
     tab (file, session, database, web, terminal) and panel (Docker, Agents / Inbox, Review, Debug, Databases, Web),
     in the main window and in a window of its own. Tests: `file_tabs_follow_the_drag_rules`,
     `session_tabs_follow_the_drag_rules`, `database_tabs_follow_the_drag_rules`, `web_tabs_follow_the_drag_rules`,
@@ -690,20 +690,23 @@ When a new bug is reported and fixed, add it here in the same change.
     start at 0,0; it was mixed with macOS' desktop positions. Now windows and displays are read from AppKit (NSWindow
     frame, NSScreen, the pointer's own location) and GPUI's per-display bounds are used only when a window opens, with
     its display. The dragged window keeps the tab under the pointer where it was taken (fixed for the drag), stops below
-    a menu bar, and a window made during a drag is kept unseen and used again instead of opened and closed at each
-    crossing. Tests (faked displays right, left and above, each with drag-to-reorder):
-    `tabs_tear_off_and_join_on_a_display_right_of_the_main_one`, `…_left_of_the_main_one`, `…_above_the_main_one`,
-    `windows_open_on_the_display_of_their_point`; live: two displays, one left of or above the main one.
+    a menu bar, and a window made during a drag is never opened and closed at each crossing (0.14.1: once made it stays
+    until let go; the desktop is asked in `ui/desk.rs` only, see #223). Tests (faked displays right, left and above, each
+    with drag-to-reorder): `tabs_tear_off_and_join_on_a_display_right_of_the_main_one`, `…_left_of_the_main_one`,
+    `…_above_the_main_one`, `windows_open_on_the_display_of_their_point`; live: two displays, one left of or above the
+    main one.
 176. **A tab torn off in full screen stays over it** (owner, 0.12.0: it opened full screen in a new Space). As Chrome
     (FullScreenAuxiliary, above the others while it follows the drag) and Firefox 155 (no full screen on its first
     show): a window opened from a full-screen Tern window (a drag, Move Tab to New Window) is shown only after it is told
-    to stay in that Space; an ordinary window again once no Tern window is full screen. Test:
-    `a_tab_torn_off_in_full_screen_stays_over_it`; live: full screen.
+    to stay in that Space; an ordinary window again once no Tern window is full screen (0.14.1: a project window, File →
+    New Window and a project moved to a new window, gets a full-screen Space of its own instead: #219). Test:
+    `full_screen_windows`; live: full screen.
 177. **A project in a window of its own is in one window only** (0.13.0, project windows): a project window holds its
     projects as tabs; the main window (its project tabs, Switch Project, Next / Previous Project) leaves them out; a
     project asked for in another window (opened again, chosen in Switch Project) brings its window to the front, never a
-    second copy; a project opened in a project window joins its tabs. Tests:
-    `a_project_tab_tears_off_into_a_project_window_and_back`, `new_window_and_where_a_project_opens`.
+    second copy; a project opened in a project window goes there (as This Window / New Window say, #219). Tests:
+    `a_project_tab_tears_off_into_a_project_window_and_back`, `new_window_opens_an_empty_project_window`,
+    `opening_a_project_of_the_window_in_use_shows_it`, `this_window_replaces_and_new_window_is_separate`.
 178. **A project tab follows the same drag rules as every tab** (the owner's key test, paired with reordering): inside
     the project tabs a drag only reorders; out of them a project window follows the pointer; over any window's project
     tabs it joins them; a project window's own tabs tear off and come back to its own bars (never the main window's).
@@ -711,13 +714,15 @@ When a new bug is reported and fixed, add it here in the same change.
 179. **A project window is a whole window with its own context** (0.13.0): what shows the active project in the main
     window (the editor's tabs, the terminal, Claude, panels) shows the project window's own project there; anything
     that looks at "the window drawing now" must count a project window as a whole window (`Wins::is_full`), never as a
-    window holding one tab (its editor tabs were hidden as a tab window's). Tests: as #177; `project_windows_are_remembered_and_restored` Each whole window keeps its own file tree scroll and revealed file, its Review (what
+    window holding one tab (its editor tabs were hidden as a tab window's); 0.14.1: it asks the window's kind
+    (`WinKind`, `Wins::is_whole`). Tests: as #177; `project_windows_are_remembered_and_restored` Each whole window keeps its own file tree scroll and revealed file, its Review (what
     it compares and the view made of it), the focus asked for later, and every shown project folder is watched (review
     0.13.0: they were shared and flipped at every frame between two windows, and only one project's folder was
     watched); a question card (This Window / New Window) hides a web page under it, as every card does (#8).
 180. **Opening a folder asks where only when a person opens it** (This Window / New Window, PhpStorm's question, with
     "Remember my choice" and Settings → General → "Open projects in"): never for Claude's tools, `tern .`, Finder or an
-    empty window, so nothing waits on a question nobody sees. Test: `new_window_and_where_a_project_opens`.
+    empty window, so nothing waits on a question nobody sees (0.14.1: those open a new project tab and close nothing,
+    whatever "Open projects in" remembers). Test: `this_window_replaces_and_new_window_is_separate`.
 
 ## Machines and recent projects (0.13.0)
 
@@ -872,7 +877,8 @@ When a new bug is reported and fixed, add it here in the same change.
 219. **This Window replaces, New Window is separate** (the owner, 0.14.0: This Window added a tab; New Window's window
     looked "added as a tab, attached"). Opening a project in a window that shows one asks This Window / New Window, as
     JetBrains: This Window closes the shown project as closing it does (files saved; refused, and said, when a file
-    needs the user) and opens the new one in its place; New Window is a separate project window, cascaded at the size
+    needs the user, Claude is working there, a console has changes not committed or a task runs) and opens the new
+    one in its place; New Window is a separate project window, cascaded at the size
     of the window in use, never glued over a full-screen window (it gets its own full-screen Space), and it goes with no
     other window on ⌘M or the Dock. A project Claude or the `tern` command opens is a new tab: nothing closes. One rule
     for all (`OpenIn`, `Opening::placement`, `goes_with`). Test: `this_window_replaces_and_new_window_is_separate`.
@@ -895,6 +901,8 @@ When a new bug is reported and fixed, add it here in the same change.
     only the dragged window moves, the line in the front window under the pointer).
 223. **Every place is the desktop's** (0.14.1): window frames, displays, the pointer and window moves are asked in
     `ui/desk.rs` only (a fake desktop in tests). Test: `places_are_asked_of_the_desktop_only`.
-224. **Closing a project closes its files as their tabs would** (found in 0.14.1: a project tab's ✕ and "Close project"
-    left an unsaved file unsaved). One `project_close` for the ✕, the menu, a project window's red button and This
-    Window. Test: `closing_a_project_saves_its_files`.
+224. **Closing a project closes its files as their tabs would, and never drops work going on** (found in 0.14.1: a
+    project tab's ✕ and "Close project" left an unsaved file unsaved, and closed a working Claude session, a console
+    with changes not committed or a running task without a word). One `project_close` for the ✕, the menu, a project
+    window's red button and This Window; work going on keeps the project open and the toast says why. Tests:
+    `closing_a_project_saves_its_files_and_never_drops_work`, `this_window_replaces_and_new_window_is_separate`.

@@ -259,6 +259,8 @@ impl Wins {
     pub fn geo_on_desk(&self, win: u64, key: &str) -> Option<DRect> { let o = self.frame(win)?.origin(); self.geo.borrow().get(&(win, key.to_string())).map(|b| DRect::of_local(o, *b)) }
 }
 
+/// The rail's panels, top to bottom.
+pub const RAIL: [&str; 6] = ["review", "agents", "docker", "web", "database", "debug"];
 /// The view name of a center view.
 pub fn view_of(c: Center) -> &'static str { match c { Center::Database => "database", Center::Web => "web", Center::Docker => "docker", Center::Agents => "agents", Center::Review => "review", Center::Editor => "" } }
 pub fn center_of(v: &str) -> Option<Center> { match v { "database" => Some(Center::Database), "web" => Some(Center::Web), "docker" => Some(Center::Docker), "agents" => Some(Center::Agents), "review" => Some(Center::Review), _ => None } }
@@ -603,7 +605,8 @@ impl Workspace {
     }
     /// Move a tab or panel into a new window of its own, with its top left at `at` on the desktop (None: beside the
     /// window in use). The main window shows the next tab of that kind. Returns the new window's id.
-    pub fn move_to_new_window(&mut self, piece: Piece, at: Option<DPt>, cx: &mut Context<Self>) -> u64 { self.move_to_new_window_as(piece, at, Opening::MoveTab, cx) }
+    /// (a project's own window is a window of its own, as File → New Window: from full screen, full screen in its own Space)
+    pub fn move_to_new_window(&mut self, piece: Piece, at: Option<DPt>, cx: &mut Context<Self>) -> u64 { let o = if piece.kind == "project" { Opening::NewWindow } else { Opening::MoveTab }; self.move_to_new_window_as(piece, at, o, cx) }
     pub fn move_to_new_window_as(&mut self, piece: Piece, at: Option<DPt>, opening: Opening, cx: &mut Context<Self>) -> u64 {
         self.ctx_leave(false);
         let from = self.wins.holder(&piece.kind, &piece.id);
@@ -616,7 +619,7 @@ impl Workspace {
         // (window sizes and places are the screen's points, not Tern's zoomed sizes)
         let rp = gpui_kit::px;
         // (0.14.1: a project window has the size of the window it comes from: a window of its own, as File → New Window)
-        let whole = self.wins.frame(self.wins.in_use).map(|f| gpui_kit::size(rp(f.w), rp(f.h))).unwrap_or(gpui_kit::size(rp(1280.), rp(820.)));
+        let whole = self.wins.frame(self.wins.in_use).filter(|_| !self.win_full(self.wins.in_use)).map(|f| gpui_kit::size(rp(f.w), rp(f.h))).unwrap_or(gpui_kit::size(rp(1280.), rp(820.)));
         let size = match (piece.kind.as_str(), piece.id.as_str()) { ("session", _) | ("term", _) => gpui_kit::size(rp(560.), rp(760.)), ("view", "database") | ("view", "web") | ("view", "agents") | ("view", "docker") => gpui_kit::size(rp(1180.), rp(780.)), ("project", _) => whole, _ => gpui_kit::size(rp(980.), rp(720.)) };
         // (from a menu: beside the window in use, on its display; never at a place of the main display)
         let at = at.unwrap_or_else(|| self.beside_in_use());
@@ -735,6 +738,8 @@ impl Workspace {
             "db" => self.db.tabs.iter().filter(|t| t.project == p.id).map(|t| t.id.clone()).filter(|x| out("db", x)).collect(),
             "web" => self.web.tabs.iter().filter(|t| t.project == p.id).map(|t| t.id.clone()).filter(|x| out("web", x)).collect(),
             "term" => self.terms.iter().filter(|t| t.proj == p.id).map(|t| t.id.clone()).filter(|x| out("term", x)).collect(),
+            // (0.14.1) the rail's panels, in its order (a panel dropped there shows its line before its place)
+            "view" => RAIL.iter().map(|v| v.to_string()).filter(|x| out("view", x)).collect(),
             _ => vec![],
         }
     }
@@ -913,10 +918,21 @@ impl Workspace {
         else if p.kind == "view" { if let Some(h) = self.wins.list.iter().find(|w| w.pieces.is_empty()).map(|w| w.id) { self.win_remove(h, cx); } }
         self.wins_changed(cx);
     }
+    /// What keeps a project from closing now (said, never lost): Claude working in one of its sessions, a console of
+    /// it with changes not committed, a task of it still running.
+    pub fn project_busy(&self, id: &str) -> Option<String> {
+        let p = self.saved.projects.iter().find(|q| q.id == id)?;
+        if let Some(s) = p.sessions.iter().find(|s| crate::ui::chat::logic::is_busy(s)) { return Some(format!("Claude is working in “{}”", s.title)) }
+        if self.db.tabs.iter().any(|t| t.project == id && self.db.tx.get(&self.db_tab_key(&t.id)).is_some_and(|x| x.1 > 0)) { return Some("a console has changes not committed".into()) }
+        if let Some(t) = self.terms.iter().find(|t| t.proj == id && t.run == Some(crate::ui::terminal::RunState::Running)) { return Some(format!("“{}” is still running", t.title)) }
+        None
+    }
     /// (0.14.1) The one way to close a project (its tab's ✕, Close project, a project window's red button, This
     /// Window): its files close as their tabs would (saved; one with an open question stays and says why, and so does
-    /// the project), then the project. True: it is closed.
+    /// the project), then the project. Work still going on keeps it open too (Claude working, a console with changes
+    /// not committed, a running task), and says so. True: it is closed.
     pub fn project_close(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        if let Some(why) = self.project_busy(id) { let n = self.saved.projects.iter().find(|q| q.id == id).map(|q| q.name.clone()).unwrap_or_default(); self.flash(&format!("{n} stays open: {why}"), cx); return false }
         let tabs: Vec<String> = self.saved.projects.iter().find(|q| q.id == id).map(|q| q.tabs.iter().map(|t| t.path.clone()).collect()).unwrap_or_default();
         let was = self.saved.active_id.clone();
         self.saved.active_id = Some(id.to_string());
@@ -1230,7 +1246,8 @@ impl Workspace {
                 w.drag_input(Input::Move(p), Some(window), cx);
             });
             listen!(ScrollEvent, false, |_: &mut Workspace, _: &ScrollEvent, _: &mut Window, _: &mut Context<Workspace>| {});
-            // (Esc during a drag: the window's Esc action, `CloseOverlay`, cancels it)
+            // (Esc during a drag is taken by each window's root, `root_behavior`'s capture_key_down: key events follow
+            // the keyboard's focus, and this listener is not on that path)
             { let weak = weak.clone(); window.on_key_event(move |_: &KeyDownEvent, phase, window, cx| { if phase != DispatchPhase::Capture { return } let _ = weak.update(cx, |w, cx| w.act_in(window, cx)); }); }
             { let weak = weak.clone(); window.on_key_event(move |_: &ModifiersChangedEvent, phase, window, cx| { if phase != DispatchPhase::Capture { return } let _ = weak.update(cx, |w, cx| w.act_in(window, cx)); }); }
         }).absolute().size_0().into_any_element()
@@ -1320,13 +1337,13 @@ impl Workspace {
         }
         None
     }
-    /// Where in a bar the piece would go: before the first of its other tabs whose middle is past the pointer (down
-    /// the rail, along any other bar).
+    /// Where in a bar the piece would go: before the first of its other tabs whose middle is right of the pointer.
     fn index_in_bar(&self, win: u64, bar: &str, p: DPt, piece: &Piece) -> usize {
         let kinds: Vec<(String, String)> = if self.wins.is_whole(win) { self.main_bar_items_of(win, bar).into_iter().filter(|x| *x != piece.id).map(|x| (main_key(bar, &x), x)).collect() }
             else { self.wins.get(win).map(|w| w.pieces.iter().filter(|x| *x != piece).map(|x| (format!("tab:{}:{}", x.kind, x.id), x.id.clone())).collect()).unwrap_or_default() };
-        let down = bar == "view";
-        kinds.iter().take_while(|(k, _)| self.wins.geo_on_desk(win, k).is_some_and(|r| { let c = r.center(); if down { c.y < p.y } else { c.x < p.x } })).count()
+        // the rail's order is fixed: a panel goes to its own place there (moving along it reorders nothing)
+        if bar == "view" { let me = RAIL.iter().position(|v| *v == piece.id).unwrap_or(RAIL.len()); return kinds.iter().filter(|(_, id)| RAIL.iter().position(|v| v == id).is_some_and(|i| i < me)).count() }
+        kinds.iter().take_while(|(k, _)| self.wins.geo_on_desk(win, k).is_some_and(|r| { r.center().x < p.x })).count()
     }
     /// Do what the drag says.
     fn drag_effect(&mut self, e: Effect, window: Option<&mut Window>, cx: &mut Context<Self>) {

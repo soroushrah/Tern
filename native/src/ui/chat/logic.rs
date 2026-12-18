@@ -595,19 +595,32 @@ impl Workspace {
         if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) { self.restart_session(sid, cx); self.flash(&format!("Model: {label} (Claude restarts)"), cx); return }
         self.chat.model_fixed.insert(sid.to_string());
         let rx = self.ctl(sid, "set_model", json!({ "model": new }));
-        cx.spawn(async move |w, cx| { let r = rx.await; let _ = w.update(cx, |w, cx| {
-            match r { Ok(Ok(_)) => w.flash(&format!("Model: {label}"), cx), _ => w.flash(&format!("Model: {label}, from the next start (Claude Code did not confirm)"), cx) }
+        cx.spawn(async move |w, cx| { let ok = confirmed(rx, cx).await; let _ = w.update(cx, |w, cx| {
+            if ok { w.flash(&format!("Model: {label}"), cx) } else { w.flash(&format!("Model: {label}, from the next start (Claude Code did not confirm)"), cx) }
             cx.notify();
         }); }).detach();
     }
     /// (0.14.1) Claude Code said which model runs: when it is not the session's choice (a start that came back on
     /// another model), it is told once to switch, and the chat says so; never left to differ silently.
-    fn model_check(&mut self, sid: &str) {
+    fn model_check(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some(running) = self.sess(sid).and_then(|s| s.convo.model.clone()) else { return };
         let Some(chosen) = self.start_choice(sid).0 else { return };
         if crate::core::models::runs(&chosen, &running) || !self.chat.live.contains(sid) || !self.chat.model_fixed.insert(sid.to_string()) { return }
-        let _ = self.write_line(sid, &control(json!({ "subtype": "set_model", "model": chosen })));
-        if let Some(s) = self.sess_mut(sid) { s.convo.msgs.push(Msg::Notice { text: format!("Claude Code ran {running}: switched to {chosen}, this session's model") }); }
+        // the CLI engine takes a model only at its start: it starts again with it (after this turn when busy)
+        if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) {
+            let busy = self.sess(sid).is_some_and(is_busy);
+            if let Some(s) = self.sess_mut(sid) { s.convo.msgs.push(Msg::Notice { text: format!("Claude Code ran {running}: it starts again with {chosen}, this session's model") }); if busy { s.restart = true; } }
+            if !busy { self.restart_session(sid, cx); }
+            return
+        }
+        // said once Claude Code confirms it (never claimed before)
+        let rx = self.ctl(sid, "set_model", json!({ "model": chosen }));
+        let sid = sid.to_string();
+        cx.spawn(async move |w, cx| { let ok = confirmed(rx, cx).await; let _ = w.update(cx, |w, cx| {
+            let text = if ok { format!("Claude Code ran {running}: switched to {chosen}, this session's model") } else { format!("Claude Code runs {running}; this session's model, {chosen}, applies from its next start") };
+            if let Some(s) = w.sess_mut(&sid) { s.convo.msgs.push(Msg::Notice { text }); }
+            cx.notify();
+        }); }).detach();
     }
     pub fn set_effort(&mut self, sid: &str, effort: &str, cx: &mut Context<Self>) {
         let live = self.chat.live.contains(sid); let busy = self.sess(sid).is_some_and(is_busy);
@@ -1015,7 +1028,7 @@ impl Workspace {
         }
         let reports_model = matches!(ev, Ev::Init { .. } | Ev::Model { .. });
         if let Some(s) = self.sess_mut(id) { session::reduce(&mut s.convo, ev, claude::now_ms()); }
-        if reports_model { self.model_check(id); }
+        if reports_model { self.model_check(id, cx); }
         if let Some(rid) = db_auto { self.answer_card(id, &rid, Some("allow"), Some("auto (database setting)".into()), None, cx); }
         if let Some((failed, stopped)) = after { self.on_turn_end(id, failed, cx); self.team_turn_end_ex(id, failed, stopped, cx); }
     }
@@ -1095,3 +1108,10 @@ impl Workspace {
 
 /// (0.11.0) The last message the person wrote in a conversation (to tell that a transcript is the same conversation).
 fn last_user(msgs: &[Msg]) -> Option<String> { msgs.iter().rev().find_map(|m| if let Msg::User { text, .. } = m { Some(text.trim().to_string()) } else { None }) }
+
+/// (0.14.1) A control request's answer: true when Claude Code confirmed it; false when it refused, is gone, or did not
+/// answer within 8 seconds (the UI never waits silently).
+async fn confirmed(rx: oneshot::Receiver<Result<Value, String>>, cx: &mut gpui_kit::AsyncApp) -> bool {
+    let timer = cx.background_executor().timer(std::time::Duration::from_secs(8));
+    match futures::future::select(Box::pin(rx), Box::pin(timer)).await { futures::future::Either::Left((Ok(Ok(_)), _)) => true, _ => false }
+}

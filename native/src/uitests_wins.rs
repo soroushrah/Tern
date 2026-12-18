@@ -641,8 +641,9 @@ fn this_window_replaces_and_new_window_is_separate(cx: &mut TestAppContext) {
     x.settle();
     click(x.cx, hh, "where-remember"); click(x.cx, hh, "where-new"); x.settle();
     assert_eq!(x.read(|w| w.saved.settings.open_in.clone()), "new");
-    // not asked (Claude's tools): a new project tab of the window in use, nothing closes
-    x.ws(|w, _| w.saved.settings.open_in = String::new());
+    // not asked (Claude's tools, the `tern` command): a new project tab of the window in use, nothing closes, even with
+    // "This window" remembered
+    x.ws(|w, _| w.saved.settings.open_in = "replace".into());
     let n = x.read(|w| w.saved.projects.len());
     let r9 = std::env::temp_dir().join(format!("tern-pw-where-{}-x9", std::process::id())); let _ = std::fs::create_dir_all(&r9); let r9 = r9.to_string_lossy().to_string();
     let r9b = r9.clone();
@@ -663,7 +664,7 @@ fn this_window_replaces_and_new_window_is_separate(cx: &mut TestAppContext) {
 /// (0.14.1) Closing a project (its tab's ✕, Close project) closes its files as their tabs would: an unsaved file is
 /// saved first (the ✕ dropped the project and left the file unsaved).
 #[gpui_kit::test]
-fn closing_a_project_saves_its_files(cx: &mut TestAppContext) {
+fn closing_a_project_saves_its_files_and_never_drops_work(cx: &mut TestAppContext) {
     let (st, roots) = three_projects("close");
     let (h, ws) = open(cx, st);
     let f = format!("{}/f0.txt", roots[0]);
@@ -673,6 +674,12 @@ fn closing_a_project_saves_its_files(cx: &mut TestAppContext) {
     click(cx, h, "pclose-p1");
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "kept", "saved as closing its tab would");
     assert!(!cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.id == "p1")), "closed");
+    // work going on keeps a project open, and says why: Claude working there
+    cx.update(|cx| ws.update(cx, |w, cx| { w.switch_project("p2"); let p = w.saved.projects.iter_mut().find(|p| p.id == "p2").unwrap(); p.sessions.push(serde_json::from_value(json!({"id": "busy", "title": "Busy one", "mode": "acceptEdits", "msgs": [], "status": "working", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 0})).unwrap()); cx.notify(); }));
+    frame(cx, h);
+    click(cx, h, "pclose-p2");
+    assert!(cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.id == "p2")), "it stays open");
+    assert!(cx.read(|cx| ws.read(cx).toast.clone().map(|t| t.to_string()).unwrap_or_default()).contains("Claude is working in “Busy one”"));
     for r in roots { let _ = std::fs::remove_dir_all(r); }
 }
 

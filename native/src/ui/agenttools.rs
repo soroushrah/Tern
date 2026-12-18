@@ -105,7 +105,7 @@ impl Workspace {
                 let restart = a["model"].is_string() || a["mode"].is_string() || a["effort"].is_string();
                 if let Some(x) = self.sess_mut(&sid) {
                     if let Some(v) = a["title"].as_str().filter(|v| !v.is_empty()) { x.title = v.chars().take(40).collect(); }
-                    if let Some(v) = a["model"].as_str().filter(|v| !v.is_empty()) { x.model_pref = Some(v.into()); }
+                    if let Some(v) = a["model"].as_str() { let v = if v.trim().is_empty() { "default" } else { v.trim() }; if !x.model_pref.as_deref().is_some_and(|p| crate::core::models::same(p, v)) { x.convo.model = None; } x.model_pref = Some(v.into()); }
                     if let Some(v) = a["effort"].as_str().filter(|v| !v.is_empty()) { x.effort = Some(v.into()); }
                     if let Some(v) = a["mode"].as_str().filter(|v| !v.is_empty()) { x.mode = v.into(); }
                     if let Some(v) = a["role"].as_str() { x.role = if v.is_empty() { None } else { Some(v.into()) }; }
