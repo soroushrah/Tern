@@ -8,7 +8,15 @@ pub struct Col { pub name: String, pub ty: String }
 
 /// A result: columns, rows (None = NULL), rows changed, whether more rows exist past the page, time taken.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct Rows { pub cols: Vec<Col>, pub rows: Vec<Vec<Option<String>>>, pub affected: u64, pub more: bool, pub ms: u64, pub last_id: Option<u64> }
+pub struct Rows { pub cols: Vec<Col>, pub rows: Vec<Vec<Option<String>>>, pub affected: u64, pub more: bool, pub ms: u64, pub last_id: Option<u64>,
+    /// (0.14.0) a type without SQL: the column that identifies each record (Redis' key, MongoDB's _id, a vector's id),
+    /// for editing and deleting it
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub key_col: Option<usize>,
+    /// (0.14.0) each row as the whole record, as JSON text (MongoDB's documents, a vector's metadata, a Redis value):
+    /// the JSON view and the record editor
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub docs: Vec<String>,
+    /// (0.14.0) a note under the result (a change held for Commit, a version said by the server)
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub note: String }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct TableInfo { pub name: String, pub kind: String, pub rows: Option<u64>, pub comment: String }
@@ -56,6 +64,11 @@ impl My {
         let r: Vec<Row> = self.conn.exec("SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS, TABLE_COMMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME", (db,)).await.map_err(|e| friendly(&e.to_string()))?;
         Ok(r.iter().map(|r| TableInfo { name: s(r, 0), kind: if s(r, 1).contains("VIEW") { "view".into() } else { "table".into() }, rows: cell(r, 2).and_then(|n| n.parse().ok()), comment: s(r, 3) }).collect())
     }
+    /// (0.14.0) The database's own functions and procedures (for completion).
+    pub async fn routines(&mut self, db: &str) -> Result<Vec<(String, String)>, String> {
+        let r: Vec<Row> = self.conn.exec("SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? ORDER BY 1 LIMIT 5000", (db,)).await.map_err(|e| friendly(&e.to_string()))?;
+        Ok(r.iter().map(|r| (s(r, 0), s(r, 1))).collect())
+    }
     pub async fn describe(&mut self, db: &str, table: &str) -> Result<Describe, String> {
         let cols: Vec<Row> = self.conn.exec("SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA, COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION", (db, table)).await.map_err(|e| e.to_string())?;
         let idx: Vec<Row> = self.conn.exec("SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME, SEQ_IN_INDEX", (db, table)).await.map_err(|e| e.to_string())?;
@@ -93,12 +106,17 @@ impl My {
         }
         let affected = res.affected_rows(); let last_id = res.last_insert_id();
         drop(res);
-        Ok(Rows { cols, rows, affected, more, ms: t0.elapsed().as_millis() as u64, last_id })
+        Ok(Rows { cols, rows, affected, more, ms: t0.elapsed().as_millis() as u64, last_id , ..Default::default() })
     }
     /// Claude's reads: the database itself refuses any change (a read-only transaction), one statement, rows capped.
     pub async fn read(&mut self, sql: &str, limit: usize, timeout_s: u32) -> Result<Rows, String> {
         super::safety::read_only_ok(sql)?;
-        self.conn.query_drop("START TRANSACTION READ ONLY").await.map_err(|e| e.to_string())?;
+        // (0.14.0) TiDB has READ ONLY as a no-op it refuses (error 1235): a plain transaction rolled back after, the
+        // statement already checked to be one read
+        if let Err(e) = self.conn.query_drop("START TRANSACTION READ ONLY").await {
+            let m = e.to_string();
+            if m.contains("1235") || m.to_lowercase().contains("noop") { self.conn.query_drop("START TRANSACTION").await.map_err(|e| e.to_string())?; } else { return Err(m) }
+        }
         let r = self.run(sql, limit, timeout_s).await;
         let _ = self.conn.query_drop("ROLLBACK").await;
         r
@@ -125,8 +143,11 @@ impl My {
     }
     pub async fn exec(&mut self, sql: &str) -> Result<(), String> { self.conn.query_drop(sql).await.map_err(|e| friendly(&e.to_string())) }
     pub async fn explain(&mut self, sql: &str) -> Result<String, String> {
-        let r: Option<String> = self.conn.query_first::<Row, _>(format!("EXPLAIN FORMAT=JSON {sql}")).await.map_err(|e| friendly(&e.to_string()))?.and_then(|r| cell(&r, 0));
-        Ok(r.unwrap_or_default())
+        match self.conn.query_first::<Row, _>(format!("EXPLAIN FORMAT=JSON {sql}")).await {
+            Ok(r) => Ok(r.and_then(|r| cell(&r, 0)).unwrap_or_default()),
+            // (0.14.0) TiDB and others without a JSON plan: the plan's rows as text
+            Err(_) => { let rows: Vec<Row> = self.conn.query(format!("EXPLAIN {sql}")).await.map_err(|e| friendly(&e.to_string()))?; Ok(rows.iter().map(|r| (0..r.len()).filter_map(|i| cell(r, i)).collect::<Vec<_>>().join("  ")).collect::<Vec<_>>().join("\n")) }
+        }
     }
 }
 /// Stop this connection's running query (from another connection: KILL QUERY).
@@ -162,26 +183,76 @@ pub fn friendly(e: &str) -> String {
 }
 
 /// An open database session of any kind; each does the same things in its own words.
-pub enum Db { My(My), Pg(super::pg::Pg), Ora(super::ora::Ora) }
+pub enum Db { My(My), Pg(super::pg::Pg), Ora(super::ora::Ora),
+    /// (0.14.0)
+    Ms(super::mssql::Ms), Lite(super::sqlite::Lite), Duck(super::duck::Duck), Kv(super::kv::Kv), Mongo(super::mongo::Mongo), Influx(super::influx::Influx), Vector(super::vector::Vector) }
 /// How a running statement is stopped from outside its session.
 #[derive(Clone)]
-pub enum Canceller { My { conn_id: u32 }, Pg(tokio_postgres::CancelToken), Ora(std::sync::Arc<oracle::Connection>) }
-macro_rules! each { ($s:expr, $d:ident => $e:expr) => { match $s { Db::My($d) => $e, Db::Pg($d) => $e, Db::Ora($d) => $e } } }
+pub enum Canceller { My { conn_id: u32 }, Pg(tokio_postgres::CancelToken), Ora(std::sync::Arc<oracle::Connection>),
+    /// (0.14.0) a driver that stops its own statement (a flag or handle it watches)
+    Own(std::sync::Arc<dyn Fn() + Send + Sync>), None }
+macro_rules! each { ($s:expr, $d:ident => $e:expr) => { match $s { Db::My($d) => $e, Db::Pg($d) => $e, Db::Ora($d) => $e, Db::Ms($d) => $e, Db::Lite($d) => $e, Db::Duck($d) => $e,
+    Db::Kv($d) => $e, Db::Mongo($d) => $e, Db::Influx($d) => $e, Db::Vector($d) => $e } } }
+/// (0.14.0) A record of a type without SQL, as the grid and Claude change it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Change {
+    /// "save" (the fields in `values` set on the record `key`; no key: a new record), "delete", or a kind's own
+    /// ("ttl" for Redis)
+    pub op: String,
+    /// the record's key as the grid shows it (its key column's text)
+    #[serde(default)] pub key: Option<String>,
+    /// field → new value as JSON (null: remove / NULL); a whole document under "" (MongoDB's JSON editor)
+    #[serde(default)] pub values: serde_json::Map<String, serde_json::Value>,
+}
+/// (0.14.0) A similarity search: text (made a vector by the connection's embedding setting or the database itself), a
+/// vector, or a record's id; with a metadata filter (the database's own JSON) and how many.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Search { #[serde(default)] pub text: String, #[serde(default)] pub vector: Option<Vec<f32>>, #[serde(default)] pub id: Option<String>, #[serde(default)] pub filter: String, #[serde(default)] pub limit: usize }
 impl Db {
     pub async fn connect(cfg: &super::config::DbConn, host: &str, port: u16, pass: &str) -> Result<Db, String> {
         use super::config::Engine;
+        super::web::tls_default();
         Ok(match cfg.engine {
+            Engine::Mssql => Db::Ms(super::mssql::Ms::connect(cfg, host, port, pass).await?),
+            Engine::Sqlite => Db::Lite(super::sqlite::Lite::connect(cfg).await?),
+            Engine::Duckdb => Db::Duck(super::duck::Duck::connect(cfg).await?),
+            Engine::Redis | Engine::Valkey => Db::Kv(super::kv::Kv::connect(cfg, host, port, pass).await?),
+            Engine::Mongodb => Db::Mongo(super::mongo::Mongo::connect(cfg, host, port, pass).await?),
+            Engine::Influxdb => Db::Influx(super::influx::Influx::connect(cfg, host, port, pass).await?),
+            Engine::Qdrant | Engine::Chroma | Engine::Weaviate | Engine::Milvus | Engine::Pinecone => Db::Vector(super::vector::Vector::connect(cfg, host, port, pass).await?),
             Engine::Postgres => Db::Pg(super::pg::Pg::connect(host, port, &cfg.user, pass, &cfg.database, cfg.schema.as_deref()).await?),
             Engine::Oracle => Db::Ora(super::ora::Ora::connect(host, port, &cfg.user, pass, &cfg.database, cfg.schema.as_deref(), cfg.auto_commit()).await?),
             _ => Db::My(My::connect(host, port, &cfg.user, pass, if cfg.schema.as_deref().is_some_and(|s| !s.is_empty()) { cfg.schema.as_deref().unwrap() } else { &cfg.database }).await?),
         })
     }
-    pub fn canceller(&self) -> Canceller { match self { Db::My(d) => Canceller::My { conn_id: d.id }, Db::Pg(d) => Canceller::Pg(d.cancel.clone()), Db::Ora(d) => Canceller::Ora(d.conn.clone()) } }
-    /// Schema changes are committed at once (MariaDB, MySQL, Oracle) or wait in the transaction (PostgreSQL).
-    pub fn ddl_commits(&self) -> bool { !matches!(self, Db::Pg(_)) }
+    pub fn canceller(&self) -> Canceller { match self { Db::My(d) => Canceller::My { conn_id: d.id }, Db::Pg(d) => Canceller::Pg(d.cancel.clone()), Db::Ora(d) => Canceller::Ora(d.conn.clone()),
+        Db::Ms(d) => d.canceller(), Db::Lite(d) => d.canceller(), Db::Duck(d) => d.canceller(), Db::Kv(_) | Db::Mongo(_) | Db::Influx(_) | Db::Vector(_) => Canceller::None } }
+    /// Schema changes are committed at once (MariaDB, MySQL, Oracle) or wait in the transaction (PostgreSQL, SQL Server,
+    /// SQLite, DuckDB).
+    pub fn ddl_commits(&self) -> bool { matches!(self, Db::My(_) | Db::Ora(_)) }
+    /// (0.14.0) Changes wait in a transaction of the database itself; else Tern holds them and runs them at Commit.
+    pub fn transactional(&self) -> bool { match self { Db::Pg(d) => !d.quest, d => matches!(d, Db::My(_) | Db::Ora(_) | Db::Ms(_) | Db::Lite(_) | Db::Duck(_)) } }
+    /// (0.14.0) What a statement in this database's language does (read, change, schema change).
+    pub fn classify(&self, text: &str) -> super::safety::Statement {
+        match self { Db::Ms(_) => super::safety::classify_mssql(text), Db::Kv(_) => super::kv::classify(text), Db::Mongo(_) => super::mongo::classify(text), Db::Influx(_) => super::influx::classify(text), Db::Vector(_) => super::vector::classify(text), _ => super::safety::classify(text) }
+    }
+    /// (review 0.14.0) The database a statement runs in on this session (Redis' SELECT n, MongoDB's use): kept with a
+    /// change held for Commit, so it runs there at Commit.
+    pub fn current_db(&self) -> Option<String> { match self { Db::Kv(d) => Some(format!("db{}", d.cur)), Db::Mongo(d) => Some(d.db.clone()), _ => None } }
+    pub fn set_current_db(&mut self, db: &str) { match self { Db::Kv(d) => { if let Ok(i) = super::kv::db_index(db) { d.cur = i; } } Db::Mongo(d) => d.db = db.to_string(), _ => {} } }
+    /// (0.14.0) A record changed in the grid or by Claude (types without SQL).
+    pub async fn change(&mut self, db: &str, table: &str, c: &Change) -> Result<u64, String> {
+        match self { Db::Kv(d) => d.change(db, table, c).await, Db::Mongo(d) => d.change(db, table, c).await, Db::Vector(d) => d.change(db, table, c).await, Db::Influx(d) => d.change(db, table, c).await,
+            _ => Err("This database changes its rows with SQL (a console, or the grid's Submit)".into()) }
+    }
+    /// (0.14.0) A similarity search (vector databases).
+    pub async fn search(&mut self, db: &str, table: &str, q: &Search) -> Result<Rows, String> {
+        match self { Db::Vector(d) => d.search(db, table, q).await, _ => Err("Similarity search is for vector databases".into()) }
+    }
     pub async fn databases(&mut self) -> Result<Vec<String>, String> { each!(self, d => d.databases().await) }
     pub async fn tables(&mut self, db: &str) -> Result<Vec<TableInfo>, String> { each!(self, d => d.tables(db).await) }
     pub async fn describe(&mut self, db: &str, table: &str) -> Result<Describe, String> { each!(self, d => d.describe(db, table).await) }
+    pub async fn routines(&mut self, db: &str) -> Result<Vec<(String, String)>, String> { each!(self, d => d.routines(db).await) }
     pub async fn run(&mut self, sql: &str, limit: usize, timeout_s: u32) -> Result<Rows, String> { each!(self, d => d.run(sql, limit, timeout_s).await) }
     pub async fn read(&mut self, sql: &str, limit: usize, timeout_s: u32) -> Result<Rows, String> { each!(self, d => d.read(sql, limit, timeout_s).await) }
     pub async fn page(&mut self, db: &str, table: &str, filter: &str, order: Option<(&str, bool)>, offset: u64, limit: usize) -> Result<Rows, String> { each!(self, d => d.page(db, table, filter, order, offset, limit).await) }
@@ -190,9 +261,11 @@ impl Db {
     pub async fn exec(&mut self, sql: &str) -> Result<(), String> { each!(self, d => d.exec(sql).await) }
     pub async fn explain(&mut self, sql: &str) -> Result<String, String> { each!(self, d => d.explain(sql).await) }
     /// Start a transaction for changes that wait for Commit.
-    pub async fn begin(&mut self) -> Result<(), String> { match self { Db::My(d) => d.exec("START TRANSACTION").await, Db::Pg(d) => d.exec("BEGIN").await, Db::Ora(d) => d.begin().await } }
+    pub async fn begin(&mut self) -> Result<(), String> { match self { Db::My(d) => d.exec("START TRANSACTION").await, Db::Pg(d) if d.quest => Err("QuestDB has no transactions".into()), Db::Pg(d) => d.exec("BEGIN").await, Db::Ora(d) => d.begin().await, Db::Ms(d) => d.begin().await, Db::Lite(d) => d.begin().await, Db::Duck(d) => d.begin().await, _ => Ok(()) } }
+    /// (0.14.0) Commit or roll back the database's own transaction.
+    pub async fn end(&mut self, keep: bool) -> Result<(), String> { match self { Db::Ms(d) => d.end(keep).await, Db::Lite(d) => d.end(keep).await, Db::Duck(d) => d.end(keep).await, _ => self.exec(if keep { "COMMIT" } else { "ROLLBACK" }).await } }
 }
 /// Quote a name the way this database does.
-pub fn quote(engine: super::config::Engine, name: &str) -> String { if matches!(engine, super::config::Engine::Mariadb | super::config::Engine::Mysql) { q(name) } else { super::pg::q(name) } }
+pub fn quote(engine: super::config::Engine, name: &str) -> String { match engine { super::config::Engine::Mariadb | super::config::Engine::Mysql => q(name), super::config::Engine::Mssql => format!("[{}]", name.replace(']', "]]")), _ => super::pg::q(name) } }
 /// Text as a literal for this database (MariaDB/MySQL also escape backslashes).
 pub fn literal(engine: super::config::Engine, s: &str) -> String { if matches!(engine, super::config::Engine::Mariadb | super::config::Engine::Mysql) { format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''")) } else { super::pg::lit(s) } }

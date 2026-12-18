@@ -95,6 +95,10 @@ impl Workspace {
             // on after choosing, so it was also typed as a new line (a quick fix then applied to the wrong text, or,
             // now, was refused as made for an older text; a completion got a new line after it). The key is taken
             // here and only the list's Enter action is sent.
+            // (0.14.0) Enter or Tab in a database console's completion list: its choice (DBeaver, DataGrip)
+            if (k.key == "enter" || k.key == "tab") && !(m.platform || m.control || m.alt || m.shift) {
+                if let Some(ws) = weak.upgrade() { if ws.read(cx).db_list_open(window, cx) { cx.stop_propagation(); window.dispatch_action(Box::new(gpui_component::input::Enter { secondary: false, shift: false }), cx); return } }
+            }
             if k.key == "enter" && !(m.platform || m.control || m.alt || m.shift) {
                 let Some(ws) = weak.upgrade() else { return };
                 let open = { let w = ws.read(cx); w.project().and_then(|p| p.active.clone()).and_then(|p| w.editors.docs.get(&p).map(|d| d.state.clone())) }

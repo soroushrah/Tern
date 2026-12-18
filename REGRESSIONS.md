@@ -794,3 +794,66 @@ When a new bug is reported and fixed, add it here in the same change.
     may send changes get it. A token typed onto a server's command line is kept aside as a variable and the connector
     says that others on the machine could see it there while it runs. Tests: `what_runs_may_change_is_send_ask_or_never`,
     `a_pasted_server_is_added_its_token_kept_aside_and_tried`.
+
+## Model choice and SQL completion (0.14.0)
+
+200. **/model ticks the model that runs** (owner, 0.13.0: a session started with "opus" showed "opus" on its chip, but
+    /model ticked "Default (recommended)", also after tapping Opus). The current row came from the built-in list, which
+    has only full ids. Now one helper (`core::models`) compares every model and effort: an alias, a full id, a dated id
+    and a "[1m]" suffix are the same model (matched through Claude Code's `resolvedModel`); with nothing chosen, Default or
+    the model Claude Code reports running; the chip, "Current:", tern_sessions and the team list show what really ran.
+    Choosing Default on a running session is sent too (it was not). Tests: `the_model_list_ticks_the_model_that_runs`,
+    `the_model_list_ticks_what_was_chosen_and_what_runs` (Claude Code's real list in
+    `tests/claude-cli/list_models_values.json`).
+201. **Completion never waits on the window or a busy session**: the console's list comes from what is known at once;
+    a table's columns and the routines are read once, in the background, on a session of their own (never behind a long
+    statement or inside a transaction), and asked again at most every 20 s while missing; they are forgotten on ↻ and
+    after a schema change (console or Claude). Tab and Enter in the list only choose. Tests:
+    `the_sql_console_completes_tables_and_columns`, `core::db::complete`.
+
+## More databases (0.14.0)
+
+202. **A new type is picked, then only its fields show** (DBeaver, DataGrip, TablePlus): Add opens on the searchable,
+    grouped type picker (Enter picks the first match); a server asks host and port, a file its path (no Connect: it
+    opens where it is), an address its URL and key. A wire-compatible database is its own tile with its own port and
+    name, through the driver of its protocol. Test: `the_type_picker_shows_only_each_types_fields`.
+203. **API keys, tokens and the embedding key are secrets like passwords**: Keychain (Linux: the secrets file) as
+    "<id>", "<id>#embed"; never in databases.json, the state file or an error message. Test:
+    `the_type_picker_shows_only_each_types_fields`.
+204. **A database without transactions never changes before Commit when Commit is due** (Redis, MongoDB, InfluxDB,
+    vector databases): on staging, prod and manual-commit connections a change (console, grid, Claude) waits in Tern
+    and runs at Commit, in order; the first failure stops and keeps the rest waiting; Roll back drops them. Test:
+    `changes_without_transactions_wait_in_tern_for_commit`.
+205. **Claude's permissions read each database's own language**: a Redis SET, a MongoDB insertOne, InfluxDB line
+    protocol or a vector upsert is a change (asked; Auto only when set); FLUSHDB, dropIndex, DROP, `drop <collection>`
+    are schema changes; db_query refuses anything that is not a read, whatever the language. Tests:
+    `each_language_splits_and_classifies_its_own_way`, the drivers' classify tests.
+206. **A record is deleted only after the question**, and the grid's edits of a database without SQL change only the
+    edited fields of that record (by its key). Test: `a_vector_collection_finds_similar_records_and_deletes_after_asking`.
+207. **The time range is asked of the database by its own clock** (a table with a time column), the chart never draws
+    more than 400 points (averaged buckets, said), and nothing about the chart runs while drawing but the points of the
+    result already there. Tests: `a_sqlite_file_opens_with_its_chart_and_time_range`, `core::db::chart`.
+208. **A file database opens on the machine that has the file**, from the tree's Open in Databases once per file
+    (the same file: the same connection). Test: `a_sqlite_file_opens_with_its_chart_and_time_range`.
+209. **A connection string works through SSH and a Tern machine** (mongodb://, redis:// in the host field): its first
+    host and port are what the tunnel reaches; directly, the driver gets the whole string. Test:
+    `connection_strings_give_their_first_host`.
+210. **SQL Server text is judged by every statement in it** (review 0.14.0): T-SQL runs `SELECT 1 COMMIT DELETE FROM t`
+    with no `;`, so a "read" committed the user's transaction and deleted; `UPDATE … DROP TABLE x` passed as a data
+    change. Every keyword outside quotes, [names] and comments counts, GO splits, the strongest kind wins. Test:
+    `sql_server_text_is_judged_by_every_statement_in_it`.
+211. **db_show never runs with the console's rights** (review 0.14.0): Claude's query to show runs as the guarded read
+    (read-only, its own session), so a gap in any classifier cannot write.
+212. **A read pragma is one listed pragma only** (review 0.14.0, SQLite): `PRAGMA table_info(t); PRAGMA query_only(0);
+    DELETE FROM t` passed as a read. Test: `a_pragma_read_is_one_listed_pragma_only`.
+213. **A password inside a connection string goes to the Keychain** (review 0.14.0): `mongodb://ann:pw@…` was saved as
+    typed and shown in the connection's name. Test: `a_connection_strings_password_is_taken_out`.
+214. **A held change runs in the database it was written for, and browsing never moves a console's database**
+    (review 0.14.0): a Redis DEL waiting for Commit ran in the db the user browsed meanwhile. Test:
+    `browse_page_run_and_change` (kv).
+215. **A record is changed or deleted by its key, taken when the card opens** (review 0.14.0): a reload under an open
+    card made "Delete it" delete another record.
+216. **Flux that may write in any spelling is a change** (review 0.14.0): `to(…)` unpiped, `w = to`, imports such as
+    http or experimental. Test: `flux_that_writes_in_any_spelling_is_a_change`.
+217. **A result's chart is made once, never per frame; a JSON view draws at most 100 documents; more than 4 series are
+    a dropdown** (review 0.14.0, #158 / #159).

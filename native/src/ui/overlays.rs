@@ -83,6 +83,8 @@ impl Workspace {
             "tab" | "shifttab" if kind == "search" => self.search_tab(key == "tab", window, cx),
             "enter" => match kind.as_str() {
                 "search" => self.search_enter(window, cx),
+                // (0.14.0) the database type picker: the first match
+                "dbconn" if self.db.dlg.as_ref().is_some_and(|d| d.picking) => { let q = self.db.dlg.as_ref().map(|d| d.pick_q.read(cx).value().to_string()).unwrap_or_default(); if let Some(f) = crate::core::db::config::flavors_matching(&q).first() { self.db_pick_type(f.id, window, cx); } }
                 "switcher" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); self.switch_pick(sel, window, cx); }
                 "commit" => self.do_commit(cx),
                 "gotoline" => { let v = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()).unwrap_or_default(); self.overlay = None;

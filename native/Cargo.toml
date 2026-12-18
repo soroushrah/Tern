@@ -65,6 +65,14 @@ rustls-platform-verifier = "0.7"
 # Oracle through Oracle's Instant Client, loaded at run time only when an Oracle connection is used (Tern downloads it)
 oracle = "0.6"
 crypto_box = { version = "0.9", features = ["seal"] }
+# (0.14.0) more databases. SQL Server through TDS (pure Rust, rustls); SQLite compiled in (a file); Redis / Valkey (pure
+# Rust); MongoDB's official driver (rustls; its own DNS resolver for mongodb+srv:// addresses). InfluxDB and the vector
+# databases use their HTTP APIs through reqwest (above): no driver.
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+rusqlite = { version = "0.44", features = ["bundled", "column_decltype"] }
+redis = { version = "1", default-features = false, features = ["tokio-rustls-comp", "acl", "streams"] }
+mongodb = "3"
 # the web panel: macOS's own WebKit (WKWebView) inside Tern's window
 
 [target.'cfg(target_os = "macos")'.dependencies]

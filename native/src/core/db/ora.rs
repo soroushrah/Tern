@@ -113,6 +113,11 @@ impl Ora {
     pub async fn databases(&mut self) -> Result<Vec<String>, String> {
         Ok(self.rows_of("SELECT username FROM all_users WHERE oracle_maintained = 'N' ORDER BY CASE WHEN username = USER THEN 0 ELSE 1 END, username".into()).await?.into_iter().filter_map(|r| r[0].clone()).collect())
     }
+    /// (0.14.0) The schema's functions, procedures and packages (for completion).
+    pub async fn routines(&mut self, owner: &str) -> Result<Vec<(String, String)>, String> {
+        let r = self.rows_of(format!("SELECT object_name, object_type FROM all_objects WHERE owner = {} AND object_type IN ('FUNCTION','PROCEDURE','PACKAGE') ORDER BY 1 FETCH FIRST 5000 ROWS ONLY", lit(owner))).await?;
+        Ok(r.into_iter().map(|x| (x[0].clone().unwrap_or_default(), x[1].clone().unwrap_or_default())).collect())
+    }
     pub async fn tables(&mut self, owner: &str) -> Result<Vec<TableInfo>, String> {
         let o = lit(owner);
         let r = self.rows_of(format!("SELECT t.table_name, 'table', TO_CHAR(t.num_rows), c.comments FROM all_tables t LEFT JOIN all_tab_comments c ON c.owner = t.owner AND c.table_name = t.table_name WHERE t.owner = {o} UNION ALL SELECT v.view_name, 'view', NULL, c.comments FROM all_views v LEFT JOIN all_tab_comments c ON c.owner = v.owner AND c.table_name = v.view_name WHERE v.owner = {o} ORDER BY 1")).await?;
@@ -152,12 +157,12 @@ impl Ora {
                     let cols: Vec<Col> = rs.column_info().iter().map(|i| Col { name: i.name().to_string(), ty: i.oracle_type().to_string().to_lowercase() }).collect();
                     let mut rows = vec![]; let mut more = false;
                     for row in rs { let row = row.map_err(err)?; if rows.len() >= limit { more = true; break } rows.push(row.sql_values().iter().map(val).collect()); }
-                    Ok(Rows { cols, rows, affected: 0, more, ms: t0.elapsed().as_millis() as u64, last_id: None })
+                    Ok(Rows { cols, rows, affected: 0, more, ms: t0.elapsed().as_millis() as u64, last_id: None, ..Default::default() })
                 } else {
                     st.execute(&[]).map_err(err)?;
                     // auto commit: each change is saved at once (unless it waits for Commit)
                     if commit_after { c.commit().map_err(err)?; }
-                    Ok(Rows { cols: vec![], rows: vec![], affected: st.row_count().unwrap_or(0), more: false, ms: t0.elapsed().as_millis() as u64, last_id: None })
+                    Ok(Rows { cols: vec![], rows: vec![], affected: st.row_count().unwrap_or(0), more: false, ms: t0.elapsed().as_millis() as u64, last_id: None, ..Default::default() })
                 }
             })();
             if timeout_s > 0 { let _ = c.set_call_timeout(None); }

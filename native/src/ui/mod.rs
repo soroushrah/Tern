@@ -28,6 +28,8 @@ pub mod update;
 pub mod health;
 pub mod remote;
 pub mod db;
+pub mod dbcomplete;
+pub mod dbkinds;
 pub mod docker;
 pub mod files;
 pub mod terntools;

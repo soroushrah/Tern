@@ -43,7 +43,7 @@ kind = "action"
 desc = "Choose the model"
 args = "<model>"
 data = "control:list_models"
-fields = ["/models/*/value", "/models/*/displayName", "/models/*/description"]
+fields = ["/models/*/value", "/models/*/displayName", "/models/*/description", "/models/*/resolvedModel"]
 
 [[command]]
 name = "mcp"

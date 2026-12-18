@@ -105,6 +105,8 @@ pub struct Live {
     pub sel_pane: Option<String>,
     /// UI tests (no Claude): the lines that would have been written
     pub test_sent: Vec<String>,
+    /// UI tests: Claude Code's recorded answer to a control request, by its subtype (else "no Claude in tests")
+    pub test_answers: std::collections::HashMap<String, Value>,
     /// Why the CLI behind a chat could not be started, shown on its screen.
     pub cli_start_err: HashMap<String, String>,
     /// Where each running Claude process's part of the conversation starts (to find background work it started).
@@ -407,7 +409,7 @@ impl Workspace {
         let id = rid();
         let mut req = json!({ "subtype": subtype }); if let (Some(o), Some(e)) = (req.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
         // UI tests (no Claude): note the request like a written line, and answer that there is no Claude
-        if std::env::var("TERN_NO_ENGINE").is_ok() { self.chat.test_sent.push(json!({ "type": "control_request", "request_id": id, "request": req }).to_string()); let _ = tx.send(Err("no Claude in tests".into())); return rx }
+        if std::env::var("TERN_NO_ENGINE").is_ok() { self.chat.test_sent.push(json!({ "type": "control_request", "request_id": id, "request": req }).to_string()); let _ = tx.send(self.chat.test_answers.get(subtype).cloned().ok_or_else(|| "no Claude in tests".to_string())); return rx }
         match self.engines.write(&target, &json!({ "type": "control_request", "request_id": id, "request": req }).to_string()) {
             Ok(()) => { self.chat.ctl_wait.insert(id, tx); }
             Err(e) => { let _ = tx.send(Err(e)); }
@@ -566,9 +568,11 @@ impl Workspace {
         cx.notify();
     }
     pub fn set_model(&mut self, sid: &str, alias: &str, cx: &mut Context<Self>) {
-        if let Some(s) = self.sess_mut(sid) { s.model_pref = Some(alias.to_string()).filter(|a| !a.is_empty()); }
+        // (0.14.0) what runs is unknown until Claude Code says it again (its next init or reply): until then the choice shows
+        if let Some(s) = self.sess_mut(sid) { let new = Some(alias.to_string()).filter(|a| !a.is_empty()); if new.as_deref().map(str::to_lowercase) != s.model_pref.as_deref().map(str::to_lowercase) || new.is_none() { s.convo.model = None; } s.model_pref = new; }
         if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) { if self.chat.live.contains(sid) { self.restart_session(sid, cx); } return }
-        if self.chat.live.contains(sid) && !alias.is_empty() { let _ = self.write_line(sid, &control(json!({ "subtype": "set_model", "model": alias }))); }
+        // (0.14.0) Default too ("default", Claude Code's own value for it): it was never sent, so a running session kept the model
+        if self.chat.live.contains(sid) { let _ = self.write_line(sid, &control(json!({ "subtype": "set_model", "model": if alias.is_empty() { "default" } else { alias } }))); }
     }
     pub fn set_effort(&mut self, sid: &str, effort: &str, cx: &mut Context<Self>) {
         let live = self.chat.live.contains(sid); let busy = self.sess(sid).is_some_and(is_busy);
@@ -945,7 +949,7 @@ impl Workspace {
             let key = input["connection"].as_str().unwrap_or("");
             let conns: Vec<crate::core::db::config::DbConn> = self.proj_of(id).map(|p| self.db_conns_of(p)).unwrap_or_default();
             let c = conns.iter().find(|c| c.id == key).or_else(|| conns.iter().find(|c| c.name.eq_ignore_ascii_case(key))).or_else(|| (conns.len() == 1).then(|| &conns[0]));
-            c.filter(|c| c.allow.auto_for(input["sql"].as_str().unwrap_or(""))).map(|_| request_id.clone()) }
+            c.filter(|c| c.allow.auto_for_in(c.engine, input["sql"].as_str().unwrap_or(""))).map(|_| request_id.clone()) }
             // (0.10.0) the session's own machine's Docker switch, not the one of the project in view
             Ev::Perm { request_id, tool, .. } if (tool == "mcp__tern-db__docker_exec" || tool == "mcp__tern-db__docker_action") && self.dk_allow_at(&self.cwd_for(id)).change == 2 => Some(request_id.clone()),
             _ => None } };
