@@ -3,12 +3,14 @@
     {
       "value": "text",
       "displayName": "text",
-      "description": "text"
+      "description": "text",
+      "resolvedModel": "text"
     },
     {
       "value": "text",
       "displayName": "text",
-      "description": "text"
+      "description": "text",
+      "resolvedModel": "text"
     }
   ]
 }

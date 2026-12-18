@@ -438,6 +438,40 @@ fn back_and_forward_return_to_the_previous_file(cx: &mut TestAppContext) {
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(other));
 }
 
+/// (0.14.0, the owner's report) /model ticks the model the session runs: started with "opus" it ticked "Default
+/// (recommended)", also after tapping Opus. Claude Code's real list (values, resolvedModel) is recorded in
+/// tests/claude-cli/list_models_values.json.
+#[gpui_kit::test]
+fn the_model_list_ticks_the_model_that_runs(cx: &mut TestAppContext) {
+    let list: serde_json::Value = serde_json::from_str(include_str!("../tests/claude-cli/list_models_values.json")).unwrap();
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.test_answers.insert("list_models".into(), list.clone()); w.sess_mut("s").unwrap().model_pref = Some("opus".into()); }));
+    frame(cx, h);
+    let ticked = |cx: &mut TestAppContext| -> Vec<String> {
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_choice("model", "s", window, cx))).unwrap();
+        cx.run_until_parked(); frame(cx, h);
+        let on = cx.read(|cx| ws.read(cx).choice.as_ref().unwrap().items.iter().filter(|i| i.on).map(|i| i.name.clone()).collect());
+        cx.update(|cx| ws.update(cx, |w, _| w.choice = None));
+        on
+    };
+    assert_eq!(ticked(cx), vec!["Opus 5.5"], "an alias ticks its own row, not Default");
+    cx.update(|cx| ws.update(cx, |w, _| w.sess_mut("s").unwrap().model_pref = Some("claude-opus-5-5".into())));
+    assert_eq!(ticked(cx), vec!["Opus 5.5"], "a full id too");
+    cx.update(|cx| ws.update(cx, |w, _| { let s = w.sess_mut("s").unwrap(); s.model_pref = Some("opus[1m]".into()); s.convo.model = Some("claude-opus-5-5[1m]".into()); }));
+    assert_eq!(ticked(cx), vec!["Opus 5.5"], "with a suffix");
+    // a tap on Sonnet, then the list again
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_choice("model", "s", window, cx))).unwrap(); cx.run_until_parked(); frame(cx, h);
+    input(cx, h, "Sonnet 5.5"); frame(cx, h); press(cx, h, "enter");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().model_pref.clone()), Some("sonnet".into()));
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.model.clone()), None, "what runs is asked again");
+    assert_eq!(ticked(cx), vec!["Sonnet 5.5"], "the tapped model, at once");
+    // nothing chosen: Default, unless Claude Code says another model runs
+    cx.update(|cx| ws.update(cx, |w, _| { let s = w.sess_mut("s").unwrap(); s.model_pref = None; s.convo.model = Some("claude-opus-5-5".into()); }));
+    assert_eq!(ticked(cx), vec!["Default (recommended)"]);
+    cx.update(|cx| ws.update(cx, |w, _| w.sess_mut("s").unwrap().convo.model = Some("claude-haiku-5-5".into())));
+    assert_eq!(ticked(cx), vec!["Haiku 5.5"], "the model that really runs");
+}
+
 #[gpui_kit::test]
 fn effort_and_model_pickers_work_by_keyboard(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, state(json!([]), json!({})));

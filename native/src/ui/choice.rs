@@ -42,15 +42,24 @@ impl Workspace {
         let cur_eff = s.as_ref().and_then(|s| s.effort.clone()).unwrap_or(self.saved.settings.effort.clone());
         let (items, note) = match kind {
             "effort" => ([("", "Default", "Claude Code decides"), ("low", "Low", "Fast, little thinking"), ("medium", "Medium", "Balanced"), ("high", "High", "Think carefully"), ("xhigh", "Extra high", "Hard problems"), ("max", "Max", "No limit on thinking")]
-                .iter().map(|(v, n, d)| Item { id: v.to_string(), name: n.to_string(), desc: d.to_string(), on: cur_eff == *v, ..Default::default() }).collect(), String::new()),
+                .iter().map(|(v, n, d)| Item { id: v.to_string(), name: n.to_string(), desc: d.to_string(), on: crate::core::models::same_effort(&cur_eff, v), ..Default::default() }).collect(), String::new()),
             "model" => {
                 let rx = self.ctl(sid, "list_models", json!({}));
-                cx.spawn(async move |w, cx| { let r = rx.await; let _ = w.update(cx, |w, cx| { if let (Ok(Ok(v)), Some(c)) = (r, w.choice.as_mut()) { if c.kind == "model" {
-                    let cur = c.items.iter().find(|i| i.on).map(|i| i.id.clone()).unwrap_or_default();
-                    let list: Vec<Item> = v["models"].as_array().cloned().unwrap_or_default().iter().map(|m| { let id = if m["value"] == "default" { String::new() } else { m["value"].as_str().unwrap_or("").to_string() }; Item { on: id == cur, id, name: m["displayName"].as_str().unwrap_or("").into(), desc: m["description"].as_str().unwrap_or("").into(), ..Default::default() } }).collect();
+                cx.spawn(async move |w, cx| { let r = rx.await; let _ = w.update(cx, |w, cx| { if let (Ok(Ok(v)), Some(sid0)) = (r, w.choice.as_ref().filter(|c| c.kind == "model").map(|c| c.sid.clone())) { {
+                    // (0.14.0) the current row from what was chosen and what runs (the built-in list's tick said nothing of an
+                    // alias such as "opus", and Default was ticked)
+                    let models = v["models"].as_array().cloned().unwrap_or_default();
+                    let rows: Vec<crate::core::models::Row> = models.iter().map(crate::core::models::Row::of).collect();
+                    let (pref, run) = w.sess(&sid0).map(|s| (s.model_pref.clone(), s.convo.model.clone())).unwrap_or_default();
+                    let pref = pref.unwrap_or(w.saved.settings.model.clone());
+                    let cur = crate::core::models::current_row(&rows, Some(pref.as_str()), run.as_deref());
+                    let Some(c) = w.choice.as_mut() else { return };
+                    let list: Vec<Item> = models.iter().enumerate().map(|(i, m)| { let id = if m["value"] == "default" { String::new() } else { m["value"].as_str().unwrap_or("").to_string() }; Item { on: cur == Some(i), id, name: m["displayName"].as_str().unwrap_or("").into(), desc: m["description"].as_str().unwrap_or("").into(), ..Default::default() } }).collect();
                     if !list.is_empty() { c.items = list; c.note = "The list comes from your Claude Code.".into(); c.placed = false; } } } cx.notify(); }); }).detach();
-                ([("", "Default", "Whatever Claude Code recommends for your plan"), ("claude-fable-5-2", "Fable 5.2", "Most capable. Best for hard, long-running work"), ("claude-opus-5-5", "Opus 5.5", "Deep reasoning and large refactors"), ("claude-sonnet-5-5", "Sonnet 5.5", "Fast and strong everyday coding"), ("claude-haiku-5-5", "Haiku 5.5", "Quickest and cheapest — small edits and questions"), ("opus[1m]", "Opus · 1M context", "Opus with the 1M-token window for huge codebases"), ("sonnet[1m]", "Sonnet · 1M context", "Sonnet with the 1M-token window"), ("opusplan", "Opus plans, Sonnet builds", "Opus in plan mode, Sonnet while editing — the best price/quality mix")]
-                    .iter().map(|(v, n, d)| Item { id: v.to_string(), name: n.to_string(), desc: d.to_string(), on: cur_model == *v, ..Default::default() }).collect(), format!("Current: {}", s.as_ref().and_then(|s| s.convo.model.clone().or(s.model_pref.clone())).unwrap_or("Default".into())))
+                { let built = [("", "Default", "Whatever Claude Code recommends for your plan"), ("claude-fable-5-2", "Fable 5.2", "Most capable. Best for hard, long-running work"), ("claude-opus-5-5", "Opus 5.5", "Deep reasoning and large refactors"), ("claude-sonnet-5-5", "Sonnet 5.5", "Fast and strong everyday coding"), ("claude-haiku-5-5", "Haiku 5.5", "Quickest and cheapest — small edits and questions"), ("opus[1m]", "Opus · 1M context", "Opus with the 1M-token window for huge codebases"), ("sonnet[1m]", "Sonnet · 1M context", "Sonnet with the 1M-token window"), ("opusplan", "Opus plans, Sonnet builds", "Opus in plan mode, Sonnet while editing — the best price/quality mix")];
+                let rows: Vec<crate::core::models::Row> = built.iter().map(|(v, _, _)| crate::core::models::Row { value: v.to_string(), resolved: None }).collect();
+                let cur = crate::core::models::current_row(&rows, Some(cur_model.as_str()), s.as_ref().and_then(|s| s.convo.model.as_deref()));
+                (built.iter().enumerate().map(|(i, (v, n, d))| Item { id: v.to_string(), name: n.to_string(), desc: d.to_string(), on: cur == Some(i), ..Default::default() }).collect(), format!("Current: {}", s.as_ref().and_then(|s| crate::core::models::shown(s.convo.model.as_deref(), s.model_pref.as_deref())).unwrap_or("Default".into()))) }
             }
             _ => (crate::core::files::history(&self.cwd_for(sid)).into_iter().map(|h| { let v = serde_json::to_value(&h).unwrap_or_default(); let mt = v["mtime"].as_u64().unwrap_or(0); let turns = v["turns"].as_u64().unwrap_or(0); let br = v["branch"].as_str().unwrap_or("").to_string();
                 Item { id: v["id"].as_str().unwrap_or("").into(), name: v["title"].as_str().unwrap_or("").into(), desc: format!("{turns} {}{}", if turns == 1 { "message" } else { "messages" }, if br.is_empty() { String::new() } else { format!(" · ⎇ {br}") }), badge: when(mt), on: false, group: day_group(mt).into() } }).collect(), String::new()),

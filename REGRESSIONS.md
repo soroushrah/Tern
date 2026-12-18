@@ -794,3 +794,19 @@ When a new bug is reported and fixed, add it here in the same change.
     may send changes get it. A token typed onto a server's command line is kept aside as a variable and the connector
     says that others on the machine could see it there while it runs. Tests: `what_runs_may_change_is_send_ask_or_never`,
     `a_pasted_server_is_added_its_token_kept_aside_and_tried`.
+
+## Model choice and SQL completion (0.14.0)
+
+200. **/model ticks the model that runs** (owner, 0.13.0: a session started with "opus" showed "opus" on its chip, but
+    /model ticked "Default (recommended)", also after tapping Opus). The current row came from the built-in list, which
+    has only full ids. Now one helper (`core::models`) compares every model and effort: an alias, a full id, a dated id
+    and a "[1m]" suffix are the same model (matched through Claude Code's `resolvedModel`); with nothing chosen, Default or
+    the model Claude Code reports running; the chip, "Current:", tern_sessions and the team list show what really ran.
+    Choosing Default on a running session is sent too (it was not). Tests: `the_model_list_ticks_the_model_that_runs`,
+    `the_model_list_ticks_what_was_chosen_and_what_runs` (Claude Code's real list in
+    `tests/claude-cli/list_models_values.json`).
+201. **Completion never waits on the window or a busy session**: the console's list comes from what is known at once;
+    a table's columns and the routines are read once, in the background, on a session of their own (never behind a long
+    statement or inside a transaction), and asked again at most every 20 s while missing; they are forgotten on ↻ and
+    after a schema change (console or Claude). Tab and Enter in the list only choose. Tests:
+    `the_sql_console_completes_tables_and_columns`, `core::db::complete`.
