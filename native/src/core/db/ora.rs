@@ -113,6 +113,11 @@ impl Ora {
     pub async fn databases(&mut self) -> Result<Vec<String>, String> {
         Ok(self.rows_of("SELECT username FROM all_users WHERE oracle_maintained = 'N' ORDER BY CASE WHEN username = USER THEN 0 ELSE 1 END, username".into()).await?.into_iter().filter_map(|r| r[0].clone()).collect())
     }
+    /// (0.14.0) The schema's functions, procedures and packages (for completion).
+    pub async fn routines(&mut self, owner: &str) -> Result<Vec<(String, String)>, String> {
+        let r = self.rows_of(format!("SELECT object_name, object_type FROM all_objects WHERE owner = {} AND object_type IN ('FUNCTION','PROCEDURE','PACKAGE') ORDER BY 1 FETCH FIRST 5000 ROWS ONLY", lit(owner))).await?;
+        Ok(r.into_iter().map(|x| (x[0].clone().unwrap_or_default(), x[1].clone().unwrap_or_default())).collect())
+    }
     pub async fn tables(&mut self, owner: &str) -> Result<Vec<TableInfo>, String> {
         let o = lit(owner);
         let r = self.rows_of(format!("SELECT t.table_name, 'table', TO_CHAR(t.num_rows), c.comments FROM all_tables t LEFT JOIN all_tab_comments c ON c.owner = t.owner AND c.table_name = t.table_name WHERE t.owner = {o} UNION ALL SELECT v.view_name, 'view', NULL, c.comments FROM all_views v LEFT JOIN all_tab_comments c ON c.owner = v.owner AND c.table_name = v.view_name WHERE v.owner = {o} ORDER BY 1")).await?;

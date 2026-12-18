@@ -84,6 +84,22 @@ Tern has a built-in database client for MariaDB, MySQL, PostgreSQL and Oracle, d
 - Target bar: connection chip "name · env" and database / schema chip (opens a list). "Auto commit" / "Manual" segment; in Manual "Roll back" and "Commit N". Changing connection, database or commit mode restarts the console's session; refused while changes wait ("Commit or roll back this console's changes first").
 - Each console has its own database session, database / schema (PostgreSQL `search_path`, Oracle `CURRENT_SCHEMA`) and commit mode.
 - "Run ⌘⏎": the selection, else the statement under the cursor (quotes and comments respected). "Run all" (⌥⌘⏎): every statement in order, stops at the first error ("(N statements not run)"). "Stop" (while running): cancels from outside the session (KILL QUERY, PostgreSQL cancel, Oracle break). "Explain": the statement under the cursor, shown as a one-line plan summary (a full table read is flagged "an index could help"). "Save" (⌘S): name box, writes `<project>/.tern/queries/<name>.sql`. "History": statements run on this connection, newest first, up to 200, memory only; click puts one back.
+- (0.14.0) **Autocompletion** (as DBeaver's SQL Assist and DataGrip): the list opens by itself as you type a letter,
+  a digit, `_` or `.` (no delay); Basic Completion (⌃Space in every preset, Code → Basic Completion) opens it by hand,
+  and when only one proposal fits it is put in at once. Enter or Tab accepts (a tap too); Esc closes it. Each row says
+  what it is: table, view, schema, "column · <type>", function, procedure, keyword. What is offered follows the cursor:
+  after FROM / JOIN / UPDATE / INTO / DESCRIBE / TABLE (and a comma in a FROM list): the console's database's tables and
+  views, then the other schemas; after `schema.`: that schema's tables and routines; after `alias.` or `table.`: that
+  table's columns (aliases are read from the statement under the cursor, the one between its `;`); `INSERT INTO t (`:
+  t's whole column list (auto-increment and serial columns left out) and each column; after `JOIN t ON`: the conditions
+  from the foreign keys between t and the tables before it (`o.user_id = u.id`); elsewhere, once you type: the
+  statement's tables' columns, the engine's keywords and built-in functions, and the database's own functions and
+  procedures. Nothing inside a string or a comment. Names are quoted only when they must be (backticks for MariaDB /
+  MySQL, double quotes for PostgreSQL and Oracle, brackets for SQL Server; a quote you opened is closed); keywords
+  follow the case you type. Names come from the tree's table lists; a table's columns and the database's routines are
+  read once, in the background, on a session of their own (where the connection opens: another machine, through SSH),
+  and kept per connection and database until ↻ on the connection or a schema change run in a console or by Claude
+  (both read the names again). A list still loading waits up to 3 s, never holding the window.
 - Results: at most 500 rows kept; a plain SELECT without LIMIT gets `LIMIT 501`, so a whole table is never fetched. Status "N rows · X ms" ("N+ rows" when more exist) or "N rows changed · X ms". Your own statements have no time limit (use Stop).
 - Consoles (connection, database, title, SQL text, commit mode) are kept between runs of Tern, per project folder.
 

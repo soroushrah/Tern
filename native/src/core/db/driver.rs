@@ -56,6 +56,11 @@ impl My {
         let r: Vec<Row> = self.conn.exec("SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS, TABLE_COMMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME", (db,)).await.map_err(|e| friendly(&e.to_string()))?;
         Ok(r.iter().map(|r| TableInfo { name: s(r, 0), kind: if s(r, 1).contains("VIEW") { "view".into() } else { "table".into() }, rows: cell(r, 2).and_then(|n| n.parse().ok()), comment: s(r, 3) }).collect())
     }
+    /// (0.14.0) The database's own functions and procedures (for completion).
+    pub async fn routines(&mut self, db: &str) -> Result<Vec<(String, String)>, String> {
+        let r: Vec<Row> = self.conn.exec("SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? ORDER BY 1 LIMIT 5000", (db,)).await.map_err(|e| friendly(&e.to_string()))?;
+        Ok(r.iter().map(|r| (s(r, 0), s(r, 1))).collect())
+    }
     pub async fn describe(&mut self, db: &str, table: &str) -> Result<Describe, String> {
         let cols: Vec<Row> = self.conn.exec("SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA, COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION", (db, table)).await.map_err(|e| e.to_string())?;
         let idx: Vec<Row> = self.conn.exec("SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME, SEQ_IN_INDEX", (db, table)).await.map_err(|e| e.to_string())?;
@@ -182,6 +187,7 @@ impl Db {
     pub async fn databases(&mut self) -> Result<Vec<String>, String> { each!(self, d => d.databases().await) }
     pub async fn tables(&mut self, db: &str) -> Result<Vec<TableInfo>, String> { each!(self, d => d.tables(db).await) }
     pub async fn describe(&mut self, db: &str, table: &str) -> Result<Describe, String> { each!(self, d => d.describe(db, table).await) }
+    pub async fn routines(&mut self, db: &str) -> Result<Vec<(String, String)>, String> { each!(self, d => d.routines(db).await) }
     pub async fn run(&mut self, sql: &str, limit: usize, timeout_s: u32) -> Result<Rows, String> { each!(self, d => d.run(sql, limit, timeout_s).await) }
     pub async fn read(&mut self, sql: &str, limit: usize, timeout_s: u32) -> Result<Rows, String> { each!(self, d => d.read(sql, limit, timeout_s).await) }
     pub async fn page(&mut self, db: &str, table: &str, filter: &str, order: Option<(&str, bool)>, offset: u64, limit: usize) -> Result<Rows, String> { each!(self, d => d.page(db, table, filter, order, offset, limit).await) }

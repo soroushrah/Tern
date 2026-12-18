@@ -2765,6 +2765,59 @@ fn a_console_chooses_where_it_runs_and_how_it_commits(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| ws.read(cx).db_tab_cfg(&tab).unwrap().auto_commit()), "refused: commit or roll back first");
 }
 
+/// (0.14.0) SQL autocompletion in the console (DBeaver's SQL Assist, DataGrip): tables after FROM, an alias's columns
+/// after "u.", Tab and Enter accept, ⌃Space with one proposal puts it in; columns are read once per table.
+#[gpui_kit::test]
+fn the_sql_console_completes_tables_and_columns(cx: &mut TestAppContext) {
+    use crate::core::db::complete::TableCols;
+    use crate::core::db::driver::{Column, TableInfo};
+    let (h, ws) = open(cx, db_state(json!([db_conn("dbl", "local")])));
+    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    click(cx, h, "rail-db");
+    // what the tree already knows (no server in tests)
+    cx.update(|cx| ws.update(cx, |w, _| {
+        w.db.databases.insert("dbl".into(), Ok(vec!["shop".into()]));
+        w.db.tables.insert("dbl\u{1}shop".into(), vec![TableInfo { name: "users".into(), kind: "table".into(), ..Default::default() }, TableInfo { name: "orders".into(), kind: "table".into(), ..Default::default() }]);
+        w.db.ac_cols.insert("dbl\u{1}shop\u{1}users".into(), TableCols { columns: vec![Column { name: "id".into(), ty: "int".into(), ..Default::default() }, Column { name: "email".into(), ty: "varchar(200)".into(), ..Default::default() }], fks: vec![] });
+        w.db.ac_routines.insert("dbl\u{1}shop".into(), vec![]);
+    }));
+    click(cx, h, "db-new-sql");
+    let tab = cx.read(|cx| ws.read(cx).db_shown().unwrap());
+    let ed = cx.read(|cx| ws.read(cx).db.tabs.iter().find(|t| t.id == tab).unwrap().editor.clone().unwrap());
+    cx.update_window(h, |_, window, cx| ed.update(cx, |s, cx| s.focus(window, cx))).unwrap();
+    let text = |cx: &mut TestAppContext| cx.read(|cx| ed.read(cx).value().to_string());
+    let settle = |cx: &mut TestAppContext| for _ in 0..6 { cx.executor().advance_clock(std::time::Duration::from_millis(60)); cx.run_until_parked(); frame(cx, h); };
+    let menu = |cx: &mut TestAppContext| cx.read(|cx| { let s = ed.read(cx).completion_menu_state(); (s.open, s.items.iter().map(|i| (i.label.clone(), i.detail.clone().unwrap_or_default())).collect::<Vec<_>>()) });
+    input(cx, h, "select * from "); input(cx, h, "u"); settle(cx);
+    let (open, items) = menu(cx);
+    assert!(open, "opens by itself as you type");
+    assert_eq!(items.first(), Some(&("users".to_string(), "table".to_string())), "a table after FROM, labelled: {items:?}");
+    press(cx, h, "tab"); settle(cx);
+    assert_eq!(text(cx), "select * from users", "Tab accepts");
+    input(cx, h, " u where "); input(cx, h, "u"); input(cx, h, "."); settle(cx);
+    let (open, items) = menu(cx);
+    assert!(open, "after the alias's dot");
+    assert_eq!(items, vec![("id".to_string(), "column · int".to_string()), ("email".to_string(), "column · varchar(200)".to_string())], "its columns with their types");
+    input(cx, h, "e"); settle(cx);
+    assert_eq!(menu(cx).1.len(), 1, "narrowed as you type");
+    press(cx, h, "enter"); settle(cx);
+    assert_eq!(text(cx), "select * from users u where u.email", "Enter accepts, nothing else typed");
+    // ⌃Space (Basic Completion) with a single proposal puts it in at once
+    cx.update_window(h, |_, window, cx| ed.update(cx, |s, cx| { s.set_value("select * from users u where u.i", window, cx); s.set_selected_range(31..31, cx); })).unwrap();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("CodeCompletion", window, cx))).unwrap(); settle(cx);
+    assert_eq!(text(cx), "select * from users u where u.id", "a single proposal goes in");
+    // columns of a table not read yet: asked once, not at every key
+    let n0 = cx.read(|cx| ws.read(cx).db.ac_asked.len());
+    cx.update(|cx| ws.update(cx, |w, cx| { w.db_complete(&tab, "select o. from orders o", 9, cx); }));
+    let at = cx.read(|cx| ws.read(cx).db.ac_asked.get("accols\u{1}dbl\u{1}shop\u{1}orders").copied()).expect("asked");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.db_complete(&tab, "select o. from orders o", 9, cx); }));
+    assert_eq!(cx.read(|cx| ws.read(cx).db.ac_asked.get("accols\u{1}dbl\u{1}shop\u{1}orders").copied()), Some(at), "not asked again");
+    assert_eq!(cx.read(|cx| ws.read(cx).db.ac_asked.len()), n0 + 1);
+    // ↻ forgets the names
+    cx.update(|cx| ws.update(cx, |w, _| w.db_forget_names("dbl")));
+    assert!(cx.read(|cx| ws.read(cx).db.ac_cols.is_empty() && ws.read(cx).db.ac_asked.is_empty()));
+}
+
 #[gpui_kit::test]
 fn consoles_come_back_and_rows_copy_as_csv(cx: &mut TestAppContext) {
     let mut st = db_state(json!([db_conn("dbl", "local")]));

@@ -13,6 +13,8 @@ pub enum DbOp {
     Databases,
     Tables { db: String },
     Describe { db: String, table: String },
+    /// (0.14.0) the database's own functions and procedures (completion)
+    Routines { db: String },
     Page { db: String, table: String, filter: String, order: Option<(String, bool)>, offset: u64, limit: usize },
     Count { db: String, table: String, filter: String },
     /// a statement you run (console, table edits); manual commit keeps it in a transaction
@@ -51,6 +53,7 @@ pub async fn exec(cfg: DbConn, op: DbOp) -> Result<Value, String> {
         DbOp::Connect | DbOp::Databases => json!({"databases": o.db.lock().await.databases().await?}),
         DbOp::Tables { db } => json!(o.db.lock().await.tables(&db).await?),
         DbOp::Describe { db, table } => json!(o.db.lock().await.describe(&db, &table).await?),
+        DbOp::Routines { db } => json!(o.db.lock().await.routines(&db).await?),
         DbOp::Page { db, table, filter, order, offset, limit } => json!(o.db.lock().await.page(&db, &table, &filter, order.as_ref().map(|(c, d)| (c.as_str(), *d)), offset, limit).await?),
         DbOp::Count { db, table, filter } => json!(o.db.lock().await.count(&db, &table, &filter).await?),
         DbOp::Run { sql, limit } => { let r = service::run(&o, "", &sql, limit).await?; json!({"rows": r, "tx": tx_of(&o)}) }

@@ -13,4 +13,5 @@ pub mod safety;
 pub mod service;
 pub mod tunnel;
 pub mod found;
+pub mod complete;
 mod tests;

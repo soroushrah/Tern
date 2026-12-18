@@ -76,6 +76,11 @@ impl Pg {
     pub async fn databases(&mut self) -> Result<Vec<String>, String> {
         Ok(self.rows_of("SELECT nspname FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema','pg_toast') AND nspname NOT LIKE 'pg_temp_%' AND nspname NOT LIKE 'pg_toast_temp_%' ORDER BY nspname <> 'public', nspname").await?.into_iter().filter_map(|r| r[0].clone()).collect())
     }
+    /// (0.14.0) The schema's functions and procedures (for completion).
+    pub async fn routines(&mut self, schema: &str) -> Result<Vec<(String, String)>, String> {
+        let r = self.rows_of(&format!("SELECT DISTINCT p.proname, CASE p.prokind WHEN 'p' THEN 'PROCEDURE' WHEN 'a' THEN 'AGGREGATE' ELSE 'FUNCTION' END FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = {} ORDER BY 1 LIMIT 5000", lit(schema))).await?;
+        Ok(r.into_iter().map(|x| (x[0].clone().unwrap_or_default(), x[1].clone().unwrap_or_default())).collect())
+    }
     pub async fn tables(&mut self, schema: &str) -> Result<Vec<TableInfo>, String> {
         let r = self.rows_of(&format!("SELECT c.relname, c.relkind::text, c.reltuples::bigint::text, coalesce(obj_description(c.oid), '') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND c.relkind IN ('r','p','v','m','f') ORDER BY c.relname", lit(schema))).await?;
         Ok(r.into_iter().map(|x| TableInfo { name: x[0].clone().unwrap_or_default(), kind: if matches!(x[1].as_deref(), Some("v") | Some("m")) { "view".into() } else { "table".into() }, rows: x[2].as_deref().and_then(|n| n.parse::<i64>().ok()).filter(|n| *n >= 0).map(|n| n as u64), comment: x[3].clone().unwrap_or_default() }).collect())

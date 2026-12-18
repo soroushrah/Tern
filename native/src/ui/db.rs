@@ -62,6 +62,12 @@ pub struct DbState {
     /// other Macs' stores (their remote projects' connections), by Mac ID; when each was last asked
     pub remote_store: HashMap<String, DbStore>,
     pub remote_asked: HashMap<String, std::time::Instant>,
+    /// (0.14.0) completion's names (ui/dbcomplete.rs): columns and foreign keys by "conn\u{1}db\u{1}table", routines by
+    /// "conn\u{1}db"; loads that failed and when each load was asked (by its request tag)
+    pub ac_cols: HashMap<String, crate::core::db::complete::TableCols>,
+    pub ac_routines: HashMap<String, Vec<(String, String)>>,
+    pub ac_failed: HashSet<String>,
+    pub ac_asked: HashMap<String, std::time::Instant>,
 }
 
 pub use crate::core::db::store::SavedConsole;
@@ -97,6 +103,8 @@ pub struct DbTab {
     pub view: &'static str,
     /// a line under the toolbar: rows changed, a plan, an error
     pub msg: Option<(String, bool)>,
+    /// (0.14.0) the statement running now (a schema change that worked makes the names be read again)
+    pub running: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Default, Debug)]
@@ -245,7 +253,8 @@ impl Workspace {
         };
         let project = self.saved.active_id.clone().unwrap_or_default();
         self.db.hide_tabs = false;
-        self.db.tabs.push(DbTab { id: id.clone(), project, conn: conn.into(), auto: None, title, kind, rows: None, loading: false, total: None, offset: 0, order: None, filter, editor, edits: BTreeMap::new(), sel: None, editing: None, describe: None, view: "data", msg: None });
+        self.db.tabs.push(DbTab { id: id.clone(), project, conn: conn.into(), auto: None, title, kind, rows: None, loading: false, total: None, offset: 0, order: None, filter, editor, edits: BTreeMap::new(), sel: None, editing: None, describe: None, view: "data", msg: None, running: None });
+        if let Some(ed) = self.db.tabs.last().and_then(|t| t.editor.clone()) { self.db_attach_completion(&id, &ed, cx); }
         self.db.active = Some(id.clone());
         self.center = crate::ui::shell::Center::Database;
         id
@@ -319,7 +328,7 @@ impl Workspace {
         match q { Some(c) => { self.db.confirm = Some(c); cx.notify(); } None => self.db_exec(tab, conn, sql, cx) }
     }
     fn db_exec(&mut self, tab: &str, conn: &str, sql: String, cx: &mut Context<Self>) {
-        if let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == tab) { t.loading = true; t.msg = None; }
+        if let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == tab) { t.loading = true; t.msg = None; t.running = Some(sql.clone()); }
         self.db.show_history.remove(tab);
         self.db.history.insert(0, (conn.to_string(), sql.clone(), true, 0)); self.db.history.truncate(200);
         match self.db_tab_cfg(tab) { Some(cfg) => self.db_req_cfg(format!("run\u{1}{tab}"), cfg, DbOp::Run { sql, limit: PAGE }), None => self.db_req(format!("run\u{1}{tab}"), conn, DbOp::Run { sql, limit: PAGE }) }
@@ -459,6 +468,8 @@ impl Workspace {
         if let (["web", "req", n], Ok(v)) = (parts.as_slice(), &r) { if v["tool"].as_str().is_some_and(|t| t.starts_with("tern_")) { if let Ok(n) = n.parse() { self.tern_request(n, v.clone(), window, cx); } return } }
         if parts.first() == Some(&"web") { self.on_web(&parts[1..], r, cx); return }
         if parts.first() == Some(&"files") { self.on_files(&parts[1..], r, cx); return }
+        // (0.14.0) completion's names
+        if parts.first().is_some_and(|p| matches!(*p, "acdbs" | "actables" | "accols" | "acrout")) { self.db_on_complete_load(&parts, r); return }
         match parts.as_slice() {
             ["dbs", conn] => { self.db.busy.remove(*conn); self.db.databases.insert(conn.to_string(), r.map(|v| v["databases"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()));
                 // one database set on the connection: open it
@@ -470,9 +481,10 @@ impl Workspace {
             ["desc", tab] => { if let (Some(t), Ok(v)) = (self.db.tabs.iter_mut().find(|t| t.id == *tab), r) { t.describe = serde_json::from_value(v).ok(); } }
             ["run", tab] => {
                 let key = self.db_tab_key(tab);
-                let mut conn = None; let mut failed = false;
+                let mut conn = None; let mut failed = false; let mut ddl = false;
                 if let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == *tab) {
                     t.loading = false; conn = Some(t.conn.clone());
+                    ddl = r.is_ok() && t.running.take().is_some_and(|s| safety::classify(&s).kind == Kind::Schema);
                     match r {
                         Ok(v) => { let rows: Option<Rows> = serde_json::from_value(v["rows"].clone()).ok();
                             if let Some(rw) = &rows { t.msg = Some((if rw.cols.is_empty() { format!("{} row{} changed · {} ms", rw.affected, if rw.affected == 1 { "" } else { "s" }, rw.ms) } else { format!("{}{} row{} · {} ms", rw.rows.len(), if rw.more { "+" } else { "" }, if rw.rows.len() == 1 { "" } else { "s" }, rw.ms) }, false)); }
@@ -481,7 +493,8 @@ impl Workspace {
                         Err(e) => { failed = true; t.msg = Some((e, true)); if let Some(h) = self.db.history.first_mut() { h.2 = false; } }
                     }
                 }
-                let _ = conn;
+                // (0.14.0) a schema change: the tree and completion read the names again
+                if let Some(c) = conn.filter(|_| ddl) { self.db_forget_names(&c); self.db_refresh(&c, cx); }
                 // Run all: the next statement, unless this one failed
                 if failed { if let Some(q) = self.db.queue.remove(*tab) { if !q.is_empty() { if let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == *tab) { if let Some(m) = t.msg.as_mut() { m.0 = format!("{} ({} statement{} not run)", m.0, q.len(), if q.len() == 1 { "" } else { "s" }); } } } } }
                 else if self.db.queue.contains_key(*tab) { self.db_next_in_queue(tab, cx); }
@@ -512,7 +525,12 @@ impl Workspace {
         let key = input["connection"].as_str().unwrap_or("");
         let conns = self.db_conns();
         let Some(c) = conns.iter().find(|c| c.id == key).or_else(|| conns.iter().find(|c| c.name.eq_ignore_ascii_case(key))).or_else(|| (conns.len() == 1).then(|| &conns[0])).cloned() else { return };
-        if name.ends_with("db_execute") { self.db_req(format!("txs\u{1}{}", c.id), &c.id, DbOp::TxState); return }
+        if name.ends_with("db_execute") {
+            self.db_req(format!("txs\u{1}{}", c.id), &c.id, DbOp::TxState);
+            // (0.14.0) Claude changed the schema: the names are read again
+            if input["sql"].as_str().is_some_and(|s| safety::classify(s).kind == Kind::Schema) { self.db_forget_names(&c.id); self.db_refresh(&c.id, cx); }
+            return
+        }
         let db = input["database"].as_str().map(str::to_string).filter(|s| !s.is_empty()).unwrap_or(c.default_db());
         if let Some(sql) = input["sql"].as_str().filter(|s| !s.trim().is_empty()) {
             let tab = self.db_open_console(&c.id, &db, Some(sql.to_string()), window, cx);
@@ -727,6 +745,11 @@ impl Workspace {
     }
     /// Reload a connection's databases and the tables of the databases that are open.
     fn db_refresh(&mut self, conn: &str, cx: &mut Context<Self>) {
+        // (0.14.0) completion's names too, and table lists of databases that are not open (read again when needed)
+        self.db_forget_names(conn);
+        let pre = format!("{conn}\u{1}");
+        let open_now = self.db.expanded.clone();
+        self.db.tables.retain(|k, _| !k.starts_with(&pre) || open_now.contains(k));
         self.db.busy.insert(conn.to_string());
         self.db_req(format!("dbs\u{1}{conn}"), conn, DbOp::Databases);
         let open: Vec<String> = self.db.expanded.iter().filter_map(|k| k.strip_prefix(&format!("{conn}\u{1}")).map(str::to_string)).collect();
