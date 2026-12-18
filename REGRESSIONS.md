@@ -699,6 +699,22 @@ When a new bug is reported and fixed, add it here in the same change.
     show): a window opened from a full-screen Tern window (a drag, Move Tab to New Window) is shown only after it is told
     to stay in that Space; an ordinary window again once no Tern window is full screen. Test:
     `a_tab_torn_off_in_full_screen_stays_over_it`; live: full screen.
+177. **A project in a window of its own is in one window only** (0.13.0, project windows): a project window holds its
+    projects as tabs; the main window (its project tabs, Switch Project, Next / Previous Project) leaves them out; a
+    project asked for in another window (opened again, chosen in Switch Project) brings its window to the front, never a
+    second copy; a project opened in a project window joins its tabs. Tests:
+    `a_project_tab_tears_off_into_a_project_window_and_back`, `new_window_and_where_a_project_opens`.
+178. **A project tab follows the same drag rules as every tab** (the owner's key test, paired with reordering): inside
+    the project tabs a drag only reorders; out of them a project window follows the pointer; over any window's project
+    tabs it joins them; a project window's own tabs tear off and come back to its own bars (never the main window's).
+    Test: `a_project_tab_tears_off_into_a_project_window_and_back`.
+179. **A project window is a whole window with its own context** (0.13.0): what shows the active project in the main
+    window (the editor's tabs, the terminal, Claude, panels) shows the project window's own project there; anything
+    that looks at "the window drawing now" must count a project window as a whole window (`Wins::is_full`), never as a
+    window holding one tab (its editor tabs were hidden as a tab window's). Tests: as #177; `project_windows_are_remembered_and_restored`.
+180. **Opening a folder asks where only when a person opens it** (This Window / New Window, PhpStorm's question, with
+    "Remember my choice" and Settings → General → "Open projects in"): never for Claude's tools, `tern .`, Finder or an
+    empty window, so nothing waits on a question nobody sees. Test: `new_window_and_where_a_project_opens`.
 
 ## Machines and recent projects (0.13.0)
 

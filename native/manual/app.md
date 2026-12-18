@@ -82,7 +82,7 @@ All in one Tern, as in Chrome, VS Code and JetBrains: put a tab or a panel in a 
 - Window → "Reset Layout": every tab back in the main window, the main window back to 1440×900 in the middle of its display, and the panels to their first sizes.
 - Off switch: Settings → General → "Drag tabs out to new windows" (On by default). Off: a tab dragged out of its bar stays in it (the menus still move tabs).
 - Not offered (on purpose): docking anywhere (free docking), named layouts, the file tree or the rail in a window of their own. A web page moves to its window live (it does not load again).
-- Claude's tools: tern_view lists the windows of their own and what each holds (`windows`); tern_open and db_show / web_open of something in a window of its own bring that window to the front.
+- Claude's tools: tern_view lists the windows of their own and what each holds (`windows`; 0.13.0: a project window as "project window [project …]"); tern_open and db_show / web_open of something in a window of its own bring that window to the front. A project Claude opens (tern_remote open, a folder) opens in the window in use without asking where.
 
 ## Project windows (0.13.0)
 
