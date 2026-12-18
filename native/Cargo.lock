@@ -10193,7 +10193,7 @@ dependencies = [
 
 [[package]]
 name = "tern-native"
-version = "0.9.6"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "argon2",
