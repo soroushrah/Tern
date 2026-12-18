@@ -736,7 +736,7 @@ impl Workspace {
     /// A second opinion: a new helper session (another model) reviews the work against what was asked; its answer is a new Inbox item.
     pub fn inbox_fresh_review(&mut self, iid: &str, cx: &mut Context<Self>) {
         let Some((pid, item)) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|x| x.id == iid).map(|x| (p.id.clone(), x.clone()))) else { return };
-        let worker_model = item.sid.as_ref().and_then(|s| self.sess(s)).and_then(|s| crate::core::models::shown(s.convo.model.as_deref(), s.model_pref.as_deref())).unwrap_or_default();
+        let worker_model = item.sid.as_ref().and_then(|s| self.session_model(s)).unwrap_or_default();
         let model = if crate::core::models::family(&worker_model) == Some("opus") { "sonnet" } else { "opus" };
         let Ok(sid) = self.team_new_session(&pid, &format!("Review · {}", item.title.chars().take(24).collect::<String>()), Some(model.into()), Some("high".into()), Some("plan".into()), false, cx) else { return };
         if let Some(x) = self.sess_mut(&sid) { x.role = Some("helper".into()); }

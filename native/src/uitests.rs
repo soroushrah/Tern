@@ -472,6 +472,83 @@ fn the_model_list_ticks_the_model_that_runs(cx: &mut TestAppContext) {
     assert_eq!(ticked(cx), vec!["Haiku 5.5"], "the model that really runs");
 }
 
+/// (0.14.1, the owner's report: "it changed by itself to Sonnet") A session's own model and effort start its Claude
+/// every time (a restart as after an update, a resume, a restart for a new effort), never the app's default; a session
+/// with no choice starts with the app's default, and that is what it shows; Default picked on purpose lets Claude Code
+/// decide.
+#[gpui_kit::test]
+fn a_session_starts_with_its_own_model_every_time(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({"modelPref": "opus", "effort": "medium", "cliId": "cid-1"}));
+    st["settings"]["model"] = json!("sonnet"); st["settings"]["effort"] = json!("high");
+    let (h, ws) = open(cx, st);
+    let opts = |cx: &mut TestAppContext, ws: &Entity<Workspace>| cx.read(|cx| { let o = ws.read(cx).start_opts("s").unwrap(); (o.model, o.effort, o.resume) });
+    assert_eq!(opts(cx, &ws), (Some("opus".into()), Some("medium".into()), Some("cid-1".into())), "resumed with its own model and effort");
+    let args = cx.read(|cx| crate::core::engine::live_args(&ws.read(cx).start_opts("s").unwrap()));
+    assert!(args.windows(2).any(|a| a[0] == "--model" && a[1] == "opus") && args.windows(2).any(|a| a[0] == "--effort" && a[1] == "medium"), "{args:?}");
+    // Tern restarted (an update): the saved state opens again
+    let saved = cx.read(|cx| serde_json::to_value(&ws.read(cx).saved).unwrap());
+    let (_h2, ws2) = open(cx, saved);
+    assert_eq!(opts(cx, &ws2).0, Some("opus".into()), "after a restart");
+    // a new effort restarts its Claude: same model
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.live.insert("s".into()); w.set_effort("s", "max", cx); }));
+    assert_eq!(opts(cx, &ws).0, Some("opus".into())); assert_eq!(opts(cx, &ws).1, Some("max".into()));
+    // the chip says what it starts with
+    frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).session_model("s")), Some("opus".into()));
+    // no choice of its own: the app's default, shown and started alike
+    cx.update(|cx| ws.update(cx, |w, _| { let s = w.sess_mut("s").unwrap(); s.model_pref = None; s.effort = None; }));
+    assert_eq!(opts(cx, &ws).0, Some("sonnet".into())); assert_eq!(opts(cx, &ws).1, Some("high".into()));
+    assert_eq!(cx.read(|cx| ws.read(cx).session_model("s")), Some("sonnet".into()));
+    // Default picked on purpose: Claude Code decides (no --model), not the app's default
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.live.remove("s"); w.set_model("s", "", cx); w.set_effort("s", "", cx); }));
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().model_pref.clone()), Some("default".into()));
+    assert_eq!(opts(cx, &ws).0, None); assert_eq!(opts(cx, &ws).1, None);
+}
+
+/// (0.14.1) A /model click is kept at once and said when Claude Code confirms it (running, busy); before the first
+/// message it is simply the next start's model. When Claude Code does not confirm, the choice stays and the toast says
+/// it applies from the next start. A start that comes back on another model is switched once, and the chat says so. A
+/// turn that also used another model (a subagent) does not change the session's model.
+#[gpui_kit::test]
+fn a_model_click_is_kept_confirmed_and_never_lost(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    frame(cx, h);
+    let sent = |cx: &mut TestAppContext, m: &str| cx.read(|cx| ws.read(cx).chat.test_sent.iter().filter(|l| l.contains("\"set_model\"") && l.contains(&format!("\"model\":\"{m}\""))).count());
+    let toast = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).toast.clone().map(|t| t.to_string()).unwrap_or_default());
+    // before the first message: kept, nothing to tell
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_model("s", "opus", cx)));
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().model_pref.clone()), Some("opus".into()));
+    assert_eq!(sent(cx, "opus"), 0); assert_eq!(toast(cx), "Model: opus");
+    // running: told, and said once Claude Code confirms
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.live.insert("s".into()); w.chat.test_answers.insert("set_model".into(), json!({})); w.set_model("s", "sonnet", cx); }));
+    cx.run_until_parked();
+    assert_eq!(sent(cx, "sonnet"), 1); assert_eq!(toast(cx), "Model: sonnet");
+    // busy, and no confirmation: still kept, and said to apply from the next start
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.test_answers.remove("set_model"); w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Working; w.set_model("s", "opus", cx); }));
+    cx.run_until_parked();
+    assert_eq!(sent(cx, "opus"), 1);
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().model_pref.clone()), Some("opus".into()));
+    assert!(toast(cx).contains("from the next start"), "{}", toast(cx));
+    assert_eq!(cx.read(|cx| ws.read(cx).start_opts("s").unwrap().model), Some("opus".into()));
+    // a new start that comes back on another model: switched once, said in the chat
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.model_fixed.remove("s"); w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Done; }));
+    let init = crate::core::claude::Ev::Init { session_id: "cid".into(), model: Some("claude-sonnet-5-5".into()), info: Default::default() };
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.apply_ev("s", init.clone(), window, cx))).unwrap();
+    assert_eq!(sent(cx, "opus"), 2, "told to switch to its model");
+    assert!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::Notice { text } if text.contains("switched to opus")))));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.apply_ev("s", init.clone(), window, cx))).unwrap();
+    assert_eq!(sent(cx, "opus"), 2, "once per start, never a loop");
+    // its replies come from Opus; the turn also used Sonnet (a subagent): the session's model stays Opus
+    for line in [r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"hi"}]}}"#,
+        r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"model":"claude-sonnet-5-5","content":[{"type":"text","text":"sub"}]}}"#,
+        r#"{"type":"result","total_cost_usd":0.01,"duration_ms":10,"num_turns":1,"usage":{},"modelUsage":{"claude-opus-5-5":{"contextWindow":1000000},"claude-sonnet-5-5":{"contextWindow":200000}}}"#] {
+        let evs = crate::core::claude::parse(line, "/tmp");
+        for e in evs { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.apply_ev("s", e, window, cx))).unwrap(); }
+    }
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.model.clone()), Some("claude-opus-5-5".into()));
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.window), Some(1_000_000), "its own model's window");
+}
+
 #[gpui_kit::test]
 fn effort_and_model_pickers_work_by_keyboard(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, state(json!([]), json!({})));

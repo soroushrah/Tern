@@ -63,14 +63,60 @@ pub fn same(a: &str, b: &str) -> bool { if is_default(a) || is_default(b) { retu
 pub fn norm_effort(e: &str) -> String { let e = e.trim().to_lowercase(); if e == "default" { String::new() } else { e } }
 pub fn same_effort(a: &str, b: &str) -> bool { norm_effort(a) == norm_effort(b) }
 
-/// The model to show for a session: what really ran (Claude Code's report) when known, else what was chosen.
+/// The model to show for a session: what really ran (Claude Code's report) when known, else what was chosen (Default:
+/// none to show).
 pub fn shown(running: Option<&str>, pref: Option<&str>) -> Option<String> {
-    running.filter(|r| !r.trim().is_empty()).or(pref.filter(|p| !p.trim().is_empty())).map(str::to_string)
+    running.filter(|r| !r.trim().is_empty()).or(pref.filter(|p| !is_default(p))).map(str::to_string)
+}
+
+// ---------------------------------------------------------------- (0.14.1) what a session starts with
+//
+// A session's choice (`modelPref`, `effort`) is None until the person picks one: then the app's default (Settings →
+// Claude) is its choice. Default picked on purpose is "default": Claude Code decides (no `--model`). Every start and
+// resume of a session's Claude, on this device or a machine, asks these two functions; the chip, /model and
+// tern_sessions show the same thing. (A session with no choice let Claude Code pick at each start while Tern showed the
+// app's default: after an update it ran Sonnet while it had always shown and run Opus.)
+
+/// The model a session's Claude starts with: its own choice, else the app's default; None: Claude Code decides.
+pub fn start_model(pref: Option<&str>, app: &str) -> Option<String> {
+    let m = pref.map(str::trim).filter(|p| !p.is_empty()).unwrap_or(app.trim());
+    (!is_default(m)).then(|| m.to_string())
+}
+/// The effort a session's Claude starts with: its own choice, else the app's default; None: Claude Code decides.
+pub fn start_effort(pref: Option<&str>, app: &str) -> Option<String> {
+    let e = pref.map(str::trim).filter(|p| !p.is_empty()).unwrap_or(app.trim());
+    Some(norm_effort(e)).filter(|e| !e.is_empty())
+}
+/// What runs is what was chosen: an alias ("opus") is its family's model, a full id that id; another word Tern does
+/// not know (a newer alias such as "opusplan") is Claude Code's to resolve, so it never counts as a difference.
+pub fn runs(choice: &str, running: &str) -> bool {
+    if is_default(choice) || running.trim().is_empty() { return true }
+    let c = norm(choice);
+    match family(choice) {
+        Some(f) if c == f => family(running) == Some(f),
+        _ if c.chars().any(|x| x.is_ascii_digit()) => norm(running) == c,
+        _ => true,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// (0.14.1) A session's own choice wins; none: the app's default; Default on purpose: Claude Code decides.
+    #[test]
+    fn a_session_starts_with_its_choice_else_the_apps_default() {
+        assert_eq!(start_model(Some("opus"), "sonnet").as_deref(), Some("opus"));
+        assert_eq!(start_model(None, "sonnet").as_deref(), Some("sonnet"));
+        assert_eq!(start_model(Some(""), "sonnet").as_deref(), Some("sonnet"));
+        assert_eq!(start_model(Some("default"), "sonnet"), None, "Default chosen: Claude Code decides");
+        assert_eq!(start_model(None, ""), None);
+        assert_eq!(start_effort(Some("medium"), "high").as_deref(), Some("medium"));
+        assert_eq!(start_effort(None, "high").as_deref(), Some("high"));
+        assert_eq!(start_effort(Some("default"), "high"), None);
+        assert!(runs("opus", "claude-opus-5-5") && runs("opus", "claude-opus-5-5[1m]") && !runs("opus", "claude-sonnet-5-5"));
+        assert!(runs("claude-opus-5-5", "claude-opus-5-5") && !runs("claude-opus-5-5", "claude-sonnet-5-5"));
+        assert!(runs("default", "claude-sonnet-5-5") && runs("opusplan", "claude-sonnet-5-5"), "Claude Code's to resolve");
+    }
     /// Claude Code 2.1.351's list_models answer, as it really comes (values and resolvedModel; descriptions left out).
     fn real_list() -> Vec<Row> {
         let v: serde_json::Value = serde_json::from_str(include_str!("../../tests/claude-cli/list_models_values.json")).unwrap();

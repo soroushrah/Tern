@@ -522,7 +522,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
                 o.db_tools = false;
                 if o.mode == "bypassPermissions" { o.mode = known.as_ref().map(|e| e.mode.clone()).filter(|m| !m.is_empty() && m != "bypassPermissions").unwrap_or_else(|| "manual".into()); }
             }
-            let model = match &opts { Some(o) if !o.model.is_empty() => o.model.clone(), _ => model };
+            let typed = opts.is_some();
+            let model = match &opts { Some(o) => o.model.clone(), _ => model };
             let args = match &opts { Some(o) => { let mut a = crate::core::engine::spec_args(o, &sid, &own_exe()); if !o.db_tools && (known.as_ref().is_some_and(|e| run_role(&e.role)) || run_role(&o.role)) { a.retain(|x| x != "--allow-dangerously-skip-permissions"); } a } None => args };
             // Claude's browser here (0.7.1), when this machine has it on
             let args = if crate::core::browser::enabled() && crate::core::browser::installed() && !sid.contains('~') { crate::core::browser::with_browser(args) } else { args };
@@ -562,7 +563,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let tr: String = tr.chars().filter(|c| !c.is_control()).take(200).collect();
             reg_edit(inner, |v| match v.iter_mut().find(|e| e.sid == sid) {
                 // (what the machine already has stays: a start only fills in what it lacks, as sess_note does)
-                Some(e) => { if !tp.is_empty() && e.project.is_empty() { e.project = tp.clone(); } if !tt.is_empty() && e.title.is_empty() { e.title = tt.clone(); } if !tr.is_empty() && e.role.is_empty() { e.role = tr.clone(); } e.cwd = cwd.clone(); e.last = now; if cred_dev == guest { e.by_id = guest.to_string(); } e.account = account.clone(); if !model.is_empty() { e.model = model.clone(); } if !effort.is_empty() { e.effort = effort.clone(); } if !mode.is_empty() { e.mode = mode.clone(); } if !resume.is_empty() { e.claude_id = resume.clone(); } }
+                Some(e) => { if !tp.is_empty() && e.project.is_empty() { e.project = tp.clone(); } if !tt.is_empty() && e.title.is_empty() { e.title = tt.clone(); } if !tr.is_empty() && e.role.is_empty() { e.role = tr.clone(); } e.cwd = cwd.clone(); e.last = now; if cred_dev == guest { e.by_id = guest.to_string(); } e.account = account.clone(); // (0.14.1) a device's typed start says the session's model and effort, Default (empty) too
+                    if typed || !model.is_empty() { e.model = model.clone(); } if typed || !effort.is_empty() { e.effort = effort.clone(); } if !mode.is_empty() { e.mode = mode.clone(); } if !resume.is_empty() { e.claude_id = resume.clone(); } }
                 None => v.push(RegEntry { sid: sid.clone(), cwd: cwd.clone(), model: model.clone(), effort: effort.clone(), mode: mode.clone(), claude_id: resume, last: now, by, by_id: guest.to_string(), account: account.clone(), project: tp.clone(), title: tt.clone(), role: tr.clone(), ..Default::default() }),
             });
             { let (i, g, t) = (inner.clone(), guest.to_string(), format!("{} · {} · {}", if tp.is_empty() { cwd.clone() } else { tp.clone() }, account, if mode.is_empty() { "manual".to_string() } else { mode.clone() })); std::thread::spawn(move || super::serverpeople::log(&i, &g, "session-started", &t)); }
@@ -584,6 +586,10 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
                 }
             }
             if key == sid && line.contains("\"type\":\"user\"") && !is_owner(inner, guest) && uses_owner_login(inner, &sid) { return Err("This session runs on the server owner's Claude login: as a member you can watch it, not write to it. Start a session of your own (it runs on your key or the company key).".into()) }
+            // (0.14.1) a new model for a running session: the machine's list keeps it, so a start the machine makes itself
+            // (after an update, for a task or a report) starts with it, not with the model of the session's first start
+            if key == sid && line.contains("set_model") { if let Ok(j) = serde_json::from_str::<serde_json::Value>(&line) { if j["type"] == "control_request" && j["request"]["subtype"] == "set_model" {
+                let m = j["request"]["model"].as_str().filter(|m| !crate::core::models::is_default(m)).unwrap_or("").to_string(); reg_touch(inner, &sid, |e| e.model = m); } } }
             let mut m = inner.sess.lock().unwrap();
             let s = m.get_mut(&key).filter(|s| !s.done).ok_or("not-running")?;
             if line.contains("\"type\":\"user\"") { s.busy = true; }

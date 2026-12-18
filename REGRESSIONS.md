@@ -857,3 +857,15 @@ When a new bug is reported and fixed, add it here in the same change.
     http or experimental. Test: `flux_that_writes_in_any_spelling_is_a_change`.
 217. **A result's chart is made once, never per frame; a JSON view draws at most 100 documents; more than 4 series are
     a dropdown** (review 0.14.0, #158 / #159).
+
+## Windows and a session's model (0.14.1)
+
+218. **A session's Claude always starts with the session's own model and effort** (the owner, 0.14.0: "it changed by
+    itself to Sonnet"; a session with no choice let Claude Code pick at each start while Tern showed the app's default,
+    and the turn's model was read from the last of every model it used, a subagent's). One function decides
+    (`Workspace::start_choice`: its choice, else Settings → Claude's; Default on purpose = Claude Code decides) for every
+    start: a message, a resume after a restart or an update, a new effort or mode, the helper, the CLI engine, a
+    machine (its list follows `/model`). A click is kept at once and confirmed by Claude Code, else said to apply from
+    the next start; another model reported is switched once and said. Tests: `a_session_starts_with_its_own_model_every_time`,
+    `a_model_click_is_kept_confirmed_and_never_lost`, `the_machine_keeps_a_sessions_new_model`,
+    `a_session_starts_with_its_choice_else_the_apps_default`.

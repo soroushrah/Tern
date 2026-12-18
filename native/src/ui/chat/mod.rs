@@ -1082,7 +1082,7 @@ impl Workspace {
         // (0.10.0) the chip says the model; with none chosen yet "Model" (it said "model", which a newcomer took for a label)
         let comp_w = self.panes_ui.get(&sid).map(|u| u.comp_w.clone()).unwrap_or_default();
         let fit = toolbar_fit(comp_w.get());
-        let model = crate::core::models::shown(s.convo.model.as_deref(), s.model_pref.as_deref()).or(Some(self.saved.settings.model.clone()).filter(|m| !m.is_empty())).unwrap_or("Model".into()); static MODEL_TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"-\d.*$").unwrap()); let model = MODEL_TAIL.replace(model.trim_start_matches("claude-"), "").to_string();
+        let model = self.session_model(&s.id).unwrap_or("Model".into()); static MODEL_TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"-\d.*$").unwrap()); let model = MODEL_TAIL.replace(model.trim_start_matches("claude-"), "").to_string();
         let mode_full = mode.clone();
         let mode = s.pending_mode.as_ref().map(|m| format!("{} → {}", mode_chip(&s.mode), mode_chip(m))).unwrap_or(mode_chip(&s.mode).to_string());
         // one wrapping row: an item that does not fit moves to the next line by itself; send stays at the right end of the last line
@@ -1115,7 +1115,7 @@ impl Workspace {
             ;
         let row = left
             .child(chipb("model").child(model).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Model").build(window, cx)).on_click(on!(|w, s, window, cx| w.open_choice("model", s, window, cx))))
-            .child(chipb("effort").child(s.effort.clone().or(Some(self.saved.settings.effort.clone()).filter(|e| !e.is_empty())).unwrap_or("Effort".into())).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Effort (how hard Claude thinks)").build(window, cx)).on_click(on!(|w, s, window, cx| w.open_choice("effort", s, window, cx))))
+            .child(chipb("effort").child(self.start_choice(&s.id).1.unwrap_or("Effort".into())).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Effort (how hard Claude thinks)").build(window, cx)).on_click(on!(|w, s, window, cx| w.open_choice("effort", s, window, cx))))
             .when_some(s.convo.ctx.zip(s.convo.window).filter(|(u, w)| *u > 0 && *w > 0), |d, (u, w)| d.child(context_ring(t, u, w).flex_none().relative().child(probe(format!("ring-{sid}"))).id(SharedString::from(format!("ring-{sid}"))).on_click(on!(|w, s, _, cx| w.open_screen(s, "context", cx)))))
             .when_some(rate, |d, r| d.child(chipb("meter").child(format!("{}%", if r.used > 1.0 { r.used.round() } else { (r.used * 100.).round() })).on_click(on!(|w, s, _, cx| w.open_screen(s, "usage", cx)))))
             .when(s.convo.cost > 0.0, |d| d.child(div().id(SharedString::from(format!("cost-{sid}"))).relative().child(probe(format!("cost-{sid}"))).flex_none().whitespace_nowrap().mr(px(8.)).text_size(px(12.5)).text_color(t.fa).child(fmt_cost(s.convo.cost))

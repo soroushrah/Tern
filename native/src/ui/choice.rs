@@ -59,7 +59,7 @@ impl Workspace {
                 { let built = [("", "Default", "Whatever Claude Code recommends for your plan"), ("claude-fable-5-2", "Fable 5.2", "Most capable. Best for hard, long-running work"), ("claude-opus-5-5", "Opus 5.5", "Deep reasoning and large refactors"), ("claude-sonnet-5-5", "Sonnet 5.5", "Fast and strong everyday coding"), ("claude-haiku-5-5", "Haiku 5.5", "Quickest and cheapest — small edits and questions"), ("opus[1m]", "Opus · 1M context", "Opus with the 1M-token window for huge codebases"), ("sonnet[1m]", "Sonnet · 1M context", "Sonnet with the 1M-token window"), ("opusplan", "Opus plans, Sonnet builds", "Opus in plan mode, Sonnet while editing — the best price/quality mix")];
                 let rows: Vec<crate::core::models::Row> = built.iter().map(|(v, _, _)| crate::core::models::Row { value: v.to_string(), resolved: None }).collect();
                 let cur = crate::core::models::current_row(&rows, Some(cur_model.as_str()), s.as_ref().and_then(|s| s.convo.model.as_deref()));
-                (built.iter().enumerate().map(|(i, (v, n, d))| Item { id: v.to_string(), name: n.to_string(), desc: d.to_string(), on: cur == Some(i), ..Default::default() }).collect(), format!("Current: {}", s.as_ref().and_then(|s| crate::core::models::shown(s.convo.model.as_deref(), s.model_pref.as_deref())).unwrap_or("Default".into()))) }
+                (built.iter().enumerate().map(|(i, (v, n, d))| Item { id: v.to_string(), name: n.to_string(), desc: d.to_string(), on: cur == Some(i), ..Default::default() }).collect(), format!("Current: {}", s.as_ref().and_then(|s| self.session_model(&s.id)).unwrap_or("Default".into()))) }
             }
             _ => (crate::core::files::history(&self.cwd_for(sid)).into_iter().map(|h| { let v = serde_json::to_value(&h).unwrap_or_default(); let mt = v["mtime"].as_u64().unwrap_or(0); let turns = v["turns"].as_u64().unwrap_or(0); let br = v["branch"].as_str().unwrap_or("").to_string();
                 Item { id: v["id"].as_str().unwrap_or("").into(), name: v["title"].as_str().unwrap_or("").into(), desc: format!("{turns} {}{}", if turns == 1 { "message" } else { "messages" }, if br.is_empty() { String::new() } else { format!(" · ⎇ {br}") }), badge: when(mt), on: false, group: day_group(mt).into() } }).collect(), String::new()),
@@ -77,7 +77,7 @@ impl Workspace {
     fn choice_pick(&mut self, it: Item, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.choice.take() else { return };
         match c.kind {
-            "model" => { self.set_model(&c.sid, &it.id, cx); self.flash(&format!("Model: {}", if it.id.is_empty() { "Default".to_string() } else { it.name.clone() }), cx); }
+            "model" => { self.set_model(&c.sid, &it.id, cx); }
             "effort" => { self.set_effort(&c.sid, &it.id, cx); }
             _ => { let cwd = self.cwd_for(&c.sid); let lines = crate::core::files::transcript(&cwd, &it.id); let msgs = crate::core::claude::msgs_from_transcript(&lines, &cwd); self.resume_session(&it.id, &it.name, msgs, &cwd, cx); }
         }

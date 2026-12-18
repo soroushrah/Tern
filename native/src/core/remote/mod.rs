@@ -1852,6 +1852,30 @@ mod link_tests {
         });
     }
 
+    /// (0.14.1) A session's new model (/model while it runs) is kept in the machine's list, so a start the machine makes
+    /// itself (after an update, for a task or a report) uses it, not the model of the first start; a typed start with
+    /// Default says so too.
+    #[test]
+    fn the_machine_keeps_a_sessions_new_model() {
+        let bin = tmp("claude-model").join("claude");
+        std::fs::write(&bin, "#!/bin/sh\necho '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cid-m\"}'\nwhile read l; do :; done\n").unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::rt().block_on(async {
+            let p = pair("model", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            a.start("m1", vec![], root.clone(), "sonnet".into()).await.unwrap();
+            let model = |a: Link, root: String| async move { let l = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap(); l.as_array().and_then(|l| l.iter().find(|e| e["sid"] == "m1")).map(|e| e["model"].as_str().unwrap_or("").to_string()).unwrap_or_default() };
+            assert_eq!(model(a.clone(), root.clone()).await, "sonnet");
+            a.send("m1", r#"{"type":"control_request","request_id":"x1","request":{"subtype":"set_model","model":"opus"}}"#.into()).await.unwrap();
+            assert_eq!(model(a.clone(), root.clone()).await, "opus", "the machine's list follows /model");
+            a.send("m1", r#"{"type":"control_request","request_id":"x2","request":{"subtype":"set_model","model":"default"}}"#.into()).await.unwrap();
+            assert_eq!(model(a.clone(), root.clone()).await, "", "Default: Claude Code decides");
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+    }
+
     #[test]
     fn a_session_belongs_to_the_machine_every_device_shows_it() {
         let bin = tmp("claude-shared").join("claude");
