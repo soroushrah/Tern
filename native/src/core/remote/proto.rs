@@ -13,13 +13,16 @@ pub const MAX_PRE: u32 = 16 * 1024;
 /// "auto_answers": the machine answers Claude's database and Docker questions set to Auto itself (devices leave them).
 /// "text_files": the machine reads and writes Claude's settings and memory files for a device (text_get / text_put).
 /// "server_team": the machine runs its projects' teams itself (tasks, reports, the Inbox, checks); devices show them.
-/// "server_auto": the machine runs its projects' automations itself (schedules, watchers, webhooks, files).
+/// "server_auto" (until 0.13.0): the machine ran its projects' automations of steps itself.
 /// "agents2": runs (0.8.1): the machine's queue and fixed path (agents_list, agents_task, agents_act, agents_limits).
 /// "typed_start": the machine builds Claude's start arguments itself from a Start's `opts` (any client sends what it
 /// wants, not Claude Code's command line). "conversations": the machine serves a session's conversation (Call
 /// conversation). "machine_load": the machine says its load, memory and disk (Call machine).
 /// "auto2_set_on" (0.10.0): an automation is turned On or Off by itself (only that field: another device's edit stays).
-pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe", "auto_answers", "text_files", "server_team", "server_auto", "typed_start", "conversations", "machine_load", "agents2", "auto2_set_on"];
+/// "mcp_connectors" (0.13.0): connectors are MCP servers (conn_add takes a pasted entry, conn_try lists its tools,
+/// conn_delete), "Tell me while I am away" is a webhook, an automation's "when" can be a session finishing. (0.13.0)
+/// "server_auto" is no longer said: the older automations of steps are gone.
+pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe", "auto_answers", "text_files", "server_team", "typed_start", "conversations", "machine_load", "agents2", "auto2_set_on", "mcp_connectors"];
 pub fn caps() -> Vec<String> { CAPS.iter().map(|c| c.to_string()).collect() }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

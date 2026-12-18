@@ -211,10 +211,8 @@ fn db280() -> f32 { 280. }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub active_id: Option<String>, pub settings: Settings, pub layout: Layout, #[serde(rename = "showTree", default = "yes")] pub show_tree: bool,
-    /// watchers and flows (Agents → Automations)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub automations: Vec<crate::core::automation::Automation>,
-    /// every automation paused at once (Agents → Pause all)
-    #[serde(rename = "automationsPaused", default, skip_serializing_if = "std::ops::Not::not")] pub automations_paused: bool,
+    // (0.13.0) the window's own automations ("automations", "automationsPaused") are gone: automations live on a
+    // machine (this device's engine, a server). An old state file's fields are left unread (never a parse error).
     /// the user's own automation ideas (Agents → New automation → My ideas)
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub ideas: Vec<crate::core::automation::Idea>,
     /// (0.11.1) the shell tabs of projects on this device, opened again at the next start (as VS Code does): where,
@@ -357,7 +355,7 @@ pub fn run_dir(p: &Project, cwd: &str) -> String {
 }
 pub fn uid() -> String { let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0); format!("{:08x}", (n as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 32) }
 
-impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, automations: vec![], automations_paused: false, ideas: vec![], terms: vec![], main_window: None, windows: vec![] } } }
+impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, ideas: vec![], terms: vec![], main_window: None, windows: vec![] } } }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct SavedTerm { /** (0.12.0) its tab's id, kept (a window of its own holding it opens again with it) */ #[serde(default, skip_serializing_if = "String::is_empty")] pub id: String, pub proj: String, pub title: String, pub cwd: String, #[serde(default)] pub text: String }
 
@@ -373,6 +371,30 @@ mod state_file_tests {
         let s: super::Saved = serde_json::from_value(v).expect("an old state opens");
         assert_eq!(s.settings.theme, "light");
         assert!(serde_json::to_value(&s).unwrap()["settings"].get("sounds").is_none());
+    }
+    /// (0.13.0) The window's own automations are gone: a state with an old `automations` array (and Pause all's flag)
+    /// still opens, every other part kept, and nothing of them is written back.
+    #[test]
+    fn a_state_with_old_automations_still_opens() {
+        let mut v = serde_json::to_value(super::Saved::default()).unwrap();
+        v["automations"] = serde_json::json!([{ "id": "au1", "name": "Always answer on chat (fast)", "enabled": false, "project": "/x/shop",
+            "trigger": { "kind": "watch", "prompt": "the newest unanswered message", "every_min": 1, "tools": ["mcp__chat__read"] },
+            "steps": [{ "kind": "act", "prompt": "reply", "tools": ["mcp__chat__send"] }, { "kind": "unknown_kind", "x": 1 }],
+            "runs": [{ "id": "r1", "started": 1, "steps": ["done"], "status": "done" }], "consent": ["mcp__chat__send"], "consent_at": 5 }]);
+        v["automationsPaused"] = serde_json::json!(true);
+        v["settings"]["theme"] = serde_json::json!("light");
+        v["ideas"] = serde_json::json!([{ "id": "i1", "title": "Nightly", "words": "Every night…" }]);
+        let s: super::Saved = serde_json::from_value(v.clone()).expect("a state with old automations opens");
+        assert_eq!((s.settings.theme.as_str(), s.ideas.len()), ("light", 1));
+        let back = serde_json::to_value(&s).unwrap();
+        assert!(back.get("automations").is_none() && back.get("automationsPaused").is_none(), "nothing of them is written back");
+        // and through the file loader (the path Tern takes at start): read, not set aside as unreadable
+        let d = std::env::temp_dir().join(format!("tern-state-oldauto-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("state.json"); std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+        let got = super::load_file(&p, || None);
+        assert_eq!(got.settings.theme, "light");
+        assert!(!std::fs::read_dir(&d).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("unreadable")), "kept as it is, never set aside");
+        let _ = std::fs::remove_dir_all(&d);
     }
     /// (0.10.0) tern_run of a worktree session runs in its own worktree (it ran in the main checkout and tested code it
     /// never changed); a session in the project runs in the project's folder.

@@ -227,7 +227,7 @@ impl Workspace {
     }
     pub fn close_session(&mut self, sid: &str, cx: &mut Context<Self>) {
         // its open tasks fail: whoever handed them hears it, automation runs waiting on it end
-        self.team_task_gone(sid, "Its session was closed", cx);
+        self.team_cancel(sid, None, "Its session was closed", cx);
         // a session on another machine: closed there too (other devices no longer get it)
         let cwd = self.cwd_for(sid);
         if crate::core::remote::is_remote(&cwd) {
