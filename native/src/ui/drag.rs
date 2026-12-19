@@ -7,7 +7,9 @@
 //! - `Pressed`: a press on a window drag area (the empty part of a top bar, or the only tab of a window); its first
 //!   move hands the window to macOS (`Effect::NativeMove`).
 //! - `InBar`: Tern owns the drag; the tab is live in a bar (its own: reordering; or another window's). GPUI only saw
-//!   the 2 pt threshold and its drag is stopped.
+//!   the 2 pt threshold and its drag is stopped. (0.14.2) It carries the pointer: the grabbed tab is drawn lifted
+//!   under it, along its bar (`Drag::lifted`), and the other tabs slide aside as its place changes (Chrome, Safari,
+//!   VS Code; drawn by `ui::tablift`, the one path every bar's tabs take).
 //! - `Carry`: a window is carried (by macOS when it got the press; else it follows the pointer, as Chrome's Mac move
 //!   loop does); over a bar that takes its tab a line shows the place and the window turns see-through; let go there,
 //!   the tab joins that bar and the emptied window closes.
@@ -44,7 +46,8 @@ pub enum Drag {
     #[default]
     Idle,
     Pressed { win: u64, g: Option<Grab>, at: DPt },
-    InBar { g: Grab, at: Slot, moved: bool },
+    /// `p`: the pointer now (the grabbed tab follows it along its bar)
+    InBar { g: Grab, at: Slot, moved: bool, p: DPt },
     Carry { g: Grab, win: u64, by: Mover, over: Option<Slot> },
 }
 
@@ -114,7 +117,7 @@ pub fn step(d: Drag, i: Input, f: &Facts) -> (Drag, Vec<Effect>) {
             (d, e)
         }
         (Drag::Idle, Input::Press { win, g, at }) => (Drag::Pressed { win, g, at }, vec![]),
-        (Drag::Idle, Input::Begin(g)) => { let at = g.home_slot(); (Drag::InBar { g, at, moved: false }, vec![]) }
+        (Drag::Idle, Input::Begin(g)) => { let (at, p) = (g.home_slot(), g.p0); (Drag::InBar { g, at, moved: false, p }, vec![]) }
         (Drag::Pressed { win, g, at }, Input::Move(p)) => {
             if p.dist(at) < SLOP { return (Drag::Pressed { win, g, at }, vec![]) }
             match g {
@@ -124,19 +127,20 @@ pub fn step(d: Drag, i: Input, f: &Facts) -> (Drag, Vec<Effect>) {
             }
         }
         (Drag::Pressed { .. }, Input::Release(_) | Input::Cancel) => (Drag::Idle, vec![]),
-        (Drag::InBar { g, at, moved }, Input::Move(p)) => match f.target.clone() {
-            Some(t) if t == at => (Drag::InBar { g, at, moved }, vec![]),
+        // (every move redraws the grabbed tab under the pointer: `p` is part of the state)
+        (Drag::InBar { g, at, moved, .. }, Input::Move(p)) => match f.target.clone() {
+            Some(t) if t == at => (Drag::InBar { g, at, moved, p }, vec![]),
             // off its own bar to another bar only when tabs may leave their bar
-            Some(t) if t.win == g.src && t.bar == g.bar || f.drag_out => { let e = vec![E::Put(g.piece.clone(), t.clone())]; (Drag::InBar { g, at: t, moved: true }, e) }
-            Some(_) => (Drag::InBar { g, at, moved }, vec![]),
-            None if !f.drag_out => (Drag::InBar { g, at, moved }, vec![]),
+            Some(t) if t.win == g.src && t.bar == g.bar || f.drag_out => { let e = vec![E::Put(g.piece.clone(), t.clone())]; (Drag::InBar { g, at: t, moved: true, p }, e) }
+            Some(_) => (Drag::InBar { g, at, moved, p }, vec![]),
+            None if !f.drag_out => (Drag::InBar { g, at, moved, p }, vec![]),
             None => {
                 let (id, at) = (f.next_id, f.tear_at);
                 let e = vec![E::TearOff { id, piece: g.piece.clone(), at }];
                 (Drag::Carry { g, win: id, by: Mover::Follow { off: p - at }, over: None }, e)
             }
         },
-        (Drag::InBar { g, at, moved }, Input::Release(_)) => {
+        (Drag::InBar { g, at, moved, .. }, Input::Release(_)) => {
             if !moved && at.win == g.src && f.on_own_tab { return (Drag::Idle, vec![E::Click(g.piece.clone(), g.src), E::Done]) }
             let mut e = vec![E::Hint(None)];
             if at.win != g.src { e.push(E::Front(at.win)); }
@@ -181,6 +185,11 @@ impl Drag {
     pub fn grab(&self) -> Option<&Grab> { match self { Drag::InBar { g, .. } | Drag::Carry { g, .. } => Some(g), Drag::Pressed { g, .. } => g.as_ref(), Drag::Idle => None } }
     /// The window carried now (skipped when finding the bar under the pointer).
     pub fn carried(&self) -> Option<u64> { match self { Drag::Carry { win, .. } => Some(*win), _ => None } }
+    /// (0.14.2) The tab lifted in a bar now, and where its top left goes on the desktop: under the pointer, held where
+    /// it was taken (the bar's drawing keeps it along the bar and inside it).
+    pub fn lifted(&self) -> Option<(&Slot, &Piece, DPt)> {
+        match self { Drag::InBar { g, at, p, .. } => Some((at, &g.piece, *p - (g.p0 - g.tab))), _ => None }
+    }
 }
 
 #[cfg(test)]
@@ -198,9 +207,14 @@ mod tests {
         let f = facts();
         // a tab: inside its bar it reorders, live
         let (d, e) = step(Drag::Idle, Input::Begin(g(0)), &f);
-        assert_eq!(d, Drag::InBar { g: g(0), at: slot(0, "file", 0), moved: false }); assert!(e.is_empty());
+        assert_eq!(d, Drag::InBar { g: g(0), at: slot(0, "file", 0), moved: false, p: p(110., 20.) }); assert!(e.is_empty());
+        assert_eq!(d.lifted().map(|l| l.2), Some(p(100., 10.)), "lifted where it was");
+        // (0.14.2) a move within its slot: the tab follows the pointer (taken 10 right of its left edge)
+        let (d, e) = step(d, Input::Move(p(130., 22.)), &Facts { target: Some(slot(0, "file", 0)), ..f.clone() });
+        assert!(e.is_empty()); assert_eq!(d.lifted().map(|l| (l.0.index, l.2)), Some((0, p(120., 12.))));
         let (d, e) = step(d, Input::Move(p(200., 20.)), &Facts { target: Some(slot(0, "file", 2)), ..f.clone() });
         assert_eq!(e, vec![Effect::Put(piece(), slot(0, "file", 2))]);
+        assert_eq!(d.lifted().map(|l| (l.0.index, l.2)), Some((2, p(190., 10.))), "in its new place, still under the pointer");
         // over another window's bar: it joins it, live
         let (d, e) = step(d, Input::Move(p(900., 20.)), &Facts { target: Some(slot(3, "any", 1)), ..f.clone() });
         assert_eq!(e, vec![Effect::Put(piece(), slot(3, "any", 1))]);

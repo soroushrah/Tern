@@ -612,7 +612,7 @@ impl Workspace {
             let drag_id = x.id.clone();
             let renaming = self.chat.sess_rename.as_ref().filter(|(s, _)| *s == x.id).map(|(_, i)| i.clone());
             let busy = is_busy(x);
-            div().id(SharedString::from(format!("stab-{}", x.id))).group(SharedString::from(format!("stab-{}", x.id))).relative().child(probe(format!("stab-{}", x.id))).child(self.wins.geo(gw, crate::ui::wins::main_key("session", &x.id)))
+            let tab = div().id(SharedString::from(format!("stab-{}", x.id))).group(SharedString::from(format!("stab-{}", x.id))).relative().child(probe(format!("stab-{}", x.id)))
                 .when(hint == Some(si), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(shown_n) && si + 1 == shown_n, |d| d.border_r_2().border_color(t.clay)).h(px(30.)).max_w(px(150.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).flex_none()
                 .text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
                 .when(shown && !on, |d| d.border_b_2().border_color(t.clay.opacity(0.55))).when_some(x.color.clone(), |d, c| d.border_b_2().border_color(hex(&c)))
@@ -630,7 +630,8 @@ impl Workspace {
                 .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = Some((menu.clone(), e.position)); cx.notify(); }))
                 // drag a tab onto another to put it there (left of it when moving left, right of it when moving right)
                 // (0.12.0) out of the bar, into a window of its own
-                .on_drag(TabDrag::tab(crate::core::store::Piece { kind: "session".into(), id: drag_id, pid: p.id.clone() }, x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
+                .on_drag(TabDrag::tab(crate::core::store::Piece { kind: "session".into(), id: drag_id, pid: p.id.clone() }, x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx));
+            self.bar_tab(tab, gw, "session", crate::ui::wins::main_key("session", &x.id), ("session", &x.id))
         }).collect::<Vec<_>>();
         let splits = ["1", "2c", "2r", "3", "4"].map(|s| { let on = p.split == s; div().id(SharedString::from(format!("sp-{s}"))).relative().child(probe(format!("sp-{s}"))).w(px(28.)).h(px(24.)).rounded(px(7.)).flex().items_center().justify_center()
             .when(on, |d| d.bg(t.clay)).when(!on, |d| d.hover(|x| x.bg(t.hover))).child(gpui_kit::svg().path(SharedString::from(format!("tern/sp{s}.svg"))).w(px(18.)).h(px(14.)).text_color(if on { t.on_clay } else { t.mu }))
@@ -1064,7 +1065,7 @@ impl Workspace {
         let cli = s.engine.as_deref() == Some("cli") && !remote_proj;
         let draft_empty = self.draft(&sid).trim().is_empty();
         let mode = s.pending_mode.as_ref().map(|m| format!("{} → {} after this turn", mode_label(&s.mode), mode_label(m))).unwrap_or(mode_label(&s.mode).to_string());
-        let rate = self.chat.rate_five.clone();
+        let rate = self.acct_seen(&sid).five;
         let l = |w: &mut Workspace, f: &dyn Fn(&mut Workspace, &str, &mut Window, &mut Context<Workspace>), sid: &str, window: &mut Window, cx: &mut Context<Workspace>| f(w, sid, window, cx);
         let _ = l;
         macro_rules! on { ($f:expr) => {{ let s = sid.clone(); cx.listener(move |w: &mut Workspace, _: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut Context<Workspace>| { let f: &dyn Fn(&mut Workspace, &str, &mut Window, &mut Context<Workspace>) = &$f; f(w, &s, window, cx); }) }}; }

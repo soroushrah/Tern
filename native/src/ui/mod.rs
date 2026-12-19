@@ -52,6 +52,8 @@ pub mod editx;
 pub mod wins;
 pub mod desk;
 pub mod drag;
+// (0.14.2) a tab being sorted: lifted under the pointer, the others sliding aside
+pub mod tablift;
 // (0.9.1) the Debug panel, breakpoints in the gutter, debug keys
 pub mod debugui;
 // (0.9.1) the ▶ of Go, Rust and Python tests and programs in the gutter, organize imports on save

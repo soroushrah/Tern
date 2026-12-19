@@ -617,7 +617,7 @@ impl Workspace {
             let on = Some(&p.id) == active.as_ref(); let id = p.id.clone(); let close = p.id.clone();
             let piece = crate::core::store::Piece { kind: "project".into(), id: p.id.clone(), pid: p.id.clone() };
             let ren = self.proj_rename.as_ref().filter(|(r, _)| *r == p.id).map(|(_, i)| i.clone()); let menu = p.id.clone();
-            let tab = div().id(SharedString::from(format!("ptab-{}", p.id))).relative().child(probe(format!("ptab-{}", p.id))).child(self.wins.geo(gw, crate::ui::wins::main_key("project", &p.id))).h(px(32.))
+            let tab = div().id(SharedString::from(format!("ptab-{}", p.id))).relative().child(probe(format!("ptab-{}", p.id))).h(px(32.))
                 .when(hint == Some(i), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(n) && i + 1 == n, |d| d.border_r_2().border_color(t.clay)).px(px(12.)).rounded(px(10.)).flex().items_center().gap(px(8.))
                 .text_size(px(14.)).font_weight(FontWeight::MEDIUM).border_1()
                 .when(on, |d| d.bg(t.island2).border_color(t.bd2).text_color(t.tx)).when(!on, |d| d.border_color(gpui_kit::transparent_black()).text_color(t.mu).hover(|s| s.bg(t.hover)))
@@ -644,7 +644,9 @@ impl Workspace {
                 .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = None; w.proj_menu = Some((menu.clone(), e.position)); cx.notify(); }));
             // (0.13.0) out of the bar it becomes a project window of its own; onto another window's project tabs it joins them
             // (renaming it: a drag selects its text, never moves the window)
-            if only && ren.is_none() { self.tab_area(tab, gw, piece, cx).into_any_element() } else { tab.on_drag(crate::ui::chat::TabDrag::tab(piece, p.name.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx)).into_any_element() }
+            let key = crate::ui::wins::main_key("project", &p.id);
+            let tab = if only && ren.is_none() { self.tab_area(tab, gw, piece, cx) } else { tab.on_drag(crate::ui::chat::TabDrag::tab(piece, p.name.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx)) };
+            self.bar_tab(tab, gw, "project", key, ("project", &p.id))
         }).collect::<Vec<_>>();
         // (0.14.1) the bar's empty parts move the window (Tern owns its title bar: `drag_area`)
         div().h(px(48.)).flex_none().flex().items_center().gap(px(14.)).pr(px(14.))
@@ -682,10 +684,10 @@ impl Workspace {
             // the open files: hide them all to give Claude the middle, and bring them back (opening a file does too)
             .when(files_btn, |d| d.child(btn("rail-files", files_on).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Files").build(window, cx)).child(probe("rail-files")).relative().child(icon("files", 18., if files_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| w.toggle_files(cx)))))
             // Review, with how many files of this project are changed (a quiet badge instead of a card in the chat)
-            .child(self.rail_piece(btn("rail-review", rev_on), "review", cx).relative().child(probe("rail-review")).child(icon("diff", 18., if rev_on { t.blue } else { t.mu }))
+            .child(self.rail_tab(self.rail_piece(btn("rail-review", rev_on), "review", cx).relative().child(probe("rail-review")).child(icon("diff", 18., if rev_on { t.blue } else { t.mu }))
                 .when(n_changed > 0, |d| d.child(div().absolute().top(px(2.)).right(px(1.)).min_w(px(16.)).h(px(16.)).px(px(4.)).rounded(px(8.)).bg(t.clay).text_color(t.on_clay).text_size(px(10.)).font_weight(FontWeight::BOLD).flex().items_center().justify_center()
                     .child(probe("rail-review-n")).child(if n_changed > 99 { "99+".to_string() } else { n_changed.to_string() })))
-                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if n_changed > 0 { format!("Review · {n_changed} changed file{}", if n_changed == 1 { "" } else { "s" }) } else { "Review".to_string() }).build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Review { Center::Editor } else { Center::Review }; cx.notify(); })))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if n_changed > 0 { format!("Review · {n_changed} changed file{}", if n_changed == 1 { "" } else { "s" }) } else { "Review".to_string() }).build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Review { Center::Editor } else { Center::Review }; cx.notify(); })), "review"))
             // Database: connections, tables, SQL consoles
             // the database tabs: hide them to give Claude (or the terminal) the middle, and bring them back
             .when(self.center == Center::Database && !self.db_visible().is_empty(), |d| { let on = !self.db.hide_tabs; d.child(btn("rail-dbtabs", on).relative().child(probe("rail-dbtabs")).child(icon("files", 18., if on { t.blue } else { t.mu }))
@@ -694,21 +696,21 @@ impl Workspace {
             // Agents: the team, the Inbox, automations (a dot when something needs you)
             // (0.10.0) with what waits on the machines and This Mac's engine (their last lists)
             .child({ let (_, needs, review) = self.agents_counts(); let (n2, r2) = self.agents2_counts(); let (needs, review) = (needs + n2, review + r2); let on = self.center == Center::Agents; let n = needs + review;
-                self.rail_piece(btn("rail-agents", on), "agents", cx).relative().child(probe("rail-agents")).child(icon("spark", 18., if on { t.blue } else { t.mu }))
+                self.rail_tab(self.rail_piece(btn("rail-agents", on), "agents", cx).relative().child(probe("rail-agents")).child(icon("spark", 18., if on { t.blue } else { t.mu }))
                     .when(n > 0, |d| d.child(div().absolute().top(px(2.)).right(px(1.)).min_w(px(16.)).h(px(16.)).px(px(4.)).rounded(px(8.)).bg(if needs > 0 { t.amber } else { t.clay }).text_color(t.on_clay).text_size(px(10.)).font_weight(FontWeight::BOLD).flex().items_center().justify_center().child(n.to_string())))
                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if needs > 0 { format!("Agents · {needs} need you") } else if review > 0 { format!("Agents · {review} to review") } else { "Agents: team, Inbox, automations".to_string() }).build(window, cx))
                     // a second click hides it again, as every other view's button does
-                    .on_click(cx.listener(|w, _, _, cx| { if w.center == Center::Agents { w.center = Center::Editor; cx.notify(); } else { w.open_agents(cx); } })) })
+                    .on_click(cx.listener(|w, _, _, cx| { if w.center == Center::Agents { w.center = Center::Editor; cx.notify(); } else { w.open_agents(cx); } })), "agents") })
             // Docker: this Mac, the other Mac, servers
-            .child(self.rail_piece(btn("rail-docker", self.center == Center::Docker), "docker", cx).relative().child(probe("rail-docker")).child(icon("box", 18., if self.center == Center::Docker { t.blue } else { t.mu })).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Docker").build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Docker { Center::Editor } else { Center::Docker }; if w.center == Center::Docker { w.dk_refresh(true); } cx.notify(); })))
+            .child(self.rail_tab(self.rail_piece(btn("rail-docker", self.center == Center::Docker), "docker", cx).relative().child(probe("rail-docker")).child(icon("box", 18., if self.center == Center::Docker { t.blue } else { t.mu })).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Docker").build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Docker { Center::Editor } else { Center::Docker }; if w.center == Center::Docker { w.dk_refresh(true); } cx.notify(); })), "docker"))
             // Web: bookmarks and pages
-            .child(self.rail_piece(btn("rail-web", self.center == Center::Web), "web", cx).relative().child(probe("rail-web")).child(icon("web", 18., if self.center == Center::Web { t.blue } else { t.mu })).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Web").build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Web { Center::Editor } else { Center::Web }; cx.notify(); })))
+            .child(self.rail_tab(self.rail_piece(btn("rail-web", self.center == Center::Web), "web", cx).relative().child(probe("rail-web")).child(icon("web", 18., if self.center == Center::Web { t.blue } else { t.mu })).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Web").build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Web { Center::Editor } else { Center::Web }; cx.notify(); })), "web"))
             .when(self.center == Center::Web && !self.web_visible().is_empty(), |d| { let on = !self.web.hide_tabs; d.child(btn("rail-webtabs", on).relative().child(probe("rail-webtabs")).child(icon("files", 18., if on { t.blue } else { t.mu }))
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if on { "Hide the pages" } else { "Show the pages" }).build(window, cx))
                 .on_click(cx.listener(|w, _, _, cx| { w.web.hide_tabs = !w.web.hide_tabs; cx.notify(); }))) })
-            .child(self.rail_piece(btn("rail-db", self.center == Center::Database), "database", cx).relative().child(probe("rail-db")).child(icon("database", 18., if self.center == Center::Database { t.blue } else { t.mu })).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Databases").build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Database { Center::Editor } else { Center::Database }; cx.notify(); })))
+            .child(self.rail_tab(self.rail_piece(btn("rail-db", self.center == Center::Database), "database", cx).relative().child(probe("rail-db")).child(icon("database", 18., if self.center == Center::Database { t.blue } else { t.mu })).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Databases").build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Database { Center::Editor } else { Center::Database }; cx.notify(); })), "database"))
             .child(btn("rail-claude", self.show_claude).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Claude (⌘2)").build(window, cx)).child(claude_mark(20., (!self.show_claude).then_some(t.mu))).on_click(cx.listener(|w, _, _, cx| { w.show_claude = !w.show_claude; cx.notify(); })))
-            .child(self.rail_piece(self.debug_rail_btn(t, cx), "debug", cx))
+            .child(self.rail_tab(self.rail_piece(self.debug_rail_btn(t, cx), "debug", cx), "debug"))
             .child(btn("rail-term", term_on).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Terminal").build(window, cx)).child(icon("term", 18., if term_on { t.blue } else { t.mu })).on_click(cx.listener(move |w, _, _, cx| { if term_on { w.show_term = false; } else if w.proj_terms().next().is_none() { w.open_term(cx); } else { w.show_term = true; } cx.notify(); })))
             .child(div().flex_1())
             .child(btn("rail-settings", false).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Settings (⌘,)").build(window, cx)).child(icon("gear", 18., t.mu)).on_click(cx.listener(|w, _, window, cx| w.open_overlay("settings", window, cx))))
@@ -834,18 +836,19 @@ impl Workspace {
         let order = tabs.clone(); let tt = *t;
         let hint = self.wins.hint_at(gw, "file");
         let pid = p.id.clone();
-        let on = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| {
+        let on = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| -> AnyElement {
             let (p1, p2) = (path.clone(), path.clone());
             let title = path.rsplit('/').next().unwrap_or(&path).to_string();
             let i = order.iter().position(|x| *x == path).unwrap_or(0); let n = order.len();
             let (pm, pid, pid2) = (path.clone(), pid.clone(), pid.clone());
-            d.on_click(cx.listener(move |w, _, window, cx| w.open_file(&p1, window, cx)))
-                .child(self.wins.geo(gw, crate::ui::wins::main_key("file", &path)))
+            let key = crate::ui::wins::main_key("file", &path);
+            let d = d.on_click(cx.listener(move |w, _, window, cx| w.open_file(&p1, window, cx)))
                 .when(hint == Some(i), |d| d.border_l_2().border_color(tt.clay)).when(hint == Some(n) && i + 1 == n, |d| d.border_r_2().border_color(tt.clay))
                 // (0.12.0) a right-click: Move Tab to New Window, Close Tab
                 .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.wins.tab_menu = Some((crate::core::store::Piece { kind: "file".into(), id: pm.clone(), pid: pid.clone() }, e.position)); cx.notify(); }))
                 // drag a file tab onto another to put it there; (0.12.0) out of the bar, into a window of its own
-                .on_drag(crate::ui::chat::TabDrag::tab(crate::core::store::Piece { kind: "file".into(), id: p2, pid: pid2 }, title), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
+                .on_drag(crate::ui::chat::TabDrag::tab(crate::core::store::Piece { kind: "file".into(), id: p2, pid: pid2 }, title), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx));
+            self.bar_tab(d, gw, "file", key, ("file", &path))
         };
         let close = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| d.on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { cx.stop_propagation(); if e.modifiers().alt { w.close_other_tabs(&path, cx); } else { w.close_tab(&path, cx); } }));
         let mut a = island(t).flex_1()
@@ -1210,7 +1213,7 @@ impl Workspace {
         v.extend(choice.into_iter().map(|e| e.into_any_element()));
         v.extend(popup.into_iter().map(|e| e.into_any_element()));
         v.extend(askpop.into_iter().map(|e| e.into_any_element()));
-        // (0.13.0) This Window / New Window for a project being opened
+        // (0.13.0) This Tab / New Tab for a project being opened
         v.extend(self.where_card(&t, cx));
         v.extend(self.close_card(&t, cx));
         v.extend(smenu.into_iter().map(|e| e.into_any_element()));

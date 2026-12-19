@@ -802,17 +802,17 @@ impl Workspace {
             .child(div().id("db-tabs").relative().child(self.wins.geo(gw, "bar:db".into())).flex_1().min_w_0().flex().items_center().gap(px(4.)).overflow_x_scroll().children(self.db_visible().into_iter().enumerate().map(|(i, x)| { let on = active.as_deref() == Some(&x.id); let (id1, id2) = (x.id.clone(), x.id.clone());
                 let (drag_id, menu_id, pid) = (x.id.clone(), x.id.clone(), x.project.clone());
                 let env = conns.iter().find(|c| c.id == x.conn).map(|c| c.env).unwrap_or_default();
-                div().id(SharedString::from(format!("dbtab-{}", x.id))).relative().child(probe(format!("dbtab-{}", x.id))).flex_none().cursor_pointer().h(px(30.)).max_w(px(220.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(8.)).text_size(px(13.))
+                self.bar_tab(div().id(SharedString::from(format!("dbtab-{}", x.id))).relative().child(probe(format!("dbtab-{}", x.id))).flex_none().cursor_pointer().h(px(30.)).max_w(px(220.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(8.)).text_size(px(13.))
                     .when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
                     .child(div().size(px(6.)).rounded(px(3.)).bg(env_color(t, env))).child(icon(if matches!(x.kind, TabKind::Console { .. }) { "term" } else { "table" }, 12., t.mu))
                     .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone()))
                     .child(div().id(SharedString::from(format!("dbtabx-{}", x.id))).relative().child(probe(format!("dbtabx-{}", x.id))).flex_none().rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 11., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.db_close_tab(&id2, true, cx); })))
                     .on_click(cx.listener(move |w, _, _, cx| { w.db.active = Some(id1.clone()); cx.notify(); }))
                     // (0.12.0) drag onto another tab to put it there; out of the bar, into a window of its own; a right-click: its menu
-                    .child(self.wins.geo(gw, crate::ui::wins::main_key("db", &x.id)))
                     .when(hint == Some(i), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(n) && i + 1 == n, |d| d.border_r_2().border_color(t.clay))
                     .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.wins.tab_menu = Some((crate::core::store::Piece { kind: "db".into(), id: menu_id.clone(), pid: pid.clone() }, e.position)); cx.notify(); }))
-                    .on_drag(crate::ui::chat::TabDrag::tab(crate::core::store::Piece { kind: "db".into(), id: drag_id, pid: x.project.clone() }, x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
+                    .on_drag(crate::ui::chat::TabDrag::tab(crate::core::store::Piece { kind: "db".into(), id: drag_id, pid: x.project.clone() }, x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx)),
+                    gw, "db", crate::ui::wins::main_key("db", &x.id), ("db", &x.id))
                      })))
             .when(!conns.is_empty(), |d| d.child(div().id("db-tab-new").relative().child(probe("db-tab-new")).cursor_pointer().size(px(28.)).flex_none().flex().items_center().justify_center().rounded(px(8.)).hover(|s| s.bg(t.hover)).child(icon("plus", 14., t.mu))
                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("New SQL console").build(window, cx))

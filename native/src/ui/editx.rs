@@ -423,7 +423,7 @@ impl Workspace {
     fn group_view(&mut self, t: &Theme, p: &crate::core::store::Project, i: usize, g: &ex::EditorGroup, shown: &mut Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let active = g.active.clone();
         let dirty: Vec<String> = g.tabs.iter().filter(|x| self.editors.is_dirty(x, cx)).cloned().collect();
-        let on = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| d.on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, _, window, cx| { w.editx_focus_group(i, window, cx); w.open_file(&path, window, cx); }));
+        let on = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| d.on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, _, window, cx| { w.editx_focus_group(i, window, cx); w.open_file(&path, window, cx); })).into_any_element();
         let close = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| d.on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.group_close_tab(i, &path, cx); }));
         let gtabs: Vec<String> = g.tabs.iter().filter(|x| !self.wins.elsewhere("file", x)).cloned().collect();
         let mut a = island(t).flex_1().child(crate::ui::editor::tabs_bar(t, &p.root, &gtabs, &self.editors.gone, active.as_deref(), &|x| dirty.iter().any(|d| d == x), &p.touched, &on, &close));

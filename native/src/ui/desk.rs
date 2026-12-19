@@ -24,8 +24,8 @@ pub fn dpt(x: f32, y: f32) -> DPt { DPt { x, y } }
 impl std::ops::Add for DPt { type Output = DPt; fn add(self, o: DPt) -> DPt { dpt(self.x + o.x, self.y + o.y) } }
 impl std::ops::Sub for DPt { type Output = DPt; fn sub(self, o: DPt) -> DPt { dpt(self.x - o.x, self.y - o.y) } }
 impl DPt {
-    /// The window-local point of this desktop point, for a window whose top left is `origin`.
-    #[cfg(test)]
+    /// The window-local point of this desktop point, for a window whose top left is `origin` (0.14.2: also where a
+    /// lifted tab is drawn, `Workspace::drag_input`).
     pub fn local_in(self, origin: DPt) -> gpui_kit::Point<Pixels> { gpui_kit::point(gpui_kit::px(self.x - origin.x), gpui_kit::px(self.y - origin.y)) }
     pub fn dist(self, o: DPt) -> f32 { ((self.x - o.x).powi(2) + (self.y - o.y).powi(2)).sqrt() }
 }

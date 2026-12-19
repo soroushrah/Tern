@@ -1,0 +1,18 @@
+{
+  "type": "rate_limit_event",
+  "rate_limit_info": {
+    "status": "allowed",
+    "resetsAt": 1797739200,
+    "rateLimitType": "seven_day",
+    "overageStatus": "rejected",
+    "overageDisabledReason": "text",
+    "isUsingOverage": false,
+    "unifiedWindows": {
+      "five_hour": { "utilization": 0.25, "resetsAt": 1797682800, "status": "allowed" },
+      "seven_day": { "utilization": 0.6, "resetsAt": 1797739200, "status": "allowed" }
+    },
+    "usageScopes": { "others": {} }
+  },
+  "uuid": "text",
+  "session_id": "text"
+}

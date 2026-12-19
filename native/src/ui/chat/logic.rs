@@ -1,7 +1,7 @@
 //! The Claude sessions of the workspace: a 1:1 port of the session actions in src/lib/store.ts (send, queue, stop,
 //! answer cards, modes, engines, model/effort, restart, fork, rewind, `!` commands, checkpoints, turn end) and of the
 //! event routing (wireClaude / applyEv / cliQueue / onTurnEnd).
-use crate::core::claude::{self, Ev, Msg, Tool, ToolState, Usage, Window5};
+use crate::core::claude::{self, Ev, Msg, Tool, ToolState, Usage};
 use crate::core::engine::{EngineEv, StartOpts};
 use crate::core::files;
 use crate::core::session::{self, Convo, Status};
@@ -89,8 +89,9 @@ pub struct Live {
     pub helpers: HashSet<String>,
     pub cli_q: HashMap<String, VecDeque<Ev>>,
     pub cli_busy: HashSet<String>,
-    pub rate_five: Option<Window5>,
-    pub rate_week: Option<Window5>,
+    /// (0.14.2) the plan windows Claude Code last sent with its answers, per account (`Workspace::acct_id`): a token's
+    /// limits come only this way, and two accounts never show each other's
+    pub rates: HashMap<String, crate::core::usage::Seen>,
     pub screens: HashMap<String, vt100::Parser>,
     pub drafts: HashMap<String, String>,
     /// CLI engine: lines waiting until the CLI has started (its SessionStart hook), so a first message is never typed too early
@@ -1006,7 +1007,12 @@ impl Workspace {
     /// One event into the session, and what follows from it: files touched, notifications, end of turn.
     pub fn apply_ev(&mut self, id: &str, ev: Ev, _window: &mut Window, cx: &mut Context<Self>) {
         if self.sess(id).is_some_and(|s| s.engine.as_deref() == Some("cli")) && self.is_dup_text(id, &ev) { return }
-        if let Ev::Rate { five, week } = &ev { if five.is_some() { self.chat.rate_five = five.clone(); } if week.is_some() { self.chat.rate_week = week.clone(); } return }
+        if let Ev::Rate { five, week } = &ev {
+            let Some(acct) = self.proj_of(id).map(|p| self.acct_id(p)) else { return };
+            let r = self.chat.rates.entry(acct).or_default();
+            if five.is_some() { r.five = five.clone(); } if week.is_some() { r.week = week.clone(); }
+            return
+        }
         let name = self.proj_of(id).map(|p| p.name.clone()).unwrap_or_default();
         let wt = self.sess(id).is_some_and(|s| s.wt.is_some());
         let focused = cx.windows().iter().any(|_| self.window_active);

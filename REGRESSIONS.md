@@ -704,9 +704,9 @@ When a new bug is reported and fixed, add it here in the same change.
 177. **A project in a window of its own is in one window only** (0.13.0, project windows): a project window holds its
     projects as tabs; the main window (its project tabs, Switch Project, Next / Previous Project) leaves them out; a
     project asked for in another window (opened again, chosen in Switch Project) brings its window to the front, never a
-    second copy; a project opened in a project window goes there (as This Window / New Window say, #219). Tests:
+    second copy; a project opened in a project window goes there (as This Tab / New Tab say, #226). Tests:
     `a_project_tab_tears_off_into_a_project_window_and_back`, `new_window_opens_an_empty_project_window`,
-    `opening_a_project_of_the_window_in_use_shows_it`, `this_window_replaces_and_new_window_is_separate`.
+    `opening_a_project_of_the_window_in_use_shows_it`, `this_tab_replaces_and_new_tab_adds`.
 178. **A project tab follows the same drag rules as every tab** (the owner's key test, paired with reordering): inside
     the project tabs a drag only reorders; out of them a project window follows the pointer; over any window's project
     tabs it joins them; a project window's own tabs tear off and come back to its own bars (never the main window's).
@@ -718,11 +718,11 @@ When a new bug is reported and fixed, add it here in the same change.
     (`WinKind`, `Wins::is_whole`). Tests: as #177; `project_windows_are_remembered_and_restored` Each whole window keeps its own file tree scroll and revealed file, its Review (what
     it compares and the view made of it), the focus asked for later, and every shown project folder is watched (review
     0.13.0: they were shared and flipped at every frame between two windows, and only one project's folder was
-    watched); a question card (This Window / New Window) hides a web page under it, as every card does (#8).
-180. **Opening a folder asks where only when a person opens it** (This Window / New Window, PhpStorm's question, with
+    watched); a question card (This Tab / New Tab) hides a web page under it, as every card does (#8).
+180. **Opening a folder asks where only when a person opens it** (This Tab / New Tab since 0.14.2, #226; with
     "Remember my choice" and Settings → General → "Open projects in"): never for Claude's tools, `tern .`, Finder or an
     empty window, so nothing waits on a question nobody sees (0.14.1: those open a new project tab and close nothing,
-    whatever "Open projects in" remembers). Test: `this_window_replaces_and_new_window_is_separate`.
+    whatever "Open projects in" remembers; 0.14.2: also when they wait for a machine to connect first). Test: `this_tab_replaces_and_new_tab_adds`.
 
 ## Machines and recent projects (0.13.0)
 
@@ -876,7 +876,8 @@ When a new bug is reported and fixed, add it here in the same change.
     3434 / 33790) the chat says so once per change and asks once per start to switch back, said on confirmation. Tests: `a_session_starts_with_its_own_model_every_time`,
     `a_model_click_is_kept_confirmed_and_never_lost`, `the_machine_keeps_a_sessions_new_model`,
     `a_session_starts_with_its_choice_else_the_apps_default`.
-219. **This Window replaces, New Window is separate** (the owner, 0.14.0: This Window added a tab; New Window's window
+219. **This Window replaces, New Window is separate** (0.14.2: the question is now This Tab / New Tab, #226; This
+    Tab keeps everything said here about This Window; New Window's separate window is File → New Window now) (the owner, 0.14.0: This Window added a tab; New Window's window
     looked "added as a tab, attached"). Opening a project in a window that shows one asks This Window / New Window, as
     JetBrains: This Window closes the shown project as closing it does (files saved; work going on, such as Claude
     working, a console with changes not committed or a running task, is asked about first: Close Project goes on,
@@ -884,7 +885,7 @@ When a new bug is reported and fixed, add it here in the same change.
     one in its place; New Window is a separate project window, cascaded at the size
     of the window in use, never glued over a full-screen window (it gets its own full-screen Space), and it goes with no
     other window on ⌘M or the Dock. A project Claude or the `tern` command opens is a new tab: nothing closes. One rule
-    for all (`OpenIn`, `Opening::placement`, `goes_with`). Test: `this_window_replaces_and_new_window_is_separate`.
+    for all (`OpenIn`, `Opening::placement`, `goes_with`). Test: `this_tab_replaces_and_new_tab_adds`.
 220. **The only tab of a window moves that window** (the owner, 0.14.0: dragging the main window's only project tab left
     an empty "Open a folder" window). A window's only top-level tab (a window of tabs with one tab, a project window or
     the main window with one project) is a window drag area like the title bar: macOS moves the window; never a new
@@ -909,7 +910,7 @@ When a new bug is reported and fixed, add it here in the same change.
     with changes not committed or a running task without a word). One `project_close` for the ✕, the menu, a project
     window's red button and This Window; work going on is asked about (Close Project / Cancel), never dropped
     silently. Tests:
-    `closing_a_project_saves_its_files_and_never_drops_work`, `this_window_replaces_and_new_window_is_separate`.
+    `closing_a_project_saves_its_files_and_never_drops_work`, `this_tab_replaces_and_new_tab_adds`.
 225. **The model chip never flips at a turn's end** (the manager, 0.14.0: Opus during a turn, Sonnet after it). Which
     model answered comes from the session's start (init) and its main replies' `model` only, never from a result's
     `modelUsage`, which lists every model the turn used (subagents, web search, titles) and serves only per-model
@@ -918,3 +919,33 @@ When a new bug is reported and fixed, add it here in the same change.
     modelUsage {haiku, opus, sonnet} after Opus replies: the chip and /model show Opus),
     `the_chip_says_opus_after_sonnet_then_opus_and_a_cumulative_result` (the owner's steps: Sonnet, then /model opus,
     then a cumulative {sonnet, opus} result: Opus on the chip, /model and the footer, also reopened).
+
+## Opening projects, sorting tabs, /usage with a token (0.14.2)
+
+226. **Opening a project asks This Tab / New Tab, never a separate window** (the owner, 0.14.1: "New Window" opened a
+    separate window). This Tab takes the place of the project the window shows (closed as closing it does: files
+    saved, work going on asked about first); New Tab adds a project tab to the same window, attached, as before 0.13.0.
+    A separate window is a project tab dragged out, or File → New Window. The choices are one table (`OPEN_IN`) for the
+    question, "Remember my choice" and Settings → General → "Open projects in"; a choice an older Tern remembered reads
+    as it means now (`core::store::OPEN_IN_OLD`: "replace" → This Tab, "new" → New Tab, "this" → New Tab). Claude, the
+    `tern` command and a dropped folder always make a New Tab. Tests: `this_tab_replaces_and_new_tab_adds`,
+    `a_remembered_window_choice_becomes_a_tab_choice`, `an_old_open_projects_in_choice_migrates`.
+227. **A tab being sorted is seen moving** (the owner, 0.14.1: "nothing shows it is dragged; it seems stuck until I
+    release"). As Chrome and Safari: once the drag starts the grabbed tab is lifted and follows the pointer along its
+    bar, kept inside it, above its neighbours; the others slide aside live; let go, it settles into its place. One
+    drawing path for every bar (`Workspace::bar_tab`, `ui/tablift.rs`): project, file, session, terminal, database and
+    page tabs, the rail, a window of its own; the drag state holds the pointer (`InBar { p }`), and every move that
+    changes where the tab is drawn redraws; tear-off, joining another bar, Esc and the only tab moving its window are
+    unchanged. Tests: `a_sorted_file_tab_is_seen_moving`, `a_sorted_session_tab_is_seen_moving`,
+    `a_sorted_terminal_tab_is_seen_moving`, `a_dragged_rail_button_is_seen_moving`, `the_drag_table`,
+    `a_lifted_tab_stays_in_its_bar`.
+228. **/usage shows the plan limits with a token from `claude setup-token`** (the owner, 0.14.1: "/usage shows
+    nothing"). Claude Code's get_usage has no limits for such a token (`rate_limits` null, also after messages); they
+    come with each answer (the stream's `rate_limit_event`), which Tern keeps per account (`chat.rates`, keyed by
+    `acct_id`: two accounts never show each other's, the "NN%" chip too) and /usage shows when get_usage has none.
+    Before the first answer it says so in one line; an API key says it has no plan limits and shows the session's
+    cost; a window not started shows no reset (it said "resets in now"). One function decides (`core::usage::shown`),
+    tested with Claude Code's recorded answers (tests/claude-cli/get_usage*.json, rate_limit_event.json). Tests:
+    `a_token_shows_the_limits_its_answers_brought`, `an_api_key_says_it_has_no_plan_limits`,
+    `a_claude_ai_sign_in_shows_its_plan_and_windows`,
+    `usage_shows_the_plan_limits_for_a_token_an_api_key_and_a_sign_in`.

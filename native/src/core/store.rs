@@ -169,9 +169,22 @@ pub struct Settings {
     /// (0.12.0) Settings → General "Drag tabs out to new windows" (on by default, as VS Code's
     /// workbench.editor.dragToOpenWindow): off, a tab dragged out of its tab bar stays in it
     #[serde(rename = "dragOut", default = "yes")] pub drag_out: bool,
-    /// (0.13.0) where a project opens when the window already shows one: "" asks (This Window / New Window, as
-    /// PhpStorm), "this" (a project tab of this window), "new" (a project window of its own)
-    #[serde(rename = "openIn", default, skip_serializing_if = "String::is_empty")] pub open_in: String,
+    /// (0.13.0, 0.14.2) where a project opens when the window already shows one: "" asks (This Tab / New Tab),
+    /// "this-tab" (it takes the place of the project shown), "new-tab" (a project tab added to the window). A value an
+    /// older Tern wrote is read as it means now (`open_in_now`), so the next save writes the new one.
+    #[serde(rename = "openIn", default, deserialize_with = "open_in_now", skip_serializing_if = "String::is_empty")] pub open_in: String,
+}
+/// (0.14.2) "Open projects in" as it means now, whatever Tern version wrote it (0.14.1's "replace" / "new", 0.13's
+/// "this"), the owner's decision: 0.14.1's This window (it replaced the project) is This Tab; 0.14.1's New window (a
+/// separate window) is New Tab; 0.13's "this" (it added a project tab here) is New Tab, what it always did. Anything
+/// else asks. The choices themselves are `ui::recentui::OPEN_IN`.
+pub const OPEN_THIS_TAB: &str = "this-tab";
+pub const OPEN_NEW_TAB: &str = "new-tab";
+pub const OPEN_IN_OLD: [(&str, &str); 3] = [("replace", OPEN_THIS_TAB), ("new", OPEN_NEW_TAB), ("this", OPEN_NEW_TAB)];
+fn open_in_now<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    if s.is_empty() || s == OPEN_THIS_TAB || s == OPEN_NEW_TAB { return Ok(s) }
+    Ok(OPEN_IN_OLD.iter().find(|x| x.0 == s).map(|x| x.1.to_string()).unwrap_or_default())
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub last_ms: u64,
@@ -377,6 +390,19 @@ pub struct SavedTerm { /** (0.12.0) its tab's id, kept (a window of its own hold
 
 #[cfg(test)]
 mod state_file_tests {
+    /// (0.14.2) "Open projects in" written by an older Tern reads as it means now: 0.14.1's This window ("replace") is
+    /// This Tab, its New window ("new") New Tab, 0.13's "this" New Tab; Ask stays Ask; the next save writes the new one.
+    #[test]
+    fn an_old_open_projects_in_choice_migrates() {
+        for (old, now) in [("replace", "this-tab"), ("new", "new-tab"), ("this", "new-tab"), ("", ""), ("this-tab", "this-tab"), ("new-tab", "new-tab"), ("something", "")] {
+            let mut v = serde_json::to_value(super::Saved::default()).unwrap();
+            v["settings"]["openIn"] = serde_json::json!(old);
+            let s: super::Saved = serde_json::from_value(v).expect("it opens");
+            assert_eq!(s.settings.open_in, now, "{old}");
+            let again = serde_json::to_value(&s).unwrap();
+            assert_eq!(again["settings"]["openIn"].as_str().unwrap_or(""), now, "{old}: saved as {now}");
+        }
+    }
     /// (0.11.0) The git sounds are gone: a saved state from before still opens, its other settings kept, and the old
     /// "sounds" part is dropped on the next save.
     #[test]

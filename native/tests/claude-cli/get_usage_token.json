@@ -1,0 +1,23 @@
+{
+  "session": {
+    "total_cost_usd": 0,
+    "total_api_duration_ms": 0,
+    "total_duration_ms": 1991,
+    "total_lines_added": 0,
+    "total_lines_removed": 0,
+    "model_usage": {}
+  },
+  "subscription_type": null,
+  "rate_limits_available": false,
+  "rate_limits": null,
+  "behaviors": {
+    "day": {
+      "recommendations": [
+        { "key": "text", "pct": 92, "title": "text", "detail": "text" },
+        { "key": "text", "pct": 23, "title": "text" }
+      ],
+      "request_count": 100,
+      "session_count": 2
+    }
+  }
+}
