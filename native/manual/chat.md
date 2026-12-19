@@ -174,7 +174,8 @@ Claude Code's own Artifact tools (the claude-artifacts server: publish pages and
 ## Usage, context and cost
 
 - Context ring (green, amber over 60%, red over 85%) → "Context" screen (`/context`): tokens by category (Stream) or cache/input/answer tokens plus "Full breakdown (the CLI's /context)" (CLI). "Use /compact to summarize, or start a new session when this fills up."
-- "NN%" (5-hour plan usage) → "Usage" (`/usage`): "5-hour window", "Weekly window", "Weekly · Opus", "Weekly · Sonnet" with reset times, this session's cost, usage credits, "What is using your limits", "Usage credits…".
+- "NN%" (5-hour plan usage) → "Usage" (`/usage`): "Plan", "5-hour window", "Weekly window", "Weekly · Opus", "Weekly · Sonnet" with reset times ("resets in 3h 12m"; a window not started yet shows no reset), this session's cost, usage credits, "What is using your limits", "Usage credits…".
+  - (0.14.2) Signed in with a token from `claude setup-token` (Settings → Claude): Claude Code's usage request has no plan limits for a token; they come with each of Claude's answers, and /usage shows those (Plan "Subscription (token)", the 5-hour and weekly windows with their resets), as Claude Code's own /usage does. Before Claude's first answer on that account: "Plan limits show after Claude's first answer." With an API key: "API key: no plan limits, billed per use." and the session's cost. The limits are kept per account: a project on another account shows its own (also the "NN%" chip). Before 0.14.2 /usage showed nothing with a token.
 - Session cost → "Cost" (`/cost`): session cost, turns, input, output, thinking, cache read/write.
 
 ## Folder trust and Claude Code health

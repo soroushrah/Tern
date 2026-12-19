@@ -12,6 +12,26 @@ use gpui_kit::prelude::*;
 use gpui_kit::{div, AnyElement, Context, FontWeight, SharedString, Window};
 
 impl Workspace {
+    /// (0.14.2) The account a project's Claude runs with, as one key: the plan limits Claude Code sends with its answers
+    /// belong to it (two projects on two accounts never show each other's).
+    pub fn acct_id(&self, p: &crate::core::store::Project) -> String {
+        if let Some((id, _)) = crate::core::remote::split(&p.root) { return format!("{id}|{}", p.claude_key.as_deref().unwrap_or("?")) }
+        if crate::core::accounts::project_sets_own(&p.root).is_some() { return format!("own|{}", p.root) }
+        p.claude_key.clone().unwrap_or_else(|| self.saved.settings.claude_local.clone())
+    }
+    /// (0.14.2) How that account is billed, when Tern chose it (a token or an API key from Settings → Claude); else
+    /// Claude Code's own sign-in, a machine's or the project's settings decide (`Auth::Other`).
+    pub fn acct_auth(&self, p: &crate::core::store::Project) -> crate::core::usage::Auth {
+        use crate::core::usage::Auth;
+        if crate::core::remote::is_remote(&p.root) || crate::core::accounts::project_sets_own(&p.root).is_some() { return Auth::Other }
+        let name = p.claude_key.clone().unwrap_or_else(|| self.saved.settings.claude_local.clone());
+        if name.is_empty() { return Auth::Other }
+        match crate::core::claude_keys::get(&name) { Some(k) if crate::core::claude_keys::is_token(&k) => Auth::Token, Some(_) => Auth::ApiKey, None => Auth::Other }
+    }
+    /// (0.14.2) The plan windows Claude Code last sent for the account a session's project runs with.
+    pub fn acct_seen(&self, sid: &str) -> crate::core::usage::Seen {
+        self.proj_of(sid).map(|p| self.acct_id(p)).and_then(|a| self.chat.rates.get(&a).cloned()).unwrap_or_default()
+    }
     /// A key or token in words: "Work (API key)", "Personal (token: no claude.ai connectors)".
     pub fn acct_words(&self, name: &str) -> String {
         // (0.10.0) which account, when Tern has read it: "you@co.com (max)" (it said only "This device's sign-in")

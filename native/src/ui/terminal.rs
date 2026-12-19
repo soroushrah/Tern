@@ -282,18 +282,20 @@ impl Workspace {
             let (menu_id, pid) = (x.id.clone(), x.proj.clone());
             let drag_id = x.id.clone();
             let ren = renaming.as_ref().filter(|(r, _)| *r == x.id).map(|(_, i)| i.clone());
-            div().id(SharedString::from(format!("tt-{}", x.id))).h(px(30.)).max_w(px(200.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).text_size(px(13.)).font_weight(gpui_kit::FontWeight::MEDIUM)
+            let key = crate::ui::wins::main_key("term", &x.id); let tid = x.id.clone();
+            let tab = div().id(SharedString::from(format!("tt-{}", x.id))).h(px(30.)).max_w(px(200.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).text_size(px(13.)).font_weight(gpui_kit::FontWeight::MEDIUM)
                 .when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
                 .child(match x.run { Some(RunState::Running) => spin(13., t.clay).into_any_element(), Some(RunState::Queued) => div().size(px(8.)).rounded(px(4.)).border_1().border_color(t.amber).into_any_element(), Some(RunState::Skipped) => icon("x", 13., t.fa).into_any_element(), Some(RunState::Ok) => icon("check", 13., t.green).into_any_element(), Some(RunState::Fail) => icon("x", 13., t.red).into_any_element(), Some(RunState::Stopped) => icon("stop", 13., t.fa).into_any_element(), None => icon("term", 13., t.mu).into_any_element() })
                 .when(ren.is_none(), |d| d.child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone())))
                 .when_some(ren.clone(), |d, inp| d.max_w(px(240.)).child(div().w(px(150.)).child(gpui_component::input::Input::new(&inp).xsmall().appearance(false))))
                 .child(div().id(SharedString::from(format!("ttx-{}", x.id))).rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 12., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.close_term(&cl, cx); })))
-                .relative().child(probe(format!("tt-{}", x.id))).child(self.wins.geo(gw, crate::ui::wins::main_key("term", &x.id)))
+                .relative().child(probe(format!("tt-{}", x.id)))
                 .when(hint == Some(i), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(n) && i + 1 == n, |d| d.border_r_2().border_color(t.clay))
                 .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.wins.tab_menu = Some((crate::core::store::Piece { kind: "term".into(), id: menu_id.clone(), pid: pid.clone() }, e.position)); cx.notify(); }))
                 // drag a tab onto another to put it there, like session tabs; (0.12.0) out of the bar, into a window of its own
                 .on_drag(crate::ui::chat::TabDrag::tab(crate::core::store::Piece { kind: "term".into(), id: drag_id, pid: x.proj.clone() }, x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
-                .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.term_rename.as_ref().is_some_and(|(r, _)| *r == id) { return } if e.click_count() >= 2 { w.start_term_rename(&id, window, cx); } else { w.pick_term(&id, cx); } })) }).collect::<Vec<_>>();
+                .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.term_rename.as_ref().is_some_and(|(r, _)| *r == id) { return } if e.click_count() >= 2 { w.start_term_rename(&id, window, cx); } else { w.pick_term(&id, cx); } }));
+            self.bar_tab(tab, gw, "term", key, ("term", &tid)) }).collect::<Vec<_>>();
         let vsel = active.as_ref().and_then(|a| self.terms.iter_mut().find(|x| &x.id == a)).and_then(|x| { let s = x.surf.sel; cliterm::view_sel(&mut x.surf.parser, s) });
         let cur = active.as_ref().and_then(|a| self.terms.iter().find(|x| &x.id == a));
         let run = cur.and_then(|x| x.run);

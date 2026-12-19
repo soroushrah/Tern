@@ -1027,6 +1027,44 @@ fn a_screen_whose_data_fails_offers_claude_codes_own(cx: &mut TestAppContext) {
     assert!(drawn("scr-own"), "Use Claude Code's own /usage");
 }
 
+/// (0.14.2, the owner: "/usage with a token shows nothing") /usage with Claude Code's recorded answers: signed in with
+/// claude.ai, get_usage's plan and windows; a token from `claude setup-token`, get_usage has no limits (what Claude
+/// Code really answers): before an answer one line says when they come, after one the 5-hour and weekly windows Claude
+/// Code sent with it show, with their resets; an API key, one line (no plan limits) and the session's cost. One
+/// account's limits never show for another.
+#[gpui_kit::test]
+fn usage_shows_the_plan_limits_for_a_token_an_api_key_and_a_sign_in(cx: &mut TestAppContext) {
+    let rec = |n: &str| -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(format!("{}/tests/claude-cli/{n}", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap() };
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    let (tok, api) = (format!("usage-tok-{}", std::process::id()), format!("usage-api-{}", std::process::id()));
+    cx.update(|cx| ws.update(cx, |w, _| { crate::core::claude_keys::add(&mut w.saved.settings, &tok, "sk-ant-oat01-test-only").unwrap(); crate::core::claude_keys::add(&mut w.saved.settings, &api, "sk-ant-api03-test-only").unwrap(); }));
+    let show = |cx: &mut TestAppContext, answer: serde_json::Value, key: Option<String>| {
+        cx.update(|cx| ws.update(cx, |w, cx| { w.chat.test_answers.insert("get_usage".into(), answer); w.saved.projects[0].claude_key = key; w.close_screen("s", cx); w.open_screen("s", "usage", cx); }));
+        cx.run_until_parked(); clear_probes(); frame(cx, h); frame(cx, h);
+    };
+    // signed in with claude.ai: its plan and windows
+    let mut login = rec("get_usage.json"); login["subscription_type"] = json!("max");
+    show(cx, login, None);
+    assert!(drawn("scr-row:Plan") && drawn("usage-limit:5-hour window") && drawn("usage-limit:Weekly window"), "the plan and its windows");
+    assert!(!drawn("usage-note:None"));
+    // a token, before Claude answered: one line, never an empty screen
+    show(cx, rec("get_usage_token.json"), Some(tok.clone()));
+    assert!(drawn("usage-note:FirstMessage"), "says the limits come with Claude's first answer");
+    assert!(!drawn("usage-limit:5-hour window"));
+    // Claude answers: its stream brings the plan's windows; /usage shows them
+    let ev = rec("rate_limit_event.json").to_string();
+    for e in crate::core::claude::parse(&ev, "/") { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.apply_ev("s", e, window, cx))).unwrap(); }
+    show(cx, rec("get_usage_token.json"), Some(tok.clone()));
+    assert!(drawn("usage-limit:5-hour window") && drawn("usage-limit:Weekly window"), "the 5-hour and weekly windows");
+    assert!(!drawn("usage-note:FirstMessage"));
+    assert!(drawn("meter-s"), "the message box's meter shows the token's 5-hour window too");
+    // an API key: no plan limits in one line, the session's cost; the token's windows are not this account's
+    show(cx, rec("get_usage_apikey.json"), Some(api.clone()));
+    assert!(drawn("usage-note:ApiKey") && drawn("scr-row:This session"), "no plan limits, and the session's cost");
+    assert!(!drawn("usage-limit:5-hour window"), "another account's limits never show");
+    cx.update(|cx| ws.update(cx, |w, _| { w.saved.projects[0].claude_key = None; let _ = crate::core::claude_keys::remove(&mut w.saved.settings, &tok, &[]); let _ = crate::core::claude_keys::remove(&mut w.saved.settings, &api, &[]); }));
+}
+
 #[gpui_kit::test]
 fn a_slow_update_shows_its_progress_and_can_be_cancelled(cx: &mut TestAppContext) {
     let _turn = crate::core::update::PROGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1380,7 +1418,7 @@ fn toolbar_lines(cx: &mut TestAppContext, chat_width: f32) -> (usize, gpui_kit::
     st["projects"][0]["tabs"] = json!([{"path": f.clone()}]); st["projects"][0]["active"] = json!(f); st["layout"]["claude"] = json!(chat_width); st["settings"]["uiZoom"] = json!(1.1);
     let (h, ws) = open_sized(cx, st, 1440., 900.);
     // everything the real toolbar shows: the context ring and the plan-usage meter too
-    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.rate_five = Some(crate::core::claude::Window5 { used: 0.48, resets: 0 }); if let Some(s) = w.sess_mut("s") { s.convo.ctx = Some(480_000); s.convo.window = Some(1_000_000); } cx.notify(); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { let a = w.acct_id(w.project().unwrap()); w.chat.rates.insert(a, crate::core::usage::Seen { five: Some(crate::core::claude::Window5 { used: 0.48, resets: 0 }), week: None }); if let Some(s) = w.sess_mut("s") { s.convo.ctx = Some(480_000); s.convo.window = Some(1_000_000); } cx.notify(); }));
     frame(cx, h); crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); // the second frame uses the measured width
     let b = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(&format!("{k}-s")).copied());
     let items: Vec<(&str, gpui_kit::Bounds<gpui_kit::Pixels>)> = ["folder", "more", "mic", "restart", "improve", "expand", "find", "mode", "engine", "cliscreen", "model", "effort", "ring", "meter", "cost", "send"]
@@ -10625,9 +10663,9 @@ fn recent_projects_open_from_the_welcome_switch_project_and_the_menu(cx: &mut Te
     let s = |p: &std::path::PathBuf| p.to_string_lossy().to_string();
     let mut st = state(json!([]), json!({}));
     st["recentProjects"] = json!([{"root": s(&shop), "name": "shop", "at": 3}, {"root": s(&api), "name": "api", "at": 2}, {"root": s(&gone), "name": "gone", "at": 1}]);
-    // (0.13.0: these opens are about recent projects; where they open (This Window / New Window) is tested in
-    // uitests_wins; 0.14.1: This Window takes the place of the project shown, which goes to Recent)
-    st["settings"]["openIn"] = json!("replace");
+    // (0.13.0: these opens are about recent projects; where they open (This Tab / New Tab) is tested in
+    // uitests_wins; 0.14.1: This Window, 0.14.2 This Tab, takes the place of the project shown, which goes to Recent)
+    st["settings"]["openIn"] = json!("this-tab");
     let (h, ws) = open(cx, st);
     frame(cx, h);
     // the open project is known to Recent; File → Open Recent lists them by name, then Clear Menu
@@ -10660,7 +10698,7 @@ fn recent_projects_open_from_the_welcome_switch_project_and_the_menu(cx: &mut Te
     assert_eq!(cx.read(|cx| ws.read(cx).project().map(|p| p.name.clone())), Some("api".into()), "Enter opens it");
     // Remove from Recent: ✕ on the row, and right-click → Remove from Recent
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("switcher", window, cx))).unwrap();
-    assert_eq!(rows(cx), vec!["open:api", "recent:shop", "recent:proj", "recent:gone", "folder"], "api took shop's place (This Window)");
+    assert_eq!(rows(cx), vec!["open:api", "recent:shop", "recent:proj", "recent:gone", "folder"], "api took shop's place (This Tab)");
     click(cx, h, "swr-2-x");
     assert!(!cx.read(|cx| ws.read(cx).saved.recent.iter().any(|r| r.name == "gone")), "removed by ✕");
     mouse(cx, h, "swr-1", gpui_kit::MouseButton::Right, 1);
@@ -10682,7 +10720,7 @@ fn a_machine_stays_connected_with_no_project_and_the_globe_lists_it(cx: &mut Tes
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = crate::core::remote::testkit::home("ui-machines", "/usr/bin/false");
     let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
-    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({})); st["settings"]["openIn"] = json!("replace");
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({})); st["settings"]["openIn"] = json!("this-tab");
     let (h, ws) = open(cx, st);
     frame(cx, h);
     let _ = crate::core::remote::take_ui();

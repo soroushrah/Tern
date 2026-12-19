@@ -799,7 +799,7 @@ impl Workspace {
         self.overlay = None; self.remote.dlg = None;
         self.open_project_from(path, cx);
     }
-    /// (0.13.0) The same, chosen by the person in the folders dialog: This Window / New Window is asked when needed.
+    /// (0.13.0) The same, chosen by the person in the folders dialog: This Tab / New Tab is asked when needed.
     pub fn remote_open_folder_asking(&mut self, path: &str, cx: &mut Context<Self>) {
         self.overlay = None; self.remote.dlg = None;
         self.open_project_asking(path, cx);

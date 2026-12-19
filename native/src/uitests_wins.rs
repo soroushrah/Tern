@@ -337,6 +337,79 @@ fn drag_rules(cx: &mut TestAppContext, k: Kind) {
 #[gpui_kit::test] fn the_debug_panel_follows_the_drag_rules(cx: &mut TestAppContext) { drag_rules(cx, Kind::Debug) }
 #[allow(dead_code)] const _ALL: [Kind; 9] = KINDS;
 
+// ---------------------------------------------------------------------------------------------- sorting: what is seen
+
+/// (0.14.2, the owner: "when I grab a tab to sort it, nothing shows it is dragged; it seems stuck until I release")
+/// The standard (Chrome, Safari, VS Code), for every bar through the one drawing path (`ui::tablift`): once the drag
+/// starts the grabbed tab is lifted and drawn under the pointer at every move, along its bar (never across it) and
+/// kept inside it; the others make room live (the order changes during the drag, not at the release); let go, it
+/// settles into its place. Rows: file tabs, sessions, terminals (rows) and the rail (a column, its order fixed).
+fn sorting_is_seen(cx: &mut TestAppContext, k: Kind) {
+    let Setup { h, ws, a, b, c } = setup(cx, k);
+    let rail = a.kind == "view";
+    let bar = crate::ui::wins::main_bar(&a.kind);
+    let key = crate::ui::wins::main_key(bar, &a.id);
+    let mut x = H::new(cx, ws, h, Side::One, &format!("seen {k:?}"));
+    let rect = |x: &mut H, drawn: bool| x.read(|w| w.wins.geo_on_desk(MAIN, &if drawn { format!("drawn:{key}") } else { key.clone() })).unwrap_or_else(|| panic!("{k:?}: the tab's place is recorded"));
+    let along = |p: DPt| if rail { p.y } else { p.x };
+    let (pa, pc) = (x.at(MAIN, &main_probe(&a), false), x.at(MAIN, &main_probe(&c), false));
+    let r0 = rect(&mut x, false);
+    assert_eq!(rect(&mut x, true), r0, "{k:?}: at rest it is drawn in its place");
+    x.press(MAIN, pa);
+    let start = if rail { dpt(pa.x + 1., pa.y + 3.) } else { dpt(pa.x + 3., pa.y + 1.) };
+    x.to(start);
+    assert!(x.read(|w| w.wins.lift.is_some()), "{k:?}: the drag started: the tab is lifted");
+    // step by step towards the third tab: the tab is drawn under the pointer at every step, in its row (or column)
+    let end = if rail { dpt(pa.x, pa.y + 70.) } else { dpt(pc.x + 6., pa.y + 2.) };
+    let mut order_changed_during = false;
+    let o0 = main_order(&mut x, &a);
+    for i in 1..=6 {
+        let t = i as f32 / 6.;
+        let q = dpt(start.x + (end.x - start.x) * t, start.y + (end.y - start.y) * t);
+        x.to(q);
+        let (now, laid) = (rect(&mut x, true), rect(&mut x, false));
+        let want = along(dpt(r0.x, r0.y)) + (along(q) - along(pa));
+        let bar_r = x.read(|w| w.wins.geo_on_desk(MAIN, &format!("bar:{bar}"))).unwrap();
+        let (lo, hi) = if rail { (bar_r.y, bar_r.y + bar_r.h - now.h) } else { (bar_r.x, bar_r.x + bar_r.w - now.w) };
+        let want = want.max(lo).min(hi);
+        let got = if rail { now.y } else { now.x };
+        assert!((got - want).abs() < 4., "{k:?} step {i}: drawn under the pointer: at {got}, wanted {want} (pointer {q:?})");
+        if rail { assert_eq!(now.x, laid.x, "{k:?}: the rail's button moves up and down only"); } else { assert_eq!(now.y, laid.y, "{k:?}: along the bar only, never across it"); }
+        if main_order(&mut x, &a) != o0 { order_changed_during = true; }
+    }
+    if !rail {
+        assert!(order_changed_during, "{k:?}: the others made room during the drag, not at the release");
+        let o = main_order(&mut x, &a);
+        assert!(o.iter().position(|i| *i == a.id) > o.iter().position(|i| *i == b.id), "{k:?}: live order {o:?}");
+    }
+    x.release(true);
+    assert!(x.read(|w| w.wins.lift.is_none()), "{k:?}: let go: not lifted any more");
+    // it settles into its place (a short slide)
+    std::thread::sleep(crate::ui::tablift::SLIDE * 3);
+    x.settle();
+    assert_eq!(rect(&mut x, true), rect(&mut x, false), "{k:?}: settled in its place");
+    if !rail {
+        // kept inside its bar: with "Drag tabs out to new windows" off, far to the left and down it stays at the bar's start
+        x.ws(|w, _| w.saved.settings.drag_out = false);
+        let pa = x.at(MAIN, &main_probe(&a), false);
+        let r = rect(&mut x, false);
+        x.press(MAIN, pa); x.to(dpt(pa.x + 3., pa.y + 1.));
+        x.drag(dpt(pa.x + 3., pa.y + 1.), dpt(pa.x - 900., pa.y + 300.), 4);
+        let bar_r = x.read(|w| w.wins.geo_on_desk(MAIN, &format!("bar:{bar}"))).unwrap();
+        let now = rect(&mut x, true);
+        assert!((now.x - bar_r.x).abs() < 1., "{k:?}: kept at the bar's start: {now:?} in {bar_r:?}");
+        assert_eq!(now.y, rect(&mut x, false).y, "{k:?}: and in its row");
+        let _ = r;
+        x.esc();
+        x.release(true);
+        assert!(wins(x.cx, &x.ws).is_empty(), "{k:?}: nothing torn off");
+    }
+}
+#[gpui_kit::test] fn a_sorted_file_tab_is_seen_moving(cx: &mut TestAppContext) { sorting_is_seen(cx, Kind::File) }
+#[gpui_kit::test] fn a_sorted_session_tab_is_seen_moving(cx: &mut TestAppContext) { sorting_is_seen(cx, Kind::Session) }
+#[gpui_kit::test] fn a_sorted_terminal_tab_is_seen_moving(cx: &mut TestAppContext) { sorting_is_seen(cx, Kind::Term) }
+#[gpui_kit::test] fn a_dragged_rail_button_is_seen_moving(cx: &mut TestAppContext) { sorting_is_seen(cx, Kind::Docker) }
+
 /// A rail button pressed with a small shake (GPUI makes it a drag after 2 points) still opens its panel; a tab the
 /// same: a click is never lost to the drag that tears tabs off.
 #[gpui_kit::test]
@@ -568,97 +641,130 @@ fn a_drag_ends_when_the_button_is_up(cx: &mut TestAppContext) {
     assert!(wins(x.cx, &x.ws).iter().all(|w| w.0 == t), "nothing torn off by a lost button-up");
 }
 
-// ---------------------------------------------------------------------------------------------- This Window / New Window (bug 1)
+// ---------------------------------------------------------------------------------------------- This Tab / New Tab
 
-/// (0.14.1, the owner's bug 1, JetBrains' meaning) Opening a project when the window shows one asks This Window / New
-/// Window. This Window: the shown project closes as closing it does (its files saved) and the new one takes its place
-/// (the same tab place), in the main window and in a project window; refused while a file needs the user (nothing is
-/// replaced). New Window: a separate project window, cascaded from the window in use at its size, which goes with
-/// nothing (⌘M on the main window leaves it). A project opened without asking (Claude, the `tern` command) is a new
-/// tab: nothing of yours closes. "Remember my choice" keeps the answer; an open project is never opened twice.
+/// (0.14.2, the owner's words; 0.14.1's bug 1) Opening a project when the window shows one asks This Tab / New Tab.
+/// This Tab: the shown project closes as closing it does (its files saved) and the new one takes its place (the same
+/// tab place), in the main window and in a project window; refused while a file needs the user (nothing is replaced).
+/// New Tab: a project tab added to the same window, attached (as before 0.13.0); no window is made. A project opened
+/// without asking (Claude, the `tern` command) is a New Tab whatever is remembered: nothing of yours closes. "Remember
+/// my choice" keeps the answer; an open project is never opened twice; a separate window stays File → New Window.
 #[gpui_kit::test]
-fn this_window_replaces_and_new_window_is_separate(cx: &mut TestAppContext) {
+fn this_tab_replaces_and_new_tab_adds(cx: &mut TestAppContext) {
     let (st, roots) = three_projects("where");
     let (h, ws) = open(cx, st);
     let mut x = H::new(cx, ws, h, Side::One, "where");
     x.d.set_frame(MAIN, drect(40., 60., 1200., 700.)); x.settle();
-    let extra: Vec<String> = (4..9).map(|i| { let r = std::env::temp_dir().join(format!("tern-pw-where-{}-x{i}", std::process::id())); let _ = std::fs::create_dir_all(&r); r.to_string_lossy().to_string() }).collect();
+    let extra: Vec<String> = (4..11).map(|i| { let r = std::env::temp_dir().join(format!("tern-pw-where-{}-x{i}", std::process::id())); let _ = std::fs::create_dir_all(&r); r.to_string_lossy().to_string() }).collect();
     let pid_of = |x: &mut H, r: &str| x.read(|w| w.saved.projects.iter().find(|p| p.root == r).map(|p| p.id.clone()));
-    // the main window shows p1 (with an unsaved file): This Window asks, then p1 closes (its file saved) and the new
-    // project is where p1 was
-    let f1 = format!("{}/f0.txt", roots[0]);
+    let ask = |x: &mut H, win: u64, r: &str| { let wh = handle(x.cx, &x.ws, win); let r = r.to_string(); x.cx.update_window(wh, |_, window, cx| x.ws.update(cx, |w, cx| { w.act_in(window, cx); w.open_project_asking(&r, cx); })).unwrap(); x.settle(); wh };
+    // the question's words are the owner's
     let hh = x.h;
+    ask(&mut x, MAIN, &extra[0]);
+    assert!(x.read(|w| w.wins.where_ask.is_some()), "This Tab / New Tab is asked");
+    frame(x.cx, hh);
+    assert!(drawn("where-this") && drawn("where-new") && drawn("where-cancel"));
+    assert_eq!((crate::ui::recentui::OpenIn::ThisTab.button(), crate::ui::recentui::OpenIn::NewTab.button()), ("This Tab", "New Tab"));
+    click(x.cx, hh, "where-cancel"); x.settle();
+    assert!(pid_of(&mut x, &extra[0]).is_none(), "Cancel opens nothing");
+    // This Tab: p1 (with an unsaved file) closes, its file saved, and the new project is where p1 was
+    let f1 = format!("{}/f0.txt", roots[0]);
     let f1b = f1.clone();
     x.cx.update_window(hh, |_, window, cx| x.ws.update(cx, |w, cx| { w.open_file(&f1b, window, cx); let st = w.editors.docs.get(&f1b).unwrap().state.clone(); st.update(cx, |s, cx| s.set_value("edited", window, cx)); })).unwrap();
-    let r4 = extra[0].clone();
-    x.cx.update_window(hh, |_, window, cx| x.ws.update(cx, |w, cx| { w.act_in(window, cx); w.open_project_asking(&r4, cx); })).unwrap();
-    x.settle();
-    assert!(x.read(|w| w.wins.where_ask.is_some()), "This Window / New Window is asked");
+    ask(&mut x, MAIN, &extra[0]);
     click(x.cx, hh, "where-this"); x.settle();
-    let p4 = pid_of(&mut x, &r4).expect("opened");
+    let p4 = pid_of(&mut x, &extra[0]).expect("opened");
     assert_eq!(main_projects(x.cx, &x.ws), vec![p4.clone(), "p2".to_string(), "p3".to_string()], "it took p1's place");
     assert!(!x.read(|w| w.saved.projects.iter().any(|p| p.id == "p1")), "p1 closed");
     assert_eq!(std::fs::read_to_string(&f1).unwrap(), "edited", "its unsaved file was saved, as closing it does");
     assert_eq!(x.read(|w| w.saved.active_id.clone()), Some(p4.clone()), "the window shows it");
     assert!(wins(x.cx, &x.ws).is_empty(), "no window made");
-    // New Window: a separate project window, cascaded from the window in use, at its size
-    let r5 = extra[1].clone();
-    x.cx.update_window(hh, |_, window, cx| x.ws.update(cx, |w, cx| { w.act_in(window, cx); w.open_project_asking(&r5, cx); })).unwrap();
-    x.settle();
+    // New Tab: a project tab added to the same window, after the others, shown; nothing closes, no window
+    ask(&mut x, MAIN, &extra[1]);
     click(x.cx, hh, "where-new"); x.settle();
-    let p5 = pid_of(&mut x, &r5).expect("opened");
-    let fw = full_wins(x.cx, &x.ws); assert_eq!(fw.len(), 1, "a project window"); assert_eq!(fw[0].1, vec![p5.clone()]);
-    let nw = fw[0].0;
-    assert!(!main_projects(x.cx, &x.ws).contains(&p5), "not a tab of the main window");
-    let (fm, fnw) = (x.frame_of(MAIN), x.frame_of(nw));
-    assert!(fnw.x > fm.x && fnw.y > fm.y && (fnw.w - fm.w).abs() < 1. , "cascaded from the main window at its size: {fm:?} {fnw:?}");
-    assert!(x.read(|w| w.goes_with(nw)) == nw, "it goes with nothing (⌘M on the main window leaves it)");
-    // This Window in that project window: its project is replaced there, not in the main window
-    let r6 = extra[2].clone();
-    let wh = handle(x.cx, &x.ws, nw);
-    x.cx.update_window(wh, |_, window, cx| x.ws.update(cx, |w, cx| { w.act_in(window, cx); w.open_project_asking(&r6, cx); })).unwrap();
-    x.settle();
+    let p5 = pid_of(&mut x, &extra[1]).expect("opened");
+    assert_eq!(main_projects(x.cx, &x.ws), vec![p4.clone(), "p2".to_string(), "p3".to_string(), p5.clone()], "a tab of the same window, added");
+    assert_eq!(x.read(|w| w.saved.active_id.clone()), Some(p5.clone()), "and shown");
+    assert!(wins(x.cx, &x.ws).is_empty(), "no window made");
+    // a project window (File → New Window, the way to a separate window): the first project opens in it unasked;
+    // This Tab and New Tab there act in that window, never in the main window
+    let nw = x.ws(|w, cx| w.new_project_window(cx)); x.settle();
+    ask(&mut x, nw, &extra[2]);
+    let p6 = pid_of(&mut x, &extra[2]).expect("opened in the empty project window unasked");
+    assert_eq!(full_wins(x.cx, &x.ws), vec![(nw, vec![p6.clone()])]);
+    let wh = ask(&mut x, nw, &extra[3]);
+    click(x.cx, wh, "where-new"); x.settle();
+    let p7 = pid_of(&mut x, &extra[3]).expect("opened");
+    assert_eq!(full_wins(x.cx, &x.ws), vec![(nw, vec![p6.clone(), p7.clone()])], "New Tab: a tab of the project window");
+    let wh = ask(&mut x, nw, &extra[4]);
     click(x.cx, wh, "where-this"); x.settle();
-    let p6 = pid_of(&mut x, &r6).expect("opened");
-    assert_eq!(full_wins(x.cx, &x.ws), vec![(nw, vec![p6.clone()])], "replaced in the project window");
-    assert!(!x.read(|w| w.saved.projects.iter().any(|p| p.id == p5)), "its project closed");
-    assert_eq!(main_projects(x.cx, &x.ws), vec![p4.clone(), "p2".to_string(), "p3".to_string()], "the main window is untouched");
+    let p8 = pid_of(&mut x, &extra[4]).expect("opened");
+    assert_eq!(full_wins(x.cx, &x.ws), vec![(nw, vec![p6.clone(), p8.clone()])], "This Tab: in p7's place there");
+    assert!(!x.read(|w| w.saved.projects.iter().any(|p| p.id == p7)), "p7 closed");
+    assert_eq!(main_projects(x.cx, &x.ws), vec![p4.clone(), "p2".to_string(), "p3".to_string(), p5.clone()], "the main window is untouched");
     // refused: a file with an open question (a file of another machine that changed there) keeps its project open,
     // the reason is said, and nothing is replaced
     let q = "tern://m1/srv/app/x.txt".to_string();
     x.ws(|w, _| { w.switch_project("p2"); let p = w.saved.projects.iter_mut().find(|p| p.id == "p2").unwrap(); p.tabs.push(serde_json::from_value(json!({"path": q, "dirty": false})).unwrap()); w.editors.changed.insert(q.clone()); });
-    let r7 = extra[3].clone();
-    let n7 = x.read(|w| w.saved.projects.len());
-    x.cx.update_window(hh, |_, window, cx| x.ws.update(cx, |w, cx| { w.act_in(window, cx); w.open_project_in(&r7, crate::ui::recentui::OpenIn::ThisWindow, cx); })).unwrap();
+    let n = x.read(|w| w.saved.projects.len());
+    let r = extra[5].clone();
+    x.cx.update_window(hh, |_, window, cx| x.ws.update(cx, |w, cx| { w.act_in(window, cx); w.open_project_in(&r, crate::ui::recentui::OpenIn::ThisTab, cx); })).unwrap();
     x.settle();
     assert!(x.read(|w| w.saved.projects.iter().any(|p| p.id == "p2")), "p2 stays open");
-    assert_eq!(x.read(|w| w.saved.projects.len()), n7, "nothing was opened in its place");
+    assert_eq!(x.read(|w| w.saved.projects.len()), n, "nothing was opened in its place");
     assert!(x.read(|w| w.toast.clone().map(|t| t.to_string()).unwrap_or_default()).contains("stays open: a file there needs you"), "the reason is said");
     x.ws(|w, _| { w.editors.changed.clear(); let p = w.saved.projects.iter_mut().find(|p| p.id == "p2").unwrap(); p.tabs.retain(|t| !t.path.starts_with("tern://")); });
-    // remember my choice: the next one does not ask
-    let r8 = extra[4].clone();
-    x.cx.update_window(hh, |_, window, cx| x.ws.update(cx, |w, cx| { w.act_in(window, cx); w.open_project_asking(&r8, cx); })).unwrap();
-    x.settle();
+    // remember my choice: kept as New Tab; the next one is not asked and adds a tab
+    ask(&mut x, MAIN, &extra[5]);
     click(x.cx, hh, "where-remember"); click(x.cx, hh, "where-new"); x.settle();
-    assert_eq!(x.read(|w| w.saved.settings.open_in.clone()), "new");
-    // not asked (Claude's tools, the `tern` command): a new project tab of the window in use, nothing closes, even with
-    // "This window" remembered
-    x.ws(|w, _| w.saved.settings.open_in = "replace".into());
+    assert_eq!(x.read(|w| w.saved.settings.open_in.clone()), crate::core::store::OPEN_NEW_TAB);
+    let n = main_projects(x.cx, &x.ws).len();
+    ask(&mut x, MAIN, &extra[6]);
+    assert!(x.read(|w| w.wins.where_ask.is_none()), "remembered: not asked");
+    assert_eq!(main_projects(x.cx, &x.ws).len(), n + 1, "a tab added");
+    // not asked (Claude's tools, the `tern` command): a New Tab of the window in use, nothing closes, even with This
+    // Tab remembered
+    x.ws(|w, _| w.saved.settings.open_in = crate::core::store::OPEN_THIS_TAB.into());
     let n = x.read(|w| w.saved.projects.len());
-    let r9 = std::env::temp_dir().join(format!("tern-pw-where-{}-x9", std::process::id())); let _ = std::fs::create_dir_all(&r9); let r9 = r9.to_string_lossy().to_string();
+    let r9 = std::env::temp_dir().join(format!("tern-pw-where-{}-x99", std::process::id())); let _ = std::fs::create_dir_all(&r9); let r9 = r9.to_string_lossy().to_string();
     let r9b = r9.clone();
     x.cx.update_window(hh, |_, window, cx| x.ws.update(cx, |w, cx| { w.act_in(window, cx); w.open_project_from(&r9b, cx); })).unwrap();
     x.settle();
     assert_eq!(x.read(|w| w.saved.projects.len()), n + 1, "added, nothing closed");
     assert!(main_projects(x.cx, &x.ws).contains(&pid_of(&mut x, &r9).unwrap()), "a tab of the main window");
     // already open in a window: that window shows it, nothing opens twice
-    let r6b = r6.clone();
+    let r6b = extra[2].clone();
     x.cx.update_window(hh, |_, window, cx| x.ws.update(cx, |w, cx| { w.act_in(window, cx); w.open_project_from(&r6b, cx); })).unwrap();
     x.settle();
     assert_eq!(x.read(|w| w.saved.projects.len()), n + 1, "not opened twice");
     assert_eq!(x.read(|w| w.wins.in_use), nw, "its window is in front");
     drop(x);
     for r in roots.into_iter().chain(extra).chain([r9]) { let _ = std::fs::remove_dir_all(r); }
+}
+
+/// (0.14.2) A choice an older Tern remembered reads as it means now: 0.14.1's "This window" is This Tab, its "New
+/// window" New Tab (the owner's decision), 0.13's "this" (it added a tab) New Tab; then it is not asked again.
+#[gpui_kit::test]
+fn a_remembered_window_choice_becomes_a_tab_choice(cx: &mut TestAppContext) {
+    for (old, now, replaces) in [("new", crate::core::store::OPEN_NEW_TAB, false), ("replace", crate::core::store::OPEN_THIS_TAB, true), ("this", crate::core::store::OPEN_NEW_TAB, false)] {
+        let (mut st, roots) = three_projects(&format!("mig-{old}"));
+        st["settings"]["openIn"] = json!(old);
+        let (h, ws) = open(cx, st);
+        assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.open_in.clone()), now, "{old} reads as {now}");
+        let r = std::env::temp_dir().join(format!("tern-pw-mig-{}-{old}", std::process::id())); let _ = std::fs::create_dir_all(&r); let r = r.to_string_lossy().to_string();
+        let r2 = r.clone();
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.act_in(window, cx); w.open_project_asking(&r2, cx); })).unwrap();
+        frame(cx, h);
+        let (asked, n, made, p1) = cx.read(|cx| { let w = ws.read(cx); (w.wins.where_ask.is_some(), w.saved.projects.len(), w.wins.list.len(), w.saved.projects.iter().any(|p| p.id == "p1")) });
+        assert!(!asked, "{old}: remembered, not asked");
+        assert_eq!(made, 0, "{old}: never a window of its own");
+        assert_eq!((n, p1), if replaces { (3, false) } else { (4, true) }, "{old}: {}", if replaces { "replaced the shown project" } else { "added a tab" });
+        // the next save writes the new value
+        let saved = cx.read(|cx| serde_json::to_value(&ws.read(cx).saved).unwrap());
+        assert_eq!(saved["settings"]["openIn"], json!(now));
+        let _ = std::fs::remove_dir_all(&r);
+        for r in roots { let _ = std::fs::remove_dir_all(r); }
+    }
 }
 
 /// (0.14.1) Closing a project (its tab's ✕, Close project) closes its files as their tabs would: an unsaved file is
@@ -685,11 +791,11 @@ fn closing_a_project_saves_its_files_and_never_drops_work(cx: &mut TestAppContex
     assert!(cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.id == "p2")), "Cancel: it stays open, as it was");
     click(cx, h, "pclose-p2"); frame(cx, h); click(cx, h, "close-confirm"); frame(cx, h);
     assert!(!cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.id == "p2")), "Close Project: closed");
-    // This Window over a project with work going on: asked; Close Project goes on with the opening, in its place
+    // This Tab over a project with work going on: asked; Close Project goes on with the opening, in its place
     cx.update(|cx| ws.update(cx, busy("p3")));
     let r = std::env::temp_dir().join(format!("tern-pw-close-{}-new", std::process::id())); let _ = std::fs::create_dir_all(&r); let r = r.to_string_lossy().to_string();
     let r2 = r.clone();
-    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.act_in(window, cx); w.open_project_in(&r2, crate::ui::recentui::OpenIn::ThisWindow, cx); })).unwrap();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.act_in(window, cx); w.open_project_in(&r2, crate::ui::recentui::OpenIn::ThisTab, cx); })).unwrap();
     frame(cx, h);
     assert!(drawn("close-confirm") && cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.id == "p3")), "asked first, nothing replaced yet");
     click(cx, h, "close-confirm"); frame(cx, h);

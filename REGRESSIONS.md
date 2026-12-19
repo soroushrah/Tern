@@ -918,3 +918,33 @@ When a new bug is reported and fixed, add it here in the same change.
     modelUsage {haiku, opus, sonnet} after Opus replies: the chip and /model show Opus),
     `the_chip_says_opus_after_sonnet_then_opus_and_a_cumulative_result` (the owner's steps: Sonnet, then /model opus,
     then a cumulative {sonnet, opus} result: Opus on the chip, /model and the footer, also reopened).
+
+## Opening projects, sorting tabs, /usage with a token (0.14.2)
+
+226. **Opening a project asks This Tab / New Tab, never a separate window** (the owner, 0.14.1: "New Window" opened a
+    separate window). This Tab takes the place of the project the window shows (closed as closing it does: files
+    saved, work going on asked about first); New Tab adds a project tab to the same window, attached, as before 0.13.0.
+    A separate window is a project tab dragged out, or File → New Window. The choices are one table (`OPEN_IN`) for the
+    question, "Remember my choice" and Settings → General → "Open projects in"; a choice an older Tern remembered reads
+    as it means now (`core::store::OPEN_IN_OLD`: "replace" → This Tab, "new" → New Tab, "this" → New Tab). Claude, the
+    `tern` command and a dropped folder always make a New Tab. Tests: `this_tab_replaces_and_new_tab_adds`,
+    `a_remembered_window_choice_becomes_a_tab_choice`, `an_old_open_projects_in_choice_migrates`.
+227. **A tab being sorted is seen moving** (the owner, 0.14.1: "nothing shows it is dragged; it seems stuck until I
+    release"). As Chrome and Safari: once the drag starts the grabbed tab is lifted and follows the pointer along its
+    bar, kept inside it, above its neighbours; the others slide aside live; let go, it settles into its place. One
+    drawing path for every bar (`Workspace::bar_tab`, `ui/tablift.rs`): project, file, session, terminal, database and
+    page tabs, the rail, a window of its own; the drag state holds the pointer (`InBar { p }`), and every move that
+    changes where the tab is drawn redraws; tear-off, joining another bar, Esc and the only tab moving its window are
+    unchanged. Tests: `a_sorted_file_tab_is_seen_moving`, `a_sorted_session_tab_is_seen_moving`,
+    `a_sorted_terminal_tab_is_seen_moving`, `a_dragged_rail_button_is_seen_moving`, `the_drag_table`,
+    `a_lifted_tab_stays_in_its_bar`.
+228. **/usage shows the plan limits with a token from `claude setup-token`** (the owner, 0.14.1: "/usage shows
+    nothing"). Claude Code's get_usage has no limits for such a token (`rate_limits` null, also after messages); they
+    come with each answer (the stream's `rate_limit_event`), which Tern keeps per account (`chat.rates`, keyed by
+    `acct_id`: two accounts never show each other's, the "NN%" chip too) and /usage shows when get_usage has none.
+    Before the first answer it says so in one line; an API key says it has no plan limits and shows the session's
+    cost; a window not started shows no reset (it said "resets in now"). One function decides (`core::usage::shown`),
+    tested with Claude Code's recorded answers (tests/claude-cli/get_usage*.json, rate_limit_event.json). Tests:
+    `a_token_shows_the_limits_its_answers_brought`, `an_api_key_says_it_has_no_plan_limits`,
+    `a_claude_ai_sign_in_shows_its_plan_and_windows`,
+    `usage_shows_the_plan_limits_for_a_token_an_api_key_and_a_sign_in`.

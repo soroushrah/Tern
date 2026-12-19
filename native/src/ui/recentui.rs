@@ -46,15 +46,15 @@ impl Workspace {
     /// **The one way a project is opened** (0.13.0): Open Folder… on this device or on a machine, a recent entry
     /// anywhere (File → Open Recent, the welcome screen, Switch Project's Recent, the globe's menu), the "+" of the
     /// project tabs, `tern .` and Finder. Every caller goes through here, so a choice about *where* it opens (This
-    /// Window / New Window, a project already open in another window brought to the front) is made in one place.
+    /// Tab / New Tab, a project already open in another window brought to the front) is made in one place.
     /// It opens in the window in use (a project open in another window: that window comes to the front); only Settings
-    /// → General → "Open projects in: New window" opens it in a project window of its own. A person opening it from
-    /// Tern's own screens is asked This Window / New Window first (`open_project_asking`). A project of a machine that is
+    /// → General → "Open projects in: This tab" replaces the project shown (0.14.2). A person opening it from
+    /// Tern's own screens is asked This Tab / New Tab first (`open_project_asking`). A project of a machine that is
     /// not connected: the machine is connected first and the project opens when it is (an error is said on its row
     /// and in the status bar). A local folder that is gone: "not found", nothing opens.
     pub fn open_project_from(&mut self, root: &str, cx: &mut Context<Self>) { self.open_project_where(root, false, cx) }
     /// (0.13.0) The same, asked by the person on Tern's own screens (+, Open Folder…, Open Recent, a recent row): when
-    /// the window in use already shows a project, This Window / New Window is asked (PhpStorm), unless remembered.
+    /// the window in use already shows a project, This Tab / New Tab is asked, unless remembered.
     /// Claude's tools, `tern .` and Finder never ask (they open in the window in use).
     pub fn open_project_asking(&mut self, root: &str, cx: &mut Context<Self>) { self.open_project_where(root, true, cx) }
     fn open_project_where(&mut self, root: &str, ask: bool, cx: &mut Context<Self>) {
@@ -81,7 +81,7 @@ impl Workspace {
         }
         // (0.13.0) already open in a window: that window shows it and comes to the front (never opened twice)
         if let Some(pid) = self.saved.projects.iter().find(|p| p.root == root).map(|p| p.id.clone()) { self.project_show(&pid, cx); return }
-        // the window in use already shows a project: This Window (a project tab here) or New Window, as PhpStorm asks
+        // the window in use already shows a project: This Tab (it takes that project's place) or New Tab, asked
         let here = self.full_of(self.wins.in_use);
         let has = if here == crate::ui::wins::MAIN { self.saved.projects.iter().any(|p| self.wins.holder("project", &p.id).is_none()) } else { self.wins.get(here).is_some_and(|w| !w.pieces.is_empty()) };
         match (has, ask, OpenIn::from_setting(&self.saved.settings.open_in)) {
@@ -91,43 +91,39 @@ impl Workspace {
             (true, true, Some(how)) => self.open_project_in(&root, how, cx),
             (true, true, None) => { self.wins.where_ask = Some((root, false)); cx.notify(); }
             // a window that shows no project: there
-            (false, _, _) => self.open_project_in(&root, OpenIn::ThisWindow, cx),
+            (false, _, _) => self.open_project_in(&root, OpenIn::ThisTab, cx),
         }
     }
-    /// (0.13.0, 0.14.1) Open a folder as a project, the one way a project is added to a window (as JetBrains' Open
-    /// Project): This Window — the window in use's shown project closes (as closing it does: its files are saved; one
-    /// that needs you keeps it open, and then nothing is replaced) and the new one takes its place; a window showing
-    /// none opens it there. New Window — a project window of its own, a separate window.
+    /// (0.13.0, 0.14.2) Open a folder as a project, the one way a project is added to a window: This Tab — the window
+    /// in use's shown project closes (as closing it does: its files are saved; one that needs you keeps it open, and
+    /// then nothing is replaced) and the new one takes its place, at its tab position; a window showing none opens it
+    /// there. New Tab — a project tab of the same window, added after the others; nothing closes.
     pub fn open_project_in(&mut self, root: &str, how: OpenIn, cx: &mut Context<Self>) {
         // (worked out in the main window's context; the window that shows it is told explicitly)
         self.ctx_leave(false);
         let here = self.full_of(self.wins.in_use);
         let old = self.win_active_project(here).filter(|o| self.saved.projects.iter().any(|p| &p.id == o));
         let slot = old.as_ref().and_then(|o| self.bar_items(here, "project").iter().position(|x| x == o));
-        let slot = if how == OpenIn::ThisWindow { slot } else { None };
-        let then = crate::ui::wins::AfterClose::Open { root: root.to_string(), how, here, slot };
+        let slot = if how == OpenIn::ThisTab { slot } else { None };
+        let then = crate::ui::wins::AfterClose::Open { root: root.to_string(), here, slot };
         // (work going on there asks first: Close Project goes on with the opening, Cancel leaves everything as it was)
-        if let (OpenIn::ThisWindow, Some(o)) = (how, old.clone()) { if !self.project_close_then(&o, then, cx) { cx.notify(); return } }
-        self.open_project_put(root, how, here, slot, cx);
+        if let (OpenIn::ThisTab, Some(o)) = (how, old.clone()) { if !self.project_close_then(&o, then, cx) { cx.notify(); return } }
+        self.open_project_put(root, here, slot, cx);
     }
     /// The second half of opening a project: it is added and put in its window (the shown one closed already when it
     /// takes its place).
-    pub fn open_project_put(&mut self, root: &str, how: OpenIn, here: u64, slot: Option<usize>, cx: &mut Context<Self>) {
+    pub fn open_project_put(&mut self, root: &str, here: u64, slot: Option<usize>, cx: &mut Context<Self>) {
         let was = self.saved.active_id.clone().filter(|a| self.saved.projects.iter().any(|p| &p.id == a));
         crate::ui::shell::add_project(&mut self.saved, root);
         let Some(pid) = self.saved.projects.iter().find(|p| p.root == root.trim_end_matches('/')).map(|p| p.id.clone()) else { return };
         // (the main window keeps what it showed until the window that gets the project shows it)
         self.saved.active_id = was;
         let piece = crate::core::store::Piece { kind: "project".into(), id: pid.clone(), pid };
-        match how {
-            OpenIn::NewWindow => { self.move_to_new_window_as(piece, None, crate::ui::wins::Opening::NewWindow, cx); }
-            OpenIn::ThisWindow | OpenIn::NewTab => {
-                // (a project window keeps its place for it: the closed project's piece goes, the new one takes its index)
-                if let Some(w) = self.wins.get_mut(here) { let alive: Vec<String> = self.saved.projects.iter().map(|p| p.id.clone()).collect(); w.pieces.retain(|p| p.kind != "project" || alive.contains(&p.id)); }
-                self.move_to_window(piece, here, slot, cx);
-                self.win_front(here, cx);
-            }
-        }
+        // (both are a project tab of the window in use; a project window keeps its place for it: the closed project's
+        // piece goes, the new one takes its index)
+        if let Some(w) = self.wins.get_mut(here) { let alive: Vec<String> = self.saved.projects.iter().map(|p| p.id.clone()).collect(); w.pieces.retain(|p| p.kind != "project" || alive.contains(&p.id)); }
+        self.move_to_window(piece, here, slot, cx);
+        self.win_front(here, cx);
         self.refresh_project(); self.persist();
         self.recent_menu_sync(cx);
         cx.notify();
@@ -333,14 +329,21 @@ impl Workspace {
 
 #[allow(dead_code)] fn _unused(_: &Window) {}
 
-/// (0.14.1) Where a project opens (the "Open “name”" question, Settings → General → "Open projects in"): This Window
-/// replaces the project the window shows; New Window opens a window of its own; a project opened without asking
-/// (Claude's tools, the `tern` command) is a new project tab of the window in use (nothing of yours closes).
+/// (0.14.2) Where a project opens when the window in use already shows one (the "Open “name”" question, Settings →
+/// General → "Open projects in"), the owner's words: **This Tab** replaces the project the window shows (it closes as
+/// closing it does); **New Tab** adds it as a project tab of the same window, attached, as before 0.13.0. A window of
+/// its own stays a drag of a project tab out of its bar, or File → New Window. A project opened without asking
+/// (Claude's tools, the `tern` command, a folder dropped on Tern) is always a New Tab: nothing of yours closes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpenIn { ThisWindow, NewWindow, NewTab }
+pub enum OpenIn { ThisTab, NewTab }
+/// The choices as data: what Settings stores for each (Ask is "") and the words on the question's buttons and on
+/// Settings' segments. One table for both, so they never disagree.
+/// (A choice an older Tern remembered is read as it means now: `core::store::OPEN_IN_OLD`.)
+pub const OPEN_IN: [(OpenIn, &str, &str, &str); 2] = [(OpenIn::ThisTab, crate::core::store::OPEN_THIS_TAB, "This Tab", "This tab"), (OpenIn::NewTab, crate::core::store::OPEN_NEW_TAB, "New Tab", "New tab")];
 impl OpenIn {
-    /// Settings → General → "Open projects in": Ask (None) / This window / New window. ("this", remembered before
-    /// 0.14.1, meant "a project tab here": it asks again rather than closing projects it never closed.)
-    pub fn from_setting(s: &str) -> Option<OpenIn> { match s { "replace" => Some(OpenIn::ThisWindow), "new" => Some(OpenIn::NewWindow), _ => None } }
-    pub fn setting(self) -> &'static str { match self { OpenIn::ThisWindow => "replace", OpenIn::NewWindow => "new", OpenIn::NewTab => "" } }
+    /// Settings → General → "Open projects in": Ask (None) / This tab / New tab.
+    pub fn from_setting(s: &str) -> Option<OpenIn> { OPEN_IN.iter().find(|x| x.1 == s).map(|x| x.0) }
+    pub fn setting(self) -> &'static str { OPEN_IN.iter().find(|x| x.0 == self).map(|x| x.1).unwrap_or("") }
+    /// The question's button.
+    pub fn button(self) -> &'static str { OPEN_IN.iter().find(|x| x.0 == self).map(|x| x.2).unwrap_or("") }
 }

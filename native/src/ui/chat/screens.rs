@@ -89,11 +89,14 @@ impl Workspace {
         if matches!(sc, "usage" | "status") { let pr = self.proj_of(&s.id).cloned(); if let Some(pr) = pr { body.push(div().id("scr-acct").relative().child(probe("scr-acct")).pb(px(6.)).text_size(px(12.5)).text_color(t.mu).child(format!("Account: {}", self.acct_of(&pr))).into_any_element()); } }
         match sc {
             "usage" => match &data { Some(Ok(d)) => {
-                if let Some(p) = d["subscription_type"].as_str() { body.push(row("Plan".into(), p.into()).into_any_element()); }
-                for (k, l) in [("five_hour", "5-hour window"), ("seven_day", "Weekly window"), ("seven_day_opus", "Weekly · Opus"), ("seven_day_sonnet", "Weekly · Sonnet")] {
-                    let r = &d["rate_limits"][k]; if r.is_object() { body.push(bar(r["utilization"].as_f64().unwrap_or(0.) / 100., l.into(), format!("resets in {}", until(r["resets_at"].as_str().unwrap_or("")))).into_any_element()); }
-                }
-                if !d["rate_limits"].is_object() { body.push(small("Plan limits are not available for this account.".into()).into_any_element()); }
+                // (0.14.2) get_usage's windows, else the ones Claude Code sent with its answers for this account (a
+                // token's only way), else why there are none, in one line (core::usage)
+                let auth = self.proj_of(&sid).map(|p| self.acct_auth(p)).unwrap_or(crate::core::usage::Auth::Other);
+                let u = crate::core::usage::shown(d, &self.acct_seen(&sid), auth);
+                let now = crate::core::claude::now_ms() / 1000;
+                if let Some(p) = u.plan { body.push(row("Plan".into(), p).into_any_element()); }
+                for l in &u.limits { body.push(div().relative().child(probe(format!("usage-limit:{}", l.label))).child(bar(l.used, l.label.into(), l.resets.map(|r| format!("resets in {}", crate::core::usage::until(r, now))).unwrap_or_default())).into_any_element()); }
+                if let Some(n) = u.note { body.push(div().relative().child(probe(format!("usage-note:{n:?}"))).child(small(n.words().into())).into_any_element()); }
                 let cost = if s.engine.as_deref() == Some("cli") { s.convo.cost } else { d["session"]["total_cost_usd"].as_f64().unwrap_or(s.convo.cost) };
                 body.push(row("This session".into(), fmt_cost(cost)).into_any_element());
                 // usage credits (/usage-credits): dollars on top of the plan's limits, per window
@@ -360,20 +363,6 @@ impl Workspace {
     }
 }
 
-fn until(iso: &str) -> String {
-    // "2026-12-08T15:00:00Z" → seconds from now
-    let secs = parse_iso(iso).map(|t| t as i64 - (crate::core::claude::now_ms() / 1000) as i64).unwrap_or(0);
-    if secs <= 0 { return "now".into() }
-    let h = secs / 3600; if h >= 48 { format!("{}d", (h as f64 / 24.).round()) } else if h >= 1 { format!("{h}h {}m", (secs % 3600) / 60) } else { format!("{}m", (secs / 60).max(1)) }
-}
-fn parse_iso(s: &str) -> Option<u64> {
-    let d: Vec<u64> = s.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).take(6).map(|x| x.parse().unwrap_or(0)).collect();
-    if d.len() < 6 { return None }
-    let (y, m, day) = (d[0] as i64, d[1] as i64, d[2] as i64);
-    let (y2, m2) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
-    let era = y2.div_euclid(400); let yoe = y2 - era * 400; let doy = (153 * m2 + 2) / 5 + day - 1; let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(((era * 146097 + doe - 719468) * 86400) as u64 + d[3] * 3600 + d[4] * 60 + d[5])
-}
 fn ago(mtime: u64) -> String {
     let s = (crate::core::claude::now_ms() / 1000).saturating_sub(mtime);
     if s < 60 { "just now".into() } else if s < 3600 { format!("{}m ago", s / 60) } else if s < 86400 { format!("{}h ago", s / 3600) } else { format!("{}d ago", s / 86400) }
