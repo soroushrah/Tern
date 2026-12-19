@@ -265,9 +265,14 @@ impl Wins {
     /// (0.14.1) The line of a carried window's tab in bar `bar` of window `win` (the window drawing it).
     pub fn hint_at(&self, win: u64, bar: &str) -> Option<usize> { self.hint.as_ref().filter(|h| h.win == win && h.bar == bar).map(|h| h.index) }
     /// (0.14.1) Record where a tab bar or a tab is drawn in its window (bars: "bar:<name>"; tabs: "tab:…").
+    /// (0.14.2) A bar's place is the bar as seen: inside a scrolling bar its canvas is drawn shifted by the scroll, so
+    /// it is put back where the bar's clip starts (the lifted tab's clamp and the drag's hit-test read it).
     pub fn geo(&self, win: u64, key: String) -> AnyElement {
         let g = self.geo.clone();
-        gpui_kit::canvas(move |b, _, _| { g.borrow_mut().insert((win, key.clone()), b); }, |_, _, _, _| {}).absolute().inset_0().into_any_element()
+        gpui_kit::canvas(move |b, window, _| {
+            let b = if key.starts_with("bar:") { bar_seen(b, window.content_mask().bounds) } else { b };
+            g.borrow_mut().insert((win, key.clone()), b);
+        }, |_, _, _, _| {}).absolute().inset_0().into_any_element()
     }
     /// (0.14.2) The tabs of bar `bar` of window `win` slide into new places: it is a bar a tab is sorted in now, or
     /// was a moment ago (until it settles). No other bar ever slides.
@@ -278,6 +283,11 @@ impl Wins {
     pub fn geo_on_desk(&self, win: u64, key: &str) -> Option<DRect> { let o = self.frame(win)?.origin(); self.geo.borrow().get(&(win, key.to_string())).map(|b| DRect::of_local(o, *b)) }
 }
 
+/// (0.14.2) Where a bar is seen: a scrolled bar's canvas starts left of (or above) its clip by the scroll; it is put
+/// back at the clip's start (a bar inside its clip is left as it is).
+pub fn bar_seen(b: Bounds<Pixels>, clip: Bounds<Pixels>) -> Bounds<Pixels> {
+    Bounds { origin: gpui_kit::point(b.origin.x.max(clip.origin.x), b.origin.y.max(clip.origin.y)), size: b.size }
+}
 /// The rail's panels, top to bottom.
 pub const RAIL: [&str; 6] = ["review", "agents", "docker", "web", "database", "debug"];
 /// The view name of a center view.
@@ -1266,15 +1276,14 @@ impl Workspace {
     pub fn bar_tab(&self, tab: gpui_kit::Stateful<gpui_kit::Div>, win: u64, bar: &str, key: String, piece: (&str, &str)) -> AnyElement {
         use crate::ui::tablift::{axis_of, lift, Look};
         let up = self.wins.lift.as_ref().filter(|l| l.win == win && l.bar == bar && l.kind == piece.0 && l.id == piece.1);
-        let bar_r = self.wins.geo.borrow().get(&(win, format!("bar:{bar}"))).copied();
         let look = match up {
-            Some(l) => Look::Up { at: l.at, bar: bar_r, axis: axis_of(bar) },
-            None => Look::Rest { slide: self.wins.sliding(win, bar), bar: bar_r },
+            Some(l) => Look::Up { at: l.at, axis: axis_of(bar) },
+            None => Look::Rest { slide: self.wins.sliding(win, bar) },
         };
         // lifted: raised off the bar (a shadow, the menu's surface), the closed hand
         let t = self.theme();
         let tab = if up.is_some() { tab.bg(t.modal).border_color(t.bd2).shadow_lg().cursor(gpui_kit::CursorStyle::ClosedHand) } else { tab };
-        lift(tab.into_any_element(), win, key, look, self.wins.geo.clone(), self.wins.slides.clone()).into_any_element()
+        lift(tab.into_any_element(), win, key, format!("bar:{bar}"), look, self.wins.geo.clone(), self.wins.slides.clone()).into_any_element()
     }
     /// (0.14.1) The only tab of window `win`: a window drag area that carries its tab (let go over a bar, it joins it).
     pub fn tab_area<E: gpui_kit::InteractiveElement>(&self, el: E, win: u64, piece: Piece, cx: &mut Context<Self>) -> E {
@@ -1286,7 +1295,12 @@ impl Workspace {
         let weak = cx.weak_entity();
         let geo = self.wins.geo.clone();
         // (prepaint: before the bars and tabs of this frame record where they are, in their own prepaint)
-        gpui_kit::canvas(move |_, _, _| { geo.borrow_mut().retain(|(w, _), _| *w != id); }, move |_, _, window, _| {
+        let slides = self.wins.slides.clone();
+        gpui_kit::canvas(move |_, _, _| {
+            // (0.14.2) a tab not drawn last frame (it left the bar) slides from nowhere when it comes back
+            { let g = geo.borrow(); slides.borrow_mut().retain(|k, _| k.0 != id || g.contains_key(k)); }
+            geo.borrow_mut().retain(|(w, _), _| *w != id);
+        }, move |_, _, window, _| {
             use gpui_kit::{DispatchPhase, KeyDownEvent, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollEvent};
             macro_rules! listen { ($ev:ty, $use:expr, $f:expr) => {{ let weak = weak.clone(); window.on_mouse_event(move |e: &$ev, phase, window, cx| { if phase != DispatchPhase::Capture { return } let _ = weak.update(cx, |w, cx| { if $use { w.act_in(window, cx); } else { w.ctx_for(window, cx); } ($f)(w, e, window, cx) }); }); }}; }
             // a press while a drag is on (its button-up never came): that drag ends first
@@ -1347,7 +1361,13 @@ impl Workspace {
         for e in effects { self.drag_effect(e, window.as_deref_mut(), cx); }
         // (0.14.2) the grabbed tab follows the pointer: every move that changes where it is drawn redraws
         let lift = self.wins.drag.lifted().and_then(|(s, p, at)| { let o = self.wins.frame(s.win)?.origin(); Some(crate::ui::tablift::Lifted { win: s.win, bar: s.bar.clone(), kind: p.kind.clone(), id: p.id.clone(), at: at.local_in(o) }) });
-        if lift != self.wins.lift {
+        let moved_only = matches!((&lift, &self.wins.lift), (Some(a), Some(b)) if a.win == b.win && a.bar == b.bar && a.kind == b.kind && a.id == b.id && a.at != b.at);
+        if moved_only {
+            // only where it is drawn moved: that window redraws, not every Tern window (chats, terminals)
+            let win = lift.as_ref().map(|l| l.win).unwrap_or(MAIN);
+            self.wins.lift = lift;
+            if let Some(h) = self.wins.handle_of(win) { cx.defer(move |cx| { let _ = h.update(cx, |_, window, _| window.refresh()); }); } else { cx.notify(); }
+        } else if lift != self.wins.lift {
             let until = std::time::Instant::now() + crate::ui::tablift::slide_time() * 2;
             let mut bars = self.wins.settle.take().filter(|_| self.wins.lift.is_some()).map(|s| s.1).unwrap_or_default();
             if let Some(g) = self.wins.drag.grab() { if !bars.contains(&(g.src, g.bar.clone())) { bars.push((g.src, g.bar.clone())); } }

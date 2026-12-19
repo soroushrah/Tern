@@ -30,8 +30,9 @@ thread_local! {
 
 #[derive(Default)]
 pub struct RecentUi {
-    /// a project of a machine that is not connected: it opens when the machine is (machine id → root, asked when)
-    pub wait: HashMap<String, (String, std::time::Instant)>,
+    /// a project of a machine that is not connected: it opens when the machine is (machine id → root, asked when,
+    /// whether the person asked for it: else it opens as a New Tab, unasked)
+    pub wait: HashMap<String, (String, std::time::Instant, bool)>,
     /// why a recent project could not be opened (root → words), said on its row
     pub err: HashMap<String, String>,
     /// local folders that are not there any more ("not found"), looked for in the background
@@ -65,7 +66,7 @@ impl Workspace {
         if let Some((id, _)) = remote::split(&root).map(|(a, b)| (a.to_string(), b.to_string())) {
             if !remote::localengine::is_engine(&id) && !self.remote.states.get(&id).is_some_and(|s| s.online()) {
                 let name = self.machine_label(&id);
-                self.remote.recent.wait.insert(id.clone(), (root.clone(), std::time::Instant::now()));
+                self.remote.recent.wait.insert(id.clone(), (root.clone(), std::time::Instant::now(), ask));
                 self.machine_connect(&id, cx);
                 self.flash(&format!("Connecting to {name}…"), cx);
                 // no answer in a while: said, and it stops waiting
@@ -141,8 +142,10 @@ impl Workspace {
     /// A machine's state changed: a project waiting for it opens (online), or why not is said (refused).
     pub fn recent_on_state(&mut self, id: &str, st: &LinkState, cx: &mut Context<Self>) {
         match st {
-            LinkState::Online { .. } => { if let Some((root, _)) = self.remote.recent.wait.remove(id) { self.open_project_asking(&root, cx); } }
-            LinkState::Denied(why) => { if let Some((root, _)) = self.remote.recent.wait.remove(id) { let e = format!("{}: {why}", self.machine_label(id)); self.remote.recent.err.insert(root, e.clone()); self.flash(&e, cx); } }
+            // (0.14.2) as it was asked for: one Claude or the `tern` command opened is a New Tab, never a question or a
+            // replaced project
+            LinkState::Online { .. } => { if let Some((root, _, ask)) = self.remote.recent.wait.remove(id) { self.open_project_where(&root, ask, cx); } }
+            LinkState::Denied(why) => { if let Some((root, _, _)) = self.remote.recent.wait.remove(id) { let e = format!("{}: {why}", self.machine_label(id)); self.remote.recent.err.insert(root, e.clone()); self.flash(&e, cx); } }
             _ => {}
         }
     }

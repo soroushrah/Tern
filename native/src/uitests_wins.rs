@@ -384,8 +384,7 @@ fn sorting_is_seen(cx: &mut TestAppContext, k: Kind) {
     }
     x.release(true);
     assert!(x.read(|w| w.wins.lift.is_none()), "{k:?}: let go: not lifted any more");
-    // it settles into its place (a short slide)
-    std::thread::sleep(crate::ui::tablift::SLIDE * 3);
+    // it settles into its place (tests draw no slide: `tablift::slide_time`; the slide itself: `the_other_tabs_slide_aside`)
     x.settle();
     assert_eq!(rect(&mut x, true), rect(&mut x, false), "{k:?}: settled in its place");
     if !rail {
@@ -409,6 +408,8 @@ fn sorting_is_seen(cx: &mut TestAppContext, k: Kind) {
 #[gpui_kit::test] fn a_sorted_session_tab_is_seen_moving(cx: &mut TestAppContext) { sorting_is_seen(cx, Kind::Session) }
 #[gpui_kit::test] fn a_sorted_terminal_tab_is_seen_moving(cx: &mut TestAppContext) { sorting_is_seen(cx, Kind::Term) }
 #[gpui_kit::test] fn a_dragged_rail_button_is_seen_moving(cx: &mut TestAppContext) { sorting_is_seen(cx, Kind::Docker) }
+#[gpui_kit::test] fn a_sorted_database_tab_is_seen_moving(cx: &mut TestAppContext) { sorting_is_seen(cx, Kind::Db) }
+#[gpui_kit::test] fn a_sorted_page_tab_is_seen_moving(cx: &mut TestAppContext) { sorting_is_seen(cx, Kind::Web) }
 
 /// A rail button pressed with a small shake (GPUI makes it a drag after 2 points) still opens its panel; a tab the
 /// same: a click is never lost to the drag that tears tabs off.
@@ -740,6 +741,33 @@ fn this_tab_replaces_and_new_tab_adds(cx: &mut TestAppContext) {
     assert_eq!(x.read(|w| w.wins.in_use), nw, "its window is in front");
     drop(x);
     for r in roots.into_iter().chain(extra).chain([r9]) { let _ = std::fs::remove_dir_all(r); }
+}
+
+/// (0.14.2, the regression review) A project that waits for its machine to connect opens as it was asked for when the
+/// machine comes: one Claude or the `tern` command opened is a New Tab (no question, nothing replaced, even with This
+/// Tab remembered); one a person opened is asked (or follows the remembered choice).
+#[gpui_kit::test]
+fn a_project_waiting_for_its_machine_opens_as_it_was_asked(cx: &mut TestAppContext) {
+    let (mut st, roots) = three_projects("waitm");
+    st["settings"]["openIn"] = json!("this-tab");
+    let (h, ws) = open(cx, st);
+    let online = crate::core::remote::client::LinkState::Online { host: "m".into(), home: "/".into(), version: "0.14.2".into(), via: "direct".into(), rtt: 5 };
+    let mk = |n: &str| { let r = std::env::temp_dir().join(format!("tern-pw-waitm-{}-{n}", std::process::id())); let _ = std::fs::create_dir_all(&r); r.to_string_lossy().to_string() };
+    let (r1, r2) = (mk("claude"), mk("person"));
+    // Claude's: a New Tab
+    let (a, o) = (r1.clone(), online.clone());
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.act_in(window, cx); w.remote.recent.wait.insert("m1".into(), (a.clone(), std::time::Instant::now(), false)); w.recent_on_state("m1", &o, cx); })).unwrap();
+    frame(cx, h);
+    let (n, p1, asked) = cx.read(|cx| { let w = ws.read(cx); (w.saved.projects.len(), w.saved.projects.iter().any(|p| p.id == "p1"), w.wins.where_ask.is_some()) });
+    assert_eq!((n, p1, asked), (4, true, false), "unasked: added as a tab, nothing replaced, no question");
+    // the person's: the remembered This Tab applies
+    let shown = cx.read(|cx| ws.read(cx).saved.active_id.clone().unwrap());
+    let (b, o) = (r2.clone(), online.clone());
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.act_in(window, cx); w.remote.recent.wait.insert("m1".into(), (b.clone(), std::time::Instant::now(), true)); w.recent_on_state("m1", &o, cx); })).unwrap();
+    frame(cx, h);
+    let (n, still) = cx.read(|cx| { let w = ws.read(cx); (w.saved.projects.len(), w.saved.projects.iter().any(|p| p.id == shown)) });
+    assert_eq!((n, still), (4, false), "asked for: This Tab took the shown project's place");
+    for r in roots.into_iter().chain([r1, r2]) { let _ = std::fs::remove_dir_all(r); }
 }
 
 /// (0.14.2) A choice an older Tern remembered reads as it means now: 0.14.1's "This window" is This Tab, its "New

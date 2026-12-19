@@ -43,16 +43,17 @@ pub fn slides() -> Slides { Rc::default() }
 /// How this tab is drawn this frame.
 #[derive(Clone, Debug)]
 pub enum Look {
-    /// in its place (`slide`: its bar is the one a tab is sorted in, or was a moment ago: a new place in the bar slides;
-    /// `bar`: the bar's bounds now)
-    Rest { slide: bool, bar: Option<Bounds<Pixels>> },
-    /// lifted: its top left wanted at `at`, kept inside the bar `bar` along `axis`
-    Up { at: Point<Pixels>, bar: Option<Bounds<Pixels>>, axis: Axis },
+    /// in its place (`slide`: its bar is the one a tab is sorted in, or was a moment ago: a new place in the bar slides)
+    Rest { slide: bool },
+    /// lifted: its top left wanted at `at`, kept inside its bar along `axis`
+    Up { at: Point<Pixels>, axis: Axis },
 }
 
 /// A tab of a bar, as it is drawn: layout is the tab's own (this element takes no room of its own).
-pub struct Lift { child: Option<AnyElement>, win: u64, key: String, look: Look, geo: Geo, slides: Slides }
-pub fn lift(child: AnyElement, win: u64, key: String, look: Look, geo: Geo, slides: Slides) -> Lift { Lift { child: Some(child), win, key, look, geo, slides } }
+/// (`bar`: its bar's key in `geo`, read as the tab is placed: the bar records its place just before its tabs, in the
+/// same frame)
+pub struct Lift { child: Option<AnyElement>, win: u64, key: String, bar: String, look: Look, geo: Geo, slides: Slides }
+pub fn lift(child: AnyElement, win: u64, key: String, bar: String, look: Look, geo: Geo, slides: Slides) -> Lift { Lift { child: Some(child), win, key, bar, look, geo, slides } }
 
 /// Where a lifted tab goes: `at` along the axis, clamped so the tab stays inside the bar; across it, its own place.
 pub fn lifted_origin(tab: Bounds<Pixels>, at: Point<Pixels>, bar: Option<Bounds<Pixels>>, axis: Axis) -> Point<Pixels> {
@@ -94,18 +95,18 @@ impl Element for Lift {
         let now = Instant::now();
         let was = self.slides.borrow().get(&k).copied();
         // (places relative to the bar: only a new place in it slides)
-        let bar = match &self.look { Look::Up { bar, .. } | Look::Rest { bar, .. } => *bar };
+        let bar = self.geo.borrow().get(&(self.win, self.bar.clone())).copied();
         let base = bar.map(|b| b.origin).unwrap_or_default();
         let place = bounds.origin - base;
         let (off, slide) = match &self.look {
-            Look::Up { at, bar, axis } => (lifted_origin(bounds, *at, *bar, *axis) - bounds.origin, None),
-            Look::Rest { slide: false, .. } => (point(px(0.), px(0.)), None),
-            Look::Rest { slide: true, .. } => rest_offset(was, place, now, slide_time()),
+            Look::Up { at, axis } => (lifted_origin(bounds, *at, bar, *axis) - bounds.origin, None),
+            Look::Rest { slide: false } => (point(px(0.), px(0.)), None),
+            Look::Rest { slide: true } => rest_offset(was, place, now, slide_time()),
         };
         if slide.is_some() { window.request_animation_frame(); }
         let drawn = bounds.origin + off;
         self.geo.borrow_mut().insert((self.win, format!("drawn:{}", self.key)), Bounds { origin: drawn, size: bounds.size });
-        match self.look { Look::Rest { slide: false, .. } => { self.slides.borrow_mut().remove(&k); } _ => { self.slides.borrow_mut().insert(k, Was { place, drawn: drawn - base, slide }); } }
+        match self.look { Look::Rest { slide: false } => { self.slides.borrow_mut().remove(&k); } _ => { self.slides.borrow_mut().insert(k, Was { place, drawn: drawn - base, slide }); } }
         let mut child = self.child.take().expect("a tab");
         if matches!(self.look, Look::Up { .. }) {
             // lifted: drawn after the rest of the window, so it passes over its neighbours (still inside the bar's clip)
@@ -138,6 +139,15 @@ mod tests {
         let rail = Some(b(0., 40., 44., 300.));
         assert_eq!(lifted_origin(b(6., 100., 32., 32.), point(px(90.), px(200.)), rail, Axis::Column), point(px(6.), px(200.)), "the rail: up and down");
         assert_eq!(axis_of("view"), Axis::Column); assert_eq!(axis_of("file"), Axis::Row);
+    }
+    /// (the regression review) A scrolled bar is where it is seen: its canvas, drawn shifted by the scroll, is put back
+    /// at the clip's start, so the lifted tab is kept inside the visible bar and the drag finds the bar under the
+    /// pointer; a bar inside its clip is left as it is.
+    #[test]
+    fn a_scrolled_bar_is_where_it_is_seen() {
+        let clip = b(100., 10., 400., 30.);
+        assert_eq!(crate::ui::wins::bar_seen(b(-140., 10., 400., 30.), clip), b(100., 10., 400., 30.), "scrolled by 240");
+        assert_eq!(crate::ui::wins::bar_seen(b(120., 12., 300., 26.), b(0., 0., 1440., 900.)), b(120., 12., 300., 26.), "not scrolled");
     }
     /// The others slide aside: a tab whose place in its bar changed is drawn from where it was, eased out to its new
     /// place; one let go after being lifted slides from under the pointer; nothing else moves.
