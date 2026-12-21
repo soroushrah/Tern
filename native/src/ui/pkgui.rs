@@ -57,7 +57,8 @@ impl Workspace {
         let Some(p) = self.project() else { return };
         // (0.9.1) the status bar's Runtimes button: the project's runtimes read once, in the background
         if !self.pkg.rt.contains_key(&p.root) && !self.pkg.rt_pending.contains(&p.root) { self.rt_load(cx); }
-        let Some(p) = self.project().cloned() else { return };
+        // (0.15.0) only what is needed (the whole project, sessions included, was copied at every frame)
+        let Some(p) = self.project().map(|p| crate::core::store::ProjectRef { root: p.root.clone(), active: p.active.clone() }) else { return };
         let remote = crate::core::remote::is_remote(&p.root);
         let old = self.pkg.managers.get(&p.root).is_none_or(|(t, _)| t.elapsed() > std::time::Duration::from_secs(if remote { 60 } else { 30 }));
         if old && !self.pkg.pending.contains(&p.root) { self.pkg_load(&p.root, cx); }

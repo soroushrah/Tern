@@ -968,3 +968,19 @@ When a new bug is reported and fixed, add it here in the same change.
     folder on its page was asked of its machine again at every frame while the answer failed (the page hung). A failed
     answer is kept like a good one (as nothing to show) and asked again 3 s later, as a good one is; the same for the
     debugger's variables (a failed "vars" was asked again at every frame, with a message each time).
+L1. **A huge folder git does not track never slows Tern** (0.15.0, the owner's ~/ai-lab: a `.venv` of 25,665 files, no
+    .gitignore). Tern asked `git status -uall` (25,668 entries instead of 3), on the window's thread at every switch and
+    save, and the tree copied the map and went through all of it at every frame. Now git is asked with `-unormal` (a
+    folder of new files is one entry; the tree shows its files as new by itself), in the background, at most Settings →
+    Editor "Git status limit" (10,000) kept, the map shared and never copied while drawing; Commit, Review and a task's
+    changed files expand new folders bounded (dependency folders, by name, stay one row). Never relies on .gitignore.
+    Tests: `a_huge_untracked_folder_opens_and_switches_as_fast_as_a_normal_project`,
+    `untracked_folders_are_one_entry_and_their_files_still_show_as_new`, `expanding_new_folders_is_bounded_and_skips_dependencies`,
+    `the_status_limit_keeps_that_many_and_says_there_were_more`.
+L2. **A storm of file changes reads git a bounded number of times** (0.15.0): writing 10,000 files into a `.venv` or a
+    folder git already shows as new reads git's status no more; elsewhere at most once a second, and for the project
+    that changed (a change in another window's project read the shown one's). Test:
+    `writing_ten_thousand_files_reads_git_a_bounded_number_of_times`.
+L3. **Review never runs a program per new file** (0.15.0): `git diff --no-index` ran once per untracked file (25,000
+    with a .venv), on the window's thread. The new files' diffs are made in Tern, bounded like Commit. Test:
+    `a_new_files_patch_is_what_git_writes`.

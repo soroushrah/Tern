@@ -237,8 +237,8 @@ impl Workspace {
         if self.dbg.st.len() + self.dbg.console.len() + self.dbg.retry.len() > 0 {
             self.dbg.st.retain(|r, _| open.contains(r)); self.dbg.console.retain(|r, _| open.contains(r)); self.dbg.configs.retain(|r, _| open.contains(r)); self.dbg.retry.retain(|r, _| open.contains(r));
         }
-        let Some(p) = self.project().cloned() else { return };
-        let root = p.root.clone();
+        // (0.15.0) its root and open tabs only (the whole project was copied at every frame)
+        let Some((root, tabs)) = self.project().map(|p| (p.root.clone(), p.tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>())) else { return };
         // first look at a project: its breakpoints (and a session started by Claude or another device)
         // (a machine that could not answer: asked again later, never every frame)
         let due = self.dbg.retry.get(&root).is_none_or(|r| std::time::Instant::now() >= r.0);
@@ -246,7 +246,7 @@ impl Workspace {
         if crate::core::remote::is_remote(&root) && !self.dbg.pollers.contains_key(&root) { self.debug_poll(&root); }
         // the gutters of this project's open files
         let stopped = self.dbg.gutter.borrow().stopped.contains(&root);
-        let docs: Vec<(String, Entity<EditorState>)> = p.tabs.iter().filter_map(|t| self.editors.docs.get(&t.path).map(|d| (t.path.clone(), d.state.clone()))).filter(|(path, _)| ad::lang_of_file(path).is_some()).collect();
+        let docs: Vec<(String, Entity<EditorState>)> = tabs.iter().filter_map(|t| self.editors.docs.get(t).map(|d| (t.clone(), d.state.clone()))).filter(|(path, _)| ad::lang_of_file(path).is_some()).collect();
         for (path, st) in docs {
             let id = st.entity_id();
             if !self.dbg.colls.contains_key(&id) {

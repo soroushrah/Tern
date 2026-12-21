@@ -423,6 +423,15 @@ impl Workspace {
             }).detach();
         }
     }
+    /// (0.15.0) A copy of the shown project for drawing, without its sessions, team and inbox (copied whole at every
+    /// frame before: every message of every session). For a part that needs the project while the window changes.
+    pub fn project_frame_copy(&mut self) -> Option<Project> {
+        let p = self.project_mut()?;
+        let held = (std::mem::take(&mut p.sessions), std::mem::take(&mut p.team), std::mem::take(&mut p.inbox));
+        let copy = p.clone();
+        (p.sessions, p.team, p.inbox) = held;
+        Some(copy)
+    }
     pub fn project_mut(&mut self) -> Option<&mut Project> { let id = self.saved.active_id.clone()?; self.saved.projects.iter_mut().find(|p| p.id == id) }
     pub fn flash(&mut self, text: &str, cx: &mut Context<Self>) {
         self.toast_undo = None;
@@ -815,7 +824,8 @@ impl Workspace {
         col.into_any_element()
     }
 
-    fn tree_panel(&self, t: &Theme, p: &Project, cx: &mut Context<Self>) -> AnyElement {
+    fn tree_panel(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(p) = self.project() else { return div().into_any_element() };
         let rows = self.files_rows();
         let header = div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(14.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD)
             .child(div().size(px(8.)).rounded(px(4.)).bg(hex(&p.color))).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(p.name.clone())).child(div().flex_1())
@@ -834,10 +844,14 @@ impl Workspace {
             .child(div().id("tree-reload").relative().child(probe("tree-reload")).flex_none().p(px(4.)).rounded(px(6.)).cursor_pointer().hover(|s| s.bg(t.hover)).child(icon("reload", 12., t.fa))
                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Reload All from Disk (⌥⌘Y) — Tern also sees changes by itself").build(window, cx))
                 .on_click(cx.listener(|w, _, _, cx| { w.fs_resync(cx); w.flash("Reloaded from disk", cx); })));
-        let active = p.active.clone(); let git = p.git.clone(); let touched = p.touched.clone(); let tt = *t;
+        let tt = *t;
+        // (0.15.0) the rows shown take what they need from the project when drawn (git's map and Claude's touched files
+        // were copied whole at every frame)
         let body = gpui_kit::uniform_list("tree", rows.len(), cx.processor(move |w: &mut Workspace, range: std::ops::Range<usize>, _window, cx| {
             let rows = w.files_rows();
-            range.filter_map(|i| rows.get(i).map(|r| w.files_row(&tt, r, active.as_deref() == Some(r.path.as_str()), &git, touched.contains(&r.path), cx))).collect::<Vec<_>>()
+            let Some((active, git)) = w.project().map(|p| (p.active.clone(), p.git.clone())) else { return vec![] };
+            let marks: Vec<bool> = range.clone().map(|i| rows.get(i).is_some_and(|r| w.project().is_some_and(|p| p.touched.contains(&r.path)))).collect();
+            range.zip(marks).filter_map(|(i, touched)| rows.get(i).map(|r| w.files_row(&tt, r, active.as_deref() == Some(r.path.as_str()), &git, touched, cx))).collect::<Vec<_>>()
         })).track_scroll(&self.tree.scroll).flex_1().py(px(8.));
         let root = p.root.clone(); let root2 = p.root.clone();
         let body = div().id("treebody").key_context("FileTree").relative().child(probe("treebody")).track_focus(&self.tree_focus).flex_1().min_h_0().flex().flex_col().child(body)
@@ -1077,10 +1091,10 @@ impl Workspace {
         // (0.13.0) only in the window in use (a project window draws here too)
         if self.full_of(self.wins.in_use) == win { if let Some(f) = self.focus_later.take() { f.update(cx, |s, cx| s.focus(window, cx)); } }
         let t = self.theme();
-        let body: AnyElement = match self.project() {
+        // (0.15.0) the project is no longer copied at every frame (its sessions with all their messages came with it)
+        let body: AnyElement = match self.project().map(|p| p.tabs.is_empty()) {
             None => self.welcome(&t, window, cx),
-            Some(p) => {
-                let p = p.clone();
+            Some(tabs_empty) => {
                 let side = self.saved.layout.claude_dock == "side";
                 // the terminal fills the middle when asked to, or when nothing else would be there (no file open, Claude not
                 // in the middle); otherwise it sits at the bottom
@@ -1090,13 +1104,13 @@ impl Workspace {
                 // terminal takes the middle, as with no file open
                 let db_mode = matches!(self.center, Center::Database | Center::Docker | Center::Web | Center::Agents);
                 let db_empty = match self.center { Center::Database => self.db_mid_empty(), Center::Web => self.web_mid_empty(), _ => false };
-                let empty_mid = if db_mode { db_empty && !(self.show_claude && side) } else { p.tabs.is_empty() && !(self.show_claude && side) };
+                let empty_mid = if db_mode { db_empty && !(self.show_claude && side) } else { tabs_empty && !(self.show_claude && side) };
                 let term_full = show_term && (self.center == Center::Editor || db_empty) && (self.term_max || empty_mid);
                 self.term_auto_full = term_full && !self.term_max;
-                let max = !term_full && self.show_claude && side && ((self.center == Center::Editor && (p.tabs.is_empty() || self.saved.layout.claude_max)) || db_empty);
+                let max = !term_full && self.show_claude && side && ((self.center == Center::Editor && (tabs_empty || self.saved.layout.claude_max)) || db_empty);
                 let claude = if self.show_claude { Some(self.claude_panel(&t, window, cx)) } else { None };
                 let mut term = if show_term { Some(self.terminal_panel(&t, window, cx)) } else { None };
-                let center_el = if term_full { term.take().unwrap() } else if self.center == Center::Review { self.review_view(&t, window, cx) } else if self.center == Center::Database { self.db_view(&t, window, cx) } else if self.center == Center::Docker { self.docker_view(&t, window, cx) } else if self.center == Center::Agents { self.agents_view(&t, window, cx) } else if self.center == Center::Web { self.web_view(&t, window, cx) } else { self.editx_groups(&t, &p, window, cx) };
+                let center_el = if term_full { term.take().unwrap() } else if self.center == Center::Review { self.review_view(&t, window, cx) } else if self.center == Center::Database { self.db_view(&t, window, cx) } else if self.center == Center::Docker { self.docker_view(&t, window, cx) } else if self.center == Center::Agents { self.agents_view(&t, window, cx) } else if self.center == Center::Web { self.web_view(&t, window, cx) } else { match self.project_frame_copy() { Some(pf) => self.editx_groups(&t, &pf, window, cx), None => div().into_any_element() } };
                 let claude_w = self.saved.layout.claude; let claude_h = self.saved.layout.claude_h; let term_h = self.saved.layout.term;
                 let mut col = div().flex_1().flex().flex_col().min_w_0().min_h_0();
                 let (claude_side, claude_bottom) = match claude { Some(c) if side => (Some(c), None), Some(c) => (None, Some(c)), None => (None, None) };
@@ -1111,7 +1125,7 @@ impl Workspace {
                 div().flex_1().flex().px(px(8.)).min_h_0()
                     // (Hide All Panels: the editor only)
                     .when(self.editx.zen.is_none(), |d| d.child(self.rail(&t, cx)))
-                    .when(tree_on, |d| d.child(self.tree_panel(&t, &p, cx)).child(self.resizer(&t, "tree", true, cx)))
+                    .when(tree_on, |d| d.child(self.tree_panel(&t, cx)).child(self.resizer(&t, "tree", true, cx)))
                     .when_some(db_panel, |d, el| d.child(el).child(self.resizer(&t, "db", true, cx)))
                     .child(col)
                     .when_some(claude_side, |d, c| d.child(self.resizer(&t, "claude", true, cx)).child(div().w(px(claude_w)).flex_none().flex().child(c)))

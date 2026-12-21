@@ -11,6 +11,8 @@ use futures::channel::oneshot;
 use gpui_kit::{Context, Window};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+/// (0.15.0) The most files a project keeps marked as touched by Claude (the dot in the tree; the oldest go first).
+pub const TOUCHED_MAX: usize = 1000;
 
 pub const SPLIT_N: [(&str, usize); 5] = [("1", 1), ("2c", 2), ("2r", 2), ("3", 3), ("4", 4)];
 pub fn split_n(s: &str) -> usize { SPLIT_N.iter().find(|x| x.0 == s).map(|x| x.1).unwrap_or(1) }
@@ -902,7 +904,7 @@ impl Workspace {
         if let Ev::Perm { tool, input, .. } = &ev { if tool == "ExitPlanMode" { let plan = input["plan"].as_str().unwrap_or("").to_string(); self.team_plan(id, &plan, cx); } }
         match &ev {
             Ev::Blocks { touched, .. } if !touched.is_empty() && !wt => {
-                if let Some(p) = self.proj_of(id).map(|p| p.id.clone()) { if let Some(pm) = self.saved.projects.iter_mut().find(|x| x.id == p) { for t in touched { if !pm.touched.contains(t) { pm.touched.push(t.clone()); } } } }
+                if let Some(p) = self.proj_of(id).map(|p| p.id.clone()) { if let Some(pm) = self.saved.projects.iter_mut().find(|x| x.id == p) { for t in touched { if !pm.touched.contains(t) { pm.touched.push(t.clone()); } } let n = pm.touched.len(); if n > TOUCHED_MAX { pm.touched.drain(..n - TOUCHED_MAX); } } }
                 self.reload_clean(cx); self.refresh_git();
             }
             Ev::Perm { .. } if db_auto.is_some() => {}
