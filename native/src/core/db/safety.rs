@@ -94,14 +94,16 @@ pub fn classify(t: &str) -> Statement {
         _ => Kind::Other,
     };
     let no_where = (verb == "UPDATE" || verb == "DELETE") && !w.iter().any(|x| x == "WHERE");
-    // (0.15.0) EXPLAIN ANALYZE runs the statement it explains (PostgreSQL, MySQL, DuckDB): it is what that statement is
-    if verb == "EXPLAIN" && matches!(w.get(1).map(String::as_str), Some("ANALYZE" | "ANALYSE")) {
+    // (0.15.0) EXPLAIN ANALYZE runs the statement it explains (PostgreSQL, MySQL, DuckDB), ANALYZE anywhere in its
+    // options (`EXPLAIN (FORMAT JSON, ANALYZE) …`): it is what that statement is (a change when that cannot be told)
+    if verb == "EXPLAIN" {
         const STATEMENTS: [&str; 14] = ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "CREATE", "ALTER", "DROP", "VALUES", "TABLE", "FROM", "COPY"];
-        if let Some(i) = w.iter().skip(2).position(|x| STATEMENTS.contains(&x.as_str())) {
-            let inner = classify(&w[i + 2..].join(" "));
+        let at = w.iter().skip(1).position(|x| STATEMENTS.contains(&x.as_str())).map(|i| i + 1);
+        if w[1..at.unwrap_or(w.len())].iter().any(|x| x == "ANALYZE" || x == "ANALYSE") {
+            let Some(i) = at else { return Statement { text: t.to_string(), kind: Kind::Write, verb, no_where } };
+            let inner = classify(&w[i..].join(" "));
             return Statement { text: t.to_string(), kind: inner.kind, verb, no_where: inner.no_where }
         }
-        return Statement { text: t.to_string(), kind: Kind::Write, verb, no_where }
     }
     Statement { text: t.to_string(), kind, verb, no_where }
 }
@@ -287,6 +289,8 @@ mod tests {
             assert_eq!(classify_for(e, "EXPLAIN ANALYZE DELETE FROM orders").kind, Kind::Write, "{e:?}");
             assert!(classify_for(e, "EXPLAIN ANALYZE DELETE FROM orders").no_where);
             assert_eq!(classify_for(e, "EXPLAIN (ANALYZE, BUFFERS) UPDATE t SET a = 1 WHERE id = 2").kind, Kind::Write, "{e:?}");
+            assert_eq!(classify_for(e, "EXPLAIN (FORMAT JSON, ANALYZE) DELETE FROM t WHERE id = 1").kind, Kind::Write, "{e:?}");
+            assert_eq!(classify_for(e, "EXPLAIN ANALYZE").kind, Kind::Write, "{e:?}");
             assert_eq!(classify_for(e, "EXPLAIN ANALYZE SELECT * FROM t").kind, Kind::Read);
             assert_eq!(classify_for(e, "EXPLAIN SELECT * FROM t").kind, Kind::Read);
             assert!(read_only_for(e, "EXPLAIN ANALYZE DELETE FROM orders").is_err());

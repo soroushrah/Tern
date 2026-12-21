@@ -102,16 +102,11 @@ pub const STATEMENT_SELECT: c_int = 1;
 /// The functions of DuckDB's C API Tern uses, from the loaded library (kept for the life of the process).
 pub struct Api {
     _lib: libloading::Library,
-    pub version: unsafe extern "C" fn() -> *const c_char,
     pub open_ext: unsafe extern "C" fn(*const c_char, *mut H, H, *mut *mut c_char) -> c_int,
     pub close: unsafe extern "C" fn(*mut H),
     pub connect: unsafe extern "C" fn(H, *mut H) -> c_int,
     pub disconnect: unsafe extern "C" fn(*mut H),
     pub interrupt: unsafe extern "C" fn(H),
-    pub extract: unsafe extern "C" fn(H, *const c_char, *mut H) -> u64,
-    pub extract_error: unsafe extern "C" fn(H) -> *const c_char,
-    pub prepare_extracted: unsafe extern "C" fn(H, H, u64, *mut H) -> c_int,
-    pub destroy_extracted: unsafe extern "C" fn(*mut H),
     pub prepare: unsafe extern "C" fn(H, *const c_char, *mut H) -> c_int,
     pub prepare_error: unsafe extern "C" fn(H) -> *const c_char,
     pub statement_type: unsafe extern "C" fn(H) -> c_int,
@@ -151,9 +146,8 @@ fn load(p: &Path) -> Result<Api, String> {
     let lib = unsafe { libloading::Library::new(p) }.map_err(|e| format!("DuckDB's engine in {} could not be loaded ({e}). Remove that folder to download it again.", p.parent().map(|d| d.display().to_string()).unwrap_or_default()))?;
     macro_rules! f { ($name:literal) => { *unsafe { lib.get(concat!($name, "\0").as_bytes()) }.map_err(|e| format!("DuckDB's engine has no {} ({e})", $name))? } }
     Ok(Api {
-        version: f!("duckdb_library_version"), open_ext: f!("duckdb_open_ext"), close: f!("duckdb_close"), connect: f!("duckdb_connect"), disconnect: f!("duckdb_disconnect"),
-        interrupt: f!("duckdb_interrupt"), extract: f!("duckdb_extract_statements"), extract_error: f!("duckdb_extract_statements_error"),
-        prepare_extracted: f!("duckdb_prepare_extracted_statement"), destroy_extracted: f!("duckdb_destroy_extracted"), prepare: f!("duckdb_prepare"),
+        open_ext: f!("duckdb_open_ext"), close: f!("duckdb_close"), connect: f!("duckdb_connect"), disconnect: f!("duckdb_disconnect"),
+        interrupt: f!("duckdb_interrupt"), prepare: f!("duckdb_prepare"),
         prepare_error: f!("duckdb_prepare_error"), statement_type: f!("duckdb_prepared_statement_type"), execute: f!("duckdb_execute_prepared"),
         destroy_prepare: f!("duckdb_destroy_prepare"), column_count: f!("duckdb_column_count"), column_name: f!("duckdb_column_name"),
         column_type: f!("duckdb_column_type"), row_count: f!("duckdb_row_count"), rows_changed: f!("duckdb_rows_changed"), result_return_type: f!("duckdb_result_return_type"),

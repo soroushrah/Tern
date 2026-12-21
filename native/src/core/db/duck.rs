@@ -71,8 +71,9 @@ impl Session {
     fn one(&self, sql: &str, limit: usize) -> Result<Rows, String> {
         let t0 = std::time::Instant::now();
         let (p, kind) = self.prepare(sql)?;
-        // the cap as a query around it (one that cannot be wrapped runs as written)
-        let capped = (kind == duckget::STATEMENT_SELECT && limit < usize::MAX).then(|| self.prepare(&format!("SELECT * FROM ({}) LIMIT {}", sql.trim().trim_end_matches(';'), limit + 1)).ok()).flatten();
+        // the cap as a query around it, on lines of their own (a comment at its end stays a comment); one that cannot be
+        // wrapped runs as written
+        let capped = (kind == duckget::STATEMENT_SELECT && limit < usize::MAX).then(|| self.prepare(&format!("SELECT * FROM (\n{}\n) LIMIT {}", sql.trim().trim_end_matches(';'), limit + 1)).ok()).flatten();
         let mut r = self.execute(capped.as_ref().map(|x| &x.0).unwrap_or(&p))?;
         let a = self.api;
         let rr = &mut r.r as *mut RawResult;
