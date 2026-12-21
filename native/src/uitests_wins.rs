@@ -211,7 +211,7 @@ fn setup(cx: &mut TestAppContext, k: Kind) -> Setup {
         Kind::Term => {
             let ids: Vec<String> = (0..3).map(|i| cx.update(|cx| ws.update(cx, |w, cx| { let id = format!("tw{i}"); let proj = w.saved.active_id.clone().unwrap(); let root = w.project().unwrap().root.clone();
                 // a finished task's tab: no shell is started in a test
-                w.terms.push(crate::ui::terminal::TermTab { id: id.clone(), proj, title: format!("T{i}"), cmd: Some("true".into()), cwd: root, surf: crate::ui::chat::cliterm::TermSurface::new(cx), pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
+                w.terms.push(crate::ui::terminal::TermTab { id: id.clone(), proj, title: format!("T{i}"), cmd: Some("true".into()), cwd: root, surf: crate::ui::termsurface::TermSurface::new(cx), pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
                 w.show_term = true; id }))).collect();
             (pc("term", &ids[0]), pc("term", &ids[1]), pc("term", &ids[2]))
         }

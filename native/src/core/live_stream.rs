@@ -52,7 +52,7 @@ impl Live {
     }
     /// A message while Claude works, as Tern sends it (logic::send): written at once, shown as queued.
     fn send_queued(&mut self, text: &str) {
-        let uuid = crate::clieng::new_uuid();
+        let uuid = crate::core::session::new_uuid();
         let line = json!({ "type": "user", "uuid": uuid, "message": { "role": "user", "content": [{ "type": "text", "text": text }] } });
         self.eng.write(&self.id, &line.to_string()).expect("written");
         self.c.queued.push(session::Queued { text: text.into(), images: vec![], uuid });
@@ -70,7 +70,6 @@ impl Live {
                 }
                 EngineEv::Stderr(e) => self.stderr.push_str(&e),
                 EngineEv::Exited(c) => self.exited = Some(c),
-                EngineEv::Screen(_) => {}
             }
         }
     }

@@ -8,9 +8,9 @@ How Tern shows each command:
 - **Tern screen**: Tern's own view, in the chat's style.
 - **Tern action**: Tern does it itself.
 - **Claude works**: a skill or prompt; Claude does the work in the chat.
-- **Claude Code**: passed to Claude Code; with the CLI engine its own screen opens in the chat.
+- **Claude Code CLI only**: only Claude Code's interactive CLI has it: not in the chat's / menu; typed, the chat answers "Run `claude` in a terminal for this one."
 
-35 Tern screens, 18 Tern actions, 22 handled by Claude, 7 passed to Claude Code.
+35 Tern screens, 17 Tern actions, 22 handled by Claude, 7 for the CLI only.
 
 ## Tern screens
 
@@ -72,7 +72,6 @@ How Tern shows each command:
 | `/rename` | Rename this session `[name]` |  |  |
 | `/restart` | Restart Claude for this session (same conversation; reloads tools, MCP, settings) |  | Tern only |
 | `/resume` | Resume a past conversation in this project | `file:~/.claude/projects/*.jsonl` | interactive CLI only |
-| `/terminal` `/cli` | Continue this conversation in the interactive Claude Code CLI (terminal panel) — e.g. for Artifacts |  | Tern only |
 | `/vim` | Toggle vim keys in the message box |  | interactive CLI only |
 
 ## Claude works
@@ -102,7 +101,7 @@ How Tern shows each command:
 | `/verify` | Verify that a code change actually does what it's supposed to by exercising it end-to-end and observing behavior |  |  |
 | `/workflow-authoring` | Reference for writing a Workflow tool script (script API and gotchas, resume, quality patterns, worked examples) |  |  |
 
-## Claude Code
+## Claude Code CLI only
 
 | Command | What it does | Data | Notes |
 |---|---|---|---|

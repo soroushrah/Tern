@@ -14,7 +14,7 @@ pub struct NetVia {
     /// the machine's id (Settings → Remote) and its name as shown
     pub machine: String,
     #[serde(default)] pub name: String,
-    /// Claude's traffic (Stream and CLI engines, automations of this project)
+    /// Claude's traffic (the project's sessions and automations)
     #[serde(default = "yes")] pub claude: bool,
     /// (0.9.6 only; 0.9.9: each database connection chooses its own way) kept so older saved choices still read
     #[serde(default = "yes")] pub dbs: bool,
@@ -135,10 +135,6 @@ fn direct_vars(port: u16, own: impl Fn(&str) -> Option<String>) -> Vec<(String, 
     let mut e = vec![("TERN_NET_PROXY".to_string(), format!("127.0.0.1:{port}"))];
     for (k, _) in proxy_vars(port) { if let Some(v) = own(&k).filter(|v| !v.is_empty()) { e.push((format!("TERN_OWN_{k}"), v)); } }
     e
-}
-/// For the CLI engine's live-streaming proxy: the machine's proxy port it connects onward through. None: straight.
-pub fn claude_upstream(dir: &str) -> Result<Option<u16>, String> {
-    match for_dir(dir).filter(|v| v.claude) { Some(v) => proxy_port(&v).map(Some), None => Ok(None) }
 }
 /// For a terminal of the project: the proxy variables when its commands go through the machine.
 pub fn command_env(dir: &str) -> Result<Vec<(String, String)>, String> {

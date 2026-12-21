@@ -8,8 +8,9 @@ A light macOS IDE built around Claude Code: you and your agents work in one plac
   - `src/core/`: no UI (sessions, Claude engines, language servers, keymap, store, updater).
   - `src/ui/`: the Workspace and its parts; `src/ui/chat/` is the Claude panel.
   - `src/uitests.rs`: headless UI tests with real mouse and keyboard events; elements are found through `probe()` names.
-  - `src/clieng.rs`, `src/tap.rs` (the CLI engine and its proxy) and `src/core/files/` came from the earlier web-view
-    app (Tauri + React), removed in 0.11.4; Tern is Rust only, with no Node or npm step.
+  - `src/core/files/` came from the earlier web-view app (Tauri + React), removed in 0.11.4; Tern is Rust only, with no
+    Node or npm step. The chat has one engine (`src/core/engine.rs`: `claude -p` with stream-json); the CLI engine and
+    its proxy were removed in 0.15.0.
 - `site/`: the website and `install-server.sh`; `docs/PROTOCOL.md`: the protocol between Tern machines.
 
 ## Build and test
@@ -140,4 +141,3 @@ bug is reported and fixed, add it to the list in the same change.
   Mac and on Linux (CI runs `--no-default-features` there): use fakes in a fresh temp folder, set what it needs itself,
   and never pass only because of something installed or configured on the developer's machine. When a fix depends on
   the shell or the OS, also check it on Linux (e.g. a Debian container).
-- The CLI-engine proxy (`tap.rs`) must never store or log the Authorization header.

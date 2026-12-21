@@ -354,9 +354,8 @@ codespace) while all its work stays here (editor, builds, Claude Code and its to
   that fails (its TERN_NETWORK says why). (0.10.0) When the machine goes offline while a session runs, the chat says
   "<machine> is offline: Claude's connection goes through it".
 - **How:** each connection is a stream over Tern's encrypted link (iroh: QUIC with TLS 1.3, by the machine's permanent
-  ID, direct or through iroh's relay). Claude Code gets the standard `HTTPS_PROXY` pointing at Tern on this computer
-  (live streaming goes onward through the machine); its traffic stays encrypted end to end with Anthropic. Local MCP
-  servers and localhost stay here (NO_PROXY); with commands off, Claude's Bash runs through Claude Code's documented
+  ID, direct or through iroh's relay). Claude Code gets the standard `HTTPS_PROXY` pointing at Tern on this computer; its traffic
+  stays encrypted end to end with Anthropic. Local MCP servers and localhost stay here (NO_PROXY); with commands off, Claude's Bash runs through Claude Code's documented
   CLAUDE_CODE_SHELL_PREFIX (~/.tern/claude-shell.sh, which takes the proxy away; the same wrapper hides a project's
   Claude key from the commands). (0.10.0) It takes away only Tern's proxy and puts back your own (a company
   HTTPS_PROXY from Tern's environment or your shell files), runs the command in your $SHELL when it is bash or zsh

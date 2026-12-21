@@ -1,10 +1,9 @@
 # Terminals
 
-The terminal panel (bottom of the middle column) holds the project's terminal tabs: login shells, and tabs that run Run tasks, commands Claude starts with tern_run, installers and "Continue in terminal". Tabs show whether their task is running, waiting, finished or failed, offer Stop, Run again and "Ask Claude to fix", and spot the local address a dev server prints so it opens in Tern's Web panel. Each project has its own tabs; in a project on another Mac they run on that Mac. Claude reads terminal tabs with tern_terminal and runs things in new tabs with tern_run.
+The terminal panel (bottom of the middle column) holds the project's terminal tabs: login shells, and tabs that run Run tasks, commands Claude starts with tern_run, and installers. Tabs show whether their task is running, waiting, finished or failed, offer Stop, Run again and "Ask Claude to fix", and spot the local address a dev server prints so it opens in Tern's Web panel. Each project has its own tabs; in a project on another Mac they run on that Mac. Claude reads terminal tabs with tern_terminal and runs things in new tabs with tern_run.
 
 
-- (0.11.1) **Font size:** Settings → General → "Terminal font size" (11–18, default 13), for every terminal tab and the
-  CLI screen.
+- (0.11.1) **Font size:** Settings → General → "Terminal font size" (11–18, default 13), for every terminal tab.
 - (0.11.1) **Tabs come back after a restart** (as VS Code's terminals do): the shell tabs of projects on this device open
   again in their folder, with their name; a new shell starts there. What their screen showed is not kept (a token or a
   password on screen would land in Tern's files). Commands and Run tasks are not run again. Projects on another machine keep their terminals running
@@ -15,7 +14,6 @@ The terminal panel (bottom of the middle column) holds the project's terminal ta
 - Height: drag its top edge (100–600 px, default 240).
 - The maximize button switches between "Fill the window" (the terminal takes the whole middle) and "Back to the bottom". When nothing else would be in the middle (no file tabs and Claude not taking it) the terminal fills the middle by itself and "Back to the bottom" is hidden.
 - A project that never had a terminal shows none; switching to it does not start a shell. Closing the last tab hides the panel.
-- "Toggle Terminal" is the one shortcut that does not pass through to Claude Code's own terminal screens (CLI engine).
 
 ## Terminal tabs
 
@@ -31,7 +29,7 @@ The terminal panel (bottom of the middle column) holds the project's terminal ta
 - "⌨" in the terminal's header shows a row of keys under the terminal: Esc, Tab, ⇧Tab, ^C, ←, ↑, ↓, →, ⏎, Home, End,
   ^R, ^Z, ^L, ^D, Paste, Copy (the selected text), ⇞ and ⇟. The arrows follow the program (vim, less); ⇞ and ⇟ page
   through the shell's scrollback, and send Page Up / Page Down to a full-screen program. A tap on ⌨ hides the row.
-  Claude Code's own screen (the CLI engine) has the same "⌨".
+- Claude Code's own CLI: run `claude` in a terminal tab (`claude --resume` picks up a conversation of the chat).
 
 ## Shells
 

@@ -2,7 +2,7 @@
 # This file is the source of truth: the chat's / menu, the screens Tern opens, COMMANDS.md and the CLI check all read it.
 #
 # kind:  screen = Tern's own view (`screen` names it)   action = Tern does it itself
-#        skill  = Claude works on it in the chat        cli    = passed to Claude Code (the CLI's own screen in the CLI engine)
+#        skill  = Claude works on it in the chat        cli    = only Claude Code's interactive CLI has it: not in the / menu; typed, the chat says to run `claude` in a terminal
 # data:  where a screen's numbers come from (control:<request> on Claude's control channel, file:, init:, shell:, stream:)
 # fields: JSON paths a control: screen reads; scripts/check-claude-cli.py verifies them against each new Claude Code (* = every item)
 # interactive_only: not listed by `claude -p` (exists only in the interactive CLI), so the check cannot see it
@@ -257,13 +257,6 @@ name = "reload-plugins"
 kind = "action"
 desc = "Restart Claude to reload plugins and settings"
 args = "[--force]"
-
-[[command]]
-name = "terminal"
-kind = "action"
-aliases = ["cli"]
-desc = "Continue this conversation in the interactive Claude Code CLI (terminal panel) — e.g. for Artifacts"
-tern_only = true
 
 [[command]]
 name = "restart"

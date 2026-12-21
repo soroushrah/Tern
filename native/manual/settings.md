@@ -68,12 +68,10 @@ The project's runtimes (0.8.5), like JetBrains' Project SDK and VS Code's interp
 ## Claude
 
 Defaults for Claude sessions (topic claude has the details):
-- "Live streaming": On / Off (default On). "CLI engine: show Claude's words, thinking and commands as they are written (a local proxy reads the CLI's answer stream; nothing is changed). Restart a session to apply." Only affects sessions on the CLI engine.
-- "Engine": "Stream (direct, recommended)" / "CLI (the interactive claude behind the chat)" (default Stream). "for new sessions, in every project · switch any session with its Stream / CLI chip".
 - "Default permission mode for new sessions": Ask / Auto-edit / Auto / Plan (default Auto-edit). Ask = Claude asks before every edit or command; Auto-edit = file edits go through, commands ask; Auto = Claude Code decides what is safe; Plan = Claude plans first and asks before changing anything. Each session can switch its mode in the chat.
 - "Model": Default / Opus / Sonnet / Haiku ("for new sessions"). Default = what Claude Code recommends for the user's plan. `/model` in a session picks any model for that session.
 - "Effort": Default / Low / Medium / High / Max ("how hard Claude thinks"). `/effort` changes it per session.
-- "Keep Claude warm": 2 / 5 / 10 / 30 (default 5). "minutes Tern's small helper Claude processes (titles, prompt improving) stay ready after use; your chat sessions keep running so their background work never stops". Chat sessions are never ended for being idle (topic claude).
+- (0.15.0) There is no "Engine", "Live streaming" or "Keep Claude warm" any more: every session runs one engine (topic claude, "One engine"). Chat sessions are never ended for being idle.
 - "Show thinking live": On / Off (default On). "expand Claude's reasoning while it streams".
 - "Suggest next prompts": On / Off (default On). "grey text in the box after each reply; → or Tab uses it (one small extra model call per reply)".
 - "Vim keys in the message box": On / Off (default Off). Vim-style normal / insert modes in the chat's message box.

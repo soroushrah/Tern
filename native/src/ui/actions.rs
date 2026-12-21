@@ -35,7 +35,7 @@ pub fn bind(cx: &mut App, map: &[keymap::Action]) {
         if TREE_IDS.contains(&a.id) { b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, Some("FileTree"))); }
     } }
     cx.bind_keys(b);
-    crate::ui::chat::cliterm::bind_keys(cx, &shortcuts);
+    crate::ui::termsurface::bind_keys(cx, &shortcuts);
 }
 
 /// Shortcuts changed in Settings: keys no longer used do nothing, the new ones work at once (no restart).

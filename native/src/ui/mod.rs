@@ -15,6 +15,7 @@ pub mod review;
 pub mod gitgutter;
 pub mod snippetsui;
 pub mod terminal;
+pub mod termsurface;
 pub mod overlays;
 pub mod search;
 pub mod lspui;

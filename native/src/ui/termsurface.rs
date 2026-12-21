@@ -1,8 +1,5 @@
-//! A terminal screen drawn natively (vt100 grid → text runs): the CLI screen behind a CLI-engine session (CliDrawer)
-//! and the terminal panel's tabs (TerminalPanel.tsx with xterm.js today). Keys go to the process as bytes.
-use crate::core::store::Session;
+//! A terminal screen drawn natively (vt100 grid → text runs): the terminal panel's tabs. Keys go to the process as bytes.
 use crate::theme::{Theme, MONO};
-use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
 use gpui_kit::prelude::*;
 use gpui_kit::{div, font, AnyElement, Bounds, Context, FocusHandle, Hsla, Keystroke, Pixels, SharedString, StyledText, TextRun, Window};
@@ -227,45 +224,9 @@ pub fn drag_follow(ws: gpui_kit::WeakEntity<Workspace>) -> impl IntoElement {
 }
 
 impl Workspace {
-    /// The real CLI behind a CLI-engine session: its own dialogs, menus and start screens, with the keyboard.
-    pub fn cli_drawer(&mut self, t: &Theme, s: &Session, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let sid = s.id.clone();
-        if !self.cli_surfaces.contains_key(&sid) {
-            let surf = TermSurface::new(cx);
-            window.focus(&surf.focus, cx);
-            self.cli_surfaces.insert(sid.clone(), surf);
-            let _ = self.engines.keys(&sid, "\x0c"); // the CLI redraws its screen
-        }
-        let surf = self.cli_surfaces.get_mut(&sid).unwrap();
-        if let Some((r, c)) = fit(surf, window) { self.engines.resize(&sid, c, r); if let Some(p) = self.chat.screens.get_mut(&sid) { p.set_size(r, c); } }
-        let surf = &self.cli_surfaces[&sid];
-        let why = if s.cli_term.as_deref() == Some("auto") { Some(s.cli_why.clone().unwrap_or_default()) } else { None };
-        let csel = self.cli_surfaces.get(&sid).and_then(|x| x.sel);
-        let csel = self.chat.screens.get_mut(&sid).and_then(|p| view_sel(p, csel));
-        let src = self.chat.screens.get(&sid);
-        let body = match src { Some(p) => grid(t, p, true, csel), None => div().text_color(t.fa).child(match self.chat.cli_start_err.get(&sid) { Some(e) => format!("The CLI could not start: {e}"), None => "Starting the CLI…".to_string() }).into_any_element() };
-        let (s1, s2, s3) = (sid.clone(), sid.clone(), sid.clone());
-        let focus = surf.focus.clone(); let bounds = surf.bounds.clone();
-        div().absolute().occlude().inset_0().bg(t.island).flex().flex_col()
-            .child(div().flex().items_center().gap(px(8.)).px(px(10.)).py(px(6.)).text_size(px(12.5)).text_color(t.mu)
-                .child(chip(t).id("cli-back").child("← Back to chat").on_click(cx.listener(move |w, _, _, cx| { w.close_cli(&s1, cx); })))
-                .child(icon("term", 13., t.mu)).child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(t.tx).child("Claude CLI"))
-                .child(div().text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(match why { Some(w) => format!("{} — answer here; this closes by itself when Claude goes on", if w.is_empty() { "It is asking something the chat cannot show".to_string() } else { w }), None => "the real CLI behind this chat".into() }))
-                .child(div().flex_1())
-                // keys for a screen without a keyboard (Claude Code's own screen answers Esc, arrows, Tab, ⇧Tab, ^C…)
-                .child(div().id("cli-keys").relative().child(probe("cli-keys")).cursor_pointer().h(px(24.)).px(px(8.)).flex().items_center().rounded(px(7.)).bg(if self.term_keys { t.sel_soft } else { t.chip }).child("⌨")
-                    .on_click(cx.listener(|w, _, _, cx| { w.term_keys = !w.term_keys; cx.notify(); })))
-                .child(iconbtn(t).id("cli-x").hover(|s| s.bg(t.hover)).child(icon("x", 14., t.mu)).on_click(cx.listener(move |w, _, _, cx| { w.close_cli(&s2, cx); }))))
-            .child(mouse_and_paste(div().id(SharedString::from(format!("cliterm-{sid}"))), format!("cli:{sid}"), cx).track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(2.)).pb(px(6.)).relative().overflow_hidden()
-                .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { let k = format!("cli:{s3}"); if let Some(b) = w.term_key(&k, &e.keystroke, cx) { w.term_send(&k, &b); cx.stop_propagation(); } }))
-                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_, _, window, cx| { window.focus(&focus, cx); }))
-                .child(measure(bounds)).child(drag_follow(cx.weak_entity())).child(body))
-            .when(self.term_keys, |d| d.child(self.term_keys_row(t, format!("cli:{sid}"), cx)))
-            .into_any_element()
-    }
     /// The terminal surface a drag is selecting in, if any.
     fn selecting_term(&self) -> Option<String> {
-        self.cli_surfaces.iter().find(|(_, s)| s.selecting).map(|(k, _)| format!("cli:{k}")).or_else(|| self.terms.iter().find(|t| t.surf.selecting).map(|t| t.id.clone()))
+        self.terms.iter().find(|t| t.surf.selecting).map(|t| t.id.clone())
     }
     /// The pointer moved anywhere in the window while a terminal selection is dragged: the selection follows it; past an
     /// edge of the surface the view scrolls that way and keeps selecting.
@@ -284,7 +245,7 @@ impl Workspace {
         let Some(k) = self.selecting_term() else { return false };
         let copy = self.saved.settings.copy_on_select;
         let sel = { let Some(s) = self.term_surface(&k) else { return false }; s.selecting = false; s.drag_out = 0.; match s.sel { Some((a, b)) if a != b => Some((a, b)), _ => { s.sel = None; None } } };
-        if sel.is_some() && !k.starts_with("cli:") { self.term_just_selected = Some(k.clone()); }
+        if sel.is_some() { self.term_just_selected = Some(k.clone()); }
         if let (Some(sel), true) = (sel, copy) { if let Some(p) = self.term_parser(&k) { let t = selected_text(p, sel); if !t.trim().is_empty() { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); self.flash("Copied", cx); } } }
         cx.notify(); true
     }
@@ -312,7 +273,7 @@ impl Workspace {
         }).detach();
     }
     pub fn term_surface(&mut self, key: &str) -> Option<&mut TermSurface> {
-        match key.strip_prefix("cli:") { Some(sid) => self.cli_surfaces.get_mut(sid), None => self.terms.iter_mut().find(|t| t.id == key).map(|t| &mut t.surf) }
+        self.terms.iter_mut().find(|t| t.id == key).map(|t| &mut t.surf)
     }
     /// Bytes to the program in a terminal surface.
     /// Keys a screen without a keyboard needs (a tablet; the on-screen keyboard has no Esc, Tab, Ctrl or arrows), and
@@ -336,13 +297,15 @@ impl Workspace {
             .into_any_element()
     }
     pub fn term_send(&mut self, key: &str, b: &str) {
-        match key.strip_prefix("cli:") {
-            Some(sid) => { if std::env::var("TERN_NO_ENGINE").is_ok() { self.chat.test_sent.push(format!("keys:{b}")); } let _ = self.engines.keys(sid, b); }
-            None => if let Some(p) = self.terms.iter_mut().find(|t| t.id == key).and_then(|x| x.pty.as_mut()) { let _ = p.writer.write_all(b.as_bytes()); let _ = p.writer.flush(); }
+        let Some(t) = self.terms.iter_mut().find(|t| t.id == key) else { return };
+        match t.pty.as_mut() {
+            Some(p) => { let _ = p.writer.write_all(b.as_bytes()); let _ = p.writer.flush(); }
+            // UI tests start no shell: the bytes a program would get are noted, as Claude's lines are
+            None => if std::env::var("TERN_NO_ENGINE").is_ok() { self.chat.test_sent.push(format!("keys:{b}")); },
         }
     }
     pub fn term_parser(&mut self, key: &str) -> Option<&mut vt100::Parser> {
-        match key.strip_prefix("cli:") { Some(sid) => self.chat.screens.get_mut(sid), None => self.terms.iter_mut().find(|t| t.id == key).map(|t| &mut t.surf.parser) }
+        self.terms.iter_mut().find(|t| t.id == key).map(|t| &mut t.surf.parser)
     }
     /// Bytes for a key in a terminal; ⌘C copies the selection, ⌘V pastes (bracketed when the program asked).
     pub fn term_key(&mut self, key: &str, k: &Keystroke, cx: &mut Context<Self>) -> Option<String> {
@@ -355,17 +318,22 @@ impl Workspace {
         if let Some(p) = self.term_parser(key) { p.set_scrollback(0); }
         Some(b)
     }
-    pub fn close_cli(&mut self, sid: &str, cx: &mut Context<Self>) {
-        self.cli_surfaces.remove(sid); self.show_cli_term(sid, false, cx);
-        if let Some(u) = self.panes_ui.get(sid) { let f = u.input.clone(); self.focus_later = Some(f); }
-        cx.notify();
-    }
 }
 #[allow(dead_code)] fn _u(_: SharedString) {}
 
 #[cfg(test)]
 mod tests {
     use super::wheel_bytes;
+    /// A terminal scrolled back further than it has rows (a short panel) reads the right lines and never panics
+    /// (vt100 0.15's row arithmetic overflowed there in debug builds: Cargo.toml's [profile.dev.package.vt100]).
+    #[test]
+    fn a_short_terminal_scrolled_far_back_reads_the_right_lines() {
+        let mut p = vt100::Parser::new(4, 20, 1000);
+        for i in 0..100 { p.process(format!("line {i}\r\n").as_bytes()); }
+        p.set_scrollback(50);
+        let row = |p: &vt100::Parser, r: u16| (0..8).filter_map(|c| p.screen().cell(r, c).map(|x| x.contents().to_string())).collect::<String>();
+        assert_eq!((row(&p, 0).trim(), row(&p, 3).trim()), ("line 47", "line 50"));
+    }
     #[test]
     fn the_wheel_goes_to_claude_codes_full_screen_view() {
         // what Claude Code 2.1.340 sends when it resumes a session: alternate screen, mouse tracking, SGR reports

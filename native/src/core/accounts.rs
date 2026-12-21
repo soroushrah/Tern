@@ -1,6 +1,6 @@
 //! (0.9.9) Which Claude account a project on this computer uses: this Mac's own sign-in, or one of the person's saved
 //! keys (an API key) or tokens (from `claude setup-token`). The window says which project uses what (each project's
-//! choice, else the default for all projects); every Claude started for a project (Stream and CLI engines, its
+//! choice, else the default for all projects); every Claude started for a project (its sessions and its
 //! automations) gets exactly that credential, never its terminals or the commands Claude runs. A project whose own
 //! `.claude/settings*.json` sets an account itself keeps it: Claude Code's setting wins, and Tern says so.
 use std::collections::HashMap;

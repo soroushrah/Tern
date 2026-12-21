@@ -1586,7 +1586,7 @@ impl Workspace {
             if !tid.starts_with("srv-") || self.terms.iter().any(|x| x.id == tid) { continue }
             let title = t["title"].as_str().unwrap_or("Terminal").to_string();
             self.terms.push(crate::ui::terminal::TermTab { id: tid, proj: proj.clone(), title, cmd: t["cmd"].as_str().map(String::from), cwd: remote::join(&mid, t["root"].as_str().unwrap_or("")),
-                surf: crate::ui::chat::cliterm::TermSurface::new(cx), pty: None, run: Some(crate::ui::terminal::RunState::Queued), heavy: false, after: None, env: vec![], url: None });
+                surf: crate::ui::termsurface::TermSurface::new(cx), pty: None, run: Some(crate::ui::terminal::RunState::Queued), heavy: false, after: None, env: vec![], url: None });
             added = true;
         }
         if added { self.schedule(cx); cx.notify(); }
@@ -1657,8 +1657,7 @@ impl Workspace {
         // Open on a run of this Mac's engine: its session is here now
         if engine { if let Some(sid) = self.agents.open_after_sync.take() { if self.saved.projects.iter().any(|p| p.sessions.iter().any(|s| s.id == sid)) { self.agents_pick_session(&sid, cx); changed = true; } } }
         for (sid, cwd) in join {
-            // it started long ago (no start-up line will come): what is written to it goes at once
-            if remote::session_join(&sid, &cwd, self.tx.clone()).is_ok() { self.chat.cli_ready.insert(sid.clone()); self.chat.live.insert(sid); changed = true; }
+            if remote::session_join(&sid, &cwd, self.tx.clone()).is_ok() { self.chat.live.insert(sid); changed = true; }
         }
         if changed { self.chat.dirty = true; cx.notify(); }
     }

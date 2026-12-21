@@ -17,6 +17,9 @@ pub struct CliInfo { pub version: String, pub checked: String }
 #[serde(rename_all = "lowercase")]
 pub enum Kind { Screen, Action, Skill, Cli }
 
+/// What the chat answers when a command only Claude Code's interactive CLI has (kind "cli") is typed in it.
+pub const CLI_ONLY: &str = "Run `claude` in a terminal for this one.";
+
 #[derive(Deserialize, Debug, Clone)]
 pub struct Cmd {
     pub name: String,
@@ -52,11 +55,14 @@ pub fn find(name: &str) -> Option<&'static Cmd> {
 pub fn screen_for(name: &str) -> Option<&'static str> { find(name).filter(|c| c.kind == Kind::Screen).and_then(|c| c.screen.as_deref()) }
 /// Tern runs it itself (resume, clear, compact, model…).
 pub fn is_action(name: &str) -> bool { find(name).is_some_and(|c| c.kind == Kind::Action) }
-/// The / menu: Tern's screens and actions first (in the file's order), then what Claude Code runs.
+/// Only Claude Code's interactive CLI has it: not in the chat's / menu; typed, the chat answers `CLI_ONLY`.
+pub fn cli_only(name: &str) -> bool { find(name).is_some_and(|c| c.kind == Kind::Cli) }
+/// The / menu: Tern's screens and actions first (in the file's order), then what Claude does in the chat (never what
+/// only the interactive CLI has).
 pub fn menu() -> Vec<(String, String, &'static str)> {
     let m = manifest();
     let ours = m.commands.iter().filter(|c| !c.hidden && matches!(c.kind, Kind::Screen | Kind::Action));
-    let theirs = m.commands.iter().filter(|c| !c.hidden && matches!(c.kind, Kind::Skill | Kind::Cli));
+    let theirs = m.commands.iter().filter(|c| !c.hidden && c.kind == Kind::Skill);
     ours.map(|c| (c.name.clone(), c.desc.clone(), "built-in")).chain(theirs.map(|c| (c.name.clone(), c.desc.clone(), "Claude Code"))).collect()
 }
 
@@ -79,11 +85,11 @@ pub fn markdown(m: &Manifest) -> String {
     s.push_str(&format!("Checked against **Claude Code {}** on {}. To check a newer Claude Code: `native/scripts/check-claude-cli.sh`.\n\n", m.cli.version, m.cli.checked));
     s.push_str("How Tern shows each command:\n\n");
     s.push_str("- **Tern screen**: Tern's own view, in the chat's style.\n- **Tern action**: Tern does it itself.\n");
-    s.push_str("- **Claude works**: a skill or prompt; Claude does the work in the chat.\n- **Claude Code**: passed to Claude Code; with the CLI engine its own screen opens in the chat.\n\n");
+    s.push_str(&format!("- **Claude works**: a skill or prompt; Claude does the work in the chat.\n- **Claude Code CLI only**: only Claude Code's interactive CLI has it: not in the chat's / menu; typed, the chat answers \"{CLI_ONLY}\"\n\n"));
     let count = |k: Kind| m.commands.iter().filter(|c| !c.hidden && c.kind == k).count();
-    s.push_str(&format!("{} Tern screens, {} Tern actions, {} handled by Claude, {} passed to Claude Code.\n\n",
+    s.push_str(&format!("{} Tern screens, {} Tern actions, {} handled by Claude, {} for the CLI only.\n\n",
         count(Kind::Screen), count(Kind::Action), count(Kind::Skill), count(Kind::Cli)));
-    for (k, title) in [(Kind::Screen, "Tern screens"), (Kind::Action, "Tern actions"), (Kind::Skill, "Claude works"), (Kind::Cli, "Claude Code")] {
+    for (k, title) in [(Kind::Screen, "Tern screens"), (Kind::Action, "Tern actions"), (Kind::Skill, "Claude works"), (Kind::Cli, "Claude Code CLI only")] {
         s.push_str(&format!("## {title}\n\n| Command | What it does | Data | Notes |\n|---|---|---|---|\n"));
         let mut list: Vec<&Cmd> = m.commands.iter().filter(|c| !c.hidden && c.kind == k).collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));

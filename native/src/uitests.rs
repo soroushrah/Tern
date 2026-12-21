@@ -271,8 +271,8 @@ fn chips_and_split_buttons_work(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"},{"kind":"text","text":"hello"}]), json!({})));
     click(cx, h, "mode-s");
     assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().mode.clone()), "auto");
-    click(cx, h, "engine-s");
-    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().engine.clone()), Some("cli".into()));
+    // (0.15.0) one engine: no engine chip, no CLI screen button, no "Continue in a terminal"
+    for gone in ["engine-s", "cliscreen-s", "toterm-s"] { assert!(probe_at(gone).is_none(), "{gone} is gone"); }
     click(cx, h, "sp-2c");
     assert_eq!(cx.read(|cx| { let p = ws.read(cx).project().unwrap().clone(); (p.split.clone(), p.sessions.len()) }), ("2c".to_string(), 2));
     click(cx, h, "sp-4");
@@ -281,6 +281,27 @@ fn chips_and_split_buttons_work(cx: &mut TestAppContext) {
     assert_eq!(cx.read(|cx| crate::ui::chat::logic::pane_ids(ws.read(cx).project().unwrap()).len()), 1);
     click(cx, h, "new-session");
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().sessions.len()), 5);
+}
+
+/// (0.15.0) A command only Claude Code's interactive CLI has (claude-commands.toml, kind "cli") is not in the / menu,
+/// also when Claude Code lists it; typed anyway, the chat answers in one line and nothing goes to Claude.
+#[gpui_kit::test]
+fn a_cli_only_command_says_to_run_claude_in_a_terminal(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let cli_only: Vec<String> = crate::core::commands::manifest().commands.iter().filter(|c| c.kind == crate::core::commands::Kind::Cli && !c.hidden).map(|c| c.name.clone()).collect();
+    assert!(cli_only.iter().any(|n| n == "heapdump"), "the list has CLI-only commands: {cli_only:?}");
+    // Claude Code's own list (its start) names them too: the menu still leaves them out
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(s) = w.sess_mut("s") { s.convo.info.get_or_insert_with(Default::default).slash = cli_only.clone(); } }));
+    for n in &cli_only {
+        let items = cx.update(|cx| ws.update(cx, |w, cx| { w.set_draft("s", format!("/{n}"), cx); w.slash_items_pub("s") }));
+        assert!(!items.iter().any(|i| &i.0 == n), "/{n} is not in the / menu: {items:?}");
+    }
+    cx.update(|cx| ws.update(cx, |w, _| w.chat.test_sent.clear()));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_command("s", "heapdump", "", window, cx))).unwrap();
+    let last = cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.last().cloned());
+    assert!(matches!(&last, Some(crate::core::claude::Msg::Notice { text }) if text == "Run `claude` in a terminal for this one."), "one line says where: {last:?}");
+    assert!(cx.read(|cx| ws.read(cx).chat.test_sent.is_empty()), "nothing goes to Claude");
 }
 
 #[gpui_kit::test]
@@ -755,12 +776,12 @@ fn the_composer_row_never_breaks_in_a_narrow_chat(cx: &mut TestAppContext) {
     let (h, _ws) = open(cx, st);
     frame(cx, h);
     let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn: {:?}", crate::ui::kit::PROBES.with(|p| p.borrow().keys().cloned().collect::<Vec<_>>())));
-    let (folder, send, mode, engine, model, comp) = (get("folder-s"), get("send-s"), get("mode-s"), get("engine-s"), get("model-s"), get("comp-s"));
+    let (folder, send, mode, model, comp) = (get("folder-s"), get("send-s"), get("mode-s"), get("model-s"), get("comp-s"));
     let mid = |b: gpui_kit::Bounds<gpui_kit::Pixels>| f32::from(b.origin.y + b.size.height / 2.);
     let right = |b: gpui_kit::Bounds<gpui_kit::Pixels>| b.origin.x + b.size.width;
     assert!(right(send) < px(1440.) && comp.size.width < px(520.), "the chat is narrow: {comp:?}");
-    // nothing is cut off: the mode and engine chips are whole and inside the chat
-    assert!(mode.size.width > px(60.) && right(mode) <= right(comp) && right(engine) <= right(comp), "mode {mode:?} engine {engine:?} pane {comp:?}");
+    // nothing is cut off: the mode and model chips are whole and inside the chat
+    assert!(mode.size.width > px(60.) && right(mode) <= right(comp) && right(model) <= right(comp), "mode {mode:?} model {model:?} pane {comp:?}");
     // items wrap one by one (the_toolbar_is_tidy_at_every_width); send is at the right edge
     assert!(mid(model) <= mid(send) + 2., "model is not below send: {model:?} {send:?}");
     assert!(right(comp) - right(send) < px(40.), "send is at the right: {send:?} {comp:?}");
@@ -1174,20 +1195,20 @@ fn screen_rows_keep_their_height_when_the_screen_scrolls(cx: &mut TestAppContext
     assert!(val.origin.y + val.size.height <= row.origin.y + row.size.height + px(1.), "the long value stays inside its row: value {val:?} row {row:?}");
 }
 
-/// The CLI screen scrolls back with a trackpad: its small pixel steps add up (each used to round down to nothing).
+/// A terminal scrolls back with a trackpad: its small pixel steps add up (each used to round down to nothing).
 #[gpui_kit::test]
-fn the_cli_screen_scrolls_back_with_a_trackpad(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli"})));
-    frame(cx, h);
+fn the_terminal_scrolls_back_with_a_trackpad(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     cx.update(|cx| ws.update(cx, |w, cx| {
-        let mut p = vt100::Parser::new(30, 100, 2000);
-        for i in 0..200 { p.process(format!("line {i}\r\n").as_bytes()); }
-        w.chat.screens.insert("s".into(), p);
-        w.show_cli_term("s", true, cx);
+        let mut surf = crate::ui::termsurface::TermSurface::new(cx);
+        for i in 0..200 { surf.parser.process(format!("line {i}\r\n").as_bytes()); }
+        let proj = w.saved.active_id.clone().unwrap(); w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), proj, title: "Task".into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
+        w.active_term = Some("t1".into()); w.show_term = true; cx.notify();
     }));
-    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
-    let at = { let b = crate::ui::kit::PROBES.with(|p| p.borrow().get("comp-s").copied()); b.map(|b| point(b.origin.x + px(100.), b.origin.y - px(200.))).unwrap_or(point(px(900.), px(400.))) };
-    let back = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).chat.screens.get("s").map(|p| p.screen().scrollback()).unwrap_or(0));
+    frame(cx, h); frame(cx, h);
+    let b = cx.read(|cx| ws.read(cx).terms[0].surf.bounds.get()).expect("the terminal is drawn");
+    let at = point(b.origin.x + px(100.), b.origin.y + px(60.));
+    let back = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).terms[0].surf.parser.screen().scrollback());
     assert_eq!(back(cx), 0);
     for _ in 0..40 { wheel(cx, h, at, 4.); } // a trackpad: many steps of a few pixels
     assert!(back(cx) >= 5, "the view scrolled back: {} lines", back(cx));
@@ -1195,27 +1216,28 @@ fn the_cli_screen_scrolls_back_with_a_trackpad(cx: &mut TestAppContext) {
     assert_eq!(back(cx), 0, "and down again to the latest output");
 }
 
-/// The CLI screen selects like any text view: a drag past the top edge scrolls back and keeps selecting, the selection
+/// A terminal selects like any text view: a drag past the top edge scrolls back and keeps selecting, the selection
 /// stays on its text while the view scrolls, shift-click grows it, and what is copied includes lines out of view.
 #[gpui_kit::test]
-fn the_cli_screen_selects_across_its_scrollback(cx: &mut TestAppContext) {
+fn the_terminal_selects_across_its_scrollback(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli"})));
-    frame(cx, h);
+    // a terminal panel tall enough for its 30 rows (a finished task keeps the size it was written at)
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({})); st["layout"]["term"] = json!(720.);
+    let (h, ws) = open(cx, st);
     cx.update(|cx| ws.update(cx, |w, cx| {
-        let mut p = vt100::Parser::new(30, 100, 2000);
-        for i in 0..200 { p.process(format!("line {i}\r\n").as_bytes()); }
-        w.chat.screens.insert("s".into(), p);
-        w.show_cli_term("s", true, cx);
+        let mut surf = crate::ui::termsurface::TermSurface::new(cx);
+        for i in 0..200 { surf.parser.process(format!("line {i}\r\n").as_bytes()); }
+        let proj = w.saved.active_id.clone().unwrap(); w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), proj, title: "Task".into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
+        w.active_term = Some("t1".into()); w.show_term = true; cx.notify();
     }));
     frame(cx, h); frame(cx, h);
-    let b = cx.read(|cx| ws.read(cx).cli_surfaces.get("s").and_then(|s| s.bounds.get())).expect("the CLI screen is drawn");
-    let row_y = |r: f32| b.origin.y + px(crate::ui::chat::cliterm::LINE_H() * crate::ui::kit::zoom() * (r + 0.5));
+    let b = cx.read(|cx| ws.read(cx).terms[0].surf.bounds.get()).expect("the terminal is drawn");
+    let row_y = |r: f32| b.origin.y + px(crate::ui::termsurface::LINE_H() * crate::ui::kit::zoom() * (r + 0.5));
     let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); cx.run_until_parked(); };
     let shift = Modifiers { shift: true, ..Default::default() };
     let x = b.origin.x + px(4.);
-    let text = |cx: &mut TestAppContext| cx.update(|cx| ws.update(cx, |w, _| { let sel = w.cli_surfaces.get("s").and_then(|s| s.sel); sel.map(|sel| crate::ui::chat::cliterm::selected_text(w.chat.screens.get_mut("s").unwrap(), sel)).unwrap_or_default() }));
-    let back = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).chat.screens.get("s").map(|p| p.screen().scrollback()).unwrap_or(0));
+    let text = |cx: &mut TestAppContext| cx.update(|cx| ws.update(cx, |w, _| { let t = &mut w.terms[0]; t.surf.sel.map(|sel| crate::ui::termsurface::selected_text(&mut t.surf.parser, sel)).unwrap_or_default() }));
+    let back = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).terms[0].surf.parser.screen().scrollback());
     // press on the 5th row ("line 175": 200 lines + 1 empty, 30 rows shown), drag above the top and hold there
     ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: point(x + px(200.), row_y(4.)), modifiers: Modifiers::default(), click_count: 1, first_mouse: false }));
     ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: point(x, b.origin.y - px(30.)), pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() }));
@@ -1412,7 +1434,7 @@ fn the_tern_command_is_offered_once(cx: &mut TestAppContext) {
 /// The message box's toolbar is one wrapping row: an item moves to the next line only when it does not fit on the
 /// one before (never a group moved together, leaving an empty gap), and send ends the last line on the right.
 fn toolbar_lines(cx: &mut TestAppContext, chat_width: f32) -> (usize, gpui_kit::Pixels, Vec<(String, gpui_kit::Pixels)>) {
-    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli", "mode": "auto", "cost": 1131.72}));
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({"mode": "auto", "cost": 1131.72}));
     let f = format!("{}/a.py", st["projects"][0]["root"].as_str().unwrap());
     st["projects"][0]["name"] = json!("orca-blue-orig-facility-sme");
     st["projects"][0]["tabs"] = json!([{"path": f.clone()}]); st["projects"][0]["active"] = json!(f); st["layout"]["claude"] = json!(chat_width); st["settings"]["uiZoom"] = json!(1.1);
@@ -1421,10 +1443,10 @@ fn toolbar_lines(cx: &mut TestAppContext, chat_width: f32) -> (usize, gpui_kit::
     cx.update(|cx| ws.update(cx, |w, cx| { let a = w.acct_id(w.project().unwrap()); w.chat.rates.insert(a, crate::core::usage::Seen { five: Some(crate::core::claude::Window5 { used: 0.48, resets: 0 }), week: None }); if let Some(s) = w.sess_mut("s") { s.convo.ctx = Some(480_000); s.convo.window = Some(1_000_000); } cx.notify(); }));
     frame(cx, h); crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); // the second frame uses the measured width
     let b = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(&format!("{k}-s")).copied());
-    let items: Vec<(&str, gpui_kit::Bounds<gpui_kit::Pixels>)> = ["folder", "more", "mic", "restart", "improve", "expand", "find", "mode", "engine", "cliscreen", "model", "effort", "ring", "meter", "cost", "send"]
+    let items: Vec<(&str, gpui_kit::Bounds<gpui_kit::Pixels>)> = ["folder", "more", "mic", "restart", "improve", "expand", "find", "mode", "model", "effort", "ring", "meter", "cost", "send"]
         .into_iter().filter_map(|k| b(k).map(|x| (k, x))).collect();
     let names: Vec<&str> = items.iter().map(|i| i.0).collect();
-    for k in ["folder", "mode", "engine", "model", "effort", "ring", "meter", "cost", "send"] { assert!(names.contains(&k), "{k} is drawn: {names:?}"); }
+    for k in ["folder", "mode", "model", "effort", "ring", "meter", "cost", "send"] { assert!(names.contains(&k), "{k} is drawn: {names:?}"); }
     let comp = b("comp").unwrap();
     let ys: Vec<(String, gpui_kit::Pixels)> = items.iter().map(|(k, x)| (k.to_string(), x.origin.y + x.size.height / 2.)).collect();
     let close = |a: gpui_kit::Pixels, b: gpui_kit::Pixels| (f32::from(a) - f32::from(b)).abs() < 3.;
@@ -1476,25 +1498,6 @@ fn the_tiny_toolbar_keeps_its_tools_in_a_menu(cx: &mut TestAppContext) {
 
 /// A conversation is drawn again only when it changes: a redraw elsewhere in the window (a spinner, typing, Claude
 /// working in another session) reuses its last drawing. Rebuilding every visible chat on every frame made scrolling lag.
-/// CLI engine: a paragraph that comes from the log whole is typed out, but never at the cost of being behind the CLI. When
-/// the turn ends right after it, the chat shows the whole text and "done" at once, not after the effect has played.
-#[gpui_kit::test]
-fn the_typing_effect_never_keeps_the_chat_behind_the_cli(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli"})));
-    frame(cx, h);
-    let text = "A long paragraph the CLI wrote to its log in one piece. ".repeat(8);
-    let lines = [
-        json!({"type": "tern", "what": "busy"}),
-        json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": text}]}, "tern_streamed": false}),
-        json!({"type": "result", "subtype": "success", "is_error": false, "result": text, "duration_ms": 900, "num_turns": 1, "usage": {}, "modelUsage": {}, "permission_denials": []}),
-    ];
-    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| for l in &lines { w.on_engine("s".into(), crate::core::engine::EngineEv::Line(l.to_string()), window, cx); })).unwrap();
-    cx.run_until_parked(); // no clock moves: a typing effect that waited on its timer would still be at the first piece
-    let (status, shown) = cx.read(|cx| { let s = ws.read(cx).sess("s").unwrap(); (s.convo.status.clone(), s.convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::Text { text: t, .. } if t.trim() == text.trim()))) });
-    assert!(shown, "the whole paragraph is shown");
-    assert_eq!(status, crate::core::session::Status::Done, "and the turn is over, like in the CLI");
-}
-
 #[gpui_kit::test]
 fn a_conversation_is_not_redrawn_when_something_else_changes(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, long_chat());
@@ -1523,11 +1526,15 @@ fn a_conversation_is_not_redrawn_when_something_else_changes(cx: &mut TestAppCon
 /// the history (it used to open Run), Escape and the arrows work in full-screen programs; ⌘ shortcuts stay with the IDE.
 #[gpui_kit::test]
 fn shell_keys_reach_the_terminal_not_the_ide(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli"})));
-    frame(cx, h);
-    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.screens.insert("s".into(), vt100::Parser::new(30, 100, 100)); w.show_cli_term("s", true, cx); }));
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        let mut surf = crate::ui::termsurface::TermSurface::new(cx);
+        for i in 0..200 { surf.parser.process(format!("line {i}\r\n").as_bytes()); }
+        let proj = w.saved.active_id.clone().unwrap(); w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), proj, title: "Task".into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
+        w.active_term = Some("t1".into()); w.show_term = true; cx.notify();
+    }));
     frame(cx, h); frame(cx, h);
-    let b = cx.read(|cx| ws.read(cx).cli_surfaces.get("s").and_then(|s| s.bounds.get())).expect("the CLI screen is drawn");
+    let b = cx.read(|cx| ws.read(cx).terms[0].surf.bounds.get()).expect("the terminal is drawn");
     let at = point(b.origin.x + px(20.), b.origin.y + px(20.));
     cx.update_window(h, |_, window, cx| { window.dispatch_event(gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent { button: gpui_kit::MouseButton::Left, position: at, modifiers: Default::default(), click_count: 1, first_mouse: false }), cx); window.dispatch_event(gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent { button: gpui_kit::MouseButton::Left, position: at, modifiers: Default::default(), click_count: 1 }), cx); }).unwrap();
     cx.run_until_parked(); frame(cx, h);
@@ -1539,7 +1546,7 @@ fn shell_keys_reach_the_terminal_not_the_ide(cx: &mut TestAppContext) {
     }
     assert!(cx.read(|cx| ws.read(cx).overlay.is_none()), "no IDE window opened (⌃R is Run in the IDE)");
     // a program that asks for application cursor keys gets them
-    cx.update(|cx| ws.update(cx, |w, _| w.chat.screens.get_mut("s").unwrap().process(b"\x1b[?1h")));
+    cx.update(|cx| ws.update(cx, |w, _| w.terms[0].surf.parser.process(b"\x1b[?1h")));
     press(cx, h, "up"); assert_eq!(keys(cx), vec!["\x1bOA".to_string()]);
     // ⌘ shortcuts still belong to the IDE
     press(cx, h, "cmd-e"); assert!(keys(cx).is_empty(), "⌘E is not sent to the program");
@@ -1553,7 +1560,7 @@ fn ask_claude_comes_once_after_a_terminal_selection(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     cx.update(|cx| ws.update(cx, |w, cx| {
-        let mut surf = crate::ui::chat::cliterm::TermSurface::new(cx);
+        let mut surf = crate::ui::termsurface::TermSurface::new(cx);
         for i in 0..10 { surf.parser.process(format!("output line {i}\r\n").as_bytes()); }
         // a finished task: no shell is started in the test
         let proj = w.saved.active_id.clone().unwrap(); w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), proj, title: "Task".into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
@@ -1561,7 +1568,7 @@ fn ask_claude_comes_once_after_a_terminal_selection(cx: &mut TestAppContext) {
     }));
     frame(cx, h); frame(cx, h);
     let b = cx.read(|cx| ws.read(cx).terms[0].surf.bounds.get()).expect("the terminal is drawn");
-    let row = |r: f32| b.origin.y + px(crate::ui::chat::cliterm::LINE_H() * crate::ui::kit::zoom() * (r + 0.5));
+    let row = |r: f32| b.origin.y + px(crate::ui::termsurface::LINE_H() * crate::ui::kit::zoom() * (r + 0.5));
     let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); cx.run_until_parked(); };
     let m = Modifiers::default();
     let (a, z) = (point(b.origin.x + px(4.), row(1.)), point(b.origin.x + px(120.), row(3.)));
@@ -1605,26 +1612,13 @@ fn the_files_button_hides_and_shows_the_open_files(cx: &mut TestAppContext) {
     assert!(width("comp-s") < 700., "opening a file shows the files again");
 }
 
-/// Opening the CLI screen starts the CLI when it is not running (it used to wait for something else to start it,
-/// showing "Starting the CLI…" until you went back to the chat and opened it again); when it cannot start, it says why.
-#[gpui_kit::test]
-fn opening_the_cli_screen_starts_the_cli(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli"})));
-    frame(cx, h);
-    cx.update(|cx| ws.update(cx, |w, cx| w.show_cli_term("s", true, cx)));
-    frame(cx, h);
-    // the tests have no Claude: the start is tried and its failure is shown instead of a wait that never ends
-    let err = cx.read(|cx| ws.read(cx).chat.cli_start_err.get("s").cloned());
-    assert_eq!(err.as_deref(), Some("Claude is off (UI test)"), "showing the CLI screen tried to start the CLI");
-}
-
 /// Claude is never stopped behind your back: not for being idle, not by Stop, and a restart that a change needs
 /// (mode, model, effort, ↻) waits for your OK while it may have background work running (a shell or an agent it
 /// started in the background would die with it).
 #[gpui_kit::test]
 fn claude_is_never_stopped_while_it_has_background_work(cx: &mut TestAppContext) {
     let bash = json!({"kind":"tool","id":"b1","name":"Bash","summary":"sync","state":"done","input":{"command":"juris-compose sync","run_in_background":true},"result":"Command running in background with ID: x"});
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"sync it"}, bash]), json!({"engine": "cli", "mode": "acceptEdits"})));
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"sync it"}, bash]), json!({"mode": "acceptEdits"})));
     frame(cx, h);
     let live = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).chat.live.contains("s"));
     // a running Claude (the tests have none: pretend), started before the conversation's background shell
@@ -1636,40 +1630,32 @@ fn claude_is_never_stopped_while_it_has_background_work(cx: &mut TestAppContext)
     // Stop while it works: interrupted, not ended
     cx.update(|cx| ws.update(cx, |w, cx| { w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Working; w.stop("s", cx); }));
     cx.executor().advance_clock(std::time::Duration::from_secs(4)); cx.run_until_parked();
-    assert!(live(cx), "Stop never ends the CLI");
+    assert!(live(cx), "Stop never ends Claude while it has background work");
     cx.update(|cx| ws.update(cx, |w, _| w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Done));
-    // a mode switch needs a restart: it waits and says why
+    // a mode switch needs no restart: Claude is told, and keeps running
+    cx.update(|cx| ws.update(cx, |w, _| w.chat.test_sent.clear()));
     cx.update(|cx| ws.update(cx, |w, cx| w.set_mode("s", "plan", cx)));
-    cx.executor().advance_clock(std::time::Duration::from_secs(2)); cx.run_until_parked(); frame(cx, h);
     assert!(live(cx), "not restarted");
-    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().pending_mode.clone()).as_deref(), Some("plan"), "the switch waits");
-    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().mode.clone()), "acceptEdits", "the mode shown is still the one Claude runs in");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().mode.clone()), "plan");
+    assert!(sent(cx, &ws).iter().any(|v| v["request"]["subtype"] == "set_permission_mode" && v["request"]["mode"] == "plan"), "Claude is told the new mode");
+    // a new effort needs a restart: it waits and says why
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_effort("s", "high", cx))); frame(cx, h);
+    assert!(live(cx), "not restarted");
+    assert!(cx.read(|cx| ws.read(cx).chat.restart_wait.contains("s")), "the restart waits for your OK");
     // ↻ too
     cx.update(|cx| ws.update(cx, |w, cx| w.restart_session("s", cx))); assert!(live(cx), "↻ waits as well");
-    // "Later" hides the question; "Restart now" restarts and applies the mode
+    // "Later" hides the question; "Restart now" restarts
     click(cx, h, "rwait-later");
     assert!(!cx.read(|cx| ws.read(cx).chat.restart_wait.contains("s")));
-    cx.update(|cx| ws.update(cx, |w, cx| w.set_mode("s", "plan", cx))); frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_effort("s", "max", cx))); frame(cx, h);
     click(cx, h, "rwait-now");
     assert!(!live(cx), "restarted when you said so");
-    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().mode.clone()), "plan");
-}
-
-/// Without background work a mode switch restarts the CLI right away, as before.
-#[gpui_kit::test]
-fn a_mode_switch_without_background_work_restarts_at_once(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli", "mode": "acceptEdits"})));
-    frame(cx, h);
-    cx.update(|cx| ws.update(cx, |w, _| { w.chat.live.insert("s".into()); w.chat.proc_from.insert("s".into(), 0); }));
-    cx.update(|cx| ws.update(cx, |w, cx| w.set_mode("s", "plan", cx)));
-    cx.executor().advance_clock(std::time::Duration::from_secs(2)); cx.run_until_parked();
-    assert!(!cx.read(|cx| ws.read(cx).chat.live.contains("s")), "restarted");
-    assert!(cx.read(|cx| ws.read(cx).chat.restart_wait.is_empty()));
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().effort.clone()).as_deref(), Some("max"));
 }
 
 /// A finished task tab in project `proj` (no shell is started in the tests).
 fn task_tab(cx: &mut gpui_kit::App, id: &str, proj: &str, title: &str, text: &str) -> crate::ui::terminal::TermTab {
-    let mut surf = crate::ui::chat::cliterm::TermSurface::new(cx); surf.parser.process(text.as_bytes());
+    let mut surf = crate::ui::termsurface::TermSurface::new(cx); surf.parser.process(text.as_bytes());
     crate::ui::terminal::TermTab { id: id.into(), proj: proj.into(), title: title.into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None }
 }
 fn probe_at(name: &str) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> { crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()) }
@@ -1734,34 +1720,6 @@ fn the_terminal_can_fill_the_window(cx: &mut TestAppContext) {
     crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); frame(cx, h);
     assert!(height(cx) > low + 300., "fills the empty middle by itself");
     assert!(probe_at("term-max").is_none());
-}
-
-/// New sessions use the Stream engine unless CLI was picked in Settings (one setting for every project, saved).
-#[gpui_kit::test]
-fn new_sessions_follow_the_engine_setting(cx: &mut TestAppContext) {
-    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
-    st["settings"].as_object_mut().unwrap().remove("claudeEngine");
-    let (h, ws) = open(cx, st);
-    frame(cx, h);
-    let newest = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).project().unwrap().sessions.last().unwrap().engine.clone());
-    cx.update(|cx| ws.update(cx, |w, cx| w.new_session(cx)));
-    assert_eq!(newest(cx), None, "nothing chosen: Stream");
-    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.settings.claude_engine = Some("cli".into()); w.new_session(cx); }));
-    assert_eq!(newest(cx).as_deref(), Some("cli"), "CLI chosen: CLI");
-}
-
-/// Switching a session between Stream and CLI keeps its model, effort, mode, extra folders and conversation.
-#[gpui_kit::test]
-fn switching_the_engine_keeps_the_sessions_settings(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli", "mode": "plan", "modelPref": "opus", "effort": "high", "addDirs": ["/x"]})));
-    frame(cx, h);
-    let snap = |cx: &mut TestAppContext| cx.read(|cx| { let s = ws.read(cx).sess("s").unwrap(); (s.mode.clone(), s.model_pref.clone(), s.effort.clone(), s.add_dirs.clone(), s.convo.msgs.len()) });
-    let before = snap(cx);
-    cx.update(|cx| ws.update(cx, |w, cx| w.set_engine("s", "stream", cx)));
-    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().engine.clone()), None, "now Stream");
-    assert_eq!(snap(cx), before, "same settings on Stream");
-    cx.update(|cx| ws.update(cx, |w, cx| w.set_engine("s", "cli", cx)));
-    assert_eq!(snap(cx), before, "and back on CLI");
 }
 
 /// A finished agent is listed above the message box until your next message (as the CLI lists only what is new), then
@@ -10276,8 +10234,8 @@ fn terminal_tabs_come_back_after_a_restart(cx: &mut TestAppContext) {
     assert_eq!(back.len(), 1, "only the tabs of projects still here: {back:?}");
     assert_eq!((back[0].0.as_str(), back[0].1.as_str()), ("server", root.as_str()));
     assert!(back[0].2.contains("ready on :3000") && back[0].2.contains("restored"), "{}", back[0].2);
-    assert_eq!(crate::ui::chat::cliterm::FONT_SIZE(), 15.0, "the terminal font size setting");
-    crate::ui::chat::cliterm::set_font_size(13);
+    assert_eq!(crate::ui::termsurface::FONT_SIZE(), 15.0, "the terminal font size setting");
+    crate::ui::termsurface::set_font_size(13);
     cx.update(|cx| ws.update(cx, |w, cx| { w.open_term(cx); w.terms_snapshot(); }));
     let kept = cx.read(|cx| ws.read(cx).saved.terms.len());
     assert_eq!(kept, 2, "a new shell tab is kept too");

@@ -1,7 +1,7 @@
 //! The terminal panel (TerminalPanel.tsx): tabs of login shells and run tasks in PTYs (extras.rs term_open logic),
 //! drawn with the native terminal grid. Run tasks show running / finished / failed, Stop, Run again, Ask Claude to fix.
 use crate::theme::Theme;
-use crate::ui::chat::cliterm::{self, TermSurface};
+use crate::ui::termsurface::{self, TermSurface};
 use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
 use gpui_kit::prelude::*;
@@ -268,7 +268,7 @@ impl Workspace {
         if let Some(a) = active.clone() {
             let idx = self.terms.iter().position(|x| x.id == a);
             if let Some(i) = idx {
-                let resized = cliterm::fit(&mut self.terms[i].surf, window);
+                let resized = termsurface::fit(&mut self.terms[i].surf, window);
                 if self.terms[i].pty.is_none() && self.terms[i].cmd.is_none() && self.terms[i].run.is_none() && self.terms[i].surf.bounds.get().is_some() && !self.terms[i].surf.parser.screen().contents().contains("[ended]") {
                     let (r, c) = self.terms[i].surf.size; let (cwd, cmd, id) = (self.terms[i].cwd.clone(), self.terms[i].cmd.clone(), self.terms[i].id.clone());
                     match self.spawn_pty(&id, &cwd, cmd.as_deref(), r, c) { Ok(p) => { self.terms[i].pty = Some(p); window.focus(&self.terms[i].surf.focus, cx); } Err(e) => self.flash(&e, cx) }
@@ -296,7 +296,7 @@ impl Workspace {
                 .on_drag(crate::ui::chat::TabDrag::tab(crate::core::store::Piece { kind: "term".into(), id: drag_id, pid: x.proj.clone() }, x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
                 .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.term_rename.as_ref().is_some_and(|(r, _)| *r == id) { return } if e.click_count() >= 2 { w.start_term_rename(&id, window, cx); } else { w.pick_term(&id, cx); } }));
             self.bar_tab(tab, gw, "term", key, ("term", &tid)) }).collect::<Vec<_>>();
-        let vsel = active.as_ref().and_then(|a| self.terms.iter_mut().find(|x| &x.id == a)).and_then(|x| { let s = x.surf.sel; cliterm::view_sel(&mut x.surf.parser, s) });
+        let vsel = active.as_ref().and_then(|a| self.terms.iter_mut().find(|x| &x.id == a)).and_then(|x| { let s = x.surf.sel; termsurface::view_sel(&mut x.surf.parser, s) });
         let cur = active.as_ref().and_then(|a| self.terms.iter().find(|x| &x.id == a));
         let run = cur.and_then(|x| x.run);
         let max_on = self.term_max;
@@ -324,10 +324,10 @@ impl Workspace {
             .when(matches!(run, Some(RunState::Ok | RunState::Fail | RunState::Stopped | RunState::Skipped)), |d| d.child(chip(t).id("term-again").child(icon("play", 12., t.mu)).child("Run again").on_click(cx.listener(move |w, _, _, cx| { w.run_again(&a4, cx); }))));
         let body: AnyElement = match cur {
             Some(x) => { let (id, focus, bounds) = (x.id.clone(), x.surf.focus.clone(), x.surf.bounds.clone()); let f2 = focus.clone();
-                cliterm::mouse_and_paste(div().id("termhost"), x.id.clone(), cx).track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(6.)).pb(px(4.)).relative().overflow_hidden()
-                    .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if let Some(b) = w.term_key(&id, &e.keystroke, cx) { if let Some(p) = w.terms.iter_mut().find(|x| x.id == id).and_then(|x| x.pty.as_mut()) { let _ = p.writer.write_all(b.as_bytes()); let _ = p.writer.flush(); } cx.stop_propagation(); } }))
+                termsurface::mouse_and_paste(div().id("termhost"), x.id.clone(), cx).track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(6.)).pb(px(4.)).relative().overflow_hidden()
+                    .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if let Some(b) = w.term_key(&id, &e.keystroke, cx) { w.term_send(&id, &b); cx.stop_propagation(); } }))
                     .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_, _, window, cx| window.focus(&f2, cx)))
-                    .child(cliterm::measure(bounds)).child(cliterm::drag_follow(cx.weak_entity())).child(cliterm::grid(t, &x.surf.parser, x.pty.is_some(), vsel)).into_any_element() }
+                    .child(termsurface::measure(bounds)).child(termsurface::drag_follow(cx.weak_entity())).child(termsurface::grid(t, &x.surf.parser, x.pty.is_some(), vsel)).into_any_element() }
             None => div().flex_1().into_any_element(),
         };
         let keys = (self.term_keys && cur.is_some()).then(|| cur.map(|x| x.id.clone()).unwrap_or_default());

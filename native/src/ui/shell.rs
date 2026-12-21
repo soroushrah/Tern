@@ -62,7 +62,6 @@ pub struct Workspace {
     pub tx: crate::core::engine::Tx,
     pub chat: crate::ui::chat::logic::Live,
     pub panes_ui: std::collections::HashMap<String, crate::ui::chat::PaneUi>,
-    pub mode_gen: std::collections::HashMap<String, u64>,
     pub window_active: bool,
     pub slash_cache: std::collections::HashMap<String, Vec<crate::core::files::Slash>>,
     pub review: Option<crate::ui::review::ReviewReq>,
@@ -70,7 +69,6 @@ pub struct Workspace {
     pub review_nonce: u64,
     pub confirm_bypass: bool,
     pub confirm_bypass_for: Option<String>,
-    pub cli_surfaces: std::collections::HashMap<String, crate::ui::chat::cliterm::TermSurface>,
     pub focus_later: Option<gpui_kit::Entity<gpui_component::input::TextareaState>>,
     pub terms: Vec<crate::ui::terminal::TermTab>,
     pub active_term: Option<String>,
@@ -177,7 +175,7 @@ impl Workspace {
         use futures::StreamExt;
         let mut saved = store::load();
         crate::ui::kit::set_zoom(saved.settings.ui_zoom);
-        if saved.settings.term_font > 0 { crate::ui::chat::cliterm::set_font_size(saved.settings.term_font); }
+        if saved.settings.term_font > 0 { crate::ui::termsurface::set_font_size(saved.settings.term_font); }
         let sys_light = matches!(window.appearance(), gpui_kit::WindowAppearance::Light | gpui_kit::WindowAppearance::VibrantLight);
         crate::ui::ctheme::apply(&if saved.settings.theme == "light" || (saved.settings.theme == "system" && sys_light) { Theme::light() } else { Theme::dark() }, cx);
         // (0.11.1) "System": follows the device's light and dark as it changes
@@ -278,17 +276,17 @@ impl Workspace {
                 cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
                 for msg in script.split(";;") {
                     if msg == "@waitcard" { for _ in 0..360 { cx.background_executor().timer(std::time::Duration::from_millis(500)).await; let has = w.read_with(cx, |w, _| w.project().and_then(|p| p.active_session.clone()).and_then(|s| w.sess(&s).map(|x| x.convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::Perm { state: crate::core::claude::PermState::Pending, .. } | crate::core::claude::Msg::Plan { state: crate::core::claude::PlanState::Pending, .. } | crate::core::claude::Msg::Ask { state: crate::core::claude::AskState::Pending, .. })))).unwrap_or(false)).unwrap_or(false); if has { break } } continue }
-                    if let Some(rest) = msg.strip_prefix('@') { // test steps: @wait:N  @screen  @key:<text>  @back
+                    if let Some(rest) = msg.strip_prefix('@') { // test steps: @wait:N  @answer
                         let _ = w.update(cx, |w, cx| { let Some(sid) = w.project().and_then(|p| p.active_session.clone()) else { return };
                             let pending = w.sess(&sid).and_then(|s| s.convo.msgs.iter().rev().find_map(|m| match m { crate::core::claude::Msg::Perm { id, state: crate::core::claude::PermState::Pending, .. } => Some(("perm", id.clone(), None)), crate::core::claude::Msg::Plan { id, state: crate::core::claude::PlanState::Pending, .. } => Some(("plan", id.clone(), None)), crate::core::claude::Msg::Ask { id, state: crate::core::claude::AskState::Pending, questions, .. } => Some(("ask", id.clone(), Some(questions.iter().map(|q| (q.question.clone(), q.options.first().map(|o| o.label.clone()).unwrap_or_default())).collect::<std::collections::HashMap<_, _>>()))), _ => None }));
                             if rest == "answer" { if let Some((k, id, a)) = pending { if k == "ask" { w.answer_card(&sid, &id, None, None, a, cx); } else { w.answer_card(&sid, &id, Some(if k == "plan" { "allowAlways" } else { "allow" }), None, None, cx); } } }
-                            else if rest == "screen" { w.show_cli_term(&sid, true, cx); } else if rest == "back" { w.close_cli(&sid, cx); } else if let Some(k) = rest.strip_prefix("key:") { let _ = w.engines.keys(&sid, &k.replace("\\r", "\r").replace("\\e", "\x1b")); } });
+                            });
                         let secs = rest.strip_prefix("wait:").and_then(|n| n.parse().ok()).unwrap_or(3);
                         cx.background_executor().timer(std::time::Duration::from_secs(secs)).await; continue;
                     }
                     let _ = w.update(cx, |w, cx| { let sid = w.project().and_then(|p| p.active_session.clone()); w.send(msg.to_string(), sid, vec![], cx); });
                     cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
-                    for _ in 0..600 { cx.background_executor().timer(std::time::Duration::from_millis(500)).await; let busy = w.read_with(cx, |w, _| w.project().and_then(|p| p.active_session.clone()).and_then(|s| w.sess(&s).map(|x| x.convo.status == crate::core::session::Status::Working && x.cli_wait.is_none() && x.cli_term.is_none())).unwrap_or(false)).unwrap_or(false); if !busy { break } }
+                    for _ in 0..600 { cx.background_executor().timer(std::time::Duration::from_millis(500)).await; let busy = w.read_with(cx, |w, _| w.project().and_then(|p| p.active_session.clone()).and_then(|s| w.sess(&s).map(|x| x.convo.status == crate::core::session::Status::Working)).unwrap_or(false)).unwrap_or(false); if !busy { break } }
                     cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
                 }
             }).detach();
@@ -303,8 +301,8 @@ impl Workspace {
         // (0.13.0) the projects open now are known to Recent (an older Tern kept no list)
         for (r, n, m) in saved.projects.iter().map(|p| (p.root.clone(), p.name.clone(), crate::core::remote::split(&p.root).and_then(|(id, _)| saved.settings.remote_macs.iter().find(|m| m.id == id).map(|m| m.name.clone())).unwrap_or_default())).collect::<Vec<_>>() { crate::core::recent::known(&mut saved.recent, &r, &n, &m, 0); }
         let mut w = Workspace { wins: Default::default(), pkg: Default::default(), dbg: Default::default(), editx: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
-            engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
-            slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
+            engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), window_active: true,
+            slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, focus_later: None,
             terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, cs_stop_ask: None, team_dlg: None, dd: None, copy_ask: None, commit_files: None, commit_amend: false, set_search: None, retheme: false, taking_back: Default::default(), sys_light, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
         w.search_settings_changed();
         // database connections: this Mac's store
@@ -365,7 +363,7 @@ impl Workspace {
         let mut text: Option<String> = None;
         if self.center == Center::Editor { if let Some(p) = self.project().and_then(|p| p.active.clone()) { if let Some(d) = self.editors.docs.get(&p) { let st = d.state.read(cx); if !st.selected_range().is_empty() && gpui_kit::Focusable::focus_handle(st, cx).is_focused(window) { text = self.selection_ref(cx); } } } }
         if let Some(id) = self.term_just_selected.take() {
-            if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) { if let Some(sel) = t.surf.sel { if sel.0 != sel.1 { let s = crate::ui::chat::cliterm::selected_text(&mut t.surf.parser, sel); if !s.trim().is_empty() { text = Some(format!("Regarding this terminal output:\n```\n{}\n```\n", s.trim())); } } } }
+            if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) { if let Some(sel) = t.surf.sel { if sel.0 != sel.1 { let s = crate::ui::termsurface::selected_text(&mut t.surf.parser, sel); if !s.trim().is_empty() { text = Some(format!("Regarding this terminal output:\n```\n{}\n```\n", s.trim())); } } } }
         }
         let new = match text { None => { self.ask_seen = None; None } Some(t) if self.ask_seen.as_ref() == Some(&t) => None, Some(t) => { self.ask_seen = Some(t.clone()); Some((pos, t)) } };
         if new.is_some() != self.ask_pop.is_some() || new.is_some() { self.ask_pop = new; cx.notify(); }

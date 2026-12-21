@@ -16,10 +16,6 @@ use serde_json::{json, Value};
 
 /// The Tern screen a `/` command opens: from native/claude-commands.toml.
 pub fn screen_for(cmd: &str) -> Option<&'static str> { crate::core::commands::screen_for(cmd) }
-/// Screens that read Claude's -p control channel: with the CLI engine the CLI's own version opens instead.
-pub fn cli_own(s: &str) -> bool { ["mcp", "status", "side", "workspace", "ultra", "remote", "chrome", "skills", "rewind"].contains(&s) }
-/// Screens that are the CLI's own dialogs in both engines (settings editors): the command goes to Claude.
-fn via_claude(_s: &str) -> bool { false }
 
 fn title(s: &str) -> &'static str {
     match s { "config" => "Claude settings", "permissions" => "Permissions", "hooks" => "Hooks", "doctor" => "Health check", "account" => "Account", "style" => "Output style", "theme" => "Appearance", "side" => "Side question", "workspace" => "Changes", "ultra" => "Ultrareview", "remote" => "Remote Control", "chrome" => "Claude in Chrome", "mcp" => "MCP servers", "agents" => "Sub-agents", "skills" => "Skills", "plugins" => "Plugins", "usage" => "Usage", "context" => "Context", "cost" => "Cost", "status" => "Status", "memory" => "Memory", "help" => "Commands",
@@ -32,14 +28,7 @@ impl Workspace {
     /// Fetch what a screen shows from the live process.
     pub fn load_screen(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some(sc) = self.panes_ui.get(sid).and_then(|u| u.screen.clone()) else { return };
-        let cli = self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli"));
-        if via_claude(&sc) {
-            if let Some(u) = self.panes_ui.get_mut(sid) { u.screen = None; }
-            let name = match sc.as_str() { "style" => "output-style", "account" => "login", "workspace" => "changes", "ultra" => "ultrareview", "remote" => "remote-control", "side" => "btw", x => x }.to_string();
-            if cli { self.send(format!("/{name}"), Some(sid.to_string()), vec![], cx); } else { self.show_cli_for(sid, &name, cx); }
-            return
-        }
-        let (sub, extra) = match sc.as_str() { "usage" => ("get_usage", json!({})), "context" if !cli => ("get_context_usage", json!({})), "status" => ("get_status", json!({})), "mcp" => ("mcp_status", json!({})),
+        let (sub, extra) = match sc.as_str() { "usage" => ("get_usage", json!({})), "context" => ("get_context_usage", json!({})), "status" => ("get_status", json!({})), "mcp" => ("mcp_status", json!({})),
             "workspace" => ("get_workspace_diff", json!({})), "chrome" => ("get_chrome_browsers", json!({})), "skills" => ("get_skills_dialog", json!({})),
             "task" => { let id = self.panes_ui.get(sid).and_then(|u| u.task.clone()).unwrap_or_default(); ("get_task_output", json!({ "task_id": id })) }
             "resume" => { let h = crate::core::files::history(&self.cwd_for(sid)); if let Some(u) = self.panes_ui.get_mut(sid) { u.screen_data = Some(Ok(serde_json::to_value(&h).unwrap_or_default())); } return }
@@ -52,14 +41,14 @@ impl Workspace {
         let rx = self.ctl(sid, sub, extra); let sid = sid.to_string();
         cx.spawn(async move |w, cx| { let r = rx.await.unwrap_or(Err("cancelled".into())); let _ = w.update(cx, |w, cx| { if let Some(u) = w.panes_ui.get_mut(&sid) { u.screen_data = Some(r); } cx.notify(); }); }).detach();
     }
-    /// Fast mode: the CLI engine takes `/fast on|off` like typed; a stream session sets it for itself
-    /// (Claude Code refuses `/fast` there, "not available in the Agent SDK", but takes the session setting).
+    /// Fast mode: the session sets it for itself (Claude Code refuses a typed `/fast` in `-p`, "not available in the
+    /// Agent SDK", but takes the session setting).
     pub fn set_fast(&mut self, sid: &str, on: bool, cx: &mut Context<Self>) {
-        if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) { self.close_screen(sid, cx); self.send(format!("/fast {}", if on { "on" } else { "off" }), Some(sid.to_string()), vec![], cx); return }
         let rx = self.ctl(sid, "apply_flag_settings", json!({ "settings": { "fastMode": on } })); let s2 = sid.to_string();
         cx.spawn(async move |w, cx| { let r = rx.await.unwrap_or(Err("cancelled".into())); let _ = w.update(cx, |w, cx| { match r { Ok(_) => { w.flash(if on { "Fast mode is on for this session" } else { "Fast mode is off" }, cx); w.load_screen(&s2, cx); } Err(e) => w.flash(&format!("Fast mode: {e}"), cx) } }); }).detach();
     }
-    /// A stream session has no CLI screen: the interactive command runs in the terminal panel, resuming this conversation.
+    /// A screen Claude Code did not answer (a newer Claude Code changed it): its own command in a terminal tab, resuming
+    /// this conversation, so the command is never unusable.
     fn show_cli_for(&mut self, sid: &str, name: &str, cx: &mut Context<Self>) {
         let dir = self.cwd_for(sid).replace('\'', "'\\''");
         let resume = self.sess(sid).and_then(|s| s.convo.cli_id.clone()).map(|c| format!(" --resume {c}")).unwrap_or_default();
@@ -97,7 +86,7 @@ impl Workspace {
                 if let Some(p) = u.plan { body.push(row("Plan".into(), p).into_any_element()); }
                 for l in &u.limits { body.push(div().relative().child(probe(format!("usage-limit:{}", l.label))).child(bar(l.used, l.label.into(), l.resets.map(|r| format!("resets in {}", crate::core::usage::until(r, now))).unwrap_or_default())).into_any_element()); }
                 if let Some(n) = u.note { body.push(div().relative().child(probe(format!("usage-note:{n:?}"))).child(small(n.words().into())).into_any_element()); }
-                let cost = if s.engine.as_deref() == Some("cli") { s.convo.cost } else { d["session"]["total_cost_usd"].as_f64().unwrap_or(s.convo.cost) };
+                let cost = d["session"]["total_cost_usd"].as_f64().unwrap_or(s.convo.cost);
                 body.push(row("This session".into(), fmt_cost(cost)).into_any_element());
                 // usage credits (/usage-credits): dollars on top of the plan's limits, per window
                 let money = |v: &Value| v.as_f64().map(|x| format!("${x:.2}"));
@@ -120,13 +109,7 @@ impl Workspace {
                 let s1 = sid.clone();
                 body.push(div().flex().child(chip(t).id("usage-credits").relative().child(probe("usage-credits")).mt(px(8.)).child("Usage credits…").on_click(cx.listener(move |w, _, _, cx| { w.close_screen(&s1, cx); w.send("/usage-credits".into(), Some(s1.clone()), vec![], cx); }))).into_any_element());
             } d => body.extend(loading(d)) },
-            "context" => if s.engine.as_deref() == Some("cli") {
-                match s.convo.ctx.zip(s.convo.window) { Some((u, w)) if w > 0 => {
-                    body.push(bar(u as f64 / w as f64, format!("Context · {}", s.convo.model.clone().unwrap_or_default()), format!("{} of {}", fmt_k(u), fmt_k(w))).into_any_element());
-                    if let Some(pp) = &s.convo.ctx_parts { for (k, v) in [("From cache", pp.cache_read), ("Written to cache", pp.cache_write), ("New input", pp.input), ("Last answer", pp.output)] { body.push(row(k.into(), format!("{} tokens", fmt_k(v))).into_any_element()); } }
-                    let s1 = sid.clone(); body.push(chip(t).id("ctx-full").mt(px(10.)).child("Full breakdown (the CLI's /context)").on_click(cx.listener(move |w, _, _, cx| { w.close_screen(&s1, cx); w.send("/context".into(), Some(s1.clone()), vec![], cx); })).into_any_element());
-                } _ => body.push(small("Claude Code reports this after its first answer in this session.".into()).into_any_element()) }
-            } else { match &data { Some(Ok(d)) => {
+            "context" => { match &data { Some(Ok(d)) => {
                 let (tot, max) = (d["totalTokens"].as_f64().unwrap_or(0.), d["maxTokens"].as_f64().unwrap_or(1.));
                 body.push(bar(tot / max.max(1.), format!("Context · {}", d["model"].as_str().unwrap_or("")), format!("{} of {}", fmt_k(tot as u64), fmt_k(max as u64))).into_any_element());
                 let mut cats: Vec<&Value> = d["categories"].as_array().map(|a| a.iter().filter(|c| c["kind"] != "free" && c["tokens"].as_f64().unwrap_or(0.) > 0.).collect()).unwrap_or_default();
@@ -242,9 +225,8 @@ impl Workspace {
                 if alive { let s2 = sid.clone(); cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_secs(2)).await; let _ = w.update(cx, |w, cx| { if w.panes_ui.get(&s2).is_some_and(|u| u.screen.as_deref() == Some("task")) { w.load_screen(&s2, cx); } }); }).detach(); }
             }
             "fast" => {
-                let cli = s.engine.as_deref() == Some("cli");
                 body.push(small("Faster answers from Opus, at a higher price per token. It applies to this session.".into()).into_any_element());
-                let state = match &data { Some(Ok(d)) if !cli => d["fast_mode_state"].as_str().map(String::from), _ => None };
+                let state = match &data { Some(Ok(d)) => d["fast_mode_state"].as_str().map(String::from), _ => None };
                 if let Some(st) = &state { body.push(row("Fast mode".into(), match st.as_str() { "on" => "On".into(), "off" => "Off".into(), x => x.replace('_', " ") }).into_any_element()); }
                 if let Some(Ok(d)) = &data { if let Some(r) = d["fast_mode_disabled_reason"].as_str().filter(|r| *r != "sdk_opt_in_required") { body.push(small(format!("Not available: {}", r.replace('_', " "))).into_any_element()); } }
                 let on = state.as_deref() == Some("on");
@@ -258,7 +240,7 @@ impl Workspace {
             "advisor" => {
                 body.push(small("Claude can ask a stronger model for advice at key moments. The advisor only steps in when it is stronger than the model you chat with.".into()).into_any_element());
                 let cur = match &data { Some(Ok(d)) => Some(d["applied"]["advisor"].as_str().unwrap_or("off").to_lowercase()), _ => None };
-                if s.engine.as_deref() != Some("cli") { body.extend(loading(&data)); }
+                body.extend(loading(&data));
                 let mut opts = div().flex().flex_wrap().gap(px(8.)).mt(px(4.));
                 for (v, label) in [("off", "Off"), ("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet")] {
                     let (s1, id) = (sid.clone(), format!("adv-{v}"));
