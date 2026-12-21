@@ -975,7 +975,8 @@ When a new bug is reported and fixed, add it here in the same change.
     sending anything to Claude. Tests: `a_state_with_cli_engine_sessions_still_opens`,
     `a_cli_only_command_says_to_run_claude_in_a_terminal`, `chips_and_split_buttons_work`.
 232. **A terminal never freezes Tern** (the owner, 0.14.2: `pip install torch` in a Tern terminal and Tern hung): output
-    is read and parsed on each terminal's own thread (local, remote and Run task tabs), the window takes the screen only
+    is read and parsed on each terminal's own thread (local, remote and Run task tabs; typing and pastes go through a
+    thread too, so a program that does not read its input never holds the window), the window takes the screen only
     to draw it (first, before the parser's next piece: macOS' lock is not fair) and redraws once a frame at most; a flood
     makes the program wait when the screen is 4 MB behind (flow control), never the window; the scrollback is a setting
     (default 1,000 lines) and a short terminal scrolled far back reads the right lines. Tests:

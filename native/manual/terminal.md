@@ -7,7 +7,8 @@ The terminal panel (bottom of the middle column) holds the project's terminal ta
 - (0.15.0) **Scrollback:** Settings → General → "Terminal scrollback" (1,000 lines by default, as VS Code; up to 50,000), for
   terminals opened after the change. A program that prints as fast as it can (a big `pip install`, `yes`) never freezes Tern:
   its output is read and parsed on the terminal's own thread, the window redraws once a frame at most, and when the screen
-  is far behind (4 MB) the program waits a moment, as in any terminal. Local, remote and Run task tabs alike.
+  is far behind (4 MB) the program waits a moment, as in any terminal (local and Run task tabs; a remote tab's output
+  is paced by the connection, and its keys and pastes never hold the window either).
 - (0.11.1) **Tabs come back after a restart** (as VS Code's terminals do): the shell tabs of projects on this device open
   again in their folder, with their name; a new shell starts there. What their screen showed is not kept (a token or a
   password on screen would land in Tern's files). Commands and Run tasks are not run again. Projects on another machine keep their terminals running
@@ -45,7 +46,7 @@ The terminal panel (bottom of the middle column) holds the project's terminal ta
 
 ## Task tabs
 
-- Run tasks (topic run), tern_run, language-server installs, Claude Code install / update / sign-in, and "Continue in terminal" from the chat each run in their own tab.
+- Run tasks (topic run), tern_run, language-server installs, and Claude Code install / update / sign-in each run in their own tab.
 - In a project on another machine (a Tern Server), tabs Claude opened there with tern_run while no Tern window showed its session appear when the project is opened (named as Claude named them), with their whole output and how they ended; closing one closes it on the machine (topic remote, "Work with no window").
 - When a task ends the tab prints "[finished]", "[exited with code N]" or "[ended]". If Tern is not the front app, macOS shows a notification "Task finished" / "Task failed" with the title.
 - "Stop" kills the running process (a waiting task is marked stopped).

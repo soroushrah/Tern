@@ -25,7 +25,7 @@ pub enum Chunk { Out(Vec<u8>), End(Option<u32>) }
 /// How output reaches a terminal's parser thread. Bytes not parsed yet are counted: a local terminal's reader waits
 /// while there are many (flow control, as VS Code's terminal: the program waits, never the window).
 #[derive(Clone)]
-pub struct Feed { tx: std::sync::mpsc::Sender<Chunk>, pending: std::sync::Arc<std::sync::atomic::AtomicUsize> }
+pub struct Feed { tx: std::sync::mpsc::Sender<Chunk>, pending: std::sync::Arc<std::sync::atomic::AtomicUsize>, /** its parser thread still runs (a reader never waits on one that ended) */ alive: std::sync::Arc<std::sync::atomic::AtomicBool> }
 /// Tests: what a terminal's thread tells the window waits here until the test's thread draws (`uitests::frame`), as the
 /// remote events do (TEST_PUMP): GPUI's test scheduler takes no wake from another thread while it runs.
 #[cfg(test)] pub static TEST_WAKES: std::sync::Mutex<Vec<crate::ui::terminal::TermEv>> = std::sync::Mutex::new(Vec::new());
@@ -39,7 +39,7 @@ impl Feed {
     pub fn out(&self, b: Vec<u8>) -> bool { self.pending.fetch_add(b.len(), std::sync::atomic::Ordering::Relaxed); self.tx.send(Chunk::Out(b)).is_ok() }
     pub fn end(&self, code: Option<u32>) { let _ = self.tx.send(Chunk::End(code)); }
     /// Wait (the reader's thread) until the parser is less than `limit` bytes behind.
-    pub fn wait_below(&self, limit: usize) { while self.pending.load(std::sync::atomic::Ordering::Relaxed) > limit { std::thread::sleep(std::time::Duration::from_millis(2)); } }
+    pub fn wait_below(&self, limit: usize) { while self.pending.load(std::sync::atomic::Ordering::Relaxed) > limit && self.alive.load(std::sync::atomic::Ordering::Relaxed) { std::thread::sleep(std::time::Duration::from_millis(2)); } }
     pub fn behind(&self) -> usize { self.pending.load(std::sync::atomic::Ordering::Relaxed) }
 }
 pub struct TermSurface { pub parser: Screen, /** the window is waiting for the screen: the parser steps aside before its next piece (macOS' lock is not fair: a flood would starve the window; alacritty's FairMutex does the same) */ pub want: std::sync::Arc<std::sync::atomic::AtomicBool>, /** the parser thread, from the first output */ pub feed: Option<Feed>, /** a redraw was asked and not done yet (one at a time) */ pub dirty: std::sync::Arc<std::sync::atomic::AtomicBool>, pub focus: FocusHandle, pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>, pub size: (u16, u16), pub sel: Option<(TextPos, TextPos)>, pub selecting: bool,
@@ -62,10 +62,14 @@ impl TermSurface {
         use std::sync::atomic::Ordering;
         if let Some(f) = &self.feed { return f.clone() }
         let (tx, rx) = std::sync::mpsc::channel::<Chunk>();
-        let feed = Feed { tx, pending: Default::default() };
+        let feed = Feed { tx, pending: Default::default(), alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)) };
+        struct Ended(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Ended { fn drop(&mut self) { self.0.store(false, std::sync::atomic::Ordering::Relaxed); } }
+        let ended = Ended(feed.alive.clone());
         let (screen, pending, dirty, want, id) = (self.parser.clone(), feed.pending.clone(), self.dirty.clone(), self.want.clone(), id.to_string());
         // (an unnamed thread, as the reader's always was: GPUI's test scheduler treats named threads as its own)
         std::thread::spawn(move || {
+            let _ended = ended;
             while let Ok(first) = rx.recv() {
                 // everything already waiting is parsed together, then the window is woken once
                 let (mut url, mut end) = (None, None);

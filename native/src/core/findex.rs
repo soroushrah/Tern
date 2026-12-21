@@ -118,6 +118,8 @@ struct Syms { by_file: BTreeMap<Box<str>, FileSyms>, count: usize, capped: bool 
 
 pub struct Index {
     root: String,
+    /// (review 0.15.0) the newest direct walk (`walk_rank`): an older one stops at its next file
+    walk_gen: std::sync::atomic::AtomicU64,
     scope: Scope,
     /// relative paths, sorted (a folder's files are one range)
     files: RwLock<BTreeSet<Box<str>>>,
@@ -151,7 +153,7 @@ fn rel_of<'a>(root: &str, p: &'a str) -> Option<&'a str> { p.strip_prefix(root).
 
 impl Index {
     fn new(root: &str, scope: Scope, foreign: bool) -> Arc<Index> {
-        Arc::new(Index { root: root.to_string(), scope, files: Default::default(), files_ready: AtomicBool::new(false), files_capped: AtomicBool::new(false), error: Mutex::new(None), building: AtomicBool::new(false),
+        Arc::new(Index { root: root.to_string(), walk_gen: Default::default(), scope, files: Default::default(), files_ready: AtomicBool::new(false), files_capped: AtomicBool::new(false), error: Mutex::new(None), building: AtomicBool::new(false),
             built: Mutex::new((Instant::now(), None)), syms: Default::default(), sym_state: AtomicU8::new(0), sym_dirty: Mutex::new(vec![]), pending: Mutex::new(vec![]), rescan: AtomicBool::new(false),
             updating: AtomicBool::new(false), used: Mutex::new(Instant::now()), foreign, generation: AtomicU64::new(0), gone: AtomicBool::new(false) })
     }
@@ -402,8 +404,10 @@ pub fn low_priority() {
 fn walk_rank(ix: &Index, n: usize, m: &mut Matcher, pat: &Pattern, last: Option<&Atom>, qn: &str, b: &Boost, buf: &mut Vec<char>) -> Vec<Box<str>> {
     let mut top: Top<Box<str>> = Top::new(n);
     let root = ix.root.clone();
+    // one direct walk per project at a time: a newer query (the next key typed) stops this one
+    let me = ix.walk_gen.fetch_add(1, AcqRel) + 1;
     'all: for w in walkers(std::path::Path::new(&root), &root, ix.scope, |_| true) { for e in w.build().flatten() {
-        if ix.gone.load(Acquire) { break 'all }
+        if ix.gone.load(Acquire) || ix.walk_gen.load(Acquire) != me { break 'all }
         if !e.file_type().is_some_and(|t| t.is_file()) { continue }
         let Some(r) = e.path().to_str().and_then(|p| rel_of(&root, p)) else { continue };
         if let Some(s) = file_score(m, pat, last, qn, r, b, buf) { top.push(s, r.len(), r.into()); }

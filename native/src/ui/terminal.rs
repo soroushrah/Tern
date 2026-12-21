@@ -21,6 +21,18 @@ impl Pty {
     }
     pub fn kill(&mut self) { if let Some(t) = &self.remote { crate::core::remote::pty_kill(t); } if let Some(c) = self.killer.as_mut() { let _ = c.kill(); } }
 }
+/// (review 0.15.0) Typing and pastes go to a local program through a thread of their own: a program that does not read
+/// its input (its terminal's buffer full) never holds the window, as the machine's terminals already do.
+struct Queued(std::sync::mpsc::Sender<Vec<u8>>);
+impl Write for Queued {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.0.send(b.to_vec()).map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the program ended"))?; Ok(b.len()) }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+fn queued(mut w: Box<dyn Write + Send>) -> Box<dyn Write + Send> {
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || { while let Ok(b) = rx.recv() { if w.write_all(&b).and_then(|_| w.flush()).is_err() { break } } });
+    Box::new(Queued(tx))
+}
 /// Typing into a terminal of another Mac.
 struct RemoteIn(String);
 impl Write for RemoteIn {
@@ -74,7 +86,7 @@ impl Workspace {
             let code = child.wait().ok().map(|s| s.exit_code());
             feed.end(code);
         });
-        Ok(Pty { writer, master: Some(pair.master), killer: Some(killer), remote: None })
+        Ok(Pty { writer: queued(writer), master: Some(pair.master), killer: Some(killer), remote: None })
     }
     /// (0.11.1) The shell tabs of projects on this device as they are now (kept with the projects: opened again at the
     /// next start, in their folder, with their name). Commands and tasks are not run again; projects on other machines

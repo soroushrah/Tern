@@ -1829,6 +1829,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         let ended = matches!(ev, SessEv::Exited(_));
         let mut waiting_alone: Option<String> = None;
         let mut cost_now = 0.0f64;
+        let mut rates: Vec<(String, crate::core::usage::Seen)> = vec![];
         if let SessEv::Line(l) = &ev {
             let ours = !l.starts_with("{\"type\":\"tern");
             // the conversation, kept here too (the machine knows each turn's answer, with no window)
@@ -1838,7 +1839,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
                     if let crate::core::claude::Ev::Blocks { touched, .. } = &e { for f in touched { if !s.touched.contains(f) { s.touched.push(f.clone()); } } }
                     if let crate::core::claude::Ev::Result { error, interrupted, .. } = &e { turn_end = Some((*error, *interrupted)); }
                     // (0.15.0) the plan windows of its account: kept here, the machine that runs it (any device asks)
-                    if let crate::core::claude::Ev::Rate { five, week } = &e { crate::core::usage::note(&book, &s.acct, crate::core::usage::Seen { five: five.clone(), week: week.clone(), at: now }); }
+                    if let crate::core::claude::Ev::Rate { five, week } = &e { rates.push((s.acct.clone(), crate::core::usage::Seen { five: five.clone(), week: week.clone(), at: now })); }
                     let c = s.convo.get_or_insert_with(Default::default);
                     let before = c.cost;
                     crate::core::session::reduce(c, e, now);
@@ -1864,6 +1865,8 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         // a question answered here by an Auto rule is not shown to the devices (nobody needs to answer it)
         if !answered_here { fan_out(s, &sid, seq, &ev, None); keep(s, seq, ev); }
         drop(m);
+        // (kept on disk after the sessions' lock is let go)
+        for (acct, seen) in rates { crate::core::usage::note(&book, &acct, seen); }
         // a turn ended: the machine's team goes on (its task's report, checks, the next task), with or without a window
         if cost_now > 0.0 && key == sid { let e = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid); if let Some(e) = e { add_usage(&inner, &e.by_id, &e.account, cost_now); } }
         if let Some((failed, stopped)) = turn_end { if key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::turn_end(&i, &s2, failed, stopped)); } }

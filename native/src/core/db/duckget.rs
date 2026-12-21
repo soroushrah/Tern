@@ -103,6 +103,9 @@ pub const STATEMENT_SELECT: c_int = 1;
 pub struct Api {
     _lib: libloading::Library,
     pub open_ext: unsafe extern "C" fn(*const c_char, *mut H, H, *mut *mut c_char) -> c_int,
+    pub create_config: unsafe extern "C" fn(*mut H) -> c_int,
+    pub set_config: unsafe extern "C" fn(H, *const c_char, *const c_char) -> c_int,
+    pub destroy_config: unsafe extern "C" fn(*mut H),
     pub close: unsafe extern "C" fn(*mut H),
     pub connect: unsafe extern "C" fn(H, *mut H) -> c_int,
     pub disconnect: unsafe extern "C" fn(*mut H),
@@ -146,7 +149,7 @@ fn load(p: &Path) -> Result<Api, String> {
     let lib = unsafe { libloading::Library::new(p) }.map_err(|e| format!("DuckDB's engine in {} could not be loaded ({e}). Remove that folder to download it again.", p.parent().map(|d| d.display().to_string()).unwrap_or_default()))?;
     macro_rules! f { ($name:literal) => { *unsafe { lib.get(concat!($name, "\0").as_bytes()) }.map_err(|e| format!("DuckDB's engine has no {} ({e})", $name))? } }
     Ok(Api {
-        open_ext: f!("duckdb_open_ext"), close: f!("duckdb_close"), connect: f!("duckdb_connect"), disconnect: f!("duckdb_disconnect"),
+        open_ext: f!("duckdb_open_ext"), create_config: f!("duckdb_create_config"), set_config: f!("duckdb_set_config"), destroy_config: f!("duckdb_destroy_config"), close: f!("duckdb_close"), connect: f!("duckdb_connect"), disconnect: f!("duckdb_disconnect"),
         interrupt: f!("duckdb_interrupt"), prepare: f!("duckdb_prepare"),
         prepare_error: f!("duckdb_prepare_error"), statement_type: f!("duckdb_prepared_statement_type"), execute: f!("duckdb_execute_prepared"),
         destroy_prepare: f!("duckdb_destroy_prepare"), column_count: f!("duckdb_column_count"), column_name: f!("duckdb_column_name"),

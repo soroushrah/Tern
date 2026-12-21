@@ -512,7 +512,8 @@ impl Workspace {
                     .on_click(cx.listener(move |w, _, _, cx| { w.files.git_cap_hidden.insert(r2.clone()); cx.notify(); }))).into_any_element())
         }
         if crate::core::remote::is_remote(&root) { return None }
-        let rel = p.git.new_dirs().filter_map(|d| d.strip_prefix(&format!("{root}/"))).find(|r| r.rsplit('/').next().is_some_and(crate::core::gitstat::is_dep_dir) && !p.gitignore_asked.iter().any(|a| a == r))?.to_string();
+        let pre = format!("{root}/");
+        let rel = p.git.new_dirs().filter_map(|d| d.strip_prefix(&pre)).find(|r| r.rsplit('/').next().is_some_and(crate::core::gitstat::is_dep_dir) && !p.gitignore_asked.iter().any(|a| a == r))?.to_string();
         let (r1, r2, root1) = (rel.clone(), rel.clone(), root.clone());
         Some(line().child(div().flex_1().min_w_0().child(format!("Add {rel} to .gitignore?")))
             .child(btn("gi-add", "Add").on_click(cx.listener(move |w, _, _, cx| {

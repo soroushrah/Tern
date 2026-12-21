@@ -47,31 +47,30 @@ pub struct Seen { #[serde(default)] pub five: Option<Window5>, #[serde(default)]
 /// folder (the window's: beside its state file; a machine's: in its own folder). Read from memory only (`seen`, safe
 /// while drawing); `load` reads the file (at start, off drawing), `note` keeps an answer's windows and writes the file.
 static BOOKS: Mutex<Option<HashMap<PathBuf, HashMap<String, Seen>>>> = Mutex::new(None);
-/// Read a book's file into memory (replacing what was there: what the file says is what this machine kept).
+/// Read a book's file into memory; what memory has that is newer stays (a report being noted is never dropped).
 pub fn load(file: &Path) {
-    let m: HashMap<String, Seen> = std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    BOOKS.lock().unwrap().get_or_insert_with(HashMap::new).insert(file.to_path_buf(), m);
+    let disk: HashMap<String, Seen> = std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut g = BOOKS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new).entry(file.to_path_buf()).or_default();
+    for (k, v) in disk { if m.get(&k).is_none_or(|x| x.at < v.at) { m.insert(k, v); } }
 }
 /// The windows an account last reported on this machine (memory only: nothing read while drawing).
 pub fn seen(file: &Path, acct: &str) -> Seen {
     BOOKS.lock().unwrap().as_ref().and_then(|b| b.get(file)).and_then(|m| m.get(acct)).cloned().unwrap_or_default()
 }
 /// Keep what an account reported (a window an answer did not carry stays as it was; an older report never wins), and
-/// write the book. True when it changed.
+/// write the book (whole, under the lock: two reports at once never mix or land in the wrong order). True when it changed.
 pub fn note(file: &Path, acct: &str, new: Seen) -> bool {
     if !BOOKS.lock().unwrap().as_ref().is_some_and(|b| b.contains_key(file)) { load(file); }
-    let json = {
-        let mut g = BOOKS.lock().unwrap();
-        let m = g.get_or_insert_with(HashMap::new).entry(file.to_path_buf()).or_default();
-        let old = m.get(acct).cloned().unwrap_or_default();
-        if new.at < old.at { return false }
-        let merged = Seen { five: new.five.or(old.five.clone()), week: new.week.or(old.week.clone()), at: new.at };
-        if merged == old { return false }
-        m.insert(acct.to_string(), merged);
-        serde_json::to_vec(m).unwrap_or_default()
-    };
-    // whole or not at all (another reader never sees half a file)
-    let tmp = file.with_extension("json.tmp");
+    let mut g = BOOKS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new).entry(file.to_path_buf()).or_default();
+    let old = m.get(acct).cloned().unwrap_or_default();
+    if new.at < old.at { return false }
+    let merged = Seen { five: new.five.or(old.five.clone()), week: new.week.or(old.week.clone()), at: new.at };
+    if merged == old { return false }
+    m.insert(acct.to_string(), merged);
+    let json = serde_json::to_vec(m).unwrap_or_default();
+    let tmp = file.with_extension(format!("json.{}.tmp", std::process::id()));
     if std::fs::write(&tmp, json).is_ok() { let _ = std::fs::rename(&tmp, file); }
     true
 }

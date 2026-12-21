@@ -119,7 +119,17 @@ fn database(api: &'static Api, key: String, path: &str) -> Result<Arc<Database>,
     if let Some(d) = m.get(&key).and_then(Weak::upgrade) { return Ok(d) }
     let p = duckget::c(path)?;
     let (mut db, mut err): (H, *mut std::ffi::c_char) = (std::ptr::null_mut(), std::ptr::null_mut());
-    if unsafe { (api.open_ext)(p.as_ptr(), &mut db, std::ptr::null_mut(), &mut err) } != 0 {
+    // (review 0.15.0) no extension is installed or loaded by itself: a "read" such as read_csv('https://…') would
+    // otherwise download and load httpfs and reach the network; INSTALL / LOAD stay the person's (schema changes)
+    let mut cfg: H = std::ptr::null_mut();
+    if unsafe { (api.create_config)(&mut cfg) } != 0 { return Err("DuckDB's settings could not be made".into()) }
+    for (k, v) in [("autoinstall_known_extensions", "false"), ("autoload_known_extensions", "false")] {
+        let (k, v) = (duckget::c(k)?, duckget::c(v)?);
+        unsafe { (api.set_config)(cfg, k.as_ptr(), v.as_ptr()); }
+    }
+    let opened = unsafe { (api.open_ext)(p.as_ptr(), &mut db, cfg, &mut err) };
+    unsafe { (api.destroy_config)(&mut cfg); }
+    if opened != 0 {
         let e = duckget::text(err); if !err.is_null() { unsafe { (api.free)(err.cast()) } }
         return Err(friendly(&e))
     }
@@ -270,6 +280,8 @@ mod tests {
     fn rt() -> &'static tokio::runtime::Runtime { crate::core::remote::rt() }
     fn engine_here() -> bool {
         if duckget::installed() { return true }
+        // CI: Tern's own download of the pinned engine (its checksum checked), so the driver is tested there too
+        if std::env::var("TERN_DUCKDB_DOWNLOAD").is_ok() { if let Err(e) = duckget::install(&|_| {}) { panic!("DuckDB's engine could not be downloaded: {e}") } return duckget::installed() }
         eprintln!("DuckDB's engine is not here (set TERN_DUCKDB_LIB to a libduckdb to run this test): skipped");
         false
     }
