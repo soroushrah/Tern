@@ -54,7 +54,8 @@ impl Workspace {
         let Some(p) = self.project() else { return };
         let (pid, active) = (p.id.clone(), p.active.clone());
         if let Some(a) = active { let v = self.editx.mru.entry(pid).or_default(); if v.first() != Some(&a) { v.retain(|x| *x != a); v.insert(0, a); v.truncate(100); } }
-        if self.project().is_some_and(|p| p.editor_split.is_some()) { if let Some(p) = self.project_mut() { if ex::normalize(p) { self.persist(); } } }
+        // (0.15.0) a group a dragged tab left empty stays until the drag is over (VS Code keeps it too): the tab may go back
+        if self.wins.drag.is_idle() && self.project().is_some_and(|p| p.editor_split.is_some()) { if let Some(p) = self.project_mut() { if ex::normalize(p) { self.persist(); } } }
         // a panel shown again while they were hidden: Hide All Panels is over (the rest stays as it is)
         if self.editx.zen.is_some() && (self.saved.show_tree || self.show_claude || self.show_term) { self.editx.zen = None; }
         self.bm_sync(cx);
@@ -418,15 +419,12 @@ impl Workspace {
         }
         row.into_any_element()
     }
-    /// A group without the keyboard: its tabs (a press on one takes the keyboard there and shows it) and its file.
+    /// A group without the keyboard: its tabs (a tap on one takes the keyboard there and shows it) and its file.
     #[allow(clippy::too_many_arguments)]
     fn group_view(&mut self, t: &Theme, p: &crate::core::store::Project, i: usize, g: &ex::EditorGroup, shown: &mut Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let active = g.active.clone();
-        let dirty: Vec<String> = g.tabs.iter().filter(|x| self.editors.is_dirty(x, cx)).cloned().collect();
-        let on = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| d.on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, _, window, cx| { w.editx_focus_group(i, window, cx); w.open_file(&path, window, cx); })).into_any_element();
-        let close = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| d.on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.group_close_tab(i, &path, cx); }));
-        let gtabs: Vec<String> = g.tabs.iter().filter(|x| !self.wins.elsewhere("file", x)).cloned().collect();
-        let mut a = island(t).flex_1().child(crate::ui::editor::tabs_bar(t, &p.root, &gtabs, &self.editors.gone, active.as_deref(), &|x| dirty.iter().any(|d| d == x), &p.touched, &on, &close));
+        // (0.15.0) its tabs are a bar like every other: the same drawing and drag as the group with the keyboard
+        let mut a = island(t).flex_1().child(self.file_tabs(t, p, i, cx));
         let body: AnyElement = match active {
             None => div().flex_1().into_any_element(),
             // a file shows in one group at a time (one editor per file): here it says so, a tap shows it here
@@ -450,6 +448,11 @@ impl Workspace {
         a.into_any_element()
     }
 
+    /// (0.15.0) ✕ on a tab of editor group `i` (⌥: Close Others in the group with the keyboard).
+    pub fn group_tab_close(&mut self, i: usize, path: &str, others: bool, cx: &mut Context<Self>) {
+        let mine = self.project().is_none_or(|p| p.editor_split.as_ref().is_none_or(|s| s.focus == i));
+        match (mine, others) { (true, true) => self.close_other_tabs(path, cx), (true, false) => self.close_tab(path, cx), (false, _) => self.group_close_tab(i, path, cx) }
+    }
     /// ✕ on a tab of a group without the keyboard: saved, kept for Reopen Closed Tab, its editor closed when no group
     /// shows it any more.
     /// Goes through the same guard as `close_tab` (a file with an open question about the other machine's version stays).

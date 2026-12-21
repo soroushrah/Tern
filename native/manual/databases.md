@@ -10,7 +10,7 @@ Tern has a built-in database client for MariaDB, MySQL, PostgreSQL, Oracle, SQL 
 - Opening a file (search, a link in Claude's answer) switches the middle back to the editor.
 - Claude can open the view with tern_open (view "database"). No keyboard shortcut by default.
 
-- (0.12.0) In a window of its own (for example beside a Claude session on another monitor): drag the Databases rail button out of the rail, or a database tab out of its tab bar (right-click: "Move Tab to New Window"). Topic app: Tabs and panels in windows of their own. Database tabs can be dragged onto each other to reorder.
+- (0.12.0) In a window of its own (for example beside a Claude session on another monitor): drag the Databases rail button out of the rail, or a database tab out of its tab bar (right-click: "Move Tab to New Window"). Topic app: Tabs and panels in windows of their own. Database tabs can be dragged onto each other to reorder. (0.15.0) Many tabs shrink, then scroll; the "+" (New SQL console) stays at the bar's end; a tab's tooltip or long press shows its whole title (topic app, "Tab bars").
 
 ## Connection list (left panel)
 

@@ -25,7 +25,7 @@ The Web panel shows web pages inside Tern (native macOS WebKit, Safari's engine)
 ## Tabs
 
 - Tabs belong to a project (only the active project's show) and are not kept after quitting. Each shows a spinner while loading, the page title (max 80 characters, "New Tab" for an empty tab) and ×.
-- "+" right after the last tab (tooltip "New Tab (⌘T)") opens a new tab. Tabs are up to 200 px wide and shrink to fit (down to 96 px); with more tabs than fit, the tab strip scrolls sideways.
+- "+" right after the last tab (tooltip "New Tab (⌘T)") opens a new tab; it stays visible however many tabs are open. (0.15.0) Tabs are up to 240 points wide and shrink to fit (down to 80); with more tabs than fit, the tab strip scrolls sideways. A tab's tooltip (or a long press) shows the page's whole title and its address (topic app, "Tab bars").
 - A new tab is empty: the address bar has the keyboard (placeholder "Search or enter website name"), and the page area shows "New Tab", "Type an address or words to search in the bar above (⌘L)." and, when pages are saved, "SAVED PAGES" tiles (name and host; click loads it in this tab). In a remote project a new tab loads through the other Mac.
 - ⌘W (File → "Close Tab") closes the shown page's tab while the Web panel is shown.
 - At most 5 pages stay loaded (each is its own WebKit process); older tabs are unloaded and load again when shown, so their state (forms, scroll, SPA state) is lost.

@@ -509,7 +509,7 @@ impl Workspace {
                     if e.click_count() >= 2 { let name = w.web_bookmarks().into_iter().find(|x| x.0.id == id3).map(|x| x.0.name).unwrap_or_default(); let inp = cx.new(|cx| { let mut s = InputState::new(window, cx); s.set_value(name, window, cx); s }); inp.update(cx, |s, cx| s.focus(window, cx)); w.web.renaming = Some((id3.clone(), inp)); cx.notify(); return }
                     w.web_open(&u1, cx); }))
                 // drag one onto another to put it there
-                .on_drag(crate::ui::chat::TabDrag { kind: "bookmark", id: id4.clone(), title: b.name.clone(), piece: None }, { let tt = *t; move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }) })
+                .on_drag(crate::ui::chat::TabDrag { kind: "bookmark", id: id4.clone(), title: b.name.clone(), piece: None, bar: String::new() }, { let tt = *t; move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }) })
                 .drag_over::<crate::ui::chat::TabDrag>({ let tt = *t; move |st, d: &crate::ui::chat::TabDrag, _, _| if d.kind == "bookmark" { st.border_t_2().border_color(tt.clay) } else { st } })
                 .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, _| { if d.kind == "bookmark" && d.id != id5 { let remote = w.web_mac().is_some() && !w.db.store.bookmarks.iter().any(|b| b.id == d.id); w.web_bm_edit(remote, json!({"op": "bm_move", "id": d.id, "before": id5})); } })));
         }
@@ -544,22 +544,23 @@ impl Workspace {
         let order: Vec<String> = self.web_visible().iter().map(|x| x.id.clone()).collect(); let n = order.len();
         let hint = self.wins.hint_at(gw, "web");
         let tabs_bar = div().h(px(40.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd)
-            .child(div().id("web-tabs").relative().child(self.wins.geo(gw, "bar:web".into())).flex_shrink(1.).min_w_0().flex().items_center().gap(px(4.)).overflow_x_scroll().children(self.web_visible().into_iter().enumerate().map(|(i, x)| { let on = x.id == id; let (a, c) = (x.id.clone(), x.id.clone());
+            // (0.15.0) the one tab bar: "+" stays at its end however many pages are open
+            .child(self.tab_bar(gw, "web", "web-tabs", order.iter().position(|x| *x == id), self.web_visible().into_iter().enumerate().map(|(i, x)| { let on = x.id == id; let (a, c) = (x.id.clone(), x.id.clone());
                 let (drag_id, menu_id, pid) = (x.id.clone(), x.id.clone(), x.project.clone());
-                self.bar_tab(div().id(SharedString::from(format!("webtab-{}", x.id))).relative().child(probe(format!("webtab-{}", x.id))).flex_shrink(1.).min_w(px(96.)).w(px(200.)).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(8.)).text_size(px(12.5))
+                self.bar_tab(div().id(SharedString::from(format!("webtab-{}", x.id))).relative().child(probe(format!("webtab-{}", x.id))).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(8.)).text_size(px(12.5))
                     .when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
-                    .child(if x.loading { spin(11., t.mu).into_any_element() } else { icon("web", 11., t.mu).into_any_element() }).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone()))
+                    .child(div().flex_none().child(if x.loading { spin(11., t.mu).into_any_element() } else { icon("web", 11., t.mu).into_any_element() })).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone()))
                     .child(div().id(SharedString::from(format!("webtabx-{}", x.id))).relative().child(probe(format!("webtabx-{}", x.id))).flex_none().rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 10., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.web_close(&c, cx); })))
                     .on_click(cx.listener(move |w, _, _, cx| { w.web.active = Some(a.clone()); w.web.url_force = true; cx.notify(); }))
                     // (0.12.0) drag onto another tab to put it there; out of the bar, into a window of its own; a right-click: its menu
                     .when(hint == Some(i), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(n) && i + 1 == n, |d| d.border_r_2().border_color(t.clay))
                     .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.wins.tab_menu = Some((crate::core::store::Piece { kind: "web".into(), id: menu_id.clone(), pid: pid.clone() }, e.position)); cx.notify(); }))
-                    .on_drag(crate::ui::chat::TabDrag::tab(crate::core::store::Piece { kind: "web".into(), id: drag_id, pid: x.project.clone() }, x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx)),
-                    gw, "web", crate::ui::wins::main_key("web", &x.id), ("web", &x.id))
-                     })))
-            .child(div().id("web-newtab").relative().child(probe("web-newtab")).flex_none().cursor_pointer().size(px(28.)).flex().items_center().justify_center().rounded(px(7.)).hover(|s| s.bg(t.hover)).child(icon("plus", 14., t.mu))
-                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("New Tab (⌘T)").build(window, cx))
-                .on_click(cx.listener(|w, _, window, cx| w.web_new_tab(window, cx))))
+                    .on_drag(crate::ui::chat::TabDrag::tab(crate::core::store::Piece { kind: "web".into(), id: drag_id, pid: x.project.clone() }, "web", x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx)),
+                    gw, "web", crate::ui::wins::main_key("web", &x.id), ("web", &x.id), Some(SharedString::from(if x.title == x.url || x.url.is_empty() { x.title.clone() } else { format!("{}\n{}", x.title, x.url) })), cx)
+                     }).collect(),
+                vec![div().id("web-newtab").relative().child(probe("web-newtab")).flex_none().cursor_pointer().size(px(28.)).flex().items_center().justify_center().rounded(px(7.)).hover(|s| s.bg(t.hover)).child(icon("plus", 14., t.mu))
+                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("New Tab (⌘T)").build(window, cx))
+                    .on_click(cx.listener(|w, _, window, cx| w.web_new_tab(window, cx))).into_any_element()], false))
             .child(div().flex_1());
         let bar = div().flex_none().flex().flex_wrap().items_center().gap(px(6.)).px(px(8.)).py(px(6.)).border_b_1().border_color(t.bd)
             .child(ib("web-back", "back").on_click(cx.listener(move |w, _, _, _| w.web_run(&i1, "history.back()"))))

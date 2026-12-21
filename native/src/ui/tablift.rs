@@ -20,6 +20,26 @@ use std::time::{Duration, Instant};
 pub const SLIDE: Duration = Duration::from_millis(150);
 pub fn slide_time() -> Duration { if cfg!(test) { Duration::ZERO } else { SLIDE } }
 
+/// (0.15.0) The size of a tab in a row (every bar, `Workspace::bar_tab`): its own width up to `TAB_MAX` (Chrome's
+/// standard tab is 240 wide); a full bar shrinks its tabs down to `TAB_MIN` (VS Code's "shrink" tabs stop at 80), their
+/// titles cut with "…"; then the bar scrolls (`Workspace::tab_bar`).
+pub const TAB_MAX: f32 = 240.;
+pub const TAB_MIN: f32 = 80.;
+/// A press held this long without moving is a long press (a finger's hover: the tab's tooltip shows); the tooltip
+/// stays this long after it ends (Android's tooltips do the same).
+pub const HOLD: Duration = Duration::from_millis(500);
+pub const HOLD_AFTER: Duration = Duration::from_millis(1500);
+/// A tab pressed and held: where (window, tab key), its full title, the pointer then, when; its tooltip once shown.
+#[derive(Clone)]
+pub struct Held { pub win: u64, pub key: String, pub tip: gpui_kit::SharedString, pub at: crate::ui::desk::DPt, pub t0: Instant, pub view: Option<gpui_kit::AnyView> }
+/// A tab's tooltip: its full title (gpui-component's tooltip, as every tooltip in Tern). The probe ("tabtip:<title>")
+/// lets tests see which one shows.
+pub fn tip_tooltip(tip: &gpui_kit::SharedString) -> gpui_component::tooltip::Tooltip {
+    let tip = tip.clone();
+    gpui_component::tooltip::Tooltip::element(move |_, _| { use gpui_kit::{ParentElement, Styled}; gpui_kit::div().relative().max_w(px(480.)).child(crate::ui::kit::probe(format!("tabtip:{tip}"))).child(tip.clone()) })
+}
+pub fn tip_view(tip: &gpui_kit::SharedString, window: &mut Window, cx: &mut App) -> gpui_kit::AnyView { tip_tooltip(tip).build(window, cx) }
+
 /// The direction a bar's tabs are laid out (rules as data: the rail is a column, every other bar a row).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis { Row, Column }

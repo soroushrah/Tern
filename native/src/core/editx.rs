@@ -91,6 +91,74 @@ pub fn normalize(p: &mut Project) -> bool {
     if p.tabs.is_empty() { let j = if sp.focus + 1 < sp.groups.len() { sp.focus + 1 } else { sp.focus - 1 }; let f = sp.focus; focus_group(p, j); let sp = p.editor_split.as_mut().unwrap(); sp.groups.remove(f); if sp.focus > f { sp.focus -= 1; } normalize(p); return true }
     changed
 }
+// (0.15.0) Every group is a tab bar like any other (`ui::wins`: one drag for every bar). Groups are known by their
+// place (0, 1, 2: left to right, or top to bottom); which one has the keyboard only says where its tabs are kept.
+
+/// How many groups the editor has (1 when it is not split).
+pub fn group_count(p: &Project) -> usize { p.editor_split.as_ref().map(|s| s.groups.len()).unwrap_or(1).max(1) }
+/// Group `i`'s tabs and the one it shows, wherever they are kept.
+pub fn group(p: &Project, i: usize) -> EditorGroup {
+    match p.editor_split.as_ref().filter(|s| i != s.focus) {
+        Some(s) => s.groups.get(i).cloned().unwrap_or_default(),
+        None if i < group_count(p) => EditorGroup { tabs: p.tabs.iter().map(|t| t.path.clone()).collect(), active: p.active.clone() },
+        None => EditorGroup::default(),
+    }
+}
+/// Every open file of the project, each once (the groups in order).
+pub fn open_files(p: &Project) -> Vec<String> {
+    let mut v: Vec<String> = vec![];
+    for i in 0..group_count(p) { for t in group(p, i).tabs { if !v.contains(&t) { v.push(t); } } }
+    v
+}
+/// Write the groups back: the one with the keyboard (`focus`) into the project's own tabs, the others into their slots.
+fn set_groups(p: &mut Project, gs: Vec<EditorGroup>, focus: usize) {
+    let focus = focus.min(gs.len().saturating_sub(1));
+    let old = std::mem::take(&mut p.tabs);
+    let mine = gs.get(focus).cloned().unwrap_or_default();
+    p.tabs = mine.tabs.iter().map(|x| old.iter().find(|t| &t.path == x).cloned().unwrap_or_else(|| tab(x))).collect();
+    p.active = mine.active;
+    if let Some(sp) = p.editor_split.as_mut() {
+        sp.groups = gs; sp.focus = focus;
+        sp.groups[focus] = EditorGroup::default();
+    }
+}
+/// (0.15.0) A tab dragged into group `to`, before the tab `before` (None: at the end), as VS Code and JetBrains do: it
+/// leaves group `from` (None: it comes back from a window of its own, so it leaves whichever group still lists it), it
+/// is shown in `to` and `to` takes the keyboard. A group it leaves empty stays until the drag is over (`normalize`
+/// then closes it, as Close Group would).
+pub fn put_tab(p: &mut Project, path: &str, from: Option<usize>, to: usize, before: Option<&str>) {
+    let n = group_count(p);
+    let to = to.min(n - 1);
+    let mut gs: Vec<EditorGroup> = (0..n).map(|i| group(p, i)).collect();
+    for (i, g) in gs.iter_mut().enumerate() {
+        if !(from.is_none_or(|f| f == i) || i == to) { continue }
+        let at = g.tabs.iter().position(|t| t == path);
+        g.tabs.retain(|t| t != path);
+        if i != to && g.active.as_deref() == Some(path) { g.active = at.and_then(|k| g.tabs.get(k.min(g.tabs.len().saturating_sub(1)))).cloned(); }
+    }
+    let g = &mut gs[to];
+    let at = before.and_then(|b| g.tabs.iter().position(|t| t == b)).unwrap_or(g.tabs.len());
+    g.tabs.insert(at, path.to_string()); g.active = Some(path.to_string());
+    set_groups(p, gs, to);
+}
+/// (0.15.0) Show an open file: in group `prefer` when it lists it, else the group with the keyboard, else the first
+/// group that lists it (that group takes the keyboard); a file no group lists is added to the one with the keyboard.
+pub fn show_tab(p: &mut Project, path: &str, prefer: usize) {
+    let f = p.editor_split.as_ref().map(|s| s.focus).unwrap_or(0);
+    let lists = |p: &Project, i: usize| group(p, i).tabs.iter().any(|t| t == path);
+    let j = [prefer, f].into_iter().chain(0..group_count(p)).find(|i| *i < group_count(p) && lists(p, *i));
+    match j { Some(j) => { focus_group(p, j); } None => p.tabs.push(tab(path)) }
+    p.active = Some(path.to_string());
+}
+/// (0.15.0) A file leaves for a window of its own: each group that shows it shows another of its tabs (`held`: tabs
+/// that are in a window of their own too).
+pub fn forget_shown(p: &mut Project, path: &str, held: impl Fn(&str) -> bool) {
+    let n = group_count(p); let f = p.editor_split.as_ref().map(|s| s.focus).unwrap_or(0);
+    let mut gs: Vec<EditorGroup> = (0..n).map(|i| group(p, i)).collect();
+    for g in gs.iter_mut() { if g.active.as_deref() == Some(path) { g.active = g.tabs.iter().find(|t| *t != path && !held(t)).cloned(); } }
+    set_groups(p, gs, f);
+}
+
 /// A file is a tab of a group without the keyboard (closing it in this one keeps its editor).
 pub fn held_elsewhere(p: &Project, path: &str) -> bool { p.editor_split.as_ref().is_some_and(|s| s.groups.iter().enumerate().any(|(i, g)| i != s.focus && g.tabs.iter().any(|t| t == path))) }
 /// Close a tab of a group without the keyboard.
@@ -392,6 +460,32 @@ mod tests {
         let mut p = proj(&["/a", "/b"], "/b"); split_open(&mut p, false, &[]).unwrap(); p.tabs.clear(); p.active = None;
         assert!(normalize(&mut p)); assert!(p.editor_split.is_none()); assert_eq!(tabs_of(&p), vec!["/a"]);
         assert!(move_to_other(&mut proj(&["/a"], "/a"), &[]).is_err(), "one tab, not split: nothing to move");
+    }
+    /// (0.15.0) Every group is a bar of its own, known by its place: a dragged tab is put in any group, before any of its
+    /// tabs, from any group or from a window of its own; the group it goes to shows it and takes the keyboard; a group it
+    /// empties stays until `normalize` (the drag's end).
+    #[test]
+    fn a_tab_is_put_in_any_group() {
+        let mut p = proj(&["/a", "/b", "/c"], "/c");
+        split_open(&mut p, false, &[]).unwrap(); // [/a /b] | [/c] (keyboard)
+        assert_eq!((group_count(&p), group(&p, 0).tabs, group(&p, 1).tabs), (2, vec!["/a".to_string(), "/b".into()], vec!["/c".to_string()]));
+        put_tab(&mut p, "/b", Some(0), 0, Some("/a")); // sorted in the group without the keyboard
+        assert_eq!(group(&p, 0).tabs, vec!["/b", "/a"]); assert_eq!(p.editor_split.as_ref().unwrap().focus, 0); assert_eq!(p.active.as_deref(), Some("/b"));
+        put_tab(&mut p, "/a", Some(0), 1, Some("/c")); // to the other group, before /c
+        assert_eq!((group(&p, 0).tabs, group(&p, 1).tabs), (vec!["/b".to_string()], vec!["/a".to_string(), "/c".into()]));
+        assert_eq!((p.editor_split.as_ref().unwrap().focus, p.active.as_deref()), (1, Some("/a")));
+        put_tab(&mut p, "/b", Some(0), 1, None); // the first group's last tab: it stays, empty, until the drag ends
+        assert_eq!(group_count(&p), 2); assert!(group(&p, 0).tabs.is_empty());
+        put_tab(&mut p, "/b", Some(1), 0, None); // and back
+        assert_eq!(group(&p, 0).tabs, vec!["/b"]);
+        put_tab(&mut p, "/c", None, 0, Some("/b")); // from a window of its own: out of every group that lists it
+        assert_eq!((group(&p, 0).tabs, group(&p, 1).tabs), (vec!["/c".to_string(), "/b".into()], vec!["/a".to_string()]));
+        assert_eq!(open_files(&p), vec!["/c", "/b", "/a"]);
+        put_tab(&mut p, "/a", Some(1), 0, None); assert!(normalize(&mut p)); assert!(p.editor_split.is_none(), "an emptied group closes");
+        assert_eq!(tabs_of(&p), vec!["/c", "/b", "/a"]);
+        // shown in a group that lists it: that group takes the keyboard
+        let mut p = proj(&["/a", "/b"], "/b"); split_open(&mut p, false, &[]).unwrap();
+        show_tab(&mut p, "/a", 0); assert_eq!((p.editor_split.as_ref().unwrap().focus, p.active.as_deref()), (0, Some("/a")));
     }
     #[test]
     fn the_split_and_bookmarks_are_saved_with_the_project() {

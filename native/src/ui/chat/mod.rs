@@ -45,11 +45,11 @@ fn status_color(t: &Theme, s: Status) -> Hsla { match s { Status::Working => t.c
 /// A pane being dragged by its grip (drop it on another pane to swap them).
 #[derive(Clone)]
 pub struct PaneDrag { pub from: usize, pub title: String }
-/// Something dragged inside Tern: a tab (`piece`: what it is, so a drag can take it to any window; 0.14.1), a row of
-/// the file tree ("tree"), a bookmark ("bookmark").
+/// Something dragged inside Tern: a tab (`piece`: what it is, so a drag can take it to any window; 0.14.1; `bar`: the
+/// bar it is taken from, 0.15.0: an editor group's own), a row of the file tree ("tree"), a bookmark ("bookmark").
 #[derive(Clone)]
-pub struct TabDrag { pub kind: &'static str, pub id: String, pub title: String, pub piece: Option<crate::core::store::Piece> }
-impl TabDrag { pub fn tab(piece: crate::core::store::Piece, title: String) -> TabDrag { TabDrag { kind: "tab", id: format!("{}:{}", piece.kind, piece.id), title, piece: Some(piece) } } }
+pub struct TabDrag { pub kind: &'static str, pub id: String, pub title: String, pub piece: Option<crate::core::store::Piece>, pub bar: String }
+impl TabDrag { pub fn tab(piece: crate::core::store::Piece, bar: &str, title: String) -> TabDrag { TabDrag { kind: "tab", id: format!("{}:{}", piece.kind, piece.id), title, piece: Some(piece), bar: bar.to_string() } } }
 pub struct DragGhost { pub title: String, pub t: Theme }
 impl gpui_kit::Render for DragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -608,7 +608,7 @@ impl Workspace {
             let renaming = self.chat.sess_rename.as_ref().filter(|(s, _)| *s == x.id).map(|(_, i)| i.clone());
             let busy = is_busy(x);
             let tab = div().id(SharedString::from(format!("stab-{}", x.id))).group(SharedString::from(format!("stab-{}", x.id))).relative().child(probe(format!("stab-{}", x.id)))
-                .when(hint == Some(si), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(shown_n) && si + 1 == shown_n, |d| d.border_r_2().border_color(t.clay)).h(px(30.)).max_w(px(150.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).flex_none()
+                .when(hint == Some(si), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(shown_n) && si + 1 == shown_n, |d| d.border_r_2().border_color(t.clay)).h(px(30.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.))
                 .text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
                 .when(shown && !on, |d| d.border_b_2().border_color(t.clay.opacity(0.55))).when_some(x.color.clone(), |d, c| d.border_b_2().border_color(hex(&c)))
                 .child(if busy { pulse(status_color(t, x.convo.status)).into_any_element() } else { sdot(status_color(t, x.convo.status)).into_any_element() })
@@ -625,17 +625,20 @@ impl Workspace {
                 .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = Some((menu.clone(), e.position)); cx.notify(); }))
                 // drag a tab onto another to put it there (left of it when moving left, right of it when moving right)
                 // (0.12.0) out of the bar, into a window of its own
-                .on_drag(TabDrag::tab(crate::core::store::Piece { kind: "session".into(), id: drag_id, pid: p.id.clone() }, x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx));
-            self.bar_tab(tab, gw, "session", crate::ui::wins::main_key("session", &x.id), ("session", &x.id))
+                .on_drag(TabDrag::tab(crate::core::store::Piece { kind: "session".into(), id: drag_id, pid: p.id.clone() }, "session", x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx));
+            let tip = renaming.is_none().then(|| SharedString::from(x.title.clone()));
+            self.bar_tab(tab, gw, "session", crate::ui::wins::main_key("session", &x.id), ("session", &x.id), tip, cx)
         }).collect::<Vec<_>>();
+        let shown_at = p.sessions.iter().filter(|x| !self.wins.elsewhere("session", &x.id)).position(|x| Some(&x.id) == p.active_session.as_ref());
         let splits = ["1", "2c", "2r", "3", "4"].map(|s| { let on = p.split == s; div().id(SharedString::from(format!("sp-{s}"))).relative().child(probe(format!("sp-{s}"))).w(px(28.)).h(px(24.)).rounded(px(7.)).flex().items_center().justify_center()
             .when(on, |d| d.bg(t.clay)).when(!on, |d| d.hover(|x| x.bg(t.hover))).child(gpui_kit::svg().path(SharedString::from(format!("tern/sp{s}.svg"))).w(px(18.)).h(px(14.)).text_color(if on { t.on_clay } else { t.mu }))
             .on_click(cx.listener(move |w, _, _, cx| w.set_split(s, cx))) });
         let can_max = self.saved.layout.claude_dock == "side" && !p.tabs.is_empty(); let max = self.saved.layout.claude_max; let side = self.saved.layout.claude_dock == "side";
         let head = div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd)
-            .child(div().id("stabs").relative().child(self.wins.geo(gw, "bar:session".into())).flex().items_center().gap(px(4.)).min_w_0().overflow_x_scroll().children(tabs)
-                .child(iconbtn(t).id("new-session").relative().child(probe("new-session")).hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.new_session_ui(cx); })))
-                .child(iconbtn(t).id("new-wt").hover(|s| s.bg(t.hover)).text_color(t.green).child("⎇").on_click(cx.listener(|w, _, _, cx| w.new_worktree_session(cx)))))
+            // (0.15.0) the one tab bar: "+" and "⎇" stay at its end however many sessions are open
+            .child(self.tab_bar(gw, "session", "stabs", shown_at, tabs, vec![
+                iconbtn(t).id("new-session").relative().child(probe("new-session")).hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("New session").build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.new_session_ui(cx); })).into_any_element(),
+                iconbtn(t).id("new-wt").relative().child(probe("new-wt")).hover(|s| s.bg(t.hover)).text_color(t.green).child("⎇").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("New worktree session (⌘⌥W)").build(window, cx)).on_click(cx.listener(|w, _, _, cx| w.new_worktree_session(cx))).into_any_element()], false))
             .child(div().flex_1())
             // (0.9.9) the Claude account this project's sessions use (always shown: a wrong account is a hidden one); a tap chooses
             .child({ if let Some((mid, _)) = crate::core::remote::split(&p.root) { let m = mid.to_string(); self.acct_ask_machine(&m, cx); } else if self.remote.mac_signin.is_none() { self.acct_mac_signin(cx); } let words = self.acct_of(&p); let short: String = words.split(" (").next().unwrap_or(&words).chars().take(28).collect(); let pid = p.id.clone(); let tip: SharedString = format!("Claude account: {words}. Tap to choose this project's.").into();

@@ -148,19 +148,20 @@ impl Editors {
     pub fn save_all(&mut self, cx: &App) { let paths: Vec<String> = self.docs.keys().cloned().collect(); for p in paths { if self.is_dirty(&p, cx) { let _ = self.save(&p, cx); } } }
 }
 
-pub fn tabs_bar(t: &Theme, root: &str, tabs: &[String], gone: &std::collections::HashSet<String>, active: Option<&str>, dirty: &dyn Fn(&str) -> bool, claude: &[String], on: &dyn Fn(gpui_kit::Stateful<gpui_kit::Div>, String) -> AnyElement, close: &dyn Fn(gpui_kit::Stateful<gpui_kit::Div>, String) -> gpui_kit::Stateful<gpui_kit::Div>) -> AnyElement {
-    let _ = root;
-    div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd).overflow_hidden()
-        .children(tabs.iter().map(|p| {
-            let is = Some(p.as_str()) == active; let name = p.rsplit('/').next().unwrap_or(p).to_string();
-            let tab = div().id(SharedString::from(format!("tab:{p}"))).relative().child(probe(format!("tab:{p}"))).h(px(32.)).flex().items_center().gap(px(8.)).pl(px(10.)).pr(px(8.)).rounded(px(9.)).text_color(t.mu).whitespace_nowrap()
-                .when(is, |d| d.bg(t.island2).text_color(t.tx).font_weight(FontWeight::MEDIUM))
-                .child(file_badge(p, 22.)).child(div().when(gone.contains(p), |d| d.line_through().text_color(t.red)).child(name))
-                .when(claude.contains(p), |d| d.child(div().size(px(6.)).rounded(px(3.)).bg(t.clay)))
-                .when(!claude.contains(p) && dirty(p), |d| d.child(div().size(px(6.)).rounded(px(3.)).bg(t.amber)))
-                .child(close(div().id(SharedString::from(format!("x:{p}"))).flex().rounded(px(5.)).hover(|s| s.bg(t.bd2)).child(icon("x", 14., t.fa)), p.clone()));
-            on(tab, p.clone())
-        })).into_any_element()
+/// The file tabs of a bar (an editor group's; drawn in `Workspace::tab_bar` by `file_tabs`); `tag`: each tab's name
+/// ("tab" → "tab:<path>", `wins::tab_probe`).
+#[allow(clippy::too_many_arguments)]
+pub fn file_tab_items(t: &Theme, tag: &str, tabs: &[String], gone: &std::collections::HashSet<String>, active: Option<&str>, dirty: &dyn Fn(&str) -> bool, claude: &[String], on: &dyn Fn(gpui_kit::Stateful<gpui_kit::Div>, String) -> AnyElement, close: &dyn Fn(gpui_kit::Stateful<gpui_kit::Div>, String) -> gpui_kit::Stateful<gpui_kit::Div>) -> Vec<AnyElement> {
+    tabs.iter().map(|p| {
+        let is = Some(p.as_str()) == active; let name = p.rsplit('/').next().unwrap_or(p).to_string();
+        let tab = div().id(SharedString::from(format!("{tag}:{p}"))).relative().child(probe(format!("{tag}:{p}"))).h(px(32.)).flex().items_center().gap(px(8.)).pl(px(10.)).pr(px(8.)).rounded(px(9.)).text_color(t.mu).whitespace_nowrap()
+            .when(is, |d| d.bg(t.island2).text_color(t.tx).font_weight(FontWeight::MEDIUM))
+            .child(div().flex_none().child(file_badge(p, 22.))).child(div().min_w_0().overflow_hidden().text_ellipsis().when(gone.contains(p), |d| d.line_through().text_color(t.red)).child(name))
+            .when(claude.contains(p), |d| d.child(div().flex_none().size(px(6.)).rounded(px(3.)).bg(t.clay)))
+            .when(!claude.contains(p) && dirty(p), |d| d.child(div().flex_none().size(px(6.)).rounded(px(3.)).bg(t.amber)))
+            .child(close(div().id(SharedString::from(format!("x:{p}"))).flex_none().flex().rounded(px(5.)).hover(|s| s.bg(t.bd2)).child(icon("x", 14., t.fa)), p.clone()));
+        on(tab, p.clone())
+    }).collect()
 }
 
 pub fn crumbs(t: &Theme, root: &str, active: &str) -> AnyElement {
