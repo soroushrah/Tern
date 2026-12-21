@@ -401,6 +401,8 @@ impl Workspace {
         if crate::core::remote::is_remote(&p.root) { crate::core::remote::git_async(&p.root); return }
         // (0.15.0) read in the background (it ran here, on the window's thread, at each switch)
         self.tree.git_due.insert(p.root.clone());
+        // (0.15.0) Search Everywhere's file list is read now, at low priority (it was read at the first search)
+        crate::core::findex::warm(&p.root);
     }
     /// (0.15.0) git's status of the projects asked for, read in the background (one read at a time per project; asked
     /// again meanwhile, read once more after). Called by the frame: `refresh_git` has no context to start it.

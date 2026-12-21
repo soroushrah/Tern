@@ -984,3 +984,12 @@ L2. **A storm of file changes reads git a bounded number of times** (0.15.0): wr
 L3. **Review never runs a program per new file** (0.15.0): `git diff --no-index` ran once per untracked file (25,000
     with a .venv), on the window's thread. The new files' diffs are made in Tern, bounded like Commit. Test:
     `a_new_files_patch_is_what_git_writes`.
+L4. **Search finds every file at once, with nothing heavy kept** (0.15.0): the file list is read in the background at low
+    priority when a project is shown (not at the first search; hidden projects are not read); while it is first read a
+    search reads the folder directly ("Indexing…" still finds a file in folders never opened); past 200,000 files /
+    16 MB of names (was 1,000,000 / 96 MB, about half of Tern's 200 MB) the list is not kept whole and each search reads
+    the folder (complete). Dependency folders stay out by name, without .gitignore (#91, #123 still hold). Tests:
+    `search_finds_files_while_the_list_is_read_and_past_its_limit`, `the_file_lists_entries_are_small_and_its_limits_keep_it_bounded`.
+L5. **Drawing never copies a growing list** (0.15.0): the window copied the whole shown project (every session's
+    messages, team, inbox) at every frame, the tree copied git's map and Claude's touched files, Review sorted and joined
+    every change. Now the rows take what they draw; Claude's touched files keep the last 1,000.

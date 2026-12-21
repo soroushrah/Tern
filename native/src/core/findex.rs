@@ -86,10 +86,12 @@ pub fn walkers(dir: &std::path::Path, root: &str, sc: Scope, keep: impl Fn(&igno
     if sc.gitignore && sc.libs { vec![one(true, false, true), one(false, true, false)] } else { vec![one(sc.gitignore, false, false)] }
 }
 /// The most files and symbols kept per project (memory stays bounded; the window says when a limit was reached).
-pub const MAX_FILES: usize = 1_000_000;
+/// (0.15.0) 200,000 files (was 1,000,000: about 90 MB, half of Tern's whole budget): past it the list is not kept and
+/// each search reads the folder instead (`walk_rank`), so search stays complete with nothing kept.
+pub const MAX_FILES: usize = 200_000;
 /// (0.9.1 review) The most bytes of file names kept per project (gitignored files are listed now: a folder of
-/// generated data must not take the memory of the machine the project is on).
-pub const MAX_NAME_BYTES: usize = 96 << 20;
+/// generated data must not take the memory of the machine the project is on). (0.15.0) 16 MB (was 96).
+pub const MAX_NAME_BYTES: usize = 16 << 20;
 pub const MAX_SYMS: usize = 4_000_000;
 /// Files larger than this are not read for symbols (generated code, bundles).
 const SYM_FILE_MAX: u64 = 512 * 1024;
@@ -157,12 +159,17 @@ impl Index {
     /// Forgotten: a list being read stops, and whoever waits for it stops waiting.
     fn end(&self) { self.gone.store(true, Release); self.generation.fetch_add(1, AcqRel); }
     pub fn file_count(&self) -> usize { self.files.read().unwrap().len() }
+    /// (0.15.0) About what the file list takes in memory: each path's bytes (as the allocator rounds them), its box, and
+    /// the sorted tree's share (B-tree nodes hold 11 keys, about 2/3 full).
+    pub fn mem_bytes(&self) -> usize { let f = self.files.read().unwrap(); f.iter().map(|p| p.len().div_ceil(16) * 16 + 16 + 8).sum() }
 
     /// Read the file list (again) in the background; the old list answers meanwhile.
     fn build(self: &Arc<Self>) {
         if self.foreign || self.building.swap(true, AcqRel) { return }
         let ix = self.clone();
         std::thread::Builder::new().name("tern-findex".into()).spawn(move || {
+            // (0.15.0) in the background at low priority (the walker threads it starts take the same)
+            low_priority();
             let generation = ix.generation.fetch_add(1, AcqRel) + 1;
             let wid = super::fswatch::watch_id(&ix.root);
             let t0 = Instant::now();
@@ -376,6 +383,33 @@ pub fn get(root: &str, scope: impl Into<Scope>) -> Arc<Index> {
     if (now.is_none() && at.elapsed() > Duration::from_secs(20)) || (now.is_some() && now != wid) { ix.build(); }
     ix
 }
+/// (0.15.0) A project is shown: its file list is read now, in the background at low priority, so Search Everywhere
+/// answers at once (a project no one searches is still forgotten after a while; hidden projects are not read).
+pub fn warm(root: &str) {
+    let r = root.to_string();
+    let _ = std::thread::Builder::new().name("tern-findex-warm".into()).spawn(move || { let _ = get(&r, Scope::of(false)); });
+}
+/// The calling thread works at low priority (background QoS on macOS, nice 10 on Linux): it never slows the user's own
+/// work or the window.
+pub fn low_priority() {
+    #[cfg(target_os = "macos")]
+    unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0); }
+    #[cfg(target_os = "linux")]
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10); } // (who 0 on Linux: the calling thread only)
+}
+/// (0.15.0) The best `n` files for a query read straight from the folder, nothing kept: while the list is first read
+/// ("Indexing…" still finds files) and for a project past the list's limit (search stays complete).
+fn walk_rank(ix: &Index, n: usize, m: &mut Matcher, pat: &Pattern, last: Option<&Atom>, qn: &str, b: &Boost, buf: &mut Vec<char>) -> Vec<Box<str>> {
+    let mut top: Top<Box<str>> = Top::new(n);
+    let root = ix.root.clone();
+    'all: for w in walkers(std::path::Path::new(&root), &root, ix.scope, |_| true) { for e in w.build().flatten() {
+        if ix.gone.load(Acquire) { break 'all }
+        if !e.file_type().is_some_and(|t| t.is_file()) { continue }
+        let Some(r) = e.path().to_str().and_then(|p| rel_of(&root, p)) else { continue };
+        if let Some(s) = file_score(m, pat, last, qn, r, b, buf) { top.push(s, r.len(), r.into()); }
+    } }
+    top.into_sorted()
+}
 /// The project closed: its lists are freed.
 pub fn forget(root: &str) {
     let root = root.trim_end_matches('/');
@@ -532,7 +566,12 @@ pub fn rank_in(ix: &Arc<Index>, ask: &Ask) -> Value {
     let recent: Vec<Value> = if nr > 0 { PATHS.with(|m| { let m = &mut *m.borrow_mut(); let mut top = Top::new(nr);
         for (i, r) in ask.recent.iter().enumerate() { if let Some(s) = file_score(m, &pat, last, &qn, r, &Boost { open: vec![], recent: vec![], dir: None }, &mut buf) { top.push(s * 4 - i as i64, 0, r.clone()); } }
         top.into_sorted().into_iter().map(|p| { let hl = hl_of(m, &pat, &p, &mut buf); json!({"path": p, "hl": hl}) }).collect() }) } else { vec![] };
-    let files: Vec<Value> = if nf > 0 && ix.ready() { PATHS.with(|m| {
+    // (0.15.0) not read yet, or past the list's limit: read from the folder for this query (complete, nothing kept)
+    let direct = nf > 0 && !ix.foreign && !fq.is_empty() && (!ix.ready() || ix.files_capped.load(Acquire)) && ix.error.lock().unwrap().is_none();
+    let files: Vec<Value> = if direct { PATHS.with(|m| {
+        let m = &mut *m.borrow_mut();
+        walk_rank(ix, nf, m, &pat, last, &qn, &b, &mut buf).into_iter().map(|p| { let hl = hl_of(m, &pat, &p, &mut buf); json!({"path": &*p, "hl": hl}) }).collect() }) }
+    else if nf > 0 && ix.ready() { PATHS.with(|m| {
         let m = &mut *m.borrow_mut(); let mut top: Top<Box<str>> = Top::new(nf);
         let f = ix.files.read().unwrap();
         if fq.is_empty() {
@@ -580,7 +619,7 @@ pub fn rank_in(ix: &Arc<Index>, ask: &Ask) -> Value {
     let syms_state = match st { 2 => "ready", 1 => "indexing", _ => "none" };
     let sc = ix.syms.read().map(|s| (s.count, s.capped)).unwrap_or_default();
     json!({"state": state, "error": err, "syms_state": syms_state, "files": files, "classes": classes, "syms": syms, "recent": recent,
-        "count": ix.file_count(), "capped": ix.files_capped.load(Acquire), "syms_count": sc.0, "syms_capped": sc.1, "line": line, "col": col})
+        "count": ix.file_count(), "capped": ix.files_capped.load(Acquire), "direct": direct, "syms_count": sc.0, "syms_capped": sc.1, "line": line, "col": col})
 }
 
 /// Every place `name` is defined in a project (its symbols, the same as Go to Symbol's, kept up to date by the watcher;
@@ -681,6 +720,49 @@ mod tests {
     fn wait_ready(root: &str, sc: Scope) -> Arc<Index> { let ix = get(root, sc); for _ in 0..500 { if ix.ready() { break } std::thread::sleep(Duration::from_millis(10)); } ix }
     fn paths(v: &Value, k: &str) -> Vec<String> { v[k].as_array().unwrap().iter().map(|x| x["path"].as_str().unwrap().to_string()).collect() }
     fn ask(q: &str, tab: &str) -> Ask { Ask { q: q.into(), tab: tab.into(), n: 50, ..Default::default() } }
+
+    /// (0.15.0) Lazy is for what is drawn, never for what is found: while the list is first read ("Indexing…") and for
+    /// a project past the list's limit, a search reads the folder directly and still finds a file deep in folders no
+    /// one opened; dependency folders stay out without Include libraries, by name, with no .gitignore at all.
+    #[test]
+    fn search_finds_files_while_the_list_is_read_and_past_its_limit() {
+        let root = tree("direct", &[("a/b/c/d/deep_needle.rs", ""), ("src/main.rs", ""), (".venv/lib/needle_in_venv.py", ""), ("node_modules/x/needle.js", "")]);
+        assert!(!std::path::Path::new(&root).join(".gitignore").exists());
+        // not read yet: the answer says indexing and has the file
+        let ix = Index::new(&root, Scope::default(), false);
+        let v = rank_in(&ix, &ask("needle", "files"));
+        assert_eq!(v["state"], "indexing");
+        assert_eq!(paths(&v, "files"), vec!["a/b/c/d/deep_needle.rs".to_string()], "{v}");
+        // past the limit (its list not kept whole): still complete
+        let ix = Index::new(&root, Scope::default(), false);
+        ix.files_ready.store(true, Release); ix.files_capped.store(true, Release);
+        assert_eq!(paths(&rank_in(&ix, &ask("deep", "files")), "files"), vec!["a/b/c/d/deep_needle.rs".to_string()]);
+        // with Include libraries, the dependency folders too
+        let ix = Index::new(&root, Scope { libs: true, gitignore: false }, false);
+        let mut got = paths(&rank_in(&ix, &ask("needle", "files")), "files"); got.sort();
+        assert_eq!(got, vec!["a/b/c/d/deep_needle.rs", ".venv/lib/needle_in_venv.py", "node_modules/x/needle.js"].iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (0.15.0) What the file list costs: a path's bytes, its box and the tree's share, about 100 bytes a file for
+    /// usual paths; at the limit it stays far under Tern's 200 MB.
+    #[test]
+    fn the_file_lists_entries_are_small_and_its_limits_keep_it_bounded() {
+        assert_eq!(std::mem::size_of::<Box<str>>(), 16, "a path is a pointer and a length, no capacity");
+        let n = 20_000;
+        let files: Vec<(String, String)> = (0..n).map(|i| (format!("src/module_{}/sub/file_{i}.rs", i / 100), String::new())).collect();
+        let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let root = tree("size", &refs);
+        let ix = wait_ready(&root, Scope::default());
+        assert_eq!(ix.file_count(), n);
+        let per = ix.mem_bytes() / n;
+        assert!(per <= 110, "{per} bytes a file");
+        // the limits: at most MAX_FILES files and MAX_NAME_BYTES of names; the worst case stays bounded
+        assert!(MAX_FILES * (per + 16) <= 32 << 20, "{} MB at the limit", MAX_FILES * (per + 16) >> 20);
+        assert!(MAX_NAME_BYTES <= 16 << 20);
+        forget(&root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// Audit 2026-12 bugs 5 and 6: the obvious file ranked under unrelated ones (`input/state.rs`), and a query with a
     /// space or `:line` found nothing.
