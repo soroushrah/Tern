@@ -41,9 +41,9 @@ fn generated(topic: &str, keymap: &[Action]) -> String {
             s
         }
         "commands" => {
-            let mut s = String::from("# / commands\n\nWhat each of Claude Code's / commands does in Tern's chat: its own screen, a Tern action, Claude doing it, or Claude Code's own screen.\n\n");
+            let mut s = format!("# / commands\n\nWhat each of Claude Code's / commands does in Tern's chat: its own screen, a Tern action, Claude doing it, or only in Claude Code's interactive CLI (typed in the chat, it answers: \"{}\"; not in the / menu).\n\n", crate::core::commands::CLI_ONLY);
             for c in crate::core::commands::manifest().commands.iter().filter(|c| !c.hidden) {
-                let how = match c.kind { crate::core::commands::Kind::Screen => "Tern's own screen", crate::core::commands::Kind::Action => "a Tern action", crate::core::commands::Kind::Skill => "Claude does it", crate::core::commands::Kind::Cli => "Claude Code's own screen" };
+                let how = match c.kind { crate::core::commands::Kind::Screen => "Tern's own screen", crate::core::commands::Kind::Action => "a Tern action", crate::core::commands::Kind::Skill => "Claude does it", crate::core::commands::Kind::Cli => "only in Claude Code's interactive CLI" };
                 s.push_str(&format!("- /{}{}: {} ({how})\n", c.name, if c.aliases.is_empty() { String::new() } else { format!(" (also /{})", c.aliases.join(", /")) }, c.desc));
             }
             s

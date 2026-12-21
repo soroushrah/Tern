@@ -13,9 +13,17 @@ pub fn state(msgs: serde_json::Value, extra: serde_json::Value) -> serde_json::V
     let mut sess = json!({"id": "s", "title": "Test", "mode": "acceptEdits", "msgs": msgs, "status": "done", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 1});
     if let (Some(o), Some(e)) = (sess.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
     json!({"projects": [{"id": "p", "name": "proj", "root": root.to_string_lossy(), "color": "#7aa2ff", "tabs": [], "sessions": [sess], "activeSession": "s", "split": "1", "panes": ["s"]}],
-        "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "claudeEngine": "stream"}, "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}, "showTree": true})
+        "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits"}, "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}, "showTree": true})
 }
 
+/// (0.15.0) The project in its own folder (`tag`): for a test whose project's choices are read by folder (its network,
+/// its Claude account), so no other test's window ever has a project there.
+pub fn own_folder(st: &mut serde_json::Value, tag: &str) -> String {
+    let root = std::env::temp_dir().join(format!("tern-uitest-{tag}-{}", std::process::id())); let _ = std::fs::create_dir_all(&root);
+    let _ = std::fs::write(root.join("a.py"), "def a():\n    return 1\n");
+    st["projects"][0]["root"] = serde_json::json!(root.to_string_lossy());
+    root.to_string_lossy().to_string()
+}
 pub fn open(cx: &mut TestAppContext, st: serde_json::Value) -> (AnyWindowHandle, Entity<Workspace>) { open_sized(cx, st, 1440., 900.) }
 pub fn open_sized(cx: &mut TestAppContext, st: serde_json::Value, w: f32, hgt: f32) -> (AnyWindowHandle, Entity<Workspace>) {
     let _guard = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // the state file is read while the window opens
@@ -35,6 +43,7 @@ pub fn open_sized(cx: &mut TestAppContext, st: serde_json::Value, w: f32, hgt: f
     // a fixture that does not parse would make the app import the real web data instead: fail loudly
     if let Err(e) = serde_json::from_value::<crate::core::store::Saved>(st.clone()) { panic!("test state does not parse: {e}") }
     std::fs::write(&f, st.to_string()).unwrap();
+    let _ = std::fs::remove_file(f.with_file_name(format!("{stem}.plan-limits.json"))); // this test's own plan windows: none yet
     unsafe { std::env::set_var("TERN_NATIVE_STATE", &f); }
     unsafe { std::env::set_var("TERN_NO_ENGINE", "1"); } // never reach a real Claude from UI tests
     // never your clipboard or your Trash
@@ -50,7 +59,10 @@ pub fn open_sized(cx: &mut TestAppContext, st: serde_json::Value, w: f32, hgt: f
     (h.into(), ws.unwrap())
 }
 fn id(s: &str) -> ElementId { ElementId::Name(SharedString::from(s.to_string())) }
-pub(crate) fn frame(cx: &mut TestAppContext, h: AnyWindowHandle) { cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); }
+pub(crate) fn frame(cx: &mut TestAppContext, h: AnyWindowHandle) {
+    // what the window's terminals' threads said meanwhile (termsurface::TEST_WAKES)
+    cx.update_window(h, |root, _, cx| { if let Ok(r) = root.downcast::<gpui_component::Root>() { let v = r.read(cx).view().clone(); if let Ok(w) = v.downcast::<Workspace>() { w.update(cx, |w, cx| w.pump_test_terms(cx)); } } }).unwrap();
+    cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); }
 fn draft(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> String { cx.read(|cx| ws.read(cx).panes_ui.get("s").map(|u| u.input.read(cx).value().to_string()).unwrap_or_default()) }
 fn focus_box(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>) {
     cx.update_window(h, |_, window, cx| { window.activate_window(); window.click(id("input-state"), cx); }).unwrap();
@@ -271,8 +283,8 @@ fn chips_and_split_buttons_work(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"},{"kind":"text","text":"hello"}]), json!({})));
     click(cx, h, "mode-s");
     assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().mode.clone()), "auto");
-    click(cx, h, "engine-s");
-    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().engine.clone()), Some("cli".into()));
+    // (0.15.0) one engine: no engine chip, no CLI screen button, no "Continue in a terminal"
+    for gone in ["engine-s", "cliscreen-s", "toterm-s"] { assert!(probe_at(gone).is_none(), "{gone} is gone"); }
     click(cx, h, "sp-2c");
     assert_eq!(cx.read(|cx| { let p = ws.read(cx).project().unwrap().clone(); (p.split.clone(), p.sessions.len()) }), ("2c".to_string(), 2));
     click(cx, h, "sp-4");
@@ -281,6 +293,27 @@ fn chips_and_split_buttons_work(cx: &mut TestAppContext) {
     assert_eq!(cx.read(|cx| crate::ui::chat::logic::pane_ids(ws.read(cx).project().unwrap()).len()), 1);
     click(cx, h, "new-session");
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().sessions.len()), 5);
+}
+
+/// (0.15.0) A command only Claude Code's interactive CLI has (claude-commands.toml, kind "cli") is not in the / menu,
+/// also when Claude Code lists it; typed anyway, the chat answers in one line and nothing goes to Claude.
+#[gpui_kit::test]
+fn a_cli_only_command_says_to_run_claude_in_a_terminal(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let cli_only: Vec<String> = crate::core::commands::manifest().commands.iter().filter(|c| c.kind == crate::core::commands::Kind::Cli && !c.hidden).map(|c| c.name.clone()).collect();
+    assert!(cli_only.iter().any(|n| n == "heapdump"), "the list has CLI-only commands: {cli_only:?}");
+    // Claude Code's own list (its start) names them too: the menu still leaves them out
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(s) = w.sess_mut("s") { s.convo.info.get_or_insert_with(Default::default).slash = cli_only.clone(); } }));
+    for n in &cli_only {
+        let items = cx.update(|cx| ws.update(cx, |w, cx| { w.set_draft("s", format!("/{n}"), cx); w.slash_items_pub("s") }));
+        assert!(!items.iter().any(|i| &i.0 == n), "/{n} is not in the / menu: {items:?}");
+    }
+    cx.update(|cx| ws.update(cx, |w, _| w.chat.test_sent.clear()));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_command("s", "heapdump", "", window, cx))).unwrap();
+    let last = cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.last().cloned());
+    assert!(matches!(&last, Some(crate::core::claude::Msg::Notice { text }) if text == "Run `claude` in a terminal for this one."), "one line says where: {last:?}");
+    assert!(cx.read(|cx| ws.read(cx).chat.test_sent.is_empty()), "nothing goes to Claude");
 }
 
 #[gpui_kit::test]
@@ -755,12 +788,12 @@ fn the_composer_row_never_breaks_in_a_narrow_chat(cx: &mut TestAppContext) {
     let (h, _ws) = open(cx, st);
     frame(cx, h);
     let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn: {:?}", crate::ui::kit::PROBES.with(|p| p.borrow().keys().cloned().collect::<Vec<_>>())));
-    let (folder, send, mode, engine, model, comp) = (get("folder-s"), get("send-s"), get("mode-s"), get("engine-s"), get("model-s"), get("comp-s"));
+    let (folder, send, mode, model, comp) = (get("folder-s"), get("send-s"), get("mode-s"), get("model-s"), get("comp-s"));
     let mid = |b: gpui_kit::Bounds<gpui_kit::Pixels>| f32::from(b.origin.y + b.size.height / 2.);
     let right = |b: gpui_kit::Bounds<gpui_kit::Pixels>| b.origin.x + b.size.width;
     assert!(right(send) < px(1440.) && comp.size.width < px(520.), "the chat is narrow: {comp:?}");
-    // nothing is cut off: the mode and engine chips are whole and inside the chat
-    assert!(mode.size.width > px(60.) && right(mode) <= right(comp) && right(engine) <= right(comp), "mode {mode:?} engine {engine:?} pane {comp:?}");
+    // nothing is cut off: the mode and model chips are whole and inside the chat
+    assert!(mode.size.width > px(60.) && right(mode) <= right(comp) && right(model) <= right(comp), "mode {mode:?} model {model:?} pane {comp:?}");
     // items wrap one by one (the_toolbar_is_tidy_at_every_width); send is at the right edge
     assert!(mid(model) <= mid(send) + 2., "model is not below send: {model:?} {send:?}");
     assert!(right(comp) - right(send) < px(40.), "send is at the right: {send:?} {comp:?}");
@@ -1174,20 +1207,20 @@ fn screen_rows_keep_their_height_when_the_screen_scrolls(cx: &mut TestAppContext
     assert!(val.origin.y + val.size.height <= row.origin.y + row.size.height + px(1.), "the long value stays inside its row: value {val:?} row {row:?}");
 }
 
-/// The CLI screen scrolls back with a trackpad: its small pixel steps add up (each used to round down to nothing).
+/// A terminal scrolls back with a trackpad: its small pixel steps add up (each used to round down to nothing).
 #[gpui_kit::test]
-fn the_cli_screen_scrolls_back_with_a_trackpad(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli"})));
-    frame(cx, h);
+fn the_terminal_scrolls_back_with_a_trackpad(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     cx.update(|cx| ws.update(cx, |w, cx| {
-        let mut p = vt100::Parser::new(30, 100, 2000);
-        for i in 0..200 { p.process(format!("line {i}\r\n").as_bytes()); }
-        w.chat.screens.insert("s".into(), p);
-        w.show_cli_term("s", true, cx);
+        let mut surf = crate::ui::termsurface::TermSurface::new(cx);
+        for i in 0..200 { surf.screen().process(format!("line {i}\r\n").as_bytes()); }
+        let proj = w.saved.active_id.clone().unwrap(); w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), proj, title: "Task".into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
+        w.active_term = Some("t1".into()); w.show_term = true; cx.notify();
     }));
-    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
-    let at = { let b = crate::ui::kit::PROBES.with(|p| p.borrow().get("comp-s").copied()); b.map(|b| point(b.origin.x + px(100.), b.origin.y - px(200.))).unwrap_or(point(px(900.), px(400.))) };
-    let back = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).chat.screens.get("s").map(|p| p.screen().scrollback()).unwrap_or(0));
+    frame(cx, h); frame(cx, h);
+    let b = cx.read(|cx| ws.read(cx).terms[0].surf.bounds.get()).expect("the terminal is drawn");
+    let at = point(b.origin.x + px(100.), b.origin.y + px(60.));
+    let back = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).terms[0].surf.screen().screen().scrollback());
     assert_eq!(back(cx), 0);
     for _ in 0..40 { wheel(cx, h, at, 4.); } // a trackpad: many steps of a few pixels
     assert!(back(cx) >= 5, "the view scrolled back: {} lines", back(cx));
@@ -1195,27 +1228,28 @@ fn the_cli_screen_scrolls_back_with_a_trackpad(cx: &mut TestAppContext) {
     assert_eq!(back(cx), 0, "and down again to the latest output");
 }
 
-/// The CLI screen selects like any text view: a drag past the top edge scrolls back and keeps selecting, the selection
+/// A terminal selects like any text view: a drag past the top edge scrolls back and keeps selecting, the selection
 /// stays on its text while the view scrolls, shift-click grows it, and what is copied includes lines out of view.
 #[gpui_kit::test]
-fn the_cli_screen_selects_across_its_scrollback(cx: &mut TestAppContext) {
+fn the_terminal_selects_across_its_scrollback(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli"})));
-    frame(cx, h);
+    // a terminal panel tall enough for its 30 rows (a finished task keeps the size it was written at)
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({})); st["layout"]["term"] = json!(720.);
+    let (h, ws) = open(cx, st);
     cx.update(|cx| ws.update(cx, |w, cx| {
-        let mut p = vt100::Parser::new(30, 100, 2000);
-        for i in 0..200 { p.process(format!("line {i}\r\n").as_bytes()); }
-        w.chat.screens.insert("s".into(), p);
-        w.show_cli_term("s", true, cx);
+        let mut surf = crate::ui::termsurface::TermSurface::new(cx);
+        for i in 0..200 { surf.screen().process(format!("line {i}\r\n").as_bytes()); }
+        let proj = w.saved.active_id.clone().unwrap(); w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), proj, title: "Task".into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
+        w.active_term = Some("t1".into()); w.show_term = true; cx.notify();
     }));
     frame(cx, h); frame(cx, h);
-    let b = cx.read(|cx| ws.read(cx).cli_surfaces.get("s").and_then(|s| s.bounds.get())).expect("the CLI screen is drawn");
-    let row_y = |r: f32| b.origin.y + px(crate::ui::chat::cliterm::LINE_H() * crate::ui::kit::zoom() * (r + 0.5));
+    let b = cx.read(|cx| ws.read(cx).terms[0].surf.bounds.get()).expect("the terminal is drawn");
+    let row_y = |r: f32| b.origin.y + px(crate::ui::termsurface::LINE_H() * crate::ui::kit::zoom() * (r + 0.5));
     let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); cx.run_until_parked(); };
     let shift = Modifiers { shift: true, ..Default::default() };
     let x = b.origin.x + px(4.);
-    let text = |cx: &mut TestAppContext| cx.update(|cx| ws.update(cx, |w, _| { let sel = w.cli_surfaces.get("s").and_then(|s| s.sel); sel.map(|sel| crate::ui::chat::cliterm::selected_text(w.chat.screens.get_mut("s").unwrap(), sel)).unwrap_or_default() }));
-    let back = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).chat.screens.get("s").map(|p| p.screen().scrollback()).unwrap_or(0));
+    let text = |cx: &mut TestAppContext| cx.update(|cx| ws.update(cx, |w, _| { let t = &mut w.terms[0]; t.surf.sel.map(|sel| crate::ui::termsurface::selected_text(&mut t.surf.screen(), sel)).unwrap_or_default() }));
+    let back = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).terms[0].surf.screen().screen().scrollback());
     // press on the 5th row ("line 175": 200 lines + 1 empty, 30 rows shown), drag above the top and hold there
     ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: point(x + px(200.), row_y(4.)), modifiers: Modifiers::default(), click_count: 1, first_mouse: false }));
     ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: point(x, b.origin.y - px(30.)), pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() }));
@@ -1412,19 +1446,19 @@ fn the_tern_command_is_offered_once(cx: &mut TestAppContext) {
 /// The message box's toolbar is one wrapping row: an item moves to the next line only when it does not fit on the
 /// one before (never a group moved together, leaving an empty gap), and send ends the last line on the right.
 fn toolbar_lines(cx: &mut TestAppContext, chat_width: f32) -> (usize, gpui_kit::Pixels, Vec<(String, gpui_kit::Pixels)>) {
-    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli", "mode": "auto", "cost": 1131.72}));
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({"mode": "auto", "cost": 1131.72}));
     let f = format!("{}/a.py", st["projects"][0]["root"].as_str().unwrap());
     st["projects"][0]["name"] = json!("orca-blue-orig-facility-sme");
     st["projects"][0]["tabs"] = json!([{"path": f.clone()}]); st["projects"][0]["active"] = json!(f); st["layout"]["claude"] = json!(chat_width); st["settings"]["uiZoom"] = json!(1.1);
     let (h, ws) = open_sized(cx, st, 1440., 900.);
     // everything the real toolbar shows: the context ring and the plan-usage meter too
-    cx.update(|cx| ws.update(cx, |w, cx| { let a = w.acct_id(w.project().unwrap()); w.chat.rates.insert(a, crate::core::usage::Seen { five: Some(crate::core::claude::Window5 { used: 0.48, resets: 0 }), week: None }); if let Some(s) = w.sess_mut("s") { s.convo.ctx = Some(480_000); s.convo.window = Some(1_000_000); } cx.notify(); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { let a = w.acct_id(w.project().unwrap()); crate::core::usage::note(&w.chat.plan_book, &a, crate::core::usage::Seen { five: Some(crate::core::claude::Window5 { used: 0.48, resets: 0 }), week: None, at: 1 }); if let Some(s) = w.sess_mut("s") { s.convo.ctx = Some(480_000); s.convo.window = Some(1_000_000); } cx.notify(); }));
     frame(cx, h); crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); // the second frame uses the measured width
     let b = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(&format!("{k}-s")).copied());
-    let items: Vec<(&str, gpui_kit::Bounds<gpui_kit::Pixels>)> = ["folder", "more", "mic", "restart", "improve", "expand", "find", "mode", "engine", "cliscreen", "model", "effort", "ring", "meter", "cost", "send"]
+    let items: Vec<(&str, gpui_kit::Bounds<gpui_kit::Pixels>)> = ["folder", "more", "mic", "restart", "improve", "expand", "find", "mode", "model", "effort", "ring", "meter", "cost", "send"]
         .into_iter().filter_map(|k| b(k).map(|x| (k, x))).collect();
     let names: Vec<&str> = items.iter().map(|i| i.0).collect();
-    for k in ["folder", "mode", "engine", "model", "effort", "ring", "meter", "cost", "send"] { assert!(names.contains(&k), "{k} is drawn: {names:?}"); }
+    for k in ["folder", "mode", "model", "effort", "ring", "meter", "cost", "send"] { assert!(names.contains(&k), "{k} is drawn: {names:?}"); }
     let comp = b("comp").unwrap();
     let ys: Vec<(String, gpui_kit::Pixels)> = items.iter().map(|(k, x)| (k.to_string(), x.origin.y + x.size.height / 2.)).collect();
     let close = |a: gpui_kit::Pixels, b: gpui_kit::Pixels| (f32::from(a) - f32::from(b)).abs() < 3.;
@@ -1476,25 +1510,6 @@ fn the_tiny_toolbar_keeps_its_tools_in_a_menu(cx: &mut TestAppContext) {
 
 /// A conversation is drawn again only when it changes: a redraw elsewhere in the window (a spinner, typing, Claude
 /// working in another session) reuses its last drawing. Rebuilding every visible chat on every frame made scrolling lag.
-/// CLI engine: a paragraph that comes from the log whole is typed out, but never at the cost of being behind the CLI. When
-/// the turn ends right after it, the chat shows the whole text and "done" at once, not after the effect has played.
-#[gpui_kit::test]
-fn the_typing_effect_never_keeps_the_chat_behind_the_cli(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli"})));
-    frame(cx, h);
-    let text = "A long paragraph the CLI wrote to its log in one piece. ".repeat(8);
-    let lines = [
-        json!({"type": "tern", "what": "busy"}),
-        json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": text}]}, "tern_streamed": false}),
-        json!({"type": "result", "subtype": "success", "is_error": false, "result": text, "duration_ms": 900, "num_turns": 1, "usage": {}, "modelUsage": {}, "permission_denials": []}),
-    ];
-    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| for l in &lines { w.on_engine("s".into(), crate::core::engine::EngineEv::Line(l.to_string()), window, cx); })).unwrap();
-    cx.run_until_parked(); // no clock moves: a typing effect that waited on its timer would still be at the first piece
-    let (status, shown) = cx.read(|cx| { let s = ws.read(cx).sess("s").unwrap(); (s.convo.status.clone(), s.convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::Text { text: t, .. } if t.trim() == text.trim()))) });
-    assert!(shown, "the whole paragraph is shown");
-    assert_eq!(status, crate::core::session::Status::Done, "and the turn is over, like in the CLI");
-}
-
 #[gpui_kit::test]
 fn a_conversation_is_not_redrawn_when_something_else_changes(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, long_chat());
@@ -1523,11 +1538,15 @@ fn a_conversation_is_not_redrawn_when_something_else_changes(cx: &mut TestAppCon
 /// the history (it used to open Run), Escape and the arrows work in full-screen programs; ⌘ shortcuts stay with the IDE.
 #[gpui_kit::test]
 fn shell_keys_reach_the_terminal_not_the_ide(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli"})));
-    frame(cx, h);
-    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.screens.insert("s".into(), vt100::Parser::new(30, 100, 100)); w.show_cli_term("s", true, cx); }));
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        let mut surf = crate::ui::termsurface::TermSurface::new(cx);
+        for i in 0..200 { surf.screen().process(format!("line {i}\r\n").as_bytes()); }
+        let proj = w.saved.active_id.clone().unwrap(); w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), proj, title: "Task".into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
+        w.active_term = Some("t1".into()); w.show_term = true; cx.notify();
+    }));
     frame(cx, h); frame(cx, h);
-    let b = cx.read(|cx| ws.read(cx).cli_surfaces.get("s").and_then(|s| s.bounds.get())).expect("the CLI screen is drawn");
+    let b = cx.read(|cx| ws.read(cx).terms[0].surf.bounds.get()).expect("the terminal is drawn");
     let at = point(b.origin.x + px(20.), b.origin.y + px(20.));
     cx.update_window(h, |_, window, cx| { window.dispatch_event(gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent { button: gpui_kit::MouseButton::Left, position: at, modifiers: Default::default(), click_count: 1, first_mouse: false }), cx); window.dispatch_event(gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent { button: gpui_kit::MouseButton::Left, position: at, modifiers: Default::default(), click_count: 1 }), cx); }).unwrap();
     cx.run_until_parked(); frame(cx, h);
@@ -1539,7 +1558,7 @@ fn shell_keys_reach_the_terminal_not_the_ide(cx: &mut TestAppContext) {
     }
     assert!(cx.read(|cx| ws.read(cx).overlay.is_none()), "no IDE window opened (⌃R is Run in the IDE)");
     // a program that asks for application cursor keys gets them
-    cx.update(|cx| ws.update(cx, |w, _| w.chat.screens.get_mut("s").unwrap().process(b"\x1b[?1h")));
+    cx.update(|cx| ws.update(cx, |w, _| w.terms[0].surf.screen().process(b"\x1b[?1h")));
     press(cx, h, "up"); assert_eq!(keys(cx), vec!["\x1bOA".to_string()]);
     // ⌘ shortcuts still belong to the IDE
     press(cx, h, "cmd-e"); assert!(keys(cx).is_empty(), "⌘E is not sent to the program");
@@ -1553,15 +1572,15 @@ fn ask_claude_comes_once_after_a_terminal_selection(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     cx.update(|cx| ws.update(cx, |w, cx| {
-        let mut surf = crate::ui::chat::cliterm::TermSurface::new(cx);
-        for i in 0..10 { surf.parser.process(format!("output line {i}\r\n").as_bytes()); }
+        let mut surf = crate::ui::termsurface::TermSurface::new(cx);
+        for i in 0..10 { surf.screen().process(format!("output line {i}\r\n").as_bytes()); }
         // a finished task: no shell is started in the test
         let proj = w.saved.active_id.clone().unwrap(); w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), proj, title: "Task".into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
         w.active_term = Some("t1".into()); w.show_term = true; cx.notify();
     }));
     frame(cx, h); frame(cx, h);
     let b = cx.read(|cx| ws.read(cx).terms[0].surf.bounds.get()).expect("the terminal is drawn");
-    let row = |r: f32| b.origin.y + px(crate::ui::chat::cliterm::LINE_H() * crate::ui::kit::zoom() * (r + 0.5));
+    let row = |r: f32| b.origin.y + px(crate::ui::termsurface::LINE_H() * crate::ui::kit::zoom() * (r + 0.5));
     let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); cx.run_until_parked(); };
     let m = Modifiers::default();
     let (a, z) = (point(b.origin.x + px(4.), row(1.)), point(b.origin.x + px(120.), row(3.)));
@@ -1605,26 +1624,13 @@ fn the_files_button_hides_and_shows_the_open_files(cx: &mut TestAppContext) {
     assert!(width("comp-s") < 700., "opening a file shows the files again");
 }
 
-/// Opening the CLI screen starts the CLI when it is not running (it used to wait for something else to start it,
-/// showing "Starting the CLI…" until you went back to the chat and opened it again); when it cannot start, it says why.
-#[gpui_kit::test]
-fn opening_the_cli_screen_starts_the_cli(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli"})));
-    frame(cx, h);
-    cx.update(|cx| ws.update(cx, |w, cx| w.show_cli_term("s", true, cx)));
-    frame(cx, h);
-    // the tests have no Claude: the start is tried and its failure is shown instead of a wait that never ends
-    let err = cx.read(|cx| ws.read(cx).chat.cli_start_err.get("s").cloned());
-    assert_eq!(err.as_deref(), Some("Claude is off (UI test)"), "showing the CLI screen tried to start the CLI");
-}
-
 /// Claude is never stopped behind your back: not for being idle, not by Stop, and a restart that a change needs
 /// (mode, model, effort, ↻) waits for your OK while it may have background work running (a shell or an agent it
 /// started in the background would die with it).
 #[gpui_kit::test]
 fn claude_is_never_stopped_while_it_has_background_work(cx: &mut TestAppContext) {
     let bash = json!({"kind":"tool","id":"b1","name":"Bash","summary":"sync","state":"done","input":{"command":"juris-compose sync","run_in_background":true},"result":"Command running in background with ID: x"});
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"sync it"}, bash]), json!({"engine": "cli", "mode": "acceptEdits"})));
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"sync it"}, bash]), json!({"mode": "acceptEdits"})));
     frame(cx, h);
     let live = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).chat.live.contains("s"));
     // a running Claude (the tests have none: pretend), started before the conversation's background shell
@@ -1636,40 +1642,32 @@ fn claude_is_never_stopped_while_it_has_background_work(cx: &mut TestAppContext)
     // Stop while it works: interrupted, not ended
     cx.update(|cx| ws.update(cx, |w, cx| { w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Working; w.stop("s", cx); }));
     cx.executor().advance_clock(std::time::Duration::from_secs(4)); cx.run_until_parked();
-    assert!(live(cx), "Stop never ends the CLI");
+    assert!(live(cx), "Stop never ends Claude while it has background work");
     cx.update(|cx| ws.update(cx, |w, _| w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Done));
-    // a mode switch needs a restart: it waits and says why
+    // a mode switch needs no restart: Claude is told, and keeps running
+    cx.update(|cx| ws.update(cx, |w, _| w.chat.test_sent.clear()));
     cx.update(|cx| ws.update(cx, |w, cx| w.set_mode("s", "plan", cx)));
-    cx.executor().advance_clock(std::time::Duration::from_secs(2)); cx.run_until_parked(); frame(cx, h);
     assert!(live(cx), "not restarted");
-    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().pending_mode.clone()).as_deref(), Some("plan"), "the switch waits");
-    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().mode.clone()), "acceptEdits", "the mode shown is still the one Claude runs in");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().mode.clone()), "plan");
+    assert!(sent(cx, &ws).iter().any(|v| v["request"]["subtype"] == "set_permission_mode" && v["request"]["mode"] == "plan"), "Claude is told the new mode");
+    // a new effort needs a restart: it waits and says why
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_effort("s", "high", cx))); frame(cx, h);
+    assert!(live(cx), "not restarted");
+    assert!(cx.read(|cx| ws.read(cx).chat.restart_wait.contains("s")), "the restart waits for your OK");
     // ↻ too
     cx.update(|cx| ws.update(cx, |w, cx| w.restart_session("s", cx))); assert!(live(cx), "↻ waits as well");
-    // "Later" hides the question; "Restart now" restarts and applies the mode
+    // "Later" hides the question; "Restart now" restarts
     click(cx, h, "rwait-later");
     assert!(!cx.read(|cx| ws.read(cx).chat.restart_wait.contains("s")));
-    cx.update(|cx| ws.update(cx, |w, cx| w.set_mode("s", "plan", cx))); frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_effort("s", "max", cx))); frame(cx, h);
     click(cx, h, "rwait-now");
     assert!(!live(cx), "restarted when you said so");
-    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().mode.clone()), "plan");
-}
-
-/// Without background work a mode switch restarts the CLI right away, as before.
-#[gpui_kit::test]
-fn a_mode_switch_without_background_work_restarts_at_once(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli", "mode": "acceptEdits"})));
-    frame(cx, h);
-    cx.update(|cx| ws.update(cx, |w, _| { w.chat.live.insert("s".into()); w.chat.proc_from.insert("s".into(), 0); }));
-    cx.update(|cx| ws.update(cx, |w, cx| w.set_mode("s", "plan", cx)));
-    cx.executor().advance_clock(std::time::Duration::from_secs(2)); cx.run_until_parked();
-    assert!(!cx.read(|cx| ws.read(cx).chat.live.contains("s")), "restarted");
-    assert!(cx.read(|cx| ws.read(cx).chat.restart_wait.is_empty()));
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().effort.clone()).as_deref(), Some("max"));
 }
 
 /// A finished task tab in project `proj` (no shell is started in the tests).
 fn task_tab(cx: &mut gpui_kit::App, id: &str, proj: &str, title: &str, text: &str) -> crate::ui::terminal::TermTab {
-    let mut surf = crate::ui::chat::cliterm::TermSurface::new(cx); surf.parser.process(text.as_bytes());
+    let mut surf = crate::ui::termsurface::TermSurface::new(cx); surf.screen().process(text.as_bytes());
     crate::ui::terminal::TermTab { id: id.into(), proj: proj.into(), title: title.into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None }
 }
 fn probe_at(name: &str) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> { crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()) }
@@ -1734,34 +1732,6 @@ fn the_terminal_can_fill_the_window(cx: &mut TestAppContext) {
     crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); frame(cx, h);
     assert!(height(cx) > low + 300., "fills the empty middle by itself");
     assert!(probe_at("term-max").is_none());
-}
-
-/// New sessions use the Stream engine unless CLI was picked in Settings (one setting for every project, saved).
-#[gpui_kit::test]
-fn new_sessions_follow_the_engine_setting(cx: &mut TestAppContext) {
-    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
-    st["settings"].as_object_mut().unwrap().remove("claudeEngine");
-    let (h, ws) = open(cx, st);
-    frame(cx, h);
-    let newest = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).project().unwrap().sessions.last().unwrap().engine.clone());
-    cx.update(|cx| ws.update(cx, |w, cx| w.new_session(cx)));
-    assert_eq!(newest(cx), None, "nothing chosen: Stream");
-    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.settings.claude_engine = Some("cli".into()); w.new_session(cx); }));
-    assert_eq!(newest(cx).as_deref(), Some("cli"), "CLI chosen: CLI");
-}
-
-/// Switching a session between Stream and CLI keeps its model, effort, mode, extra folders and conversation.
-#[gpui_kit::test]
-fn switching_the_engine_keeps_the_sessions_settings(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli", "mode": "plan", "modelPref": "opus", "effort": "high", "addDirs": ["/x"]})));
-    frame(cx, h);
-    let snap = |cx: &mut TestAppContext| cx.read(|cx| { let s = ws.read(cx).sess("s").unwrap(); (s.mode.clone(), s.model_pref.clone(), s.effort.clone(), s.add_dirs.clone(), s.convo.msgs.len()) });
-    let before = snap(cx);
-    cx.update(|cx| ws.update(cx, |w, cx| w.set_engine("s", "stream", cx)));
-    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().engine.clone()), None, "now Stream");
-    assert_eq!(snap(cx), before, "same settings on Stream");
-    cx.update(|cx| ws.update(cx, |w, cx| w.set_engine("s", "cli", cx)));
-    assert_eq!(snap(cx), before, "and back on CLI");
 }
 
 /// A finished agent is listed above the message box until your next message (as the CLI lists only what is new), then
@@ -2176,7 +2146,7 @@ fn a_tab_the_machine_opened_shows_when_the_laptop_comes_back(cx: &mut TestAppCon
     let root = crate::core::remote::join(&home.id, &shop.to_string_lossy());
     cx.update(|cx| ws.update(cx, |w, cx| { w.remote_open_folder(&root, cx); w.remote_sessions_sync(&root, cx); }));
     wait_live(cx, h, "the machine's tab", |cx| cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.id.starts_with("srv-") && t.title == "Build")));
-    wait_live(cx, h, "its output and its end", |cx| cx.update(|cx| ws.update(cx, |w, _| w.terms.iter_mut().find(|t| t.id.starts_with("srv-")).is_some_and(|t| t.run == Some(crate::ui::terminal::RunState::Ok) && crate::ui::terntools::term_tail(&mut t.surf.parser, 50).contains("built-on-server")))));
+    wait_live(cx, h, "its output and its end", |cx| cx.update(|cx| ws.update(cx, |w, _| w.terms.iter_mut().find(|t| t.id.starts_with("srv-")).is_some_and(|t| t.run == Some(crate::ui::terminal::RunState::Ok) && crate::ui::terntools::term_tail(&mut t.surf.screen(), 50).contains("built-on-server")))));
     let _ = std::fs::remove_dir_all(&bin);
 }
 
@@ -2740,16 +2710,50 @@ fn terminals_and_tasks_of_a_remote_project_run_on_the_other_mac(cx: &mut TestApp
     let tid = cx.read(|cx| ws.read(cx).terms[0].id.clone());
     wait_for(cx, h, "the shell on the other Mac", |cx| cx.read(|cx| ws.read(cx).terms[0].pty.as_ref().is_some_and(|p| p.remote.is_some())));
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.terms[0].pty.as_mut() { let _ = p.writer.write_all(b"echo HOME-$((40+2)); pwd\r"); } }));
-    let screen = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.id == tid).map(|t| t.surf.parser.screen().contents()).unwrap_or_default());
+    let screen = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.id == tid).map(|t| t.surf.screen().screen().contents()).unwrap_or_default());
     let real = d.canonicalize().unwrap().to_string_lossy().to_string();
     wait_for(cx, h, "the shell's answer", |cx| { let s = screen(cx); s.contains("HOME-42") && s.contains(&real) });
     // a run task: its exit code comes back
     cx.update(|cx| ws.update(cx, |w, cx| w.run_in_terminal("check", "echo TASK-RAN; exit 3", cx)));
     wait_for(cx, h, "the task to end", |cx| cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.cmd.is_some() && t.run == Some(crate::ui::terminal::RunState::Fail))));
-    let out = cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.cmd.is_some()).unwrap().surf.parser.screen().contents());
+    let out = cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.cmd.is_some()).unwrap().surf.screen().screen().contents());
     assert!(out.contains("TASK-RAN") && out.contains("exited with code 3"), "{out}");
     cx.update(|cx| ws.update(cx, |w, cx| w.close_term(&tid, cx)));
     let _ = std::fs::remove_dir_all(&home.dir);
+}
+
+/// (0.15.0) A terminal printing as fast as it can (`yes`, and pip-style progress bars redrawn with \r) never freezes the
+/// window: its output is parsed on the terminal's own thread, the window redraws once a frame at most, the program
+/// waits when the parser is far behind (the bytes waiting stay bounded), and the scrollback stays capped.
+#[gpui_kit::test]
+fn a_flooding_terminal_never_freezes_the_window(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let cmd = "yes 'pip install torch: downloading wheels at full speed' | head -c 6000000; i=0; while [ $i -lt 20000 ]; do printf '\\r%3d%% |%-50s|' $((i/200)) x; i=$((i+1)); done; echo; echo FLOOD-DONE";
+    let id = cx.update(|cx| ws.update(cx, |w, cx| { w.run_in_terminal("flood", cmd, cx); w.terms.iter().find(|t| t.cmd.is_some()).map(|t| t.id.clone()).unwrap() }));
+    let (screen, feed) = cx.read(|cx| { let t = ws.read(cx).terms.iter().find(|t| t.id == id).unwrap(); (t.surf.parser.clone(), t.surf.feed.clone().expect("its parser thread")) });
+    let want = cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.id == id).unwrap().surf.want.clone());
+    // the window's part, once a frame: take the screen to draw it (as TermSurface::screen does), while the flood runs
+    let (mut worst, mut behind_max, mut frames) = (std::time::Duration::ZERO, 0usize, 0u32);
+    let start = std::time::Instant::now();
+    let tail = |screen: &crate::ui::termsurface::Screen| { let mut p = screen.lock().unwrap(); crate::core::termtext::tail(&mut p, 3) };
+    while !tail(&screen).contains("FLOOD-DONE") {
+        let t0 = std::time::Instant::now();
+        want.store(true, std::sync::atomic::Ordering::Release);
+        { let g = screen.lock().unwrap(); want.store(false, std::sync::atomic::Ordering::Release); let _ = g.screen().contents_formatted(); }
+        worst = worst.max(t0.elapsed()); frames += 1;
+        behind_max = behind_max.max(feed.behind());
+        assert!(start.elapsed() < std::time::Duration::from_secs(120), "the flood ends");
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    let history = { let mut p = screen.lock().unwrap(); crate::core::termtext::history(&mut p) };
+    eprintln!("flood: {:?}, {frames} frames, slowest {worst:?}, parser at most {behind_max} bytes behind, {history} lines kept", start.elapsed());
+    assert!(tail(&screen).contains(" 99% |x"), "every byte reached the screen, in order: {}", tail(&screen));
+    assert!(worst < std::time::Duration::from_millis(100), "the window never waited long for the screen: slowest {worst:?}");
+    assert!(behind_max <= crate::ui::termsurface::FEED_BEHIND + (64 << 10), "the bytes waiting stay bounded: {behind_max}");
+    assert!(history <= crate::core::termtext::SCROLLBACK, "the scrollback stays capped: {history}");
+    // the window hears the end once (its run turns green) and draws it
+    wait_for(cx, h, "the run's end", |cx| cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.id == id).is_some_and(|t| t.run == Some(crate::ui::terminal::RunState::Ok))));
 }
 
 /// Claude Code's "not trusted" notice becomes a card (not an error); Not now hides it.
@@ -2794,7 +2798,7 @@ fn project_and_terminal_tabs_reorder_by_dragging(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn changed_files_are_a_badge_on_review_not_a_card(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
-    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(p) = w.project_mut() { p.git = [("/x/a.py".to_string(), "M".to_string()), ("/x/b.py".to_string(), "?".to_string())].into_iter().collect(); } cx.notify(); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(p) = w.project_mut() { p.git = std::sync::Arc::new(crate::core::gitstat::GitMap::new([("/x/a.py".to_string(), "M".to_string()), ("/x/b.py".to_string(), "?".to_string())], 2, 100)); } cx.notify(); }));
     clear_probes(); frame(cx, h);
     assert!(drawn("rail-review-n"), "a count on the Review icon");
     assert!(!drawn("chg-review"), "no card over the chat");
@@ -3197,8 +3201,7 @@ fn the_type_picker_shows_only_each_types_fields(cx: &mut TestAppContext) {
     click(cx, h, "rail-db");
     click(cx, h, "db-add");
     clear_probes(); frame(cx, h);
-    for id in ["dbtype-postgres", "dbtype-mysql", "dbtype-sqlite", "dbtype-mssql", "dbtype-redis", "dbtype-mongodb", "dbtype-influxdb", "dbtype-qdrant", "dbtype-pinecone", "dbtype-tidb"] { assert!(drawn(id), "{id} in the picker"); }
-    assert!(!drawn("dbtype-duckdb"), "DuckDB waits for the owner's choice");
+    for id in ["dbtype-postgres", "dbtype-mysql", "dbtype-sqlite", "dbtype-mssql", "dbtype-redis", "dbtype-mongodb", "dbtype-influxdb", "dbtype-qdrant", "dbtype-pinecone", "dbtype-tidb", "dbtype-duckdb"] { assert!(drawn(id), "{id} in the picker"); }
     // search, then Enter picks the first match
     input(cx, h, "red"); frame(cx, h);
     clear_probes(); frame(cx, h);
@@ -3215,13 +3218,21 @@ fn the_type_picker_shows_only_each_types_fields(cx: &mut TestAppContext) {
     click(cx, h, "dbdlg-type"); click(cx, h, "dbtype-sqlite");
     clear_probes(); frame(cx, h);
     assert!(drawn("dbdlg-file") && !drawn("dbconnect"), "a file opens where it is");
+    // (0.15.0) DuckDB: a type like the others, a file too (its engine comes the first time it is used)
+    click(cx, h, "dbdlg-type"); click(cx, h, "dbtype-duckdb");
+    clear_probes(); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).db.dlg.as_ref().map(|d| (d.engine, d.picking))), Some((crate::core::db::config::Engine::Duckdb, false)));
+    assert!(drawn("dbdlg-file") && !drawn("dbconnect"), "DuckDB: a file, no host");
+    click(cx, h, "dbdlg-type"); click(cx, h, "dbtype-sqlite");
+    clear_probes(); frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let f = w.db.dlg.as_ref().unwrap().file.clone(); f.update(cx, |s, cx| s.set_value("/tmp/tern-app.db", window, cx)); })).unwrap();
     click(cx, h, "dbdlg-save");
     let c = cx.read(|cx| ws.read(cx).db_conns()[0].clone());
     assert_eq!((c.engine, c.file.as_str(), c.name.as_str()), (crate::core::db::config::Engine::Sqlite, "/tmp/tern-app.db", "tern-app.db"));
     assert!(c.subtitle().starts_with("SQLite · tern-app.db"), "{}", c.subtitle());
     // a vector database: an address, an API key and the embedding (its key in the Keychain only)
-    click(cx, h, "db-add"); click(cx, h, "dbtype-qdrant");
+    // (picked by its name: the list is longer than the dialog)
+    click(cx, h, "db-add"); input(cx, h, "qdrant"); frame(cx, h); press(cx, h, "enter");
     clear_probes(); frame(cx, h);
     assert!(!drawn("dbdlg-file"));
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let d = w.db.dlg.as_ref().unwrap(); let (a, k, u, m, ek) = (d.host.clone(), d.pass.clone(), d.embed_url.clone(), d.embed_model.clone(), d.embed_key.clone());
@@ -3237,6 +3248,24 @@ fn the_type_picker_shows_only_each_types_fields(cx: &mut TestAppContext) {
     let kept = std::fs::read_to_string(&sp).unwrap_or_default() + &serde_json::to_string(&cx.read(|cx| ws.read(cx).saved.clone())).unwrap();
     assert!(!kept.contains("emb-secret") && !kept.contains("qd-secret"), "keys never in Tern's files");
     crate::core::db::keychain::remove(&q.id); crate::core::db::keychain::remove(&format!("{}#embed", q.id));
+}
+
+/// (0.15.0) DuckDB's engine is set up on the machine that opens the connection the first time: its step shows on the
+/// connection instead of its file while it downloads (any device sees it), and a failure is said in plain words where
+/// a connection's errors are, the step gone. (The download itself and its check: core::db::duckget's tests.)
+#[gpui_kit::test]
+fn a_duckdb_connection_shows_its_engine_being_set_up(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, db_state(json!([{"id": "dk", "name": "events", "engine": "duckdb", "flavor": "duckdb", "host": "", "file": "/tmp/tern-events.duckdb", "env": "local"}])));
+    click(cx, h, "rail-db");
+    let answer = |cx: &mut TestAppContext, r: Result<serde_json::Value, String>| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.db.busy.insert("dk".into()); w.db.expanded.insert("dk".into()); w.on_db("dbs\u{1}dk".into(), r, window, cx); })).unwrap(); clear_probes(); frame(cx, h); };
+    answer(cx, Ok(json!({"setup": {"group": "duckdb", "label": "DuckDB", "state": "running", "step": "Downloading DuckDB… 12 of 26 MB"}})));
+    assert!(drawn("dbc-setup-0"), "the step shows on the connection");
+    assert!(cx.read(|cx| ws.read(cx).db.busy.contains("dk")), "still busy: it waits for the set-up, then connects");
+    assert_eq!(cx.read(|cx| ws.read(cx).db.setup.get("dk").cloned()), Some("Downloading DuckDB… 12 of 26 MB".to_string()));
+    answer(cx, Err("Could not download DuckDB: no answer in time".into()));
+    let st = cx.read(|cx| { let w = ws.read(cx); (w.db.busy.contains("dk"), w.db.setup.contains_key("dk"), w.db.databases.get("dk").cloned()) });
+    assert_eq!(st, (false, false, Some(Err("Could not download DuckDB: no answer in time".to_string()))), "the error where a connection's errors are");
+    assert!(!drawn("dbc-setup-0"));
 }
 
 #[gpui_kit::test]
@@ -3490,7 +3519,7 @@ fn a_terminal_has_keys_for_a_screen_without_a_keyboard(cx: &mut TestAppContext) 
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.terms[0].pty.as_mut() { let _ = p.writer.write_all(b"echo KEYS-$((40+2))"); } }));
     click(cx, h, "tk-enter");
     let tid = cx.read(|cx| ws.read(cx).terms[0].id.clone());
-    wait_for(cx, h, "the command ran", |cx| cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.id == tid).is_some_and(|t| t.surf.parser.screen().contents().contains("KEYS-42"))));
+    wait_for(cx, h, "the command ran", |cx| cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.id == tid).is_some_and(|t| t.surf.screen().screen().contents().contains("KEYS-42"))));
     crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
 }
 
@@ -5807,15 +5836,15 @@ fn review_072_the_key_rows_arrows_follow_application_cursor_mode(cx: &mut TestAp
     let tid = cx.read(|cx| ws.read(cx).terms[0].id.clone());
     // a program that turns application cursor keys on and shows what it is sent
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.terms[0].pty.as_mut() { let _ = p.writer.write_all(b"printf '\\033[?1h'; cat -v\r"); let _ = p.writer.flush(); } }));
-    wait_for(cx, h, "application cursor keys on", |cx| cx.read(|cx| ws.read(cx).terms[0].surf.parser.screen().application_cursor()));
+    wait_for(cx, h, "application cursor keys on", |cx| cx.read(|cx| ws.read(cx).terms[0].surf.screen().screen().application_cursor()));
     let by_keyboard = cx.update(|cx| ws.update(cx, |w, cx| w.term_key(&tid, &gpui_kit::Keystroke::parse("up").unwrap(), cx)));
     click(cx, h, "tk-up");
-    wait_for(cx, h, "the arrow arrived", |cx| cx.read(|cx| { let s = ws.read(cx).terms[0].surf.parser.screen().contents(); s.contains("^[[A") || s.contains("^[OA") }));
-    let screen = cx.read(|cx| ws.read(cx).terms[0].surf.parser.screen().contents());
+    wait_for(cx, h, "the arrow arrived", |cx| cx.read(|cx| { let s = ws.read(cx).terms[0].surf.screen().screen().contents(); s.contains("^[[A") || s.contains("^[OA") }));
+    let screen = cx.read(|cx| ws.read(cx).terms[0].surf.screen().screen().contents());
     // ⇞ on an alternate screen (less, vim, Claude Code's own screen): what it does
-    cx.update(|cx| ws.update(cx, |w, cx| { let p = &mut w.terms[0].surf.parser; p.process(b"\x1b[?1049h"); let before = p.screen().scrollback(); let _ = cx; println!("OBS alternate screen: {}, scrollback before ⇞: {before}", p.screen().alternate_screen()); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { let p = &mut w.terms[0].surf.screen(); p.process(b"\x1b[?1049h"); let before = p.screen().scrollback(); let _ = cx; println!("OBS alternate screen: {}, scrollback before ⇞: {before}", p.screen().alternate_screen()); }));
     click(cx, h, "tk-pgup");
-    let sb = cx.read(|cx| ws.read(cx).terms[0].surf.parser.screen().scrollback());
+    let sb = cx.read(|cx| ws.read(cx).terms[0].surf.screen().screen().scrollback());
     println!("OBS the keyboard's ↑ in this mode sends {by_keyboard:?}; the row's ↑ arrived as {}; ⇞ on an alternate screen moved the view by {sb} lines and sent nothing", if screen.contains("^[OA") { "^[OA" } else { "^[[A" });
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.terms[0].pty.as_mut() { let _ = p.writer.write_all(b"\x03\x04"); let _ = p.writer.flush(); } }));
     crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
@@ -8893,7 +8922,7 @@ fn npm_project(name: &str) -> (std::path::PathBuf, serde_json::Value, std::path:
     let node = root.join(".fakebin/node");
     (root, st, node)
 }
-fn term_out(cx: &mut TestAppContext, ws: &Entity<Workspace>, cmd: &str) -> Option<String> { cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.cmd.as_deref() == Some(cmd)).map(|t| t.surf.parser.screen().contents())) }
+fn term_out(cx: &mut TestAppContext, ws: &Entity<Workspace>, cmd: &str) -> Option<String> { cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.cmd.as_deref() == Some(cmd)).map(|t| t.surf.screen().screen().contents())) }
 
 /// The "Install dependencies" bar shows when node_modules is missing; its button runs the real command (npm install)
 /// in a terminal tab, with the project's chosen Node first on PATH; Dismiss hides it until the lockfile changes.
@@ -10141,6 +10170,7 @@ fn settings_network_asks_a_server_that_cannot_answer_once(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn a_projects_network_goes_through_a_machine_from_its_tab(cx: &mut TestAppContext) {
     let mut st = state(json!([]), json!({}));
+    own_folder(&mut st, "net-tab");
     st["settings"]["remoteMacs"] = json!([{"id": "m-office", "name": "Office server"}]);
     let (h, ws) = open(cx, st);
     frame(cx, h);
@@ -10186,6 +10216,7 @@ fn settings_tools_lists_what_tern_needs_here(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_network_default_a_projects_own_choice_and_for_now(cx: &mut TestAppContext) {
     let mut st = state(json!([]), json!({}));
+    own_folder(&mut st, "net-default");
     st["settings"]["remoteMacs"] = json!([{"id": "m-office", "name": "Office server"}]);
     let (h, ws) = open(cx, st);
     frame(cx, h);
@@ -10211,7 +10242,6 @@ fn the_network_default_a_projects_own_choice_and_for_now(cx: &mut TestAppContext
     click(cx, h, &format!("net-now-{idx}"));
     assert!(crate::core::netvia::for_dir(&root).is_none(), "this computer's network for now");
     assert!(cx.read(|cx| ws.read(cx).project().unwrap().net.is_none()), "for now only: the project's choice stays");
-    crate::core::netvia::set_all([]);
 }
 
 /// (0.10.0) Settings → Network: turning Claude (or the commands) on or off for the default restarts the sessions of the
@@ -10219,6 +10249,7 @@ fn the_network_default_a_projects_own_choice_and_for_now(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn the_network_defaults_checkboxes_restart_the_sessions_that_follow_it(cx: &mut TestAppContext) {
     let mut st = state(json!([]), json!({}));
+    own_folder(&mut st, "net-boxes");
     st["settings"]["remoteMacs"] = json!([{"id": "m-office", "name": "Office server"}]);
     let (h, ws) = open(cx, st);
     frame(cx, h);
@@ -10233,14 +10264,14 @@ fn the_network_defaults_checkboxes_restart_the_sessions_that_follow_it(cx: &mut 
     assert!(restart(cx), "Claude off: its session starts again on this computer's network when its turn ends");
     busy(cx); click(cx, h, "netd-cmds");
     assert!(restart(cx), "commands on: its session starts again");
-    crate::core::netvia::set_all([]);
 }
 
 /// (0.9.9) A project's Claude account: a key added in Settings → Claude → Account, chosen in the project's Claude
 /// account…, shown in the Claude panel; a key a project uses is never removed.
 #[gpui_kit::test]
 fn a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([]), json!({})));
+    let mut st = state(json!([]), json!({})); own_folder(&mut st, "acct-key");
+    let (h, ws) = open(cx, st);
     frame(cx, h);
     let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
@@ -10259,7 +10290,6 @@ fn a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used(cx: &mu
     let r = cx.update(|cx| ws.update(cx, |w, _| { let used: Vec<String> = w.saved.projects.iter().filter(|p| p.claude_key.as_deref() == Some("Work UI 99")).map(|p| p.name.clone()).collect(); crate::core::claude_keys::remove(&mut w.saved.settings, "Work UI 99", &used) }));
     assert!(r.is_err_and(|e| e.contains("the project")), "never removed while a project uses it");
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.project_mut() { p.claude_key = None; } let _ = crate::core::claude_keys::remove(&mut w.saved.settings, "Work UI 99", &[]); }));
-    crate::core::accounts::set_all([]);
 }
 
 /// (0.11.1) Shell tabs come back after a restart (as VS Code's terminals do): in their folder, with their name and what
@@ -10272,12 +10302,12 @@ fn terminal_tabs_come_back_after_a_restart(cx: &mut TestAppContext) {
     st["settings"]["termFont"] = json!(15);
     let (h, ws) = open(cx, st);
     frame(cx, h);
-    let back = cx.read(|cx| ws.read(cx).terms.iter().map(|t| (t.title.clone(), t.cwd.clone(), t.surf.parser.screen().contents())).collect::<Vec<_>>());
+    let back = cx.read(|cx| ws.read(cx).terms.iter().map(|t| (t.title.clone(), t.cwd.clone(), t.surf.screen().screen().contents())).collect::<Vec<_>>());
     assert_eq!(back.len(), 1, "only the tabs of projects still here: {back:?}");
     assert_eq!((back[0].0.as_str(), back[0].1.as_str()), ("server", root.as_str()));
     assert!(back[0].2.contains("ready on :3000") && back[0].2.contains("restored"), "{}", back[0].2);
-    assert_eq!(crate::ui::chat::cliterm::FONT_SIZE(), 15.0, "the terminal font size setting");
-    crate::ui::chat::cliterm::set_font_size(13);
+    assert_eq!(crate::ui::termsurface::FONT_SIZE(), 15.0, "the terminal font size setting");
+    crate::ui::termsurface::set_font_size(13);
     cx.update(|cx| ws.update(cx, |w, cx| { w.open_term(cx); w.terms_snapshot(); }));
     let kept = cx.read(|cx| ws.read(cx).saved.terms.len());
     assert_eq!(kept, 2, "a new shell tab is kept too");
@@ -10797,4 +10827,87 @@ fn a_machine_stays_connected_with_no_project_and_the_globe_lists_it(cx: &mut Tes
     assert!(online(cx));
     crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
     let _ = std::fs::remove_dir_all(&home.dir);
+}
+
+/// (0.15.0) A project folder with a git repository, no .gitignore, its tracked files committed, and `n` new files under
+/// `folder` (500 per subfolder): the owner's ~/ai-lab (a .venv of 25,665 files no .gitignore names).
+fn untidy_repo(tag: &str, folders: &[(&str, usize)]) -> String {
+    let root = std::env::temp_dir().join(format!("tern-uitest-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root); std::fs::create_dir_all(root.join("app")).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+    std::fs::write(root.join("app/main.py"), "print(1)\n").unwrap();
+    let git = |a: &[&str]| { let o = std::process::Command::new("git").args(["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false"]).args(a).current_dir(&root).output().unwrap(); assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr)); };
+    git(&["init", "-q"]); git(&["add", "."]); git(&["commit", "-qm", "init"]);
+    std::fs::write(root.join("app/main.py"), "print(2)\n").unwrap();
+    for (f, n) in folders { for i in 0..*n { let sub = root.join(f).join(format!("d{}", i / 500)); if i % 500 == 0 { std::fs::create_dir_all(&sub).unwrap(); } std::fs::write(sub.join(format!("m{i}.py")), "x = 1\n").unwrap(); } }
+    assert!(!root.join(".gitignore").exists());
+    root.to_string_lossy().to_string()
+}
+
+/// (0.15.0) A repository with no .gitignore and 30,000 new files (25,000 in .venv, 5,000 in a folder of unknown name)
+/// opens and switches as fast as a normal project: git gives each folder as one entry, read off the window's thread,
+/// the tree shows them as new, and nothing depends on .gitignore. Measured, with a generous bound.
+#[gpui_kit::test]
+fn a_huge_untracked_folder_opens_and_switches_as_fast_as_a_normal_project(cx: &mut TestAppContext) {
+    let big = untidy_repo("ailab", &[(".venv/lib/site-packages", 25_000), ("experiments_out", 5_000)]);
+    let small = untidy_repo("tidy", &[]);
+    let mut st = state(json!([]), json!({}));
+    let p0 = st["projects"][0].clone();
+    let mut p1 = p0.clone(); p1["id"] = json!("big"); p1["name"] = json!("ai-lab"); p1["root"] = json!(big); p1["sessions"] = json!([]); p1["panes"] = json!([]);
+    let mut p2 = p0.clone(); p2["id"] = json!("small"); p2["name"] = json!("tidy"); p2["root"] = json!(small); p2["sessions"] = json!([]); p2["panes"] = json!([]);
+    st["projects"] = json!([p1, p2]); st["activeId"] = json!("big");
+    let t0 = std::time::Instant::now();
+    let (h, ws) = open(cx, st);
+    let git_of = |cx: &mut TestAppContext, id: &str| cx.read(|cx| ws.read(cx).saved.projects.iter().find(|p| p.id == id).map(|p| p.git.clone()).unwrap());
+    wait_for(cx, h, "git's status of ai-lab", |cx| !git_of(cx, "big").is_empty());
+    let opened = t0.elapsed();
+    let g = git_of(cx, "big");
+    assert_eq!(g.len(), 3, "one entry per new folder and the changed file: {:?}", g.iter().collect::<Vec<_>>());
+    assert_eq!(g.code(&format!("{big}/.venv/lib/site-packages/d3/m1600.py")), Some("?"), "a file in the folder still shows as new");
+    assert_eq!(g.code(&format!("{big}/app/main.py")), Some("M"));
+    clear_probes(); frame(cx, h);
+    assert!(drawn("gi-add"), "Add .venv to .gitignore? is offered (once, never needed)");
+    let switch = |cx: &mut TestAppContext, id: &str| { let t = std::time::Instant::now(); cx.update(|cx| ws.update(cx, |w, cx| { w.saved.active_id = Some(id.into()); w.refresh_project(); cx.notify(); })); frame(cx, h); frame(cx, h); t.elapsed() };
+    let (mut to_big, mut to_small) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    for _ in 0..5 { to_small = to_small.max(switch(cx, "small")); to_big = to_big.max(switch(cx, "big")); }
+    eprintln!("opened in {opened:?}; switching: to ai-lab at most {to_big:?}, to the tidy project at most {to_small:?}");
+    assert!(opened < std::time::Duration::from_secs(10), "opened in {opened:?}");
+    assert!(to_big < std::time::Duration::from_millis(1500) && to_big < to_small * 4 + std::time::Duration::from_millis(400), "switching to ai-lab {to_big:?}, to the tidy project {to_small:?}");
+    // Not now: never asked again for that folder
+    click(cx, h, "gi-no"); clear_probes(); frame(cx, h);
+    assert!(!drawn("gi-add"));
+    assert!(cx.read(|cx| ws.read(cx).project().is_some_and(|p| p.gitignore_asked == vec![".venv".to_string()])));
+    assert!(!std::path::Path::new(&big).join(".gitignore").exists(), "Not now changes nothing");
+    let _ = std::fs::remove_dir_all(&big); let _ = std::fs::remove_dir_all(&small);
+}
+
+/// (0.15.0) Writing 10,000 files reads git's status a bounded number of times: in a .venv (a dependency folder, by name)
+/// or in a folder git already gives as new, none; anywhere else, once a second at most.
+#[gpui_kit::test]
+fn writing_ten_thousand_files_reads_git_a_bounded_number_of_times(cx: &mut TestAppContext) {
+    let root = untidy_repo("storm", &[(".venv", 10), ("out", 10)]);
+    let mut st = state(json!([]), json!({})); st["projects"][0]["root"] = json!(root);
+    let (h, ws) = open(cx, st);
+    wait_for(cx, h, "git's status", |cx| cx.read(|cx| ws.read(cx).project().is_some_and(|p| p.git.len() == 3)));
+    let reads = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).tree.git_reads);
+    let storm = |cx: &mut TestAppContext, folder: &str| {
+        for b in 0..40 {
+            let paths: Vec<String> = (0..250).map(|i| { let n = b * 250 + i; let p = format!("{root}/{folder}/s{}/f{n}.py", n / 500); let _ = std::fs::create_dir_all(std::path::Path::new(&p).parent().unwrap()); std::fs::write(&p, "x").unwrap(); p }).collect();
+            cx.update(|cx| ws.update(cx, |w, cx| w.fs_apply(&root, &paths, false, false, cx)));
+            cx.executor().advance_clock(std::time::Duration::from_millis(100)); cx.run_until_parked(); frame(cx, h);
+        }
+        for _ in 0..3 { cx.executor().advance_clock(std::time::Duration::from_millis(600)); cx.run_until_parked(); frame(cx, h); }
+    };
+    // (the reads asked for while the window opened are done first)
+    for _ in 0..3 { cx.executor().advance_clock(std::time::Duration::from_millis(1100)); cx.run_until_parked(); frame(cx, h); }
+    wait_for(cx, h, "no read waiting", |cx| cx.read(|cx| { let t = &ws.read(cx).tree; t.git_busy.is_empty() && t.git_due.is_empty() && t.git_later.is_empty() }));
+    let n0 = reads(cx);
+    storm(cx, ".venv/lib"); storm(cx, "out/more");
+    assert_eq!(reads(cx), n0, "10,000 files in .venv and 10,000 in a folder already new: no read of git's status");
+    storm(cx, "src/gen");
+    let n = reads(cx) - n0;
+    // 40 batches over ~4 s of the test clock: once a second at most, and the last one
+    assert!((1..=7).contains(&n), "10,000 new files in a tracked place: {n} reads");
+    wait_for(cx, h, "the new folder shows", |cx| cx.read(|cx| ws.read(cx).project().is_some_and(|p| p.git.code(&format!("{root}/src/gen/s3/f1600.py")) == Some("?"))));
+    let _ = std::fs::remove_dir_all(&root);
 }

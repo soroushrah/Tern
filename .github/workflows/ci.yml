@@ -1,8 +1,9 @@
 # Every pull request and every push to main: run the tests (every test, on every system: nothing is skipped to save time).
 # Fast because of cargo-nextest (each test its own process, many at once; native/.config/nextest.toml: no retries) and
 # because a pull request only reads the build cache main saves (saving it took ~2 minutes on every run).
-# On main it also builds the release app, so the build cache a release tag uses is warm (a tag can only read
-# caches saved on the default branch): a release then compiles only Tern's own code.
+# Every run also builds the release app (a pull request's release build is checked before it merges); on main that build
+# saves the cache a release tag uses (a tag can only read caches saved on the default branch): a release then compiles
+# only Tern's own code.
 name: CI
 
 on:
@@ -27,6 +28,10 @@ jobs:
           shared-key: native-test
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@nextest
+      # DuckDB's engine, through Tern's own checked download (once, before the tests that use it run in parallel)
+      - name: DuckDB's engine
+        working-directory: native
+        run: TERN_DUCKDB_DOWNLOAD=1 cargo nextest run --profile ci --locked -E 'test(=core::db::duck::tests::duckdb_browse_tables_describe)'
       - name: Test
         working-directory: native
         run: cargo nextest run --profile ci --locked
@@ -48,12 +53,16 @@ jobs:
           shared-key: native-linux-${{ matrix.runner }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@nextest
+      - name: DuckDB's engine
+        working-directory: native
+        run: TERN_DUCKDB_DOWNLOAD=1 cargo nextest run --profile ci --locked --no-default-features -E 'test(=core::db::duck::tests::duckdb_browse_tables_describe)'
       - name: Engine tests (no window)
         working-directory: native
         run: cargo nextest run --profile ci --locked --no-default-features
 
-  warm-release-cache:
-    if: github.event_name == 'push'
+  # The release build, on every pull request too: code compiled only in tests (or only in release) once broke only the
+  # release build (0.14.2). It reads the dependencies main compiled; on main it saves them for release tags.
+  release-build:
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -63,6 +72,7 @@ jobs:
         with:
           workspaces: native
           shared-key: native-release
-      - name: Release build (fills the cache release tags use)
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Release build
         working-directory: native
-        run: cargo build --release
+        run: cargo build --release --locked

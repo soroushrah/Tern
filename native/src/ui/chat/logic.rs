@@ -10,7 +10,9 @@ use crate::ui::shell::Workspace;
 use futures::channel::oneshot;
 use gpui_kit::{Context, Window};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
+/// (0.15.0) The most files a project keeps marked as touched by Claude (the dot in the tree; the oldest go first).
+pub const TOUCHED_MAX: usize = 1000;
 
 pub const SPLIT_N: [(&str, usize); 5] = [("1", 1), ("2c", 2), ("2r", 2), ("3", 3), ("4", 4)];
 pub fn split_n(s: &str) -> usize { SPLIT_N.iter().find(|x| x.0 == s).map(|x| x.1).unwrap_or(1) }
@@ -63,7 +65,7 @@ pub fn ends_with_question(text: &str) -> bool {
         || (regex::Regex::new(r"\?[^?]{0,400}$").unwrap().is_match(&last600) && regex::Regex::new(r"\n\s*(?:[-*•]|\d+[.)])\s+").unwrap().is_match(&last600))
 }
 
-/// Everything about the Claude processes that is not saved: who is live, control requests waiting, the CLI typing queue.
+/// Everything about the Claude processes that is not saved: who is live, control requests waiting.
 #[derive(Default)]
 pub struct Live {
     /// files each session changed (the team's same-file word), and the overlaps already told
@@ -86,17 +88,11 @@ pub struct Live {
     pub pending_before: HashMap<String, String>,
     pub turn_gen: HashMap<String, u64>,
     pub ctl_wait: HashMap<String, oneshot::Sender<Result<Value, String>>>,
-    pub helpers: HashSet<String>,
-    pub cli_q: HashMap<String, VecDeque<Ev>>,
-    pub cli_busy: HashSet<String>,
-    /// (0.14.2) the plan windows Claude Code last sent with its answers, per account (`Workspace::acct_id`): a token's
-    /// limits come only this way, and two accounts never show each other's
-    pub rates: HashMap<String, crate::core::usage::Seen>,
-    pub screens: HashMap<String, vt100::Parser>,
+    /// (0.15.0) this computer's book of plan windows (`core::usage`): what its sessions' accounts last reported
+    /// (`Workspace::acct_id`; a token's limits come only this way, two accounts never show each other's), and what the
+    /// machine of a remote session said
+    pub plan_book: std::path::PathBuf,
     pub drafts: HashMap<String, String>,
-    /// CLI engine: lines waiting until the CLI has started (its SessionStart hook), so a first message is never typed too early
-    pub cli_ready: HashSet<String>,
-    pub cli_pending: HashMap<String, Vec<String>>,
     pub dirty: bool,
     /// how many times each session was changed: its conversation view redraws when this moves
     pub sess_ver: HashMap<String, u64>,
@@ -108,8 +104,6 @@ pub struct Live {
     pub test_sent: Vec<String>,
     /// UI tests: Claude Code's recorded answer to a control request, by its subtype (else "no Claude in tests")
     pub test_answers: std::collections::HashMap<String, Value>,
-    /// Why the CLI behind a chat could not be started, shown on its screen.
-    pub cli_start_err: HashMap<String, String>,
     /// Where each running Claude process's part of the conversation starts (to find background work it started).
     pub proc_from: HashMap<String, usize>,
     /// Sessions whose restart waits for your OK because Claude may still have background work running.
@@ -158,7 +152,7 @@ pub fn blank_session(w: &Workspace, title: String) -> Session { blank(w, title) 
 fn blank(w: &Workspace, title: String) -> Session {
     let st = &w.saved.settings;
     Session { id: store::uid(), title, mode: st.claude_mode.clone(), model_pref: Some(st.model.clone()).filter(|m| !m.is_empty()), effort: Some(st.effort.clone()).filter(|e| !e.is_empty()),
-        engine: (st.claude_engine.as_deref() == Some("cli")).then(|| "cli".into()), convo: Convo::default(), ..Default::default() }
+        convo: Convo::default(), ..Default::default() }
 }
 fn slim(msgs: &[Msg]) -> Vec<Msg> {
     msgs.iter().map(|m| match m {
@@ -360,19 +354,15 @@ impl Workspace {
 
     // ---------------------------------------------------------------- processes
     pub fn kill(&mut self, sid: &str) {
-        self.chat.cli_ready.remove(sid); self.chat.cli_pending.remove(sid);
         // (a session on another machine sends no end back to the device that stopped it: nothing to wait for)
         if self.chat.live.remove(sid) { if !crate::core::remote::is_remote(&self.cwd_for(sid)) { self.chat.intentional_stop.insert(sid.to_string()); } self.engines.stop(sid); }
-        self.chat.screens.remove(sid);
     }
     pub fn ensure_live(&mut self, sid: &str) -> Result<(), String> {
         if self.chat.live.contains(sid) && self.engines.alive(sid) { return Ok(()) }
         let o = self.start_opts(sid)?;
-        let cli = o.engine_cli;
         self.engines.start(sid, o, self.tx.clone())?;
         self.chat.live.insert(sid.to_string()); self.chat.model_fixed.remove(sid); self.chat.model_said.remove(sid);
         let n = self.sess(sid).map(|s| s.convo.msgs.len()).unwrap_or(0); self.chat.proc_from.insert(sid.to_string(), n);
-        if cli { self.chat.cli_ready.remove(sid); } else { self.chat.cli_ready.insert(sid.to_string()); }
         if let Some(s) = self.sess_mut(sid) { s.fork = false; s.convo.last_total = 0.0; s.restart = false; }
         Ok(())
     }
@@ -383,7 +373,7 @@ impl Workspace {
         // Tern's tools (databases, Docker, web) are in every session
         let (model, effort) = self.start_choice(sid);
         Ok(StartOpts { db_tools: true, cwd: cwd_of(p, Some(s)), resume: s.convo.cli_id.clone(), mode: s.mode.clone(), model, effort, fork: s.fork,
-            suggest: st.suggest_prompts, add_dirs: s.add_dirs.clone(), chrome: st.chrome, engine_cli: s.engine.as_deref() == Some("cli") && !crate::core::remote::is_remote(&cwd_of(p, Some(s))), tap: st.cli_live != Some(false), sid: String::new(), project: p.root.clone(), title: if s.named { s.title.clone() } else { String::new() }, role: s.role.clone().unwrap_or_default() })
+            suggest: st.suggest_prompts, add_dirs: s.add_dirs.clone(), chrome: st.chrome, sid: String::new(), project: p.root.clone(), title: if s.named { s.title.clone() } else { String::new() }, role: s.role.clone().unwrap_or_default() })
     }
     /// Start Claude ahead of the first message (on focus), so MCP servers are connected by the time you send.
     pub fn warm(&mut self, sid: &str) { if !self.chat.live.contains(sid) { self.touch(sid); let _ = self.ensure_live(sid); } }
@@ -392,29 +382,20 @@ impl Workspace {
         if std::env::var("TERN_NO_ENGINE").is_ok() && !crate::core::remote::test_machine(&self.cwd_for(sid)) { self.chat.test_sent.push(v.to_string()); return Ok(()) }
         self.ensure_live(sid)?;
         let line = v.to_string();
-        if !self.chat.cli_ready.contains(sid) { self.chat.cli_pending.entry(sid.to_string()).or_default().push(line); return Ok(()) }
         if self.engines.write(sid, &line).is_err() { self.chat.live.remove(sid); self.ensure_live(sid)?; self.engines.write(sid, &line)?; }
         Ok(())
     }
-    /// A control request on the session's channel; CLI sessions ask a hidden Stream helper for usage, models and side questions.
+    /// A control request on the session's channel (Claude is started for it when it is not running).
     pub fn ctl(&mut self, sid: &str, subtype: &str, extra: Value) -> oneshot::Receiver<Result<Value, String>> {
         let (tx, rx) = oneshot::channel();
-        let via_helper = self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) && ["get_usage", "list_models", "side_question", "initialize", "get_settings", "get_context_usage"].contains(&subtype);
-        let target = if via_helper { format!("{sid}~helper") } else { sid.to_string() };
-        let started = if std::env::var("TERN_NO_ENGINE").is_ok() { Ok(()) } else if via_helper {
-            if !self.engines.alive(&target) {
-                let Some(p) = self.proj_of(sid) else { let _ = tx.send(Err("session not found".into())); return rx };
-                let s = self.sess(sid); let o = StartOpts { db_tools: false, cwd: cwd_of(p, s), resume: None, mode: "default".into(), model: self.start_choice(sid).0, effort: None, fork: false, suggest: false, add_dirs: vec![], chrome: false, engine_cli: false, tap: false, sid: String::new(), ..Default::default() };
-                self.engines.start(&target, o, self.tx.clone()).map(|_| { self.chat.helpers.insert(target.clone()); })
-            } else { Ok(()) }
-        } else { self.ensure_live(sid) };
+        let started = if std::env::var("TERN_NO_ENGINE").is_ok() { Ok(()) } else { self.ensure_live(sid) };
         if let Err(e) = started { let _ = tx.send(Err(e)); return rx }
-        self.touch(&target);
+        self.touch(sid);
         let id = rid();
         let mut req = json!({ "subtype": subtype }); if let (Some(o), Some(e)) = (req.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
         // UI tests (no Claude): note the request like a written line, and answer that there is no Claude
         if std::env::var("TERN_NO_ENGINE").is_ok() { self.chat.test_sent.push(json!({ "type": "control_request", "request_id": id, "request": req }).to_string()); let _ = tx.send(self.chat.test_answers.get(subtype).cloned().ok_or_else(|| "no Claude in tests".to_string())); return rx }
-        match self.engines.write(&target, &json!({ "type": "control_request", "request_id": id, "request": req }).to_string()) {
+        match self.engines.write(sid, &json!({ "type": "control_request", "request_id": id, "request": req }).to_string()) {
             Ok(()) => { self.chat.ctl_wait.insert(id, tx); }
             Err(e) => { let _ = tx.send(Err(e)); }
         }
@@ -428,17 +409,11 @@ impl Workspace {
         if !terns_own { if let Some(s) = &sid { self.chat.user_stopped.remove(s); } else if let Some(s) = self.project().and_then(|p| p.active_session.clone()) { self.chat.user_stopped.remove(&s); } }
         let sid = match sid.or_else(|| self.project().and_then(|p| p.active_session.clone())) { Some(s) => s, None => self.new_session(cx) };
         let Some(s) = self.sess(&sid) else { return };
-        let busy = is_busy(s); let cli = s.engine.as_deref() == Some("cli");
-        if busy && cli { // the CLI queues it itself (and may take it into the turn that is running)
-            if let Some(s) = self.sess_mut(&sid) { s.convo.msgs.push(Msg::User { text: text.clone(), images: images.clone() }); }
-            let line = json!({ "type": "user", "message": { "role": "user", "content": to_blocks(&text, &images) } });
-            if let Err(e) = self.write_line(&sid, &line) { self.flash(&e.chars().take(120).collect::<String>(), cx); }
-            cx.notify(); return;
-        }
+        let busy = is_busy(s);
         // Claude reads it at its next step (once the command or tool it is running ends), as in the CLI, instead of after the
         // whole turn; until then it is shown as queued, then in the conversation where Claude took it in (its echo)
         if busy {
-            let uuid = crate::clieng::new_uuid();
+            let uuid = crate::core::session::new_uuid();
             let line = json!({ "type": "user", "uuid": uuid, "message": { "role": "user", "content": to_blocks(&text, &images) } });
             match self.write_line(&sid, &line) {
                 Ok(()) => if let Some(s) = self.sess_mut(&sid) { s.convo.queued.push(session::Queued { text, images, uuid }); },
@@ -473,16 +448,15 @@ impl Workspace {
         if !self.chat.live.contains(sid) { if let Some(s) = self.sess_mut(sid) { s.convo.status = Status::Idle; } cx.notify(); return }
         let _ = self.engines.write(sid, &control(json!({ "subtype": "interrupt" })).to_string());
         fn walk(l: &[Msg], out: &mut Vec<String>) { for m in l { if let Msg::Tool(t) = m { if let Some(a) = &t.agent { if a.status == claude::AgentStatus::Running { if let Some(id) = &a.task_id { out.push(id.clone()); } } } walk(&t.kids, out); } } }
-        let (ids, cli) = { let s = self.sess(sid); let mut v = vec![]; if let Some(s) = s { walk(&s.convo.msgs, &mut v); v.extend(s.convo.tasks.iter().map(|t| t.id.clone())); } (v, s.is_some_and(|s| s.engine.as_deref() == Some("cli"))) };
-        if !cli { for tid in ids.into_iter().collect::<HashSet<_>>() { let _ = self.engines.write(sid, &control(json!({ "subtype": "stop_task", "task_id": tid })).to_string()); } }
+        let ids = { let mut v = vec![]; if let Some(s) = self.sess(sid) { walk(&s.convo.msgs, &mut v); v.extend(s.convo.tasks.iter().map(|t| t.id.clone())); } v };
+        for tid in ids.into_iter().collect::<HashSet<_>>() { let _ = self.engines.write(sid, &control(json!({ "subtype": "stop_task", "task_id": tid })).to_string()); }
         let generation = *self.chat.turn_gen.get(sid).unwrap_or(&0); let sid = sid.to_string();
         cx.spawn(async move |w, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(3000)).await;
             let _ = w.update(cx, |w, cx| {
                 let still = w.sess(&sid).is_some_and(is_busy) && *w.chat.turn_gen.get(&sid).unwrap_or(&0) == generation;
-                // Claude is never ended here while it has background work (it would die with it), and the CLI never (Esc
-                // in the CLI does not end it either): ask it once more to stop
-                if still && (cli || w.bg_work(&sid)) { let _ = w.engines.write(&sid, &control(json!({ "subtype": "interrupt" })).to_string()); return }
+                // Claude is never ended here while it has background work (it would die with it): ask it once more to stop
+                if still && w.bg_work(&sid) { let _ = w.engines.write(&sid, &control(json!({ "subtype": "interrupt" })).to_string()); return }
                 if still {
                     w.kill(&sid);
                     if let Some(s) = w.sess_mut(&sid) { let lt = s.convo.last_total; session::reduce(&mut s.convo, Ev::Result { error: false, interrupted: true, text: String::new(), cost: lt, ms: 0, turns: 0, usage: Usage::default(), windows: HashMap::new(), denials: vec![], model: None }, claude::now_ms()); s.convo.last_total = 0.0; }
@@ -524,56 +498,15 @@ impl Workspace {
         cx.notify();
     }
     pub fn set_mode(&mut self, sid: &str, mode: &str, cx: &mut Context<Self>) {
-        let Some(s) = self.sess(sid) else { return };
-        let cli = s.engine.as_deref() == Some("cli"); let live = self.chat.live.contains(sid);
-        if cli && live && !is_busy(s) && self.bg_work(sid) { // switching means a restart, which waits for your OK
-            let cur = s.mode.clone();
-            if let Some(s) = self.sess_mut(sid) { s.pending_mode = (mode != cur).then(|| mode.to_string()); s.restart = mode != cur; }
-            if mode != cur { self.chat.restart_wait.insert(sid.to_string()); }
-            cx.notify(); return;
-        }
-        if cli && live && is_busy(s) { // the CLI keeps its mode until the turn ends; the chip shows both
-            let cur = s.mode.clone();
-            if let Some(s) = self.sess_mut(sid) { s.pending_mode = (mode != cur).then(|| mode.to_string()); s.restart = mode != cur; }
-            cx.notify(); return;
-        }
-        if let Some(s) = self.sess_mut(sid) { s.mode = mode.to_string(); s.pending_mode = None; }
+        if self.sess(sid).is_none() { return }
+        let live = self.chat.live.contains(sid);
+        if let Some(s) = self.sess_mut(sid) { s.mode = mode.to_string(); }
         cx.notify();
-        if cli { // the CLI starts again in that mode (same conversation); a quick series of clicks restarts it once
-            let generation = { let g = self.mode_gen.entry(sid.to_string()).or_insert(0); *g += 1; *g }; let sid = sid.to_string();
-            cx.spawn(async move |w, cx| {
-                cx.background_executor().timer(std::time::Duration::from_millis(900)).await;
-                let _ = w.update(cx, |w, cx| {
-                    if w.mode_gen.get(&sid) != Some(&generation) || !w.chat.live.contains(&sid) { return }
-                    if w.sess(&sid).is_some_and(is_busy) { if let Some(s) = w.sess_mut(&sid) { s.restart = true; } } else { w.restart_session(&sid, cx); }
-                });
-            }).detach();
-            return;
-        }
         if live { let _ = self.write_line(sid, &control(json!({ "subtype": "set_permission_mode", "mode": mode }))); }
-    }
-    pub fn set_engine(&mut self, sid: &str, engine: &str, cx: &mut Context<Self>) {
-        let Some(s) = self.sess(sid) else { return };
-        if is_busy(s) { self.flash("Wait until Claude has finished, then switch", cx); return }
-        if self.bg_work(sid) { self.flash("Claude still has background work running; switch when it is done", cx); return }
-        if let Some(s) = self.sess_mut(sid) { s.engine = (engine == "cli").then(|| "cli".to_string()); s.cli_term = None; }
-        self.kill(sid);
-        self.flash(if engine == "cli" { "CLI engine: the real interactive claude runs behind this chat" } else { "Stream engine (claude -p)" }, cx);
-    }
-    /// Show or hide the real CLI behind a chat. Showing it starts the CLI when it is not running (a session not typed in
-    /// yet, or one put to sleep): it used to say "Starting the CLI…" and wait for something else to start it.
-    pub fn show_cli_term(&mut self, sid: &str, on: bool, cx: &mut Context<Self>) {
-        if std::env::var("TERN_DEBUG").is_ok() { eprintln!("show_cli_term {sid} {on}"); }
-        if let Some(s) = self.sess_mut(sid) { s.cli_term = on.then(|| "manual".to_string()); }
-        if on && self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) {
-            self.touch(sid);
-            if let Err(e) = self.ensure_live(sid) { self.chat.cli_start_err.insert(sid.to_string(), e); } else { self.chat.cli_start_err.remove(sid); }
-        }
-        cx.notify();
     }
     /// (0.14.1) The one answer to "what does this session's Claude start with": its own model and effort, else the app's
     /// defaults (`core::models::start_model`). Every start of its Claude (a message, a resume after a restart or an
-    /// update, a restart for a new effort or mode, its hidden helper, the CLI engine, a machine) uses it.
+    /// update, a restart for a new effort or mode, a machine) uses it.
     pub fn start_choice(&self, sid: &str) -> (Option<String>, Option<String>) {
         let st = &self.saved.settings;
         let s = self.sess(sid);
@@ -598,7 +531,6 @@ impl Workspace {
         self.persist();
         // not running: the choice is its next start's
         if !self.chat.live.contains(sid) { self.model_change_to(sid, Change::Confirmed(new), cx); return }
-        if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) { self.restart_session(sid, cx); self.model_change_to(sid, Change::Confirmed(new), cx); return }
         self.chat.model_fixed.insert(sid.to_string());
         self.model_change_to(sid, Change::Requested(new.clone()), cx);
         let rx = self.ctl(sid, "set_model", json!({ "model": new }));
@@ -628,13 +560,6 @@ impl Workspace {
         let (r, c) = (crate::core::models::short(&running), crate::core::models::short(&chosen));
         if let Some(s) = self.sess_mut(sid) { s.convo.msgs.push(Msg::Notice { text: format!("Claude Code switched to {r}: this session's model is {c}. Claude Code gave no reason (a usage limit of {c} is the usual one: /usage)") }); }
         if !self.chat.live.contains(sid) || !self.chat.model_fixed.insert(sid.to_string()) { cx.notify(); return }
-        // the CLI engine takes a model only at its start: it starts again with it (after this turn when busy)
-        if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) {
-            let busy = self.sess(sid).is_some_and(is_busy);
-            if let Some(s) = self.sess_mut(sid) { s.convo.msgs.push(Msg::Notice { text: format!("Claude starts again with {c}") }); if busy { s.restart = true; } }
-            if !busy { self.restart_session(sid, cx); }
-            return
-        }
         let rx = self.ctl(sid, "set_model", json!({ "model": chosen }));
         let sid = sid.to_string();
         cx.spawn(async move |w, cx| { let ok = confirmed(rx, cx).await; let _ = w.update(cx, |w, cx| {
@@ -684,8 +609,8 @@ impl Workspace {
         let Some(s) = self.sess(sid) else { return false };
         if !self.chat.live.contains(sid) { return false }
         if !s.convo.tasks.is_empty() { return true }
-        // a task Claude Code reports (stream engine) is exact: working until it says it ended. A background shell with no
-        // reports (the CLI engine does not send them) counts as working, to be safe.
+        // a task Claude Code reports is exact: working until it says it ended. A background shell or agent of this
+        // process counts as working too, to be safe (its report may not have come yet).
         fn bg(m: &Msg) -> bool { match m { Msg::Tool(t) => (match &t.agent {
             // a named agent (a teammate) lives in the process even when idle, waiting for messages
             Some(a) => a.status == claude::AgentStatus::Running || (t.is_agent() && t.input.as_ref().is_some_and(|i| i["name"].as_str().is_some_and(|n| !n.is_empty()))),
@@ -698,7 +623,7 @@ impl Workspace {
     pub fn restart_now(&mut self, sid: &str, cx: &mut Context<Self>) {
         self.chat.restart_wait.remove(sid);
         self.kill(sid);
-        if let Some(s) = self.sess_mut(sid) { s.restart = false; s.convo.status = Status::Idle; if let Some(m) = s.pending_mode.take() { s.mode = m; } }
+        if let Some(s) = self.sess_mut(sid) { s.restart = false; s.convo.status = Status::Idle; }
         let sid = sid.to_string();
         cx.spawn(async move |w, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
@@ -710,7 +635,6 @@ impl Workspace {
         cx.notify();
     }
     pub fn background_tool(&mut self, sid: &str, tool_use_id: &str, cx: &mut Context<Self>) {
-        if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) { let _ = self.engines.keys(sid, "\x02"); self.flash("Sent Ctrl+B to the CLI (run in the background)", cx); return }
         let rx = self.ctl(sid, "background_tasks", json!({ "tool_use_id": tool_use_id }));
         cx.spawn(async move |w, cx| { let r = rx.await; let _ = w.update(cx, |w, cx| match r { Ok(Ok(v)) => w.flash(if v["backgrounded"].as_bool() == Some(true) { "Running in the background" } else { "That command is not running any more" }, cx), Ok(Err(e)) => w.flash(&e, cx), _ => {} }); }).detach();
     }
@@ -776,7 +700,7 @@ impl Workspace {
         let mut f = blank(self, format!("↳ {}", s.title).chars().take(32).collect());
         let msgs: Vec<Msg> = s.convo.msgs.iter().filter(|m| !matches!(m, Msg::Checkpoint { .. })).cloned().collect();
         f.convo.msgs = msgs[msgs.len().saturating_sub(200)..].to_vec(); f.convo.cli_id = s.convo.cli_id.clone(); f.fork = true; f.mode = s.mode.clone(); f.model_pref = s.model_pref.clone();
-        f.effort = s.effort.clone(); f.cwd = s.cwd.clone(); f.wt = s.wt.clone(); f.convo.usage = s.convo.usage; f.convo.ctx = s.convo.ctx; f.convo.window = s.convo.window; f.convo.info = s.convo.info.clone(); f.engine = s.engine.clone();
+        f.effort = s.effort.clone(); f.cwd = s.cwd.clone(); f.wt = s.wt.clone(); f.convo.usage = s.convo.usage; f.convo.ctx = s.convo.ctx; f.convo.window = s.convo.window; f.convo.info = s.convo.info.clone();
         let id = f.id.clone();
         if let Some(p) = self.saved.projects.iter_mut().find(|p| p.sessions.iter().any(|x| x.id == sid)) { p.sessions.push(f); }
         self.set_session(&id, cx); self.show_claude = true;
@@ -898,21 +822,16 @@ impl Workspace {
 
     // ---------------------------------------------------------------- events from Claude
     pub fn on_engine(&mut self, id: String, ev: EngineEv, window: &mut Window, cx: &mut Context<Self>) {
-        if std::env::var("TERN_DEBUG").is_ok() { match &ev { EngineEv::Line(l) => eprintln!("[{id}] line {}", l.chars().take(300).collect::<String>()), EngineEv::Stderr(e) => eprintln!("[{id}] stderr {e}"), EngineEv::Exited(c) => eprintln!("[{id}] exit {c}"), EngineEv::Screen(b) => eprintln!("[{id}] screen {} bytes", b.len()) } }
+        if std::env::var("TERN_DEBUG").is_ok() { match &ev { EngineEv::Line(l) => eprintln!("[{id}] line {}", l.chars().take(300).collect::<String>()), EngineEv::Stderr(e) => eprintln!("[{id}] stderr {e}"), EngineEv::Exited(c) => eprintln!("[{id}] exit {c}") } }
         let line = match ev {
-            EngineEv::Screen(b) => { let p = self.chat.screens.entry(id.clone()).or_insert_with(|| vt100::Parser::new(40, 120, 2000)); p.process(&b); if std::env::var("TERN_DEBUG").is_ok() { let _ = std::fs::write("/tmp/tern-native-screen.txt", p.screen().contents()); }
-                // the CLI's screen changes many times a second while it works; redraw only when it is on screen (>_)
-                if self.sess(&id).is_some_and(|s| s.cli_term.is_some()) { cx.notify(); } return }
             EngineEv::Line(l) => l,
             EngineEv::Stderr(e) => {
-                if id.ends_with("~helper") { return }
                 // not trusted yet: a card offers to trust the folder (it is not an error)
                 if crate::core::trust::is_untrusted_notice(&e) { if let Some(cwd) = self.proj_of(&id).zip(self.sess(&id)).map(|(p, s)| cwd_of(p, Some(s))) { self.chat.untrusted.insert(id.clone(), cwd); } let rest: Vec<&str> = e.lines().filter(|l| !crate::core::trust::is_untrusted_notice(l)).collect(); if rest.iter().all(|l| l.trim().is_empty()) { cx.notify(); return } }
                 let t = e.trim(); if !t.is_empty() { let t: String = t.chars().take(400).collect(); if let Some(s) = self.sess_mut(&id) { s.convo.msgs.push(Msg::Error { text: t }); } }
                 cx.notify(); return
             }
             EngineEv::Exited(_) => {
-                if id.ends_with("~helper") { self.chat.helpers.remove(&id); return }
                 self.chat.live.remove(&id);
                 let mut crashed = false;
                 let planned = self.chat.intentional_stop.remove(&id);
@@ -937,7 +856,6 @@ impl Workspace {
                 }
             }
         }
-        if id.ends_with("~helper") { return }
         if self.proj_of(&id).is_none() { return }
         // a session on another machine, shown on several devices: what another device wrote, and Claude's count
         if line.starts_with("{\"type\":\"tern_echo\"") { self.remote_echo(&id, &line); cx.notify(); return }
@@ -955,62 +873,16 @@ impl Workspace {
             return
         }
         if crate::core::remote::is_remote(&self.cwd_for(&id)) && crate::core::remote::proto::turn_line(&line) { if let Some(s) = self.sess_mut(&id) { s.remote_rev += 1; } }
-        if !self.chat.cli_ready.contains(&id) && line.contains("\"subtype\":\"init\"") { // the CLI is up: send what waited
-            self.chat.cli_ready.insert(id.clone());
-            for l in self.chat.cli_pending.remove(&id).unwrap_or_default() { let _ = self.engines.write(&id, &l); }
-        }
         self.touch(&id);
-        let cwd = self.cwd_for(&id); let cli = self.sess(&id).is_some_and(|s| s.engine.as_deref() == Some("cli"));
-        for ev in claude::parse(&line, &cwd) { if cli { self.cli_queue(&id, ev, cx); } else { self.apply_ev(&id, ev, window, cx); } }
+        let cwd = self.cwd_for(&id);
+        for ev in claude::parse(&line, &cwd) { self.apply_ev(&id, ev, window, cx); }
         cx.notify();
-    }
-    fn is_dup_text(&self, id: &str, ev: &Ev) -> bool {
-        let Ev::Blocks { blocks, parent: None, .. } = ev else { return false };
-        let [Msg::Text { text, .. }] = blocks.as_slice() else { return false };
-        let Some(s) = self.sess(id) else { return false };
-        if s.convo.msgs.iter().any(|m| matches!(m, Msg::Text { open: true, .. })) { return false }
-        let last_user = s.convo.msgs.iter().rposition(|m| matches!(m, Msg::User { .. })).map(|i| i + 1).unwrap_or(0);
-        s.convo.msgs[last_user..].iter().any(|m| matches!(m, Msg::Text { text: t, .. } if t.trim() == text.trim()))
-    }
-    /// CLI engine: a paragraph the CLI logged whole is written out quickly (like streaming), keeping later events in order.
-    fn cli_queue(&mut self, id: &str, ev: Ev, cx: &mut Context<Self>) {
-        self.chat.cli_q.entry(id.to_string()).or_default().push_back(ev);
-        if !self.chat.cli_busy.insert(id.to_string()) { return }
-        let id = id.to_string();
-        cx.spawn(async move |w, cx| {
-            loop {
-                let next = w.update(cx, |w, _| w.chat.cli_q.get_mut(&id).and_then(|q| q.pop_front())).ok().flatten();
-                let Some(next) = next else { break };
-                if w.read_with(cx, |w, _| w.is_dup_text(&id, &next)).unwrap_or(false) { continue }
-                let text = match &next { Ev::Blocks { blocks, parent: None, streamed: false, .. } if blocks.len() == 1 => if let Msg::Text { text, .. } = &blocks[0] { text.clone() } else { String::new() }, _ => String::new() };
-                if !text.is_empty() {
-                    let _ = w.update(cx, |w, cx| { if let Some(s) = w.sess_mut(&id) { session::reduce(&mut s.convo, Ev::Start { block: claude::Block::Text, id: None, name: None }, claude::now_ms()); } cx.notify(); });
-                    let chars: Vec<char> = text.chars().collect();
-                    let total = (chars.len() * 3).clamp(120, 900); let steps = (total / 16).max(1); let size = chars.len().div_ceil(steps).max(1);
-                    // the effect never holds the chat back: once anything else is waiting (a tool, the end of the turn, a
-                    // question), the rest of the paragraph is written at once, so the chat is never behind the CLI
-                    let mut at = 0;
-                    while at < chars.len() {
-                        let behind = w.read_with(cx, |w, _| w.chat.cli_q.get(&id).is_some_and(|q| !q.is_empty())).unwrap_or(true);
-                        let end = if behind { chars.len() } else { (at + size).min(chars.len()) };
-                        let piece: String = chars[at..end].iter().collect(); at = end;
-                        let _ = w.update(cx, |w, cx| { if let Some(s) = w.sess_mut(&id) { session::reduce(&mut s.convo, Ev::Delta { block: claude::Block::Text, text: piece }, claude::now_ms()); } cx.notify(); });
-                        if at < chars.len() { cx.background_executor().timer(std::time::Duration::from_millis(16)).await; }
-                    }
-                    let _ = w.update(cx, |w, _| { if let Some(s) = w.sess_mut(&id) { session::reduce(&mut s.convo, Ev::Stop, claude::now_ms()); } });
-                }
-                let _ = w.update_in(cx, |w, window, cx| { w.apply_ev(&id, next, window, cx); cx.notify(); });
-            }
-            let _ = w.update(cx, |w, _| { w.chat.cli_busy.remove(&id); });
-        }).detach();
     }
     /// One event into the session, and what follows from it: files touched, notifications, end of turn.
     pub fn apply_ev(&mut self, id: &str, ev: Ev, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.sess(id).is_some_and(|s| s.engine.as_deref() == Some("cli")) && self.is_dup_text(id, &ev) { return }
         if let Ev::Rate { five, week } = &ev {
             let Some(acct) = self.proj_of(id).map(|p| self.acct_id(p)) else { return };
-            let r = self.chat.rates.entry(acct).or_default();
-            if five.is_some() { r.five = five.clone(); } if week.is_some() { r.week = week.clone(); }
+            crate::core::usage::note(&self.chat.plan_book, &acct, crate::core::usage::Seen { five: five.clone(), week: week.clone(), at: claude::now_ms() });
             return
         }
         let name = self.proj_of(id).map(|p| p.name.clone()).unwrap_or_default();
@@ -1032,16 +904,9 @@ impl Workspace {
         if let Ev::Perm { tool, input, .. } = &ev { if tool == "ExitPlanMode" { let plan = input["plan"].as_str().unwrap_or("").to_string(); self.team_plan(id, &plan, cx); } }
         match &ev {
             Ev::Blocks { touched, .. } if !touched.is_empty() && !wt => {
-                if let Some(p) = self.proj_of(id).map(|p| p.id.clone()) { if let Some(pm) = self.saved.projects.iter_mut().find(|x| x.id == p) { for t in touched { if !pm.touched.contains(t) { pm.touched.push(t.clone()); } } } }
+                if let Some(p) = self.proj_of(id).map(|p| p.id.clone()) { if let Some(pm) = self.saved.projects.iter_mut().find(|x| x.id == p) { for t in touched { if !pm.touched.contains(t) { pm.touched.push(t.clone()); } } let n = pm.touched.len(); if n > TOUCHED_MAX { pm.touched.drain(..n - TOUCHED_MAX); } } }
                 self.reload_clean(cx); self.refresh_git();
             }
-            Ev::Tern { what, mode, text } => match what.as_str() {
-                "mode" => if let Some(m) = mode { let m = m.clone(); if let Some(s) = self.sess_mut(id) { s.mode = m; } },
-                "terminal_done" => if let Some(s) = self.sess_mut(id) { s.cli_wait = None; if s.cli_term.as_deref() == Some("auto") { s.cli_term = None; } },
-                "cli_waiting" => { let t = text.clone().unwrap_or("It is asking something only the CLI can take".into()); if let Some(s) = self.sess_mut(id) { s.cli_wait = Some(t.clone()); } if !focused { files::notify("Claude is waiting in the CLI", &format!("{name}: {t}")); } }
-                "terminal" => { let t = text.clone(); if let Some(s) = self.sess_mut(id) { if s.cli_term.is_none() { s.cli_term = Some("auto".into()); } s.cli_why = t.clone(); } if !focused { files::notify("Claude needs you in the CLI", &format!("{name}: {}", t.unwrap_or("a dialog is open".into()))); } }
-                _ => {}
-            },
             Ev::Perm { .. } if db_auto.is_some() => {}
             Ev::Perm { tool, input, .. } if !focused => files::notify(&format!("{name} needs your answer"), &match tool.as_str() { "AskUserQuestion" => input["questions"][0]["question"].as_str().unwrap_or("A question").chars().take(180).collect::<String>(), "ExitPlanMode" => "A plan to approve".to_string(), t => format!("May it use {}?", t.trim_start_matches("mcp__tern-db__").trim_start_matches("mcp__")) }),
             Ev::Result { error, interrupted, .. } => after = Some((*error, *interrupted)),
@@ -1088,7 +953,7 @@ impl Workspace {
         if !self.window_active { files::notify(if failed { "Claude hit an error" } else { "Claude finished" }, &p.name); }
         if s.restart {
             if self.bg_work(sid) { self.chat.restart_wait.insert(sid.to_string()); }
-            else { self.kill(sid); if let Some(x) = self.sess_mut(sid) { x.restart = false; if let Some(m) = x.pending_mode.take() { x.mode = m; } } }
+            else { self.kill(sid); if let Some(x) = self.sess_mut(sid) { x.restart = false; } }
         }
         if let Some(next) = s.queue.first().cloned() {
             if let Some(x) = self.sess_mut(sid) { x.queue.remove(0); }
@@ -1100,7 +965,7 @@ impl Workspace {
     fn maybe_suggest(&mut self, sid: &str, cx: &mut Context<Self>) {
         if !self.saved.settings.suggest_prompts { return }
         let Some(s) = self.sess(sid) else { return };
-        if s.engine.as_deref() == Some("cli") || s.convo.status != Status::Done { return }
+        if s.convo.status != Status::Done { return }
         let turn = s.convo.turns; let sid = sid.to_string();
         cx.spawn(async move |w, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
@@ -1118,15 +983,13 @@ impl Workspace {
             let _ = w.update(cx, |w, cx| { if let Some(s) = w.sess_mut(&sid) { if !sug.is_empty() && s.convo.turns == turn && s.convo.suggestion.is_none() && s.convo.status == Status::Done { s.convo.suggestion = Some(sug); } } cx.notify(); });
         }).detach();
     }
-    /// Hidden helper processes and idle language servers are ended after a while.
+    /// Idle language servers are ended after a while.
     pub fn reap_idle(&mut self) {
         // projects nobody touched for a while give back their language servers (reopened on the next file)
         let now_s = claude::now_ms() / 1000;
         if let Some(a) = self.saved.active_id.clone() { if let Some(p) = self.saved.projects.iter_mut().find(|p| p.id == a) { p.last_active = now_s; } }
         let idle: Vec<String> = self.saved.projects.iter().filter(|p| Some(&p.id) != self.saved.active_id.as_ref() && now_s.saturating_sub(p.last_active) > 10 * 60).map(|p| p.root.clone()).collect();
         for r in idle { self.lsp.stop_root(Some(&r)); }
-        let warm = self.saved.settings.keep_warm_min.max(1) * 60_000; let now = claude::now_ms();
-        for h in self.chat.helpers.clone() { if now - self.chat.touched_at.get(&h).copied().unwrap_or(0) > warm { self.chat.helpers.remove(&h); self.engines.stop(&h); } }
         // Claude itself is never stopped for being idle: a shell or agent it runs in the background would die with it
         // ("Background shell command didn't finish before the previous session ended"), which the CLI never does
     }

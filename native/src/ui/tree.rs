@@ -33,6 +33,13 @@ pub struct TreeState { pub dirs: HashMap<String, Vec<Entry>>, pub scroll: gpui_k
     pub due: bool,
     /// when git's status was last read for changes (at most once a second)
     pub git_at: u64,
+    /// (0.15.0) git's status asked for these project folders (read in the background at the next frame), and the ones
+    /// being read (true: asked again meanwhile, read once more after)
+    pub git_due: std::collections::HashSet<String>, pub git_busy: HashMap<String, bool>,
+    /// projects whose git status is read when the once-a-second wait ends
+    pub git_later: std::collections::HashSet<String>,
+    /// how many times git's status was read (tests: a storm of changes is a few reads)
+    pub git_reads: usize,
     /// a project on another Mac: the last change read there, and whether its Tern can tell (older ones cannot)
     pub rseq: HashMap<String, u64>, pub rpoll: bool, pub rold: std::collections::HashSet<String>,
     /// (0.9.3) the open file the tree was last brought to, and the one whose folders were asked for (a remote one comes later)
@@ -59,9 +66,10 @@ pub fn rows(st: &TreeState, root: &str, expanded: &HashMap<String, bool>) -> Vec
 }
 
 /// One row (.trow): 28px, radius 8, indent 10 + 16 per level.
-pub fn row(t: &Theme, r: &RowInfo, active: bool, sel: bool, git: &HashMap<String, String>, touched: bool) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let g = git.get(&r.path).cloned();
-    let dirty = r.is_dir && !r.open && git.keys().any(|k| k.starts_with(&format!("{}/", r.path)));
+pub fn row(t: &Theme, r: &RowInfo, active: bool, sel: bool, git: &crate::core::gitstat::GitMap, touched: bool) -> gpui_kit::Stateful<gpui_kit::Div> {
+    // (0.15.0) looked up in the sorted map: a closed folder's dot no longer goes through every change at each frame
+    let g = git.code(&r.path).map(str::to_string);
+    let dirty = r.is_dir && !r.open && git.changed_under(&r.path);
     div().id(SharedString::from(format!("t:{}", r.path))).h(px(28.)).w_full().flex().items_center().gap(px(7.)).pr(px(12.)).rounded(px(8.))
         .pl(px(10. + r.depth as f32 * 16.)).text_color(t.tree_tx).hover(|s| s.bg(t.hover))
         .when(sel && !active, |d| d.bg(t.blue.opacity(0.14)))

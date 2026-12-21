@@ -574,7 +574,7 @@ impl Workspace {
             else { format!("{}{} match{} in {} file{}", if s.truncated { "first " } else { "" }, s.hits.len(), if s.hits.len() == 1 { "" } else { "es" }, s.nfiles, if s.nfiles == 1 { "" } else { "s" }) }
         } else if s.state == "indexing" { "Indexing…".into() }
         else if s.syms_state == "indexing" && tab != "files" && tab != "recent" && tab != "actions" { "Indexing symbols…".into() }
-        else if s.capped { format!("first {} files (the limit)", s.count) } else if s.syms_capped { format!("symbols: the first {} (the limit)", findex::MAX_SYMS) } else { String::new() };
+        else if s.capped { format!("over {} files: read from disk", crate::ui::files::fmt_n(s.count)) } else if s.syms_capped { format!("symbols: the first {} (the limit)", findex::MAX_SYMS) } else { String::new() };
         let note = s.note.clone();
         div().w(fit_w(780.)).max_h(ov_max(640.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
             .when(is_text, |d| d.key_context("FindInFiles"))

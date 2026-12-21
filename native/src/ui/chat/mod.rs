@@ -1,10 +1,9 @@
 //! The Claude panel (ClaudePanel.tsx): session tabs, split panes, each pane's conversation (virtual list that follows
-//! new output), the dock (/ menu, @ files, sub-agents, background tasks, plan progress, queue, changes, CLI waiting) and
-//! the message box with its chips. Overlays: sub-agent view, screens, model/effort picker, find bar, the CLI screen.
+//! new output), the dock (/ menu, @ files, sub-agents, background tasks, plan progress, queue, changes) and the message
+//! box with its chips. Overlays: sub-agent view, screens, model/effort picker, find bar.
 pub mod logic;
 pub mod rows;
 pub mod screens;
-pub mod cliterm;
 pub mod admin;
 pub mod scroller;
 pub mod vlist;
@@ -46,11 +45,11 @@ fn status_color(t: &Theme, s: Status) -> Hsla { match s { Status::Working => t.c
 /// A pane being dragged by its grip (drop it on another pane to swap them).
 #[derive(Clone)]
 pub struct PaneDrag { pub from: usize, pub title: String }
-/// Something dragged inside Tern: a tab (`piece`: what it is, so a drag can take it to any window; 0.14.1), a row of
-/// the file tree ("tree"), a bookmark ("bookmark").
+/// Something dragged inside Tern: a tab (`piece`: what it is, so a drag can take it to any window; 0.14.1; `bar`: the
+/// bar it is taken from, 0.15.0: an editor group's own), a row of the file tree ("tree"), a bookmark ("bookmark").
 #[derive(Clone)]
-pub struct TabDrag { pub kind: &'static str, pub id: String, pub title: String, pub piece: Option<crate::core::store::Piece> }
-impl TabDrag { pub fn tab(piece: crate::core::store::Piece, title: String) -> TabDrag { TabDrag { kind: "tab", id: format!("{}:{}", piece.kind, piece.id), title, piece: Some(piece) } } }
+pub struct TabDrag { pub kind: &'static str, pub id: String, pub title: String, pub piece: Option<crate::core::store::Piece>, pub bar: String }
+impl TabDrag { pub fn tab(piece: crate::core::store::Piece, bar: &str, title: String) -> TabDrag { TabDrag { kind: "tab", id: format!("{}:{}", piece.kind, piece.id), title, piece: Some(piece), bar: bar.to_string() } } }
 pub struct DragGhost { pub title: String, pub t: Theme }
 impl gpui_kit::Render for DragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -337,7 +336,8 @@ impl Workspace {
         let cmds = self.slash_cache.get(&root).cloned().unwrap_or_default();
         let mut all: Vec<(String, String, String)> = crate::core::commands::menu().into_iter().map(|(n, d, src)| (n, d, src.to_string())).collect();
         for c in &cmds { if !all.iter().any(|x| x.0 == c.name) { all.push((c.name.clone(), c.desc.clone(), c.source.clone())); } }
-        for n in self.sess(sid).and_then(|s| s.convo.info.as_ref()).map(|i| i.slash.clone()).unwrap_or_default() { if !all.iter().any(|x| x.0 == n) { all.push((n, "Claude Code command".into(), "claude".into())); } }
+        // what Claude Code lists, except what only its interactive CLI has (claude-commands.toml, kind "cli")
+        for n in self.sess(sid).and_then(|s| s.convo.info.as_ref()).map(|i| i.slash.clone()).unwrap_or_default() { if !all.iter().any(|x| x.0 == n) && !crate::core::commands::cli_only(&n) { all.push((n, "Claude Code command".into(), "claude".into())); } }
         let mut v: Vec<_> = all.iter().filter(|c| c.0.to_lowercase().starts_with(&q)).cloned().collect();
         v.extend(all.iter().filter(|c| !c.0.to_lowercase().starts_with(&q) && c.0.to_lowercase().contains(&q)).cloned());
         v.truncate(12); v
@@ -388,7 +388,7 @@ impl Workspace {
     fn history(&self, sid: &str) -> Vec<String> { let mut out: Vec<String> = vec![]; for m in self.sess(sid).map(|s| s.convo.msgs.as_slice()).unwrap_or(&[]) { if let Msg::User { text, .. } = m { if !text.trim().is_empty() && out.last() != Some(text) { out.push(text.clone()); } } } out }
     fn toggle_mode(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some(s) = self.sess(sid) else { return };
-        let cur = s.pending_mode.clone().unwrap_or(s.mode.clone()); let cur = if cur == "default" { "manual".to_string() } else { cur };
+        let cur = if s.mode == "default" { "manual".to_string() } else { s.mode.clone() };
         let next = MODE_ORDER[(MODE_ORDER.iter().position(|m| *m == cur).map(|i| i + 1).unwrap_or(0)) % MODE_ORDER.len()];
         if next == "bypassPermissions" && !self.confirm_bypass { self.confirm_bypass_for = Some(sid.to_string()); cx.notify(); return }
         self.set_mode(sid, next, cx);
@@ -412,7 +412,6 @@ impl Workspace {
     /// A / command (ClaudePanel run()).
     pub fn run_command(&mut self, sid: &str, name: &str, rest: &str, window: &mut Window, cx: &mut Context<Self>) {
         let clear = |w: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| w.set_text(sid, "", window, cx);
-        let cli = self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli"));
         match name {
             "resume" => { clear(self, window, cx); self.open_choice("resume", sid, window, cx); }
             "model" if !rest.is_empty() => { clear(self, window, cx); self.set_model(sid, rest, cx); }
@@ -422,7 +421,6 @@ impl Workspace {
             "color" => { clear(self, window, cx); const C: [&str; 6] = ["#e08a63", "#7aa2ff", "#8fd19e", "#b794f6", "#f2b66d", "#f08aa0"]; let cur = self.sess(sid).and_then(|s| s.color.clone()).unwrap_or_default(); let i = C.iter().position(|c| *c == cur).map(|i| i + 1).unwrap_or(0) % C.len(); let named = match rest.trim().to_lowercase().as_str() { "red" => "#f08a8a", "orange" => "#e08a63", "yellow" => "#f2c76d", "green" => "#8fd19e", "blue" => "#7aa2ff", "purple" | "violet" => "#b794f6", "pink" => "#f08aa0", "cyan" | "teal" => "#5fd3d0", "gray" | "grey" => "#98a0b0", _ => "" };
                 let c = if rest.is_empty() { C[i].to_string() } else if !named.is_empty() { named.to_string() } else { rest.to_string() }; self.set_color(sid, &c); }
             "focus" => { clear(self, window, cx); let on = self.ui(sid).map(|u| { u.focus_mode = !u.focus_mode; u.focus_mode }).unwrap_or(false); self.flash(if on { "Focus: only answers" } else { "Showing everything" }, cx); }
-            "terminal" | "cli" => { clear(self, window, cx); if cli { self.show_cli_term(sid, true, cx); } else { self.continue_in_terminal(sid, cx); } }
             "reload-plugins" | "restart" => { clear(self, window, cx); self.restart_session(sid, cx); }
             "bug" => { clear(self, window, cx); cx.open_url("https://github.com/anthropics/claude-code/issues/new"); }
             "rename" => { clear(self, window, cx); if !rest.is_empty() { self.rename_session(sid, rest); } else { self.open_screen(sid, "rename", cx); } }
@@ -440,22 +438,14 @@ impl Workspace {
             _ => {
                 let screen = screens::screen_for(name);
                 let custom = self.slash_cache.get(&self.cwd_for(sid)).is_some_and(|c| c.iter().any(|x| x.name == name));
-                if cli && screen.is_some_and(screens::cli_own) { clear(self, window, cx); self.send(format!("/{name}{}", if rest.is_empty() { String::new() } else { format!(" {rest}") }), Some(sid.to_string()), vec![], cx); return }
+                // only Claude Code's interactive CLI has it (claude-commands.toml, kind "cli"): one line says where
+                if !custom && crate::core::commands::cli_only(name) { clear(self, window, cx); if let Some(s) = self.sess_mut(sid) { s.convo.msgs.push(Msg::Notice { text: crate::core::commands::CLI_ONLY.into() }); } cx.notify(); return }
                 if let (Some(sc), false) = (screen, custom) { clear(self, window, cx); self.open_screen(sid, sc, cx); return }
                 clear(self, window, cx);
                 self.send(format!("/{name}{}", if rest.is_empty() { String::new() } else { format!(" {rest}") }), Some(sid.to_string()), vec![], cx);
             }
         }
         cx.notify();
-    }
-    /// Open this conversation in the interactive CLI in the terminal panel (stream sessions).
-    pub fn continue_in_terminal(&mut self, sid: &str, cx: &mut Context<Self>) {
-        let Some(s) = self.sess(sid).cloned() else { return };
-        let Some(cli_id) = s.convo.cli_id.clone() else { self.flash("Send a message first — there is no conversation to continue yet", cx); return };
-        self.kill(sid); if let Some(x) = self.sess_mut(sid) { x.convo.status = Status::Idle; }
-        let dir = self.cwd_for(sid).replace('\'', "'\\''");
-        self.run_in_terminal(&format!("Claude CLI · {}", s.title), &format!("cd '{dir}' && claude --resume {cli_id}"), cx);
-        self.flash("Opened in the terminal below. When you are done there, ↻ Restart here to load what happened.", cx);
     }
     /// Files pasted into the box: images attach, text files are inlined (400 KB at most), like today's Tern.
     pub fn attach_paths(&mut self, sid: &str, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
@@ -599,21 +589,26 @@ impl Workspace {
     // ---------------------------------------------------------------- drawing
     pub fn claude_panel(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let gw = self.wins.cur_id();
-        let Some(p) = self.project().cloned() else { return div().into_any_element() };
+        // (0.15.0) without the sessions' messages (each pane reads its own): every message was copied at every frame
+        let Some(p) = self.project_chat_copy() else { return div().into_any_element() };
         // (0.12.0) sessions in windows of their own are not tabs or panes here
         let ids: Vec<String> = pane_ids(&p).into_iter().filter(|x| !self.wins.elsewhere("session", x)).collect();
         let hint = self.wins.hint_at(gw, "session");
         let shown_n = p.sessions.iter().filter(|x| !self.wins.elsewhere("session", &x.id)).count();
         if self.slash_cache.get(&p.root).is_none() { let root = p.root.clone();
             // a project on another Mac: its own / commands come a moment later (drawing never waits for the network)
-            if crate::core::remote::is_remote(&root) { crate::core::remote::slash_async(&root); self.slash_cache.insert(root, vec![]); } else { let v = crate::core::files::slash(&root); self.slash_cache.insert(root, v); } }
+            if crate::core::remote::is_remote(&root) { crate::core::remote::slash_async(&root); self.slash_cache.insert(root, vec![]); } else {
+                // (0.15.0) read in the background too (the commands, skills and plugins folders were read while drawing)
+                self.slash_cache.insert(root.clone(), vec![]);
+                cx.spawn(async move |w, cx| { let r2 = root.clone(); let v = cx.background_executor().spawn(async move { crate::core::files::slash(&r2) }).await; let _ = w.update(cx, |w, cx| { w.slash_cache.insert(root, v); cx.notify(); }); }).detach();
+            } }
         let tabs = p.sessions.iter().filter(|x| !self.wins.elsewhere("session", &x.id)).enumerate().map(|(si, x)| {
             let on = Some(&x.id) == p.active_session.as_ref(); let shown = ids.contains(&x.id); let (id, close, ren, menu) = (x.id.clone(), x.id.clone(), x.id.clone(), x.id.clone());
             let drag_id = x.id.clone();
             let renaming = self.chat.sess_rename.as_ref().filter(|(s, _)| *s == x.id).map(|(_, i)| i.clone());
             let busy = is_busy(x);
             let tab = div().id(SharedString::from(format!("stab-{}", x.id))).group(SharedString::from(format!("stab-{}", x.id))).relative().child(probe(format!("stab-{}", x.id)))
-                .when(hint == Some(si), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(shown_n) && si + 1 == shown_n, |d| d.border_r_2().border_color(t.clay)).h(px(30.)).max_w(px(150.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).flex_none()
+                .when(hint == Some(si), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(shown_n) && si + 1 == shown_n, |d| d.border_r_2().border_color(t.clay)).h(px(30.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.))
                 .text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
                 .when(shown && !on, |d| d.border_b_2().border_color(t.clay.opacity(0.55))).when_some(x.color.clone(), |d, c| d.border_b_2().border_color(hex(&c)))
                 .child(if busy { pulse(status_color(t, x.convo.status)).into_any_element() } else { sdot(status_color(t, x.convo.status)).into_any_element() })
@@ -630,17 +625,20 @@ impl Workspace {
                 .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = Some((menu.clone(), e.position)); cx.notify(); }))
                 // drag a tab onto another to put it there (left of it when moving left, right of it when moving right)
                 // (0.12.0) out of the bar, into a window of its own
-                .on_drag(TabDrag::tab(crate::core::store::Piece { kind: "session".into(), id: drag_id, pid: p.id.clone() }, x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx));
-            self.bar_tab(tab, gw, "session", crate::ui::wins::main_key("session", &x.id), ("session", &x.id))
+                .on_drag(TabDrag::tab(crate::core::store::Piece { kind: "session".into(), id: drag_id, pid: p.id.clone() }, "session", x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx));
+            let tip = renaming.is_none().then(|| SharedString::from(x.title.clone()));
+            self.bar_tab(tab, gw, "session", crate::ui::wins::main_key("session", &x.id), ("session", &x.id), tip, cx)
         }).collect::<Vec<_>>();
+        let shown_at = p.sessions.iter().filter(|x| !self.wins.elsewhere("session", &x.id)).position(|x| Some(&x.id) == p.active_session.as_ref());
         let splits = ["1", "2c", "2r", "3", "4"].map(|s| { let on = p.split == s; div().id(SharedString::from(format!("sp-{s}"))).relative().child(probe(format!("sp-{s}"))).w(px(28.)).h(px(24.)).rounded(px(7.)).flex().items_center().justify_center()
             .when(on, |d| d.bg(t.clay)).when(!on, |d| d.hover(|x| x.bg(t.hover))).child(gpui_kit::svg().path(SharedString::from(format!("tern/sp{s}.svg"))).w(px(18.)).h(px(14.)).text_color(if on { t.on_clay } else { t.mu }))
             .on_click(cx.listener(move |w, _, _, cx| w.set_split(s, cx))) });
         let can_max = self.saved.layout.claude_dock == "side" && !p.tabs.is_empty(); let max = self.saved.layout.claude_max; let side = self.saved.layout.claude_dock == "side";
         let head = div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd)
-            .child(div().id("stabs").relative().child(self.wins.geo(gw, "bar:session".into())).flex().items_center().gap(px(4.)).min_w_0().overflow_x_scroll().children(tabs)
-                .child(iconbtn(t).id("new-session").relative().child(probe("new-session")).hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.new_session_ui(cx); })))
-                .child(iconbtn(t).id("new-wt").hover(|s| s.bg(t.hover)).text_color(t.green).child("⎇").on_click(cx.listener(|w, _, _, cx| w.new_worktree_session(cx)))))
+            // (0.15.0) the one tab bar: "+" and "⎇" stay at its end however many sessions are open
+            .child(self.tab_bar(gw, "session", "stabs", shown_at, tabs, vec![
+                iconbtn(t).id("new-session").relative().child(probe("new-session")).hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("New session").build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.new_session_ui(cx); })).into_any_element(),
+                iconbtn(t).id("new-wt").relative().child(probe("new-wt")).hover(|s| s.bg(t.hover)).text_color(t.green).child("⎇").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("New worktree session (⌘⌥W)").build(window, cx)).on_click(cx.listener(|w, _, _, cx| w.new_worktree_session(cx))).into_any_element()], false))
             .child(div().flex_1())
             // (0.9.9) the Claude account this project's sessions use (always shown: a wrong account is a hidden one); a tap chooses
             .child({ if let Some((mid, _)) = crate::core::remote::split(&p.root) { let m = mid.to_string(); self.acct_ask_machine(&m, cx); } else if self.remote.mac_signin.is_none() { self.acct_mac_signin(cx); } let words = self.acct_of(&p); let short: String = words.split(" (").next().unwrap_or(&words).chars().take(28).collect(); let pid = p.id.clone(); let tip: SharedString = format!("Claude account: {words}. Tap to choose this project's.").into();
@@ -1002,7 +1000,7 @@ impl Workspace {
         }
         if self.chat.restart_wait.contains(&sid) {
             let (s1, s2) = (sid.clone(), sid.clone());
-            let what = match &s.pending_mode { Some(m) => format!("Switching to {} needs Claude to restart.", mode_label(m)), None => "This change needs Claude to restart.".to_string() };
+            let what = "This change needs Claude to restart.";
             d = d.child(wrap(div().flex().items_center().gap(px(10.)).px(px(12.)).py(px(8.)).rounded(px(12.)).bg(t.island2).border_1().border_color(t.amber).child(probe(format!("rwait-{sid}"))).relative()
                 .child(icon("term", 15., t.amber))
                 .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).child(what)).child(div().text_size(px(12.5)).text_color(t.mu).child("Claude started work in the background (a shell or an agent) that would stop. Restart when it is done.")))
@@ -1029,10 +1027,6 @@ impl Workspace {
         // (changed files are not a card here any more: the Review icon on the left shows how many)
         let _ = (changed, hide_changed, focused);
         if !status_line.is_empty() { d = d.child(wrap(div().px(px(10.)).pb(px(2.)).font_family(MONO).text_size(px(12.)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(status_line).into_any_element())); }
-        if s.engine.as_deref() == Some("cli") && s.cli_term.is_none() { if let Some(wt) = s.cli_wait.clone() { let s1 = sid.clone();
-            d = d.child(wrap(div().flex().items_center().gap(px(10.)).px(px(12.)).py(px(10.)).rounded(px(12.)).border_1().border_color(t.amber).bg(t.amber.opacity(0.1)).text_size(px(13.5))
-                .child(icon("term", 14., t.amber)).child(div().flex_1().min_w_0().child(format!("Claude is waiting for an answer in the CLI. {wt}")))
-                .child(primary(t).id("cliw").child("Answer in CLI").on_click(cx.listener(move |w, _, _, cx| w.show_cli_term(&s1, true, cx)))).into_any_element())); } }
         if !multi || focused { if let Some(card) = self.health_card(t, cx) { d = d.child(wrap(card)); } }
         // (0.8.1) a value, a sign-in or an approval Claude waits for, on this project's machine
         if !multi || focused { let mid = crate::core::remote::split(&p.root).map(|x| x.0.to_string()).or_else(|| self.engine_online()); if let Some(m) = mid { for c in self.vars_cards(t, Some(&m), window, cx) { d = d.child(wrap(c)); } } else { for c in self.vars_cards(t, Some(""), window, cx) { d = d.child(wrap(c)); } } }
@@ -1060,11 +1054,8 @@ impl Workspace {
     #[allow(clippy::too_many_arguments)]
     fn composer(&mut self, t: &Theme, p: &crate::core::store::Project, s: &Session, multi: bool, ghost: Option<String>, input: Entity<TextareaState>, focused: bool, imgs: Vec<String>, improving: bool, undo: Option<String>, expand: bool, cx: &mut Context<Self>) -> AnyElement {
         let sid = s.id.clone(); let busy = is_busy(s);
-        // a remote project's Claude always runs the Stream engine on the other Mac: no CLI chip there
-        let remote_proj = crate::core::remote::is_remote(&p.root);
-        let cli = s.engine.as_deref() == Some("cli") && !remote_proj;
         let draft_empty = self.draft(&sid).trim().is_empty();
-        let mode = s.pending_mode.as_ref().map(|m| format!("{} → {} after this turn", mode_label(&s.mode), mode_label(m))).unwrap_or(mode_label(&s.mode).to_string());
+        let mode = mode_label(&s.mode).to_string();
         let rate = self.acct_seen(&sid).five;
         let l = |w: &mut Workspace, f: &dyn Fn(&mut Workspace, &str, &mut Window, &mut Context<Workspace>), sid: &str, window: &mut Window, cx: &mut Context<Workspace>| f(w, sid, window, cx);
         let _ = l;
@@ -1083,7 +1074,7 @@ impl Workspace {
         // (0.14.1) a change asked of a running Claude and not confirmed yet: "→ <model>"
         let model = match self.chat.model_change.get(&s.id) { Some(crate::core::models::Change::Requested(m)) => format!("→ {}", crate::core::models::label(m)), _ => self.session_model(&s.id).unwrap_or("Model".into()) }; static MODEL_TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"-\d.*$").unwrap()); let model = MODEL_TAIL.replace(model.trim_start_matches("claude-"), "").to_string();
         let mode_full = mode.clone();
-        let mode = s.pending_mode.as_ref().map(|m| format!("{} → {}", mode_chip(&s.mode), mode_chip(m))).unwrap_or(mode_chip(&s.mode).to_string());
+        let mode = mode_chip(&s.mode).to_string();
         // one wrapping row: an item that does not fit moves to the next line by itself; send stays at the right end of the last line
         let more_open = fit == Fit::Tiny && self.panes_ui.get(&sid).is_some_and(|u| u.more_menu);
         let left = div().flex().flex_wrap().items_center().gap(px(6.))
@@ -1101,7 +1092,6 @@ impl Workspace {
             })))
             .when(fit != Fit::Tiny, |d| d.child(ghostb("mic", "Dictate").child("🎙").on_click(on!(|w, s, window, cx| w.toggle_voice(s, window, cx)))))
             .when(fit != Fit::Tiny, |d| d.child(ghostb("restart", "Restart Claude (same conversation)").child("↻").on_click(on!(|w, s, _, cx| w.restart_session(s, cx)))))
-            .when(s.convo.cli_id.is_some() && !cli, |d| d.child(ghostb("toterm", "Continue in a terminal").child(icon("term", 13., t.mu)).on_click(on!(|w, s, _, cx| w.continue_in_terminal(s, cx)))))
             .when(fit != Fit::Tiny, |d| d.child(ghostb("improve", "Improve the prompt (⌘⇧I)").when(improving, |d| d.bg(t.sel_soft).text_color(t.tx)).when(draft_empty && !improving, |d| d.opacity(0.5)).child(if improving { "Improving…" } else if fit == Fit::Full { "✨ Improve" } else { "✨" })
                 .on_click(on!(|w, s, _, cx| w.improve(s, cx)))))
             .when(undo.is_some() && !improving, |d| d.child(chipb("undo").child("↶ Original").on_click(on!(|w, s, window, cx| { let u = w.ui(s).and_then(|u| u.undo_text.take()); if let Some(u) = u { w.set_text(s, &u, window, cx); } }))))
@@ -1109,8 +1099,6 @@ impl Workspace {
                 .child(ghostb("find", "Search in this chat (⌘F)").child(icon("search", 13., t.mu)).on_click(on!(|w, s, window, cx| { if w.panes_ui.get(s).is_some_and(|u| u.find.is_some()) { if let Some(u) = w.ui(s) { u.find = None; u.ui_ver += 1; } cx.notify(); } else { w.open_find(s, window, cx); } }))))
             .child(chipb("mode").flex_shrink(1.).min_w(px(40.)).when_some(mode_col, |d, c| d.text_color(c).bg(c.opacity(0.12))).child(icon("pencil", 13., mode_col.unwrap_or(t.mu))).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(mode))
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(format!("{mode_full} · click to change (⇧Tab)")).build(window, cx)).on_click(on!(|w, s, _, cx| w.toggle_mode(s, cx))))
-            .when(!remote_proj, |d| d.child(chipb("engine").when(cli, |d| d.text_color(t.clay)).child(if cli { "CLI" } else { "Stream" }).on_click(on!(|w, s, _, cx| { let e = if w.sess(s).is_some_and(|x| x.engine.as_deref() == Some("cli")) { "stream" } else { "cli" }; w.set_engine(s, e, cx); }))))
-            .when(cli, |d| d.child(ghostb("cliscreen", "The real Claude CLI behind this chat").when(s.cli_term.is_some(), |d| d.bg(t.sel_soft)).child(icon("term", 13., t.mu)).on_click(on!(|w, s, _, cx| { let on = w.sess(s).is_some_and(|x| x.cli_term.is_none()); w.show_cli_term(s, on, cx); }))))
             ;
         let row = left
             .child(chipb("model").child(model).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Model").build(window, cx)).on_click(on!(|w, s, window, cx| w.open_choice("model", s, window, cx))))
@@ -1167,7 +1155,6 @@ impl Workspace {
         if let Some(aid) = agent { if let Some(m) = crate::ui::chat::find_tool(&s.convo.msgs, &aid).cloned() { out.push(self.agent_view(t, s, &m, cx)); } }
         if let Some(sc) = screen { out.push(self.screen_view(t, p, s, &sc, window, cx)); }
         if let Some(pk) = picker { out.push(self.picker_view(t, s, pk, cx)); }
-        if s.engine.as_deref() == Some("cli") && s.cli_term.is_some() { out.push(self.cli_drawer(t, s, window, cx)); }
         if self.confirm_bypass_for.as_deref() == Some(sid.as_str()) {
             let (s1, s2) = (sid.clone(), sid.clone());
             out.push(div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().child(div().w(fit_w(420.)).p(px(18.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).flex().flex_col().gap(px(14.))
@@ -1302,8 +1289,8 @@ mod status_tests {
     fn the_status_line_counts_the_whole_turn() {
         let mut s = Session::default();
         assert_eq!(turn_stats(&s, 5_000), None, "nothing while idle");
-        // a turn starts (the CLI says it is busy), Claude writes 400 characters
-        crate::core::session::reduce(&mut s.convo, Ev::Tern { what: "busy".into(), text: None, mode: None }, 1_000);
+        // a turn starts, Claude writes 400 characters
+        s.convo.status = crate::core::session::Status::Working; s.convo.turn_t0 = Some(1_000);
         s.convo.msgs.push(Msg::Text { text: "x".repeat(400), streaming: true, open: false });
         assert_eq!(turn_stats(&s, 66_000).as_deref(), Some("1m 5s · ↓ 100 tokens · esc to stop"));
         assert_eq!(turn_stats(&s, 3_500).as_deref(), Some("2s · ↓ 100 tokens · esc to stop"));

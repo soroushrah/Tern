@@ -14,6 +14,8 @@ use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, SharedString, Windo
 use crate::ui::kit::px;
 use serde_json::json;
 
+/// 25668 → "25,668".
+pub fn fmt_n(n: usize) -> String { let s = n.to_string(); let mut o = String::new(); for (i, c) in s.chars().enumerate() { if i > 0 && (s.len() - i) % 3 == 0 { o.push(','); } o.push(c); } o }
 /// The name the new-item row uses in the tree.
 pub const NEW_ROW: &str = "\u{1}new";
 
@@ -24,6 +26,8 @@ pub struct FilesState {
     pub anchor: Option<String>,
     /// "Select" is on: each tap adds a file to the selection or takes it out (as ⌘-click), for touch
     pub multi: bool,
+    /// (0.15.0) projects whose "N of M changes shown" line was hidden (✕)
+    pub git_cap_hidden: std::collections::HashSet<String>,
     /// Tern's own copy / cut, and the Mac clipboard's count when it was put there (Finder's copy is newer when it differs)
     pub clip: Option<(Vec<String>, bool, isize)>,
     /// a name being typed: a new file / folder in a folder, or a new name
@@ -427,7 +431,7 @@ impl Workspace {
                     .child(act!("fm-downloadto", "Download to…", "", move |w, _, _, cx| w.download_to(q2.clone(), cx)));
             }
             // (0.14.0) a SQLite file opens as a database (TablePlus, DataGrip: a .db dropped or opened)
-            if one && !on_root && crate::ui::dbkinds::is_db_file(&f4) { let f9 = f4.clone(); col = col.child(act!("fm-opendb", "Open in Databases", "", move |w, _, window, cx| { w.files.menu = None; w.db_open_file(&f9, window, cx); })); }
+            if one && !on_root && crate::ui::dbkinds::db_file_engine(&f4).is_some() { let f9 = f4.clone(); col = col.child(act!("fm-opendb", "Open in Databases", "", move |w, _, window, cx| { w.files.menu = None; w.db_open_file(&f9, window, cx); })); }
             col = col.when(!remote, |c| c.child(act!("fm-reveal", "Reveal in Finder", "", move |w, _, _, cx| { let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&f4).status(); w.files.menu = None; cx.notify(); })))
                 .child(act!("fm-term", "Open Terminal Here", "", move |w, _, _, cx| { w.files.menu = None; w.open_term_at(&d5, cx); }))
                 .child(act!("fm-find", "Find in This Folder…", "", move |w, _, window, cx| { w.files.menu = None; w.open_overlay("text", window, cx); if let Some(o) = w.overlay.as_mut() { o.scope = Some(d6.clone()); } }))
@@ -492,6 +496,33 @@ impl Workspace {
         v
     }
     /// Under the tree: a copy running, or "update references with Claude" after a rename / move of code.
+    /// (0.15.0) Quiet lines under the tree about git's status: past Settings' "Git status limit" (said once, ✕ hides it
+    /// for the project), and a dependency folder git sees as new (".venv" in no .gitignore): "Add to .gitignore?" asked
+    /// once (Add / Not now, kept with the project). Neither is needed: Tern is light either way (core/gitstat.rs).
+    pub fn git_note(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = self.project()?;
+        let root = p.root.trim_end_matches('/').to_string();
+        let line = || div().flex_none().px(px(10.)).py(px(6.)).border_t_1().border_color(t.bd).flex().flex_wrap().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.mu);
+        let btn = |id: &str, label: &str| div().id(SharedString::from(id.to_string())).relative().child(probe(id)).flex_none().cursor_pointer().h(px(22.)).px(px(8.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_color(t.tx).child(label.to_string());
+        if p.git.capped() && !self.files.git_cap_hidden.contains(&root) {
+            let r2 = root.clone();
+            return Some(line().child(div().id("git-cap").relative().child(probe("git-cap")).flex_1().min_w_0().child(format!("{} of {} changes shown", fmt_n(p.git.len()), fmt_n(p.git.total))))
+                .child(div().id("git-cap-x").relative().child(probe("git-cap-x")).flex_none().cursor_pointer().p(px(4.)).child(icon("x", 11., t.fa))
+                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Settings → Editor → Git status limit").build(window, cx))
+                    .on_click(cx.listener(move |w, _, _, cx| { w.files.git_cap_hidden.insert(r2.clone()); cx.notify(); }))).into_any_element())
+        }
+        if crate::core::remote::is_remote(&root) { return None }
+        let pre = format!("{root}/");
+        let rel = p.git.new_dirs().filter_map(|d| d.strip_prefix(&pre)).find(|r| r.rsplit('/').next().is_some_and(crate::core::gitstat::is_dep_dir) && !p.gitignore_asked.iter().any(|a| a == r))?.to_string();
+        let (r1, r2, root1) = (rel.clone(), rel.clone(), root.clone());
+        Some(line().child(div().flex_1().min_w_0().child(format!("Add {rel} to .gitignore?")))
+            .child(btn("gi-add", "Add").on_click(cx.listener(move |w, _, _, cx| {
+                match crate::core::gitstat::add_to_gitignore(&root1, &r1) { Ok(()) => { w.flash(&format!("{r1} added to .gitignore"), cx); } Err(e) => w.flash(&format!("Could not change .gitignore: {e}"), cx) }
+                if let Some(p) = w.project_mut() { p.gitignore_asked.push(r1.clone()); }
+                w.persist(); w.refresh_git(); cx.notify(); })))
+            .child(btn("gi-no", "Not now").on_click(cx.listener(move |w, _, _, cx| { if let Some(p) = w.project_mut() { p.gitignore_asked.push(r2.clone()); } w.persist(); cx.notify(); })))
+            .into_any_element())
+    }
     pub fn files_footer(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         if let Some((what, f)) = self.files.busy.clone() {
             return Some(div().flex_none().px(px(12.)).py(px(8.)).border_t_1().border_color(t.bd).flex().flex_col().gap(px(5.)).text_size(px(12.)).text_color(t.mu)
@@ -542,7 +573,7 @@ impl Workspace {
         rows
     }
     /// One row: selection, clicks (⌘ / ⇧), right click, dragging to move, drops, the name box when typing a name.
-    pub fn files_row(&mut self, t: &Theme, r: &crate::ui::tree::RowInfo, active: bool, git: &std::collections::HashMap<String, String>, touched: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub fn files_row(&mut self, t: &Theme, r: &crate::ui::tree::RowInfo, active: bool, git: &crate::core::gitstat::GitMap, touched: bool, cx: &mut Context<Self>) -> AnyElement {
         let editing = match &self.files.edit { Some(Edit::New { input, .. }) if r.path == NEW_ROW => Some(input.clone()), Some(Edit::Rename { path, input }) if *path == r.path => Some(input.clone()), _ => None };
         if let Some(input) = editing {
             let ic = if r.is_dir { icon("folder", 16., t.mu).into_any_element() } else { crate::ui::tree::file_badge(if r.path == NEW_ROW { "new.txt" } else { &r.path }, 22.) };
@@ -568,7 +599,7 @@ impl Workspace {
         let row = crate::ui::tree::row(t, r, active, sel, git, touched)
             .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { let m = e.modifiers(); w.files_click(&p1, is_dir, m.platform, m.shift, window, cx); }))
             .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); if !w.files.sel.contains(&p2) { w.files.sel = vec![p2.clone()]; } w.files.menu = Some((w.files.sel.clone(), e.position)); cx.notify(); }))
-            .on_drag(crate::ui::chat::TabDrag { kind: "tree", id: dragging.join("\n"), title: if dragging.len() == 1 { xfer::base(&p3) } else { format!("{} items", dragging.len()) }, piece: None }, move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }))
+            .on_drag(crate::ui::chat::TabDrag { kind: "tree", id: dragging.join("\n"), title: if dragging.len() == 1 { xfer::base(&p3) } else { format!("{} items", dragging.len()) }, piece: None, bar: String::new() }, move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }))
             .external_drag_payload(move |_: &crate::ui::chat::TabDrag, window, cx| { crate::ui::dragout::start(out.clone(), window, cx); None })
             .drag_over::<crate::ui::chat::TabDrag>(move |st, d, _, _| if d.kind == "tree" && is_dir { st.bg(tt.blue.opacity(0.18)) } else { st })
             .drag_over::<gpui_kit::ExternalPaths>(move |st, _, _, _| if is_dir { st.bg(tt.blue.opacity(0.18)) } else { st })

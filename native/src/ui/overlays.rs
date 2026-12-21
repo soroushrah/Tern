@@ -190,7 +190,8 @@ impl Workspace {
                     Some(v) if v.is_empty() => list = list.child(div().py(px(6.)).text_color(t.mu).child("Nothing changed")),
                     Some(v) => for (i, f) in v.iter().enumerate() {
                         let rel = f.path.strip_prefix(&format!("{}/", root.trim_end_matches('/'))).unwrap_or(&f.path).to_string();
-                        let word = match f.code.as_str() { "?" => "new", "A" => "added", "D" => "deleted", "R" => "renamed", _ => "" };
+                        // (0.15.0) a folder of new files Tern lists as one row (a dependency folder, or past the limit): ticked, it all goes
+                        let word = match f.code.as_str() { "?" if f.path.ends_with('/') => "new folder", "?" => "new", "A" => "added", "D" => "deleted", "R" => "renamed", _ => "" };
                         list = list.child(div().id(SharedString::from(format!("cm-f-{i}"))).relative().child(probe(format!("cm-f-{i}"))).cursor_pointer().h(px(28.)).flex().items_center().gap(px(8.)).px(px(4.)).rounded(px(6.)).hover(|s| s.bg(t.hover))
                             .child(tick(f.ticked)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).child(rel))
                             .when(!word.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(t.fa).child(word)))
@@ -317,6 +318,8 @@ impl Workspace {
                 .when(sec == "general", |d| d.child(row("Copy on select", "Claude chat & terminal, like the Claude Code CLI", seg!("cos", onoff, st.copy_on_select, |w: &mut Workspace, v: bool| w.saved.settings.copy_on_select = v).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Editor font size", "", seg!("fs", [(12.0f32, "12"), (13., "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.font_size, |w: &mut Workspace, v: f32| w.saved.settings.font_size = v).into_any_element())))
                 .when(sec == "editor", |d| d.child(row("Skip files listed in .gitignore", "In search, Go to File and the chat's @ list", seg!("sgi", onoff, st.search_skip_gitignored, |w: &mut Workspace, v: bool| { w.saved.settings.search_skip_gitignored = v; w.search_settings_changed(); }).into_any_element())))
+                // (0.15.0) VS Code's git.statusLimit: past it, git's changes show as folders and the tree says so once
+                .when(sec == "editor", |d| d.child(row("Git status limit", "Changes listed; past it, folders", seg!("gitlim", [(1000u32, "1,000"), (10000, "10,000"), (50000, "50,000"), (200000, "200,000")], if st.git_status_limit == 0 { crate::core::gitstat::DEFAULT_LIMIT as u32 } else { st.git_status_limit }, |w: &mut Workspace, v: u32| { w.saved.settings.git_status_limit = v; crate::core::gitstat::set_limit(v as usize); w.refresh_git(); }).into_any_element())))
                 .when(sec == "editor", |d| d.child(row("Always select opened file", "The file tree follows the open file", seg!("treefollow", onoff, st.tree_follow, |w: &mut Workspace, v: bool| { w.saved.settings.tree_follow = v; w.tree.revealed = None; }).into_any_element())))
                 .when(sec == "editor", |d| d.child(row("Reformat on save", "On ⌘S, with the project's formatter (Prettier, Pint, ruff, rustfmt…)", seg!("fos", onoff, st.format_on_save, |w: &mut Workspace, v: bool| w.saved.settings.format_on_save = v).into_any_element())))
                 .when(sec == "editor", |d| d.child(row("Organize imports on save", "On ⌘S", seg!("ois", onoff, st.organize_imports_on_save, |w: &mut Workspace, v: bool| w.saved.settings.organize_imports_on_save = v).into_any_element())))
@@ -329,10 +332,11 @@ impl Workspace {
                 .children(net_rows)
                 .when(sec == "runtimes", |d| d.child(h3("All projects")))
                 .when(sec == "runtimes", |d| d.child(row("Build memory", "Gradle and Xcode. Auto: low-memory under 12 GB", seg!("bmode", [("auto".to_string(), "Auto"), ("low".to_string(), "Low RAM"), ("fast".to_string(), "Fast")], st.build_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.build_mode = v).into_any_element())))
-                .when(sec == "runtimes", |d| d.child(row("Parallel builds", "Android and iOS together. Auto: 16 GB or more", seg!("pbuild", [("auto".to_string(), "Auto"), ("on".to_string(), "On"), ("off".to_string(), "Off")], st.parallel_builds.clone(), |w: &mut Workspace, v: String| w.saved.settings.parallel_builds = v).into_any_element())))
+                .when(sec == "runtimes", |d| d.child(row("Parallel builds", "Android and iOS together. Off: one at a time", seg!("pbuild", [("auto".to_string(), "Auto"), ("on".to_string(), "On"), ("off".to_string(), "Off")], st.parallel_builds.clone(), |w: &mut Workspace, v: String| w.saved.settings.parallel_builds = v).into_any_element())))
                 .when(sec == "runtimes", |d| d.child(row("JDK path", "Empty: found by itself", div().w(px(300.)).max_w_full().child(Input::new(&jdk).small()).into_any_element())))
                 .when(sec == "runtimes", |d| d.child(row("Android SDK path", "Empty: found by itself", div().w(px(300.)).max_w_full().child(Input::new(&sdk).small()).into_any_element())))
-                .when(sec == "general", |d| d.child(row("Terminal font size", "", seg!("termfont", [(11u32, "11"), (12, "12"), (13, "13"), (14, "14"), (15, "15"), (16, "16"), (18, "18")], if st.term_font == 0 { 13 } else { st.term_font }, |w: &mut Workspace, v: u32| { w.saved.settings.term_font = v; crate::ui::chat::cliterm::set_font_size(v); w.retheme = true; }).into_any_element())))
+                .when(sec == "general", |d| d.child(row("Terminal font size", "", seg!("termfont", [(11u32, "11"), (12, "12"), (13, "13"), (14, "14"), (15, "15"), (16, "16"), (18, "18")], if st.term_font == 0 { 13 } else { st.term_font }, |w: &mut Workspace, v: u32| { w.saved.settings.term_font = v; crate::ui::termsurface::set_font_size(v); w.retheme = true; }).into_any_element())))
+                .when(sec == "general", |d| d.child(row("Terminal scrollback", "lines kept, for new terminals", seg!("termback", [(1000u32, "1,000"), (5000, "5,000"), (10000, "10,000"), (50000, "50,000")], if st.term_scrollback == 0 { 1000 } else { st.term_scrollback }, |w: &mut Workspace, v: u32| { w.saved.settings.term_scrollback = v; crate::core::termtext::set_scrollback(v as usize); }).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Interface size", "scales the whole IDE", seg!("zoom", [(0.95f32, "Small"), (1.1, "Comfortable"), (1.25, "Large"), (1.4, "Extra large")], st.ui_zoom, |w: &mut Workspace, v: f32| { w.saved.settings.ui_zoom = v; w.retheme = true; }).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Chat text size", "", seg!("cs", [(13.0f32, "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.chat_size, |w: &mut Workspace, v: f32| { w.saved.settings.chat_size = v; for u in w.panes_ui.values_mut() { u.ui_ver += 1; } }).into_any_element())))
                 .when(sec == "updates", |d| d.child(row(&format!("Tern {}", crate::core::update::current()), "New versions are checked at launch and every 4 hours; a card offers them, and Tern waits for Claude before restarting",
@@ -350,12 +354,9 @@ impl Workspace {
                 }))
                 .children(acct_rows)
                 .when(sec == "claude", |d| d.child(div().pt(px(14.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Sessions")))
-                .when(sec == "claude", |d| d.child(row("Live streaming", "CLI engine: words appear as they are written", seg!("live", onoff, st.cli_live != Some(false), |w: &mut Workspace, v: bool| w.saved.settings.cli_live = Some(v)).into_any_element())))
-                .when(sec == "claude", |d| d.child(row("Engine", "For new sessions", seg!("eng", [("stream".to_string(), "Stream (direct, recommended)"), ("cli".to_string(), "CLI (the interactive claude behind the chat)")], st.claude_engine.clone().unwrap_or("stream".into()), |w: &mut Workspace, v: String| w.saved.settings.claude_engine = Some(v)).into_any_element())))
                 .when(sec == "claude", |d| d.child(row("Default permission mode for new sessions", "", seg!("mode", [("manual".to_string(), "Ask"), ("acceptEdits".to_string(), "Auto-edit"), ("auto".to_string(), "Auto"), ("plan".to_string(), "Plan")], st.claude_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.claude_mode = v).into_any_element())))
                 .when(sec == "claude", |d| d.child(row("Model", "for new sessions", seg!("model", [("".to_string(), "Default"), ("opus".to_string(), "Opus"), ("sonnet".to_string(), "Sonnet"), ("haiku".to_string(), "Haiku")], st.model.clone(), |w: &mut Workspace, v: String| w.saved.settings.model = v).into_any_element())))
                 .when(sec == "claude", |d| d.child(row("Effort", "how hard Claude thinks", seg!("effort", [("".to_string(), "Default"), ("low".to_string(), "Low"), ("medium".to_string(), "Medium"), ("high".to_string(), "High"), ("max".to_string(), "Max")], st.effort.clone(), |w: &mut Workspace, v: String| w.saved.settings.effort = v).into_any_element())))
-                .when(sec == "claude", |d| d.child(row("Keep Claude warm", "Minutes Tern's helper stays ready (titles, prompt ideas)", seg!("warm", [(2u64, "2"), (5, "5"), (10, "10"), (30, "30")], st.keep_warm_min, |w: &mut Workspace, v: u64| w.saved.settings.keep_warm_min = v).into_any_element())))
                 .when(sec == "claude", |d| d.child(row("Show thinking live", "Open while it streams", seg!("think", onoff, st.show_thinking, |w: &mut Workspace, v: bool| w.saved.settings.show_thinking = v).into_any_element())))
                 // (0.10.0) a closed tool call: its head and a short preview of what it gave back, or its head alone
                 .when(sec == "claude", |d| d.child(row("Tool calls", "", seg!("toolview", [(false, "Preview"), (true, "One line")], st.tool_one_line, |w: &mut Workspace, v: bool| { w.saved.settings.tool_one_line = v; w.chat.dirty = true; }).into_any_element())))
@@ -430,7 +431,7 @@ impl Workspace {
         cx.notify();
     }
     fn run_picker_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(p) = self.project().cloned() else { return div().into_any_element() };
+        let Some(p) = self.project_frame_copy() else { return div().into_any_element() };
         let o = self.overlay.as_ref().unwrap(); let (sel, inp) = (o.sel, o.input.clone().unwrap());
         let q = inp.read(cx).value().to_string();
         let data = self.run_info.get(&p.root).cloned();

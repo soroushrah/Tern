@@ -24,7 +24,6 @@ regex = "1"
 futures = "0.3"
 portable-pty = "0.9"
 base64 = "0.23"
-native-tls = "0.2"
 flate2 = "1"
 ignore = "0.4.35"
 # Search Everywhere's fuzzy ranking (Helix's matcher) and Find in Files (ripgrep's own search crates), run where the project is
@@ -71,6 +70,10 @@ crypto_box = { version = "0.9", features = ["seal"] }
 tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 rusqlite = { version = "0.44", features = ["bundled", "column_decltype"] }
+# (0.15.0) DuckDB's engine is downloaded on first use (no size added to the app, no C++ build) and loaded at run time
+# through its C API; its release archive is a .tar.gz
+libloading = "0.8"
+tar = { version = "0.4", default-features = false }
 redis = { version = "1", default-features = false, features = ["tokio-rustls-comp", "acl", "streams"] }
 mongodb = "3"
 # the web panel: macOS's own WebKit (WKWebView) inside Tern's window
@@ -94,6 +97,12 @@ tour = ["ui", "gpui-kit/test-support"]
 [profile.release]
 opt-level = 3
 debug = false
+
+# vt100 0.15 subtracts its scroll offset from the screen's row count, which overflows when a terminal is scrolled back
+# more lines than it has rows (a short terminal panel). Release builds wrap, and the result is never used (each cell is
+# read from the scrollback part); debug and test builds panicked there. The same arithmetic as release, in every build.
+[profile.dev.package.vt100]
+overflow-checks = false
 
 # the window's tests (UI tests) need GPUI's test platform: on the Mac only (Linux tests the engine)
 [target.'cfg(target_os = "macos")'.dev-dependencies]

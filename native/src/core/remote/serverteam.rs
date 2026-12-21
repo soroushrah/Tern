@@ -217,14 +217,15 @@ static SNAP: Mutex<Option<std::collections::HashMap<String, std::collections::Ha
 /// The folder's changed files as git sees them, with their size and time (a file changed again shows too).
 fn git_state(dir: &str) -> std::collections::HashMap<String, (String, u64, u64)> {
     // (only this folder's own files: "-- ." limits it to the project inside a bigger repository; -z keeps every name as it is)
-    let Ok(o) = std::process::Command::new("git").args(["status", "--porcelain", "-z", "-uall", "--", "."]).current_dir(dir).env("PATH", crate::backend::extras::full_path()).output() else { return Default::default() };
-    if !o.status.success() { return Default::default() }
+    // (0.15.0) new files one by one, bounded: a dependency folder or a folder past the limit is one entry
+    // (core/gitstat.rs; `-uall` listed a .venv's 25,000 files and looked at each)
+    let lim = crate::core::gitstat::limit();
+    let Ok((raws, _)) = crate::core::gitstat::porcelain(dir, true, lim) else { return Default::default() };
+    let Some(top) = crate::core::gitstat::top(dir) else { return Default::default() };
     // paths as the project names them (git gives them from the repository's top, which may be the real path behind a
     // link, e.g. /private/var on a Mac): the project folder's own place in the repository is taken off
     let prefix = std::process::Command::new("git").args(["rev-parse", "--show-prefix"]).current_dir(dir).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    let out = String::from_utf8_lossy(&o.stdout).to_string();
-    let mut items: Vec<(String, String)> = vec![]; let mut it = out.split('\0');
-    while let Some(e) = it.next() { if e.len() < 4 { continue } let (st, path) = (e[..2].to_string(), e[3..].to_string()); if st.starts_with('R') || st.starts_with('C') { let _ = it.next(); } items.push((st, path)); }
+    let items: Vec<(String, String)> = crate::core::gitstat::expand(&top, raws, lim).into_iter().map(|r| (String::from_utf8_lossy(&r.xy).to_string(), r.path)).collect();
     items.into_iter().map(|(st, path)| {
         let full = format!("{}/{}", dir.trim_end_matches('/'), path.strip_prefix(&prefix).unwrap_or(&path));
         let l = format!("{st} ");

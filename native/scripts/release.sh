@@ -5,6 +5,10 @@
 #   scripts/release.sh 0.2.0 "- New thing" "- Fixed thing"     a given version, notes as lines
 #   scripts/release.sh minor               0.1.4 → 0.2.0
 #   scripts/release.sh --local ...         build and publish from this Mac instead of GitHub Actions
+#   scripts/release.sh 0.15.1 ...          also when Cargo.toml already says 0.15.1 (merged with the version): tags HEAD
+#
+# The automatic way needs none of this: a pull request that carries a new version in Cargo.toml and manual/CHECKED is
+# tagged and released after its merge (.github/workflows/auto-release.yml; RELEASING.md).
 #
 # Normal path: bumps the version, commits it, tags vX.Y.Z (the tag's message = the release notes) and pushes only the tag.
 # GitHub Actions (.github/workflows/release-native.yml) then builds, tests and publishes; every Tern sees it within hours
@@ -51,10 +55,13 @@ fi
 [ -s "$NOTES" ] || { echo "No release notes: nothing shipped." >&2; exit 1; }
 echo "Tern $CUR → $NEW"; cat "$NOTES"
 
-sed -i '' "s/^version = \"$CUR\"/version = \"$NEW\"/" Cargo.toml
-perl -0pi -e "s/(name = \"tern-native\"\nversion = )\"[^\"]*\"/\$1\"$NEW\"/" Cargo.lock
-git add Cargo.toml Cargo.lock
-git commit -q -m "Tern $NEW"
+# the version is committed here, unless the pull request already carried it (the automatic release's way)
+if [ "$CUR" != "$NEW" ]; then
+  sed -i '' "s/^version = \"$CUR\"/version = \"$NEW\"/" Cargo.toml
+  perl -0pi -e "s/(name = \"tern-native\"\nversion = )\"[^\"]*\"/\$1\"$NEW\"/" Cargo.lock
+  git add Cargo.toml Cargo.lock
+  git commit -q -m "Tern $NEW"
+fi
 git tag -a "$TAG" -F "$NOTES"
 
 if [ "$LOCAL" = 1 ]; then

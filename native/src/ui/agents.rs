@@ -272,9 +272,9 @@ impl Workspace {
         let runs_review = self.agents2_review(t, cx);
         let review_n: usize = self.saved.projects.iter().map(|p| p.inbox.iter().filter(|i| open(i)).count()).sum::<usize>() + runs_review.len();
         let mut review = div().flex().flex_col().gap(px(8.)).child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().min_w_0().child(self.section(t, "To review", Some(review_n))))
-            .when_some(self.project().cloned(), |d, p| d.child(div().flex().items_center().gap(px(8.)).text_size(px(12.)).text_color(t.fa)
-                .child(if p.checks.is_empty() { format!("{}: no checks yet", p.name) } else { format!("{}: Tern runs {}", p.name, p.checks.join(" · ")) })
-                .child(div().id("ag-checks").relative().child(probe("ag-checks")).cursor_pointer().text_color(t.clay).hover(|s| s.text_color(t.tx)).child(if p.checks.is_empty() { "Ask Claude to add checks".to_string() } else if p.checks_fix > 0 { format!("Change (fails go back to be fixed, up to {}×)", p.checks_fix) } else { "Change".to_string() })
+            .when_some(self.project().map(|p| (p.name.clone(), p.checks.clone(), p.checks_fix)), |d, (name, checks, checks_fix)| d.child(div().flex().items_center().gap(px(8.)).text_size(px(12.)).text_color(t.fa)
+                .child(if checks.is_empty() { format!("{}: no checks yet", name) } else { format!("{}: Tern runs {}", name, checks.join(" · ")) })
+                .child(div().id("ag-checks").relative().child(probe("ag-checks")).cursor_pointer().text_color(t.clay).hover(|s| s.text_color(t.tx)).child(if checks.is_empty() { "Ask Claude to add checks".to_string() } else if checks_fix > 0 { format!("Change (fails go back to be fixed, up to {}×)", checks_fix) } else { "Change".to_string() })
                     .on_click(cx.listener(|w, _, _, cx| w.agents_ask_claude("Set the checks Tern runs on finished work in this project (look at how this project builds and tests, then use tern_project_checks).", cx)))))));
         if review_n == 0 { review = review.child(div().text_size(px(12.5)).text_color(t.fa).child("Nothing to review. Finished work shows here with the files it changed and the checks Tern ran.")); }
         review = review.children(runs_review);

@@ -237,8 +237,8 @@ impl Workspace {
         if self.dbg.st.len() + self.dbg.console.len() + self.dbg.retry.len() > 0 {
             self.dbg.st.retain(|r, _| open.contains(r)); self.dbg.console.retain(|r, _| open.contains(r)); self.dbg.configs.retain(|r, _| open.contains(r)); self.dbg.retry.retain(|r, _| open.contains(r));
         }
-        let Some(p) = self.project().cloned() else { return };
-        let root = p.root.clone();
+        // (0.15.0) its root and open tabs only (the whole project was copied at every frame)
+        let Some((root, tabs)) = self.project().map(|p| (p.root.clone(), p.tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>())) else { return };
         // first look at a project: its breakpoints (and a session started by Claude or another device)
         // (a machine that could not answer: asked again later, never every frame)
         let due = self.dbg.retry.get(&root).is_none_or(|r| std::time::Instant::now() >= r.0);
@@ -246,7 +246,7 @@ impl Workspace {
         if crate::core::remote::is_remote(&root) && !self.dbg.pollers.contains_key(&root) { self.debug_poll(&root); }
         // the gutters of this project's open files
         let stopped = self.dbg.gutter.borrow().stopped.contains(&root);
-        let docs: Vec<(String, Entity<EditorState>)> = p.tabs.iter().filter_map(|t| self.editors.docs.get(&t.path).map(|d| (t.path.clone(), d.state.clone()))).filter(|(path, _)| ad::lang_of_file(path).is_some()).collect();
+        let docs: Vec<(String, Entity<EditorState>)> = tabs.iter().filter_map(|t| self.editors.docs.get(t).map(|d| (t.clone(), d.state.clone()))).filter(|(path, _)| ad::lang_of_file(path).is_some()).collect();
         for (path, st) in docs {
             let id = st.entity_id();
             if !self.dbg.colls.contains_key(&id) {
@@ -365,7 +365,11 @@ impl Workspace {
             if open && sc.var_ref > 0 && !s.vars.contains_key(&sc.var_ref.to_string()) { want.push(sc.var_ref); }
             if let Some(v) = s.vars.get(&sc.var_ref.to_string()) { self.dbg_open_children(&s, v, &k, &mut want); }
         }
-        for r in want { if self.dbg.loading.insert((root.to_string(), r)) { let rt = root.to_string(); self.debug_cmd_then("vars", json!({"ref": r}), cx, move |w, _, _| { w.dbg.loading.remove(&(rt.clone(), r)); }); } }
+        // (0.15.0) a failed answer is asked again 3 s later, never at every frame (#230)
+        for r in want { if self.dbg.loading.insert((root.to_string(), r)) { let rt = root.to_string(); self.debug_cmd_then("vars", json!({"ref": r}), cx, move |w, got, cx| {
+            if got.is_ok() { w.dbg.loading.remove(&(rt.clone(), r)); return }
+            cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_secs(3)).await; let _ = w.update(cx, |w, cx| { w.dbg.loading.remove(&(rt, r)); cx.notify(); }); }).detach();
+        }); } }
     }
     fn dbg_open_children(&self, s: &dap::Sess, list: &[Var], prefix: &str, want: &mut Vec<i64>) {
         for v in list {

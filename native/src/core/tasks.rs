@@ -13,7 +13,9 @@ pub fn pick_web_build(names: &[String]) -> Option<String> {
 }
 pub fn gradle_flags(low: bool) -> &'static str { if low { "--no-daemon --max-workers=2 -Dorg.gradle.jvmargs=\"-Xmx1536m -XX:MaxMetaspaceSize=512m\" -Pkotlin.compiler.execution.strategy=in-process" } else { "" } }
 pub fn low_ram_for(mode: &str, mem_gb: f64) -> bool { mode == "low" || (mode != "fast" && (if mem_gb == 0. { 16. } else { mem_gb }) < 12.) }
-pub fn parallel_for(mode: &str, mem_gb: f64) -> bool { mode == "on" || (mode == "auto" && mem_gb >= 16.) }
+/// (0.15.0) Heavy builds side by side unless the person chose Off: never held back by the machine's size or load (the
+/// owner's rule). The low-memory build flags (`low_ram_for`) only tune a build's heap, they never queue one.
+pub fn parallel_for(mode: &str) -> bool { mode != "off" }
 fn chain(p: &[Option<String>]) -> String { p.iter().flatten().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" && ") }
 
 pub fn build_tasks(info: &ProjectInfo, low_ram: bool, web_build: Option<String>) -> Vec<RunTask> {
@@ -110,7 +112,7 @@ mod tests {
         let sb = ProjectInfo { java: Some(JavaInfo { build: "maven".into(), wrapper: true, spring_boot: true, profiles: vec!["dev".into()], ..Default::default() }), ..Default::default() };
         let ts = build_tasks(&sb, false, None);
         assert_eq!(ts[0].cmd, "./mvnw spring-boot:run"); assert_eq!(ts[1].title, "Run with profile “dev”");
-        assert!(low_ram_for("auto", 8.) && !low_ram_for("auto", 16.) && parallel_for("auto", 16.) && !parallel_for("auto", 8.));
+        assert!(low_ram_for("auto", 8.) && !low_ram_for("auto", 16.) && parallel_for("auto") && parallel_for("on") && !parallel_for("off"), "Auto is always parallel, on any machine");
     }
 }
 

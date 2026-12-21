@@ -131,6 +131,8 @@ pub struct RegEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub extra: Vec<String>,
     /// (0.11.0) its person let others type in it ("Let others type")
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub shared: bool,
+    /// (0.15.0) its account as one key (`usage::acct_key`): the plan windows a device asks for (`plan_limits`)
+    #[serde(rename = "acctKey", default, skip_serializing_if = "String::is_empty")] pub acct_key: String,
 }
 const REG_MAX: usize = 500;
 fn reg_path(dir: &std::path::Path) -> PathBuf { dir.join("sessions.json") }
@@ -236,7 +238,7 @@ fn input(mut w: Box<dyn Write + Send>) -> std::sync::mpsc::Sender<Vec<u8>> {
     std::thread::spawn(move || { while let Ok(b) = rx.recv() { if w.write_all(&b).and_then(|_| w.flush()).is_err() { break } } });
     tx
 }
-struct HostSess { /** its folder (Claude's, a terminal's) */ cwd: String, /** a guest's Claude is in a turn (a message sent, no result yet) */ busy: bool, pid: u32, stdin: Option<std::sync::mpsc::Sender<Vec<u8>>>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, /** every device showing it (a session belongs to the machine, not to the device that started it) */ sinks: Vec<(u64, mpsc::UnboundedSender<Msg>)>, done: bool, /** Claude's whole messages so far ([`super::proto::turn_line`]) */ rev: u64, /** the seq of the last whole message: a device that joins gets what came after it */ mark: u64, /** questions Claude waits on (request id, seq) */ waiting: Vec<(String, u64)>, /** the device that wrote into it last: Tern's tool questions go to it */ last_writer: Option<u64>, /** this start of its program (random: process ids repeat after a restart of the machine) */ epoch: u32, /** a Claude session: its conversation, read from its output (the same reader as the window's) */ convo: Option<Box<crate::core::session::Convo>>, /** files its current turn changed */ touched: Vec<String>, /** bytes kept in `log` */ bytes: usize, /** keep only a small tail (language servers) */ small_log: bool, ended: Option<std::time::SystemTime> }
+struct HostSess { /** its folder (Claude's, a terminal's) */ cwd: String, /** a guest's Claude is in a turn (a message sent, no result yet) */ busy: bool, pid: u32, stdin: Option<std::sync::mpsc::Sender<Vec<u8>>>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, /** every device showing it (a session belongs to the machine, not to the device that started it) */ sinks: Vec<(u64, mpsc::UnboundedSender<Msg>)>, done: bool, /** Claude's whole messages so far ([`super::proto::turn_line`]) */ rev: u64, /** the seq of the last whole message: a device that joins gets what came after it */ mark: u64, /** questions Claude waits on (request id, seq) */ waiting: Vec<(String, u64)>, /** the device that wrote into it last: Tern's tool questions go to it */ last_writer: Option<u64>, /** this start of its program (random: process ids repeat after a restart of the machine) */ epoch: u32, /** a Claude session: its conversation, read from its output (the same reader as the window's) */ convo: Option<Box<crate::core::session::Convo>>, /** files its current turn changed */ touched: Vec<String>, /** bytes kept in `log` */ bytes: usize, /** keep only a small tail (language servers) */ small_log: bool, ended: Option<std::time::SystemTime>, /** (0.15.0) the account its Claude runs with (`usage::acct_key`): its plan windows are kept under it */ acct: String }
 
 /// A device's name as the machine knows it (who set a variable, who asked), else the start of its ID.
 pub fn guest_name(inner: &Inner, guest: &str) -> String { inner.cfg.lock().unwrap().trusted.iter().find(|t| t.id == guest).map(|t| t.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| guest.chars().take(10).collect()) }
@@ -488,7 +490,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             crate::core::localhistory::snapshot_later(&path, Some(text), "Saved", "");
             Ok(())
         }).await?; json!(true) }
-        Op::GitStatus { root } => json!(blocking(move || Ok(fsx::git_status(&root))).await?),
+        Op::GitStatus { root, limit } => json!(blocking(move || Ok(crate::core::gitstat::status_list(&root, limit.unwrap_or_else(crate::core::gitstat::limit)))).await?),
         Op::GitBranch { root } => json!(blocking(move || Ok(fsx::git_branch(&root))).await?),
         Op::GitShowHead { root, path } => json!(blocking(move || Ok(fsx::git_show_head(&root, &path))).await?),
         Op::Patch { root, a, b } => json!(blocking(move || Ok(match a { Some(a) => crate::core::review::patch_for(&root, Some(&crate::core::review::ReviewReq { title: String::new(), cwd: root.clone(), a, b, files: vec![], wt_sid: None })), None => crate::core::review::patch_for(&root, None) })).await?),
@@ -550,6 +552,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let cred = cred_for_project(inner, &cred_dev, &proj)?;
             let account = match &cred { Cred::Key(_, who) => who.clone(), Cred::Login => "the server's login".to_string() };
             spawn_claude(inner, &sid, &sid, &args, &cwd, &model, no, tx, base, &cred, &proj)?;
+            let acct_key = inner.sess.lock().unwrap().get(&sid).map(|s| s.acct.clone()).unwrap_or_default();
             let epoch = inner.sess.lock().unwrap().get_mut(&sid).map(|s| { s.last_writer = Some(no); s.epoch }).unwrap_or(0);
             let by = inner.guests.lock().unwrap().get(&no).map(|g| g.0.clone()).unwrap_or_default();
             let (now, effort, mode) = match &opts { Some(o) => (now_ms(), o.effort.clone(), o.mode.clone()), None => (now_ms(), arg_after(&args, "--effort"), if args.iter().any(|a| a == "--dangerously-skip-permissions") { "bypassPermissions".into() } else { arg_after(&args, "--permission-mode") }) };
@@ -564,8 +567,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             reg_edit(inner, |v| match v.iter_mut().find(|e| e.sid == sid) {
                 // (what the machine already has stays: a start only fills in what it lacks, as sess_note does)
                 Some(e) => { if !tp.is_empty() && e.project.is_empty() { e.project = tp.clone(); } if !tt.is_empty() && e.title.is_empty() { e.title = tt.clone(); } if !tr.is_empty() && e.role.is_empty() { e.role = tr.clone(); } e.cwd = cwd.clone(); e.last = now; if cred_dev == guest { e.by_id = guest.to_string(); } e.account = account.clone(); // (0.14.1) a device's typed start says the session's model and effort, Default (empty) too
-                    if typed || !model.is_empty() { e.model = model.clone(); } if typed || !effort.is_empty() { e.effort = effort.clone(); } if !mode.is_empty() { e.mode = mode.clone(); } if !resume.is_empty() { e.claude_id = resume.clone(); } }
-                None => v.push(RegEntry { sid: sid.clone(), cwd: cwd.clone(), model: model.clone(), effort: effort.clone(), mode: mode.clone(), claude_id: resume, last: now, by, by_id: guest.to_string(), account: account.clone(), project: tp.clone(), title: tt.clone(), role: tr.clone(), ..Default::default() }),
+                    if typed || !model.is_empty() { e.model = model.clone(); } if typed || !effort.is_empty() { e.effort = effort.clone(); } if !mode.is_empty() { e.mode = mode.clone(); } if !resume.is_empty() { e.claude_id = resume.clone(); } e.acct_key = acct_key.clone(); }
+                None => v.push(RegEntry { sid: sid.clone(), cwd: cwd.clone(), model: model.clone(), effort: effort.clone(), mode: mode.clone(), claude_id: resume, last: now, by, by_id: guest.to_string(), account: account.clone(), project: tp.clone(), title: tt.clone(), role: tr.clone(), acct_key: acct_key.clone(), ..Default::default() }),
             });
             { let (i, g, t) = (inner.clone(), guest.to_string(), format!("{} · {} · {}", if tp.is_empty() { cwd.clone() } else { tp.clone() }, account, if mode.is_empty() { "manual".to_string() } else { mode.clone() })); std::thread::spawn(move || super::serverpeople::log(&i, &g, "session-started", &t)); }
             json!({ "started": true, "epoch": epoch })
@@ -920,6 +923,16 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         Op::Call { f, args } if f == "srv_tabs" => { forget_ended(inner); let m = inner.sess.lock().unwrap(); json!(tabs_of(inner, args["root"].as_str().unwrap_or("")).into_iter().filter_map(|t| { let s = m.get(&srv_key(&t.tid))?; let mut j = serde_json::to_value(&t).unwrap_or_default(); j["state"] = srv_tab_state(s).into(); Some(j) }).collect::<Vec<_>>()) }
         Op::Call { f, args } if f == "srv_tab_close" => { let tid = args["tid"].as_str().unwrap_or("").to_string(); inner.tabs.lock().unwrap().retain(|t| t.tid != tid); if let Some(mut s) = inner.sess.lock().unwrap().remove(&srv_key(&tid)) { if !s.done { end_terminal(&mut s); } } json!(true) }
+        // (0.15.0) the plan windows of the account a session here runs with, as this machine last saw them (a device
+        // shows them after its own restart, or one that never saw an answer)
+        Op::Call { f, args } if f == "plan_limits" => {
+            let sid = args["sid"].as_str().unwrap_or("").to_string();
+            may_drive_sess(inner, guest, &sid)?;
+            let key = skey(inner, guest, &sid);
+            let acct = inner.sess.lock().unwrap().get(&key).map(|s| s.acct.clone()).filter(|a| !a.is_empty())
+                .or_else(|| reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).map(|e| e.acct_key).filter(|a| !a.is_empty()));
+            match acct { Some(a) => { let b = plan_book(inner); if crate::core::usage::seen(&b, &a) == Default::default() { crate::core::usage::load(&b); } serde_json::to_value(crate::core::usage::seen(&b, &a)).unwrap_or_default() } None => serde_json::Value::Null }
+        }
         Op::Call { f, args } if f == "sess_note" => {
             let sid = args["sid"].as_str().unwrap_or("").to_string();
             may_drive_sess(inner, guest, &sid)?;
@@ -1201,6 +1214,8 @@ pub(crate) fn stale_sessions(inner: &Inner, device: &str) -> Vec<(String, String
 }
 /// A session's project here (a worktree session runs in another folder).
 fn proj_of(e: &RegEntry) -> String { if e.project.is_empty() { e.cwd.clone() } else { e.project.clone() } }
+/// (0.15.0) This machine's book of plan windows (`core::usage`), in its own folder.
+fn plan_book(inner: &Inner) -> PathBuf { inner.dir.join("plan-limits.json") }
 /// The credential Claude starts with: a device's own API key, the company key, or the machine's own login (only for
 /// its owner's devices: one person's subscription is not shared).
 #[derive(Clone)]
@@ -1589,7 +1604,7 @@ fn srv_tab_text(inner: &Inner, t: &SrvTab, lines: usize) -> String {
     let Some(s) = m.get(&srv_key(&t.tid)) else { return format!("tab {} · {} · gone", t.tid, t.title) };
     let state = srv_tab_state(s);
     if lines == 0 { return format!("tab {} · {} · {state}", t.tid, t.title) }
-    let mut p = vt100::Parser::new(50, 160, 5000);
+    let mut p = vt100::Parser::new(50, 160, crate::core::termtext::SCROLLBACK);
     for (_, e) in &s.log { if let SessEv::Bytes(b) = e { if let Ok(d) = base64::engine::general_purpose::STANDARD.decode(b) { p.process(&d); } } }
     let tail = crate::core::termtext::tail(&mut p, lines);
     format!("tab {} · {} · {state}\n{}", t.tid, t.title, if tail.trim().is_empty() { "(no output yet)".into() } else { tail })
@@ -1783,6 +1798,11 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
     // (0.10.0) This Mac's engine (the window's automations and team tasks): the project's network and Claude account
     // as the window chose them, the same as its Decide and Act steps (they ran on this Mac's sign-in and network)
     let (net, acct, gone) = local_choices(cred, proj)?;
+    // (0.15.0) the account it runs with, as the child gets it: the project's choice, else the credential, else this
+    // machine's own environment (its sign-in when none has a key)
+    let own: Vec<(String, String)> = std::env::vars().filter(|(k, _)| !gone.contains(&k.as_str())).collect();
+    let cred_key: Vec<(String, String)> = match cred { Cred::Key(k, _) => vec![("ANTHROPIC_API_KEY".into(), k.clone())], Cred::Login => vec![] };
+    let acct_key = crate::core::usage::acct_key(acct.iter().chain(cred_key.iter()).chain(own.iter()).map(|(k, v)| (k.as_str(), v.as_str())));
     forget_ended(inner);
     let claude = if std::path::Path::new(&inner.claude).exists() { inner.claude.clone() } else { crate::backend::claude_bin() };
     let mut cmd = Command::new(&claude); cred_env(&mut cmd, cred);
@@ -1796,9 +1816,9 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| if !std::path::Path::new(cwd).is_dir() { format!("The folder {cwd} is not there on {} (moved or deleted?)", inner.name) } else { format!("Could not start claude on {}: {e}", inner.name) })?;
     let pid = child.id();
     let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { cwd: String::new(), busy: false, pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: base_rev, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), convo: None, touched: vec![], bytes: 0, small_log: false, ended: None });
-    if let Some(s) = inner.sess.lock().unwrap().get_mut(key) { s.cwd = cwd.to_string(); }
-    let push = { let inner = inner.clone(); let (key, sid) = (key.to_string(), sid.to_string()); move |ev: SessEv| {
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { cwd: String::new(), busy: false, pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: base_rev, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), convo: None, touched: vec![], bytes: 0, small_log: false, ended: None, acct: String::new() });
+    if let Some(s) = inner.sess.lock().unwrap().get_mut(key) { s.cwd = cwd.to_string(); s.acct = acct_key.clone(); }
+    let push = { let inner = inner.clone(); let (key, sid) = (key.to_string(), sid.to_string()); let book = plan_book(&inner); move |ev: SessEv| {
         let mut m = inner.sess.lock().unwrap();
         let Some(s) = m.get_mut(&key).filter(|s| s.pid == pid) else { return };
         s.next += 1; let seq = s.next;
@@ -1809,6 +1829,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         let ended = matches!(ev, SessEv::Exited(_));
         let mut waiting_alone: Option<String> = None;
         let mut cost_now = 0.0f64;
+        let mut rates: Vec<(String, crate::core::usage::Seen)> = vec![];
         if let SessEv::Line(l) = &ev {
             let ours = !l.starts_with("{\"type\":\"tern");
             // the conversation, kept here too (the machine knows each turn's answer, with no window)
@@ -1817,6 +1838,8 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
                 for e in crate::core::claude::parse(l, &cwd) {
                     if let crate::core::claude::Ev::Blocks { touched, .. } = &e { for f in touched { if !s.touched.contains(f) { s.touched.push(f.clone()); } } }
                     if let crate::core::claude::Ev::Result { error, interrupted, .. } = &e { turn_end = Some((*error, *interrupted)); }
+                    // (0.15.0) the plan windows of its account: kept here, the machine that runs it (any device asks)
+                    if let crate::core::claude::Ev::Rate { five, week } = &e { rates.push((s.acct.clone(), crate::core::usage::Seen { five: five.clone(), week: week.clone(), at: now })); }
                     let c = s.convo.get_or_insert_with(Default::default);
                     let before = c.cost;
                     crate::core::session::reduce(c, e, now);
@@ -1842,6 +1865,8 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         // a question answered here by an Auto rule is not shown to the devices (nobody needs to answer it)
         if !answered_here { fan_out(s, &sid, seq, &ev, None); keep(s, seq, ev); }
         drop(m);
+        // (kept on disk after the sessions' lock is let go)
+        for (acct, seen) in rates { crate::core::usage::note(&book, &acct, seen); }
         // a turn ended: the machine's team goes on (its task's report, checks, the next task), with or without a window
         if cost_now > 0.0 && key == sid { let e = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid); if let Some(e) = e { add_usage(&inner, &e.by_id, &e.account, cost_now); } }
         if let Some((failed, stopped)) = turn_end { if key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::turn_end(&i, &s2, failed, stopped)); } }
@@ -1884,7 +1909,7 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
     let pid = child.process_id().unwrap_or(0);
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { cwd: String::new(), busy: false, pid, stdin: Some(input(writer)), pty: Some(pair.master), log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), convo: None, touched: vec![], bytes: 0, small_log: false, ended: None });
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { cwd: String::new(), busy: false, pid, stdin: Some(input(writer)), pty: Some(pair.master), log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), convo: None, touched: vec![], bytes: 0, small_log: false, ended: None, acct: String::new() });
     if let Some(s) = inner.sess.lock().unwrap().get_mut(key) { s.cwd = cwd.to_string(); }
     let (inner2, key2, tid2) = (inner.clone(), key.to_string(), tid.to_string());
     let push = move |ev: SessEv| {
@@ -2130,7 +2155,7 @@ fn spawn_proc(inner: &Arc<Inner>, key: &str, tid: &str, bin: &str, args: &[Strin
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stdin = child.stdin.take().map(|s| -> Box<dyn Write + Send> { if group.is_some() { Box::new(SeesInit(s, ready.clone())) } else { Box::new(s) } }).map(input);
     let tx_in = stdin.clone();
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { cwd: String::new(), busy: false, pid, stdin, pty: None, log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), convo: None, touched: vec![], bytes: 0, small_log: false, ended: None });
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { cwd: String::new(), busy: false, pid, stdin, pty: None, log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), convo: None, touched: vec![], bytes: 0, small_log: false, ended: None, acct: String::new() });
     // (after the session is there: the watching thread's first look asks whether it still runs)
     if let (Some(g), Some(tx_in)) = (group, tx_in) {
         let (inner3, key3, ready2) = (inner.clone(), key.to_string(), ready.clone());
@@ -2203,7 +2228,7 @@ mod limits_tests {
     }
 
     use super::*;
-    fn sess(small: bool) -> HostSess { HostSess { cwd: String::new(), busy: false, pid: 0, stdin: None, pty: None, log: VecDeque::new(), next: 0, sinks: vec![], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), convo: None, touched: vec![], bytes: 0, small_log: small, ended: None } }
+    fn sess(small: bool) -> HostSess { HostSess { cwd: String::new(), busy: false, pid: 0, stdin: None, pty: None, log: VecDeque::new(), next: 0, sinks: vec![], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), convo: None, touched: vec![], bytes: 0, small_log: small, ended: None, acct: String::new() } }
     #[test]
     fn logs_stay_within_their_bytes_and_tools_find_this_tern() {
         // one busy terminal: 200 MB of output keeps at most 64 MB (the newest), a language server 2 MB

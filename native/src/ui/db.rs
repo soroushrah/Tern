@@ -27,6 +27,9 @@ pub struct DbState {
     /// "conn\u{1}db" → its tables and views
     pub tables: HashMap<String, Vec<TableInfo>>,
     pub busy: HashSet<String>,
+    /// (0.15.0) a type being set up on the machine that opens the connection (DuckDB's engine, Oracle's client): its
+    /// step ("Downloading DuckDB… 12 of 26 MB"), by connection ("test": the dialog's Test), shown while it waits
+    pub setup: HashMap<String, String>,
     pub tabs: Vec<DbTab>,
     pub active: Option<String>,
     /// manual commit: (a transaction is open, changes waiting)
@@ -197,6 +200,18 @@ impl Workspace {
     fn db_req_cfg(&mut self, tag: String, cfg: DbConn, op: DbOp) {
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         crate::core::db::ops::request(tag, root, cfg, op);
+    }
+    /// (0.15.0) A connection (or the dialog's Test, "test") waits for its type's set-up there: asked again in a moment,
+    /// while it still waits (collapsed, refreshed or the dialog closed: not asked again).
+    fn db_after_setup(&mut self, conn: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |w, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+            let _ = w.update(cx, |w, cx| {
+                if conn == "test" { if w.db.dlg.as_ref().is_some_and(|d| d.testing) { w.db_dlg_test(cx); } }
+                else if w.db.busy.contains(&conn) { w.db_req(format!("dbs\u{1}{conn}"), &conn, DbOp::Connect); }
+                cx.notify();
+            });
+        }).detach();
     }
     /// What a tab runs on: a console its own session (its database, its commit mode), a table the connection's.
     pub fn db_tab_cfg(&self, tab: &str) -> Option<DbConn> {
@@ -494,7 +509,9 @@ impl Workspace {
         // (0.14.0) completion's names
         if parts.first().is_some_and(|p| matches!(*p, "acdbs" | "actables" | "accols" | "acrout")) { self.db_on_complete_load(&parts, r); return }
         match parts.as_slice() {
-            ["dbs", conn] => { self.db.busy.remove(*conn); self.db.databases.insert(conn.to_string(), r.map(|v| v["databases"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()));
+            // (0.15.0) its type is being set up there first: the step shows on the connection, and Connect is asked again
+            ["dbs", conn] if r.as_ref().is_ok_and(|v| v.get("setup").is_some()) => { let step = r.as_ref().ok().and_then(|v| v["setup"]["step"].as_str()).unwrap_or("").to_string(); self.db.setup.insert(conn.to_string(), step); self.db_after_setup(conn.to_string(), cx); }
+            ["dbs", conn] => { self.db.busy.remove(*conn); self.db.setup.remove(*conn); self.db.databases.insert(conn.to_string(), r.map(|v| v["databases"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()));
                 // one database set on the connection: open it
                 if let (Some(c), Some(Ok(list))) = (self.db_conn(conn), self.db.databases.get(*conn).cloned()) { let def = c.default_db(); let only = if !def.is_empty() && list.contains(&def) { Some(def) } else if list.len() == 1 { Some(list[0].clone()) } else { None }; if let Some(d) = only { if !self.db.expanded.contains(&key(conn, &d)) { self.db_toggle_db(conn, &d, cx); } } } }
             ["tables", conn, db] => { if let Ok(v) = r { if let Ok(t) = serde_json::from_value::<Vec<TableInfo>>(v) { self.db.tables.insert(key(conn, db), t); } } else if let Err(e) = r { self.flash(&e, cx); } }
@@ -536,7 +553,8 @@ impl Workspace {
             ["commit", conn] => { match r { Ok(v) => { let o = v["tx"]["open"].as_bool().unwrap_or(false); self.db.tx.insert(conn.to_string(), (o, 0)); self.flash("Done", cx); } Err(e) => self.flash(&e, cx) }
                 let tabs: Vec<String> = self.db.tabs.iter().filter(|t| t.conn == *conn && matches!(t.kind, TabKind::Table { .. })).map(|t| t.id.clone()).collect(); for t in tabs { self.db_reload(&t, cx); } }
             ["touched", tab, _] => { if let Some(c) = self.db.confirm.as_mut().filter(|c| c.tab == *tab) { c.body = match r.ok().and_then(|v| v.as_u64()) { Some(n) => format!("This changes every row of the table: {n} row{}.", if n == 1 { "" } else { "s" }), None => "This changes every row of the table.".into() }; } }
-            ["test"] => { if let Some(d) = self.db.dlg.as_mut() { d.testing = false; d.test = Some(r.map(|v| { let n = v["databases"].as_array().map(|a| a.len()).unwrap_or(0); format!("Connected · {n} database{}", if n == 1 { "" } else { "s" }) })); } }
+            ["test"] if r.as_ref().is_ok_and(|v| v.get("setup").is_some()) => { let step = r.as_ref().ok().and_then(|v| v["setup"]["step"].as_str()).unwrap_or("").to_string(); self.db.setup.insert("test".into(), step); self.db_after_setup("test".into(), cx); }
+            ["test"] => { self.db.setup.remove("test"); if let Some(d) = self.db.dlg.as_mut() { d.testing = false; d.test = Some(r.map(|v| { let n = v["databases"].as_array().map(|a| a.len()).unwrap_or(0); format!("Connected · {n} database{}", if n == 1 { "" } else { "s" }) })); } }
             ["explain", tab] => { if let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == *tab) { t.msg = Some(match r { Ok(v) => (plan_summary(v.as_str().unwrap_or("")), false), Err(e) => (e, true) }); } }
             ["txs", conn] => { if let Ok(v) = r { match v["by"].as_str() { Some(b) => { self.db.tx_by.insert(conn.to_string(), b.to_string()); } None => { self.db.tx_by.remove(*conn); } } if let (Some(o), Some(p)) = (v["tx"]["open"].as_bool(), v["tx"]["pending"].as_u64()) { self.db.tx.insert(conn.to_string(), (o, p as u32)); if p > 0 { self.flash(&format!("Claude changed data: {p} change{} wait for your Commit (Databases, under the connection)", if p == 1 { "" } else { "s" }), cx); } } } }
             // a remote project's connections, from the other Mac
@@ -656,7 +674,8 @@ impl Workspace {
     }
     /// The consoles kept from the last time, opened again the first time this project shows Databases.
     pub(crate) fn db_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(p) = self.project().cloned() else { return };
+        // (0.15.0) its id and folder only (the whole project was copied at every frame)
+        let Some(p) = self.project().map(|p| crate::core::store::ProjectRef { root: p.root.clone(), active: None, id: p.id.clone() }) else { return };
         if self.db.restored.contains(&p.id) { return }
         // a remote project's consoles are on the other Mac: once its store has come
         let consoles = match db_where(&p.root) {
@@ -675,7 +694,7 @@ impl Workspace {
     }
     /// Keep each shown project's consoles in its store (called by the save loop); only what changed is written.
     pub fn db_sync_saved(&mut self, cx: &gpui_kit::App) -> bool {
-        let projects: Vec<Project> = self.saved.projects.iter().filter(|p| self.db.restored.contains(&p.id)).cloned().collect();
+        let projects: Vec<crate::core::store::ProjectRef> = self.saved.projects.iter().filter(|p| self.db.restored.contains(&p.id)).map(|p| crate::core::store::ProjectRef { root: p.root.clone(), active: None, id: p.id.clone() }).collect();
         for p in projects {
             let now: Vec<SavedConsole> = self.db.tabs.iter().filter(|t| t.project == p.id).filter_map(|t| match &t.kind { TabKind::Console { db } => Some(SavedConsole { id: t.id.clone(), conn: t.conn.clone(), db: db.clone(), title: t.title.clone(), sql: t.editor.as_ref().map(|e| e.read(cx).value().to_string()).unwrap_or_default(), auto: t.auto }), _ => None }).collect();
             let (kept, remote, folder) = match db_where(&p.root) {
@@ -700,15 +719,17 @@ impl Workspace {
         let row = |id: String| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().min_h(px(28.)).px(px(8.)).flex().items_center().gap(px(6.)).rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover));
         let mut list = div().flex().flex_col().gap(px(1.));
         if conns.is_empty() {
-            list = list.child(div().p(px(10.)).text_size(px(13.)).text_color(t.mu).child("No databases yet. Add a connection: SQL, Redis, MongoDB, InfluxDB, vector databases or a SQLite file; directly or through SSH. Passwords and keys stay in the system keychain."));
+            list = list.child(div().p(px(10.)).text_size(px(13.)).text_color(t.mu).child("No databases yet. Add a connection: SQL, Redis, MongoDB, InfluxDB, vector databases, or a SQLite or DuckDB file; directly or through SSH. Passwords and keys stay in the system keychain."));
         }
         for (ci, c) in conns.iter().enumerate() {
             let open = self.db.expanded.contains(&c.id);
             let (id1, id2) = (c.id.clone(), c.id.clone());
             let busy = self.db.busy.contains(&c.id);
+            // (0.15.0) its type being set up where it opens: the step instead of its address
+            let step = self.db.setup.get(&c.id).filter(|_| busy).cloned();
             let tx = self.db.tx.get(&c.id).copied().unwrap_or_default();
             list = list.child(row(format!("dbc-{ci}")).child(icon(if open { "chevd" } else { "chev" }, 12., t.fa)).child(div().size(px(8.)).flex_none().rounded(px(4.)).bg(env_color(t, c.env)))
-                .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::MEDIUM).child(c.name.clone())).child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.5)).text_color(t.fa).child(c.subtitle())))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::MEDIUM).child(c.name.clone())).child(div().relative().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.5)).text_color(t.fa).child(step.clone().unwrap_or_else(|| c.subtitle())).when(step.is_some(), |d| d.child(probe(format!("dbc-setup-{ci}"))))))
                 .when(busy, |d| d.child(spin(12., t.mu))).when(tx.1 > 0, |d| d.child(div().flex_none().px(px(5.)).rounded(px(5.)).bg(t.amber.opacity(0.2)).text_color(t.amber).text_size(px(11.)).child(tx.1.to_string())))
                 .when(matches!(self.db.databases.get(&c.id), Some(Ok(_))), |d| { let id4 = c.id.clone(); d.child(div().id(SharedString::from(format!("dbc-ref-{ci}"))).relative().child(probe(format!("dbc-ref-{ci}"))).flex_none().cursor_pointer().px(px(3.)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Refresh databases and tables").build(window, cx)).child("↻").on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.db_refresh(&id4, cx); }))) })
                 .when(matches!(self.db.databases.get(&c.id), Some(Ok(_))), |d| { let id3 = c.id.clone(); d.child(div().id(SharedString::from(format!("dbc-disc-{ci}"))).relative().child(probe(format!("dbc-disc-{ci}"))).flex_none().cursor_pointer().px(px(3.)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.red)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Disconnect").build(window, cx)).child("⏏").on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.db_ask_disconnect(&id3, cx); }))) })
@@ -799,24 +820,25 @@ impl Workspace {
         let hint = self.wins.hint_at(gw, "db");
         let conns = self.db_conns();
         div().h(px(42.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd)
-            .child(div().id("db-tabs").relative().child(self.wins.geo(gw, "bar:db".into())).flex_1().min_w_0().flex().items_center().gap(px(4.)).overflow_x_scroll().children(self.db_visible().into_iter().enumerate().map(|(i, x)| { let on = active.as_deref() == Some(&x.id); let (id1, id2) = (x.id.clone(), x.id.clone());
+            // (0.15.0) the one tab bar: "+" stays at its end however many tabs are open
+            .child(self.tab_bar(gw, "db", "db-tabs", order.iter().position(|x| Some(x.as_str()) == active.as_deref()), self.db_visible().into_iter().enumerate().map(|(i, x)| { let on = active.as_deref() == Some(&x.id); let (id1, id2) = (x.id.clone(), x.id.clone());
                 let (drag_id, menu_id, pid) = (x.id.clone(), x.id.clone(), x.project.clone());
                 let env = conns.iter().find(|c| c.id == x.conn).map(|c| c.env).unwrap_or_default();
-                self.bar_tab(div().id(SharedString::from(format!("dbtab-{}", x.id))).relative().child(probe(format!("dbtab-{}", x.id))).flex_none().cursor_pointer().h(px(30.)).max_w(px(220.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(8.)).text_size(px(13.))
+                self.bar_tab(div().id(SharedString::from(format!("dbtab-{}", x.id))).relative().child(probe(format!("dbtab-{}", x.id))).cursor_pointer().h(px(30.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(8.)).text_size(px(13.))
                     .when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
-                    .child(div().size(px(6.)).rounded(px(3.)).bg(env_color(t, env))).child(icon(if matches!(x.kind, TabKind::Console { .. }) { "term" } else { "table" }, 12., t.mu))
+                    .child(div().flex_none().size(px(6.)).rounded(px(3.)).bg(env_color(t, env))).child(div().flex_none().child(icon(if matches!(x.kind, TabKind::Console { .. }) { "term" } else { "table" }, 12., t.mu)))
                     .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone()))
                     .child(div().id(SharedString::from(format!("dbtabx-{}", x.id))).relative().child(probe(format!("dbtabx-{}", x.id))).flex_none().rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 11., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.db_close_tab(&id2, true, cx); })))
                     .on_click(cx.listener(move |w, _, _, cx| { w.db.active = Some(id1.clone()); cx.notify(); }))
                     // (0.12.0) drag onto another tab to put it there; out of the bar, into a window of its own; a right-click: its menu
                     .when(hint == Some(i), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(n) && i + 1 == n, |d| d.border_r_2().border_color(t.clay))
                     .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.wins.tab_menu = Some((crate::core::store::Piece { kind: "db".into(), id: menu_id.clone(), pid: pid.clone() }, e.position)); cx.notify(); }))
-                    .on_drag(crate::ui::chat::TabDrag::tab(crate::core::store::Piece { kind: "db".into(), id: drag_id, pid: x.project.clone() }, x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx)),
-                    gw, "db", crate::ui::wins::main_key("db", &x.id), ("db", &x.id))
-                     })))
-            .when(!conns.is_empty(), |d| d.child(div().id("db-tab-new").relative().child(probe("db-tab-new")).cursor_pointer().size(px(28.)).flex_none().flex().items_center().justify_center().rounded(px(8.)).hover(|s| s.bg(t.hover)).child(icon("plus", 14., t.mu))
-                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("New SQL console").build(window, cx))
-                .on_click(cx.listener(|w, _, window, cx| w.db_new_console(window, cx)))))
+                    .on_drag(crate::ui::chat::TabDrag::tab(crate::core::store::Piece { kind: "db".into(), id: drag_id, pid: x.project.clone() }, "db", x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx)),
+                    gw, "db", crate::ui::wins::main_key("db", &x.id), ("db", &x.id), Some(SharedString::from(x.title.clone())), cx)
+                     }).collect(),
+                (!conns.is_empty()).then(|| div().id("db-tab-new").relative().child(probe("db-tab-new")).cursor_pointer().size(px(28.)).flex_none().flex().items_center().justify_center().rounded(px(8.)).hover(|s| s.bg(t.hover)).child(icon("plus", 14., t.mu))
+                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("New SQL console").build(window, cx))
+                    .on_click(cx.listener(|w, _, window, cx| w.db_new_console(window, cx))).into_any_element()).into_iter().collect(), false))
             .into_any_element()
     }
 
@@ -1138,7 +1160,8 @@ impl Workspace {
             let typed = if !ssh_pass.is_empty() { Some(ssh_pass) } else { crate::core::db::keychain::get(&format!("{saved_ssh}#ssh")) };
             if let Some(p) = typed { let _ = crate::core::db::keychain::set(&sk, &p); }
             crate::core::remote::rt().spawn(async move {
-                let r = match crate::core::db::service::connect(tcfg, pass).await { Ok(o) => { let l = o.db.lock().await.databases().await; drop(o); crate::core::db::service::disconnect(&id).await; l.map(|v| serde_json::json!({"databases": v})) } Err(e) => Err(e) };
+                // (0.15.0) its type set up first (the step shows where "Testing…" was), as Connect does
+                let r = match crate::core::db::setup::progress(tcfg.engine) { Ok(Some(s)) => Ok(serde_json::json!({"setup": s})), Err(e) => Err(e), Ok(None) => match crate::core::db::service::connect(tcfg, pass).await { Ok(o) => { let l = o.db.lock().await.databases().await; drop(o); crate::core::db::service::disconnect(&id).await; l.map(|v| serde_json::json!({"databases": v})) } Err(e) => Err(e) } };
                 crate::core::db::keychain::remove(&sk);
                 crate::core::remote::emit_db("test".into(), r);
             });
@@ -1182,7 +1205,6 @@ impl Workspace {
             crate::core::db::config::Form::Address if cfg.host.is_empty() && cfg.engine != Engine::Pinecone => { self.flash("An address is needed", cx); return }
             _ => {}
         }
-        if !cfg.engine.ready() { self.flash(&format!("{} comes in a next version", cfg.engine.label()), cx); return }
         let pass = self.db_dlg_pass(cx);
         let editing = self.db.dlg.as_ref().and_then(|d| d.editing.clone());
         // where it is kept: the Mac that owns the folder (for a remote project, the other Mac), in this folder or in every
@@ -1250,9 +1272,9 @@ impl Workspace {
         let mut body: Vec<AnyElement> = vec![];
         if q.trim().is_empty() {
             body.push(head("POPULAR").into_any_element());
-            body.push(div().flex().flex_wrap().gap(px(8.)).children(FLAVORS.iter().filter(|f| f.top && f.engine.ready()).map(|f| tile(f, cx).into_any_element()).collect::<Vec<_>>()).into_any_element());
+            body.push(div().flex().flex_wrap().gap(px(8.)).children(FLAVORS.iter().filter(|f| f.top).map(|f| tile(f, cx).into_any_element()).collect::<Vec<_>>()).into_any_element());
             // (each type once: the popular ones are not repeated in their group)
-            for g in Group::ALL { let list: Vec<AnyElement> = FLAVORS.iter().filter(|f| f.group == g && f.engine.ready() && !f.top).map(|f| tile(f, cx).into_any_element()).collect(); if list.is_empty() { continue }
+            for g in Group::ALL { let list: Vec<AnyElement> = FLAVORS.iter().filter(|f| f.group == g && !f.top).map(|f| tile(f, cx).into_any_element()).collect(); if list.is_empty() { continue }
                 body.push(head(&g.label().to_uppercase()).into_any_element()); body.push(div().flex().flex_wrap().gap(px(8.)).children(list).into_any_element()); }
         } else {
             let list = flavors_matching(&q);
@@ -1401,7 +1423,7 @@ impl Workspace {
                     .child(div().flex().items_center().gap(px(8.)).child(sw("dbglobal", global).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.global = !d.global; } cx.notify(); }))).child(div().text_size(px(13.)).child("Show in every project")))
                     ))
             .child(div().flex_none().flex().flex_wrap().items_center().gap(px(8.)).px(px(16.)).py(px(10.)).border_t_1().border_color(t.bd)
-                .child(div().relative().child(probe("dbdlg-test-result")).flex_1().min_w(px(160.)).text_size(px(12.5)).text_color(match &test { Some(Ok(_)) => t.green, Some(Err(_)) => t.red, None => t.fa }).child(if testing { "Testing…".to_string() } else { match &test { Some(Ok(s)) => s.clone(), Some(Err(e)) => e.clone(), None => String::new() } }))
+                .child(div().relative().child(probe("dbdlg-test-result")).flex_1().min_w(px(160.)).text_size(px(12.5)).text_color(match &test { Some(Ok(_)) => t.green, Some(Err(_)) => t.red, None => t.fa }).child(if testing { self.db.setup.get("test").cloned().unwrap_or_else(|| "Testing…".to_string()) } else { match &test { Some(Ok(s)) => s.clone(), Some(Err(e)) => e.clone(), None => String::new() } }))
                 .when(editing, |d| d.child(div().id("dbdlg-delete").relative().child(probe("dbdlg-delete")).child(ghost(t).text_color(t.red).child("Remove")).on_click(cx.listener(|w, _, _, cx| w.db_dlg_delete(cx)))))
                 // (0.11.1) a connection kept on another machine: a copy kept on this device (its password is typed again here)
                 .when(editing && remote_project && !(global && from_here), |d| d.child(div().id("dbdlg-copy").relative().child(probe("dbdlg-copy")).child(ghost(t).child("Copy to this device")).on_click(cx.listener(|w, _, _, cx| w.db_dlg_copy_here(cx)))))

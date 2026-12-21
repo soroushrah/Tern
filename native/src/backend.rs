@@ -1,4 +1,4 @@
-//! What the reused backend files (src-tauri/src/clieng.rs, tap.rs) expect at the crate root.
+//! Where Claude Code and the user's home are: found once, used by the engine and the window.
 pub mod extras {
     pub fn home() -> String { std::env::var("HOME").unwrap_or_default() }
     /// The home whose ~/.claude holds Claude Code's sessions and commands (tests: their own folder, never the user's).
@@ -15,21 +15,6 @@ pub mod extras {
         for c in [real.as_str(), trimmed, root] { let d = base.join(enc(c)); if d.is_dir() { return d; } }
         base.join(enc(&real))
     }
-}
-/// (0.9.6) For the CLI engine (src-tauri/src/clieng.rs): the project's network through a machine: the variables for its
-/// Claude (without the proxy ones when live streaming carries them) and the machine's proxy port live streaming goes
-/// onward through. An offline machine: why, in plain words.
-pub fn net_for_cli(cwd: &str) -> Result<(Vec<(String, String)>, Vec<String>, Option<u16>), String> {
-    let mut env = crate::core::netvia::claude_env(cwd)?.unwrap_or_default();
-    let up = crate::core::netvia::claude_upstream(cwd)?;
-    // (0.9.9) the project's Claude account: its variable here, and the other kinds taken away right before claude starts
-    // (after the login shell's own files ran, which could set them again)
-    let (acct, gone) = crate::core::accounts::session_env(cwd)?;
-    env.extend(acct);
-    // (0.10.0) the project's chosen runtimes' variables (JAVA_HOME, VIRTUAL_ENV…; set again after the login shell's
-    // own files). PATH is left to the login shell here (its own files, nvm and the like, build it)
-    env.extend(crate::core::runtimes::session_env(cwd, "").into_iter().filter(|x| x.0 != "PATH"));
-    Ok((env, gone.into_iter().map(String::from).collect(), up))
 }
 /// Tests that point TERN_CLAUDE_BIN at a fake claude take this, so they do not race.
 #[cfg(test)] pub static CLAUDE_BIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

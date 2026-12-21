@@ -949,3 +949,110 @@ When a new bug is reported and fixed, add it here in the same change.
     `a_token_shows_the_limits_its_answers_brought`, `an_api_key_says_it_has_no_plan_limits`,
     `a_claude_ai_sign_in_shows_its_plan_and_windows`,
     `usage_shows_the_plan_limits_for_a_token_an_api_key_and_a_sign_in`.
+
+## Tern 0.15.0
+
+229. **One window's choices never wipe another's** (0.14.x: two network tests failed under load unless each ran in a
+    process of its own). The lists of each project folder's network and Claude account (`core::netvia`,
+    `core::accounts`: what Claude, terminals, debuggers and pages started in a folder read) were one per process, and
+    every window replaced the whole list when it opened or changed. Now each window tells its own part
+    (`core::told::Told`, the window's `Teller`; This Mac's engine is one teller too) and its part goes with it; a folder
+    is in the longest root that holds it, a root two windows tell is the last one's, and a project with no machine is
+    told as "this computer" (a project inside another with its own "This computer" no longer took the outer one's
+    machine). The same for the accounts of other machines' projects and the keep-my-key choices. A test whose
+    project's choices are read by folder uses a folder of its own (`uitests::own_folder`). Tests:
+    `each_window_tells_only_its_own_part`, `a_projects_network_goes_through_a_machine_from_its_tab`,
+    `the_network_default_a_projects_own_choice_and_for_now`, `a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used`
+    (run together in one process, with threads).
+230. **A failed answer is never asked again at every frame** (found in 0.15.0 with the screen tour): an automation's
+    folder on its page was asked of its machine again at every frame while the answer failed (the page hung). A failed
+    answer is kept like a good one (as nothing to show) and asked again 3 s later, as a good one is; the same for the
+    debugger's variables (a failed "vars" was asked again at every frame, with a message each time).
+231. **One chat engine, and nothing of the CLI engine left behind** (owner, 0.15.0): the CLI engine, its "Stream / CLI"
+    chip, its screen, its settings and its helper are gone; a state whose sessions ran it opens with every session and
+    conversation kept and writes none of the old fields back; a command only Claude Code's interactive CLI has is not in
+    the / menu (also when Claude Code lists it) and, typed, says "Run `claude` in a terminal for this one." without
+    sending anything to Claude. Tests: `a_state_with_cli_engine_sessions_still_opens`,
+    `a_cli_only_command_says_to_run_claude_in_a_terminal`, `chips_and_split_buttons_work`.
+232. **A terminal never freezes Tern** (the owner, 0.14.2: `pip install torch` in a Tern terminal and Tern hung): output
+    is read and parsed on each terminal's own thread (local, remote and Run task tabs; typing and pastes go through a
+    thread too, so a program that does not read its input never holds the window), the window takes the screen only
+    to draw it (first, before the parser's next piece: macOS' lock is not fair) and redraws once a frame at most; a flood
+    makes the program wait when the screen is 4 MB behind (flow control), never the window; the scrollback is a setting
+    (default 1,000 lines) and a short terminal scrolled far back reads the right lines. Tests:
+    `a_flooding_terminal_never_freezes_the_window`, `a_short_terminal_scrolled_far_back_reads_the_right_lines`,
+    `the_terminal_selects_across_its_scrollback`, `shell_keys_reach_the_terminal_not_the_ide`.
+233. **A token's plan limits are the machine's to keep** (0.14.2 kept them in the window's memory): the machine that runs
+    a session keeps its account's last 5-hour and weekly windows in a file (by a fingerprint of the key, never the key),
+    so they survive a restart and any device asks it for them (`plan_limits`); an older report never wins and two
+    accounts never mix. Test: `plan_limits_are_kept_per_account_and_survive_a_restart`.
+234. **Tern never queues the person's work because of load** (owner, 0.15.0): a heavy build waited while memory use was
+    above 88 %, and "Parallel builds: Auto" queued them on machines under 16 GB; now Auto (the default) and On always
+    run them side by side and only Off queues. Test: `capacitor_and_spring_boot_tasks_match_todays` (core::tasks). Caps are about Tern's own memory only, and a cap
+    a person may care about is a setting with a standard default.
+235. **A release build is checked on every pull request** (0.14.2: a helper compiled only for tests broke the release
+    build, found only by a local release build): `ci.yml`'s `release-build` job runs on pull requests too.
+236. **A database engine Tern downloads is checked, whole and never in the way** (0.15.0, DuckDB on first use): DuckDB's
+    library comes from DuckDB's release only when a DuckDB connection is first used, on the machine that opens the file,
+    checked against the SHA-256 pinned in Tern, unpacked beside its place and moved in only when complete (a wrong or
+    cut download leaves nothing); the connection shows each step and a failure is said once. Oracle's client goes the
+    same way. Tests: `duckdbs_download_is_checked_and_installed_whole`, `a_setup_runs_once_says_its_steps_and_then_is_ready`,
+    `a_failed_setup_is_said_once_then_tried_again`, `a_duckdb_connection_shows_its_engine_being_set_up`.
+237. **DuckDB's SQL is judged in its own words** (0.15.0): COPY … TO and EXPORT DATABASE change things; ATTACH, INSTALL,
+    LOAD and IMPORT change the schema; `EXPLAIN (FORMAT JSON, ANALYZE) DELETE …` (any database) runs the statement and is
+    a change, not a read; a row cap survives a trailing `-- comment`. Tests: `duckdb_statements_are_judged_in_its_own_words`,
+    `duckdb_run_read_files_page_count` (with the real library when `TERN_DUCKDB_LIB` is set).
+238. **A huge folder git does not track never slows Tern** (0.15.0, the owner's ~/ai-lab: a `.venv` of 25,665 files, no
+    .gitignore). Tern asked `git status -uall` (25,668 entries instead of 3), on the window's thread at every switch and
+    save, and the tree copied the map and went through all of it at every frame. Now git is asked with `-unormal` (a
+    folder of new files is one entry; the tree shows its files as new by itself), in the background, at most Settings →
+    Editor "Git status limit" (10,000) kept, the map shared and never copied while drawing; Commit, Review and a task's
+    changed files expand new folders bounded (dependency folders, by name, stay one row). Never relies on .gitignore.
+    Tests: `a_huge_untracked_folder_opens_and_switches_as_fast_as_a_normal_project`,
+    `untracked_folders_are_one_entry_and_their_files_still_show_as_new`, `expanding_new_folders_is_bounded_and_skips_dependencies`,
+    `the_status_limit_keeps_that_many_and_says_there_were_more`.
+239. **A storm of file changes reads git a bounded number of times** (0.15.0): writing 10,000 files into a `.venv` or a
+    folder git already shows as new reads git's status no more; elsewhere at most once a second, and for the project
+    that changed (a change in another window's project read the shown one's). Test:
+    `writing_ten_thousand_files_reads_git_a_bounded_number_of_times`.
+240. **Review never runs a program per new file** (0.15.0): `git diff --no-index` ran once per untracked file (25,000
+    with a .venv), on the window's thread. The new files' diffs are made in Tern, bounded like Commit. Test:
+    `a_new_files_patch_is_what_git_writes`.
+241. **Search finds every file at once, with nothing heavy kept** (0.15.0): the file list is read in the background at low
+    priority when a project is shown (not at the first search; hidden projects are not read); while it is first read a
+    search reads the folder directly ("Indexing…" still finds a file in folders never opened); past 200,000 files /
+    16 MB of names (was 1,000,000 / 96 MB, about half of Tern's 200 MB) the list is not kept whole and each search reads
+    the folder (complete). Dependency folders stay out by name, without .gitignore (#91, #123 still hold). Tests:
+    `search_finds_files_while_the_list_is_read_and_past_its_limit`, `the_file_lists_entries_are_small_and_its_limits_keep_it_bounded`.
+242. **Drawing never copies a growing list** (0.15.0): the window copied the whole shown project (every session's
+    messages, team, inbox) at every frame, the tree copied git's map and Claude's touched files, Review sorted and joined
+    every change. Now the rows take what they draw; Claude's touched files keep the last 1,000.
+243. **A closed or hidden project costs nothing** (0.15.0): a closed project's language helpers kept running until Tern
+    quit; every folder ever opened in any project's tree stayed in memory; the chat's commands and skills folders were
+    read while drawing. Now a closed project's helpers stop at once, the tree keeps only the shown projects' folders (read
+    again when shown), and the / commands are read in the background.
+244. **A bar's end buttons are never pushed out** (the owner, 0.14.2: with many tabs the "+" went out of the window).
+    Every tab bar is one container (`Workspace::tab_bar`): its tabs in a strip that takes the room the bar has, its
+    end buttons ("+", ⎇, the globe) after it, pinned. As Chrome's scrolling tab strip and VS Code's "shrink" tabs: a
+    tab is its title's width up to 240, shrinks to 80 when the bar is full (title cut with "…"), then the strip scrolls
+    sideways; the tab shown is scrolled into view when it changes (never while a tab of that bar is sorted). One size
+    rule for every row of tabs, in `Workspace::bar_tab`. Tests: `the_plus_stays_with_40_project_tabs`, `…_session_tabs`,
+    `…_terminal_tabs`, `…_database_tabs`, `…_page_tabs`, `the_bar_scrolls_with_40_file_tabs`,
+    `the_bar_scrolls_with_40_tabs_in_a_window_of_its_own` (900 points wide).
+245. **A cut-off title is seen whole, also by touch**: every tab's tooltip says its full title (a file: its path in the
+    project; a project: its name and where it is; a page: title and address), as VS Code and Chrome show it on every
+    tab; a press held half a second without moving shows the same tooltip under the tab (a finger has no hover), gone
+    1.5 s after the press ends; a short press shows nothing. Tests: `a_project_tabs_full_title_shows`,
+    `a_file_tabs_full_title_shows`, `a_session_tabs_full_title_shows`, `a_terminal_tabs_full_title_shows`,
+    `a_database_tabs_full_title_shows`, `a_page_tabs_full_title_shows`, `a_window_tabs_full_title_shows`.
+246. **Every editor group's tabs are a bar like every other** (the owner, 0.14.x: the second group's tabs were never
+    draggable). Groups are bars by place ("file", "file@1", "file@2"; `wins::file_bar`), drawn and dragged by the same
+    path: sorted in either group (lifted), moved to another group (shown there, with the keyboard), torn off, joined
+    from a window back into any group; a group a drag empties stays until the drag ends, then closes. Every check of
+    "is this file open" counts every group (`core::editx::open_files`), not only the group with the keyboard. Tests:
+    `split_editor_tabs_follow_the_drag_rules`, `a_tab_is_put_in_any_group`.
+247. **Sorting in a scrolled bar stays in the part of the bar that is seen**, for every bar (a harness row each, beside
+    the unit test `a_scrolled_bar_is_where_it_is_seen`): the lifted tab under the pointer inside the visible bar, kept at
+    its visible start (never at the scrolled canvas' start), the order live, nothing torn off. Tests:
+    `sorting_in_a_scrolled_project_bar_stays_in_view`, `…_file_bar_…`, `…_session_bar_…`, `…_terminal_bar_…`,
+    `…_database_bar_…`, `…_page_bar_…`, `…_window_bar_…`.

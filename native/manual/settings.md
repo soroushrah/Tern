@@ -21,6 +21,7 @@ Settings is a popup with its sections on the left, in groups (0.10.0): General, 
 - "Copy on select": On / Off (default On). "Claude chat & terminal, like the Claude Code CLI": selecting text with the mouse in the chat or a terminal copies it immediately.
 - "Editor font size": 12 / 13 / 14 / 15 / 16 / 18 (default 14). The code editor's font size.
 - (0.11.1) "Terminal font size": 11 / 12 / 13 / 14 / 15 / 16 / 18 (default 13).
+- (0.15.0) "Terminal scrollback": 1,000 / 5,000 / 10,000 / 50,000 lines ("lines kept, for new terminals"; default 1,000, as VS Code). Each kept line costs memory (about 40 bytes per column), so the default keeps a terminal near 6 MB.
 - "Interface size": Small / Comfortable / Large / Extra large (default Comfortable). "scales the whole IDE" (all text and controls).
 - "Chat text size": 13 / 14 / 15 / 16 / 18 (default 14). Text size in the Claude chat. (The chat's font family — sans, serif or mono — is chosen in the chat's own screen, not here.)
 - "Keep awake" (0.10.1: was "Keep this Mac awake"): Off / On / "On, screen may sleep". "While Tern is open, so long Claude work and builds are not cut off by sleep (macOS caffeinate). Also ☕ in the status bar. While another Mac is connected to this one, it stays awake by itself." On keeps display and system awake; "On, screen may sleep" lets the display sleep. Topic app.
@@ -28,6 +29,7 @@ Settings is a popup with its sections on the left, in groups (0.10.0): General, 
 
 ## Editor
 
+- (0.15.0) "Git status limit": 1,000 / 10,000 / 50,000 / 200,000 ("Changes listed; past it, folders"; default 10,000, VS Code's git.statusLimit). The most changes Tern keeps from git's status; past it the tree says "N of M changes shown". Topic git.
 - "Skip files listed in .gitignore" (0.9.1): On / Off (default Off). "Search Everywhere, Go to File, Find / Replace in Files and the chat's @ list leave them out (off: they find them, only build and cache folders are skipped)". Off is JetBrains' way (gitignored component packages in the project are found), On is VS Code's. Either way log files (`*.log`) and Laravel's storage/logs, storage/app, storage/framework, bootstrap/cache and public/storage are never searched, and Replace in Files leaves `.env` and other secret-looking files unticked until you tick them. Applied where the project is, also for a project on another machine. Topic search, "The index".
 - "Always select opened file" (0.9.3): On / Off (default On). "the file tree follows the file you open or switch to: its folders open and it is scrolled into view (as PhpStorm's Always Select Opened File; off: use Select Opened File in the tree's ⋯ menu or Find Action)".
 - "Reformat on save": On / Off (default Off). "an explicit ⌘S reformats: Pint, Prettier, ruff/black, rustfmt when found in the project; other files (Go, C, Java, Kotlin…) by their language helper, indented as the file is (.editorconfig, else its lines)": an explicit ⌘S also runs Reformat Code (auto-save does not reformat). (0.9.1) A file Tern has no formatter of its own for (Go, C / C++, Java, Kotlin…) is now formatted by its language helper (gopls, clangd, jdtls, Kotlin LSP) and saved again; so if you had this On before 0.9.1, those files are now reformatted on ⌘S too. The helper is told the file's own indentation (tabs or spaces and their width: the project's `.editorconfig` `indent_style` / `indent_size`, else what the file's lines use, else 4 spaces). Typed in while the helper worked: the answer is not applied ("Not reformatted: the file changed while its language helper was working. Save again to reformat it").
@@ -60,7 +62,7 @@ The project's runtimes (0.8.5), like JetBrains' Project SDK and VS Code's interp
 
 "ALL PROJECTS ON THIS MAC" (under the list):
 - "Build memory": Auto / Low RAM / Fast. "Gradle and Xcode without the IDE. Auto = low-RAM on Macs under 12 GB (single-use JVM, capped heap, 2 workers)". Low RAM adds Gradle flags (no daemon, 2 workers, 1.5 GB heap), Maven `-Xmx1g` and xcodebuild `-jobs 2`; Fast adds none.
-- "Parallel builds": Auto / On / Off. "Android and iOS at the same time. Auto = only on Macs with 16 GB or more; otherwise they queue". Even when on, a second heavy build waits while RAM use is above 88 %.
+- "Parallel builds": Auto / On / Off. "Android and iOS together. Off: one at a time". (0.15.0) Auto and On run heavy builds side by side on any machine; only Off makes one wait for the other. Tern never makes a build wait because of the machine's size or load (the low-memory build flags only tune a build's heap).
 - "JDK path" (placeholder "auto-detected"): "Projects on this Mac without a JDK of their own (above). Empty = auto-detect (JAVA_HOME, Homebrew, Android Studio's bundled JDK)". Detection also uses /usr/libexec/java_home and SDKMAN.
 - "Android SDK path" (placeholder "auto-detected"): "Projects on this Mac without an Android SDK of their own (above). Empty = auto-detect (ANDROID_HOME, android/local.properties, ~/Library/Android/sdk)".
 - Before 0.8.5 a project could have its own "JDK path · <project>" and "Android SDK path · <project>" in Settings → Editor: those paths moved into the project's runtimes by themselves (a project on another machine the first time its Runtimes are read there); nothing is lost.
@@ -68,12 +70,10 @@ The project's runtimes (0.8.5), like JetBrains' Project SDK and VS Code's interp
 ## Claude
 
 Defaults for Claude sessions (topic claude has the details):
-- "Live streaming": On / Off (default On). "CLI engine: show Claude's words, thinking and commands as they are written (a local proxy reads the CLI's answer stream; nothing is changed). Restart a session to apply." Only affects sessions on the CLI engine.
-- "Engine": "Stream (direct, recommended)" / "CLI (the interactive claude behind the chat)" (default Stream). "for new sessions, in every project · switch any session with its Stream / CLI chip".
 - "Default permission mode for new sessions": Ask / Auto-edit / Auto / Plan (default Auto-edit). Ask = Claude asks before every edit or command; Auto-edit = file edits go through, commands ask; Auto = Claude Code decides what is safe; Plan = Claude plans first and asks before changing anything. Each session can switch its mode in the chat.
 - "Model": Default / Opus / Sonnet / Haiku ("for new sessions"). Default = what Claude Code recommends for the user's plan. `/model` in a session picks any model for that session.
 - "Effort": Default / Low / Medium / High / Max ("how hard Claude thinks"). `/effort` changes it per session.
-- "Keep Claude warm": 2 / 5 / 10 / 30 (default 5). "minutes Tern's small helper Claude processes (titles, prompt improving) stay ready after use; your chat sessions keep running so their background work never stops". Chat sessions are never ended for being idle (topic claude).
+- (0.15.0) There is no "Engine", "Live streaming" or "Keep Claude warm" any more: every session runs one engine (topic claude, "One engine"). Chat sessions are never ended for being idle.
 - "Show thinking live": On / Off (default On). "expand Claude's reasoning while it streams".
 - "Suggest next prompts": On / Off (default On). "grey text in the box after each reply; → or Tab uses it (one small extra model call per reply)".
 - "Vim keys in the message box": On / Off (default Off). Vim-style normal / insert modes in the chat's message box.

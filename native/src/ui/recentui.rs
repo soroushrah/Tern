@@ -319,7 +319,7 @@ impl Workspace {
         let proj = self.saved.active_id.clone().unwrap_or_default();
         let tid = format!("t{}", crate::core::store::uid());
         let title = self.machine_label(id);
-        self.terms.push(crate::ui::terminal::TermTab { id: tid.clone(), proj, title, cmd: None, cwd: remote::join(id, &home), surf: crate::ui::chat::cliterm::TermSurface::new(cx), pty: None, run: None, heavy: false, after: None, env: vec![], url: None });
+        self.terms.push(crate::ui::terminal::TermTab { id: tid.clone(), proj, title, cmd: None, cwd: remote::join(id, &home), surf: crate::ui::termsurface::TermSurface::new(cx), pty: None, run: None, heavy: false, after: None, env: vec![], url: None });
         self.active_term = Some(tid); self.show_term = true; cx.notify();
     }
     /// A machine's Docker (the globe's Docker): the Docker view on that machine's place.

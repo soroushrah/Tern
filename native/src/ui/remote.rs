@@ -26,6 +26,9 @@ pub struct RemoteState {
     pub net_dlg: Option<crate::ui::netui::NetDlg>,
     /// (0.9.9) projects that use this computer's network until Tern quits ("Use this computer's network for now")
     pub net_for_now: std::collections::HashSet<String>,
+    /// (0.15.0) this window's part of the network and account lists the engines read (`core::told`): it never wipes
+    /// another window's, and goes with the window
+    pub teller: crate::core::told::Teller,
     /// (0.9.9) each machine's answer: (members may use its network, you are its owner)
     pub net_members: HashMap<String, (bool, bool)>,
     /// (0.10.0) when each machine was last asked: a machine that cannot answer is asked again after a minute, never on
@@ -828,7 +831,7 @@ impl Workspace {
     pub fn on_remote(&mut self, ev: RemoteUi, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             RemoteUi::Dir { path, entries } => { self.tree.dirs.insert(path, entries); }
-            RemoteUi::Git { root, status, branch } => { if let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == root) { p.git = status.into_iter().collect(); p.branch = branch; } }
+            RemoteUi::Git { root, status, branch } => { if let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == root) { p.git = std::sync::Arc::new(crate::core::gitstat::map_of(status, crate::core::gitstat::limit())); p.branch = branch; } }
             RemoteUi::File { path, text } => {
                 let jump = self.remote.goto.remove(&path);
                 if self.remote.opening.remove(&path) {
@@ -928,7 +931,7 @@ impl Workspace {
             RemoteUi::Db { tag, r } => self.on_db(tag, r, window, cx),
             RemoteUi::Lsp { root, status } => { self.remote.lsp.insert(root, Some(status)); }
             RemoteUi::Slash { root, list } => { self.slash_cache.insert(root, list); }
-            RemoteUi::Pty { tid, data, code } => match data { Some(d) => self.on_term(crate::ui::terminal::TermEv::Data(tid, d), cx), None => self.on_term(crate::ui::terminal::TermEv::Exit(tid, code.filter(|c| *c >= 0).map(|c| c as u32)), cx) },
+            RemoteUi::Pty { tid, data, code } => self.term_remote(&tid, data, code.filter(|c| *c >= 0).map(|c| c as u32)),
             RemoteUi::Changed => cx.notify(),
             RemoteUi::RunInfo { root, info, tasks } => { self.remote.tasks.insert(root.clone(), tasks); self.run_info.insert(root, *info); }
             RemoteUi::Browse { id, path, entries } => { if let Some(d) = self.remote.dlg.as_mut() { if d.target.as_deref() == Some(&id) && d.browse.as_ref().is_some_and(|b| b.0 == path) { d.browse = Some((path, Some(entries))); } } }
@@ -1586,7 +1589,7 @@ impl Workspace {
             if !tid.starts_with("srv-") || self.terms.iter().any(|x| x.id == tid) { continue }
             let title = t["title"].as_str().unwrap_or("Terminal").to_string();
             self.terms.push(crate::ui::terminal::TermTab { id: tid, proj: proj.clone(), title, cmd: t["cmd"].as_str().map(String::from), cwd: remote::join(&mid, t["root"].as_str().unwrap_or("")),
-                surf: crate::ui::chat::cliterm::TermSurface::new(cx), pty: None, run: Some(crate::ui::terminal::RunState::Queued), heavy: false, after: None, env: vec![], url: None });
+                surf: crate::ui::termsurface::TermSurface::new(cx), pty: None, run: Some(crate::ui::terminal::RunState::Queued), heavy: false, after: None, env: vec![], url: None });
             added = true;
         }
         if added { self.schedule(cx); cx.notify(); }
@@ -1657,8 +1660,7 @@ impl Workspace {
         // Open on a run of this Mac's engine: its session is here now
         if engine { if let Some(sid) = self.agents.open_after_sync.take() { if self.saved.projects.iter().any(|p| p.sessions.iter().any(|s| s.id == sid)) { self.agents_pick_session(&sid, cx); changed = true; } } }
         for (sid, cwd) in join {
-            // it started long ago (no start-up line will come): what is written to it goes at once
-            if remote::session_join(&sid, &cwd, self.tx.clone()).is_ok() { self.chat.cli_ready.insert(sid.clone()); self.chat.live.insert(sid); changed = true; }
+            if remote::session_join(&sid, &cwd, self.tx.clone()).is_ok() { self.fetch_plan_limits(&sid, cx); self.chat.live.insert(sid); changed = true; }
         }
         if changed { self.chat.dirty = true; cx.notify(); }
     }

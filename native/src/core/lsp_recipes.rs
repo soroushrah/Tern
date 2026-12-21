@@ -6,6 +6,7 @@
 //! (~/.tern/servers) with visible steps: never system-wide, never with sudo; downloads are checked against their
 //! SHA-256. The window shows the steps and asks this machine (or the other one, host ops `lsp_install*`).
 use serde_json::{json, Value};
+#[cfg(test)]
 use sha2::Digest;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -606,7 +607,7 @@ pub fn install(r: &Recipe, dir: &Path, path_env: &str, cancel: &std::sync::atomi
     if r.group == "java" { return if dir.join("java").join(COMPLETE).is_file() { Ok(dir.join("java/plugins")) } else { Err(format!("{} was not set up completely: Install tries again", r.label)) } }
     found(dir).ok_or_else(|| format!("{} was installed, but its program ({}) is not where it should be", r.label, r.bins.first().map(|b| b.0).unwrap_or("")))
 }
-/// A release file for this system: fetched (curl, retried), checked against its SHA-256, unpacked into a new folder
+/// A release file for this system: fetched (Tern's HTTPS, 3 tries), checked against its SHA-256, unpacked into a new folder
 /// next to Tern's (`<dir>/.<group>-new`), its program checked and made runnable, marked complete, and only then put in
 /// place of the old one (`<dir>/<group>/`, removed after). A file that does not match is deleted, never run; a
 /// cancelled or failed set-up leaves the old install as it was and never counts as installed.
@@ -614,17 +615,9 @@ fn download(r: &Recipe, assets: &[Asset], dir: &Path, cancel: &std::sync::atomic
     let (os, arch) = system();
     let a = assets.iter().find(|a| (a.os.is_empty() || a.os == os) && (a.arch.is_empty() || a.arch == arch)).ok_or_else(|| format!("{} has no release for this system ({os} {arch}): install it yourself and Tern uses it", r.label))?;
     let tmp = dir.join(format!(".{}-download", r.group));
-    let _ = std::fs::remove_file(&tmp);
-    step(&format!("Downloading {}…", r.label));
-    // (0.9.8) Tern's own HTTPS (no curl program), tried 3 times
-    let mut got = Err(String::new());
-    for i in 0..3 { if i > 0 { std::thread::sleep(std::time::Duration::from_secs(2)); } got = crate::core::http::download(a.url, &tmp, Some(cancel)).map_err(|e| format!("Could not download {}: {e}", r.label)); if got.is_ok() || cancel.load(std::sync::atomic::Ordering::SeqCst) { break } }
-    if let Err(e) = got { let _ = std::fs::remove_file(&tmp); return Err(e) }
-    // (0.9.1) checked and unpacked from the file, never read whole into memory (Kotlin LSP is about 360 MB)
-    step(&format!("Checking {}…", r.label));
-    let sum = sha256_of(&tmp, cancel);
-    let sum = match sum { Ok(x) => x, Err(e) => { let _ = std::fs::remove_file(&tmp); return Err(e) } };
-    if !sum.eq_ignore_ascii_case(a.sha256) { let _ = std::fs::remove_file(&tmp); return Err(format!("The download of {} did not match its checksum: not installed (try again later)", r.label)) }
+    // (0.9.8) Tern's own HTTPS (no curl program), tried 3 times; (0.9.1) checked and unpacked from the file, never
+    // read whole into memory (Kotlin LSP is about 360 MB); (0.15.0) its progress said
+    crate::core::http::download_checked(r.label, a.url, a.sha256, &tmp, cancel, step)?;
     step(&format!("Unpacking {}…", r.label));
     let new = dir.join(format!(".{}-new", r.group));
     let res = unpack_into(r, a, &tmp, &new, dir, cancel);
@@ -633,17 +626,8 @@ fn download(r: &Recipe, assets: &[Asset], dir: &Path, cancel: &std::sync::atomic
     put_in_place(&new, &dir.join(r.group))
 }
 /// A file's SHA-256, read in pieces (stops when cancelled).
-fn sha256_of(f: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<String, String> {
-    let mut file = std::fs::File::open(f).map_err(|e| e.to_string())?;
-    let mut h = sha2::Sha256::new(); let mut buf = vec![0u8; 1 << 20];
-    loop {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("Cancelled".into()) }
-        let n = std::io::Read::read(&mut file, &mut buf).map_err(|e| e.to_string())?;
-        if n == 0 { break }
-        h.update(&buf[..n]);
-    }
-    Ok(hex::encode(h.finalize()))
-}
+#[cfg(test)]
+fn sha256_of(f: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<String, String> { crate::core::http::sha256_file(f, cancel) }
 /// Unpacks a checked release file into `new` (emptied first): its program must be there; then it is marked complete.
 fn unpack_into(r: &Recipe, a: &Asset, file: &Path, new: &Path, dir: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
     let _ = dir;
@@ -662,7 +646,7 @@ fn unpack_into(r: &Recipe, a: &Asset, file: &Path, new: &Path, dir: &Path, cance
 }
 /// The new folder in place of the old one: the old one moved aside, the new one renamed in (the old one back when that
 /// fails), the old one removed last.
-fn put_in_place(new: &Path, dest: &Path) -> Result<(), String> {
+pub(crate) fn put_in_place(new: &Path, dest: &Path) -> Result<(), String> {
     let old = dest.with_file_name(format!(".{}-old", dest.file_name().unwrap_or_default().to_string_lossy()));
     let _ = std::fs::remove_dir_all(&old);
     let had = dest.exists();

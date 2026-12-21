@@ -8,8 +8,9 @@ A light macOS IDE built around Claude Code: you and your agents work in one plac
   - `src/core/`: no UI (sessions, Claude engines, language servers, keymap, store, updater).
   - `src/ui/`: the Workspace and its parts; `src/ui/chat/` is the Claude panel.
   - `src/uitests.rs`: headless UI tests with real mouse and keyboard events; elements are found through `probe()` names.
-  - `src/clieng.rs`, `src/tap.rs` (the CLI engine and its proxy) and `src/core/files/` came from the earlier web-view
-    app (Tauri + React), removed in 0.11.4; Tern is Rust only, with no Node or npm step.
+  - `src/core/files/` came from the earlier web-view app (Tauri + React), removed in 0.11.4; Tern is Rust only, with no
+    Node or npm step. The chat has one engine (`src/core/engine.rs`: `claude -p` with stream-json); the CLI engine and
+    its proxy were removed in 0.15.0.
 - `site/`: the website and `install-server.sh`; `docs/PROTOCOL.md`: the protocol between Tern machines.
 
 ## Build and test
@@ -41,11 +42,16 @@ Never point a test run at `~/.tern/native/state.json`.
 
 ## Releases
 
-Pushing never releases anything. `.github/workflows/ci.yml` tests every pull request and push to `main`.
+Pushing a branch never releases anything. `.github/workflows/ci.yml` tests every pull request and push to `main` and
+builds the release app (`release-build`).
 A `v*` tag releases: `.github/workflows/release-native.yml` takes the version from the tag, builds, and attaches `Tern-<v>.zip`, `Tern-<v>.pkg` and `latest.json` to the release. Installed apps update
 from `releases/latest/download/latest.json`. Details: [RELEASING.md](RELEASING.md).
 
 - Only the maintainer creates `v*` tags (a repository ruleset enforces it). Do not create or push tags unless asked.
+- (0.15.0) The automatic way: a pull request that carries the new version (`native/Cargo.toml`, `Cargo.lock`,
+  `native/manual/CHECKED`) and is the owner's merges itself when CI is green (`auto-merge.yml`), and the merge tags and
+  releases it (`auto-release.yml`). Both need the owner's setup (RELEASING.md); `native/scripts/release.sh` stays the
+  manual way. A builder's job then ends at "push and open the pull request".
 - Commit messages can become the release notes: write them as a change a user would notice.
 - The updater lives in `native/src/core/update.rs` (check, download, verify, swap) and `native/src/ui/update.rs` (card, chip).
   Keep its checks: checksum, bundle id `dev.tern.ide`, version, `codesign --verify`.
@@ -126,6 +132,15 @@ bug is reported and fixed, add it to the list in the same change.
   for 2–4 fixed choices (On / Off, Light / Dark / System). A choice among things the person adds (machines, keys and
   tokens, people, connectors, projects) is a dropdown: `Workspace::dropdown` (`src/ui/dropdown.rs`), never a row of
   buttons that grows with their setup. Choosing several (on/off chips) stays as chips.
+- **Tern must stay fast and use at most 200 MB of memory in total (less for light projects). No feature may break
+  this; if one would, it isn't built that way (hard rule, owner 2026-12-21).** The light standard (Zed, VS Code), not
+  JetBrains' content indexes: a path-only index for file names, text search on demand and streamed with nothing kept,
+  symbols from the language servers on request, and every collection that can grow bounded. The caps are about Tern's
+  own memory only: Tern never limits the person's parallel work (sessions, terminals, builds, installs, helpers), never
+  refuses or queues it because of load, and every cap a person may care about is a setting with a standard default.
+- **Light by default: load only what the screen or the user needs, when it is needed; nothing heavy for projects or
+  panels that are not shown; never rely on the user's project being tidy (no .gitignore, huge folders) (owner,
+  2026-12-21).** Lazy applies to what is drawn and listed, never to what can be found: search is always complete.
 - **Nothing slow while drawing (rule, owner 2026-12-18).** A render function runs many times a second: it never runs a
   program, reads the Keychain, reads or parses a file, or calls the network. Such a value is loaded in the background
   or comes through `core::memo::Memo` (kept until a time runs out or its files change; forgotten where Tern changes
@@ -140,4 +155,3 @@ bug is reported and fixed, add it to the list in the same change.
   Mac and on Linux (CI runs `--no-default-features` there): use fakes in a fresh temp folder, set what it needs itself,
   and never pass only because of something installed or configured on the developer's machine. When a fix depends on
   the shell or the OS, also check it on Linux (e.g. a Debian container).
-- The CLI-engine proxy (`tap.rs`) must never store or log the Authorization header.

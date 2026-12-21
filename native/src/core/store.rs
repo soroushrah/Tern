@@ -22,7 +22,7 @@ pub struct Session {
     #[serde(skip_serializing_if = "Option::is_none")] pub color: Option<String>,
     #[serde(default)] pub queue: Vec<String>,
     #[serde(default)] pub fork: bool, #[serde(default)] pub restart: bool,
-    #[serde(skip_serializing_if = "Option::is_none")] pub engine: Option<String>,
+    // (0.15.0) "engine" ("cli": the CLI engine, removed) is left unread: every session runs the one engine
     /// "manager" when the user made it the team's manager (others are workers)
     #[serde(default, skip_serializing_if = "Option::is_none")] pub role: Option<String>,
     /// its title was given (a worker, Agents setup): the first message does not rename it
@@ -32,8 +32,6 @@ pub struct Session {
     #[serde(rename = "remoteRev", default, skip_serializing_if = "is_zero_u64")] pub remote_rev: u64,
     /// a session on another machine: its name as the machine last had it (a change there or here is told apart)
     #[serde(rename = "remoteTitle", default, skip_serializing_if = "String::is_empty")] pub remote_title: String,
-    #[serde(skip)] pub cli_term: Option<String>, #[serde(skip)] pub cli_why: Option<String>, #[serde(skip)] pub cli_wait: Option<String>,
-    #[serde(rename = "pendingMode", skip)] pub pending_mode: Option<String>,
     #[serde(flatten)] pub convo: Convo,
 }
 
@@ -75,7 +73,10 @@ pub struct Project {
     /// sign-in; else the name of one of this person's keys or tokens
     #[serde(rename = "claudeKey", default, skip_serializing_if = "Option::is_none")] pub claude_key: Option<String>,
     /// the project's database connections (passwords are in the Keychain)
-    #[serde(skip)] pub git: HashMap<String, String>, #[serde(skip)] pub branch: Option<String>, #[serde(skip)] pub touched: Vec<String>, #[serde(skip)] pub sel_dir: Option<String>,
+    /// (0.15.0) git's changes, shared (never copied while drawing) and bounded (core/gitstat.rs)
+    #[serde(skip)] pub git: std::sync::Arc<crate::core::gitstat::GitMap>, #[serde(skip)] pub branch: Option<String>, #[serde(skip)] pub touched: Vec<String>, #[serde(skip)] pub sel_dir: Option<String>,
+    /// (0.15.0) dependency folders (".venv") git sees as new for which "Add to .gitignore?" was answered (Add or Not now)
+    #[serde(rename = "gitignoreAsked", default, skip_serializing_if = "Vec::is_empty")] pub gitignore_asked: Vec<String>,
     /// (0.8.5) the "Install dependencies" bar was dismissed for this state of the lockfile (packages.rs Manager.sig)
     #[serde(rename = "depsDismissed", default, skip_serializing_if = "String::is_empty")] pub deps_dismissed: String,
     /// (0.9.1) the editor split into groups (Split Right / Down): the other groups' tabs (core/editx.rs)
@@ -86,11 +87,15 @@ pub struct Project {
     #[serde(rename = "javaHome", default, skip_serializing_if = "Option::is_none")] pub java_home: Option<String>, #[serde(rename = "androidHome", default, skip_serializing_if = "Option::is_none")] pub android_home: Option<String>, #[serde(rename = "webBuild", default, skip_serializing_if = "Option::is_none")] pub web_build: Option<String>,
 }
 fn split1() -> String { "1".into() }
+/// (0.15.0) What a frame needs to know of the shown project, taken instead of a copy of the whole project (its
+/// sessions, messages and team came with it at every frame).
+#[derive(Clone, Debug, Default)]
+pub struct ProjectRef { pub root: String, pub active: Option<String>, pub id: String }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     pub theme: String, #[serde(rename = "fontSize")] pub font_size: f32, #[serde(rename = "claudeMode")] pub claude_mode: String,
-    #[serde(rename = "claudeEngine", default)] pub claude_engine: Option<String>, #[serde(rename = "cliLive", default)] pub cli_live: Option<bool>,
+    // (0.15.0) "claudeEngine", "cliLive" and "keepWarmMin" (the CLI engine and its helper) are gone: left unread
     #[serde(rename = "copyOnSelect", default = "yes")] pub copy_on_select: bool, #[serde(rename = "autoSave", default = "yes")] pub auto_save: bool,
     #[serde(rename = "formatOnSave", default)] pub format_on_save: bool,
     /// (0.9.3) the file tree follows the open file: its folders open, it is selected and scrolled to (PhpStorm's
@@ -98,13 +103,19 @@ pub struct Settings {
     #[serde(rename = "treeFollow", default = "yes")] pub tree_follow: bool,
     /// (0.9.1) search leaves out what .gitignore lists (VS Code's way; off: as JetBrains, everything but build folders)
     #[serde(rename = "searchSkipGitignored", default)] pub search_skip_gitignored: bool, #[serde(default)] pub model: String, #[serde(default)] pub effort: String, /** (0.10.0) tool calls in the chat shown as one line each (name and what it did), no preview under them */ #[serde(rename = "toolOneLine", default)] pub tool_one_line: bool,
-    #[serde(rename = "keepWarmMin", default = "warm")] pub keep_warm_min: u64, #[serde(rename = "suggestPrompts", default = "yes")] pub suggest_prompts: bool,
+    #[serde(rename = "suggestPrompts", default = "yes")] pub suggest_prompts: bool,
     #[serde(rename = "showThinking", default = "yes")] pub show_thinking: bool, #[serde(rename = "chatSize", default = "chat14")] pub chat_size: f32,
     #[serde(rename = "chatFont", default = "sans")] pub chat_font: String, #[serde(rename = "vimInput", default)] pub vim_input: bool,
     #[serde(default)] pub chrome: bool,
     #[serde(rename = "uiZoom", default = "zoom11")] pub ui_zoom: f32,
     /// (0.11.1) the terminal's font size (0: 13)
     #[serde(rename = "termFont", default, skip_serializing_if = "is_zero_u")] pub term_font: u32,
+    /// (0.15.0) lines a terminal keeps above its screen (Settings → General "Terminal scrollback"; 0: the default, VS
+    /// Code's 1,000)
+    #[serde(rename = "termScrollback", default, skip_serializing_if = "is_zero_u")] pub term_scrollback: u32,
+    /// (0.15.0) the most changes git's status keeps (Settings → Editor "Git status limit"; 0: the default, VS Code's
+    /// git.statusLimit 10,000); past it the tree shows folders and says so once
+    #[serde(rename = "gitStatusLimit", default, skip_serializing_if = "is_zero_u")] pub git_status_limit: u32,
     #[serde(rename = "buildMode", default = "auto")] pub build_mode: String,
     #[serde(rename = "parallelBuilds", default = "auto")] pub parallel_builds: String,
     #[serde(rename = "javaHome", default)] pub java_home: String,
@@ -221,7 +232,7 @@ fn is_zero(n: &u32) -> bool { *n == 0 }
 fn is_zero_u(n: &u32) -> bool { *n == 0 }
 fn is_zero64(n: &u64) -> bool { *n == 0 }
 fn off() -> String { "off".into() }
-fn yes() -> bool { true } fn zoom11() -> f32 { 1.1 } fn auto() -> String { "auto".into() } fn warm() -> u64 { 5 } fn chat14() -> f32 { 14.0 } fn sans() -> String { "sans".into() }
+fn yes() -> bool { true } fn zoom11() -> f32 { 1.1 } fn auto() -> String { "auto".into() } fn chat14() -> f32 { 14.0 } fn sans() -> String { "sans".into() }
 impl Default for Settings {
     fn default() -> Self { serde_json::from_str(r#"{"theme":"dark","fontSize":14,"claudeMode":"acceptEdits"}"#).unwrap() }
 }
@@ -275,6 +286,13 @@ pub fn main_window_place() -> Option<WinPlace> {
 pub fn state_path() -> std::path::PathBuf {
     if let Ok(p) = std::env::var("TERN_NATIVE_STATE") { return p.into() }
     state_path_for(super::instance::n())
+}
+/// A file of this computer's Tern beside its state file, shared by every Tern window of this computer (`databases.json`,
+/// `plan-limits.json`); a test's own state file gets its own (`<stem>.<name>`).
+pub fn beside_state(name: &str) -> std::path::PathBuf {
+    let s = state_path();
+    let stem = s.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+    if stem == "state" || stem.starts_with("state-") { s.with_file_name(name) } else { s.with_file_name(format!("{stem}.{name}")) }
 }
 /// Tern open a second time (New Window): its own projects and sessions.
 pub fn state_path_for(n: u32) -> std::path::PathBuf {
@@ -435,6 +453,31 @@ mod state_file_tests {
         let p = d.join("state.json"); std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
         let got = super::load_file(&p, || None);
         assert_eq!(got.settings.theme, "light");
+        assert!(!std::fs::read_dir(&d).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("unreadable")), "kept as it is, never set aside");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// (0.15.0) The CLI engine is gone: a state whose sessions ran it (and whose settings chose it, its live streaming
+    /// and its helper's warm minutes) opens with every session and setting kept, the sessions on the one engine, and
+    /// nothing of the old fields is written back.
+    #[test]
+    fn a_state_with_cli_engine_sessions_still_opens() {
+        let mut v = serde_json::to_value(super::Saved::default()).unwrap();
+        v["settings"]["claudeEngine"] = serde_json::json!("cli"); v["settings"]["cliLive"] = serde_json::json!(false); v["settings"]["keepWarmMin"] = serde_json::json!(30);
+        v["settings"]["theme"] = serde_json::json!("light");
+        let mut sess = super::Session { id: "s1".into(), title: "Fix it".into(), mode: "acceptEdits".into(), ..Default::default() }; sess.convo.cli_id = Some("c1".into());
+        let mut sv = serde_json::to_value(&sess).unwrap(); sv["engine"] = serde_json::json!("cli");
+        v["projects"] = serde_json::json!([{ "id": "p1", "name": "shop", "root": "/x/shop", "color": "", "sessions": [sv] }]);
+        let s: super::Saved = serde_json::from_value(v.clone()).expect("a state with CLI sessions opens");
+        assert_eq!(s.settings.theme, "light");
+        let sess = &s.projects[0].sessions[0];
+        assert_eq!((sess.id.as_str(), sess.title.as_str(), sess.convo.cli_id.as_deref()), ("s1", "Fix it", Some("c1")), "the session and its conversation are kept");
+        let back = serde_json::to_value(&s).unwrap();
+        for k in ["claudeEngine", "cliLive", "keepWarmMin"] { assert!(back["settings"].get(k).is_none(), "{k} is not written back"); }
+        assert!(back["projects"][0]["sessions"][0].get("engine").is_none(), "the session's engine is not written back");
+        let d = std::env::temp_dir().join(format!("tern-state-cli-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("state.json"); std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+        let got = super::load_file(&p, || None);
+        assert_eq!((got.settings.theme.as_str(), got.projects[0].sessions.len()), ("light", 1));
         assert!(!std::fs::read_dir(&d).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("unreadable")), "kept as it is, never set aside");
         let _ = std::fs::remove_dir_all(&d);
     }

@@ -1,17 +1,16 @@
-//! Claude processes for chat sessions: the Stream engine (`claude -p` stream-json, ported from src-tauri/src/lib.rs
-//! claude_start / live_args) and the CLI engine (the real interactive claude, src-tauri/src/clieng.rs reused as is).
-//! Both deliver the same stream-json lines on one channel to the UI.
+//! Claude processes for chat sessions: `claude -p` with stream-json in and out (the one engine since 0.15.0). Its
+//! lines come to the UI on one channel, also from a session that runs on another machine.
 use futures::channel::mpsc::UnboundedSender;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-pub enum EngineEv { Line(String), Stderr(String), Exited(i32), Screen(Vec<u8>) }
+pub enum EngineEv { Line(String), Stderr(String), Exited(i32) }
 pub type Tx = UnboundedSender<(String, EngineEv)>;
 
 #[derive(Default)]
-pub struct StartOpts { /** the project has database connections: Claude gets Tern's database tools */ pub db_tools: bool, pub cwd: String, pub resume: Option<String>, pub mode: String, pub model: Option<String>, pub effort: Option<String>, pub fork: bool, pub suggest: bool, pub add_dirs: Vec<String>, pub chrome: bool, pub engine_cli: bool, pub tap: bool, /** Tern's session id (Tern's tools find the window it belongs to) */ pub sid: String, /** its project (folder), title and team role: a typed start tells the machine */ pub project: String, pub title: String, pub role: String }
+pub struct StartOpts { /** the project has database connections: Claude gets Tern's database tools */ pub db_tools: bool, pub cwd: String, pub resume: Option<String>, pub mode: String, pub model: Option<String>, pub effort: Option<String>, pub fork: bool, pub suggest: bool, pub add_dirs: Vec<String>, pub chrome: bool, /** Tern's session id (Tern's tools find the window it belongs to) */ pub sid: String, /** its project (folder), title and team role: a typed start tells the machine */ pub project: String, pub title: String, pub role: String }
 
 /// What the stream engine adds to Claude Code's environment: Claude Code's own Artifact tools (claude-artifacts), which
 /// it otherwise loads only in its interactive CLI and in Anthropic's apps (VS Code, the desktop app). With it the stream
@@ -21,7 +20,7 @@ pub const STREAM_ENV: [(&str, &str); 1] = [("CLAUDE_CODE_ARTIFACT", "1")];
 
 pub fn live_args(o: &StartOpts) -> Vec<String> {
     let mut a: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--replay-user-messages", "--forward-subagent-text", "--permission-prompt-tool", "stdio", "--permission-mode"].iter().map(|s| s.to_string()).collect();
-    // "ask every time" is "manual" in Claude Code's list (as the CLI engine sends it); "default" is an old, unlisted name
+    // "ask every time" is "manual" in Claude Code's list; "default" is an old, unlisted name
     a.push(if o.mode == "default" || o.mode.is_empty() { "manual".into() } else { o.mode.clone() });
     if o.mode == "bypassPermissions" { a.truncate(a.len() - 2); a.push("--dangerously-skip-permissions".into()); } else { a.push("--allow-dangerously-skip-permissions".into()); }
     if let Some(r) = o.resume.as_ref().filter(|r| !r.is_empty()) { a.extend(["--resume".into(), r.clone()]); if o.fork { a.push("--fork-session".into()); } }
@@ -49,10 +48,10 @@ pub fn tern_exe(cwd: &str) -> String {
 }
 
 #[derive(Default)]
-pub struct Engines { stream: Mutex<HashMap<String, (u32, ChildStdin)>>, cli: Mutex<HashMap<String, Arc<crate::clieng::Eng>>> }
+pub struct Engines { stream: Mutex<HashMap<String, (u32, ChildStdin)>> }
 
 impl Engines {
-    pub fn alive(&self, id: &str) -> bool { self.stream.lock().unwrap().contains_key(id) || self.cli.lock().unwrap().contains_key(id) || super::remote::session_alive(id) }
+    pub fn alive(&self, id: &str) -> bool { self.stream.lock().unwrap().contains_key(id) || super::remote::session_alive(id) }
 
     pub fn start(self: &Arc<Self>, id: &str, o: StartOpts, tx: Tx) -> Result<(), String> {
         if self.alive(id) { return Ok(()) }
@@ -85,7 +84,6 @@ impl Engines {
             let (me, t2, i2) = (Arc::downgrade(self), tx.clone(), id.to_string());
             super::netvia::on_offline(&v, id, move |text| { if me.upgrade().is_some_and(|e| e.alive(&i2)) { let _ = t2.unbounded_send((i2.clone(), EngineEv::Line(serde_json::json!({ "type": "tern", "what": "notice", "text": text }).to_string()))); } });
         }
-        if o.engine_cli { return self.start_cli(id, o, tx) }
         let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
         // (0.8.1) this Mac's engine's folder (its variables) is not Claude's to read: a chat here is kept out of it too
         let mut args = live_args(&o);
@@ -122,39 +120,15 @@ impl Engines {
         Ok(())
     }
 
-    fn start_cli(self: &Arc<Self>, id: &str, o: StartOpts, tx: Tx) -> Result<(), String> {
-        use crate::clieng::{Eng, Sess, Start};
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string();
-        let token = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-        let session = Sess { resume: o.resume.filter(|r| !r.is_empty()), fork: o.fork, new_id: crate::clieng::new_uuid(), mode: o.mode, model: o.model, effort: o.effort, add_dirs: o.add_dirs, tap: o.tap,
-            // Tern's tools, as in the Stream engine
-            extra: { let mut x = if o.db_tools { super::db::mcp::session_args(&tern_exe(&o.cwd), true, id) } else { vec![] }; let deny = super::remote::host::guard_rules(&super::remote::localengine::dir()); if !deny.is_empty() { x.push("--disallowedTools".into()); x.push(deny.join(",")); } x } };
-        let (t1, t2, t3, i1, i2, i3) = (tx.clone(), tx.clone(), tx, id.to_string(), id.to_string(), id.to_string());
-        let me = self.clone();
-        let eng = Eng::start(Start { id: id.to_string(), cwd: o.cwd, claude: crate::backend::claude_bin(), exe, session, home: crate::backend::extras::home(), token },
-            Arc::new(move |v| { let _ = t1.unbounded_send((i1.clone(), EngineEv::Line(v.to_string()))); }),
-            Arc::new(move |b| { let _ = t2.unbounded_send((i2.clone(), EngineEv::Screen(b.to_vec()))); }),
-            Arc::new(move |code| {
-                let (mine, newer) = { let mut m = me.cli.lock().unwrap(); let mine = m.get(&i3).is_some_and(|e| e.token == token); if mine { m.remove(&i3); } (mine, m.contains_key(&i3)) };
-                if mine || !newer { let _ = t3.unbounded_send((i3.clone(), EngineEv::Exited(code))); }
-            }))?;
-        self.cli.lock().unwrap().insert(id.to_string(), Arc::new(eng));
-        Ok(())
-    }
-
     /// A stream-json line for the session (a message, a control request or response).
     pub fn write(&self, id: &str, line: &str) -> Result<(), String> {
         if super::remote::session_alive(id) { return super::remote::session_send(id, line) }
-        if let Some(e) = self.cli.lock().unwrap().get(id).cloned() { return e.write(line) }
         let mut m = self.stream.lock().unwrap();
         let (_, stdin) = m.get_mut(id).ok_or("not-running")?;
         stdin.write_all(line.as_bytes()).and_then(|_| stdin.write_all(b"\n")).and_then(|_| stdin.flush()).map_err(|e| format!("not-running: {e}"))
     }
-    pub fn keys(&self, id: &str, data: &str) -> Result<(), String> { self.cli.lock().unwrap().get(id).cloned().ok_or("not-running")?.keys(data) }
-    pub fn resize(&self, id: &str, cols: u16, rows: u16) { if let Some(e) = self.cli.lock().unwrap().get(id).cloned() { e.resize(cols, rows); } }
     pub fn stop(&self, id: &str) {
         super::remote::session_stop(id);
-        if let Some(e) = self.cli.lock().unwrap().remove(id) { e.stop(); }
         if let Some((pid, stdin)) = self.stream.lock().unwrap().remove(id) { drop(stdin); let _ = Command::new("kill").arg(pid.to_string()).status(); }
     }
 }
@@ -169,19 +143,15 @@ mod tests {
         assert!(!a.iter().any(|x| x == "--mcp-config" || x == "--append-system-prompt"), "no tool or instructions of Tern's own: {a:?}");
         assert!(STREAM_ENV.contains(&("CLAUDE_CODE_ARTIFACT", "1")));
     }
-    /// Both engines start Claude with the session's own model, effort, mode, folders and conversation.
+    /// Claude starts with the session's own model, effort, mode, folders, conversation and Tern's tools.
     #[test]
-    fn both_engines_get_the_same_session_settings() {
+    fn claude_gets_the_sessions_settings() {
         let o = StartOpts { cwd: "/p".into(), resume: Some("conv1".into()), mode: "default".into(), model: Some("opus".into()), effort: Some("high".into()), add_dirs: vec!["/x".into()], ..Default::default() };
         let a = live_args(&o).join(" ");
-        for want in ["--resume conv1", "--model opus", "--effort high", "--permission-mode manual", "--add-dir /x"] { assert!(a.contains(want), "stream: {want} in {a}"); }
-        let s = crate::clieng::Sess { resume: o.resume.clone(), fork: false, new_id: "n".into(), mode: o.mode.clone(), model: o.model.clone(), effort: o.effort.clone(), add_dirs: o.add_dirs.clone(), tap: false, extra: crate::core::db::mcp::session_args("/bin/tern", true, "s1") };
-        let c = crate::clieng::cli_command("/bin/claude", "{}", &s);
-        // both engines get Tern's tools, with the session's id (the window it belongs to)
-        assert!(c.contains("--mcp-config") && c.contains("TERN_SID") && c.contains("mcp__tern-db__tern_help"), "CLI: Tern's tools in {c}");
+        for want in ["--resume conv1", "--model opus", "--effort high", "--permission-mode manual", "--add-dir /x"] { assert!(a.contains(want), "{want} in {a}"); }
+        // Tern's tools, with the session's id (the window it belongs to)
         let t = live_args(&StartOpts { db_tools: true, sid: "s1".into(), ..Default::default() }).join(" ");
-        assert!(t.contains("--mcp-config") && t.contains("\"TERN_SID\":\"s1\""), "stream: Tern's tools in {t}");
-        for want in ["--resume 'conv1'", "--model 'opus'", "--effort 'high'", "--permission-mode 'manual'", "--add-dir '/x'"] { assert!(c.contains(want), "CLI: {want} in {c}"); }
+        assert!(t.contains("--mcp-config") && t.contains("\"TERN_SID\":\"s1\""), "Tern's tools in {t}");
         let p = live_args(&StartOpts { mode: "plan".into(), ..Default::default() }).join(" ");
         assert!(p.contains("--permission-mode plan"));
     }

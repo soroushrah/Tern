@@ -1,5 +1,5 @@
 //! Port of src/lib/claude.ts: Claude Code stream-json lines → events, and saved transcripts → chat messages.
-//! The same lines come from `claude -p` (Stream engine) and from the CLI engine (clieng.rs), so one parser serves both.
+//! The lines come from `claude -p` (stream-json), here or on another machine; Tern adds a few of its own ("tern").
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -106,11 +106,8 @@ pub enum PlanState { Pending, Approved, Rejected }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Block { Text, Thinking, Tool }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Window5 { pub used: f64, pub resets: u64 }
-
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct CtxParts { pub input: u64, pub cache_read: u64, pub cache_write: u64, pub output: u64 }
 
 /// A failed request Claude Code is retrying: shown instead of "Waiting for the model".
 #[derive(Clone, Debug, PartialEq)]
@@ -125,7 +122,7 @@ pub enum Ev {
     Stop,
     ToolInput { partial: String },
     Tasks { tasks: Vec<BgTask> },
-    Blocks { blocks: Vec<Msg>, parent: Option<String>, ctx: Option<u64>, touched: Vec<String>, streamed: bool },
+    Blocks { blocks: Vec<Msg>, parent: Option<String>, ctx: Option<u64>, touched: Vec<String> },
     Results { items: Vec<(String, String, bool)>, parent: Option<String> },
     /// Claude took in a message you sent (its echo, `--replay-user-messages`): a queued one goes into the conversation here.
     Taken { text: String, uuid: Option<String> },
@@ -147,9 +144,8 @@ pub enum Ev {
     Notice { text: String },
     Suggest { text: String },
     Commands { names: Vec<String> },
-    /// CLI engine: busy | prompt | mode | terminal | terminal_done | slash | drop_open | cli_waiting
-    Tern { what: String, text: Option<String>, mode: Option<String> },
-    Ctx { used: u64, size: u64, parts: Option<CtxParts> },
+    /// A session on another machine started over or was joined: the half-written paragraph goes (it comes again whole)
+    DropOpen,
     /// Claude Code saw a git change by a command (kind "push"; new kinds may come)
     Vcs { kind: String },
     /// Claude Code saw a change published (a pull or merge request): action "created", …
@@ -301,7 +297,7 @@ pub fn parse_value(j: &Value, root: &str) -> Vec<Ev> {
             let uu = &j["message"]["usage"];
             let ctx = (uu.is_object() && parent.is_none()).then(|| u(&uu["input_tokens"]) + u(&uu["cache_read_input_tokens"]) + u(&uu["cache_creation_input_tokens"]));
             let model = j["message"]["model"].as_str().filter(|m| parent.is_none() && !m.is_empty() && !m.starts_with('<')).map(|m| Ev::Model { model: m.to_string() });
-            let mut out = if blocks.is_empty() && ctx.is_none() { vec![] } else { vec![Ev::Blocks { blocks, parent, ctx, touched, streamed: j["tern_streamed"] == true }] };
+            let mut out = if blocks.is_empty() && ctx.is_none() { vec![] } else { vec![Ev::Blocks { blocks, parent, ctx, touched }] };
             out.extend(model);
             out
         }
@@ -344,14 +340,7 @@ pub fn parse_value(j: &Value, root: &str) -> Vec<Ev> {
         "tern" => {
             let what = j["what"].as_str().unwrap_or("");
             if what == "notice" { if let Some(t) = j["text"].as_str() { return vec![Ev::Notice { text: t.into() }] } }
-            if what == "context" {
-                let p = &j["parts"];
-                return vec![Ev::Ctx { used: u(&j["used"]), size: u(&j["size"]), parts: p.is_object().then(|| CtxParts { input: u(&p["input"]), cache_read: u(&p["cacheRead"]), cache_write: u(&p["cacheWrite"]), output: u(&p["output"]) }) }];
-            }
-            if ["busy", "prompt", "mode", "terminal", "terminal_done", "slash", "drop_open", "cli_waiting"].contains(&what) {
-                let text = j["text"].as_str().or(j["why"].as_str()).map(String::from);
-                return vec![Ev::Tern { what: what.into(), text, mode: j["mode"].as_str().map(String::from) }];
-            }
+            if what == "drop_open" { return vec![Ev::DropOpen] }
             vec![]
         }
         _ => vec![],

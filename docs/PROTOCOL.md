@@ -79,7 +79,7 @@ later ones are members (`tern-server devices` lists them; `tern-server role <dev
 | `ListDir` | `path` | the folder's entries, each `[name, path, is_dir]` |
 | `Read` | `path` | text (5 MB at most) or an error |
 | `Write` | `path`, `text`, `base` (optional `text_hash` of what the writer last saw) | ok; when the file changed meanwhile an error `conflict <hash there>`, `conflict gone` or `conflict not-text` |
-| `GitStatus` / `GitBranch` | `root` | changed files / the branch |
+| `GitStatus` / `GitBranch` | `root` (`GitStatus`: optional `limit`, 0.15.0) | changed files / the branch. (0.15.0) `[path, code]` pairs from `git status -unormal`: a folder of new files is one entry ending in `/`; at most `limit` (else the machine's own "Git status limit"), then one entry `["\u0001more", "<total>"]` when there were more |
 | `GitShowHead` | `root`, `path` | the file as HEAD has it |
 | `Patch` | `root`, `a`, `b` | a unified diff (`a` against `b`, or HEAD against the files) |
 | `Review` | `root`, `act` (revert, reject, stage), `file`, `a`, `b`, `modified` | a sentence saying what was done |

@@ -1,0 +1,55 @@
+# The owner's pull requests merge by themselves once CI is green; anyone else's waits for the owner's approval.
+# GitHub's own auto-merge cannot do this: it waits for every required review, also when the person who turned it on may
+# bypass it (only a direct merge call uses the bypass). So this merges directly, with the owner's token (RELEASE_TOKEN in
+# the `release` environment, readable only by runs on main), and only a pull request that:
+#   - was opened by the repository owner, from a branch of this repository (never a fork),
+#   - is not a draft (a draft means "not yet"), targets main, and still has the commit CI tested.
+# The "CI must pass" ruleset has no bypass: GitHub itself refuses a merge whose checks are not green.
+# Without RELEASE_TOKEN it merges nothing and says so. RELEASING.md has the setup.
+name: Merge the owner's pull requests
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-merge-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    # a fork's pull request never reaches the step that holds the token
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 10
+    steps:
+      - name: Merge it when it is the owner's, ready, and the commit CI tested
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then echo "Auto-merge is not set up (no RELEASE_TOKEN in the release environment): nothing merged."; exit 0; fi
+          PR=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq "[.[] | select(.state == \"open\" and .head.sha == \"$SHA\")][0].number // empty")
+          [ -n "$PR" ] || { echo "No open pull request has $SHA as its last commit: nothing to merge."; exit 0; }
+          gh pr view "$PR" -R "$REPO" --json author,isDraft,baseRefName,headRefOid,isCrossRepository,state \
+            --jq '[.author.login, .isDraft, .baseRefName, .headRefOid, .isCrossRepository, .state] | @tsv' > pr.tsv
+          IFS="$(printf '\t')" read -r AUTHOR DRAFT BASE HEAD FORK STATE < pr.tsv
+          echo "#$PR by $AUTHOR: draft $DRAFT, into $BASE, head $HEAD, from a fork $FORK, $STATE"
+          [ "$AUTHOR" = "$OWNER" ] || { echo "Not the owner's: it waits for the owner's approval."; exit 0; }
+          [ "$FORK" = "false" ] || { echo "From a fork: it waits for the owner."; exit 0; }
+          [ "$DRAFT" = "false" ] || { echo "A draft: not merged until it is marked ready."; exit 0; }
+          [ "$BASE" = "main" ] || { echo "Not into main: left alone."; exit 0; }
+          [ "$STATE" = "OPEN" ] || { echo "Not open: nothing to merge."; exit 0; }
+          [ "$HEAD" = "$SHA" ] || { echo "A newer commit came after the one CI tested: its own CI run decides."; exit 0; }
+          gh pr merge "$PR" -R "$REPO" --merge --admin --match-head-commit "$SHA"
+          echo "Merged #$PR."

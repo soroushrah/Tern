@@ -18,12 +18,61 @@ A release is made by creating a version tag. Pushing code never releases anythin
    has finished its turn, checks the download (checksum, bundle id, version, signature), replaces the app and restarts it.
    Users can also check at once: Tern menu → Check for Updates…, Settings → Updates, or Search Everywhere → "updates".
 
-Tests run on every pull request and every push to `main` (`.github/workflows/ci.yml`), so a tag ships tested code.
-That workflow also keeps the build cache warm, so a release build only compiles Tern itself (a few minutes).
+Tests and a release build run on every pull request and every push to `main` (`.github/workflows/ci.yml`), so a tag
+ships tested code that builds for release. On `main` that release build also saves the build cache, so a release only
+compiles Tern itself (a few minutes).
 
 Only tags matching `v*` start a build. Only maintainers can create them (see "Repository rules" below).
 
-## Making a release
+## The automatic way (a pull request releases itself)
+
+Once set up (below), a builder's work ends at "push and open the pull request"; the rest happens on GitHub:
+
+1. The pull request carries the new version: `version` in `native/Cargo.toml` (and `Cargo.lock`) and the same version
+   in `native/manual/CHECKED`. Its description may have a `## Release notes` section: its lines starting with `- `
+   become the release notes (else the commit messages since the last version do).
+2. CI runs (`ci.yml`: tests on Mac, Linux Intel and Linux ARM, and the release build).
+3. **Merge the owner's pull requests** (`.github/workflows/auto-merge.yml`) merges it when CI is green, only if the
+   owner opened it from a branch of this repository, it is not a draft, it targets `main` and its last commit is the
+   one CI tested. Anyone else's pull request waits for the owner's approval; a draft waits until it is marked ready.
+4. **Release a new version** (`.github/workflows/auto-release.yml`) sees on `main` a version newer than every `v*`
+   tag, checks it as `release.sh` does (a version, `CHECKED` matches) and pushes `v<version>`.
+5. That tag starts **Release Tern** (`release-native.yml`), as before.
+
+A merge without a new version releases nothing. Without the setup both workflows do nothing and say so.
+
+### Setting it up (the owner, once)
+
+Why a token: GitHub's own auto-merge waits for a required review even when the person who turned it on may bypass it,
+and a merge or tag pushed with a workflow's own token starts no other workflow. The owner's fine-grained token is
+already the repository admin on both rulesets' bypass lists, so no bypass list changes.
+
+1. Settings → Rules → Rulesets → **Protect main** → "Require a pull request before merging" → Required approvals **1**
+   → Save changes. (Bypass list stays: Repository admin, Always allow.)
+2. Settings → Rules → Rulesets → New ruleset → **New branch ruleset**: name **CI must pass**, Enforcement **Active**,
+   Bypass list **empty**, Target branches → Add target → **Include default branch**; rule **Require status checks to
+   pass** → Add checks: `test`, `test-linux (ubuntu-24.04)`, `test-linux (ubuntu-24.04-arm)`, `release-build` (leave
+   "Require branches to be up to date" off) → Create.
+3. Profile picture → Settings → Developer settings → Personal access tokens → **Fine-grained tokens** → Generate new
+   token: name **Tern release**, expiration of your choice, Repository access **Only select repositories → Tern**,
+   Permissions → Repository: **Contents: Read and write**, **Pull requests: Read and write** → Generate → copy it.
+4. Tern → Settings → Environments → **release** (New environment if it is not there; GitHub makes an empty one the
+   first time a workflow names it) → Deployment branches and tags → **Selected branches and tags** → Add rule **main**
+   → Environment secrets → Add secret **RELEASE_TOKEN** = the token.
+5. Nothing else: "Release tags" stays as it is; Actions → Fork pull request workflows stay at their defaults (a fork's
+   pull request runs with a read-only token and no secrets).
+
+After step 1 a merge by hand needs `gh pr merge --admin` (a plain merge is refused while the review is missing).
+
+### Renewing the token
+
+When it expires, the two workflows fail with a 401 ("Bad credentials") and nothing merges or releases by itself
+(releasing by hand still works). Profile picture → Settings → Developer settings → Personal access tokens →
+Fine-grained tokens → **Tern release** → **Regenerate token** (choose the new expiration) → copy it → Tern → Settings →
+Environments → **release** → RELEASE_TOKEN → **Update** → paste. A pull request whose CI already ran green can be merged
+by re-running its CI, or by hand; a merged version that was not tagged: Actions → Release a new version → Run workflow.
+
+## Making a release by hand
 
 **First, always:**
 - Check every new or changed feature against [REGRESSIONS.md](REGRESSIONS.md).
@@ -56,7 +105,8 @@ The release notes are then the commit messages since the previous tag.
 
 **With the helper script**
 `native/scripts/release.sh` picks the next version (`patch`, `minor`, `major` or a number), asks for the notes,
-commits the version in `Cargo.toml`, and pushes an annotated tag. `--local` builds and publishes from your own Mac instead.
+commits the version in `Cargo.toml` (unless it is already that version), and pushes an annotated tag. `--local` builds
+and publishes from your own Mac instead.
 
 ## Rules for versions
 
@@ -78,8 +128,12 @@ The builds are for Apple silicon Macs (M1 and newer).
 
 Set in **Settings → Rules → Rulesets**:
 
-- **main:** changes arrive through pull requests; it cannot be deleted or force-pushed. Repository admins can bypass.
-- **Release tags (`v*`):** only repository admins can create, move or delete them, so only maintainers can ship a release.
+- **Protect main:** changes arrive through pull requests (with the automatic way: one approving review); it cannot be
+  deleted or force-pushed. Repository admins can bypass.
+- **CI must pass** (with the automatic way): `main` takes only pull requests whose CI is green, for everyone, with no
+  bypass.
+- **Release tags (`v*`):** only repository admins can create, move or delete them, so only maintainers (and the
+  owner's token in the `release` environment) can ship a release.
 
 ## Testing a release without GitHub
 

@@ -144,7 +144,7 @@ impl Workspace {
             match self.terms.iter_mut().find(|t| t.id == p.term) {
                 None => {}
                 Some(t) => match t.run {
-                    Some(RunState::Ok) | Some(RunState::Fail) => { let out = crate::core::termtext::tail(&mut t.surf.parser, 5000); ended.push((p, Some((t.run == Some(RunState::Ok), out)))); }
+                    Some(RunState::Ok) | Some(RunState::Fail) => { let out = crate::core::termtext::tail(&mut t.surf.screen(), 5000); ended.push((p, Some((t.run == Some(RunState::Ok), out)))); }
                     Some(RunState::Stopped) | Some(RunState::Skipped) | None => ended.push((p, None)),
                     _ => keep.push(p),
                 },
@@ -317,7 +317,7 @@ mod tests {
     use super::*;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{point, px, AnyWindowHandle, TestAppContext};
-    fn frame(cx: &mut TestAppContext, h: AnyWindowHandle) { cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); }
+    fn frame(cx: &mut TestAppContext, h: AnyWindowHandle) { crate::uitests::frame(cx, h) }
     fn exe(p: &std::path::Path, body: &str) { std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, body).unwrap(); use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
     /// A project on another machine (a Tern Server, a Mac at home: the test's own host) with these files, `open` in the
     /// editor: what the ▶ runs is worked out there and runs there, in a terminal tab of that machine.
@@ -343,7 +343,7 @@ mod tests {
             if cx.read(|cx| f(p.ws.read(cx))) { return }
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
-        let terms: Vec<String> = cx.read(|cx| p.ws.read(cx).terms.iter().map(|t| format!("{} · {:?} · {:?} · {}", t.title, t.cmd, t.run.map(|r| r == RunState::Ok), t.surf.parser.screen().contents())).collect());
+        let terms: Vec<String> = cx.read(|cx| p.ws.read(cx).terms.iter().map(|t| format!("{} · {:?} · {:?} · {}", t.title, t.cmd, t.run.map(|r| r == RunState::Ok), t.surf.screen().screen().contents())).collect());
         let docs: Vec<String> = cx.read(|cx| p.ws.read(cx).editors.docs.keys().cloned().collect()); let marks = cx.read(|cx| format!("{:?}", p.ws.read(cx).runx.view.borrow().marks)); let act = cx.read(|cx| p.ws.read(cx).project().map(|x| (x.root.clone(), x.active.clone(), x.tabs.len())));
         panic!("never happened: {what}; docs {docs:?}; marks {marks}; project {act:?}; terminals: {terms:#?}");
     }
@@ -375,7 +375,7 @@ mod tests {
         tap(cx, h, point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.));
     }
     fn mark(w: &Workspace, path: &str, line: usize) -> Option<u8> { w.runx.view.borrow().marks.get(path).and_then(|m| m.iter().find(|x| x.0 == line - 1).map(|x| x.1)) }
-    fn last_term(cx: &mut TestAppContext, p: &Proj) -> (Option<String>, String) { cx.read(|cx| p.ws.read(cx).terms.last().map(|t| (t.cmd.clone(), t.surf.parser.screen().contents())).unwrap_or_default()) }
+    fn last_term(cx: &mut TestAppContext, p: &Proj) -> (Option<String>, String) { cx.read(|cx| p.ws.read(cx).terms.last().map(|t| (t.cmd.clone(), t.surf.screen().screen().contents())).unwrap_or_default()) }
     /// Tap the ▶ of a line, then Run in its menu.
     fn run_line(cx: &mut TestAppContext, p: &Proj, line: usize) {
         let at = gutter_at(cx, p, line, GutterColumn::Icons);

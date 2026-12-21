@@ -18,9 +18,10 @@ pub struct Req { pub method: String, pub url: String, pub headers: Vec<String>, 
     /// follow redirects (a download); off: a 3xx is the answer
     pub follow: bool }
 
-/// Tests answer requests themselves (no network, no program started).
+/// Tests answer requests themselves (no network, no program started): the stand-in answers the URLs it knows (None:
+/// not one of its own, so a test running meanwhile with its own local server still reaches it).
 #[cfg(test)]
-pub static TEST: std::sync::Mutex<Option<Box<dyn Fn(&Req) -> Result<Reply, String> + Send>>> = std::sync::Mutex::new(None);
+pub static TEST: std::sync::Mutex<Option<Box<dyn Fn(&Req) -> Option<Result<Reply, String>> + Send>>> = std::sync::Mutex::new(None);
 
 fn client(r: &Req) -> Result<reqwest::Client, String> {
     use rustls_platform_verifier::BuilderVerifierExt;
@@ -33,7 +34,7 @@ fn client(r: &Req) -> Result<reqwest::Client, String> {
 /// Send it; `progress` hears (bytes so far, size when known) while the body arrives.
 pub fn send_with(r: Req, mut progress: impl FnMut(u64, Option<u64>) + Send + 'static) -> Result<Reply, String> {
     if let Some(p) = r.url.strip_prefix("file://") { return std::fs::read(p).map(|body| Reply { status: 200, body, ..Default::default() }).map_err(|e| format!("{p}: {e}")) }
-    #[cfg(test)] { if let Some(f) = TEST.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { return f(&r) } }
+    #[cfg(test)] { if let Some(a) = TEST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|f| f(&r)) { return a } }
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
         rt.block_on(async move {
@@ -57,34 +58,85 @@ pub fn send(r: Req) -> Result<Reply, String> { send_with(r, |_, _| {}) }
 /// Download `url` (redirects followed) into `dest`, piece by piece (never whole in memory: a language helper can be
 /// hundreds of MB). It gives up only when nothing arrives for a minute, or when `cancel` is set; a failed or cancelled
 /// download leaves no file.
-pub fn download(url: &str, dest: &std::path::Path, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<(), String> {
+pub fn download(url: &str, dest: &std::path::Path, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<(), String> { download_with(url, dest, cancel, &|_, _| {}) }
+/// (0.15.0) The same, telling `progress` (bytes so far, size when known) about every quarter second, on the caller's
+/// own thread.
+pub fn download_with(url: &str, dest: &std::path::Path, cancel: Option<&std::sync::atomic::AtomicBool>, progress: &dyn Fn(u64, Option<u64>)) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
     // a local file (as curl took them: a mirror on disk, tests)
     if let Some(p) = url.strip_prefix("file://") { return std::fs::copy(p, dest).map(|_| ()).map_err(|e| format!("{p}: {e}")) }
-    #[cfg(test)] { if let Some(f) = TEST.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { let r = f(&Req { method: "GET".into(), url: url.into(), follow: true, ..Default::default() })?; if !(200..300).contains(&r.status) { return Err(format!("the server answered {}", r.status)) } return std::fs::write(dest, &r.body).map_err(|e| e.to_string()) } }
+    #[cfg(test)] { if let Some(r) = TEST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|f| f(&Req { method: "GET".into(), url: url.into(), follow: true, ..Default::default() })) { let r = r?; if !(200..300).contains(&r.status) { return Err(format!("the server answered {}", r.status)) } return std::fs::write(dest, &r.body).map_err(|e| e.to_string()) } }
     let (u, d) = (url.to_string(), dest.to_path_buf());
+    // bytes so far and the size (u64::MAX: not said), read by the caller's thread while the download runs
+    let (got, size) = (AtomicU64::new(0), AtomicU64::new(u64::MAX));
     // on a thread of its own (with its own runtime), borrowing `cancel`
-    let res = std::thread::scope(|sc| sc.spawn(move || -> Result<(), String> {
-        use std::io::Write;
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-        rt.block_on(async move {
-            let c = client(&Req { limit_s: 6 * 3600, follow: true, ..Default::default() })?;
-            let mut resp = c.get(&u).send().await.map_err(|e| plain(&e))?;
-            if !resp.status().is_success() { return Err(format!("the server answered {}", resp.status().as_u16())) }
-            let mut f = std::fs::File::create(&d).map_err(|e| e.to_string())?;
-            loop {
-                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) { return Err("cancelled".into()) }
-                match tokio::time::timeout(Duration::from_secs(60), resp.chunk()).await {
-                    Err(_) => return Err("nothing arrived for a minute".into()),
-                    Ok(Err(e)) => return Err(format!("the download stopped: {}", plain(&e))),
-                    Ok(Ok(None)) => break,
-                    Ok(Ok(Some(b))) => f.write_all(&b).map_err(|e| e.to_string())?,
+    let res = std::thread::scope(|sc| {
+        let h = sc.spawn(|| -> Result<(), String> {
+            use std::io::Write;
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+            rt.block_on(async {
+                let c = client(&Req { limit_s: 6 * 3600, follow: true, ..Default::default() })?;
+                let mut resp = c.get(&u).send().await.map_err(|e| plain(&e))?;
+                if !resp.status().is_success() { return Err(format!("the server answered {}", resp.status().as_u16())) }
+                if let Some(n) = resp.content_length() { size.store(n, Ordering::Relaxed); }
+                let mut f = std::fs::File::create(&d).map_err(|e| e.to_string())?;
+                loop {
+                    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) { return Err("cancelled".into()) }
+                    match tokio::time::timeout(Duration::from_secs(60), resp.chunk()).await {
+                        Err(_) => return Err("nothing arrived for a minute".into()),
+                        Ok(Err(e)) => return Err(format!("the download stopped: {}", plain(&e))),
+                        Ok(Ok(None)) => break,
+                        Ok(Ok(Some(b))) => { f.write_all(&b).map_err(|e| e.to_string())?; got.fetch_add(b.len() as u64, Ordering::Relaxed); }
+                    }
                 }
-            }
-            f.flush().map_err(|e| e.to_string())
-        })
-    }).join()).map_err(|_| "The download stopped unexpectedly".to_string())?;
+                f.flush().map_err(|e| e.to_string())
+            })
+        });
+        while !h.is_finished() {
+            let n = size.load(Ordering::Relaxed);
+            progress(got.load(Ordering::Relaxed), (n != u64::MAX).then_some(n));
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        h.join()
+    }).map_err(|_| "The download stopped unexpectedly".to_string())?;
     if res.is_err() { let _ = std::fs::remove_file(dest); }
     res
+}
+/// (0.15.0) A file's SHA-256 as hex, read in pieces (a download can be hundreds of MB); stops when cancelled.
+pub fn sha256_file(f: &std::path::Path, cancel: &std::sync::atomic::AtomicBool) -> Result<String, String> {
+    use sha2::Digest;
+    let mut file = std::fs::File::open(f).map_err(|e| e.to_string())?;
+    let mut h = sha2::Sha256::new(); let mut buf = vec![0u8; 1 << 20];
+    loop {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("Cancelled".into()) }
+        let n = std::io::Read::read(&mut file, &mut buf).map_err(|e| e.to_string())?;
+        if n == 0 { break }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+/// (0.15.0) A release file Tern downloads (a language helper, a debugger, DuckDB's engine): fetched into `dest` (tried
+/// 3 times), its steps said ("Downloading DuckDB… 12 of 26 MB", "Checking DuckDB…"), and checked against the SHA-256
+/// written in Tern's code. A file that does not match is deleted, never kept; a failed or cancelled download leaves
+/// nothing.
+pub fn download_checked(label: &str, url: &str, sha256: &str, dest: &std::path::Path, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
+    let _ = std::fs::remove_file(dest);
+    let mb = |n: u64| format!("{}", (n + 500_000) / 1_000_000);
+    let said = |got: u64, size: Option<u64>| step(&match size { Some(s) if s > 0 => format!("Downloading {label}… {} of {} MB", mb(got), mb(s)), _ if got > 0 => format!("Downloading {label}… {} MB", mb(got)), _ => format!("Downloading {label}…") });
+    let mut got = Err(String::new());
+    for i in 0..3 {
+        if i > 0 { std::thread::sleep(Duration::from_secs(2)); }
+        said(0, None);
+        got = download_with(url, dest, Some(cancel), &said).map_err(|e| format!("Could not download {label}: {e}"));
+        if got.is_ok() || cancel.load(std::sync::atomic::Ordering::SeqCst) { break }
+    }
+    if let Err(e) = got { let _ = std::fs::remove_file(dest); return Err(e) }
+    step(&format!("Checking {label}…"));
+    match sha256_file(dest, cancel) {
+        Ok(sum) if sum.eq_ignore_ascii_case(sha256) => Ok(()),
+        Ok(_) => { let _ = std::fs::remove_file(dest); Err(format!("The download of {label} did not match its checksum: not installed (try again later)")) }
+        Err(e) => { let _ = std::fs::remove_file(dest); Err(e) }
+    }
 }
 /// A GET with the default limit (60 s), following redirects.
 pub fn get(url: &str, headers: &[String]) -> Result<Reply, String> { send(Req { method: "GET".into(), url: url.into(), headers: headers.to_vec(), limit_s: 60, follow: true, ..Default::default() }) }

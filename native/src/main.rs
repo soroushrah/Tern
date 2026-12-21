@@ -1,9 +1,7 @@
 #![recursion_limit = "256"]
 #[cfg(feature = "ui")] mod assets;
 mod backend;
-pub use backend::{claude_bin, extras, net_for_cli};
-mod clieng;
-mod tap;
+pub use backend::{claude_bin, extras};
 mod core;
 #[cfg(feature = "ui")] mod theme;
 #[cfg(feature = "ui")] mod ui;
@@ -14,9 +12,6 @@ mod core;
 
 
 fn main() {
-    // calls from Claude Code itself (hooks, status line): answer and exit, no window
-    if std::env::args().any(|a| a == clieng::HOOK_FLAG) { clieng::hook_main(); return }
-    if std::env::args().any(|a| a == clieng::STATUS_FLAG) { clieng::status_main(); return }
     // a developer tool: check the installed Claude Code against native/claude-commands.toml (scripts/check-claude-cli.sh)
     // ssh asking for a database tunnel's password: Tern answers from the Keychain (never on a command line)
     // (0.10.0) a database's SSH going through one of your machines: Tern is ssh's ProxyCommand

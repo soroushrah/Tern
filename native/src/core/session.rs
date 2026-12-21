@@ -14,6 +14,17 @@ pub enum Status { #[default] Idle, Working, Waiting, Done, Error }
 /// and to withdraw it).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Queued { pub text: String, pub images: Vec<String>, pub uuid: String }
+/// A new random id (UUID v4) for a message sent to Claude (its echo and a withdrawal find it by this id).
+pub fn new_uuid() -> String {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_err() {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0).to_le_bytes(); b.copy_from_slice(&n[..16]);
+    }
+    b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
 
 /// The part of a session that Claude's event stream drives.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -39,7 +50,6 @@ pub struct Convo {
     /// a failed request being retried, and since when
     #[serde(skip)] pub retry: Option<(crate::core::claude::Retry, u64)>,
     pub turns: u64,
-    #[serde(skip)] pub ctx_parts: Option<CtxParts>,
     /// when the turn Claude is working on started (the status line's timer); None when idle
     #[serde(skip)] pub turn_t0: Option<u64>,
     /// Messages you sent while Claude was working (text, pictures): Claude reads them at its next step; until then they
@@ -139,19 +149,7 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
         // a pull / merge request Claude opened: said in the conversation, with its link
         Ev::Published { action, url, id, provider } => { if action == "created" && !url.is_empty() { let what = if provider == "gitlab" { format!("merge request !{id}") } else { format!("pull request #{id}") }; s.msgs.push(Msg::Notice { text: format!("Opened {what}: {url}") }); } }
         Ev::Vcs { .. } => {}
-        Ev::Ctx { used, size, parts } => { if used > 0 && size > 0 { s.ctx = Some(used); s.window = Some(size); s.ctx_parts = parts; } }
-        Ev::Tern { what, text, .. } => match what.as_str() {
-            "busy" => { if !matches!(s.status, Status::Working | Status::Waiting) { s.status = Status::Working; } }
-            "prompt" => if let Some(t) = text {
-                let start = s.msgs.len().saturating_sub(12);
-                let recent: Vec<String> = s.msgs[start..].iter().filter_map(|m| if let Msg::User { text, .. } = m { Some(text.trim().to_string()) } else { None }).collect();
-                if recent.iter().any(|r| r == t.trim()) { if !matches!(s.status, Status::Working | Status::Waiting) { s.status = Status::Working; } }
-                else { s.msgs.push(Msg::User { text: t, images: vec![] }); s.status = Status::Working; }
-            },
-            "slash" => { if s.status == Status::Working { s.status = Status::Idle; } s.compacting = false; s.compact_t0 = None; }
-            "drop_open" => s.msgs.retain(|m| !matches!(m, Msg::Text { open: true, .. } | Msg::Thinking { open: true, .. })),
-            _ => {}
-        },
+        Ev::DropOpen => s.msgs.retain(|m| !matches!(m, Msg::Text { open: true, .. } | Msg::Thinking { open: true, .. })),
         Ev::Start { block, id, name } => {
             s.retry = None; // the answer is coming: whatever failed before got through
             let m = match block {
@@ -356,7 +354,7 @@ mod tests {
         feed(&mut s, &[r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"pre_tokens":368844}}"#]);
         assert!(!s.compacting && s.compact_t0.is_none());
         assert!(matches!(s.msgs.last(), Some(Msg::Notice { text }) if text == "Conversation compacted (was 369k tokens)"));
-        // the stream engine's own retry message, and the CLI engine's (from the tap)
+        // Claude Code's own retry message
         feed(&mut s, &[r#"{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":4000,"error_status":529,"error":"overloaded"}"#]);
         let (r, since) = s.retry.clone().unwrap(); assert_eq!((r.attempt, r.max, r.status), (2, Some(10), Some(529)));
         feed(&mut s, &[r#"{"type":"system","subtype":"api_retry","attempt":3,"error_status":529}"#]);
@@ -417,13 +415,6 @@ mod tests {
             r#"{"type":"result","total_cost_usd":0}"#,
         ]);
         assert!(matches!(&s.msgs[0], Msg::Tool(t) if t.agent.as_ref().unwrap().status == AgentStatus::Running && t.agent.as_ref().unwrap().background), "still working after the turn: {:?}", s.msgs[0]);
-    }
-
-    #[test]
-    fn a_message_echoed_by_the_cli_shows_once() {
-        let mut s = Convo { msgs: vec![Msg::User { text: "hi".into(), images: vec![] }], ..Default::default() };
-        feed(&mut s, &[r#"{"type":"tern","what":"prompt","text":"hi"}"#]);
-        assert_eq!(s.msgs.len(), 1); assert_eq!(s.status, Status::Working);
     }
 
     #[test]

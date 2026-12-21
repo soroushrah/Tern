@@ -10,8 +10,15 @@
 //!   seven_day, `utilization` 0–1, `resetsAt` in seconds): that is what Claude Code's own /usage shows. Tern keeps the
 //!   last one per account (`Seen`), so /usage shows them once a message was answered;
 //! - an API key: the same nulls, and no rate_limit_event (no plan: billed per use).
+//!
+//! (0.15.0) The machine that runs a session keeps them (`note`, a small file in its folder: they survive a restart),
+//! and any device asks that machine for them (`plan_limits`, by session).
 use crate::core::claude::Window5;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// How the account Claude runs with is billed, as Tern knows it (Settings → Claude, the project's choice).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,9 +39,53 @@ pub const WINDOWS: [(&str, Option<&str>, &str); 4] = [
     ("seven_day_sonnet", None, "Weekly · Sonnet"),
 ];
 
-/// The last plan windows Claude Code sent for an account (its stream's `rate_limit_event`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Seen { pub five: Option<Window5>, pub week: Option<Window5> }
+/// The last plan windows Claude Code sent for an account (its stream's `rate_limit_event`), and when (ms).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Seen { #[serde(default)] pub five: Option<Window5>, #[serde(default)] pub week: Option<Window5>, #[serde(default)] pub at: u64 }
+
+/// (0.15.0) Each machine's book of the plan windows its accounts last reported: account → `Seen`, in a file of its
+/// folder (the window's: beside its state file; a machine's: in its own folder). Read from memory only (`seen`, safe
+/// while drawing); `load` reads the file (at start, off drawing), `note` keeps an answer's windows and writes the file.
+static BOOKS: Mutex<Option<HashMap<PathBuf, HashMap<String, Seen>>>> = Mutex::new(None);
+/// Read a book's file into memory; what memory has that is newer stays (a report being noted is never dropped).
+pub fn load(file: &Path) {
+    let disk: HashMap<String, Seen> = std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut g = BOOKS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new).entry(file.to_path_buf()).or_default();
+    for (k, v) in disk { if m.get(&k).is_none_or(|x| x.at < v.at) { m.insert(k, v); } }
+}
+/// The windows an account last reported on this machine (memory only: nothing read while drawing).
+pub fn seen(file: &Path, acct: &str) -> Seen {
+    BOOKS.lock().unwrap().as_ref().and_then(|b| b.get(file)).and_then(|m| m.get(acct)).cloned().unwrap_or_default()
+}
+/// Keep what an account reported (a window an answer did not carry stays as it was; an older report never wins), and
+/// write the book (whole, under the lock: two reports at once never mix or land in the wrong order). True when it changed.
+pub fn note(file: &Path, acct: &str, new: Seen) -> bool {
+    if !BOOKS.lock().unwrap().as_ref().is_some_and(|b| b.contains_key(file)) { load(file); }
+    let mut g = BOOKS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new).entry(file.to_path_buf()).or_default();
+    let old = m.get(acct).cloned().unwrap_or_default();
+    if new.at < old.at { return false }
+    let merged = Seen { five: new.five.or(old.five.clone()), week: new.week.or(old.week.clone()), at: new.at };
+    if merged == old { return false }
+    m.insert(acct.to_string(), merged);
+    let json = serde_json::to_vec(m).unwrap_or_default();
+    let tmp = file.with_extension(format!("json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, json).is_ok() { let _ = std::fs::rename(&tmp, file); }
+    true
+}
+/// The account a Claude runs with, as one key that names no secret: the fingerprint of the key or token it gets in its
+/// environment (the first of `env` that is one), else its sign-in ("login").
+pub fn acct_key<'a>(env: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    use sha2::Digest;
+    for (k, v) in env {
+        if ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"].contains(&k) && !v.trim().is_empty() {
+            let h = sha2::Sha256::digest(v.trim().as_bytes());
+            return format!("k:{}", h.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>())
+        }
+    }
+    "login".into()
+}
 impl Seen {
     fn get(&self, k: &str) -> Option<&Window5> { match k { "five_hour" => self.five.as_ref(), "seven_day" => self.week.as_ref(), _ => None } }
 }
@@ -106,6 +157,30 @@ fn capital(s: &str) -> String { let mut c = s.chars(); match c.next() { Some(f) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// (0.15.0) The book keeps each account's last windows on disk: a restart reads them back; a window an answer did
+    /// not carry stays; an older report never wins; two accounts never mix; the key never names the secret.
+    #[test]
+    fn plan_limits_are_kept_per_account_and_survive_a_restart() {
+        let d = std::env::temp_dir().join(format!("tern-plan-book-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("plan-limits.json");
+        let (a, b) = (acct_key([("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-secret-A")]), acct_key([("ANTHROPIC_API_KEY", "sk-ant-api03-secret-B")]));
+        assert!(a.starts_with("k:") && a != b && !a.contains("secret") && acct_key([("PATH", "/bin")]) == "login");
+        assert_eq!(acct_key([("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-secret-A")]), a, "one account is one key");
+        let w = |used: f64| Some(Window5 { used, resets: 1_900_000_000 });
+        assert!(note(&f, &a, Seen { five: w(0.4), week: w(0.2), at: 10 }));
+        assert!(note(&f, &a, Seen { five: w(0.5), week: None, at: 20 }), "an answer with the 5-hour window only");
+        assert!(!note(&f, &a, Seen { five: w(0.1), week: None, at: 15 }), "an older report never wins");
+        assert_eq!(seen(&f, &a), Seen { five: w(0.5), week: w(0.2), at: 20 });
+        assert_eq!(seen(&f, &b), Seen::default(), "another account has none");
+        // a restart: the memory is gone, the file is read again
+        BOOKS.lock().unwrap().as_mut().unwrap().remove(&f);
+        assert_eq!(seen(&f, &a), Seen::default(), "memory only until loaded");
+        load(&f);
+        assert_eq!(seen(&f, &a), Seen { five: w(0.5), week: w(0.2), at: 20 });
+        assert!(!std::fs::read_to_string(&f).unwrap().contains("secret"), "no secret on disk");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     fn rec(name: &str) -> Value { serde_json::from_str(&std::fs::read_to_string(format!("{}/tests/claude-cli/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap() }
 
     /// Signed in with claude.ai: get_usage's plan and windows (a window not started has no reset).
@@ -129,7 +204,7 @@ mod tests {
         // the stream's event, read as the chat reads it
         let evs = crate::core::claude::parse(&ev.to_string(), "/");
         let mut seen = Seen::default();
-        for e in evs { if let crate::core::claude::Ev::Rate { five, week } = e { seen = Seen { five, week }; } }
+        for e in evs { if let crate::core::claude::Ev::Rate { five, week } = e { seen = Seen { five, week, at: 1 }; } }
         let s = shown(&d, &seen, Auth::Token);
         assert_eq!(s.plan.as_deref(), Some("Subscription (token)"));
         assert_eq!(s.limits, vec![Limit { label: "5-hour window", used: 0.25, resets: Some(1797682800) }, Limit { label: "Weekly window", used: 0.6, resets: Some(1797739200) }]);

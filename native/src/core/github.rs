@@ -1646,10 +1646,11 @@ mod pr_api {
         let _g = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new())); let c2 = calls.clone();
         *crate::core::http::TEST.lock().unwrap() = Some(Box::new(move |r: &crate::core::http::Req| {
-            let path = r.url.trim_start_matches("https://api.github.com").to_string();
+            // GitHub's API only: another test's own local server is still reached meanwhile
+            let path = r.url.strip_prefix("https://api.github.com")?.to_string();
             c2.lock().unwrap().push(format!("{} {path} {}", r.method, r.headers.iter().any(|h| h == "Authorization: Bearer tok-1")));
             let (st, body) = answer(&r.method, &path);
-            Ok(crate::core::http::Reply { status: st, body: body.to_string().into_bytes(), ..Default::default() })
+            Some(Ok(crate::core::http::Reply { status: st, body: body.to_string().into_bytes(), ..Default::default() }))
         }));
         let out = f(calls);
         *crate::core::http::TEST.lock().unwrap() = None;
