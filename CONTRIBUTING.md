@@ -38,7 +38,7 @@ Tern is under the [Functional Source License 1.1, Apache 2.0 future license](LIC
 
 ## The website
 
-`site/` is the website (soroushrah.github.io/Tern), published by `.github/workflows/pages.yml` when it changes on `main`.
+`site/` is the website (tern-ide.github.io/Tern), published by `.github/workflows/pages.yml` when it changes on `main`.
 Its download buttons always point at the newest release's files.
 
 ## Releases

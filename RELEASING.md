@@ -119,7 +119,7 @@ and publishes from your own Mac instead.
 
 ## Installing on a new Mac
 
-Download `Tern-<version>.pkg` from the [latest release](https://github.com/soroushrah/Tern/releases/latest) and open it.
+Download `Tern-<version>.pkg` from the [latest release](https://github.com/tern-ide/Tern/releases/latest) and open it.
 The app is not notarized, so the first launch may need right-click → **Open**. After that, Tern updates itself.
 
 The builds are for Apple silicon Macs (M1 and newer).

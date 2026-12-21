@@ -15,7 +15,7 @@
 # (or at once with Settings → Check for updates).
 set -e
 cd "$(dirname "$0")/.."
-REPO=${RELEASES_REPO:-soroushrah/Tern}
+REPO=${RELEASES_REPO:-tern-ide/Tern}
 SRC_REPO=$REPO
 command -v gh >/dev/null || { echo "Install the GitHub CLI first: brew install gh" >&2; exit 1; }
 gh auth status >/dev/null 2>&1 || { echo "Sign in to GitHub first: gh auth login" >&2; exit 1; }

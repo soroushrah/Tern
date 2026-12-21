@@ -1,4 +1,4 @@
-# The website (site/) → https://soroushrah.github.io/Tern, published whenever site/ changes on main.
+# The website (site/) → https://tern-ide.github.io/Tern, published whenever site/ changes on main.
 name: Website
 
 on:

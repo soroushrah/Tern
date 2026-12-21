@@ -1,11 +1,11 @@
 #!/bin/sh
 # Install Tern Server on this Linux machine (no root needed):
-#   curl -fsSL https://github.com/soroushrah/Tern/releases/latest/download/install-server.sh | sh
+#   curl -fsSL https://github.com/tern-ide/Tern/releases/latest/download/install-server.sh | sh
 # It downloads the newest tern-server for this machine, checks its SHA-256, puts it in ~/.local/bin, starts it as a
 # service (systemd user service with lingering, else in the background), and shows a pairing string for Tern on your
 # laptop. TERN_NO_SERVICE=1: install only. TERN_DL: another download place (tests).
 set -eu
-BASE="${TERN_DL:-https://github.com/soroushrah/Tern/releases/latest/download}"
+BASE="${TERN_DL:-https://github.com/tern-ide/Tern/releases/latest/download}"
 say() { printf '%s\n' "$*"; }
 [ "$(uname -s)" = Linux ] || { say "This installs Tern Server on Linux. On a Mac, Tern Server is the Tern app itself:"; say "  /Applications/Tern.app/Contents/MacOS/Tern --server service install"; exit 1; }
 case "$(uname -m)" in x86_64|amd64) A=x86_64 ;; aarch64|arm64) A=aarch64 ;; *) say "No Tern Server for $(uname -m) yet (x86_64 and aarch64 only)."; exit 1 ;; esac
