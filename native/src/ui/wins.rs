@@ -1196,7 +1196,8 @@ impl Workspace {
     fn piece_view(&mut self, piece: &Piece, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // its page is shown (or none): every window says so each frame
         self.web_sync_win();
-        let p = self.project().cloned();
+        // (0.15.0) without the sessions' messages (a pane reads its own)
+        let p = self.project_chat_copy();
         match (piece.kind.as_str(), p) {
             ("file", Some(p)) => {
                 if !self.editors.docs.contains_key(&piece.id) && !self.editors.views.contains_key(&piece.id) && !self.editors.failed.contains(&piece.id) && !crate::core::remote::is_remote(&piece.id) { if self.tab_content(&piece.id, window, cx).is_err() { self.editors.failed.insert(piece.id.clone()); } }

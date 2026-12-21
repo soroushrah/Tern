@@ -90,7 +90,7 @@ fn split1() -> String { "1".into() }
 /// (0.15.0) What a frame needs to know of the shown project, taken instead of a copy of the whole project (its
 /// sessions, messages and team came with it at every frame).
 #[derive(Clone, Debug, Default)]
-pub struct ProjectRef { pub root: String, pub active: Option<String> }
+pub struct ProjectRef { pub root: String, pub active: Option<String>, pub id: String }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {

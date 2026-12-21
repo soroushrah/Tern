@@ -993,3 +993,7 @@ L4. **Search finds every file at once, with nothing heavy kept** (0.15.0): the f
 L5. **Drawing never copies a growing list** (0.15.0): the window copied the whole shown project (every session's
     messages, team, inbox) at every frame, the tree copied git's map and Claude's touched files, Review sorted and joined
     every change. Now the rows take what they draw; Claude's touched files keep the last 1,000.
+L6. **A closed or hidden project costs nothing** (0.15.0): a closed project's language helpers kept running until Tern
+    quit; every folder ever opened in any project's tree stayed in memory; the chat's commands and skills folders were
+    read while drawing. Now a closed project's helpers stop at once, the tree keeps only the shown projects' folders (read
+    again when shown), and the / commands are read in the background.

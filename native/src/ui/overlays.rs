@@ -431,7 +431,7 @@ impl Workspace {
         cx.notify();
     }
     fn run_picker_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(p) = self.project().cloned() else { return div().into_any_element() };
+        let Some(p) = self.project_frame_copy() else { return div().into_any_element() };
         let o = self.overlay.as_ref().unwrap(); let (sel, inp) = (o.sel, o.input.clone().unwrap());
         let q = inp.read(cx).value().to_string();
         let data = self.run_info.get(&p.root).cloned();

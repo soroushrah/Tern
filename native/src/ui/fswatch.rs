@@ -31,6 +31,13 @@ impl Workspace {
             if w.update(cx, |w, cx| w.fs_remote_poll(cx)).is_err() { break }
         }).detach();
     }
+    /// (0.15.0) The tree's folders of projects no window shows are let go (read again when the project is shown: every
+    /// folder ever opened in every project was kept).
+    pub fn tree_prune(&mut self, root: &str) {
+        let shown: Vec<String> = std::iter::once(crate::ui::wins::MAIN).chain(self.wins.list.iter().filter(|w| w.kind.whole()).map(|w| w.id))
+            .filter_map(|w| self.win_active_project(w)).filter_map(|pid| self.saved.projects.iter().find(|p| p.id == pid).map(|p| p.root.trim_end_matches('/').to_string())).chain(std::iter::once(root.trim_end_matches('/').to_string())).collect();
+        self.tree.dirs.retain(|d, _| shown.iter().any(|r| d == r || (d.starts_with(r.as_str()) && d.as_bytes().get(r.len()) == Some(&b'/'))));
+    }
     /// Watch the shown project. (0.13.0) Every whole window's shown project is watched (the main window's, each project
     /// window's); one no window shows any longer stops being watched.
     pub fn fs_watch(&mut self, root: &str) {

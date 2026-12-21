@@ -395,6 +395,7 @@ impl Workspace {
         self.net_sync(); // (0.9.6) the projects' networks, for the engines, databases, pages and terminals
         let Some(p) = self.project().cloned() else { return };
         self.fs_watch(&p.root);
+        self.tree_prune(&p.root);
         self.tree.load(&p.root);
         for (d, open) in &p.expanded { if *open { self.tree.load(d); } }
         // a project on another Mac: its git status comes when it answers
@@ -432,6 +433,17 @@ impl Workspace {
         let held = (std::mem::take(&mut p.sessions), std::mem::take(&mut p.team), std::mem::take(&mut p.inbox));
         let copy = p.clone();
         (p.sessions, p.team, p.inbox) = held;
+        Some(copy)
+    }
+    /// (0.15.0) The same with its sessions (names, states, settings) but none of their messages: for the chat's tabs
+    /// and panes, which read a session's messages from the window itself.
+    pub fn project_chat_copy(&mut self) -> Option<Project> {
+        let p = self.project_mut()?;
+        let msgs: Vec<Vec<crate::core::claude::Msg>> = p.sessions.iter_mut().map(|s| std::mem::take(&mut s.convo.msgs)).collect();
+        let held = (std::mem::take(&mut p.team), std::mem::take(&mut p.inbox));
+        let copy = p.clone();
+        (p.team, p.inbox) = held;
+        for (s, m) in p.sessions.iter_mut().zip(msgs) { s.convo.msgs = m; }
         Some(copy)
     }
     pub fn project_mut(&mut self) -> Option<&mut Project> { let id = self.saved.active_id.clone()?; self.saved.projects.iter_mut().find(|p| p.id == id) }
@@ -947,7 +959,11 @@ impl Workspace {
         // its database connections and consoles are kept with the folder (the store); its tabs close
         self.db.tabs.retain(|t| t.project != id);
         // Search Everywhere's lists of the folder are freed (a remote machine frees its own when no one searches)
-        if let Some(r) = self.saved.projects.iter().find(|p| p.id == id).map(|p| p.root.clone()) { if !crate::core::remote::is_remote(&r) && !self.saved.projects.iter().any(|p| p.id != id && p.root == r) { crate::core::findex::forget(&r); } }
+        if let Some(r) = self.saved.projects.iter().find(|p| p.id == id).map(|p| p.root.clone()) { if !self.saved.projects.iter().any(|p| p.id != id && p.root == r) {
+            if !crate::core::remote::is_remote(&r) { crate::core::findex::forget(&r); }
+            // (0.15.0) its language servers stop now (a closed project kept them until Tern quit)
+            self.lsp.stop_root(Some(&r));
+        } }
         self.saved.projects.retain(|p| p.id != id);
         // (0.13.0) the window's next project (a project window's own; the main window's), when it was the one shown
         if self.saved.active_id.as_deref() == Some(id) || self.saved.active_id.as_ref().is_some_and(|a| !self.saved.projects.iter().any(|p| &p.id == a)) { self.saved.active_id = self.win_projects().last().cloned(); }

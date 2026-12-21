@@ -589,14 +589,19 @@ impl Workspace {
     // ---------------------------------------------------------------- drawing
     pub fn claude_panel(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let gw = self.wins.cur_id();
-        let Some(p) = self.project().cloned() else { return div().into_any_element() };
+        // (0.15.0) without the sessions' messages (each pane reads its own): every message was copied at every frame
+        let Some(p) = self.project_chat_copy() else { return div().into_any_element() };
         // (0.12.0) sessions in windows of their own are not tabs or panes here
         let ids: Vec<String> = pane_ids(&p).into_iter().filter(|x| !self.wins.elsewhere("session", x)).collect();
         let hint = self.wins.hint_at(gw, "session");
         let shown_n = p.sessions.iter().filter(|x| !self.wins.elsewhere("session", &x.id)).count();
         if self.slash_cache.get(&p.root).is_none() { let root = p.root.clone();
             // a project on another Mac: its own / commands come a moment later (drawing never waits for the network)
-            if crate::core::remote::is_remote(&root) { crate::core::remote::slash_async(&root); self.slash_cache.insert(root, vec![]); } else { let v = crate::core::files::slash(&root); self.slash_cache.insert(root, v); } }
+            if crate::core::remote::is_remote(&root) { crate::core::remote::slash_async(&root); self.slash_cache.insert(root, vec![]); } else {
+                // (0.15.0) read in the background too (the commands, skills and plugins folders were read while drawing)
+                self.slash_cache.insert(root.clone(), vec![]);
+                cx.spawn(async move |w, cx| { let r2 = root.clone(); let v = cx.background_executor().spawn(async move { crate::core::files::slash(&r2) }).await; let _ = w.update(cx, |w, cx| { w.slash_cache.insert(root, v); cx.notify(); }); }).detach();
+            } }
         let tabs = p.sessions.iter().filter(|x| !self.wins.elsewhere("session", &x.id)).enumerate().map(|(si, x)| {
             let on = Some(&x.id) == p.active_session.as_ref(); let shown = ids.contains(&x.id); let (id, close, ren, menu) = (x.id.clone(), x.id.clone(), x.id.clone(), x.id.clone());
             let drag_id = x.id.clone();

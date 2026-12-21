@@ -333,7 +333,8 @@ A ▶ beside runnable code, as GoLand, RustRover and PyCharm show it (VS Code's 
   and its state (with Install / Try again / Turn on / Get it), then every helper running for the project with its
   memory ("612 MB", read with `ps` where it runs, every 2 seconds while the menu is open; "· on the other machine") and
   "Stop" (it starts again when you work on a file of its language), and "Settings…". Helpers still stop by themselves
-  after 10 minutes in another project.
+  after 10 minutes in another project, and (0.15.0) at once when their project is closed (they kept running until
+  Tern quit).
 - Python: the project's virtualenv is found the way VS Code finds it (`.venv` of uv / Poetry in-project / `python -m
   venv`, `venv`, `env`, then Poetry's own folder for the project) and its interpreter is given to basedpyright, so
   imports of its packages resolve; only open files are checked (memory).
