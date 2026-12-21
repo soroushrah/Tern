@@ -167,11 +167,10 @@ impl Workspace {
         self.schedule(cx); cx.notify();
         id
     }
-    /// Start every queued run that may start now: its step before finished well, and a heavy build has the machine to
-    /// itself unless parallel builds are allowed and memory is fine (schedule()).
+    /// Start every queued run that may start now: its step before finished well, and a heavy build waits for another
+    /// only when the person set "Parallel builds" to Off.
     pub fn schedule(&mut self, cx: &mut Context<Self>) {
-        let mem = crate::core::files::run::mem_gb();
-        let parallel = crate::core::tasks::parallel_for(&self.saved.settings.parallel_builds, mem);
+        let parallel = crate::core::tasks::parallel_for(&self.saved.settings.parallel_builds);
         for i in 0..self.terms.len() {
             if self.terms[i].run != Some(RunState::Queued) { continue }
             if let Some(dep) = self.terms[i].after.clone() {

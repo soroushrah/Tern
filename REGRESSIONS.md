@@ -986,7 +986,8 @@ When a new bug is reported and fixed, add it here in the same change.
     so they survive a restart and any device asks it for them (`plan_limits`); an older report never wins and two
     accounts never mix. Test: `plan_limits_are_kept_per_account_and_survive_a_restart`.
 234. **Tern never queues the person's work because of load** (owner, 0.15.0): a heavy build waited while memory use was
-    above 88 %; now only Settings → Runtimes "Parallel builds" decides. Caps are about Tern's own memory only, and a cap
+    above 88 %, and "Parallel builds: Auto" queued them on machines under 16 GB; now Auto (the default) and On always
+    run them side by side and only Off queues. Test: `capacitor_and_spring_boot_tasks_match_todays` (core::tasks). Caps are about Tern's own memory only, and a cap
     a person may care about is a setting with a standard default.
 235. **A release build is checked on every pull request** (0.14.2: a helper compiled only for tests broke the release
     build, found only by a local release build): `ci.yml`'s `release-build` job runs on pull requests too.

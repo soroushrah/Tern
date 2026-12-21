@@ -61,7 +61,7 @@ The project's runtimes (0.8.5), like JetBrains' Project SDK and VS Code's interp
 
 "ALL PROJECTS ON THIS MAC" (under the list):
 - "Build memory": Auto / Low RAM / Fast. "Gradle and Xcode without the IDE. Auto = low-RAM on Macs under 12 GB (single-use JVM, capped heap, 2 workers)". Low RAM adds Gradle flags (no daemon, 2 workers, 1.5 GB heap), Maven `-Xmx1g` and xcodebuild `-jobs 2`; Fast adds none.
-- "Parallel builds": Auto / On / Off. "Android and iOS at the same time. Auto = only on Macs with 16 GB or more; otherwise they queue". (0.15.0) Only this choice decides: Tern never makes a build wait because of the machine's load.
+- "Parallel builds": Auto / On / Off. "Android and iOS together. Off: one at a time". (0.15.0) Auto and On run heavy builds side by side on any machine; only Off makes one wait for the other. Tern never makes a build wait because of the machine's size or load (the low-memory build flags only tune a build's heap).
 - "JDK path" (placeholder "auto-detected"): "Projects on this Mac without a JDK of their own (above). Empty = auto-detect (JAVA_HOME, Homebrew, Android Studio's bundled JDK)". Detection also uses /usr/libexec/java_home and SDKMAN.
 - "Android SDK path" (placeholder "auto-detected"): "Projects on this Mac without an Android SDK of their own (above). Empty = auto-detect (ANDROID_HOME, android/local.properties, ~/Library/Android/sdk)".
 - Before 0.8.5 a project could have its own "JDK path · <project>" and "Android SDK path · <project>" in Settings → Editor: those paths moved into the project's runtimes by themselves (a project on another machine the first time its Runtimes are read there); nothing is lost.
