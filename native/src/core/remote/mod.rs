@@ -2309,6 +2309,34 @@ done
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
         });
     }
+    /// (0.15.0) The machine that runs a session keeps its account's plan windows (Claude Code's rate_limit_event): a
+    /// device asks for them by session (`plan_limits`), also after the session ended; another account's never show.
+    #[test]
+    fn the_machine_keeps_a_sessions_plan_limits_and_any_device_asks() {
+        let bin = tmp("claude-plan").join("claude");
+        std::fs::write(&bin, "#!/bin/sh\necho '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"c\"}'\necho '{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"unifiedWindows\":{\"five_hour\":{\"utilization\":0.25,\"resetsAt\":1797682800},\"seven_day\":{\"utilization\":0.6,\"resetsAt\":1797739200}}}}'\nwhile read l; do :; done\n").unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::rt().block_on(async {
+            let p = pair("plan", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ev: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let a = link(&p, None, ev.clone());
+            until(&a, |s| s.online()).await;
+            a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-oat01-test-PLAN", "label": "Plan token" }) }).await.unwrap();
+            a.start_typed("pl1", vec![], root.clone(), String::new(), Some(super::proto::StartSpec { project: root.clone(), ..Default::default() })).await.unwrap();
+            let ask = |a: &super::client::Link| { let a = a.clone(); async move { a.call(Op::Call { f: "plan_limits".into(), args: serde_json::json!({ "sid": "pl1" }) }).await.unwrap() } };
+            let mut got = serde_json::Value::Null;
+            for _ in 0..200 { got = ask(&a).await; if got["five"].is_object() { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            assert_eq!((got["five"]["used"].as_f64(), got["week"]["resets"].as_u64()), (Some(0.25), Some(1797739200)), "kept on the machine: {got}");
+            assert!(!std::fs::read_to_string(p.hdir.join("plan-limits.json")).or_else(|_| std::fs::read_to_string(super::host::dir_of(&p.host.inner_arc()).join("plan-limits.json"))).unwrap_or_default().contains("PLAN"), "no key on disk");
+            // the session ends: the machine still answers (its list keeps the session's account)
+            a.stop("pl1").await;
+            for _ in 0..100 { if !super::host::sess_state(&p.host.inner_arc(), "pl1").0 { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            assert_eq!(ask(&a).await["five"]["used"].as_f64(), Some(0.25), "after the session ended");
+            a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+    }
     /// (0.10.0) This Mac's engine (the window's automations and team tasks with the window closed): a session it starts
     /// for a project gets the project's account and network as the window chose them, as its Decide and Act steps do;
     /// a device's own key stays the device's.

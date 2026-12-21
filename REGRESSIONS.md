@@ -968,3 +968,25 @@ When a new bug is reported and fixed, add it here in the same change.
     folder on its page was asked of its machine again at every frame while the answer failed (the page hung). A failed
     answer is kept like a good one (as nothing to show) and asked again 3 s later, as a good one is; the same for the
     debugger's variables (a failed "vars" was asked again at every frame, with a message each time).
+231. **One chat engine, and nothing of the CLI engine left behind** (owner, 0.15.0): the CLI engine, its "Stream / CLI"
+    chip, its screen, its settings and its helper are gone; a state whose sessions ran it opens with every session and
+    conversation kept and writes none of the old fields back; a command only Claude Code's interactive CLI has is not in
+    the / menu (also when Claude Code lists it) and, typed, says "Run `claude` in a terminal for this one." without
+    sending anything to Claude. Tests: `a_state_with_cli_engine_sessions_still_opens`,
+    `a_cli_only_command_says_to_run_claude_in_a_terminal`, `chips_and_split_buttons_work`.
+232. **A terminal never freezes Tern** (the owner, 0.14.2: `pip install torch` in a Tern terminal and Tern hung): output
+    is read and parsed on each terminal's own thread (local, remote and Run task tabs), the window takes the screen only
+    to draw it (first, before the parser's next piece: macOS' lock is not fair) and redraws once a frame at most; a flood
+    makes the program wait when the screen is 4 MB behind (flow control), never the window; the scrollback is a setting
+    (default 1,000 lines) and a short terminal scrolled far back reads the right lines. Tests:
+    `a_flooding_terminal_never_freezes_the_window`, `a_short_terminal_scrolled_far_back_reads_the_right_lines`,
+    `the_terminal_selects_across_its_scrollback`, `shell_keys_reach_the_terminal_not_the_ide`.
+233. **A token's plan limits are the machine's to keep** (0.14.2 kept them in the window's memory): the machine that runs
+    a session keeps its account's last 5-hour and weekly windows in a file (by a fingerprint of the key, never the key),
+    so they survive a restart and any device asks it for them (`plan_limits`); an older report never wins and two
+    accounts never mix. Test: `plan_limits_are_kept_per_account_and_survive_a_restart`.
+234. **Tern never queues the person's work because of load** (owner, 0.15.0): a heavy build waited while memory use was
+    above 88 %; now only Settings → Runtimes "Parallel builds" decides. Caps are about Tern's own memory only, and a cap
+    a person may care about is a setting with a standard default.
+235. **A release build is checked on every pull request** (0.14.2: a helper compiled only for tests broke the release
+    build, found only by a local release build): `ci.yml`'s `release-build` job runs on pull requests too.

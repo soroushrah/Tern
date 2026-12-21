@@ -132,6 +132,15 @@ bug is reported and fixed, add it to the list in the same change.
   for 2–4 fixed choices (On / Off, Light / Dark / System). A choice among things the person adds (machines, keys and
   tokens, people, connectors, projects) is a dropdown: `Workspace::dropdown` (`src/ui/dropdown.rs`), never a row of
   buttons that grows with their setup. Choosing several (on/off chips) stays as chips.
+- **Tern must stay fast and use at most 200 MB of memory in total (less for light projects). No feature may break
+  this; if one would, it isn't built that way (hard rule, owner 2026-12-21).** The light standard (Zed, VS Code), not
+  JetBrains' content indexes: a path-only index for file names, text search on demand and streamed with nothing kept,
+  symbols from the language servers on request, and every collection that can grow bounded. The caps are about Tern's
+  own memory only: Tern never limits the person's parallel work (sessions, terminals, builds, installs, helpers), never
+  refuses or queues it because of load, and every cap a person may care about is a setting with a standard default.
+- **Light by default: load only what the screen or the user needs, when it is needed; nothing heavy for projects or
+  panels that are not shown; never rely on the user's project being tidy (no .gitignore, huge folders) (owner,
+  2026-12-21).** Lazy applies to what is drawn and listed, never to what can be found: search is always complete.
 - **Nothing slow while drawing (rule, owner 2026-12-18).** A render function runs many times a second: it never runs a
   program, reads the Keychain, reads or parses a file, or calls the network. Such a value is loaded in the background
   or comes through `core::memo::Memo` (kept until a time runs out or its files change; forgotten where Tern changes

@@ -928,7 +928,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, args } if f == "plan_limits" => {
             let sid = args["sid"].as_str().unwrap_or("").to_string();
             may_drive_sess(inner, guest, &sid)?;
-            let acct = inner.sess.lock().unwrap().get(&skey(inner, guest, &sid)).map(|s| s.acct.clone()).filter(|a| !a.is_empty())
+            let key = skey(inner, guest, &sid);
+            let acct = inner.sess.lock().unwrap().get(&key).map(|s| s.acct.clone()).filter(|a| !a.is_empty())
                 .or_else(|| reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).map(|e| e.acct_key).filter(|a| !a.is_empty()));
             match acct { Some(a) => { let b = plan_book(inner); if crate::core::usage::seen(&b, &a) == Default::default() { crate::core::usage::load(&b); } serde_json::to_value(crate::core::usage::seen(&b, &a)).unwrap_or_default() } None => serde_json::Value::Null }
         }
