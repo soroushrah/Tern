@@ -130,19 +130,19 @@ pub fn commit_plan(root: &str) -> Result<Vec<CommitFile>, String> {
     commit_plan_here(root)
 }
 pub fn commit_plan_here(root: &str) -> Result<Vec<CommitFile>, String> {
-    let raw = super::fsx::git(root, &["status", "--porcelain=v1", "-z", "-uall"])?;
-    let top = super::fsx::git(root, &["rev-parse", "--show-toplevel"]).unwrap_or_default();
-    let base = if top.trim().is_empty() { std::path::PathBuf::from(root) } else { std::path::PathBuf::from(top.trim()) };
+    // (0.15.0) new files one by one, but a dependency folder (.venv, node_modules…) or a folder past Settings' "Git
+    // status limit" is one row (ticking it commits the folder): never 25,000 rows (core/gitstat.rs)
+    let lim = super::gitstat::limit();
+    let (raws, _) = super::gitstat::porcelain(root, false, lim)?;
+    let top = super::gitstat::top(root).unwrap_or_else(|| root.to_string());
+    let base = std::path::PathBuf::from(&top);
     let mut out: Vec<(CommitFile, bool)> = vec![];
-    let mut parts = raw.split('\0').filter(|s| !s.is_empty());
-    while let Some(p) = parts.next() {
-        if p.len() < 4 { continue }
-        let (xy, path) = (&p[..2], &p[3..]);
-        let (x, y) = (xy.chars().next().unwrap_or(' '), xy.chars().nth(1).unwrap_or(' '));
-        let orig = if x == 'R' || x == 'C' { parts.next().map(|o| base.join(o).to_string_lossy().to_string()).unwrap_or_default() } else { String::new() };
-        let code = if xy == "??" { "?" } else if x == 'A' || y == 'A' { "A" } else if x == 'D' || y == 'D' { "D" } else if x == 'R' { "R" } else { "M" };
+    for r in super::gitstat::expand(&top, raws, lim) {
+        let x = r.xy[0] as char;
+        let code = r.code();
         let staged = x != ' ' && x != '?';
-        out.push((CommitFile { path: base.join(path).to_string_lossy().to_string(), code: code.into(), ticked: code != "?", by: String::new(), orig: if x == 'R' { orig } else { String::new() } }, staged));
+        let orig = if x == 'R' { r.orig.as_deref().map(|o| base.join(o).to_string_lossy().to_string()).unwrap_or_default() } else { String::new() };
+        out.push((CommitFile { path: base.join(&r.path).to_string_lossy().to_string(), code: code.into(), ticked: code != "?", by: String::new(), orig }, staged));
     }
     if out.iter().any(|(_, s)| *s) { for (f, s) in out.iter_mut() { f.ticked = *s; } }
     Ok(out.into_iter().map(|x| x.0).collect())

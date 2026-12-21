@@ -177,6 +177,7 @@ impl Workspace {
         crate::ui::kit::set_zoom(saved.settings.ui_zoom);
         if saved.settings.term_font > 0 { crate::ui::termsurface::set_font_size(saved.settings.term_font); }
         crate::core::termtext::set_scrollback(saved.settings.term_scrollback as usize);
+        crate::core::gitstat::set_limit(saved.settings.git_status_limit as usize);
         // (0.15.0) the plan windows this computer's sessions last reported (kept across restarts), read once here
         let plan_book = crate::core::store::beside_state("plan-limits.json"); crate::core::usage::load(&plan_book);
         let sys_light = matches!(window.appearance(), gpui_kit::WindowAppearance::Light | gpui_kit::WindowAppearance::VibrantLight);
@@ -396,13 +397,56 @@ impl Workspace {
         self.net_sync(); // (0.9.6) the projects' networks, for the engines, databases, pages and terminals
         let Some(p) = self.project().cloned() else { return };
         self.fs_watch(&p.root);
+        self.tree_prune(&p.root);
         self.tree.load(&p.root);
         for (d, open) in &p.expanded { if *open { self.tree.load(d); } }
         // a project on another Mac: its git status comes when it answers
         if crate::core::remote::is_remote(&p.root) { crate::core::remote::git_async(&p.root); return }
-        let git: std::collections::HashMap<String, String> = crate::core::fsx::git_status(&p.root).into_iter().collect();
-        let branch = crate::core::fsx::git_branch(&p.root);
-        if let Some(pm) = self.project_mut() { pm.git = git; pm.branch = branch; }
+        // (0.15.0) read in the background (it ran here, on the window's thread, at each switch)
+        self.tree.git_due.insert(p.root.clone());
+        // (0.15.0) Search Everywhere's file list is read now, at low priority (it was read at the first search)
+        crate::core::findex::warm(&p.root);
+    }
+    /// (0.15.0) git's status of the projects asked for, read in the background (one read at a time per project; asked
+    /// again meanwhile, read once more after). Called by the frame: `refresh_git` has no context to start it.
+    pub fn git_start(&mut self, cx: &mut Context<Self>) {
+        for root in std::mem::take(&mut self.tree.git_due) {
+            if let Some(again) = self.tree.git_busy.get_mut(&root) { *again = true; continue }
+            self.tree.git_busy.insert(root.clone(), false);
+            self.tree.git_reads += 1;
+            let lim = crate::core::gitstat::limit();
+            cx.spawn(async move |w, cx| {
+                let r2 = root.clone();
+                let (list, branch) = cx.background_executor().spawn(async move { (crate::core::gitstat::status_list(&r2, lim), crate::core::fsx::git_branch(&r2)) }).await;
+                let map = crate::core::gitstat::map_of(list, lim);
+                let _ = w.update(cx, |w, cx| {
+                    if w.tree.git_busy.remove(&root) == Some(true) { w.tree.git_due.insert(root.clone()); }
+                    let map = std::sync::Arc::new(map);
+                    for p in w.saved.projects.iter_mut().filter(|p| p.root == root) { if p.git.sig != map.sig || p.git.total != map.total { p.git = map.clone(); } p.branch = branch.clone(); }
+                    cx.notify();
+                });
+            }).detach();
+        }
+    }
+    /// (0.15.0) A copy of the shown project for drawing, without its sessions, team and inbox (copied whole at every
+    /// frame before: every message of every session). For a part that needs the project while the window changes.
+    pub fn project_frame_copy(&mut self) -> Option<Project> {
+        let p = self.project_mut()?;
+        let held = (std::mem::take(&mut p.sessions), std::mem::take(&mut p.team), std::mem::take(&mut p.inbox));
+        let copy = p.clone();
+        (p.sessions, p.team, p.inbox) = held;
+        Some(copy)
+    }
+    /// (0.15.0) The same with its sessions (names, states, settings) but none of their messages: for the chat's tabs
+    /// and panes, which read a session's messages from the window itself.
+    pub fn project_chat_copy(&mut self) -> Option<Project> {
+        let p = self.project_mut()?;
+        let msgs: Vec<Vec<crate::core::claude::Msg>> = p.sessions.iter_mut().map(|s| std::mem::take(&mut s.convo.msgs)).collect();
+        let held = (std::mem::take(&mut p.team), std::mem::take(&mut p.inbox));
+        let copy = p.clone();
+        (p.team, p.inbox) = held;
+        for (s, m) in p.sessions.iter_mut().zip(msgs) { s.convo.msgs = m; }
+        Some(copy)
     }
     pub fn project_mut(&mut self) -> Option<&mut Project> { let id = self.saved.active_id.clone()?; self.saved.projects.iter_mut().find(|p| p.id == id) }
     pub fn flash(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -544,8 +588,7 @@ impl Workspace {
         self.gx_git_changed();
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         if crate::core::remote::is_remote(&root) { crate::core::remote::git_async(&root); return }
-        let git = crate::core::fsx::git_status(&root).into_iter().collect();
-        if let Some(p) = self.project_mut() { p.git = git; }
+        self.tree.git_due.insert(root);
     }
     /// ⌥-click on a tab's ×: close all the other tabs.
     pub fn close_other_tabs(&mut self, keep: &str, cx: &mut Context<Self>) {
@@ -797,7 +840,8 @@ impl Workspace {
         col.into_any_element()
     }
 
-    fn tree_panel(&self, t: &Theme, p: &Project, cx: &mut Context<Self>) -> AnyElement {
+    fn tree_panel(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(p) = self.project() else { return div().into_any_element() };
         let rows = self.files_rows();
         let header = div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(14.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD)
             .child(div().size(px(8.)).rounded(px(4.)).bg(hex(&p.color))).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(p.name.clone())).child(div().flex_1())
@@ -816,10 +860,14 @@ impl Workspace {
             .child(div().id("tree-reload").relative().child(probe("tree-reload")).flex_none().p(px(4.)).rounded(px(6.)).cursor_pointer().hover(|s| s.bg(t.hover)).child(icon("reload", 12., t.fa))
                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Reload All from Disk (⌥⌘Y) — Tern also sees changes by itself").build(window, cx))
                 .on_click(cx.listener(|w, _, _, cx| { w.fs_resync(cx); w.flash("Reloaded from disk", cx); })));
-        let active = p.active.clone(); let git = p.git.clone(); let touched = p.touched.clone(); let tt = *t;
+        let tt = *t;
+        // (0.15.0) the rows shown take what they need from the project when drawn (git's map and Claude's touched files
+        // were copied whole at every frame)
         let body = gpui_kit::uniform_list("tree", rows.len(), cx.processor(move |w: &mut Workspace, range: std::ops::Range<usize>, _window, cx| {
             let rows = w.files_rows();
-            range.filter_map(|i| rows.get(i).map(|r| w.files_row(&tt, r, active.as_deref() == Some(r.path.as_str()), &git, touched.contains(&r.path), cx))).collect::<Vec<_>>()
+            let Some((active, git)) = w.project().map(|p| (p.active.clone(), p.git.clone())) else { return vec![] };
+            let marks: Vec<bool> = range.clone().map(|i| rows.get(i).is_some_and(|r| w.project().is_some_and(|p| p.touched.contains(&r.path)))).collect();
+            range.zip(marks).filter_map(|(i, touched)| rows.get(i).map(|r| w.files_row(&tt, r, active.as_deref() == Some(r.path.as_str()), &git, touched, cx))).collect::<Vec<_>>()
         })).track_scroll(&self.tree.scroll).flex_1().py(px(8.));
         let root = p.root.clone(); let root2 = p.root.clone();
         let body = div().id("treebody").key_context("FileTree").relative().child(probe("treebody")).track_focus(&self.tree_focus).flex_1().min_h_0().flex().flex_col().child(body)
@@ -830,7 +878,7 @@ impl Workspace {
             .on_drop(cx.listener(move |w, p: &gpui_kit::ExternalPaths, _, cx| { cx.stop_propagation(); let v: Vec<String> = p.paths().iter().map(|x| x.to_string_lossy().to_string()).collect(); w.files_drop(v, &root, cx); }))
             .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "tree" { cx.stop_propagation(); w.files_drag_move(d.id.split('\n').map(str::to_string).collect(), &root2, cx); } }));
         // (0.8.5) the project's packages are missing or out of date: one tap installs them (ui/pkgui.rs)
-        island(t).w(px(self.saved.layout.tree)).flex_none().child(header).children(self.deps_bar(t, cx)).child(body).children(self.files_footer(t, cx)).into_any_element()
+        island(t).w(px(self.saved.layout.tree)).flex_none().child(header).children(self.deps_bar(t, cx)).child(body).children(self.git_note(t, cx)).children(self.files_footer(t, cx)).into_any_element()
     }
 
     pub(crate) fn editor_area(&self, t: &Theme, p: &Project, cx: &mut Context<Self>) -> AnyElement {
@@ -913,7 +961,11 @@ impl Workspace {
         // its database connections and consoles are kept with the folder (the store); its tabs close
         self.db.tabs.retain(|t| t.project != id);
         // Search Everywhere's lists of the folder are freed (a remote machine frees its own when no one searches)
-        if let Some(r) = self.saved.projects.iter().find(|p| p.id == id).map(|p| p.root.clone()) { if !crate::core::remote::is_remote(&r) && !self.saved.projects.iter().any(|p| p.id != id && p.root == r) { crate::core::findex::forget(&r); } }
+        if let Some(r) = self.saved.projects.iter().find(|p| p.id == id).map(|p| p.root.clone()) { if !self.saved.projects.iter().any(|p| p.id != id && p.root == r) {
+            if !crate::core::remote::is_remote(&r) { crate::core::findex::forget(&r); }
+            // (0.15.0) its language servers stop now (a closed project kept them until Tern quit)
+            self.lsp.stop_root(Some(&r));
+        } }
         self.saved.projects.retain(|p| p.id != id);
         // (0.13.0) the window's next project (a project window's own; the main window's), when it was the one shown
         if self.saved.active_id.as_deref() == Some(id) || self.saved.active_id.as_ref().is_some_and(|a| !self.saved.projects.iter().any(|p| &p.id == a)) { self.saved.active_id = self.win_projects().last().cloned(); }
@@ -1004,7 +1056,7 @@ pub fn add_project(s: &mut Saved, root: &str) {
     let name = folder_name(&root);
     crate::core::recent::note(&mut s.recent, &root, &name, &machine, crate::core::claude::now_ms());
     let color = store::COLORS[s.projects.len() % store::COLORS.len()].to_string();
-    s.projects.push(Project { own_copy: None, id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), editor_split: None, bookmarks: vec![], java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0, net: None, claude_key: None });
+    s.projects.push(Project { own_copy: None, id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), editor_split: None, bookmarks: vec![], java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0, net: None, claude_key: None, gitignore_asked: vec![] });
     s.active_id = Some(id);
 }
 
@@ -1048,6 +1100,8 @@ impl Workspace {
         // (0.9.1) the ▶ of tests and programs in the gutter (ui/runui.rs)
         self.run_frame(window, cx);
         if self.chat.health_recheck { self.chat.health_recheck = false; self.chat.health = None; self.check_claude_health(cx); }
+        // (0.15.0) git's status, asked for since the last frame, is read in the background
+        if !self.tree.git_due.is_empty() { self.git_start(cx); }
         if self.reload_pending { self.reload_pending = false; self.editors.reload_clean(window, cx);
             // files of another Mac: asked for again (shown when they come, unless edited here)
             for p in self.editors.docs.keys().filter(|p| crate::core::remote::is_remote(p)).cloned().collect::<Vec<_>>() { if !self.editors.is_dirty(&p, cx) { crate::core::remote::read_async(&p); } } }
@@ -1057,10 +1111,10 @@ impl Workspace {
         // (0.13.0) only in the window in use (a project window draws here too)
         if self.full_of(self.wins.in_use) == win { if let Some(f) = self.focus_later.take() { f.update(cx, |s, cx| s.focus(window, cx)); } }
         let t = self.theme();
-        let body: AnyElement = match self.project() {
+        // (0.15.0) the project is no longer copied at every frame (its sessions with all their messages came with it)
+        let body: AnyElement = match self.project().map(|p| p.tabs.is_empty()) {
             None => self.welcome(&t, window, cx),
-            Some(p) => {
-                let p = p.clone();
+            Some(tabs_empty) => {
                 let side = self.saved.layout.claude_dock == "side";
                 // the terminal fills the middle when asked to, or when nothing else would be there (no file open, Claude not
                 // in the middle); otherwise it sits at the bottom
@@ -1070,13 +1124,13 @@ impl Workspace {
                 // terminal takes the middle, as with no file open
                 let db_mode = matches!(self.center, Center::Database | Center::Docker | Center::Web | Center::Agents);
                 let db_empty = match self.center { Center::Database => self.db_mid_empty(), Center::Web => self.web_mid_empty(), _ => false };
-                let empty_mid = if db_mode { db_empty && !(self.show_claude && side) } else { p.tabs.is_empty() && !(self.show_claude && side) };
+                let empty_mid = if db_mode { db_empty && !(self.show_claude && side) } else { tabs_empty && !(self.show_claude && side) };
                 let term_full = show_term && (self.center == Center::Editor || db_empty) && (self.term_max || empty_mid);
                 self.term_auto_full = term_full && !self.term_max;
-                let max = !term_full && self.show_claude && side && ((self.center == Center::Editor && (p.tabs.is_empty() || self.saved.layout.claude_max)) || db_empty);
+                let max = !term_full && self.show_claude && side && ((self.center == Center::Editor && (tabs_empty || self.saved.layout.claude_max)) || db_empty);
                 let claude = if self.show_claude { Some(self.claude_panel(&t, window, cx)) } else { None };
                 let mut term = if show_term { Some(self.terminal_panel(&t, window, cx)) } else { None };
-                let center_el = if term_full { term.take().unwrap() } else if self.center == Center::Review { self.review_view(&t, window, cx) } else if self.center == Center::Database { self.db_view(&t, window, cx) } else if self.center == Center::Docker { self.docker_view(&t, window, cx) } else if self.center == Center::Agents { self.agents_view(&t, window, cx) } else if self.center == Center::Web { self.web_view(&t, window, cx) } else { self.editx_groups(&t, &p, window, cx) };
+                let center_el = if term_full { term.take().unwrap() } else if self.center == Center::Review { self.review_view(&t, window, cx) } else if self.center == Center::Database { self.db_view(&t, window, cx) } else if self.center == Center::Docker { self.docker_view(&t, window, cx) } else if self.center == Center::Agents { self.agents_view(&t, window, cx) } else if self.center == Center::Web { self.web_view(&t, window, cx) } else { match self.project_frame_copy() { Some(pf) => self.editx_groups(&t, &pf, window, cx), None => div().into_any_element() } };
                 let claude_w = self.saved.layout.claude; let claude_h = self.saved.layout.claude_h; let term_h = self.saved.layout.term;
                 let mut col = div().flex_1().flex().flex_col().min_w_0().min_h_0();
                 let (claude_side, claude_bottom) = match claude { Some(c) if side => (Some(c), None), Some(c) => (None, Some(c)), None => (None, None) };
@@ -1091,7 +1145,7 @@ impl Workspace {
                 div().flex_1().flex().px(px(8.)).min_h_0()
                     // (Hide All Panels: the editor only)
                     .when(self.editx.zen.is_none(), |d| d.child(self.rail(&t, cx)))
-                    .when(tree_on, |d| d.child(self.tree_panel(&t, &p, cx)).child(self.resizer(&t, "tree", true, cx)))
+                    .when(tree_on, |d| d.child(self.tree_panel(&t, cx)).child(self.resizer(&t, "tree", true, cx)))
                     .when_some(db_panel, |d, el| d.child(el).child(self.resizer(&t, "db", true, cx)))
                     .child(col)
                     .when_some(claude_side, |d, c| d.child(self.resizer(&t, "claude", true, cx)).child(div().w(px(claude_w)).flex_none().flex().child(c)))

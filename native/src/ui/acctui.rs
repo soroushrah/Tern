@@ -50,11 +50,12 @@ impl Workspace {
         let cwd = self.cwd_for(sid);
         if !crate::core::remote::is_remote(&cwd) { return }
         let (acct, book, s2) = (self.acct_id(p), self.chat.plan_book.clone(), sid.to_string());
-        cx.spawn(async move |w, cx| {
-            let r = cx.background_executor().spawn(async move { crate::core::remote::call(&cwd, "plan_limits", serde_json::json!({ "sid": s2 })) }).await;
-            let Some(seen) = r.ok().and_then(|v| serde_json::from_value::<crate::core::usage::Seen>(v).ok()) else { return };
-            if crate::core::usage::note(&book, &acct, seen) { let _ = w.update(cx, |_, cx| cx.notify()); }
-        }).detach();
+        // a thread of its own (the call waits on the machine): the book is read at the next frame, nothing to wake
+        let _ = cx;
+        std::thread::spawn(move || {
+            let seen = crate::core::remote::call(&cwd, "plan_limits", serde_json::json!({ "sid": s2 })).ok().and_then(|v| serde_json::from_value::<crate::core::usage::Seen>(v).ok());
+            if let Some(seen) = seen { crate::core::usage::note(&book, &acct, seen); }
+        });
     }
     /// A key or token in words: "Work (API key)", "Personal (token: no claude.ai connectors)".
     pub fn acct_words(&self, name: &str) -> String {

@@ -1,5 +1,5 @@
 //! Files and git, ported from src-tauri/src/lib.rs (list_dir_impl, read_file_impl, write_file, parse_porcelain, git).
-use std::{fs, path::{Path, PathBuf}, process::Command};
+use std::{fs, path::Path, process::Command};
 
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -56,10 +56,8 @@ pub fn git(root: &str, args: &[&str]) -> Result<String, String> {
 }
 pub fn git_status(root: &str) -> Vec<(String, String)> {
     if super::remote::is_remote(root) { return vec![] }
-    match git(root, &["status", "--porcelain=v1", "-z", "-uall"]) {
-        Ok(raw) => { let top = git(root, &["rev-parse", "--show-toplevel"]).unwrap_or_default(); let base = if top.trim().is_empty() { PathBuf::from(root) } else { PathBuf::from(top.trim()) }; parse_porcelain(&base, &raw) }
-        Err(_) => vec![],
-    }
+    // (0.15.0) a folder of new files is one entry, at most Settings' "Git status limit" (core/gitstat.rs)
+    super::gitstat::status_list(root, super::gitstat::limit())
 }
 pub fn git_branch(root: &str) -> Option<String> { if super::remote::is_remote(root) { return None } git(root, &["rev-parse", "--abbrev-ref", "HEAD"]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) }
 pub fn git_show_head(root: &str, path: &str) -> String {

@@ -13,14 +13,28 @@ pub fn patch_for(root: &str, req: Option<&ReviewReq>) -> String {
     match req {
         Some(r) => match &r.b { Some(b) => git_out(&r.cwd, &["diff", "--no-color", &r.a, b]), None => {
             let mut p = git_out(&r.cwd, &["diff", "--no-color", &r.a]);
-            for f in git_out(&r.cwd, &["ls-files", "--others", "--exclude-standard"]).lines() { p.push_str(&git_out(&r.cwd, &["diff", "--no-color", "--no-index", "/dev/null", f])); }
+            new_files(&r.cwd, &mut p);
             p
         } },
         None => {
             let mut p = git_out(root, &["diff", "--no-color", "HEAD"]);
-            for f in git_out(root, &["ls-files", "--others", "--exclude-standard"]).lines() { p.push_str(&git_out(root, &["diff", "--no-color", "--no-index", "/dev/null", f])); }
+            new_files(root, &mut p);
             p
         }
+    }
+}
+/// (0.15.0) The new files (not added yet) as new in the diff, made here: a program per file took seconds with many, and
+/// `ls-files --others` listed a .venv no .gitignore names (25,000 files). Now as Commit lists them: a dependency folder
+/// or a folder past Settings' "Git status limit" is left out (core/gitstat.rs). Paths from `dir`, as git diff gives them.
+fn new_files(dir: &str, p: &mut String) {
+    let lim = super::gitstat::limit();
+    let Ok((raws, _)) = super::gitstat::porcelain(dir, true, lim) else { return };
+    let Some(top) = super::gitstat::top(dir) else { return };
+    let prefix = git_out(dir, &["rev-parse", "--show-prefix"]).trim().to_string();
+    for r in super::gitstat::expand(&top, raws.into_iter().filter(|r| r.xy == *b"??").collect(), lim) {
+        if r.is_dir() { continue }
+        let rel = r.path.strip_prefix(&prefix).unwrap_or(&r.path);
+        p.push_str(&super::gitstat::new_file_patch(&std::path::Path::new(&top).join(&r.path), rel));
     }
 }
 

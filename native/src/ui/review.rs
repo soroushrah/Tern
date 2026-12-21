@@ -60,19 +60,30 @@ impl Workspace {
         let _ = window;
         let Some(root) = self.project().map(|p| p.root.clone()) else { return div().into_any_element() };
         let req = self.review.clone();
-        let git_sig = self.project().map(|p| { let mut v: Vec<_> = p.git.iter().map(|(a, b)| format!("{a}{b}")).collect(); v.sort(); v.join("|") }).unwrap_or_default();
+        // (0.15.0) the changes' fingerprint, made once when git's status is read (every frame sorted and joined them all)
+        let git_sig = self.project().map(|p| format!("{:x}.{}", p.git.sig, p.git.total)).unwrap_or_default();
         let key = format!("{}|{}|{}|{}", root, req.as_ref().map(|r| format!("{}{}{:?}", r.cwd, r.a, r.b)).unwrap_or_default(), git_sig, self.review_nonce);
-        // a project on another Mac: its diff is made there and comes back (drawn when it is here)
-        let remote_patch = if crate::core::remote::is_remote(&root) {
+        // a project on another Mac: its diff is made there and comes back (drawn when it is here); (0.15.0) a project here
+        // too is read in the background (git ran on the window's thread while drawing)
+        let made = if self.review_ui.as_ref().is_some_and(|u| u.key == key) { None } else {
             match self.remote.patches.get(&key).cloned() {
                 Some(Some(p)) => Some(p),
                 Some(None) => return div().size_full().flex().items_center().justify_center().text_color(t.mu).child("Reading the changes…").into_any_element(),
-                None => { self.remote.patches.insert(key.clone(), None); crate::core::remote::patch_async(&root, req.as_ref().map(|r| r.a.clone()), req.as_ref().and_then(|r| r.b.clone()), key.clone());
+                None => {
+                    self.remote.patches.insert(key.clone(), None);
+                    if crate::core::remote::is_remote(&root) { crate::core::remote::patch_async(&root, req.as_ref().map(|r| r.a.clone()), req.as_ref().and_then(|r| r.b.clone()), key.clone()); }
+                    else {
+                        let (root2, req2, key2) = (root.clone(), req.clone(), key.clone());
+                        cx.spawn(async move |w, cx| {
+                            let p = cx.background_executor().spawn(async move { patch_for(&root2, req2.as_ref()) }).await;
+                            let _ = w.update(cx, |w, cx| { if w.remote.patches.values().filter(|v| v.is_some()).count() >= 8 { w.remote.patches.retain(|_, v| v.is_none()); } w.remote.patches.insert(key2, Some(p)); cx.notify(); });
+                        }).detach();
+                    }
                     return div().size_full().flex().items_center().justify_center().text_color(t.mu).child("Reading the changes…").into_any_element() }
             }
-        } else { None };
+        };
         if self.review_ui.as_ref().is_none_or(|u| u.key != key) {
-            let patch = remote_patch.unwrap_or_else(|| patch_for(&root, req.as_ref()));
+            let patch = made.unwrap_or_default();
             let files = DiffFile::parse(&patch).unwrap_or_default();
             let patch = patch.clone();
             let list: Vec<(String, usize, usize)> = files.iter().map(|f| (f.path().to_string(), f.additions(), f.deletions())).collect();

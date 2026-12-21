@@ -1001,3 +1001,32 @@ When a new bug is reported and fixed, add it here in the same change.
     LOAD and IMPORT change the schema; `EXPLAIN (FORMAT JSON, ANALYZE) DELETE …` (any database) runs the statement and is
     a change, not a read; a row cap survives a trailing `-- comment`. Tests: `duckdb_statements_are_judged_in_its_own_words`,
     `duckdb_run_read_files_page_count` (with the real library when `TERN_DUCKDB_LIB` is set).
+238. **A huge folder git does not track never slows Tern** (0.15.0, the owner's ~/ai-lab: a `.venv` of 25,665 files, no
+    .gitignore). Tern asked `git status -uall` (25,668 entries instead of 3), on the window's thread at every switch and
+    save, and the tree copied the map and went through all of it at every frame. Now git is asked with `-unormal` (a
+    folder of new files is one entry; the tree shows its files as new by itself), in the background, at most Settings →
+    Editor "Git status limit" (10,000) kept, the map shared and never copied while drawing; Commit, Review and a task's
+    changed files expand new folders bounded (dependency folders, by name, stay one row). Never relies on .gitignore.
+    Tests: `a_huge_untracked_folder_opens_and_switches_as_fast_as_a_normal_project`,
+    `untracked_folders_are_one_entry_and_their_files_still_show_as_new`, `expanding_new_folders_is_bounded_and_skips_dependencies`,
+    `the_status_limit_keeps_that_many_and_says_there_were_more`.
+239. **A storm of file changes reads git a bounded number of times** (0.15.0): writing 10,000 files into a `.venv` or a
+    folder git already shows as new reads git's status no more; elsewhere at most once a second, and for the project
+    that changed (a change in another window's project read the shown one's). Test:
+    `writing_ten_thousand_files_reads_git_a_bounded_number_of_times`.
+240. **Review never runs a program per new file** (0.15.0): `git diff --no-index` ran once per untracked file (25,000
+    with a .venv), on the window's thread. The new files' diffs are made in Tern, bounded like Commit. Test:
+    `a_new_files_patch_is_what_git_writes`.
+241. **Search finds every file at once, with nothing heavy kept** (0.15.0): the file list is read in the background at low
+    priority when a project is shown (not at the first search; hidden projects are not read); while it is first read a
+    search reads the folder directly ("Indexing…" still finds a file in folders never opened); past 200,000 files /
+    16 MB of names (was 1,000,000 / 96 MB, about half of Tern's 200 MB) the list is not kept whole and each search reads
+    the folder (complete). Dependency folders stay out by name, without .gitignore (#91, #123 still hold). Tests:
+    `search_finds_files_while_the_list_is_read_and_past_its_limit`, `the_file_lists_entries_are_small_and_its_limits_keep_it_bounded`.
+242. **Drawing never copies a growing list** (0.15.0): the window copied the whole shown project (every session's
+    messages, team, inbox) at every frame, the tree copied git's map and Claude's touched files, Review sorted and joined
+    every change. Now the rows take what they draw; Claude's touched files keep the last 1,000.
+243. **A closed or hidden project costs nothing** (0.15.0): a closed project's language helpers kept running until Tern
+    quit; every folder ever opened in any project's tree stayed in memory; the chat's commands and skills folders were
+    read while drawing. Now a closed project's helpers stop at once, the tree keeps only the shown projects' folders (read
+    again when shown), and the / commands are read in the background.

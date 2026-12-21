@@ -490,7 +490,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             crate::core::localhistory::snapshot_later(&path, Some(text), "Saved", "");
             Ok(())
         }).await?; json!(true) }
-        Op::GitStatus { root } => json!(blocking(move || Ok(fsx::git_status(&root))).await?),
+        Op::GitStatus { root, limit } => json!(blocking(move || Ok(crate::core::gitstat::status_list(&root, limit.unwrap_or_else(crate::core::gitstat::limit)))).await?),
         Op::GitBranch { root } => json!(blocking(move || Ok(fsx::git_branch(&root))).await?),
         Op::GitShowHead { root, path } => json!(blocking(move || Ok(fsx::git_show_head(&root, &path))).await?),
         Op::Patch { root, a, b } => json!(blocking(move || Ok(match a { Some(a) => crate::core::review::patch_for(&root, Some(&crate::core::review::ReviewReq { title: String::new(), cwd: root.clone(), a, b, files: vec![], wt_sid: None })), None => crate::core::review::patch_for(&root, None) })).await?),

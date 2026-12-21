@@ -190,7 +190,8 @@ impl Workspace {
                     Some(v) if v.is_empty() => list = list.child(div().py(px(6.)).text_color(t.mu).child("Nothing changed")),
                     Some(v) => for (i, f) in v.iter().enumerate() {
                         let rel = f.path.strip_prefix(&format!("{}/", root.trim_end_matches('/'))).unwrap_or(&f.path).to_string();
-                        let word = match f.code.as_str() { "?" => "new", "A" => "added", "D" => "deleted", "R" => "renamed", _ => "" };
+                        // (0.15.0) a folder of new files Tern lists as one row (a dependency folder, or past the limit): ticked, it all goes
+                        let word = match f.code.as_str() { "?" if f.path.ends_with('/') => "new folder", "?" => "new", "A" => "added", "D" => "deleted", "R" => "renamed", _ => "" };
                         list = list.child(div().id(SharedString::from(format!("cm-f-{i}"))).relative().child(probe(format!("cm-f-{i}"))).cursor_pointer().h(px(28.)).flex().items_center().gap(px(8.)).px(px(4.)).rounded(px(6.)).hover(|s| s.bg(t.hover))
                             .child(tick(f.ticked)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).child(rel))
                             .when(!word.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(t.fa).child(word)))
@@ -317,6 +318,8 @@ impl Workspace {
                 .when(sec == "general", |d| d.child(row("Copy on select", "Claude chat & terminal, like the Claude Code CLI", seg!("cos", onoff, st.copy_on_select, |w: &mut Workspace, v: bool| w.saved.settings.copy_on_select = v).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Editor font size", "", seg!("fs", [(12.0f32, "12"), (13., "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.font_size, |w: &mut Workspace, v: f32| w.saved.settings.font_size = v).into_any_element())))
                 .when(sec == "editor", |d| d.child(row("Skip files listed in .gitignore", "In search, Go to File and the chat's @ list", seg!("sgi", onoff, st.search_skip_gitignored, |w: &mut Workspace, v: bool| { w.saved.settings.search_skip_gitignored = v; w.search_settings_changed(); }).into_any_element())))
+                // (0.15.0) VS Code's git.statusLimit: past it, git's changes show as folders and the tree says so once
+                .when(sec == "editor", |d| d.child(row("Git status limit", "Changes listed; past it, folders", seg!("gitlim", [(1000u32, "1,000"), (10000, "10,000"), (50000, "50,000"), (200000, "200,000")], if st.git_status_limit == 0 { crate::core::gitstat::DEFAULT_LIMIT as u32 } else { st.git_status_limit }, |w: &mut Workspace, v: u32| { w.saved.settings.git_status_limit = v; crate::core::gitstat::set_limit(v as usize); w.refresh_git(); }).into_any_element())))
                 .when(sec == "editor", |d| d.child(row("Always select opened file", "The file tree follows the open file", seg!("treefollow", onoff, st.tree_follow, |w: &mut Workspace, v: bool| { w.saved.settings.tree_follow = v; w.tree.revealed = None; }).into_any_element())))
                 .when(sec == "editor", |d| d.child(row("Reformat on save", "On ⌘S, with the project's formatter (Prettier, Pint, ruff, rustfmt…)", seg!("fos", onoff, st.format_on_save, |w: &mut Workspace, v: bool| w.saved.settings.format_on_save = v).into_any_element())))
                 .when(sec == "editor", |d| d.child(row("Organize imports on save", "On ⌘S", seg!("ois", onoff, st.organize_imports_on_save, |w: &mut Workspace, v: bool| w.saved.settings.organize_imports_on_save = v).into_any_element())))
@@ -428,7 +431,7 @@ impl Workspace {
         cx.notify();
     }
     fn run_picker_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(p) = self.project().cloned() else { return div().into_any_element() };
+        let Some(p) = self.project_frame_copy() else { return div().into_any_element() };
         let o = self.overlay.as_ref().unwrap(); let (sel, inp) = (o.sel, o.input.clone().unwrap());
         let q = inp.read(cx).value().to_string();
         let data = self.run_info.get(&p.root).cloned();

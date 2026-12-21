@@ -2798,7 +2798,7 @@ fn project_and_terminal_tabs_reorder_by_dragging(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn changed_files_are_a_badge_on_review_not_a_card(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
-    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(p) = w.project_mut() { p.git = [("/x/a.py".to_string(), "M".to_string()), ("/x/b.py".to_string(), "?".to_string())].into_iter().collect(); } cx.notify(); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(p) = w.project_mut() { p.git = std::sync::Arc::new(crate::core::gitstat::GitMap::new([("/x/a.py".to_string(), "M".to_string()), ("/x/b.py".to_string(), "?".to_string())], 2, 100)); } cx.notify(); }));
     clear_probes(); frame(cx, h);
     assert!(drawn("rail-review-n"), "a count on the Review icon");
     assert!(!drawn("chg-review"), "no card over the chat");
@@ -10827,4 +10827,87 @@ fn a_machine_stays_connected_with_no_project_and_the_globe_lists_it(cx: &mut Tes
     assert!(online(cx));
     crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
     let _ = std::fs::remove_dir_all(&home.dir);
+}
+
+/// (0.15.0) A project folder with a git repository, no .gitignore, its tracked files committed, and `n` new files under
+/// `folder` (500 per subfolder): the owner's ~/ai-lab (a .venv of 25,665 files no .gitignore names).
+fn untidy_repo(tag: &str, folders: &[(&str, usize)]) -> String {
+    let root = std::env::temp_dir().join(format!("tern-uitest-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root); std::fs::create_dir_all(root.join("app")).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+    std::fs::write(root.join("app/main.py"), "print(1)\n").unwrap();
+    let git = |a: &[&str]| { let o = std::process::Command::new("git").args(["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false"]).args(a).current_dir(&root).output().unwrap(); assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr)); };
+    git(&["init", "-q"]); git(&["add", "."]); git(&["commit", "-qm", "init"]);
+    std::fs::write(root.join("app/main.py"), "print(2)\n").unwrap();
+    for (f, n) in folders { for i in 0..*n { let sub = root.join(f).join(format!("d{}", i / 500)); if i % 500 == 0 { std::fs::create_dir_all(&sub).unwrap(); } std::fs::write(sub.join(format!("m{i}.py")), "x = 1\n").unwrap(); } }
+    assert!(!root.join(".gitignore").exists());
+    root.to_string_lossy().to_string()
+}
+
+/// (0.15.0) A repository with no .gitignore and 30,000 new files (25,000 in .venv, 5,000 in a folder of unknown name)
+/// opens and switches as fast as a normal project: git gives each folder as one entry, read off the window's thread,
+/// the tree shows them as new, and nothing depends on .gitignore. Measured, with a generous bound.
+#[gpui_kit::test]
+fn a_huge_untracked_folder_opens_and_switches_as_fast_as_a_normal_project(cx: &mut TestAppContext) {
+    let big = untidy_repo("ailab", &[(".venv/lib/site-packages", 25_000), ("experiments_out", 5_000)]);
+    let small = untidy_repo("tidy", &[]);
+    let mut st = state(json!([]), json!({}));
+    let p0 = st["projects"][0].clone();
+    let mut p1 = p0.clone(); p1["id"] = json!("big"); p1["name"] = json!("ai-lab"); p1["root"] = json!(big); p1["sessions"] = json!([]); p1["panes"] = json!([]);
+    let mut p2 = p0.clone(); p2["id"] = json!("small"); p2["name"] = json!("tidy"); p2["root"] = json!(small); p2["sessions"] = json!([]); p2["panes"] = json!([]);
+    st["projects"] = json!([p1, p2]); st["activeId"] = json!("big");
+    let t0 = std::time::Instant::now();
+    let (h, ws) = open(cx, st);
+    let git_of = |cx: &mut TestAppContext, id: &str| cx.read(|cx| ws.read(cx).saved.projects.iter().find(|p| p.id == id).map(|p| p.git.clone()).unwrap());
+    wait_for(cx, h, "git's status of ai-lab", |cx| !git_of(cx, "big").is_empty());
+    let opened = t0.elapsed();
+    let g = git_of(cx, "big");
+    assert_eq!(g.len(), 3, "one entry per new folder and the changed file: {:?}", g.iter().collect::<Vec<_>>());
+    assert_eq!(g.code(&format!("{big}/.venv/lib/site-packages/d3/m1600.py")), Some("?"), "a file in the folder still shows as new");
+    assert_eq!(g.code(&format!("{big}/app/main.py")), Some("M"));
+    clear_probes(); frame(cx, h);
+    assert!(drawn("gi-add"), "Add .venv to .gitignore? is offered (once, never needed)");
+    let switch = |cx: &mut TestAppContext, id: &str| { let t = std::time::Instant::now(); cx.update(|cx| ws.update(cx, |w, cx| { w.saved.active_id = Some(id.into()); w.refresh_project(); cx.notify(); })); frame(cx, h); frame(cx, h); t.elapsed() };
+    let (mut to_big, mut to_small) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    for _ in 0..5 { to_small = to_small.max(switch(cx, "small")); to_big = to_big.max(switch(cx, "big")); }
+    eprintln!("opened in {opened:?}; switching: to ai-lab at most {to_big:?}, to the tidy project at most {to_small:?}");
+    assert!(opened < std::time::Duration::from_secs(10), "opened in {opened:?}");
+    assert!(to_big < std::time::Duration::from_millis(1500) && to_big < to_small * 4 + std::time::Duration::from_millis(400), "switching to ai-lab {to_big:?}, to the tidy project {to_small:?}");
+    // Not now: never asked again for that folder
+    click(cx, h, "gi-no"); clear_probes(); frame(cx, h);
+    assert!(!drawn("gi-add"));
+    assert!(cx.read(|cx| ws.read(cx).project().is_some_and(|p| p.gitignore_asked == vec![".venv".to_string()])));
+    assert!(!std::path::Path::new(&big).join(".gitignore").exists(), "Not now changes nothing");
+    let _ = std::fs::remove_dir_all(&big); let _ = std::fs::remove_dir_all(&small);
+}
+
+/// (0.15.0) Writing 10,000 files reads git's status a bounded number of times: in a .venv (a dependency folder, by name)
+/// or in a folder git already gives as new, none; anywhere else, once a second at most.
+#[gpui_kit::test]
+fn writing_ten_thousand_files_reads_git_a_bounded_number_of_times(cx: &mut TestAppContext) {
+    let root = untidy_repo("storm", &[(".venv", 10), ("out", 10)]);
+    let mut st = state(json!([]), json!({})); st["projects"][0]["root"] = json!(root);
+    let (h, ws) = open(cx, st);
+    wait_for(cx, h, "git's status", |cx| cx.read(|cx| ws.read(cx).project().is_some_and(|p| p.git.len() == 3)));
+    let reads = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).tree.git_reads);
+    let storm = |cx: &mut TestAppContext, folder: &str| {
+        for b in 0..40 {
+            let paths: Vec<String> = (0..250).map(|i| { let n = b * 250 + i; let p = format!("{root}/{folder}/s{}/f{n}.py", n / 500); let _ = std::fs::create_dir_all(std::path::Path::new(&p).parent().unwrap()); std::fs::write(&p, "x").unwrap(); p }).collect();
+            cx.update(|cx| ws.update(cx, |w, cx| w.fs_apply(&root, &paths, false, false, cx)));
+            cx.executor().advance_clock(std::time::Duration::from_millis(100)); cx.run_until_parked(); frame(cx, h);
+        }
+        for _ in 0..3 { cx.executor().advance_clock(std::time::Duration::from_millis(600)); cx.run_until_parked(); frame(cx, h); }
+    };
+    // (the reads asked for while the window opened are done first)
+    for _ in 0..3 { cx.executor().advance_clock(std::time::Duration::from_millis(1100)); cx.run_until_parked(); frame(cx, h); }
+    wait_for(cx, h, "no read waiting", |cx| cx.read(|cx| { let t = &ws.read(cx).tree; t.git_busy.is_empty() && t.git_due.is_empty() && t.git_later.is_empty() }));
+    let n0 = reads(cx);
+    storm(cx, ".venv/lib"); storm(cx, "out/more");
+    assert_eq!(reads(cx), n0, "10,000 files in .venv and 10,000 in a folder already new: no read of git's status");
+    storm(cx, "src/gen");
+    let n = reads(cx) - n0;
+    // 40 batches over ~4 s of the test clock: once a second at most, and the last one
+    assert!((1..=7).contains(&n), "10,000 new files in a tracked place: {n} reads");
+    wait_for(cx, h, "the new folder shows", |cx| cx.read(|cx| ws.read(cx).project().is_some_and(|p| p.git.code(&format!("{root}/src/gen/s3/f1600.py")) == Some("?"))));
+    let _ = std::fs::remove_dir_all(&root);
 }

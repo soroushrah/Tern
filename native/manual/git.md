@@ -5,11 +5,25 @@ Tern shows the project's git state everywhere (branch, changed-file count, color
 ## Where git state shows
 
 - Branch: the file tree header and the status bar (branch icon + name).
-- Status bar: "clean" or "N changed" (every untracked file counts).
+- Status bar: "clean" or "N changed". (0.15.0) A folder whose files are all new (untracked) counts once: git is asked
+  as VS Code and JetBrains do (`git status -unormal`), never file by file, so a `.venv` or data folder of 25,000 files
+  that no .gitignore lists is one change, and Tern is as fast with it as without it. Nothing depends on .gitignore.
 - Rail Review button badge: the number of changed files ("99+" above 99).
 - File tree: M amber, A green, U green (untracked), D red, R blue; collapsed folders with changes get an amber dot (topic files).
+  Every file inside a new (untracked) folder shows U when the folder is opened, without asking git again.
+- (0.15.0) Settings → Editor → "Git status limit": 1,000 / 10,000 / 50,000 / 200,000 (default 10,000, VS Code's
+  git.statusLimit). Past it Tern keeps that many changes and the tree says once, at its bottom, "10,000 of 25,668
+  changes shown" (✕ hides it for the project; its tooltip names the setting). It only limits what Tern keeps in memory.
+- (0.15.0) "Add .venv to .gitignore?" (Add / Not now) at the bottom of the tree, once per folder, when git sees a
+  dependency folder (`.venv`, `venv`, `node_modules`, `vendor`, `Pods`, build and cache folders) as new. Add writes
+  `/.venv/` at the end of the project's .gitignore (made when there is none); Not now is kept with the project. It is
+  never needed: Tern is light either way. Projects on this device only.
 - tern_view tells Claude the branch and the number of changed files.
-- Git status refreshes after saving, switching project, rename / move / trash in the tree, commit, and Review actions. Changes made outside Tern (a commit in a terminal) show after the next of those.
+- Git status refreshes after saving, switching project, rename / move / trash in the tree, commit, and Review actions,
+  and by itself when files change (at most once a second). (0.15.0) It is read in the background, never on the
+  window's thread; changes inside a dependency or build folder (by name) or inside a folder that is already new do not
+  read it again (writing 10,000 files there costs nothing). For a project on another machine that machine reads it
+  and sends at most the limit asked (this device's setting).
 - A folder that is not a git repository shows no branch and no changes.
 
 - (0.12.0) Review can be in a window of its own: drag its rail button out of the rail, or right-click it → "Move to New Window" (topic app: Tabs and panels in windows of their own).
@@ -45,7 +59,10 @@ As in JetBrains, Tern keeps versions of every file of a project, git or not, on 
 ## Review (changed files)
 
 - Open: rail Review button, "Review Changes" (default ⌘⌥D; the user can change it in Settings → Shortcuts), tern_open `{"view": "review"}` or tern_action Tern.ReviewChanges. Pressing it again (or "← Back to editor") returns to the Editor.
-- Default content: the working tree against HEAD, with untracked files shown as new files. Other contents opened from the Claude chat: one turn's changes (its checkpoint diff) or a worktree session's branch (topic claude); their title shows in the header.
+- Default content: the working tree against HEAD, with untracked files shown as new files. (0.15.0) New files inside a
+  dependency folder (`.venv`, `node_modules`…, by name) or a folder with more new files than the Git status limit are
+  left out; new files over 2 MB or binary show as "Binary files … differ". Tern makes the new files' diffs itself
+  (seconds faster with many) and in the background ("Reading the changes…"). Other contents opened from the Claude chat: one turn's changes (its checkpoint diff) or a worktree session's branch (topic claude); their title shows in the header.
 - Left: the changed files with +N / −N; click one to focus it (the others fold).
 - "Side by side" / "Unified" switches the diff layout (unified by default).
 - Empty: "No changes" / "The working tree matches HEAD."
@@ -69,6 +86,9 @@ As in JetBrains, Tern keeps versions of every file of a project, git or not, on 
   (a stray file or a secret is never committed by accident); when something is staged ("Stage file", "Stage this
   change"), the staged files are what is ticked. Tap a row to tick or untick it. On a Tern Server shared by a team, a
   file another person's session changed in its last turn starts unticked with their name beside it (amber).
+- (0.15.0) New files are listed one by one, except a dependency folder (`.venv`, `node_modules`, `vendor`…) or a folder
+  with more new files than the Git status limit: one row ending in `/`, marked "new folder"; ticking it commits the
+  whole folder.
 - A "Commit message" box, **Amend** (changes the last commit: its message, and the ticked files added to it),
   "Cancel" and "Commit N files" ("Amend" when nothing is ticked and Amend is on). Enter commits. It adds the ticked
   files (new ones too) and commits only them (`git commit --only -- <files>`); unticked changes stay as they are. An

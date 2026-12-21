@@ -674,7 +674,8 @@ impl Workspace {
     }
     /// The consoles kept from the last time, opened again the first time this project shows Databases.
     pub(crate) fn db_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(p) = self.project().cloned() else { return };
+        // (0.15.0) its id and folder only (the whole project was copied at every frame)
+        let Some(p) = self.project().map(|p| crate::core::store::ProjectRef { root: p.root.clone(), active: None, id: p.id.clone() }) else { return };
         if self.db.restored.contains(&p.id) { return }
         // a remote project's consoles are on the other Mac: once its store has come
         let consoles = match db_where(&p.root) {
@@ -693,7 +694,7 @@ impl Workspace {
     }
     /// Keep each shown project's consoles in its store (called by the save loop); only what changed is written.
     pub fn db_sync_saved(&mut self, cx: &gpui_kit::App) -> bool {
-        let projects: Vec<Project> = self.saved.projects.iter().filter(|p| self.db.restored.contains(&p.id)).cloned().collect();
+        let projects: Vec<crate::core::store::ProjectRef> = self.saved.projects.iter().filter(|p| self.db.restored.contains(&p.id)).map(|p| crate::core::store::ProjectRef { root: p.root.clone(), active: None, id: p.id.clone() }).collect();
         for p in projects {
             let now: Vec<SavedConsole> = self.db.tabs.iter().filter(|t| t.project == p.id).filter_map(|t| match &t.kind { TabKind::Console { db } => Some(SavedConsole { id: t.id.clone(), conn: t.conn.clone(), db: db.clone(), title: t.title.clone(), sql: t.editor.as_ref().map(|e| e.read(cx).value().to_string()).unwrap_or_default(), auto: t.auto }), _ => None }).collect();
             let (kept, remote, folder) = match db_where(&p.root) {
