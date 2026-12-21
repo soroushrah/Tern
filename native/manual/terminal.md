@@ -4,6 +4,10 @@ The terminal panel (bottom of the middle column) holds the project's terminal ta
 
 
 - (0.11.1) **Font size:** Settings → General → "Terminal font size" (11–18, default 13), for every terminal tab.
+- (0.15.0) **Scrollback:** Settings → General → "Terminal scrollback" (1,000 lines by default, as VS Code; up to 50,000), for
+  terminals opened after the change. A program that prints as fast as it can (a big `pip install`, `yes`) never freezes Tern:
+  its output is read and parsed on the terminal's own thread, the window redraws once a frame at most, and when the screen
+  is far behind (4 MB) the program waits a moment, as in any terminal. Local, remote and Run task tabs alike.
 - (0.11.1) **Tabs come back after a restart** (as VS Code's terminals do): the shell tabs of projects on this device open
   again in their folder, with their name; a new shell starts there. What their screen showed is not kept (a token or a
   password on screen would land in Tern's files). Commands and Run tasks are not run again. Projects on another machine keep their terminals running

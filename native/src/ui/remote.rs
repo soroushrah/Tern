@@ -928,7 +928,7 @@ impl Workspace {
             RemoteUi::Db { tag, r } => self.on_db(tag, r, window, cx),
             RemoteUi::Lsp { root, status } => { self.remote.lsp.insert(root, Some(status)); }
             RemoteUi::Slash { root, list } => { self.slash_cache.insert(root, list); }
-            RemoteUi::Pty { tid, data, code } => match data { Some(d) => self.on_term(crate::ui::terminal::TermEv::Data(tid, d), cx), None => self.on_term(crate::ui::terminal::TermEv::Exit(tid, code.filter(|c| *c >= 0).map(|c| c as u32)), cx) },
+            RemoteUi::Pty { tid, data, code } => self.term_remote(&tid, data, code.filter(|c| *c >= 0).map(|c| c as u32)),
             RemoteUi::Changed => cx.notify(),
             RemoteUi::RunInfo { root, info, tasks } => { self.remote.tasks.insert(root.clone(), tasks); self.run_info.insert(root, *info); }
             RemoteUi::Browse { id, path, entries } => { if let Some(d) = self.remote.dlg.as_mut() { if d.target.as_deref() == Some(&id) && d.browse.as_ref().is_some_and(|b| b.0 == path) { d.browse = Some((path, Some(entries))); } } }
@@ -1657,7 +1657,7 @@ impl Workspace {
         // Open on a run of this Mac's engine: its session is here now
         if engine { if let Some(sid) = self.agents.open_after_sync.take() { if self.saved.projects.iter().any(|p| p.sessions.iter().any(|s| s.id == sid)) { self.agents_pick_session(&sid, cx); changed = true; } } }
         for (sid, cwd) in join {
-            if remote::session_join(&sid, &cwd, self.tx.clone()).is_ok() { self.chat.live.insert(sid); changed = true; }
+            if remote::session_join(&sid, &cwd, self.tx.clone()).is_ok() { self.fetch_plan_limits(&sid, cx); self.chat.live.insert(sid); changed = true; }
         }
         if changed { self.chat.dirty = true; cx.notify(); }
     }

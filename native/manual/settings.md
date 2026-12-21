@@ -21,6 +21,7 @@ Settings is a popup with its sections on the left, in groups (0.10.0): General, 
 - "Copy on select": On / Off (default On). "Claude chat & terminal, like the Claude Code CLI": selecting text with the mouse in the chat or a terminal copies it immediately.
 - "Editor font size": 12 / 13 / 14 / 15 / 16 / 18 (default 14). The code editor's font size.
 - (0.11.1) "Terminal font size": 11 / 12 / 13 / 14 / 15 / 16 / 18 (default 13).
+- (0.15.0) "Terminal scrollback": 1,000 / 5,000 / 10,000 / 50,000 lines ("lines kept, for new terminals"; default 1,000, as VS Code). Each kept line costs memory (about 40 bytes per column), so the default keeps a terminal near 6 MB.
 - "Interface size": Small / Comfortable / Large / Extra large (default Comfortable). "scales the whole IDE" (all text and controls).
 - "Chat text size": 13 / 14 / 15 / 16 / 18 (default 14). Text size in the Claude chat. (The chat's font family — sans, serif or mono — is chosen in the chat's own screen, not here.)
 - "Keep awake" (0.10.1: was "Keep this Mac awake"): Off / On / "On, screen may sleep". "While Tern is open, so long Claude work and builds are not cut off by sleep (macOS caffeinate). Also ☕ in the status bar. While another Mac is connected to this one, it stays awake by itself." On keeps display and system awake; "On, screen may sleep" lets the display sleep. Topic app.
@@ -60,7 +61,7 @@ The project's runtimes (0.8.5), like JetBrains' Project SDK and VS Code's interp
 
 "ALL PROJECTS ON THIS MAC" (under the list):
 - "Build memory": Auto / Low RAM / Fast. "Gradle and Xcode without the IDE. Auto = low-RAM on Macs under 12 GB (single-use JVM, capped heap, 2 workers)". Low RAM adds Gradle flags (no daemon, 2 workers, 1.5 GB heap), Maven `-Xmx1g` and xcodebuild `-jobs 2`; Fast adds none.
-- "Parallel builds": Auto / On / Off. "Android and iOS at the same time. Auto = only on Macs with 16 GB or more; otherwise they queue". Even when on, a second heavy build waits while RAM use is above 88 %.
+- "Parallel builds": Auto / On / Off. "Android and iOS at the same time. Auto = only on Macs with 16 GB or more; otherwise they queue". (0.15.0) Only this choice decides: Tern never makes a build wait because of the machine's load.
 - "JDK path" (placeholder "auto-detected"): "Projects on this Mac without a JDK of their own (above). Empty = auto-detect (JAVA_HOME, Homebrew, Android Studio's bundled JDK)". Detection also uses /usr/libexec/java_home and SDKMAN.
 - "Android SDK path" (placeholder "auto-detected"): "Projects on this Mac without an Android SDK of their own (above). Empty = auto-detect (ANDROID_HOME, android/local.properties, ~/Library/Android/sdk)".
 - Before 0.8.5 a project could have its own "JDK path · <project>" and "Android SDK path · <project>" in Settings → Editor: those paths moved into the project's runtimes by themselves (a project on another machine the first time its Runtimes are read there); nothing is lost.

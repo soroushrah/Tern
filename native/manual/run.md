@@ -41,7 +41,7 @@ The id is what tern_run takes. Heavy tasks are marked.
 ## Build memory and order
 
 - Settings → Runtimes → "Build memory": Auto / Low RAM / Fast. Auto means low-RAM on Macs with under 12 GB. Low-RAM Gradle flags: `--no-daemon --max-workers=2 -Dorg.gradle.jvmargs="-Xmx1536m -XX:MaxMetaspaceSize=512m" -Pkotlin.compiler.execution.strategy=in-process`; Maven gets `-Xmx1g`; xcodebuild gets `-jobs 2`.
-- Settings → Runtimes → "Parallel builds": Auto / On / Off. Auto allows two heavy builds at once only on Macs with 16 GB or more. Otherwise a heavy task waits ("waiting its turn", amber ring on its terminal tab) until the running heavy task ends. Even with parallel builds, a second heavy task waits while RAM use is above 88 %.
+- Settings → Runtimes → "Parallel builds": Auto / On / Off. Auto allows two heavy builds at once only on Macs with 16 GB or more. Otherwise a heavy task waits ("waiting its turn", amber ring on its terminal tab) until the running heavy task ends. (0.15.0) Only this choice decides: a task never waits because of the machine's load.
 - While local tasks run or wait, RAM use is read every 4 seconds and shown in the status bar ("RAM N%", amber above 80, red above 92), with a "N running · M queued" spinner that opens the terminal.
 - Multi-step tasks: the first step runs; each later step starts only when the step before it finished successfully, otherwise it is marked skipped ("Skipped: "<title>" did not finish successfully").
 

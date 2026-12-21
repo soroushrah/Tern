@@ -212,7 +212,7 @@ impl Workspace {
                 let lines = a["lines"].as_u64().unwrap_or(200).clamp(1, 2000) as usize;
                 match a["tab"].as_str().filter(|s| !s.is_empty()) {
                     Some(id) => match self.terms.iter_mut().find(|t| t.id == id) {
-                        Some(t) => { let state = term_state(t); let text = term_tail(&mut t.surf.parser, lines); reply(Ok(format!("{} · {state}\n{}", t.title, if text.is_empty() { "(no output yet)".into() } else { text }))) }
+                        Some(t) => { let state = term_state(t); let text = term_tail(&mut t.surf.screen(), lines); reply(Ok(format!("{} · {state}\n{}", t.title, if text.is_empty() { "(no output yet)".into() } else { text }))) }
                         None => reply(Err(format!("No terminal tab {id}: tern_terminal without a tab lists them"))),
                     },
                     None => {
@@ -324,7 +324,7 @@ impl Workspace {
                 let r = w.update(cx, |w, _| {
                     let t = w.terms.iter_mut().find(|t| t.id == tab)?;
                     let done = matches!(t.run, Some(RunState::Ok) | Some(RunState::Fail) | Some(RunState::Stopped) | Some(RunState::Skipped));
-                    (done || start.elapsed().as_secs() >= wait).then(|| format!("{shown}tab {} · {} · {}\n{}", t.id, t.title, term_state(t), term_tail(&mut t.surf.parser, 150)))
+                    (done || start.elapsed().as_secs() >= wait).then(|| format!("{shown}tab {} · {} · {}\n{}", t.id, t.title, term_state(t), term_tail(&mut t.surf.screen(), 150)))
                 });
                 match r { Ok(Some(t)) => { crate::core::db::mcp::web_reply(n, Ok(t)); return } Ok(None) => {} Err(_) => return }
                 if start.elapsed().as_secs() > wait + 20 { crate::core::db::mcp::web_reply(n, Err("The terminal tab was closed".into())); return }

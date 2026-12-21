@@ -113,9 +113,7 @@ impl DbStore {
 pub static PATH_OVERRIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 pub fn path() -> PathBuf {
     if let Some(p) = PATH_OVERRIDE.lock().unwrap().clone() { return p }
-    let s = crate::core::store::state_path();
-    let stem = s.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-    if stem == "state" || stem.starts_with("state-") { s.with_file_name("databases.json") } else { s.with_file_name(format!("{stem}.databases.json")) }
+    crate::core::store::beside_state("databases.json")
 }
 pub fn load() -> DbStore { load_at(&path()) }
 pub fn load_at(p: &std::path::Path) -> DbStore { std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default() }

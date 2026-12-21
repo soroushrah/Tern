@@ -38,6 +38,7 @@ impl Workspace {
             "autocompact" | "skilldoctor" => ("get_context_usage", json!({})),
             "goal" | "insights" | "recap" => { if let Some(u) = self.panes_ui.get_mut(sid) { u.screen_data = Some(Ok(Value::Null)); } return }
             _ => return };
+        if sc == "usage" { self.fetch_plan_limits(sid, cx); }
         let rx = self.ctl(sid, sub, extra); let sid = sid.to_string();
         cx.spawn(async move |w, cx| { let r = rx.await.unwrap_or(Err("cancelled".into())); let _ = w.update(cx, |w, cx| { if let Some(u) = w.panes_ui.get_mut(&sid) { u.screen_data = Some(r); } cx.notify(); }); }).detach();
     }

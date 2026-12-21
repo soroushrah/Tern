@@ -13,7 +13,7 @@ pub fn state(msgs: serde_json::Value, extra: serde_json::Value) -> serde_json::V
     let mut sess = json!({"id": "s", "title": "Test", "mode": "acceptEdits", "msgs": msgs, "status": "done", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 1});
     if let (Some(o), Some(e)) = (sess.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
     json!({"projects": [{"id": "p", "name": "proj", "root": root.to_string_lossy(), "color": "#7aa2ff", "tabs": [], "sessions": [sess], "activeSession": "s", "split": "1", "panes": ["s"]}],
-        "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "claudeEngine": "stream"}, "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}, "showTree": true})
+        "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits"}, "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}, "showTree": true})
 }
 
 pub fn open(cx: &mut TestAppContext, st: serde_json::Value) -> (AnyWindowHandle, Entity<Workspace>) { open_sized(cx, st, 1440., 900.) }
@@ -35,6 +35,7 @@ pub fn open_sized(cx: &mut TestAppContext, st: serde_json::Value, w: f32, hgt: f
     // a fixture that does not parse would make the app import the real web data instead: fail loudly
     if let Err(e) = serde_json::from_value::<crate::core::store::Saved>(st.clone()) { panic!("test state does not parse: {e}") }
     std::fs::write(&f, st.to_string()).unwrap();
+    let _ = std::fs::remove_file(f.with_file_name(format!("{stem}.plan-limits.json"))); // this test's own plan windows: none yet
     unsafe { std::env::set_var("TERN_NATIVE_STATE", &f); }
     unsafe { std::env::set_var("TERN_NO_ENGINE", "1"); } // never reach a real Claude from UI tests
     // never your clipboard or your Trash
@@ -1201,14 +1202,14 @@ fn the_terminal_scrolls_back_with_a_trackpad(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     cx.update(|cx| ws.update(cx, |w, cx| {
         let mut surf = crate::ui::termsurface::TermSurface::new(cx);
-        for i in 0..200 { surf.parser.process(format!("line {i}\r\n").as_bytes()); }
+        for i in 0..200 { surf.screen().process(format!("line {i}\r\n").as_bytes()); }
         let proj = w.saved.active_id.clone().unwrap(); w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), proj, title: "Task".into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
         w.active_term = Some("t1".into()); w.show_term = true; cx.notify();
     }));
     frame(cx, h); frame(cx, h);
     let b = cx.read(|cx| ws.read(cx).terms[0].surf.bounds.get()).expect("the terminal is drawn");
     let at = point(b.origin.x + px(100.), b.origin.y + px(60.));
-    let back = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).terms[0].surf.parser.screen().scrollback());
+    let back = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).terms[0].surf.screen().screen().scrollback());
     assert_eq!(back(cx), 0);
     for _ in 0..40 { wheel(cx, h, at, 4.); } // a trackpad: many steps of a few pixels
     assert!(back(cx) >= 5, "the view scrolled back: {} lines", back(cx));
@@ -1226,7 +1227,7 @@ fn the_terminal_selects_across_its_scrollback(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, st);
     cx.update(|cx| ws.update(cx, |w, cx| {
         let mut surf = crate::ui::termsurface::TermSurface::new(cx);
-        for i in 0..200 { surf.parser.process(format!("line {i}\r\n").as_bytes()); }
+        for i in 0..200 { surf.screen().process(format!("line {i}\r\n").as_bytes()); }
         let proj = w.saved.active_id.clone().unwrap(); w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), proj, title: "Task".into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
         w.active_term = Some("t1".into()); w.show_term = true; cx.notify();
     }));
@@ -1236,8 +1237,8 @@ fn the_terminal_selects_across_its_scrollback(cx: &mut TestAppContext) {
     let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); cx.run_until_parked(); };
     let shift = Modifiers { shift: true, ..Default::default() };
     let x = b.origin.x + px(4.);
-    let text = |cx: &mut TestAppContext| cx.update(|cx| ws.update(cx, |w, _| { let t = &mut w.terms[0]; t.surf.sel.map(|sel| crate::ui::termsurface::selected_text(&mut t.surf.parser, sel)).unwrap_or_default() }));
-    let back = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).terms[0].surf.parser.screen().scrollback());
+    let text = |cx: &mut TestAppContext| cx.update(|cx| ws.update(cx, |w, _| { let t = &mut w.terms[0]; t.surf.sel.map(|sel| crate::ui::termsurface::selected_text(&mut t.surf.screen(), sel)).unwrap_or_default() }));
+    let back = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).terms[0].surf.screen().screen().scrollback());
     // press on the 5th row ("line 175": 200 lines + 1 empty, 30 rows shown), drag above the top and hold there
     ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: point(x + px(200.), row_y(4.)), modifiers: Modifiers::default(), click_count: 1, first_mouse: false }));
     ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: point(x, b.origin.y - px(30.)), pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() }));
@@ -1440,7 +1441,7 @@ fn toolbar_lines(cx: &mut TestAppContext, chat_width: f32) -> (usize, gpui_kit::
     st["projects"][0]["tabs"] = json!([{"path": f.clone()}]); st["projects"][0]["active"] = json!(f); st["layout"]["claude"] = json!(chat_width); st["settings"]["uiZoom"] = json!(1.1);
     let (h, ws) = open_sized(cx, st, 1440., 900.);
     // everything the real toolbar shows: the context ring and the plan-usage meter too
-    cx.update(|cx| ws.update(cx, |w, cx| { let a = w.acct_id(w.project().unwrap()); w.chat.rates.insert(a, crate::core::usage::Seen { five: Some(crate::core::claude::Window5 { used: 0.48, resets: 0 }), week: None }); if let Some(s) = w.sess_mut("s") { s.convo.ctx = Some(480_000); s.convo.window = Some(1_000_000); } cx.notify(); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { let a = w.acct_id(w.project().unwrap()); crate::core::usage::note(&w.chat.plan_book, &a, crate::core::usage::Seen { five: Some(crate::core::claude::Window5 { used: 0.48, resets: 0 }), week: None, at: 1 }); if let Some(s) = w.sess_mut("s") { s.convo.ctx = Some(480_000); s.convo.window = Some(1_000_000); } cx.notify(); }));
     frame(cx, h); crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); // the second frame uses the measured width
     let b = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(&format!("{k}-s")).copied());
     let items: Vec<(&str, gpui_kit::Bounds<gpui_kit::Pixels>)> = ["folder", "more", "mic", "restart", "improve", "expand", "find", "mode", "model", "effort", "ring", "meter", "cost", "send"]
@@ -1529,7 +1530,7 @@ fn shell_keys_reach_the_terminal_not_the_ide(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     cx.update(|cx| ws.update(cx, |w, cx| {
         let mut surf = crate::ui::termsurface::TermSurface::new(cx);
-        for i in 0..200 { surf.parser.process(format!("line {i}\r\n").as_bytes()); }
+        for i in 0..200 { surf.screen().process(format!("line {i}\r\n").as_bytes()); }
         let proj = w.saved.active_id.clone().unwrap(); w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), proj, title: "Task".into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
         w.active_term = Some("t1".into()); w.show_term = true; cx.notify();
     }));
@@ -1546,7 +1547,7 @@ fn shell_keys_reach_the_terminal_not_the_ide(cx: &mut TestAppContext) {
     }
     assert!(cx.read(|cx| ws.read(cx).overlay.is_none()), "no IDE window opened (⌃R is Run in the IDE)");
     // a program that asks for application cursor keys gets them
-    cx.update(|cx| ws.update(cx, |w, _| w.terms[0].surf.parser.process(b"\x1b[?1h")));
+    cx.update(|cx| ws.update(cx, |w, _| w.terms[0].surf.screen().process(b"\x1b[?1h")));
     press(cx, h, "up"); assert_eq!(keys(cx), vec!["\x1bOA".to_string()]);
     // ⌘ shortcuts still belong to the IDE
     press(cx, h, "cmd-e"); assert!(keys(cx).is_empty(), "⌘E is not sent to the program");
@@ -1561,7 +1562,7 @@ fn ask_claude_comes_once_after_a_terminal_selection(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     cx.update(|cx| ws.update(cx, |w, cx| {
         let mut surf = crate::ui::termsurface::TermSurface::new(cx);
-        for i in 0..10 { surf.parser.process(format!("output line {i}\r\n").as_bytes()); }
+        for i in 0..10 { surf.screen().process(format!("output line {i}\r\n").as_bytes()); }
         // a finished task: no shell is started in the test
         let proj = w.saved.active_id.clone().unwrap(); w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), proj, title: "Task".into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
         w.active_term = Some("t1".into()); w.show_term = true; cx.notify();
@@ -1655,7 +1656,7 @@ fn claude_is_never_stopped_while_it_has_background_work(cx: &mut TestAppContext)
 
 /// A finished task tab in project `proj` (no shell is started in the tests).
 fn task_tab(cx: &mut gpui_kit::App, id: &str, proj: &str, title: &str, text: &str) -> crate::ui::terminal::TermTab {
-    let mut surf = crate::ui::termsurface::TermSurface::new(cx); surf.parser.process(text.as_bytes());
+    let mut surf = crate::ui::termsurface::TermSurface::new(cx); surf.screen().process(text.as_bytes());
     crate::ui::terminal::TermTab { id: id.into(), proj: proj.into(), title: title.into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None }
 }
 fn probe_at(name: &str) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> { crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()) }
@@ -1807,7 +1808,7 @@ fn switching_projects_shows_the_other_projects_files(cx: &mut TestAppContext) {
 /// (a busy CI machine draws frames slowly: counting frames gave up too early there).
 pub(crate) fn wait_for(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, f: impl Fn(&mut TestAppContext) -> bool) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while std::time::Instant::now() < until { cx.update_window(h, |root, window, cx| { if let Ok(ws) = root.downcast::<gpui_component::Root>() { let v = ws.read(cx).view().clone(); if let Ok(w) = v.downcast::<Workspace>() { w.update(cx, |w, cx| w.pump_remote(window, cx)); } } }).unwrap(); frame(cx, h); if f(cx) { return } std::thread::sleep(std::time::Duration::from_millis(30)); }
+    while std::time::Instant::now() < until { cx.update_window(h, |root, window, cx| { if let Ok(ws) = root.downcast::<gpui_component::Root>() { let v = ws.read(cx).view().clone(); if let Ok(w) = v.downcast::<Workspace>() { w.update(cx, |w, cx| { w.pump_remote(window, cx); for ev in std::mem::take(&mut *crate::ui::termsurface::TEST_WAKES.lock().unwrap()) { w.on_term(ev, cx); } }); } } }).unwrap(); frame(cx, h); if f(cx) { return } std::thread::sleep(std::time::Duration::from_millis(30)); }
     panic!("never happened: {what}");
 }
 
@@ -2134,7 +2135,7 @@ fn a_tab_the_machine_opened_shows_when_the_laptop_comes_back(cx: &mut TestAppCon
     let root = crate::core::remote::join(&home.id, &shop.to_string_lossy());
     cx.update(|cx| ws.update(cx, |w, cx| { w.remote_open_folder(&root, cx); w.remote_sessions_sync(&root, cx); }));
     wait_live(cx, h, "the machine's tab", |cx| cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.id.starts_with("srv-") && t.title == "Build")));
-    wait_live(cx, h, "its output and its end", |cx| cx.update(|cx| ws.update(cx, |w, _| w.terms.iter_mut().find(|t| t.id.starts_with("srv-")).is_some_and(|t| t.run == Some(crate::ui::terminal::RunState::Ok) && crate::ui::terntools::term_tail(&mut t.surf.parser, 50).contains("built-on-server")))));
+    wait_live(cx, h, "its output and its end", |cx| cx.update(|cx| ws.update(cx, |w, _| w.terms.iter_mut().find(|t| t.id.starts_with("srv-")).is_some_and(|t| t.run == Some(crate::ui::terminal::RunState::Ok) && crate::ui::terntools::term_tail(&mut t.surf.screen(), 50).contains("built-on-server")))));
     let _ = std::fs::remove_dir_all(&bin);
 }
 
@@ -2698,16 +2699,50 @@ fn terminals_and_tasks_of_a_remote_project_run_on_the_other_mac(cx: &mut TestApp
     let tid = cx.read(|cx| ws.read(cx).terms[0].id.clone());
     wait_for(cx, h, "the shell on the other Mac", |cx| cx.read(|cx| ws.read(cx).terms[0].pty.as_ref().is_some_and(|p| p.remote.is_some())));
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.terms[0].pty.as_mut() { let _ = p.writer.write_all(b"echo HOME-$((40+2)); pwd\r"); } }));
-    let screen = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.id == tid).map(|t| t.surf.parser.screen().contents()).unwrap_or_default());
+    let screen = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.id == tid).map(|t| t.surf.screen().screen().contents()).unwrap_or_default());
     let real = d.canonicalize().unwrap().to_string_lossy().to_string();
     wait_for(cx, h, "the shell's answer", |cx| { let s = screen(cx); s.contains("HOME-42") && s.contains(&real) });
     // a run task: its exit code comes back
     cx.update(|cx| ws.update(cx, |w, cx| w.run_in_terminal("check", "echo TASK-RAN; exit 3", cx)));
     wait_for(cx, h, "the task to end", |cx| cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.cmd.is_some() && t.run == Some(crate::ui::terminal::RunState::Fail))));
-    let out = cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.cmd.is_some()).unwrap().surf.parser.screen().contents());
+    let out = cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.cmd.is_some()).unwrap().surf.screen().screen().contents());
     assert!(out.contains("TASK-RAN") && out.contains("exited with code 3"), "{out}");
     cx.update(|cx| ws.update(cx, |w, cx| w.close_term(&tid, cx)));
     let _ = std::fs::remove_dir_all(&home.dir);
+}
+
+/// (0.15.0) A terminal printing as fast as it can (`yes`, and pip-style progress bars redrawn with \r) never freezes the
+/// window: its output is parsed on the terminal's own thread, the window redraws once a frame at most, the program
+/// waits when the parser is far behind (the bytes waiting stay bounded), and the scrollback stays capped.
+#[gpui_kit::test]
+fn a_flooding_terminal_never_freezes_the_window(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let cmd = "yes 'pip install torch: downloading wheels at full speed' | head -c 6000000; i=0; while [ $i -lt 20000 ]; do printf '\\r%3d%% |%-50s|' $((i/200)) x; i=$((i+1)); done; echo; echo FLOOD-DONE";
+    let id = cx.update(|cx| ws.update(cx, |w, cx| { w.run_in_terminal("flood", cmd, cx); w.terms.iter().find(|t| t.cmd.is_some()).map(|t| t.id.clone()).unwrap() }));
+    let (screen, feed) = cx.read(|cx| { let t = ws.read(cx).terms.iter().find(|t| t.id == id).unwrap(); (t.surf.parser.clone(), t.surf.feed.clone().expect("its parser thread")) });
+    let want = cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.id == id).unwrap().surf.want.clone());
+    // the window's part, once a frame: take the screen to draw it (as TermSurface::screen does), while the flood runs
+    let (mut worst, mut behind_max, mut frames) = (std::time::Duration::ZERO, 0usize, 0u32);
+    let start = std::time::Instant::now();
+    let tail = |screen: &crate::ui::termsurface::Screen| { let mut p = screen.lock().unwrap(); crate::core::termtext::tail(&mut p, 3) };
+    while !tail(&screen).contains("FLOOD-DONE") {
+        let t0 = std::time::Instant::now();
+        want.store(true, std::sync::atomic::Ordering::Release);
+        { let g = screen.lock().unwrap(); want.store(false, std::sync::atomic::Ordering::Release); let _ = g.screen().contents_formatted(); }
+        worst = worst.max(t0.elapsed()); frames += 1;
+        behind_max = behind_max.max(feed.behind());
+        assert!(start.elapsed() < std::time::Duration::from_secs(120), "the flood ends");
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    let history = { let mut p = screen.lock().unwrap(); crate::core::termtext::history(&mut p) };
+    eprintln!("flood: {:?}, {frames} frames, slowest {worst:?}, parser at most {behind_max} bytes behind, {history} lines kept", start.elapsed());
+    assert!(tail(&screen).contains(" 99% |x"), "every byte reached the screen, in order: {}", tail(&screen));
+    assert!(worst < std::time::Duration::from_millis(100), "the window never waited long for the screen: slowest {worst:?}");
+    assert!(behind_max <= crate::ui::termsurface::FEED_BEHIND + (64 << 10), "the bytes waiting stay bounded: {behind_max}");
+    assert!(history <= crate::core::termtext::SCROLLBACK, "the scrollback stays capped: {history}");
+    // the window hears the end once (its run turns green) and draws it
+    wait_for(cx, h, "the run's end", |cx| cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.id == id).is_some_and(|t| t.run == Some(crate::ui::terminal::RunState::Ok))));
 }
 
 /// Claude Code's "not trusted" notice becomes a card (not an error); Not now hides it.
@@ -3448,7 +3483,7 @@ fn a_terminal_has_keys_for_a_screen_without_a_keyboard(cx: &mut TestAppContext) 
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.terms[0].pty.as_mut() { let _ = p.writer.write_all(b"echo KEYS-$((40+2))"); } }));
     click(cx, h, "tk-enter");
     let tid = cx.read(|cx| ws.read(cx).terms[0].id.clone());
-    wait_for(cx, h, "the command ran", |cx| cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.id == tid).is_some_and(|t| t.surf.parser.screen().contents().contains("KEYS-42"))));
+    wait_for(cx, h, "the command ran", |cx| cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.id == tid).is_some_and(|t| t.surf.screen().screen().contents().contains("KEYS-42"))));
     crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
 }
 
@@ -5765,15 +5800,15 @@ fn review_072_the_key_rows_arrows_follow_application_cursor_mode(cx: &mut TestAp
     let tid = cx.read(|cx| ws.read(cx).terms[0].id.clone());
     // a program that turns application cursor keys on and shows what it is sent
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.terms[0].pty.as_mut() { let _ = p.writer.write_all(b"printf '\\033[?1h'; cat -v\r"); let _ = p.writer.flush(); } }));
-    wait_for(cx, h, "application cursor keys on", |cx| cx.read(|cx| ws.read(cx).terms[0].surf.parser.screen().application_cursor()));
+    wait_for(cx, h, "application cursor keys on", |cx| cx.read(|cx| ws.read(cx).terms[0].surf.screen().screen().application_cursor()));
     let by_keyboard = cx.update(|cx| ws.update(cx, |w, cx| w.term_key(&tid, &gpui_kit::Keystroke::parse("up").unwrap(), cx)));
     click(cx, h, "tk-up");
-    wait_for(cx, h, "the arrow arrived", |cx| cx.read(|cx| { let s = ws.read(cx).terms[0].surf.parser.screen().contents(); s.contains("^[[A") || s.contains("^[OA") }));
-    let screen = cx.read(|cx| ws.read(cx).terms[0].surf.parser.screen().contents());
+    wait_for(cx, h, "the arrow arrived", |cx| cx.read(|cx| { let s = ws.read(cx).terms[0].surf.screen().screen().contents(); s.contains("^[[A") || s.contains("^[OA") }));
+    let screen = cx.read(|cx| ws.read(cx).terms[0].surf.screen().screen().contents());
     // ⇞ on an alternate screen (less, vim, Claude Code's own screen): what it does
-    cx.update(|cx| ws.update(cx, |w, cx| { let p = &mut w.terms[0].surf.parser; p.process(b"\x1b[?1049h"); let before = p.screen().scrollback(); let _ = cx; println!("OBS alternate screen: {}, scrollback before ⇞: {before}", p.screen().alternate_screen()); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { let p = &mut w.terms[0].surf.screen(); p.process(b"\x1b[?1049h"); let before = p.screen().scrollback(); let _ = cx; println!("OBS alternate screen: {}, scrollback before ⇞: {before}", p.screen().alternate_screen()); }));
     click(cx, h, "tk-pgup");
-    let sb = cx.read(|cx| ws.read(cx).terms[0].surf.parser.screen().scrollback());
+    let sb = cx.read(|cx| ws.read(cx).terms[0].surf.screen().screen().scrollback());
     println!("OBS the keyboard's ↑ in this mode sends {by_keyboard:?}; the row's ↑ arrived as {}; ⇞ on an alternate screen moved the view by {sb} lines and sent nothing", if screen.contains("^[OA") { "^[OA" } else { "^[[A" });
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.terms[0].pty.as_mut() { let _ = p.writer.write_all(b"\x03\x04"); let _ = p.writer.flush(); } }));
     crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
@@ -8851,7 +8886,7 @@ fn npm_project(name: &str) -> (std::path::PathBuf, serde_json::Value, std::path:
     let node = root.join(".fakebin/node");
     (root, st, node)
 }
-fn term_out(cx: &mut TestAppContext, ws: &Entity<Workspace>, cmd: &str) -> Option<String> { cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.cmd.as_deref() == Some(cmd)).map(|t| t.surf.parser.screen().contents())) }
+fn term_out(cx: &mut TestAppContext, ws: &Entity<Workspace>, cmd: &str) -> Option<String> { cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.cmd.as_deref() == Some(cmd)).map(|t| t.surf.screen().screen().contents())) }
 
 /// The "Install dependencies" bar shows when node_modules is missing; its button runs the real command (npm install)
 /// in a terminal tab, with the project's chosen Node first on PATH; Dismiss hides it until the lockfile changes.
@@ -10230,7 +10265,7 @@ fn terminal_tabs_come_back_after_a_restart(cx: &mut TestAppContext) {
     st["settings"]["termFont"] = json!(15);
     let (h, ws) = open(cx, st);
     frame(cx, h);
-    let back = cx.read(|cx| ws.read(cx).terms.iter().map(|t| (t.title.clone(), t.cwd.clone(), t.surf.parser.screen().contents())).collect::<Vec<_>>());
+    let back = cx.read(|cx| ws.read(cx).terms.iter().map(|t| (t.title.clone(), t.cwd.clone(), t.surf.screen().screen().contents())).collect::<Vec<_>>());
     assert_eq!(back.len(), 1, "only the tabs of projects still here: {back:?}");
     assert_eq!((back[0].0.as_str(), back[0].1.as_str()), ("server", root.as_str()));
     assert!(back[0].2.contains("ready on :3000") && back[0].2.contains("restored"), "{}", back[0].2);

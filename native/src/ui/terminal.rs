@@ -11,13 +11,15 @@ use gpui_component::Sizable;
 use std::io::{Read, Write};
 
 /// A terminal's process: here (a pty), or on another Mac (`remote`: its id there; input and size go through the link).
-pub struct Pty { pub writer: Box<dyn Write + Send>, pub master: Option<Box<dyn portable_pty::MasterPty + Send>>, pub child: Option<Box<dyn portable_pty::Child + Send + Sync>>, pub remote: Option<String> }
+/// (0.15.0) The process itself belongs to the terminal's reader thread (it waits for its end and says the exit code); the
+/// window keeps only what stops it, so it never waits on a program.
+pub struct Pty { pub writer: Box<dyn Write + Send>, pub master: Option<Box<dyn portable_pty::MasterPty + Send>>, pub killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>, pub remote: Option<String> }
 impl Pty {
     pub fn resize(&self, rows: u16, cols: u16) {
         if let Some(t) = &self.remote { crate::core::remote::pty_resize(t, rows, cols); return }
         if let Some(m) = &self.master { let _ = m.resize(portable_pty::PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }); }
     }
-    pub fn kill(&mut self) { if let Some(t) = &self.remote { crate::core::remote::pty_kill(t); } if let Some(c) = self.child.as_mut() { let _ = c.kill(); } }
+    pub fn kill(&mut self) { if let Some(t) = &self.remote { crate::core::remote::pty_kill(t); } if let Some(c) = self.killer.as_mut() { let _ = c.kill(); } }
 }
 /// Typing into a terminal of another Mac.
 struct RemoteIn(String);
@@ -32,7 +34,9 @@ pub enum RunState { Queued, Running, Ok, Fail, Stopped, Skipped }
 /// A terminal tab; each belongs to the project it was opened in (`proj`), and only that project shows it.
 pub struct TermTab { pub id: String, pub proj: String, pub title: String, pub cmd: Option<String>, pub cwd: String, pub surf: TermSurface, pub pty: Option<Pty>, pub run: Option<RunState>, pub heavy: bool, pub after: Option<String>, pub env: Vec<(String, String)>, /** the last local web address it printed (a dev server) */ pub url: Option<String> }
 
-pub enum TermEv { Data(String, Vec<u8>), Exit(String, Option<u32>) }
+/// (0.15.0) What a terminal's parser thread tells the window: its screen changed (and a local address its output
+/// printed), or its program ended (with its exit code when known).
+pub enum TermEv { Changed(String, Option<String>), Exit(String, Option<u32>) }
 
 impl Workspace {
     fn spawn_pty(&mut self, id: &str, cwd: &str, cmd: Option<&str>, rows: u16, cols: u16) -> Result<Pty, String> { self.spawn_pty_env(id, cwd, cmd, rows, cols, &[]) }
@@ -42,7 +46,7 @@ impl Workspace {
         if crate::core::remote::is_remote(cwd) {
             let te = (!env.is_empty()).then(|| { let g = |k: &str| env.iter().find(|x| x.0 == k).map(|x| x.1.clone()).unwrap_or_default(); (g("TERN_JAVA_HOME"), g("TERN_ANDROID_HOME")) });
             crate::core::remote::pty_open(id, cwd, cmd.map(str::to_string), rows, cols, te)?;
-            return Ok(Pty { writer: Box::new(RemoteIn(id.to_string())), master: None, child: None, remote: Some(id.to_string()) })
+            return Ok(Pty { writer: Box::new(RemoteIn(id.to_string())), master: None, killer: None, remote: Some(id.to_string()) })
         }
         let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
@@ -56,16 +60,21 @@ impl Workspace {
         // (0.9.6) the project's commands go through a machine: its proxy for this shell; that machine offline: the
         // commands fail (never quietly this computer's network instead)
         match crate::core::netvia::command_env(cwd) { Ok(v) => for (k, x) in v { c.env(k, x); }, Err(e) => { for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] { c.env(k, "http://127.0.0.1:9"); } c.env("TERN_NETWORK", e); } }
-        let child = pair.slave.spawn_command(c).map_err(|e| e.to_string())?;
+        let mut child = pair.slave.spawn_command(c).map_err(|e| e.to_string())?;
+        let killer = child.clone_killer();
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-        let (tx, id2) = (self.term_tx.clone(), id.to_string());
+        let wake = self.term_tx.clone();
+        let feed = self.terms.iter_mut().find(|t| t.id == id).map(|t| t.surf.feed(id, wake)).ok_or("no terminal tab")?;
+        // (0.15.0) read off the window's thread; parsed on the terminal's own thread; while that is far behind (a flood
+        // of output) the program waits, as with any terminal (flow control), never the window
         std::thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            while let Ok(n) = reader.read(&mut buf) { if n == 0 { break } if tx.unbounded_send(TermEv::Data(id2.clone(), buf[..n].to_vec())).is_err() { return } }
-            let _ = tx.unbounded_send(TermEv::Exit(id2, None));
+            let mut buf = vec![0u8; 64 << 10];
+            while let Ok(n) = reader.read(&mut buf) { if n == 0 { break } feed.wait_below(termsurface::FEED_BEHIND); if !feed.out(buf[..n].to_vec()) { return } }
+            let code = child.wait().ok().map(|s| s.exit_code());
+            feed.end(code);
         });
-        Ok(Pty { writer, master: Some(pair.master), child: Some(child), remote: None })
+        Ok(Pty { writer, master: Some(pair.master), killer: Some(killer), remote: None })
     }
     /// (0.11.1) The shell tabs of projects on this device as they are now (kept with the projects: opened again at the
     /// next start, in their folder, with their name). Commands and tasks are not run again; projects on other machines
@@ -85,7 +94,7 @@ impl Workspace {
             // (0.12.0) its id of last time (a window of its own holding it opens again with it)
             let id = if s.id.is_empty() || self.terms.iter().any(|t| t.id == s.id) { format!("t{}", crate::core::store::uid()) } else { s.id.clone() };
             let mut surf = TermSurface::new(cx);
-            if !s.text.trim().is_empty() { surf.parser.process(format!("{}\r\n\x1b[2m── restored ──\x1b[0m\r\n", s.text.replace('\n', "\r\n")).as_bytes()); }
+            if !s.text.trim().is_empty() { surf.screen().process(format!("{}\r\n\x1b[2m── restored ──\x1b[0m\r\n", s.text.replace('\n', "\r\n")).as_bytes()); }
             self.terms.push(TermTab { id, proj: s.proj.clone(), title: s.title.clone(), cmd: None, cwd: s.cwd.clone(), surf, pty: None, run: None, heavy: false, after: None, env: vec![], url: None });
         }
     }
@@ -168,15 +177,16 @@ impl Workspace {
             if let Some(dep) = self.terms[i].after.clone() {
                 let d = self.terms.iter().find(|x| x.id == dep).and_then(|x| x.run);
                 if matches!(d, Some(RunState::Queued) | Some(RunState::Running)) { continue }
-                if d != Some(RunState::Ok) { self.terms[i].run = Some(RunState::Skipped); let title = self.terms.iter().find(|x| x.id == dep).map(|x| x.title.clone()).unwrap_or("the previous step".into()); self.terms[i].surf.parser.process(format!("\x1b[2mSkipped: \"{title}\" did not finish successfully\x1b[0m\r\n").as_bytes()); continue }
+                if d != Some(RunState::Ok) { self.terms[i].run = Some(RunState::Skipped); let title = self.terms.iter().find(|x| x.id == dep).map(|x| x.title.clone()).unwrap_or("the previous step".into()); self.terms[i].surf.screen().process(format!("\x1b[2mSkipped: \"{title}\" did not finish successfully\x1b[0m\r\n").as_bytes()); continue }
             }
             if self.terms[i].heavy {
                 let other = self.terms.iter().any(|x| x.heavy && x.run == Some(RunState::Running));
-                if other && (!parallel || self.mem_used_pct > 88) { continue }
+                // (0.15.0) only the person's "Parallel builds" choice decides: never the machine's load (memory in use)
+                if other && !parallel { continue }
             }
             let (id, cwd, cmd, env) = (self.terms[i].id.clone(), self.terms[i].cwd.clone(), self.terms[i].cmd.clone(), self.terms[i].env.clone());
             let (r, c) = self.terms[i].surf.size;
-            match self.spawn_pty_env(&id, &cwd, cmd.as_deref(), r, c, &env) { Ok(pty) => { self.terms[i].pty = Some(pty); self.terms[i].run = Some(RunState::Running); } Err(e) => { self.terms[i].run = Some(RunState::Fail); self.terms[i].surf.parser.process(e.as_bytes()); } }
+            match self.spawn_pty_env(&id, &cwd, cmd.as_deref(), r, c, &env) { Ok(pty) => { self.terms[i].pty = Some(pty); self.terms[i].run = Some(RunState::Running); } Err(e) => { self.terms[i].run = Some(RunState::Fail); self.terms[i].surf.screen().process(e.as_bytes()); } }
         }
         self.mem_poll(cx);
     }
@@ -240,12 +250,21 @@ impl Workspace {
         if let Some(t) = title.map(|t| t.trim().chars().take(40).collect::<String>()).filter(|t| !t.is_empty()) { if let Some(x) = self.terms.iter_mut().find(|x| x.id == id) { x.title = t; } }
         cx.notify();
     }
+    /// A terminal of another machine: its output and its end go through the same parser thread as a local one's (in
+    /// order), never parsed on the window's thread.
+    pub fn term_remote(&mut self, tid: &str, data: Option<Vec<u8>>, code: Option<u32>) {
+        let wake = self.term_tx.clone();
+        let Some(t) = self.terms.iter_mut().find(|t| t.id == tid) else { return };
+        let feed = t.surf.feed(tid, wake);
+        match data { Some(d) => { feed.out(d); } None => feed.end(code) }
+    }
     pub fn on_term(&mut self, ev: TermEv, cx: &mut Context<Self>) {
         match ev {
-            TermEv::Data(id, b) => { if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) { t.surf.parser.process(&b); if let Some(u) = dev_url(&b) { t.url = Some(u); } } }
+            TermEv::Changed(id, url) => { if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) { t.surf.dirty.store(false, std::sync::atomic::Ordering::Release); if url.is_some() { t.url = url; } } cx.notify(); return }
             TermEv::Exit(id, given) => {
                 if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) {
-                    let code = given.or_else(|| t.pty.as_mut().and_then(|p| p.child.as_mut()).and_then(|c| { for _ in 0..40 { if let Ok(Some(s)) = c.try_wait() { return Some(s.exit_code()) } std::thread::sleep(std::time::Duration::from_millis(25)); } None }));
+                    let code = given;
+                    t.surf.feed = None; // its parser thread ended with it (a run again starts a new one)
                     if t.run == Some(RunState::Running) { t.run = Some(if code == Some(0) { RunState::Ok } else { RunState::Fail }); }
                     let title = t.title.clone(); let ok = code == Some(0); let is_run = t.cmd.is_some();
                     if is_run && !self.window_active { crate::core::files::notify(if ok { "Task finished" } else { "Task failed" }, &title); }
@@ -253,7 +272,7 @@ impl Workspace {
                     // (an install or a package command may have changed the project's packages: looked at again)
                     let proj = t.proj.clone(); if let Some(r) = self.saved.projects.iter().find(|p| p.id == proj).map(|p| p.root.clone()) { self.pkg.managers.remove(&r); }
                     let msg = format!("\r\n\x1b[2m[{}]\x1b[0m\r\n", match code { Some(0) => "finished".to_string(), Some(c) => format!("exited with code {c}"), None => "ended".into() });
-                    t.surf.parser.process(msg.as_bytes());
+                    t.surf.screen().process(msg.as_bytes());
                 }
             }
         }
@@ -269,7 +288,7 @@ impl Workspace {
             let idx = self.terms.iter().position(|x| x.id == a);
             if let Some(i) = idx {
                 let resized = termsurface::fit(&mut self.terms[i].surf, window);
-                if self.terms[i].pty.is_none() && self.terms[i].cmd.is_none() && self.terms[i].run.is_none() && self.terms[i].surf.bounds.get().is_some() && !self.terms[i].surf.parser.screen().contents().contains("[ended]") {
+                if self.terms[i].pty.is_none() && self.terms[i].cmd.is_none() && self.terms[i].run.is_none() && self.terms[i].surf.bounds.get().is_some() && !self.terms[i].surf.screen().screen().contents().contains("[ended]") {
                     let (r, c) = self.terms[i].surf.size; let (cwd, cmd, id) = (self.terms[i].cwd.clone(), self.terms[i].cmd.clone(), self.terms[i].id.clone());
                     match self.spawn_pty(&id, &cwd, cmd.as_deref(), r, c) { Ok(p) => { self.terms[i].pty = Some(p); window.focus(&self.terms[i].surf.focus, cx); } Err(e) => self.flash(&e, cx) }
                 } else if let (Some((r, c)), Some(p)) = (resized, self.terms[i].pty.as_ref()) { p.resize(r, c); }
@@ -296,7 +315,7 @@ impl Workspace {
                 .on_drag(crate::ui::chat::TabDrag::tab(crate::core::store::Piece { kind: "term".into(), id: drag_id, pid: x.proj.clone() }, x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
                 .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.term_rename.as_ref().is_some_and(|(r, _)| *r == id) { return } if e.click_count() >= 2 { w.start_term_rename(&id, window, cx); } else { w.pick_term(&id, cx); } }));
             self.bar_tab(tab, gw, "term", key, ("term", &tid)) }).collect::<Vec<_>>();
-        let vsel = active.as_ref().and_then(|a| self.terms.iter_mut().find(|x| &x.id == a)).and_then(|x| { let s = x.surf.sel; termsurface::view_sel(&mut x.surf.parser, s) });
+        let vsel = active.as_ref().and_then(|a| self.terms.iter_mut().find(|x| &x.id == a)).and_then(|x| { let s = x.surf.sel; termsurface::view_sel(&mut x.surf.screen(), s) });
         let cur = active.as_ref().and_then(|a| self.terms.iter().find(|x| &x.id == a));
         let run = cur.and_then(|x| x.run);
         let max_on = self.term_max;
@@ -327,7 +346,7 @@ impl Workspace {
                 termsurface::mouse_and_paste(div().id("termhost"), x.id.clone(), cx).track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(6.)).pb(px(4.)).relative().overflow_hidden()
                     .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if let Some(b) = w.term_key(&id, &e.keystroke, cx) { w.term_send(&id, &b); cx.stop_propagation(); } }))
                     .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_, _, window, cx| window.focus(&f2, cx)))
-                    .child(termsurface::measure(bounds)).child(termsurface::drag_follow(cx.weak_entity())).child(termsurface::grid(t, &x.surf.parser, x.pty.is_some(), vsel)).into_any_element() }
+                    .child(termsurface::measure(bounds)).child(termsurface::drag_follow(cx.weak_entity())).child(termsurface::grid(t, &x.surf.screen(), x.pty.is_some(), vsel)).into_any_element() }
             None => div().flex_1().into_any_element(),
         };
         let keys = (self.term_keys && cur.is_some()).then(|| cur.map(|x| x.id.clone()).unwrap_or_default());
@@ -336,7 +355,7 @@ impl Workspace {
     /// A failed task: send its command and output to a new Claude session (askFix).
     pub fn ask_fix(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(x) = self.terms.iter().find(|x| x.id == id) else { return };
-        let log: String = { let c = x.surf.parser.screen().contents(); let l: Vec<&str> = c.lines().collect(); l[l.len().saturating_sub(80)..].join("\n") };
+        let log: String = { let c = x.surf.screen().screen().contents(); let l: Vec<&str> = c.lines().collect(); l[l.len().saturating_sub(80)..].join("\n") };
         let text = format!("The task `{}` (\"{}\") failed.\n\nLast output:\n```\n{}\n```\n\nFind the root cause in this project and fix it. Do not just re-run the task.", x.cmd.clone().unwrap_or_default(), x.title, if log.trim().is_empty() { "(no output captured)".into() } else { log });
         let sid = self.new_session(cx); self.send(text, Some(sid), vec![], cx);
     }

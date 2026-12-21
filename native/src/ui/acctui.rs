@@ -41,7 +41,20 @@ impl Workspace {
     }
     /// (0.14.2) The plan windows Claude Code last sent for the account a session's project runs with.
     pub fn acct_seen(&self, sid: &str) -> crate::core::usage::Seen {
-        self.proj_of(sid).map(|p| self.acct_id(p)).and_then(|a| self.chat.rates.get(&a).cloned()).unwrap_or_default()
+        self.proj_of(sid).map(|p| crate::core::usage::seen(&self.chat.plan_book, &self.acct_id(p))).unwrap_or_default()
+    }
+    /// (0.15.0) A session on another machine: that machine keeps its account's plan windows; ask it (in the background)
+    /// and keep what it says here too (an older report never wins).
+    pub fn fetch_plan_limits(&mut self, sid: &str, cx: &mut gpui_kit::Context<Self>) {
+        let Some(p) = self.proj_of(sid) else { return };
+        let cwd = self.cwd_for(sid);
+        if !crate::core::remote::is_remote(&cwd) { return }
+        let (acct, book, s2) = (self.acct_id(p), self.chat.plan_book.clone(), sid.to_string());
+        cx.spawn(async move |w, cx| {
+            let r = cx.background_executor().spawn(async move { crate::core::remote::call(&cwd, "plan_limits", serde_json::json!({ "sid": s2 })) }).await;
+            let Some(seen) = r.ok().and_then(|v| serde_json::from_value::<crate::core::usage::Seen>(v).ok()) else { return };
+            if crate::core::usage::note(&book, &acct, seen) { let _ = w.update(cx, |_, cx| cx.notify()); }
+        }).detach();
     }
     /// A key or token in words: "Work (API key)", "Personal (token: no claude.ai connectors)".
     pub fn acct_words(&self, name: &str) -> String {
@@ -168,7 +181,7 @@ impl Workspace {
             let mut last = String::new();
             for _ in 0..300 {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
-                let found = w.update(cx, |w, _| w.terms.iter_mut().find(|t| t.id == tab).map(|t| re.find(&t.surf.parser.screen().contents()).map(|m| m.as_str().to_string()))).ok().flatten();
+                let found = w.update(cx, |w, _| w.terms.iter_mut().find(|t| t.id == tab).map(|t| re.find(&t.surf.screen().screen().contents()).map(|m| m.as_str().to_string()))).ok().flatten();
                 match found {
                     None => return, // the tab was closed
                     Some(None) => continue,

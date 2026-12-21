@@ -103,6 +103,9 @@ pub struct Settings {
     #[serde(rename = "uiZoom", default = "zoom11")] pub ui_zoom: f32,
     /// (0.11.1) the terminal's font size (0: 13)
     #[serde(rename = "termFont", default, skip_serializing_if = "is_zero_u")] pub term_font: u32,
+    /// (0.15.0) lines a terminal keeps above its screen (Settings → General "Terminal scrollback"; 0: the default, VS
+    /// Code's 1,000)
+    #[serde(rename = "termScrollback", default, skip_serializing_if = "is_zero_u")] pub term_scrollback: u32,
     #[serde(rename = "buildMode", default = "auto")] pub build_mode: String,
     #[serde(rename = "parallelBuilds", default = "auto")] pub parallel_builds: String,
     #[serde(rename = "javaHome", default)] pub java_home: String,
@@ -273,6 +276,13 @@ pub fn main_window_place() -> Option<WinPlace> {
 pub fn state_path() -> std::path::PathBuf {
     if let Ok(p) = std::env::var("TERN_NATIVE_STATE") { return p.into() }
     state_path_for(super::instance::n())
+}
+/// A file of this computer's Tern beside its state file, shared by every Tern window of this computer (`databases.json`,
+/// `plan-limits.json`); a test's own state file gets its own (`<stem>.<name>`).
+pub fn beside_state(name: &str) -> std::path::PathBuf {
+    let s = state_path();
+    let stem = s.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+    if stem == "state" || stem.starts_with("state-") { s.with_file_name(name) } else { s.with_file_name(format!("{stem}.{name}")) }
 }
 /// Tern open a second time (New Window): its own projects and sessions.
 pub fn state_path_for(n: u32) -> std::path::PathBuf {

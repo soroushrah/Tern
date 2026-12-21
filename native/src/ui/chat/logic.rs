@@ -86,9 +86,10 @@ pub struct Live {
     pub pending_before: HashMap<String, String>,
     pub turn_gen: HashMap<String, u64>,
     pub ctl_wait: HashMap<String, oneshot::Sender<Result<Value, String>>>,
-    /// (0.14.2) the plan windows Claude Code last sent with its answers, per account (`Workspace::acct_id`): a token's
-    /// limits come only this way, and two accounts never show each other's
-    pub rates: HashMap<String, crate::core::usage::Seen>,
+    /// (0.15.0) this computer's book of plan windows (`core::usage`): what its sessions' accounts last reported
+    /// (`Workspace::acct_id`; a token's limits come only this way, two accounts never show each other's), and what the
+    /// machine of a remote session said
+    pub plan_book: std::path::PathBuf,
     pub drafts: HashMap<String, String>,
     pub dirty: bool,
     /// how many times each session was changed: its conversation view redraws when this moves
@@ -879,8 +880,7 @@ impl Workspace {
     pub fn apply_ev(&mut self, id: &str, ev: Ev, _window: &mut Window, cx: &mut Context<Self>) {
         if let Ev::Rate { five, week } = &ev {
             let Some(acct) = self.proj_of(id).map(|p| self.acct_id(p)) else { return };
-            let r = self.chat.rates.entry(acct).or_default();
-            if five.is_some() { r.five = five.clone(); } if week.is_some() { r.week = week.clone(); }
+            crate::core::usage::note(&self.chat.plan_book, &acct, crate::core::usage::Seen { five: five.clone(), week: week.clone(), at: claude::now_ms() });
             return
         }
         let name = self.proj_of(id).map(|p| p.name.clone()).unwrap_or_default();

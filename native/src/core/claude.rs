@@ -106,7 +106,7 @@ pub enum PlanState { Pending, Approved, Rejected }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Block { Text, Thinking, Tool }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Window5 { pub used: f64, pub resets: u64 }
 
 /// A failed request Claude Code is retrying: shown instead of "Waiting for the model".
