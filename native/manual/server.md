@@ -9,7 +9,7 @@ is the Tern app started as `Tern --server`.
 ## Installing (Linux)
 
 - One line, as the user that should own the projects (no root needed):
-  `curl -fsSL https://github.com/soroushrah/Tern/releases/latest/download/install-server.sh | sh`
+  `curl -fsSL https://github.com/tern-ide/Tern/releases/latest/download/install-server.sh | sh`
 - It downloads the newest `tern-server` for the machine (x86_64 or aarch64 Linux; built on Debian bullseye, so it runs
   on glibc 2.31 and newer), checks its SHA-256, puts it in `~/.local/bin/tern-server`, installs the service (below),
   runs `tern-server doctor` and prints a pairing string. `TERN_NO_SERVICE=1` installs only.

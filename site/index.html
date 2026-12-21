@@ -7,7 +7,7 @@
 <meta name="description" content="Tern is a free Mac IDE, its source open to everyone, built around Claude Code: you and your agents work in one place. Drawn on the GPU, it runs in about 100 MB of memory.">
 <meta property="og:title" content="Tern: a light Mac IDE with Claude Code built in">
 <meta property="og:description" content="Claude Code's full chat, a real editor, terminals and remote Macs, in about 100 MB of memory. Free, with its source open.">
-<meta property="og:image" content="https://soroushrah.github.io/Tern/img/tern-dark.png">
+<meta property="og:image" content="https://tern-ide.github.io/Tern/img/tern-dark.png">
 <link rel="icon" type="image/png" href="img/favicon.png">
 <style>
   :root {
@@ -105,7 +105,7 @@
       <a href="#features">Features</a>
       <a href="#install">Install</a>
       <a href="#contribute">Contribute</a>
-      <a href="https://github.com/soroushrah/Tern">GitHub</a>
+      <a href="https://github.com/tern-ide/Tern">GitHub</a>
     </nav>
   </div>
 </header>
@@ -116,10 +116,10 @@
     <h1>A light Mac IDE with<br>Claude Code built in</h1>
     <p class="lead">Claude Code's full chat, a real editor, terminals and your other Macs in one window: you steer, your agents build. Drawn on the GPU, Tern runs in about 100 MB of memory.</p>
     <div class="ctas">
-      <a class="btn primary dl" id="download" href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.dmg">Download for Mac</a>
-      <a class="btn ghost" href="https://github.com/soroushrah/Tern">View on GitHub</a>
+      <a class="btn primary dl" id="download" href="https://github.com/tern-ide/Tern/releases/latest/download/Tern.dmg">Download for Mac</a>
+      <a class="btn ghost" href="https://github.com/tern-ide/Tern">View on GitHub</a>
     </div>
-    <div class="meta"><span id="version">Latest release</span> · macOS 13 or newer · Apple silicon (M1 and newer) · Free · Source available (<a href="https://github.com/soroushrah/Tern/blob/main/LICENSE">FSL-1.1</a>)</div>
+    <div class="meta"><span id="version">Latest release</span> · macOS 13 or newer · Apple silicon (M1 and newer) · Free · Source available (<a href="https://github.com/tern-ide/Tern/blob/main/LICENSE">FSL-1.1</a>)</div>
 
     <div class="shot">
       <div class="switch"><button class="on" data-img="img/tern-dark.png">Dark</button><button data-img="img/tern-light.png">Light</button></div>
@@ -150,7 +150,7 @@
         <h2>Install</h2>
         <p class="sub">Tern needs a Mac with an Apple chip and macOS 13 or newer.</p>
         <ol class="steps">
-          <li><strong>Download</strong> <a class="dl" id="dl-dmg" href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.dmg">Tern.dmg</a>, open it and drag Tern into Applications. Prefer an installer? <a id="dl-pkg" href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.pkg">Tern.pkg</a> also adds the <code class="inline">tern</code> command (with the .dmg: Tern menu → Install 'tern' Command…).</li>
+          <li><strong>Download</strong> <a class="dl" id="dl-dmg" href="https://github.com/tern-ide/Tern/releases/latest/download/Tern.dmg">Tern.dmg</a>, open it and drag Tern into Applications. Prefer an installer? <a id="dl-pkg" href="https://github.com/tern-ide/Tern/releases/latest/download/Tern.pkg">Tern.pkg</a> also adds the <code class="inline">tern</code> command (with the .dmg: Tern menu → Install 'tern' Command…).</li>
           <li><strong>Open it.</strong> Tern is not notarized yet, so the first time macOS may say it can't be opened: go to System Settings → Privacy &amp; Security, click <em>Open Anyway</em>, and open Tern again.</li>
           <li><strong>Claude Code.</strong> If it isn't installed or you aren't signed in, the chat shows a card that does it for you.</li>
         </ol>
@@ -171,21 +171,21 @@ tern src/app.py     # open a file in its project</pre>
         <h2>Make Tern better</h2>
         <p class="sub">Tern is free, its source is open under the Functional Source License (FSL-1.1: use it for anything except selling a competing product; each version becomes Apache 2.0 after two years), and it gets better with every person who uses it and says what's missing. You don't need to write code to help.</p>
         <div class="links">
-          <a href="https://github.com/soroushrah/Tern/issues/new?template=bug_report.yml">Report a bug<span>What you did, what you expected, what happened.</span></a>
-          <a href="https://github.com/soroushrah/Tern/issues/new?template=feature_request.yml">Suggest an improvement<span>Something you miss from your old IDE, or an idea.</span></a>
-          <a href="https://github.com/soroushrah/Tern/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22">Pick a good first issue<span>Small, well-described tasks, such as giving a Claude command its own screen.</span></a>
+          <a href="https://github.com/tern-ide/Tern/issues/new?template=bug_report.yml">Report a bug<span>What you did, what you expected, what happened.</span></a>
+          <a href="https://github.com/tern-ide/Tern/issues/new?template=feature_request.yml">Suggest an improvement<span>Something you miss from your old IDE, or an idea.</span></a>
+          <a href="https://github.com/tern-ide/Tern/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22">Pick a good first issue<span>Small, well-described tasks, such as giving a Claude command its own screen.</span></a>
         </div>
       </div>
       <div>
         <h2>Build it</h2>
         <p class="sub">Tern is written in Rust with GPUI. You need Rust, Node.js and a Mac.</p>
-        <pre>git clone https://github.com/soroushrah/Tern
+        <pre>git clone https://github.com/tern-ide/Tern
 cd Tern
 npm ci
 cd native
 cargo test
 cargo run --release</pre>
-        <p class="sub" style="margin-top:22px">Then read <a href="https://github.com/soroushrah/Tern/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>. Changes come in as pull requests; the tests run on every one.</p>
+        <p class="sub" style="margin-top:22px">Then read <a href="https://github.com/tern-ide/Tern/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>. Changes come in as pull requests; the tests run on every one.</p>
       </div>
     </div>
   </section>
@@ -212,7 +212,7 @@ cargo run --release</pre>
         <div class="path"><b>System Settings</b><i>›</i><b>Privacy &amp; Security</b><i>›</i><b>Open Anyway</b></div>
         <a class="btn ghost small" href="x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension">Open Privacy &amp; Security</a></div></li>
     </ol>
-    <p class="guide-foot">Download didn't start? <a href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.dmg">Download Tern.dmg</a> · or the <a href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.pkg">.pkg installer</a></p>
+    <p class="guide-foot">Download didn't start? <a href="https://github.com/tern-ide/Tern/releases/latest/download/Tern.dmg">Download Tern.dmg</a> · or the <a href="https://github.com/tern-ide/Tern/releases/latest/download/Tern.pkg">.pkg installer</a></p>
   </div>
 </div>
 
@@ -228,7 +228,7 @@ cargo run --release</pre>
     document.getElementById('shot').src = b.dataset.img;
   });
   // the download links always work (releases/latest/download/Tern.dmg is the newest); this only shows the version number
-  fetch('https://api.github.com/repos/soroushrah/Tern/releases/latest')
+  fetch('https://api.github.com/repos/tern-ide/Tern/releases/latest')
     .then(r => r.ok ? r.json() : Promise.reject())
     .then(rel => { const v = (rel.tag_name || '').replace(/^v/, ''); if (v) document.getElementById('version').textContent = 'Version ' + v; })
     .catch(() => {});

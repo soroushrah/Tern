@@ -23,7 +23,7 @@ fn ssh_bin() -> String {
     "ssh".into()
 }
 /// The installer, as the release publishes it.
-pub const INSTALL_URL: &str = "https://github.com/soroushrah/Tern/releases/latest/download/install-server.sh";
+pub const INSTALL_URL: &str = "https://github.com/tern-ide/Tern/releases/latest/download/install-server.sh";
 /// The command run on the server (TERN_DL: tests and mirrors point it elsewhere).
 pub fn install_command() -> String {
     match std::env::var("TERN_DL") { Ok(dl) => format!("curl -fsSL {dl}/install-server.sh | TERN_DL={dl} sh"), Err(_) => format!("curl -fsSL {INSTALL_URL} | sh") }
