@@ -62,7 +62,7 @@ Tern has a built-in database client for MariaDB, MySQL, PostgreSQL, Oracle, SQL 
 - (0.15.0) DuckDB: a file, like SQLite (no host, no Connect: it opens where it is), and SQL over CSV, Parquet and JSON
   files (`SELECT * FROM 'sales.csv'`, `read_parquet('x.parquet')`, `read_json_auto('x.json')`). Its engine is not in the
   app: the first time a DuckDB connection is used on a machine, Tern downloads DuckDB's official library for that
-  machine (DuckDB 2.0.1 from DuckDB's GitHub release, about 25 MB; macOS, Linux Intel and ARM), checks it against the
+  machine (DuckDB 2.0.1 from DuckDB's GitHub release, 18–26 MB; macOS, Linux Intel and ARM), checks it against the
   SHA-256 written in Tern (a wrong one is never kept), puts it in `~/.tern/duckdb/2.0.1/` only once complete, and loads it
   then (never at start). Meanwhile the connection's row says the step ("Downloading DuckDB… 12 of 26 MB"), and the
   dialog's Test result too; it works offline afterwards. A failed download is said once, in plain words, and tried
