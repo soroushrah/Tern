@@ -42,11 +42,16 @@ Never point a test run at `~/.tern/native/state.json`.
 
 ## Releases
 
-Pushing never releases anything. `.github/workflows/ci.yml` tests every pull request and push to `main`.
+Pushing a branch never releases anything. `.github/workflows/ci.yml` tests every pull request and push to `main` and
+builds the release app (`release-build`).
 A `v*` tag releases: `.github/workflows/release-native.yml` takes the version from the tag, builds, and attaches `Tern-<v>.zip`, `Tern-<v>.pkg` and `latest.json` to the release. Installed apps update
 from `releases/latest/download/latest.json`. Details: [RELEASING.md](RELEASING.md).
 
 - Only the maintainer creates `v*` tags (a repository ruleset enforces it). Do not create or push tags unless asked.
+- (0.15.0) The automatic way: a pull request that carries the new version (`native/Cargo.toml`, `Cargo.lock`,
+  `native/manual/CHECKED`) and is the owner's merges itself when CI is green (`auto-merge.yml`), and the merge tags and
+  releases it (`auto-release.yml`). Both need the owner's setup (RELEASING.md); `native/scripts/release.sh` stays the
+  manual way. A builder's job then ends at "push and open the pull request".
 - Commit messages can become the release notes: write them as a change a user would notice.
 - The updater lives in `native/src/core/update.rs` (check, download, verify, swap) and `native/src/ui/update.rs` (card, chip).
   Keep its checks: checksum, bundle id `dev.tern.ide`, version, `codesign --verify`.

@@ -1,0 +1,71 @@
+# After a merge to main: when native/Cargo.toml says a version newer than every v* tag, check it as
+# native/scripts/release.sh does and push its tag. The tag starts the release (release-native.yml) exactly as a tag pushed
+# by release.sh does. A pull request that releases carries its version in native/Cargo.toml and native/manual/CHECKED;
+# its "## Release notes" section (lines starting with "- "), if it has one, becomes the release notes, else the commit
+# messages since the last version do.
+# The tag is pushed with the owner's token (RELEASE_TOKEN in the `release` environment): a tag pushed with the workflow's
+# own token would start no workflow, and only the owner may create v* tags. Without RELEASE_TOKEN nothing is tagged.
+# native/scripts/release.sh stays the manual way. RELEASING.md has the setup.
+name: Release a new version
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 10
+    env:
+      SET_UP: ${{ secrets.RELEASE_TOKEN != '' }}
+    steps:
+      - name: Set up?
+        if: env.SET_UP != 'true'
+        run: |
+          echo "Auto-release is not set up (no RELEASE_TOKEN in the release environment): nothing tagged."
+
+      - uses: actions/checkout@v4
+        if: env.SET_UP == 'true'
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN }}
+
+      - name: A new version?
+        if: env.SET_UP == 'true'
+        id: v
+        run: |
+          V=$(grep '^version' native/Cargo.toml | head -1 | cut -d'"' -f2)
+          LAST=$(git tag -l 'v*' | sed 's/^v//' | sort -V | tail -1)
+          echo "native/Cargo.toml: $V · newest tag: v${LAST:-none}"
+          if git rev-parse -q --verify "refs/tags/v$V" >/dev/null; then echo "v$V exists: nothing to release."; exit 0; fi
+          if [ -n "$LAST" ] && [ "$(printf '%s\n%s\n' "$LAST" "$V" | sort -V | tail -1)" != "$V" ]; then echo "$V is not newer than v$LAST: nothing to release."; exit 0; fi
+          # release.sh's checks: a version, Claude's manual checked for it
+          echo "$V" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "::error::native/Cargo.toml's version $V is not a version like 1.2.3"; exit 1; }
+          [ "$(tr -d ' \n' < native/manual/CHECKED)" = "$V" ] || { echo "::error::native/manual/CHECKED is not $V: check every topic of native/manual against this release, then write $V there"; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Tag it (this starts the release)
+        if: steps.v.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          V: ${{ steps.v.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          # the notes: the merged pull request's "## Release notes" section, else (a plain tag) the commit messages
+          PR=$(gh api "repos/$REPO/commits/$GITHUB_SHA/pulls" --jq '.[0].number // empty' || true)
+          [ -z "$PR" ] || gh pr view "$PR" -R "$REPO" --json body --jq .body | tr -d '\r' \
+            | awk '/^## /{on = ($0 ~ /^## Release notes/); next} on && /^- /' > notes.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -s notes.md ]; then cat notes.md; git tag -a "v$V" -F notes.md; else git tag "v$V"; fi
+          git push origin "refs/tags/v$V"
+          echo "Pushed v$V: the release builds in \"Release Tern\"."
