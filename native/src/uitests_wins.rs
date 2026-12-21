@@ -47,7 +47,7 @@ fn displays(side: Side) -> Vec<Screen> {
 fn all_pieces(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> BTreeSet<(String, String)> {
     cx.read(|cx| { let w = ws.read(cx);
         let mut s: BTreeSet<(String, String)> = BTreeSet::new();
-        for p in &w.saved.projects { s.insert(("project".into(), p.id.clone())); for t in &p.tabs { s.insert(("file".into(), t.path.clone())); } for x in &p.sessions { s.insert(("session".into(), x.id.clone())); } }
+        for p in &w.saved.projects { s.insert(("project".into(), p.id.clone())); for t in crate::core::editx::open_files(p) { s.insert(("file".into(), t)); } for x in &p.sessions { s.insert(("session".into(), x.id.clone())); } }
         for t in &w.db.tabs { s.insert(("db".into(), t.id.clone())); }
         for t in &w.web.tabs { s.insert(("web".into(), t.id.clone())); }
         for t in &w.terms { s.insert(("term".into(), t.id.clone())); }
@@ -1203,4 +1203,254 @@ fn places_are_asked_of_the_desktop_only() {
         for (i, l) in text.lines().enumerate() { if l.trim_start().starts_with("//") { continue } for b in banned { if l.contains(b) { bad.push(format!("{name}:{}: {b}", i + 1)); } } }
     }
     assert!(bad.is_empty(), "places asked outside ui/desk.rs:\n{}", bad.join("\n"));
+}
+
+// ---------------------------------------------------------------------------------------------- tab bars (0.15.0)
+
+/// The tab bars, one row each: how to fill one with many tabs (`Own`: the tabs of a window of its own).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Bar { Project, File, Session, Term, Db, Web, Own }
+const BARS: [Bar; 7] = [Bar::Project, Bar::File, Bar::Session, Bar::Term, Bar::Db, Bar::Web, Bar::Own];
+/// A title too long for a tab of any bar.
+const LONG: &str = "a-rather-long-title-that-never-fits-in-one-tab";
+/// A bar with many tabs, the last one shown, in a window `w` points wide.
+struct Many { h: AnyWindowHandle, ws: Entity<Workspace>, win: u64, bar: &'static str, tabs: Vec<String>, titles: Vec<String>, end: Vec<&'static str> }
+fn many(cx: &mut TestAppContext, b: Bar, n: usize, w: f32) -> Many {
+    let tag = format!("bars-{b:?}-{n}");
+    let mut st = match b { Bar::Db => db_state(json!([db_conn("c1", "dev")])), Bar::File => files_state(&tag).0, _ => state(json!([]), json!({})) };
+    let root = st["projects"][0]["root"].as_str().unwrap().to_string();
+    if b != Bar::Session { st["layout"]["claudeOpen"] = json!(false); }
+    let mut titles: Vec<String> = (0..n).map(|i| format!("{LONG}-{i}")).collect();
+    match b {
+        Bar::Project => {
+            let ps: Vec<serde_json::Value> = (0..n).map(|i| { let r = std::env::temp_dir().join(format!("tern-{tag}-{}-{i}", std::process::id())); let _ = std::fs::create_dir_all(&r);
+                json!({"id": format!("p{i}"), "name": titles[i], "root": r.to_string_lossy(), "color": "#7aa2ff", "tabs": [], "sessions": [], "split": "1", "panes": []}) }).collect();
+            st["projects"] = json!(ps); st["activeId"] = json!(format!("p{}", n - 1));
+        }
+        Bar::File => {
+            let paths: Vec<String> = titles.iter().map(|t| format!("{root}/{t}.txt")).collect();
+            for p in &paths { std::fs::write(p, "x").unwrap(); }
+            st["projects"][0]["tabs"] = json!(paths.iter().map(|p| json!({"path": p})).collect::<Vec<_>>()); st["projects"][0]["active"] = json!(paths[n - 1]);
+            titles = paths.iter().map(|p| p.strip_prefix(&format!("{root}/")).unwrap().to_string()).collect();
+        }
+        Bar::Session => {
+            let ss: Vec<serde_json::Value> = (0..n).map(|i| json!({"id": format!("s{i}"), "title": titles[i], "mode": "acceptEdits", "msgs": [], "status": "done", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 0})).collect();
+            st["projects"][0]["sessions"] = json!(ss); st["projects"][0]["activeSession"] = json!(format!("s{}", n - 1)); st["projects"][0]["panes"] = json!([format!("s{}", n - 1)]);
+        }
+        _ => {}
+    }
+    let (h, ws) = crate::uitests::open_sized(cx, st, w, 700.);
+    let pid = cx.read(|cx| ws.read(cx).saved.active_id.clone().unwrap());
+    let term = |w: &mut Workspace, i: usize, title: &str, cx: &mut gpui_kit::Context<Workspace>| { let id = format!("tb{i}"); let root = w.project().unwrap().root.clone();
+        w.terms.push(crate::ui::terminal::TermTab { id: id.clone(), proj: w.saved.active_id.clone().unwrap(), title: title.to_string(), cmd: Some("true".into()), cwd: root, surf: crate::ui::termsurface::TermSurface::new(cx), pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None }); id };
+    let (win, bar, tabs, end): (u64, &'static str, Vec<String>, Vec<&'static str>) = match b {
+        Bar::Project => (MAIN, "project", (0..n).map(|i| format!("ptab-p{i}")).collect(), vec!["open-folder", "connect-mac"]),
+        Bar::File => { let ps: Vec<String> = cx.read(|cx| ws.read(cx).project().unwrap().tabs.iter().map(|t| format!("tab:{}", t.path)).collect()); (MAIN, "file", ps, vec![]) }
+        Bar::Session => (MAIN, "session", (0..n).map(|i| format!("stab-s{i}")).collect(), vec!["new-session", "new-wt"]),
+        Bar::Term => { let t2 = titles.clone(); let ids: Vec<String> = cx.update(|cx| ws.update(cx, |w, cx| { let ids: Vec<String> = (0..n).map(|i| term(w, i, &t2[i], cx)).collect(); w.show_term = true; w.active_term = ids.last().cloned(); ids }));
+            (MAIN, "term", ids.iter().map(|i| format!("tt-{i}")).collect(), vec!["new-term"]) }
+        Bar::Db => { let t2 = titles.clone(); let ids: Vec<String> = cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_db(cx); let ids: Vec<String> = (0..n).map(|_| w.db_open_console("c1", "shop", None, window, cx)).collect(); for (i, id) in ids.iter().enumerate() { if let Some(t) = w.db.tabs.iter_mut().find(|t| t.id == *id) { t.title = t2[i].clone(); } } ids })).unwrap();
+            (MAIN, "db", ids.iter().map(|i| format!("dbtab-{i}")).collect(), vec!["db-tab-new"]) }
+        Bar::Web => { let t2 = titles.clone(); let ids: Vec<String> = cx.update(|cx| ws.update(cx, |w, cx| { let ids: Vec<String> = (0..n).map(|i| w.web_open(&format!("localhost:{}", 4000 + i), cx)).collect(); for (i, id) in ids.iter().enumerate() { if let Some(t) = w.web.tabs.iter_mut().find(|t| t.id == *id) { t.title = t2[i].clone(); } } ids }));
+            titles = titles.iter().enumerate().map(|(i, t)| format!("{t}\nlocalhost:{}", 4000 + i)).collect();
+            let _ = cx.read(|cx| ws.read(cx).web.tabs.iter().map(|t| t.url.clone()).collect::<Vec<_>>());
+            (MAIN, "web", ids.iter().map(|i| format!("webtab-{i}")).collect(), vec!["web-newtab"]) }
+        Bar::Own => { let t2 = titles.clone(); let (id, ids) = cx.update(|cx| ws.update(cx, |w, cx| { let ids: Vec<String> = (0..n).map(|i| term(w, i, &t2[i], cx)).collect();
+                let pc = |x: &String| Piece { kind: "term".into(), id: x.clone(), pid: pid.clone() };
+                let id = w.move_to_new_window(pc(&ids[0]), Some(dpt(100., 100.)), cx); for x in &ids[1..] { w.move_to_window(pc(x), id, None, cx); } (id, ids) }));
+            (id, "any", ids.iter().map(|i| format!("wtab-term:{i}")).collect(), vec![]) }
+    };
+    // a page's tooltip says its title and address (the address it was opened at)
+    if b == Bar::Web { let urls: Vec<String> = cx.read(|cx| ws.read(cx).web.tabs.iter().map(|t| t.url.clone()).collect()); titles = titles.iter().zip(urls).map(|(t, u)| format!("{}\n{u}", t.split('\n').next().unwrap())).collect(); }
+    frame_all(cx, &ws, h);
+    Many { h, ws, win, bar, tabs, titles, end }
+}
+/// Where a probe is drawn in window `win` (window-local), drawn now.
+fn probe_in(cx: &mut TestAppContext, ws: &Entity<Workspace>, win: u64, name: &str) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+    frame_win(cx, ws, win);
+    crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn in window {win}"))
+}
+
+/// (0.15.0, the owner: "the + is pushed out when there are many tabs") Every bar, 40 tabs at a narrow width: its end
+/// buttons ("+" and the like) are drawn whole inside the window, after the tabs (never under them); each tab shrank
+/// to the smallest tab and no further (then the bar scrolls); the tab shown is scrolled into view, inside the bar.
+fn plus_stays(cx: &mut TestAppContext, b: Bar) {
+    let m = many(cx, b, 40, 900.);
+    let wh = handle(cx, &m.ws, m.win);
+    let vw = cx.update_window(wh, |_, window, _| window.viewport_size()).unwrap();
+    frame_win(cx, &m.ws, m.win);
+    let strip = cx.read(|cx| m.ws.read(cx).wins.geo.borrow().get(&(m.win, format!("bar:{}", m.bar))).copied()).unwrap_or_else(|| panic!("{b:?}: the bar's place is recorded"));
+    let right = strip.origin.x + strip.size.width;
+    assert!(right <= vw.width, "{b:?}: the bar ends inside the window: {strip:?} in {vw:?}");
+    for e in &m.end {
+        let r = probe_in(cx, &m.ws, m.win, e);
+        assert!(r.origin.x >= right - px(0.5) && r.origin.x + r.size.width <= vw.width + px(0.5), "{b:?}: {e} is whole, after the tabs, inside the window: {r:?}, tabs end at {right:?}, window {vw:?}");
+    }
+    let (tmin, tmax) = (crate::ui::tablift::TAB_MIN, crate::ui::tablift::TAB_MAX);
+    for t in [&m.tabs[0], &m.tabs[20]] { let r = probe_in(cx, &m.ws, m.win, t); assert!(f32::from(r.size.width) >= tmin - 0.5 && f32::from(r.size.width) <= tmax + 0.5, "{b:?}: {t} is {r:?} wide"); }
+    let last = probe_in(cx, &m.ws, m.win, m.tabs.last().unwrap());
+    assert!(last.origin.x >= strip.origin.x - px(0.5) && last.origin.x + last.size.width <= right + px(0.5), "{b:?}: the tab shown is scrolled into view: {last:?} in {strip:?}");
+    let first = probe_in(cx, &m.ws, m.win, &m.tabs[0]);
+    assert!(first.origin.x + first.size.width <= strip.origin.x + px(0.5), "{b:?}: 40 tabs do not fit: the bar scrolled ({first:?} left of {strip:?})");
+}
+#[gpui_kit::test] fn the_plus_stays_with_40_project_tabs(cx: &mut TestAppContext) { plus_stays(cx, Bar::Project) }
+#[gpui_kit::test] fn the_bar_scrolls_with_40_file_tabs(cx: &mut TestAppContext) { plus_stays(cx, Bar::File) }
+#[gpui_kit::test] fn the_plus_stays_with_40_session_tabs(cx: &mut TestAppContext) { plus_stays(cx, Bar::Session) }
+#[gpui_kit::test] fn the_plus_stays_with_40_terminal_tabs(cx: &mut TestAppContext) { plus_stays(cx, Bar::Term) }
+#[gpui_kit::test] fn the_plus_stays_with_40_database_tabs(cx: &mut TestAppContext) { plus_stays(cx, Bar::Db) }
+#[gpui_kit::test] fn the_plus_stays_with_40_page_tabs(cx: &mut TestAppContext) { plus_stays(cx, Bar::Web) }
+#[gpui_kit::test] fn the_bar_scrolls_with_40_tabs_in_a_window_of_its_own(cx: &mut TestAppContext) { plus_stays(cx, Bar::Own) }
+
+/// Which tab tooltip shows now (its text), if any.
+fn tip_now(cx: &mut TestAppContext, ws: &Entity<Workspace>, win: u64) -> Option<String> {
+    frame_win(cx, ws, win);
+    crate::ui::kit::PROBES.with(|p| p.borrow().keys().find_map(|k| k.strip_prefix("tabtip:").map(str::to_string)))
+}
+/// (0.15.0) A cut-off title is seen whole: on hover the tab's tooltip says its full title (VS Code and Chrome show it
+/// on every tab), and a long press (a finger has no hover) shows the same tooltip under the tab until a moment after
+/// the press ends; a short press shows nothing. Every bar, through the one path (`Workspace::bar_tab`).
+fn titles_are_seen(cx: &mut TestAppContext, b: Bar) {
+    let m = many(cx, b, 6, 900.);
+    let (h, ws, win) = (m.h, m.ws.clone(), m.win);
+    let i = 4;
+    let want = m.titles[i].clone();
+    let r = probe_in(cx, &ws, win, &m.tabs[i]);
+    let c = point(r.origin.x + r.size.width / 2., r.origin.y + r.size.height / 2.);
+    // hover
+    let wh = handle(cx, &ws, win);
+    ev(cx, wh, PlatformInput::MouseMove(MouseMoveEvent { position: c, pressed_button: None, modifiers: Modifiers::default() }));
+    frame_win(cx, &ws, win);
+    cx.executor().advance_clock(std::time::Duration::from_millis(800)); cx.run_until_parked();
+    let tip = tip_now(cx, &ws, win);
+    assert!(tip.as_deref().is_some_and(|t| t.starts_with(&want)), "{b:?}: hover shows the full title {want:?}: {tip:?}");
+    // away from it, then a long press (on the desktop: the pointer and its button)
+    ev(cx, wh, PlatformInput::MouseMove(MouseMoveEvent { position: point(px(450.), px(600.)), pressed_button: None, modifiers: Modifiers::default() }));
+    cx.executor().advance_clock(std::time::Duration::from_millis(800)); cx.run_until_parked();
+    let mut x = H::new(cx, ws.clone(), h, Side::One, &format!("tips {b:?}"));
+    if win != MAIN { x.d.set_frame(win, drect(100., 100., 900., 600.)); x.d.to_front(win); }
+    x.d.set_frame(MAIN, drect(0., 25., 900., 700.));
+    x.settle();
+    let p = x.at(win, &m.tabs[i], false);
+    x.press(win, p);
+    x.cx.executor().advance_clock(std::time::Duration::from_millis(200)); x.cx.run_until_parked();
+    assert!(x.read(|w| w.wins.held.as_ref().is_some_and(|h| h.view.is_none())), "{b:?}: not yet: a press is not a long press");
+    x.cx.executor().advance_clock(std::time::Duration::from_millis(500)); x.cx.run_until_parked();
+    let tip = tip_now(x.cx, &ws, win);
+    assert!(tip.as_deref().is_some_and(|t| t.starts_with(&want)), "{b:?}: a long press shows the full title {want:?}: {tip:?}");
+    x.release(true);
+    assert!(tip_now(x.cx, &ws, win).is_some(), "{b:?}: it stays a moment after the press ends");
+    x.cx.executor().advance_clock(std::time::Duration::from_millis(1600)); x.cx.run_until_parked();
+    assert!(x.read(|w| w.wins.held.is_none()), "{b:?}: then it goes");
+    // a short press: nothing
+    x.press(win, p);
+    x.cx.executor().advance_clock(std::time::Duration::from_millis(100)); x.cx.run_until_parked();
+    x.release(true);
+    x.cx.executor().advance_clock(std::time::Duration::from_millis(800)); x.cx.run_until_parked();
+    assert!(x.read(|w| w.wins.held.is_none()), "{b:?}: a short press shows nothing");
+}
+#[gpui_kit::test] fn a_project_tabs_full_title_shows(cx: &mut TestAppContext) { titles_are_seen(cx, Bar::Project) }
+#[gpui_kit::test] fn a_file_tabs_full_title_shows(cx: &mut TestAppContext) { titles_are_seen(cx, Bar::File) }
+#[gpui_kit::test] fn a_session_tabs_full_title_shows(cx: &mut TestAppContext) { titles_are_seen(cx, Bar::Session) }
+#[gpui_kit::test] fn a_terminal_tabs_full_title_shows(cx: &mut TestAppContext) { titles_are_seen(cx, Bar::Term) }
+#[gpui_kit::test] fn a_database_tabs_full_title_shows(cx: &mut TestAppContext) { titles_are_seen(cx, Bar::Db) }
+#[gpui_kit::test] fn a_page_tabs_full_title_shows(cx: &mut TestAppContext) { titles_are_seen(cx, Bar::Web) }
+#[gpui_kit::test] fn a_window_tabs_full_title_shows(cx: &mut TestAppContext) { titles_are_seen(cx, Bar::Own) }
+#[allow(dead_code)] const _BARS: [Bar; 7] = BARS;
+
+/// (0.15.0, item 4 of the bars; the regression of 0.14.2 "Sorting in a scrolled tab bar stays inside the visible bar")
+/// A row of the harness per bar: 15 tabs at a narrow width, scrolled to the tab shown (the last). Sorting there: the
+/// grabbed tab is drawn under the pointer inside the bar as it is seen (never where the scrolled canvas starts, far
+/// left), the order changes live, and nothing tears off; let go, it stays sorted.
+fn sorting_in_a_scrolled_bar(cx: &mut TestAppContext, b: Bar) {
+    let m = many(cx, b, 15, 900.);
+    let (n, win, bar) = (m.tabs.len(), m.win, m.bar);
+    let mut x = H::new(cx, m.ws.clone(), m.h, Side::One, &format!("scrolled {b:?}"));
+    x.d.set_frame(MAIN, drect(0., 25., 900., 700.));
+    if win != MAIN { x.d.set_frame(win, drect(100., 100., 900., 600.)); x.d.to_front(win); }
+    x.settle();
+    let seen = |x: &mut H| x.read(|w| w.wins.geo_on_desk(win, &format!("bar:{bar}"))).expect("the bar's place");
+    let first = x.at(win, &m.tabs[0], false);
+    let strip = seen(&mut x);
+    assert!(first.x < strip.x, "{b:?}: the bar is scrolled (its first tab is out of view, left of {strip:?})");
+    let items = |x: &mut H| x.read(|w| w.bar_items(win, bar));
+    let o0 = items(&mut x);
+    let (grab, past) = (x.at(win, &m.tabs[n - 2], false), x.at(win, &m.tabs[n - 1], false));
+    assert!(grab.x > strip.x && grab.x < strip.x + strip.w, "{b:?}: the tab grabbed is in view");
+    let lifted = |x: &mut H| { let key = x.read(|w| w.wins.lift.as_ref().map(|l| (l.bar.clone(), l.kind.clone(), l.id.clone()))).expect("lifted"); let k = if win == MAIN { crate::ui::wins::main_key(&key.0, &key.2) } else { format!("tab:{}:{}", key.1, key.2) }; x.read(|w| w.wins.geo_on_desk(win, &format!("drawn:{k}"))).expect("drawn") };
+    x.press(win, grab); x.to(dpt(grab.x + 3., grab.y + 1.));
+    x.drag(dpt(grab.x + 3., grab.y + 1.), dpt(past.x + 12., past.y), 4);
+    let r = lifted(&mut x);
+    assert!(r.x >= strip.x - 1. && r.x + r.w <= strip.x + strip.w + 1., "{b:?}: drawn inside the bar as seen: {r:?} in {strip:?}");
+    assert_ne!(items(&mut x), o0, "{b:?}: the others made room, live");
+    // to the bar's visible start: kept there (the scrolled canvas starts far to the left of it)
+    x.drag(dpt(past.x + 12., past.y), dpt(strip.x + 2., grab.y), 4);
+    let r = lifted(&mut x);
+    assert!((r.x - strip.x).abs() < 4., "{b:?}: kept at the start of the bar as seen: {r:?} in {strip:?}");
+    x.drag(dpt(strip.x + 2., grab.y), dpt(past.x + 12., past.y), 4);
+    x.release(true);
+    let o = items(&mut x);
+    let id = |p: &str| p.rsplit_once(':').map(|(_, i)| i.to_string()).unwrap_or_default();
+    let _ = id;
+    assert!(x.read(|w| w.wins.list.iter().all(|w2| w2.id == win || w2.id == MAIN)), "{b:?}: nothing torn off");
+    assert_eq!(o.len(), o0.len(), "{b:?}: no tab lost");
+    assert_eq!(o.last(), o0.get(n - 2), "{b:?}: let go: it is the last tab now: {o:?}");
+}
+#[gpui_kit::test] fn sorting_in_a_scrolled_project_bar_stays_in_view(cx: &mut TestAppContext) { sorting_in_a_scrolled_bar(cx, Bar::Project) }
+#[gpui_kit::test] fn sorting_in_a_scrolled_file_bar_stays_in_view(cx: &mut TestAppContext) { sorting_in_a_scrolled_bar(cx, Bar::File) }
+#[gpui_kit::test] fn sorting_in_a_scrolled_session_bar_stays_in_view(cx: &mut TestAppContext) { sorting_in_a_scrolled_bar(cx, Bar::Session) }
+#[gpui_kit::test] fn sorting_in_a_scrolled_terminal_bar_stays_in_view(cx: &mut TestAppContext) { sorting_in_a_scrolled_bar(cx, Bar::Term) }
+#[gpui_kit::test] fn sorting_in_a_scrolled_database_bar_stays_in_view(cx: &mut TestAppContext) { sorting_in_a_scrolled_bar(cx, Bar::Db) }
+#[gpui_kit::test] fn sorting_in_a_scrolled_page_bar_stays_in_view(cx: &mut TestAppContext) { sorting_in_a_scrolled_bar(cx, Bar::Web) }
+#[gpui_kit::test] fn sorting_in_a_scrolled_window_bar_stays_in_view(cx: &mut TestAppContext) { sorting_in_a_scrolled_bar(cx, Bar::Own) }
+
+/// (0.15.0, the owner: "the second group's tabs were never draggable") The tabs of a split editor (View → Split) are
+/// bars like every other, through the same drag: sorted inside either group (the lifted tab), moved to the other group
+/// (as VS Code and JetBrains), torn off into a window of their own from the second group, joined back onto the first
+/// group's bar; a group a drag empties closes when the drag ends (VS Code).
+#[gpui_kit::test]
+fn split_editor_tabs_follow_the_drag_rules(cx: &mut TestAppContext) {
+    let Setup { h, ws, a, b, c } = setup(cx, Kind::File);
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(p) = w.project_mut() { crate::core::editx::split_open(p, false, &[]).unwrap(); } w.persist(); cx.notify(); }));
+    let mut x = H::new(cx, ws, h, Side::One, "split");
+    let group = |x: &mut H, i: usize| x.read(|w| crate::core::editx::group(w.project().unwrap(), i).tabs);
+    let g1 = |p: &Piece| format!("tab@1:{}", p.id);
+    assert_eq!((group(&mut x, 0), group(&mut x, 1)), (vec![a.id.clone(), b.id.clone()], vec![c.id.clone()]), "split: the open file went right");
+    // 1. sorted inside the first group (the one without the keyboard): lifted, live
+    let (pa, pb) = (x.at(MAIN, &main_probe(&a), false), x.at(MAIN, &main_probe(&b), false));
+    x.press(MAIN, pa); x.to(dpt(pa.x + 3., pa.y + 1.));
+    assert!(x.read(|w| w.wins.lift.as_ref().is_some_and(|l| l.bar == "file" && l.id == a.id)), "the tab is lifted in its group's bar");
+    x.drag(pa, dpt(pb.x + 8., pb.y), 4); x.release(true);
+    assert_eq!(group(&mut x, 0), vec![b.id.clone(), a.id.clone()], "sorted in the first group");
+    // 2. to the second group, before its tab: it goes there and that group shows it, with the keyboard
+    let (pa, pc) = (x.at(MAIN, &main_probe(&a), false), x.at(MAIN, &g1(&c), true));
+    x.press(MAIN, pa); x.to(dpt(pa.x + 3., pa.y + 1.)); x.drag(pa, pc, 6);
+    assert!(x.read(|w| w.wins.lift.as_ref().is_some_and(|l| l.bar == "file@1")), "lifted in the second group's bar now");
+    x.release(true);
+    assert_eq!((group(&mut x, 0), group(&mut x, 1)), (vec![b.id.clone()], vec![a.id.clone(), c.id.clone()]), "moved to the other group");
+    assert_eq!(x.read(|w| (w.project().unwrap().active.clone(), w.project().unwrap().editor_split.as_ref().map(|s| s.focus))), (Some(a.id.clone()), Some(1)), "shown there, with the keyboard");
+    assert!(wins(x.cx, &x.ws).is_empty(), "no window made");
+    // 3. the second group's tabs sort too
+    let (pa, pc) = (x.at(MAIN, &g1(&a), false), x.at(MAIN, &g1(&c), false));
+    x.press(MAIN, pa); x.to(dpt(pa.x + 3., pa.y + 1.)); x.drag(pa, dpt(pc.x + 8., pc.y), 4); x.release(true);
+    assert_eq!(group(&mut x, 1), vec![c.id.clone(), a.id.clone()], "sorted in the second group");
+    // 4. torn off from the second group: a window of its own
+    let pa = x.at(MAIN, &g1(&a), false);
+    x.press(MAIN, pa); x.to(dpt(pa.x + 3., pa.y + 1.)); x.drag(pa, away(&a, pa), 4); x.release(true);
+    let t = holder(&mut x, &a).expect("torn off into a window of its own");
+    // 5. its window's only tab, onto the first group's bar: it joins that group, before the tab it was let go on
+    let pw = x.at(t, &win_probe(&a), false);
+    let pw = x.grab_window(t, pw);
+    let onto = x.at(MAIN, &main_probe(&b), true);
+    x.drag(pw, onto, 5);
+    assert!(x.read(|w| w.wins.hint.as_ref().is_some_and(|h| h.win == MAIN && h.bar == "file")), "the first group's bar shows where it goes");
+    x.release(false);
+    assert!(wins(x.cx, &x.ws).is_empty(), "joined; its window closed");
+    assert_eq!(group(&mut x, 0), vec![a.id.clone(), b.id.clone()], "in the first group, before {}", b.id);
+    // 6. the second group's last tab moved out: that group closes once the drag is over
+    let (pc, pb) = (x.at(MAIN, &g1(&c), false), x.at(MAIN, &main_probe(&b), false));
+    x.press(MAIN, pc); x.to(dpt(pc.x + 3., pc.y + 1.)); x.drag(pc, dpt(pb.x + 8., pb.y), 6);
+    assert!(x.read(|w| w.project().unwrap().editor_split.is_some()), "an emptied group stays during the drag (the tab may go back)");
+    x.release(true);
+    assert!(x.read(|w| w.project().unwrap().editor_split.is_none()), "then it closes: one group");
+    assert_eq!(x.read(|w| w.project().unwrap().tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>()), vec![a.id.clone(), b.id.clone(), c.id.clone()]);
 }

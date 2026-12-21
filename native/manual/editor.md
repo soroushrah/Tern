@@ -54,6 +54,10 @@ the menu bar and in Find Action, so it works by a tap too.
   ⌥⌘1 in Sublime Text) closes the group with the keyboard: its tabs join the group next to it (no tab closes). A group
   whose last tab closes goes away; one group left is no split. The groups and their tabs are kept with the project
   (also after a restart).
+  (0.15.0) Each group's tabs are a tab bar like every other (topic app, "Tab bars"): drag a tab along its group's bar
+  to sort it (it is lifted and follows the pointer), onto the other group's bar to move it there (that group shows it
+  and gets the keyboard, as in VS Code and JetBrains), out of the bar into a window of its own, or onto a window's
+  bar. A group a drag leaves empty stays until the drag ends (the tab may go back), then closes.
 - "Hide All Panels (zen)" (⌘⇧F12 or ⌃⌥Z in JetBrains and Tern classic, ⌘K Z in VS Code, ⇧Esc in Zed; View menu):
   only the editor (the file tree, Claude, the terminal and the left rail hidden). Esc (when nothing else is open),
   the same key again, or the "Show Panels (Esc)" button at the bottom right brings them back as they were. Showing

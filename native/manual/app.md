@@ -59,6 +59,15 @@ How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, Gi
 - Status bar shows "Awake"; tooltip "Kept awake while Tern is open. Click to let it sleep." (or "Keep awake while Tern is open" when off). Toasts "Kept awake while Tern is open" / "Keep awake is off".
 - While another Mac is connected to this one (remote access), this Mac stays awake by itself (screen may sleep), shown as "Awake · connected". Turning it off then keeps it off until that Mac leaves.
 
+## Tab bars (0.15.0)
+
+Every tab bar works the same (project tabs, file tabs of each editor group, session tabs, terminal tabs, database tabs, page tabs, the tabs of a window of its own), as Chrome's scrolling tab strip and VS Code's "shrink" tabs do:
+
+- A tab is as wide as its title, at most 240 points. When the bar is full the tabs shrink, down to 80 points, their titles cut with "…"; with more tabs the bar scrolls sideways (mouse wheel, trackpad, finger). The tab shown is scrolled into view when it changes (not while a tab is being sorted).
+- The bar's end buttons stay at its end, whole, however many tabs are open: "+" (Open Folder… on the project bar, New session and "⎇" New worktree session on the session bar, New Terminal, New SQL console, New Tab on the page bar) and the globe (Machines).
+- The full title: pointing at a tab shows it in a tooltip (a file: its path in the project; a project: its name and where it is; a page: its title and address). With a finger, a long press (half a second, without moving) shows the same tooltip under the tab; it goes a moment after the finger lifts.
+- Sorting, tearing off and joining work the same in a scrolled bar: the lifted tab stays inside the part of the bar you see.
+
 ## Tabs and panels in windows of their own (0.12.0)
 
 All in one Tern, as in Chrome, VS Code and JetBrains: put a tab or a panel in a window of its own, for example the database next to a Claude session on a second monitor. Quitting Tern closes them all; the main window is the one with the project tabs.

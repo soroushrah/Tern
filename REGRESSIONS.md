@@ -968,3 +968,28 @@ When a new bug is reported and fixed, add it here in the same change.
     folder on its page was asked of its machine again at every frame while the answer failed (the page hung). A failed
     answer is kept like a good one (as nothing to show) and asked again 3 s later, as a good one is; the same for the
     debugger's variables (a failed "vars" was asked again at every frame, with a message each time).
+F1. **A bar's end buttons are never pushed out** (the owner, 0.14.2: with many tabs the "+" went out of the window).
+    Every tab bar is one container (`Workspace::tab_bar`): its tabs in a strip that takes the room the bar has, its
+    end buttons ("+", ⎇, the globe) after it, pinned. As Chrome's scrolling tab strip and VS Code's "shrink" tabs: a
+    tab is its title's width up to 240, shrinks to 80 when the bar is full (title cut with "…"), then the strip scrolls
+    sideways; the tab shown is scrolled into view when it changes (never while a tab of that bar is sorted). One size
+    rule for every row of tabs, in `Workspace::bar_tab`. Tests: `the_plus_stays_with_40_project_tabs`, `…_session_tabs`,
+    `…_terminal_tabs`, `…_database_tabs`, `…_page_tabs`, `the_bar_scrolls_with_40_file_tabs`,
+    `the_bar_scrolls_with_40_tabs_in_a_window_of_its_own` (900 points wide).
+F2. **A cut-off title is seen whole, also by touch**: every tab's tooltip says its full title (a file: its path in the
+    project; a project: its name and where it is; a page: title and address), as VS Code and Chrome show it on every
+    tab; a press held half a second without moving shows the same tooltip under the tab (a finger has no hover), gone
+    1.5 s after the press ends; a short press shows nothing. Tests: `a_project_tabs_full_title_shows`,
+    `a_file_tabs_full_title_shows`, `a_session_tabs_full_title_shows`, `a_terminal_tabs_full_title_shows`,
+    `a_database_tabs_full_title_shows`, `a_page_tabs_full_title_shows`, `a_window_tabs_full_title_shows`.
+F3. **Every editor group's tabs are a bar like every other** (the owner, 0.14.x: the second group's tabs were never
+    draggable). Groups are bars by place ("file", "file@1", "file@2"; `wins::file_bar`), drawn and dragged by the same
+    path: sorted in either group (lifted), moved to another group (shown there, with the keyboard), torn off, joined
+    from a window back into any group; a group a drag empties stays until the drag ends, then closes. Every check of
+    "is this file open" counts every group (`core::editx::open_files`), not only the group with the keyboard. Tests:
+    `split_editor_tabs_follow_the_drag_rules`, `a_tab_is_put_in_any_group`.
+F4. **Sorting in a scrolled bar stays in the part of the bar that is seen**, for every bar (a harness row each, beside
+    the unit test `a_scrolled_bar_is_where_it_is_seen`): the lifted tab under the pointer inside the visible bar, kept at
+    its visible start (never at the scrolled canvas' start), the order live, nothing torn off. Tests:
+    `sorting_in_a_scrolled_project_bar_stays_in_view`, `…_file_bar_…`, `…_session_bar_…`, `…_terminal_bar_…`,
+    `…_database_bar_…`, `…_page_bar_…`, `…_window_bar_…`.

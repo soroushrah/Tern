@@ -196,12 +196,16 @@ pub struct Wins {
     pub where_ask: Option<(String, bool)>,
     /// (0.14.1) "Close <project>?" asked while work goes on there (the project, why, what comes after)
     pub close_ask: Option<(String, String, AfterClose)>,
+    /// (0.15.0) each tab bar's scroll (window, bar) and the tab shown when it was last scrolled into view (its place,
+    /// how many tabs); a tab pressed and held, and its tooltip once held long enough (`Workspace::tab_held`)
+    pub strips: RefCell<HashMap<(u64, String), (gpui_kit::ScrollHandle, Option<(Option<usize>, usize)>)>>,
+    pub held: Option<crate::ui::tablift::Held>,
 }
 impl Default for Wins {
     fn default() -> Self {
         Wins { main: Handle::default(), list: vec![], next: 1, in_use: MAIN, layer: MAIN, cur: None, drag: Drag::Idle, hint: None, ticking: false, lift: None, slides: crate::ui::tablift::slides(), settle: None, desk: desk::system(), geo: Rc::default(), root_focus: None,
             active: Default::default(), restore: None, closing: Default::default(), tab_menu: None, home: HashMap::new(), adopted: Default::default(), adopt_subs: vec![], min_with: vec![],
-            pending: vec![], pending_until: None, front_main: false, front_other: None, pending_tick: false, where_ask: None, close_ask: None }
+            pending: vec![], pending_until: None, front_main: false, front_other: None, pending_tick: false, where_ask: None, close_ask: None, strips: RefCell::default(), held: None }
     }
 }
 
@@ -297,6 +301,15 @@ pub fn view_title(v: &str) -> &'static str { match v { "database" => "Databases"
 fn view_icon(v: &str) -> &'static str { match v { "database" => "database", "web" => "web", "docker" => "box", "agents" => "spark", "review" => "diff", "debug" => "dbg-bug", _ => "files" } }
 /// The tab bar of a whole window that holds this kind of tab.
 pub fn main_bar(kind: &str) -> &'static str { match kind { "file" => "file", "session" => "session", "db" => "db", "web" => "web", "term" => "term", "project" => "project", _ => "view" } }
+/// (0.15.0) An editor group's tab bar: "file" for the first (the only one when the editor is not split), "file@1",
+/// "file@2" for the next ones (by place: left to right, or top to bottom). Every group is one more bar of file tabs.
+pub fn file_bar(group: usize) -> String { format!("file{}", group_mark(group)) }
+/// The name a group's tabs are found by in tests ("tab:<path>" in the first group, "tab@1:<path>" in the next).
+pub fn tab_probe(group: usize) -> String { format!("tab{}", group_mark(group)) }
+fn group_mark(group: usize) -> String { if group == 0 { String::new() } else { format!("@{group}") } }
+/// (0.15.0) What a bar holds ("file" for every editor group) and which of its kind it is (an editor group's place).
+pub fn bar_kind(bar: &str) -> &str { bar.split('@').next().unwrap_or(bar) }
+pub fn bar_group(bar: &str) -> usize { bar.split_once('@').and_then(|(_, g)| g.parse().ok()).unwrap_or(0) }
 /// (0.14.1) The bar of window `win` (of this kind) that holds a piece: a whole window's own bar for its kind, a tabs
 /// window's one bar.
 pub fn bar_for(kind: WinKind, p: &Piece) -> &'static str { if kind.whole() { main_bar(&p.kind) } else { "any" } }
@@ -547,7 +560,8 @@ impl Workspace {
     /// The project a piece belongs to.
     pub fn piece_pid(&self, kind: &str, id: &str) -> String {
         match kind {
-            "file" => self.saved.projects.iter().filter(|p| p.tabs.iter().any(|t| t.path == id)).map(|p| p.id.clone()).find(|pid| Some(pid) == self.saved.active_id.as_ref()).or_else(|| self.saved.projects.iter().find(|p| p.tabs.iter().any(|t| t.path == id)).map(|p| p.id.clone())),
+            // (0.15.0) a file of any editor group
+            "file" => self.saved.projects.iter().filter(|p| crate::core::editx::open_files(p).iter().any(|t| t == id)).map(|p| p.id.clone()).find(|pid| Some(pid) == self.saved.active_id.as_ref()).or_else(|| self.saved.projects.iter().find(|p| crate::core::editx::open_files(p).iter().any(|t| t == id)).map(|p| p.id.clone())),
             "session" => self.saved.projects.iter().find(|p| p.sessions.iter().any(|s| s.id == id)).map(|p| p.id.clone()),
             "db" => self.db.tabs.iter().find(|t| t.id == id).map(|t| t.project.clone()),
             "web" => self.web.tabs.iter().find(|t| t.id == id).map(|t| t.project.clone()),
@@ -560,7 +574,7 @@ impl Workspace {
     pub fn piece_alive(&self, p: &Piece) -> bool {
         let proj = self.saved.projects.iter().find(|x| x.id == p.pid);
         match p.kind.as_str() {
-            "file" => proj.is_some_and(|x| x.tabs.iter().any(|t| t.path == p.id)),
+            "file" => proj.is_some_and(|x| crate::core::editx::open_files(x).iter().any(|t| *t == p.id)),
             "session" => proj.is_some_and(|x| x.sessions.iter().any(|s| s.id == p.id)),
             "db" => self.db.tabs.iter().any(|t| t.id == p.id),
             "web" => self.web.tabs.iter().any(|t| t.id == p.id),
@@ -606,9 +620,12 @@ impl Workspace {
         if w.pieces.is_empty() && keep != Some(h) { self.win_remove(h, cx); }
     }
     /// The main window shows a piece again (its panel, its tab chosen).
-    fn piece_show_in_main(&mut self, p: &Piece, cx: &mut Context<Self>) {
+    fn piece_show_in_main(&mut self, p: &Piece, cx: &mut Context<Self>) { self.piece_show_in(p, main_bar(&p.kind), cx) }
+    /// ... in bar `bar` of its kind (0.15.0: a file in that editor group, when the group has it; the group takes the
+    /// keyboard).
+    fn piece_show_in(&mut self, p: &Piece, bar: &str, cx: &mut Context<Self>) {
         match p.kind.as_str() {
-            "file" => { if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == p.pid) { q.active = Some(p.id.clone()); } if self.saved.active_id.as_ref() == Some(&p.pid) { self.center = Center::Editor; } }
+            "file" => { if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == p.pid) { crate::core::editx::show_tab(q, &p.id, bar_group(bar)); } if self.saved.active_id.as_ref() == Some(&p.pid) { self.center = Center::Editor; } }
             "session" => { if self.saved.active_id.as_ref() == Some(&p.pid) { self.set_session(&p.id, cx); } else if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == p.pid) { q.active_session = Some(p.id.clone()); } self.show_claude = true; }
             "db" => { self.db.active = Some(p.id.clone()); self.center = Center::Database; self.db.hide_tabs = false; }
             "web" => { self.web.active = Some(p.id.clone()); self.center = Center::Web; self.web.hide_tabs = false; self.web.url_force = true; }
@@ -622,7 +639,8 @@ impl Workspace {
     fn main_forget(&mut self, p: &Piece) {
         let held = |w: &Wins, k: &str, id: &str| w.holder(k, id).is_some() || (k == p.kind && id == p.id);
         match p.kind.as_str() {
-            "file" => if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == p.pid) { if q.active.as_deref() == Some(&p.id) { q.active = q.tabs.iter().map(|t| t.path.clone()).find(|x| !held(&self.wins, "file", x)); } },
+            // (0.15.0) each editor group that shows it shows another of its tabs
+            "file" => if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == p.pid) { let wins = &self.wins; crate::core::editx::forget_shown(q, &p.id, |x| held(wins, "file", x)); },
             "session" => if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == p.pid) { if q.active_session.as_deref() == Some(&p.id) { q.active_session = q.sessions.iter().map(|s| s.id.clone()).find(|x| !held(&self.wins, "session", x)); } },
             "db" => if self.db.active.as_deref() == Some(&p.id) { self.db.active = None; },
             "web" => if self.web.active.as_deref() == Some(&p.id) { self.web.active = None; },
@@ -706,6 +724,13 @@ impl Workspace {
     /// Move a piece into window `to` (MAIN: back to the main window), before `index` of that window's bar (None: at
     /// the end); the window it left closes when empty.
     pub fn move_to_window(&mut self, piece: Piece, to: u64, index: Option<usize>, cx: &mut Context<Self>) {
+        let at = index.map(|i| (main_bar(&piece.kind).to_string(), i));
+        self.move_into(piece, to, at, None, cx)
+    }
+    /// (0.15.0) Move a piece into bar `at.0` of window `to`, before `at.1` (None: at the end of its kind's bar); `out_of`:
+    /// the bar of `to` it is dragged from (an editor group it leaves; None: it comes from another window).
+    fn move_into(&mut self, piece: Piece, to: u64, at: Option<(String, usize)>, out_of: Option<String>, cx: &mut Context<Self>) {
+        let index = at.as_ref().map(|a| a.1);
         self.ctx_leave(false);
         let from = self.wins.holder(&piece.kind, &piece.id);
         if !self.wins.lists(to, &piece) {
@@ -714,7 +739,8 @@ impl Workspace {
             else if from.is_none() && piece.kind != "project" { let home = self.piece_home(&piece); if home != to { let p = piece.clone(); self.in_ctx(home, |w| w.main_forget(&p)); } }
             self.piece_take(&piece, None, cx);
             let p = piece.clone();
-            self.in_ctx(to, |w| { if let Some(i) = index { w.main_reorder(&p, i); } w.piece_show_in_main(&p, cx); });
+            let bar = at.as_ref().map(|a| a.0.clone()).unwrap_or_else(|| main_bar(&p.kind).to_string());
+            self.in_ctx(to, |w| { if let Some((b, i)) = &at { w.main_reorder(&p, b, *i, out_of.as_deref()); } w.piece_show_in(&p, &bar, cx); });
         } else {
             if from == Some(to) {
                 // (0.14.1) `index` is among its other tabs (as the line shows it)
@@ -732,14 +758,16 @@ impl Workspace {
         self.wins_changed(cx);
         cx.notify();
     }
-    /// Put `piece` before the `i`-th tab the main window shows in its bar (the order of the project's tabs, sessions…).
-    fn main_reorder(&mut self, piece: &Piece, i: usize) {
-        let shown: Vec<String> = self.main_bar_items(main_bar(&piece.kind)).into_iter().filter(|x| *x != piece.id).collect();
+    /// Put `piece` before the `i`-th tab the main window shows in bar `bar` (the order of the project's tabs, sessions…);
+    /// (0.15.0) a file into that editor group, out of group `from` (None: whichever lists it: it comes from a window of
+    /// its own).
+    fn main_reorder(&mut self, piece: &Piece, bar: &str, i: usize, from: Option<&str>) {
+        let shown: Vec<String> = self.main_bar_items(bar).into_iter().filter(|x| *x != piece.id).collect();
         let before = shown.get(i).cloned();
         let id = piece.id.clone();
         fn put<T>(v: &mut Vec<T>, key: impl Fn(&T) -> &str, id: &str, before: Option<&String>) { let Some(j) = v.iter().position(|x| key(x) == id) else { return }; let x = v.remove(j); let at = before.and_then(|b| v.iter().position(|x| key(x) == b.as_str())).unwrap_or(v.len()); v.insert(at, x); }
         match piece.kind.as_str() {
-            "file" => if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == piece.pid) { put(&mut q.tabs, |t| t.path.as_str(), &id, before.as_ref()); },
+            "file" => if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == piece.pid) { crate::core::editx::put_tab(q, &id, from.map(bar_group), bar_group(bar), before.as_deref()); },
             "session" => if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == piece.pid) { put(&mut q.sessions, |s| s.id.as_str(), &id, before.as_ref()); },
             "db" => put(&mut self.db.tabs, |t| t.id.as_str(), &id, before.as_ref()),
             "web" => put(&mut self.web.tabs, |t| t.id.as_str(), &id, before.as_ref()),
@@ -761,8 +789,8 @@ impl Workspace {
     fn bar_items_for(&self, pid: Option<&str>, bar: &str, out_held: bool) -> Vec<String> {
         let out = |k: &str, id: &str| !out_held || self.wins.holder(k, id).is_none();
         let Some(p) = pid.and_then(|pid| self.saved.projects.iter().find(|p| p.id == pid)) else { return vec![] };
-        match bar {
-            "file" => p.tabs.iter().map(|t| t.path.clone()).filter(|x| out("file", x)).collect(),
+        match bar_kind(bar) {
+            "file" => crate::core::editx::group(p, bar_group(bar)).tabs.into_iter().filter(|x| out("file", x)).collect(),
             "session" => p.sessions.iter().map(|s| s.id.clone()).filter(|x| out("session", x)).collect(),
             "db" => self.db.tabs.iter().filter(|t| t.project == p.id).map(|t| t.id.clone()).filter(|x| out("db", x)).collect(),
             "web" => self.web.tabs.iter().filter(|t| t.project == p.id).map(|t| t.id.clone()).filter(|x| out("web", x)).collect(),
@@ -1236,12 +1264,12 @@ impl Workspace {
             let ic: AnyElement = match p.kind.as_str() { "session" => claude_mark(13., None).into_any_element(), "file" => crate::ui::tree::file_badge(&p.id, 16.).into_any_element(), "db" => icon("table", 12., t.mu).into_any_element(), "web" => icon("web", 12., t.mu).into_any_element(), "term" => icon("term", 12., t.mu).into_any_element(), _ => icon(view_icon(&p.id), 13., t.mu).into_any_element() };
             let dirty = p.kind == "file" && self.editors.is_dirty(&p.id, cx);
             let tab = div().id(SharedString::from(format!("wtab-{key}"))).relative().child(probe(format!("wtab-{key}")))
-                .flex_shrink(1.).min_w(px(80.)).max_w(px(220.)).h(px(30.)).px(px(10.)).flex().items_center().gap(px(7.)).rounded(px(9.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM)
+                .h(px(30.)).px(px(10.)).flex().items_center().gap(px(7.)).rounded(px(9.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM)
                 .when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
                 .when(hint == Some(i), |d| d.border_l_2().border_color(t.clay))
                 .when(hint == Some(pieces.len()) && i + 1 == pieces.len(), |d| d.border_r_2().border_color(t.clay))
-                .child(ic)
-                .child(div().min_w_0().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title.clone()))
+                .child(div().flex_none().child(ic))
+                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title.clone()))
                 .when(dirty, |d| d.child(div().size(px(6.)).flex_none().rounded(px(3.)).bg(t.amber)))
                 .when(on, |d| { let p5 = p.clone(); d.child(div().id(SharedString::from(format!("wtabm-{key}"))).relative().child(probe(format!("wtabm-{key}"))).flex_none().rounded(px(4.)).px(px(2.)).text_color(t.fa).hover(|s| s.bg(t.bd2)).child("⋯")
                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1252,13 +1280,16 @@ impl Workspace {
                 .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.wins.get_mut(id) { if let Some(i) = x.pieces.iter().position(|q| *q == p2) { x.active = i; } } w.wins_changed(cx); cx.notify(); }))
                 .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.wins.tab_menu = Some((p3.clone(), e.position)); cx.notify(); }));
             // the only tab: a window drag area (it moves the window, and may join a bar at the drop); else a tab drag
-            let tab = if only { self.tab_area(tab, id, p.clone(), cx) } else { tab.on_drag(crate::ui::chat::TabDrag::tab(p.clone(), title), |d, grab, window, cx| ghost(d, grab, window, cx)) };
-            self.bar_tab(tab, id, "any", format!("tab:{key}"), (&p.kind, &p.id))
+            let tip: SharedString = title.clone().into();
+            let tab = if only { self.tab_area(tab, id, p.clone(), cx) } else { tab.on_drag(crate::ui::chat::TabDrag::tab(p.clone(), "any", title), |d, grab, window, cx| ghost(d, grab, window, cx)) };
+            self.bar_tab(tab, id, "any", format!("tab:{key}"), (&p.kind, &p.id), Some(tip), cx)
         }).collect::<Vec<_>>();
+        // (0.15.0) its tabs in the one tab bar (`tab_bar`); the bar's empty part after them moves the window
         div().h(px(BAR_H)).flex_none().flex().items_center().pr(px(10.)).pt(px(4.))
             .child(self.drag_area(div().id("wbar-lead").w(px(BAR_X)).h_full().flex_none(), id, cx))
-            .child(div().id("wbar").relative().child(probe(format!("wbar-{id}"))).child(self.wins.geo(id, "bar:any".into())).flex_1().min_w_0().h_full().flex().items_center().gap(px(4.)).overflow_x_scroll().children(tabs)
-                .child(self.drag_area(div().id("wbar-rest").flex_1().h_full(), id, cx)))
+            .child(div().relative().child(probe(format!("wbar-{id}"))).flex_1().min_w_0().h_full().flex().items_center()
+                .child(self.tab_bar(id, "any", "wbar", Some(active), tabs, vec![], false))
+                .child(self.drag_area(div().id("wbar-rest").flex_1().min_w(px(24.)).h_full(), id, cx)))
             .into_any_element()
     }
     /// (0.14.1) A window drag area (the empty part of a top bar, as macOS' title bar): a press and a move there move the
@@ -1273,17 +1304,88 @@ impl Workspace {
     /// databases, web pages, the rail's panels, a window of its own's tabs): it records the tab's place for the drag
     /// (`key`, as `geo` did), and while a tab is sorted the grabbed one is drawn lifted under the pointer along its bar
     /// and the others slide to their places (`ui::tablift`). One path, so every bar looks and moves the same.
-    pub fn bar_tab(&self, tab: gpui_kit::Stateful<gpui_kit::Div>, win: u64, bar: &str, key: String, piece: (&str, &str)) -> AnyElement {
-        use crate::ui::tablift::{axis_of, lift, Look};
+    ///
+    /// (0.15.0) It also sizes every tab of a row the same way (`tablift::TAB_MIN` … `TAB_MAX`: a tab shrinks when its
+    /// bar is full, its title cut with "…", and the bar scrolls once every tab is at its smallest: `tab_bar`), and
+    /// gives it its full title (`tip`) as a tooltip on hover and on a long press (a finger has no hover).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bar_tab(&self, tab: gpui_kit::Stateful<gpui_kit::Div>, win: u64, bar: &str, key: String, piece: (&str, &str), tip: Option<SharedString>, cx: &Context<Self>) -> AnyElement {
+        use crate::ui::tablift::{axis_of, lift, Axis, Look, TAB_MAX, TAB_MIN};
         let up = self.wins.lift.as_ref().filter(|l| l.win == win && l.bar == bar && l.kind == piece.0 && l.id == piece.1);
+        let axis = axis_of(bar);
         let look = match up {
-            Some(l) => Look::Up { at: l.at, axis: axis_of(bar) },
+            Some(l) => Look::Up { at: l.at, axis },
             None => Look::Rest { slide: self.wins.sliding(win, bar) },
         };
         // lifted: raised off the bar (a shadow, the menu's surface), the closed hand
         let t = self.theme();
         let tab = if up.is_some() { tab.bg(t.modal).border_color(t.bd2).shadow_lg().cursor(gpui_kit::CursorStyle::ClosedHand) } else { tab };
+        // (0.15.0) one size rule for every row of tabs (the rail's buttons keep theirs)
+        let tab = if axis == Axis::Row { tab.flex_shrink(1.).flex_grow(0.).min_w(px(TAB_MIN)).max_w(px(TAB_MAX)).overflow_hidden() } else { tab };
+        let tab = match tip {
+            Some(tip) => {
+                let held = self.wins.held.as_ref().filter(|h| h.win == win && h.key == key).and_then(|h| h.view.clone());
+                let (k2, tip2) = (key.clone(), tip.clone());
+                tab.tooltip(move |window, cx| crate::ui::tablift::tip_view(&tip, window, cx))
+                    .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, _: &gpui_kit::MouseDownEvent, _, cx| w.tab_held(win, &k2, &tip2, cx)))
+                    // a long press shows the same tooltip under the tab (above everything, never cut by the bar)
+                    .when_some(held, |d, v| d.child(div().absolute().top_full().left_0().child(gpui_kit::deferred(gpui_kit::anchored().snap_to_window_with_margin(px(6.)).child(v)).with_priority(3))))
+            }
+            None => tab,
+        };
         lift(tab.into_any_element(), win, key, format!("bar:{bar}"), look, self.wins.geo.clone(), self.wins.slides.clone()).into_any_element()
+    }
+    /// (0.15.0) **Every tab bar's container** (project tabs, file tabs of each editor group, sessions, terminals,
+    /// databases, web pages, a window of its own): its tabs in a strip that takes the room the bar has, and its end
+    /// buttons (`end`: the "+" and the like) after the strip, pinned: many tabs never push them out. The standard of
+    /// Chrome's scrolling tab strip and VS Code's "shrink" tabs: each tab shrinks to `TAB_MIN` (its title cut, its full
+    /// title in a tooltip), then the strip scrolls sideways (wheel, trackpad, finger); the tab shown is scrolled into
+    /// view when it changes (never while a tab of this bar is sorted: the bar stays still under the pointer). `id`: the
+    /// strip's element id; `active`: the place of the tab shown; `grow`: the strip takes the whole row (a bar with
+    /// nothing else in it, the editor's file tabs: a tab dropped on its empty part goes at its end).
+    #[allow(clippy::too_many_arguments)]
+    pub fn tab_bar(&self, win: u64, bar: &str, id: &str, active: Option<usize>, tabs: Vec<AnyElement>, end: Vec<AnyElement>, grow: bool) -> gpui_kit::Div {
+        let n = tabs.len();
+        let handle = {
+            let mut s = self.wins.strips.borrow_mut();
+            let e = s.entry((win, bar.to_string())).or_insert_with(|| (gpui_kit::ScrollHandle::new(), None));
+            // the tab shown changed (or the bar's tabs did): it is scrolled into view (the bar's place is child 0)
+            let sorting = self.wins.lift.as_ref().is_some_and(|l| l.win == win && l.bar == bar);
+            if e.1 != Some((active, n)) && !sorting { if let Some(i) = active.filter(|i| *i < n) { e.0.scroll_to_item(i + 1); } e.1 = Some((active, n)); }
+            e.0.clone()
+        };
+        div().flex().items_center().gap(px(4.)).min_w_0().flex_shrink(1.).when(grow, |d| d.flex_1().h_full())
+            .child(div().id(SharedString::from(id.to_string())).relative().child(self.wins.geo(win, format!("bar:{bar}")))
+                .flex().items_center().gap(px(4.)).min_w_0().flex_shrink(1.).when(grow, |d| d.flex_1().h_full()).overflow_x_scroll().track_scroll(&handle).children(tabs))
+            .children(end.into_iter().map(|e| div().flex_none().flex().items_center().child(e)))
+    }
+    /// (0.15.0) A press on a tab: held still for `tablift::HOLD` (a finger's long press), its tooltip shows under it, and
+    /// stays a moment after the press ends (`tab_held_end`). A move (a drag) or another press drops it.
+    pub fn tab_held(&mut self, win: u64, key: &str, tip: &SharedString, cx: &mut Context<Self>) {
+        let at = self.wins.desk.pointer().unwrap_or_default();
+        let t0 = std::time::Instant::now();
+        self.wins.held = Some(crate::ui::tablift::Held { win, key: key.to_string(), tip: tip.clone(), at, t0, view: None });
+        cx.spawn(async move |w, cx| {
+            cx.background_executor().timer(crate::ui::tablift::HOLD).await;
+            let _ = w.update(cx, |w, cx| {
+                let still = w.wins.desk.button_down() && matches!(w.wins.drag, Drag::Idle | Drag::Pressed { .. }) && w.wins.desk.pointer().is_some_and(|p| p.dist(at) < drag::SLOP);
+                let Some(h) = w.wins.held.as_mut().filter(|h| h.t0 == t0 && h.view.is_none()) else { return };
+                if !still { w.wins.held = None; return }
+                let tip = h.tip.clone();
+                h.view = Some(cx.new(|_| crate::ui::tablift::tip_tooltip(&tip)).into());
+                cx.notify();
+            });
+        }).detach();
+    }
+    /// The press ends: a long press's tooltip stays `tablift::HOLD_AFTER`, a short one's never shows.
+    fn tab_held_end(&mut self, cx: &mut Context<Self>) {
+        let Some(h) = self.wins.held.as_ref() else { return };
+        if h.view.is_none() { self.wins.held = None; return }
+        let t0 = h.t0;
+        cx.spawn(async move |w, cx| {
+            cx.background_executor().timer(crate::ui::tablift::HOLD_AFTER).await;
+            let _ = w.update(cx, |w, cx| { if w.wins.held.as_ref().is_some_and(|h| h.t0 == t0) { w.wins.held = None; cx.notify(); } });
+        }).detach();
     }
     /// (0.14.1) The only tab of window `win`: a window drag area that carries its tab (let go over a bar, it joins it).
     pub fn tab_area<E: gpui_kit::InteractiveElement>(&self, el: E, win: u64, piece: Piece, cx: &mut Context<Self>) -> E {
@@ -1306,9 +1408,11 @@ impl Workspace {
             // a press while a drag is on (its button-up never came): that drag ends first
             listen!(MouseDownEvent, true, |w: &mut Workspace, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Workspace>| {
                 if window.focused(cx).is_none() { if let Some(f) = w.wins.root_focus.clone() { window.focus(&f, cx); } }
+                // (0.15.0) a tab's long-press tooltip goes at the next press (a tab pressed now starts its own)
+                if w.wins.held.take().is_some_and(|h| h.view.is_some()) { cx.notify(); }
                 if !w.wins.drag.is_idle() { let p = w.wins.desk.pointer().unwrap_or_default(); w.drag_input(Input::Release(p), Some(window), cx); }
             });
-            listen!(MouseUpEvent, true, |w: &mut Workspace, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Workspace>| { if e.button == gpui_kit::MouseButton::Left && !w.wins.drag.is_idle() { let p = w.wins.desk.pointer().unwrap_or_default(); w.drag_input(Input::Release(p), Some(window), cx); } });
+            listen!(MouseUpEvent, true, |w: &mut Workspace, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Workspace>| { if e.button == gpui_kit::MouseButton::Left { w.tab_held_end(cx); } if e.button == gpui_kit::MouseButton::Left && !w.wins.drag.is_idle() { let p = w.wins.desk.pointer().unwrap_or_default(); w.drag_input(Input::Release(p), Some(window), cx); } });
             listen!(MouseMoveEvent, false, |w: &mut Workspace, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Workspace>| {
                 if e.pressed_button != Some(gpui_kit::MouseButton::Left) || w.wins.drag.is_idle() { return }
                 // Tern owns a tab drag from its first move: GPUI's own is stopped (its drop must never fire elsewhere)
@@ -1335,8 +1439,9 @@ impl Workspace {
     pub fn tab_drag_began(&mut self, d: &crate::ui::chat::TabDrag, grab: gpui_kit::Point<Pixels>, wh: AnyWindowHandle, cx: &mut Context<Self>) {
         let Some(piece) = d.piece.clone() else { return };
         let src = self.wins.id_of(wh);
-        let Some(kind) = self.wins.kind(src) else { return };
-        let bar = bar_for(kind, &piece).to_string();
+        if self.wins.kind(src).is_none() { return }
+        // (0.15.0) the bar it is taken from (an editor group's own)
+        let bar = d.bar.clone();
         let p = self.wins.desk.pointer().unwrap_or_default();
         let home = self.bar_items(src, &bar).iter().position(|x| *x == piece.id).unwrap_or(0);
         let g = Grab { piece, src, bar, home, tab: p - dpt(f32::from(grab.x), f32::from(grab.y)), p0: p };
@@ -1402,7 +1507,7 @@ impl Workspace {
     fn takes(&self, win: u64, bar: &str, p: &Piece) -> bool {
         match self.wins.kind(win) {
             Some(WinKind::Tabs) => bar == "any" && p.kind != "project",
-            Some(_) => bar == main_bar(&p.kind) && (p.kind == "view" || p.kind == "project" || Some(&p.pid) == self.win_active_project(win).as_ref()),
+            Some(_) => bar_kind(bar) == main_bar(&p.kind) && (p.kind == "view" || p.kind == "project" || Some(&p.pid) == self.win_active_project(win).as_ref()),
             None => false,
         }
     }
@@ -1435,13 +1540,13 @@ impl Workspace {
     /// Do what the drag says.
     fn drag_effect(&mut self, e: Effect, window: Option<&mut Window>, cx: &mut Context<Self>) {
         match e {
-            Effect::Put(piece, slot) => self.move_to_window(piece, slot.win, Some(slot.index), cx),
+            Effect::Put { piece, from, to } => { let from = from.filter(|f| f.win == to.win).map(|f| f.bar); self.move_into(piece, to.win, Some((to.bar, to.index)), from, cx) }
             Effect::TearOff { id, piece, at } => { let made = self.move_to_new_window_as(piece, Some(at), Opening::TearOff, cx); debug_assert_eq!(made, id); }
             Effect::NativeMove(win) => if let Some(window) = window { cx.stop_active_drag(window); self.wins.desk.begin_move(self.wins.native(win), window); },
             Effect::Place(win, at) => self.wins.desk.set_top_left(self.wins.native(win), at),
             Effect::SeeThrough(win, on) => self.wins.desk.see_through(self.wins.native(win), on),
             Effect::Hint(h) => if self.wins.hint != h { self.wins.hint = h; cx.notify(); },
-            Effect::Click(piece, win) => self.tab_click(&piece, win, cx),
+            Effect::Click(piece, at) => self.tab_click(&piece, &at, cx),
             Effect::Front(win) => self.win_front(win, cx),
             Effect::Done => { self.wins_changed(cx); cx.notify(); }
         }
@@ -1467,15 +1572,16 @@ impl Workspace {
             }
         }).detach();
     }
-    /// A click on a tab or a rail button (also one that moved a little and became a drag).
-    fn tab_click(&mut self, p: &Piece, win: u64, cx: &mut Context<Self>) {
+    /// A click on a tab or a rail button (also one that moved a little and became a drag), in its bar.
+    fn tab_click(&mut self, p: &Piece, at: &Slot, cx: &mut Context<Self>) {
+        let (win, bar) = (at.win, at.bar.clone());
         if self.wins.lists(win, p) { if let Some(w) = self.wins.get_mut(win) { if let Some(i) = w.pieces.iter().position(|x| x == p) { w.active = i; } if w.kind.whole() { w.ctx.active_id = Some(p.id.clone()); } } self.wins_changed(cx); cx.notify(); return }
-        if win != MAIN { let p = p.clone(); self.in_ctx(win, |w| w.tab_click_here(&p, cx)); return }
-        self.tab_click_here(p, cx);
+        if win != MAIN { let p = p.clone(); self.in_ctx(win, |w| w.tab_click_here(&p, &bar, cx)); return }
+        self.tab_click_here(p, &bar, cx);
     }
-    /// A click on a tab of the whole window whose context is in.
-    fn tab_click_here(&mut self, p: &Piece, cx: &mut Context<Self>) {
-        if p.kind != "view" { self.piece_show_in_main(p, cx); cx.notify(); return }
+    /// A click on a tab of bar `bar` of the whole window whose context is in.
+    fn tab_click_here(&mut self, p: &Piece, bar: &str, cx: &mut Context<Self>) {
+        if p.kind != "view" { self.piece_show_in(p, bar, cx); cx.notify(); return }
         // the rail buttons' own clicks: each opens its panel, a second click hides it
         match p.id.as_str() {
             "debug" => { self.dbg.shown = !self.dbg.shown; if self.dbg.shown { self.debug_load_configs(cx); } }
@@ -1506,11 +1612,11 @@ impl Workspace {
             .when(out, |d| d.child(div().absolute().bottom(px(3.)).left(px(15.)).w(px(6.)).h(px(2.)).rounded(px(1.)).bg(self.theme().blue)))
             .when(hint, |d| d.border_t_2().border_color(self.theme().clay))
             .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.wins.tab_menu = Some((p2.clone(), e.position)); cx.notify(); }))
-            .on_drag(crate::ui::chat::TabDrag::tab(piece, view_title(view).into()), |d, grab, window, cx| ghost(d, grab, window, cx))
+            .on_drag(crate::ui::chat::TabDrag::tab(piece, "view", view_title(view).into()), |d, grab, window, cx| ghost(d, grab, window, cx))
     }
 
     /// (0.14.2) A rail button, finished: drawn as every tab is (`bar_tab`; the rail is a column).
-    pub fn rail_tab(&self, el: gpui_kit::Stateful<gpui_kit::Div>, view: &'static str) -> AnyElement { self.bar_tab(el, self.wins.cur_id(), "view", main_key("view", view), ("view", view)) }
+    pub fn rail_tab(&self, el: gpui_kit::Stateful<gpui_kit::Div>, view: &'static str, cx: &Context<Self>) -> AnyElement { self.bar_tab(el, self.wins.cur_id(), "view", main_key("view", view), ("view", view), None, cx) }
 
     // ------------------------------------------------------------------------------------------------ menus
 

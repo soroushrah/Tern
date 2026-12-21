@@ -84,8 +84,9 @@ pub struct Facts {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
-    /// The piece goes into this slot now (its own bar: a reorder).
-    Put(Piece, Slot),
+    /// The piece goes into slot `to` now (its own bar: a reorder), out of slot `from` (None: out of the window carried).
+    /// (0.15.0) `from` says which bar it leaves when a window has several of its kind (the groups of a split editor).
+    Put { piece: Piece, from: Option<Slot>, to: Slot },
     /// A new window `id` holding the piece, its top left at `at` (on the pointer's display).
     TearOff { id: u64, piece: Piece, at: DPt },
     /// macOS moves this window from now on (it got the press; the event is the current one).
@@ -95,8 +96,8 @@ pub enum Effect {
     SeeThrough(u64, bool),
     /// The line in a bar where a carried window's tab would go.
     Hint(Option<Slot>),
-    /// A press that only wobbled: a click on the tab.
-    Click(Piece, u64),
+    /// A press that only wobbled: a click on the tab, where it is (its window and bar).
+    Click(Piece, Slot),
     Front(u64),
     /// The drag is over: what changed is saved.
     Done,
@@ -130,8 +131,9 @@ pub fn step(d: Drag, i: Input, f: &Facts) -> (Drag, Vec<Effect>) {
         // (every move redraws the grabbed tab under the pointer: `p` is part of the state)
         (Drag::InBar { g, at, moved, .. }, Input::Move(p)) => match f.target.clone() {
             Some(t) if t == at => (Drag::InBar { g, at, moved, p }, vec![]),
-            // off its own bar to another bar only when tabs may leave their bar
-            Some(t) if t.win == g.src && t.bar == g.bar || f.drag_out => { let e = vec![E::Put(g.piece.clone(), t.clone())]; (Drag::InBar { g, at: t, moved: true, p }, e) }
+            // another bar of its own window (0.15.0: an editor group next to its own); another window's bar only when tabs
+            // may leave their window
+            Some(t) if t.win == g.src || f.drag_out => { let e = vec![E::Put { piece: g.piece.clone(), from: Some(at), to: t.clone() }]; (Drag::InBar { g, at: t, moved: true, p }, e) }
             Some(_) => (Drag::InBar { g, at, moved, p }, vec![]),
             None if !f.drag_out => (Drag::InBar { g, at, moved, p }, vec![]),
             None => {
@@ -141,7 +143,7 @@ pub fn step(d: Drag, i: Input, f: &Facts) -> (Drag, Vec<Effect>) {
             }
         },
         (Drag::InBar { g, at, moved, .. }, Input::Release(_)) => {
-            if !moved && at.win == g.src && f.on_own_tab { return (Drag::Idle, vec![E::Click(g.piece.clone(), g.src), E::Done]) }
+            if !moved && at.win == g.src && f.on_own_tab { return (Drag::Idle, vec![E::Click(g.piece.clone(), at), E::Done]) }
             let mut e = vec![E::Hint(None)];
             if at.win != g.src { e.push(E::Front(at.win)); }
             e.push(E::Done);
@@ -150,7 +152,7 @@ pub fn step(d: Drag, i: Input, f: &Facts) -> (Drag, Vec<Effect>) {
         // Esc: back where it came from
         (Drag::InBar { g, at, .. }, Input::Cancel) => {
             let mut e = vec![];
-            if at != g.home_slot() { e.push(E::Put(g.piece.clone(), g.home_slot())); }
+            if at != g.home_slot() { e.push(E::Put { piece: g.piece.clone(), from: Some(at), to: g.home_slot() }); }
             e.push(E::Done);
             (Drag::Idle, e)
         }
@@ -164,7 +166,7 @@ pub fn step(d: Drag, i: Input, f: &Facts) -> (Drag, Vec<Effect>) {
         (Drag::Carry { g, win, over, .. }, Input::Release(_)) => {
             let mut e = vec![E::Hint(None), E::SeeThrough(win, false)];
             match over.filter(|_| f.drag_out && f.can_join) {
-                Some(s) => { let to = s.win; e.push(E::Put(g.piece.clone(), s)); e.push(E::Front(to)); }
+                Some(s) => { let to = s.win; e.push(E::Put { piece: g.piece.clone(), from: None, to: s }); e.push(E::Front(to)); }
                 None => e.push(E::Front(win)),
             }
             e.push(E::Done);
@@ -213,11 +215,11 @@ mod tests {
         let (d, e) = step(d, Input::Move(p(130., 22.)), &Facts { target: Some(slot(0, "file", 0)), ..f.clone() });
         assert!(e.is_empty()); assert_eq!(d.lifted().map(|l| (l.0.index, l.2)), Some((0, p(120., 12.))));
         let (d, e) = step(d, Input::Move(p(200., 20.)), &Facts { target: Some(slot(0, "file", 2)), ..f.clone() });
-        assert_eq!(e, vec![Effect::Put(piece(), slot(0, "file", 2))]);
+        assert_eq!(e, vec![Effect::Put { piece: piece(), from: Some(slot(0, "file", 0)), to: slot(0, "file", 2) }]);
         assert_eq!(d.lifted().map(|l| (l.0.index, l.2)), Some((2, p(190., 10.))), "in its new place, still under the pointer");
         // over another window's bar: it joins it, live
         let (d, e) = step(d, Input::Move(p(900., 20.)), &Facts { target: Some(slot(3, "any", 1)), ..f.clone() });
-        assert_eq!(e, vec![Effect::Put(piece(), slot(3, "any", 1))]);
+        assert_eq!(e, vec![Effect::Put { piece: piece(), from: Some(slot(0, "file", 2)), to: slot(3, "any", 1) }]);
         // away from every bar: a window of its own, following the pointer
         let (d, e) = step(d, Input::Move(p(500., 400.)), &f);
         assert_eq!(e, vec![Effect::TearOff { id: 7, piece: piece(), at: p(90., 300.) }]);
@@ -231,7 +233,7 @@ mod tests {
         // let go there: it joins that bar, the window it leaves closes (emptied)
         let (d, e) = step(d, Input::Release(p(30., 20.)), &f);
         assert_eq!(d, Drag::Idle);
-        assert_eq!(e, vec![Effect::Hint(None), Effect::SeeThrough(7, false), Effect::Put(piece(), slot(0, "file", 0)), Effect::Front(0), Effect::Done]);
+        assert_eq!(e, vec![Effect::Hint(None), Effect::SeeThrough(7, false), Effect::Put { piece: piece(), from: None, to: slot(0, "file", 0) }, Effect::Front(0), Effect::Done]);
     }
     /// The only tab of a window: its first move hands the window to macOS; let go over a bar, it joins it.
     #[test]
@@ -256,7 +258,7 @@ mod tests {
         let (d, e) = step(d, Input::Move(p(900., 20.)), &nj);
         assert!(e.is_empty());
         let (_, e) = step(d, Input::Release(p(900., 20.)), &nj);
-        assert!(!e.iter().any(|x| matches!(x, Effect::Put(..))));
+        assert!(!e.iter().any(|x| matches!(x, Effect::Put { .. })));
         // the empty part of a bar: only a move
         let (d, _) = step(Drag::Idle, Input::Press { win: 2, g: None, at: p(500., 10.) }, &f);
         let (d, e) = step(d, Input::Move(p(520., 10.)), &f);
@@ -269,7 +271,7 @@ mod tests {
         let f = facts();
         let (d, _) = step(Drag::Idle, Input::Begin(g(0)), &f);
         let (_, e) = step(d.clone(), Input::Release(p(112., 20.)), &Facts { on_own_tab: true, ..f.clone() });
-        assert_eq!(e, vec![Effect::Click(piece(), 0), Effect::Done]);
+        assert_eq!(e, vec![Effect::Click(piece(), slot(0, "file", 0)), Effect::Done]);
         let off = Facts { drag_out: false, ..f.clone() };
         let (d2, e) = step(d.clone(), Input::Move(p(500., 500.)), &off);
         assert!(e.is_empty() && matches!(d2, Drag::InBar { .. }), "off: it stays in its bar");
@@ -277,10 +279,16 @@ mod tests {
         assert!(e.is_empty() && matches!(d2, Drag::InBar { at: Slot { win: 0, .. }, .. }), "off: no other window's bar");
         let (d3, _) = step(d.clone(), Input::Move(p(900., 20.)), &Facts { target: Some(slot(3, "any", 1)), ..f.clone() });
         let (d4, e) = step(d3, Input::Cancel, &f);
-        assert_eq!((d4, e), (Drag::Idle, vec![Effect::Put(piece(), slot(0, "file", 0)), Effect::Done]), "Esc: back home");
+        assert_eq!((d4, e), (Drag::Idle, vec![Effect::Put { piece: piece(), from: Some(slot(3, "any", 1)), to: slot(0, "file", 0) }, Effect::Done]), "Esc: back home");
         let (d5, _) = step(d.clone(), Input::Move(p(500., 400.)), &f);
         let (d6, e) = step(d5, Input::Move(p(510., 400.)), &Facts { alive: false, ..f.clone() });
         assert_eq!(d6, Drag::Idle); assert!(e.contains(&Effect::SeeThrough(7, false)) && e.contains(&Effect::Done));
+        // (0.15.0) another bar of its own window (the next editor group): it goes there, also with drag-out off, and
+        // says which bar it leaves; Esc takes it back
+        let (d8, e) = step(d.clone(), Input::Move(p(700., 20.)), &Facts { target: Some(slot(0, "file@1", 0)), ..off.clone() });
+        assert_eq!(e, vec![Effect::Put { piece: piece(), from: Some(slot(0, "file", 0)), to: slot(0, "file@1", 0) }]);
+        let (_, e) = step(d8, Input::Cancel, &off);
+        assert_eq!(e, vec![Effect::Put { piece: piece(), from: Some(slot(0, "file@1", 0)), to: slot(0, "file", 0) }, Effect::Done]);
         let (d7, e) = step(d, Input::Press { win: 2, g: None, at: p(5., 5.) }, &f);
         assert!(matches!(d7, Drag::Pressed { win: 2, .. })); assert!(e.contains(&Effect::Done), "the old drag ended, the new press counts");
     }

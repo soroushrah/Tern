@@ -302,7 +302,7 @@ impl Workspace {
             let drag_id = x.id.clone();
             let ren = renaming.as_ref().filter(|(r, _)| *r == x.id).map(|(_, i)| i.clone());
             let key = crate::ui::wins::main_key("term", &x.id); let tid = x.id.clone();
-            let tab = div().id(SharedString::from(format!("tt-{}", x.id))).h(px(30.)).max_w(px(200.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).text_size(px(13.)).font_weight(gpui_kit::FontWeight::MEDIUM)
+            let tab = div().id(SharedString::from(format!("tt-{}", x.id))).h(px(30.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).text_size(px(13.)).font_weight(gpui_kit::FontWeight::MEDIUM)
                 .when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
                 .child(match x.run { Some(RunState::Running) => spin(13., t.clay).into_any_element(), Some(RunState::Queued) => div().size(px(8.)).rounded(px(4.)).border_1().border_color(t.amber).into_any_element(), Some(RunState::Skipped) => icon("x", 13., t.fa).into_any_element(), Some(RunState::Ok) => icon("check", 13., t.green).into_any_element(), Some(RunState::Fail) => icon("x", 13., t.red).into_any_element(), Some(RunState::Stopped) => icon("stop", 13., t.fa).into_any_element(), None => icon("term", 13., t.mu).into_any_element() })
                 .when(ren.is_none(), |d| d.child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone())))
@@ -312,9 +312,11 @@ impl Workspace {
                 .when(hint == Some(i), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(n) && i + 1 == n, |d| d.border_r_2().border_color(t.clay))
                 .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.wins.tab_menu = Some((crate::core::store::Piece { kind: "term".into(), id: menu_id.clone(), pid: pid.clone() }, e.position)); cx.notify(); }))
                 // drag a tab onto another to put it there, like session tabs; (0.12.0) out of the bar, into a window of its own
-                .on_drag(crate::ui::chat::TabDrag::tab(crate::core::store::Piece { kind: "term".into(), id: drag_id, pid: x.proj.clone() }, x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
+                .on_drag(crate::ui::chat::TabDrag::tab(crate::core::store::Piece { kind: "term".into(), id: drag_id, pid: x.proj.clone() }, "term", x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx))
                 .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.term_rename.as_ref().is_some_and(|(r, _)| *r == id) { return } if e.click_count() >= 2 { w.start_term_rename(&id, window, cx); } else { w.pick_term(&id, cx); } }));
-            self.bar_tab(tab, gw, "term", key, ("term", &tid)) }).collect::<Vec<_>>();
+            let tip = ren.is_none().then(|| SharedString::from(x.title.clone()));
+            self.bar_tab(tab, gw, "term", key, ("term", &tid), tip, cx) }).collect::<Vec<_>>();
+        let shown_at = active.as_ref().and_then(|a| order.iter().position(|x| x == a));
         let vsel = active.as_ref().and_then(|a| self.terms.iter_mut().find(|x| &x.id == a)).and_then(|x| { let s = x.surf.sel; termsurface::view_sel(&mut x.surf.screen(), s) });
         let cur = active.as_ref().and_then(|a| self.terms.iter().find(|x| &x.id == a));
         let run = cur.and_then(|x| x.run);
@@ -324,8 +326,9 @@ impl Workspace {
         let devurl = active.as_ref().and_then(|a| self.terms.iter().find(|x| &x.id == a)).and_then(|x| x.url.clone());
         let own_bar = !self.wins.own_bar_hidden();
         let head = div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd)
-            .when(own_bar, |d| d.child(div().id("term-tabs").relative().child(self.wins.geo(gw, "bar:term".into())).flex().items_center().gap(px(4.)).min_w_0().children(tabs)))
-            .child(iconbtn(t).id("new-term").hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| w.open_term(cx))))
+            // (0.15.0) the one tab bar: "+" stays at its end however many terminals are open
+            .map(|d| { let plus = iconbtn(t).id("new-term").relative().child(probe("new-term")).hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("New Terminal").build(window, cx)).on_click(cx.listener(|w, _, _, cx| w.open_term(cx))).into_any_element();
+                if own_bar { d.child(self.tab_bar(gw, "term", "term-tabs", shown_at, tabs, vec![plus], false)) } else { d.child(plus) } })
             .child(div().flex_1())
             // keys for a screen with no keyboard (Esc, Tab, ^C, arrows, Paste, paging back)
             .child(div().id("term-keys").relative().child(probe("term-keys")).cursor_pointer().h(px(26.)).px(px(8.)).mr(px(4.)).flex().items_center().rounded(px(7.)).bg(if self.term_keys { t.sel_soft } else { t.chip }).text_size(px(13.)).child("⌨")
