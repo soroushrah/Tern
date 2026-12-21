@@ -949,3 +949,22 @@ When a new bug is reported and fixed, add it here in the same change.
     `a_token_shows_the_limits_its_answers_brought`, `an_api_key_says_it_has_no_plan_limits`,
     `a_claude_ai_sign_in_shows_its_plan_and_windows`,
     `usage_shows_the_plan_limits_for_a_token_an_api_key_and_a_sign_in`.
+
+## Tern 0.15.0
+
+229. **One window's choices never wipe another's** (0.14.x: two network tests failed under load unless each ran in a
+    process of its own). The lists of each project folder's network and Claude account (`core::netvia`,
+    `core::accounts`: what Claude, terminals, debuggers and pages started in a folder read) were one per process, and
+    every window replaced the whole list when it opened or changed. Now each window tells its own part
+    (`core::told::Told`, the window's `Teller`; This Mac's engine is one teller too) and its part goes with it; a folder
+    is in the longest root that holds it, a root two windows tell is the last one's, and a project with no machine is
+    told as "this computer" (a project inside another with its own "This computer" no longer took the outer one's
+    machine). The same for the accounts of other machines' projects and the keep-my-key choices. A test whose
+    project's choices are read by folder uses a folder of its own (`uitests::own_folder`). Tests:
+    `each_window_tells_only_its_own_part`, `a_projects_network_goes_through_a_machine_from_its_tab`,
+    `the_network_default_a_projects_own_choice_and_for_now`, `a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used`
+    (run together in one process, with threads).
+230. **A failed answer is never asked again at every frame** (found in 0.15.0 with the screen tour): an automation's
+    folder on its page was asked of its machine again at every frame while the answer failed (the page hung). A failed
+    answer is kept like a good one (as nothing to show) and asked again 3 s later, as a good one is; the same for the
+    debugger's variables (a failed "vars" was asked again at every frame, with a message each time).

@@ -16,6 +16,14 @@ pub fn state(msgs: serde_json::Value, extra: serde_json::Value) -> serde_json::V
         "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits"}, "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}, "showTree": true})
 }
 
+/// (0.15.0) The project in its own folder (`tag`): for a test whose project's choices are read by folder (its network,
+/// its Claude account), so no other test's window ever has a project there.
+pub fn own_folder(st: &mut serde_json::Value, tag: &str) -> String {
+    let root = std::env::temp_dir().join(format!("tern-uitest-{tag}-{}", std::process::id())); let _ = std::fs::create_dir_all(&root);
+    let _ = std::fs::write(root.join("a.py"), "def a():\n    return 1\n");
+    st["projects"][0]["root"] = serde_json::json!(root.to_string_lossy());
+    root.to_string_lossy().to_string()
+}
 pub fn open(cx: &mut TestAppContext, st: serde_json::Value) -> (AnyWindowHandle, Entity<Workspace>) { open_sized(cx, st, 1440., 900.) }
 pub fn open_sized(cx: &mut TestAppContext, st: serde_json::Value, w: f32, hgt: f32) -> (AnyWindowHandle, Entity<Workspace>) {
     let _guard = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // the state file is read while the window opens
@@ -10134,6 +10142,7 @@ fn settings_network_asks_a_server_that_cannot_answer_once(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn a_projects_network_goes_through_a_machine_from_its_tab(cx: &mut TestAppContext) {
     let mut st = state(json!([]), json!({}));
+    own_folder(&mut st, "net-tab");
     st["settings"]["remoteMacs"] = json!([{"id": "m-office", "name": "Office server"}]);
     let (h, ws) = open(cx, st);
     frame(cx, h);
@@ -10179,6 +10188,7 @@ fn settings_tools_lists_what_tern_needs_here(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_network_default_a_projects_own_choice_and_for_now(cx: &mut TestAppContext) {
     let mut st = state(json!([]), json!({}));
+    own_folder(&mut st, "net-default");
     st["settings"]["remoteMacs"] = json!([{"id": "m-office", "name": "Office server"}]);
     let (h, ws) = open(cx, st);
     frame(cx, h);
@@ -10204,7 +10214,6 @@ fn the_network_default_a_projects_own_choice_and_for_now(cx: &mut TestAppContext
     click(cx, h, &format!("net-now-{idx}"));
     assert!(crate::core::netvia::for_dir(&root).is_none(), "this computer's network for now");
     assert!(cx.read(|cx| ws.read(cx).project().unwrap().net.is_none()), "for now only: the project's choice stays");
-    crate::core::netvia::set_all([]);
 }
 
 /// (0.10.0) Settings → Network: turning Claude (or the commands) on or off for the default restarts the sessions of the
@@ -10212,6 +10221,7 @@ fn the_network_default_a_projects_own_choice_and_for_now(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn the_network_defaults_checkboxes_restart_the_sessions_that_follow_it(cx: &mut TestAppContext) {
     let mut st = state(json!([]), json!({}));
+    own_folder(&mut st, "net-boxes");
     st["settings"]["remoteMacs"] = json!([{"id": "m-office", "name": "Office server"}]);
     let (h, ws) = open(cx, st);
     frame(cx, h);
@@ -10226,14 +10236,14 @@ fn the_network_defaults_checkboxes_restart_the_sessions_that_follow_it(cx: &mut 
     assert!(restart(cx), "Claude off: its session starts again on this computer's network when its turn ends");
     busy(cx); click(cx, h, "netd-cmds");
     assert!(restart(cx), "commands on: its session starts again");
-    crate::core::netvia::set_all([]);
 }
 
 /// (0.9.9) A project's Claude account: a key added in Settings → Claude → Account, chosen in the project's Claude
 /// account…, shown in the Claude panel; a key a project uses is never removed.
 #[gpui_kit::test]
 fn a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([]), json!({})));
+    let mut st = state(json!([]), json!({})); own_folder(&mut st, "acct-key");
+    let (h, ws) = open(cx, st);
     frame(cx, h);
     let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
@@ -10252,7 +10262,6 @@ fn a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used(cx: &mu
     let r = cx.update(|cx| ws.update(cx, |w, _| { let used: Vec<String> = w.saved.projects.iter().filter(|p| p.claude_key.as_deref() == Some("Work UI 99")).map(|p| p.name.clone()).collect(); crate::core::claude_keys::remove(&mut w.saved.settings, "Work UI 99", &used) }));
     assert!(r.is_err_and(|e| e.contains("the project")), "never removed while a project uses it");
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.project_mut() { p.claude_key = None; } let _ = crate::core::claude_keys::remove(&mut w.saved.settings, "Work UI 99", &[]); }));
-    crate::core::accounts::set_all([]);
 }
 
 /// (0.11.1) Shell tabs come back after a restart (as VS Code's terminals do): in their folder, with their name and what

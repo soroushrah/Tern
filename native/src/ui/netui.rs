@@ -23,7 +23,7 @@ impl Workspace {
     /// Every project's choice, for the engines, databases, pages and terminals (set again whenever it changes).
     pub fn net_sync(&self) {
         // (0.9.10) one place for both (core::accounts::sync_from, which This Mac's engine uses too)
-        crate::core::accounts::sync_from(&self.saved, &self.remote.net_for_now);
+        crate::core::accounts::sync_from(self.remote.teller.id(), &self.saved, &self.remote.net_for_now);
     }
     /// (0.9.9) The network a project uses, in words, and whether it goes through a machine: (words, machine id).
     pub fn net_of(&self, p: &crate::core::store::Project) -> (String, Option<String>) {

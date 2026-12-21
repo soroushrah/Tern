@@ -24,22 +24,22 @@ pub struct NetVia {
     #[serde(default)] pub commands: bool,
 }
 
-static MAP: Mutex<Option<HashMap<String, NetVia>>> = Mutex::new(None);
+/// Each window's projects (on this computer) and their network: None for this computer's (`core::told`).
+static MAP: crate::core::told::Told<Option<NetVia>> = crate::core::told::Told::new();
 static LAST: Mutex<Option<HashMap<String, (u64, String)>>> = Mutex::new(None);
 /// (0.9.9) A connection went through a machine (for "Last connection through it: 2 min ago (Claude)").
 fn used(machine: &str, what: &str) { LAST.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(machine.to_string(), (crate::core::team::now(), what.to_string())); }
 
-/// What the window knows (every project with a choice): set again whenever it changes.
-pub fn set_all(v: impl IntoIterator<Item = (String, NetVia)>) {
-    *MAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.into_iter().filter(|(_, n)| !n.machine.is_empty()).map(|(r, n)| (r.trim_end_matches('/').to_string(), n)).collect());
+/// What window `who` knows: each of its projects on this computer and its network (None: this computer's). Set again
+/// whenever it changes; another window's part is never touched (`core::told`).
+pub fn set_all(who: u64, v: impl IntoIterator<Item = (String, Option<NetVia>)>) {
+    MAP.set(who, v.into_iter().map(|(r, n)| (r, n.filter(|n| !n.machine.is_empty()))));
 }
-/// The choice of the project that holds `dir` (its folder or one inside it; the longest match).
-pub fn for_dir(dir: &str) -> Option<NetVia> {
-    // (0.10.0) a worktree session (in ~/.tern/worktrees) has its project's network
-    let find = |d: &str| { let g = MAP.lock().unwrap_or_else(|e| e.into_inner()); let d = d.trim_end_matches('/');
-        g.as_ref()?.iter().filter(|(r, _)| d == r.as_str() || d.starts_with(&format!("{r}/"))).max_by_key(|(r, _)| r.len()).map(|(_, n)| n.clone()) };
-    find(dir).or_else(|| crate::core::remote::wt::main_root(dir).and_then(|r| find(&r)))
-}
+/// Window `who` is gone: its part goes.
+pub(crate) fn forget_window(who: u64) { MAP.forget(who) }
+/// The choice of the project that holds `dir` (its folder or one inside it; the longest match; (0.10.0) a worktree
+/// session in ~/.tern/worktrees has its project's network).
+pub fn for_dir(dir: &str) -> Option<NetVia> { MAP.find(dir).and_then(|x| x.1) }
 fn shown(v: &NetVia) -> String { if v.name.is_empty() { crate::core::remote::short(&v.machine) } else { v.name.clone() } }
 /// The machine's proxy on this computer (127.0.0.1:port), when the machine is online; else why not, in plain words.
 pub fn proxy_port(v: &NetVia) -> Result<u16, String> {
@@ -241,15 +241,16 @@ pub(crate) mod tests {
     use super::*;
     #[test]
     fn a_projects_choice_is_found_from_any_folder_inside_it() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let me = crate::core::told::Teller::default();
         let v = NetVia { machine: "m1".into(), name: "Office".into(), claude: true, dbs: true, web: true, commands: false };
-        set_all([("/w/shop/".to_string(), v.clone()), ("/w/shop/api".to_string(), NetVia { machine: "m2".into(), ..v.clone() })]);
+        set_all(me.id(), [("/w/shop/".to_string(), Some(v.clone())), ("/w/shop/api".to_string(), Some(NetVia { machine: "m2".into(), ..v.clone() })), ("/w/shop/here".to_string(), None)]);
         assert_eq!(for_dir("/w/shop").map(|x| x.machine), Some("m1".into()));
         assert_eq!(for_dir("/w/shop/src/a").map(|x| x.machine), Some("m1".into()));
         assert_eq!(for_dir("/w/shop/api/x").map(|x| x.machine), Some("m2".into()), "the project nearest the folder");
         assert!(for_dir("/w/shopping").is_none(), "a folder with a longer name is not inside");
         assert!(command_env("/w/shop").unwrap().is_empty(), "commands stay on this computer's network by default");
-        set_all([]);
+        assert!(for_dir("/w/shop/here/x").is_none(), "a project inside it on this computer's network");
+        set_all(me.id(), []);
         assert!(for_dir("/w/shop").is_none() && claude_env("/w/shop").unwrap().is_none());
     }
     #[test]
@@ -338,15 +339,12 @@ pub(crate) mod tests {
     /// with the reason in plain words (it said "offline" while the window showed the machine online).
     #[test]
     fn the_engine_says_it_needs_the_machines_network() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let me = crate::core::told::Teller::default();
         let v = NetVia { machine: "m1".into(), name: "Office".into(), claude: true, ..Default::default() };
-        set_all([("/w/eng".to_string(), v)]);
+        set_all(me.id(), [("/w/eng".to_string(), Some(v))]);
         ENGINE_TEST.with(|c| c.set(true));
         let e = claude_env("/w/eng").unwrap_err();
         ENGINE_TEST.with(|c| c.set(false));
-        set_all([]);
         assert_eq!(e, "Needs Office's network: open Tern to run it");
     }
-    /// the project → network map is one for the whole program: tests that set it take turns (accounts' too)
-    pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 }

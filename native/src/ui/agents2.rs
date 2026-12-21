@@ -462,10 +462,11 @@ impl Workspace {
             cx.spawn(async move |w, cx| {
                 let (m2, id2) = (m.clone(), id.clone());
                 let r = cx.background_executor().spawn(async move { crate::core::remote::call(&crate::core::remote::join(&m2, "/"), "auto2_folder", json!({ "op": "list", "id": id2 })) }).await;
-                let _ = w.update(cx, |w, cx| { w.agents.busy.remove(&format!("folder-{id}")); if let Ok(v) = r { w.agents.folder = Some((id.clone(), v, crate::core::claude::now_ms())); } cx.notify(); });
+                // (0.15.0) a failed answer is kept too (as nothing to show): asked again 3 s later, never at every frame
+                let _ = w.update(cx, |w, cx| { w.agents.busy.remove(&format!("folder-{id}")); w.agents.folder = Some((id.clone(), r.unwrap_or(serde_json::Value::Null), crate::core::claude::now_ms())); cx.notify(); });
             }).detach();
         }
-        let v = self.agents.folder.as_ref().filter(|f| f.0 == a.id).map(|f| f.1.clone())?;
+        let v = self.agents.folder.as_ref().filter(|f| f.0 == a.id && !f.1.is_null()).map(|f| f.1.clone())?;
         let files = v["files"].as_array().cloned().unwrap_or_default();
         let program = matches!(a.when.kind.as_str(), "check" | "monitor");
         if files.is_empty() && !program { return None }

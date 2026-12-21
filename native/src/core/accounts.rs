@@ -6,31 +6,23 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-static MAP: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+use crate::core::told::Told;
+/// Each window's projects on this computer and their account: "" for this Mac's sign-in, or a key's name (`core::told`).
+static MAP: Told<String> = Told::new();
 
-/// Each project's account as the window knows it (root → "" for this Mac's sign-in, or a key's name).
-pub fn set_all(v: impl IntoIterator<Item = (String, String)>) {
-    *MAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.into_iter().map(|(r, n)| (r.trim_end_matches('/').to_string(), n)).collect());
-}
+/// Each project's account as window `who` knows it (root → "" for this Mac's sign-in, or a key's name).
+pub fn set_all(who: u64, v: impl IntoIterator<Item = (String, String)>) { MAP.set(who, v); }
 /// The account of the project that holds `dir` ("" or None: this Mac's own sign-in).
-pub fn choice_for(dir: &str) -> Option<String> {
-    let r = root_for(dir)?;
-    let g = MAP.lock().unwrap_or_else(|e| e.into_inner());
-    g.as_ref()?.get(&r).cloned().filter(|n| !n.is_empty())
-}
+pub fn choice_for(dir: &str) -> Option<String> { MAP.find(dir).map(|x| x.1).filter(|n| !n.is_empty()) }
 /// The project `dir` is in (the longest root that holds it); (0.10.0) a worktree session's folder (in
 /// ~/.tern/worktrees) is in its project.
-fn root_for(dir: &str) -> Option<String> {
-    let find = |d: &str| { let g = MAP.lock().unwrap_or_else(|e| e.into_inner()); let d = d.trim_end_matches('/');
-        g.as_ref()?.keys().filter(|r| d == r.as_str() || d.starts_with(&format!("{r}/"))).max_by_key(|r| r.len()).cloned() };
-    find(dir).or_else(|| crate::core::remote::wt::main_root(dir).and_then(|r| find(&r)))
-}
+fn root_for(dir: &str) -> Option<String> { MAP.find(dir).map(|x| x.0) }
 /// (0.9.10) Projects on other machines that chose their own account: root ("id:/path") → "" for that machine's own
 /// sign-in, or a key's or token's name. Not listed: the machine's choice for this device.
-static REMOTE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
-pub fn set_remote(v: impl IntoIterator<Item = (String, String)>) {
+static REMOTE: Told<String> = Told::new();
+pub fn set_remote(who: u64, v: impl IntoIterator<Item = (String, String)>) {
     let new: HashMap<String, String> = v.into_iter().map(|(r, n)| (r.trim_end_matches('/').to_string(), n)).collect();
-    let old = REMOTE.lock().unwrap_or_else(|e| e.into_inner()).replace(new.clone()).unwrap_or_default();
+    let old = REMOTE.set(who, new.clone());
     // (0.10.0) the machines whose projects' choices changed get them at once (they keep them: the destination does the work)
     let mut machines: Vec<String> = old.keys().chain(new.keys()).filter(|r| old.get(*r) != new.get(*r)).filter_map(|r| crate::core::remote::split(r).map(|(id, _)| id.to_string())).collect();
     machines.sort(); machines.dedup();
@@ -43,30 +35,29 @@ pub fn set_remote(v: impl IntoIterator<Item = (String, String)>) {
 }
 /// (0.10.0) Whether the person keeps their key on each machine (Settings → Remote access): a project's key is kept
 /// there only then.
-static KEEP: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
-pub fn set_keep(v: impl IntoIterator<Item = (String, bool)>) { *KEEP.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.into_iter().collect()); }
+static KEEP: Told<bool> = Told::new();
+pub fn set_keep(who: u64, v: impl IntoIterator<Item = (String, bool)>) { KEEP.set(who, v); }
+/// (0.15.0) Window `who` is gone (`told::Teller`): what it said goes, from every list.
+pub(crate) fn forget(who: u64) { MAP.forget(who); REMOTE.forget(who); KEEP.forget(who); crate::core::netvia::forget_window(who); }
 /// (0.10.0) What a machine is told of this device's projects there (`my_projects`): each one with its own account,
 /// root → {key, label} or {own: true}. None: this Tern has no window's choices (nothing to say).
 pub fn remote_payload(machine: &str) -> Option<serde_json::Value> {
-    let g = REMOTE.lock().unwrap_or_else(|e| e.into_inner());
-    let m = g.as_ref()?;
+    if REMOTE.is_empty() { return None }
     let mut projects = serde_json::Map::new();
-    for (r, name) in m.iter() {
+    for (r, name) in REMOTE.all().iter() {
         let Some((id, path)) = crate::core::remote::split(r) else { continue };
         if id != machine { continue }
         // a key that is gone is not sent (a start says so on this device, never another account)
         let v = if name.is_empty() { serde_json::json!({ "own": true }) } else { match crate::core::claude_keys::get(name) { Some(k) => serde_json::json!({ "key": k, "label": name }), None => continue } };
         projects.insert(path.trim_end_matches('/').to_string(), v);
     }
-    let keep = KEEP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|k| k.get(machine).copied()).unwrap_or(false);
+    let keep = KEEP.get(machine).unwrap_or(false);
     Some(serde_json::json!({ "projects": projects, "keep": keep }))
 }
 /// For a session started on another machine in `dir`: (the key or token, its name, the machine's own sign-in), or None
 /// for the machine's choice. A chosen key that is gone: why, never another account.
 pub fn remote_start(dir: &str) -> Result<Option<(String, String, bool)>, String> {
-    let g = REMOTE.lock().unwrap_or_else(|e| e.into_inner());
-    let d = dir.trim_end_matches('/');
-    let Some(name) = g.as_ref().and_then(|m| m.iter().filter(|(r, _)| d == r.as_str() || d.starts_with(&format!("{r}/"))).max_by_key(|(r, _)| r.len()).map(|(_, n)| n.clone())) else { return Ok(None) };
+    let Some(name) = REMOTE.find(dir).map(|x| x.1) else { return Ok(None) };
     if name.is_empty() { return Ok(Some((String::new(), String::new(), true))) }
     let key = crate::core::claude_keys::get(&name).ok_or_else(|| format!("This project's Claude account \"{name}\" is not saved here any more: choose another in Project Settings. It does not start on another account by itself."))?;
     Ok(Some((key, name, false)))
@@ -74,22 +65,24 @@ pub fn remote_start(dir: &str) -> Result<Option<(String, String, bool)>, String>
 /// (0.9.10) Every project's network and Claude account from the saved state: what the window sets, and what This
 /// Mac's engine reads by itself (its automations run with the window closed). `skip`: projects on this computer's network
 /// for now (the window's "Use this computer's network for now").
-pub fn sync_from(saved: &crate::core::store::Saved, skip: &std::collections::HashSet<String>) {
-    sync_lists(&saved.settings, saved.projects.iter().map(|p| (p.root.clone(), p.net.clone(), p.claude_key.clone(), skip.contains(&p.id))), &[]);
+/// `who`: the window's `told::Teller` (its part of the lists).
+pub fn sync_from(who: u64, saved: &crate::core::store::Saved, skip: &std::collections::HashSet<String>) {
+    sync_lists(who, &saved.settings, saved.projects.iter().map(|p| (p.root.clone(), p.net.clone(), p.claude_key.clone(), skip.contains(&p.id))), &[]);
 }
 /// The network and account lists from `settings` (the defaults) and projects (root, own network, own account, on this
 /// computer's network for now);
 /// `extra`: (0.10.0) more folders of this computer that follow the defaults (an automation's project whose tab is closed).
 type ProjectChoice = (String, Option<crate::core::netvia::NetVia>, Option<String>, bool);
-fn sync_lists(settings: &crate::core::store::Settings, projects: impl Iterator<Item = ProjectChoice>, extra: &[String]) {
+fn sync_lists(who: u64, settings: &crate::core::store::Settings, projects: impl Iterator<Item = ProjectChoice>, extra: &[String]) {
     let def = settings.net_default.clone().filter(|d| !d.machine.is_empty());
     let projects: Vec<_> = projects.collect();
     let local = || projects.iter().filter(|p| !crate::core::remote::is_remote(&p.0)).map(|p| (p.0.clone(), p.1.clone(), p.2.clone(), p.3))
         .chain(extra.iter().filter(|r| !crate::core::remote::is_remote(r)).map(|r| (r.clone(), None, None, false)));
-    crate::core::netvia::set_all(local().filter(|p| !p.3).filter_map(|(r, n, _, _)| match n { Some(n) if n.machine.is_empty() => None, Some(n) => Some(n), None => def.clone() }.map(|n| (r, n))));
-    set_all(local().map(|(r, _, k, _)| (r, k.unwrap_or_else(|| settings.claude_local.clone()))));
-    set_keep(settings.remote_macs.iter().map(|m| (m.id.clone(), m.keep_key)));
-    set_remote(projects.iter().filter(|p| crate::core::remote::is_remote(&p.0)).filter_map(|p| p.2.clone().map(|k| (p.0.clone(), k))));
+    // (every project of the window, with None for this computer's network: told by two windows, the last one's word)
+    crate::core::netvia::set_all(who, local().map(|(r, n, _, now)| { let n = if now { None } else { match n { Some(n) if n.machine.is_empty() => None, Some(n) => Some(n), None => def.clone() } }; (r, n) }));
+    set_all(who, local().map(|(r, _, k, _)| (r, k.unwrap_or_else(|| settings.claude_local.clone()))));
+    set_keep(who, settings.remote_macs.iter().map(|m| (m.id.clone(), m.keep_key)));
+    set_remote(who, projects.iter().filter(|p| crate::core::remote::is_remote(&p.0)).filter_map(|p| p.2.clone().map(|k| (p.0.clone(), k))));
 }
 /// In This Mac's engine: read the windows' saved choices again when they changed (at most every 20 s). `roots`: the
 /// folders whose automations run here.
@@ -109,16 +102,16 @@ pub fn engine_sync(roots: &[String]) {
     // never do to the window's file (an older engine reading a newer state, a file being written right now)
     let wins = crate::core::store::windows_quiet();
     if wins.is_empty() { return }
-    engine_lists(&wins.into_iter().map(|(_, s)| s).collect::<Vec<_>>(), roots);
+    engine_lists(crate::core::told::ENGINE, &wins.into_iter().map(|(_, s)| s).collect::<Vec<_>>(), roots);
 }
 /// (0.10.0) The lists from every window's state: window 1's defaults; each project's own choice (the first window that
 /// has it); a folder whose automations run here but whose tab is closed follows the defaults (it had no account and
 /// no network: this Mac's sign-in and network, while the default said otherwise).
-fn engine_lists(wins: &[crate::core::store::Saved], roots: &[String]) {
+fn engine_lists(who: u64, wins: &[crate::core::store::Saved], roots: &[String]) {
     let mut seen = std::collections::HashSet::new();
     let projects: Vec<_> = wins.iter().flat_map(|w| w.projects.iter()).filter(|p| seen.insert(p.root.trim_end_matches('/').to_string())).map(|p| (p.root.clone(), p.net.clone(), p.claude_key.clone(), false)).collect();
     let extra: Vec<String> = roots.iter().filter(|r| !seen.contains(r.trim_end_matches('/'))).cloned().collect();
-    sync_lists(&wins[0].settings, projects.into_iter(), &extra);
+    sync_lists(who, &wins[0].settings, projects.into_iter(), &extra);
 }
 /// What the project's own Claude Code settings choose for its account, in words (None: nothing).
 pub fn project_sets_own(root: &str) -> Option<String> {
@@ -154,16 +147,14 @@ pub fn session_env(dir: &str) -> Result<(Vec<(String, String)>, Vec<&'static str
 
 #[cfg(test)]
 pub(crate) mod tests {
-    /// the project → account map is one for the whole program: tests that set it take turns
-    pub(crate) static MAP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
     #[test]
     fn a_projects_account_is_found_and_its_own_settings_win() {
-        let _g = MAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let me = crate::core::told::Teller::default();
         let d = std::env::temp_dir().join(format!("tern-acct-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("own/.claude")).unwrap(); std::fs::create_dir_all(d.join("plain")).unwrap();
         std::fs::write(d.join("own/.claude/settings.json"), r#"{"env": {"ANTHROPIC_API_KEY": "sk-ant-api-own"}}"#).unwrap();
         let r = |x: &str| d.join(x).to_string_lossy().to_string();
-        super::set_all([(r("own"), "Work".to_string()), (r("plain"), "Gone".to_string()), (r("mac"), String::new())]);
+        super::set_all(me.id(), [(r("own"), "Work".to_string()), (r("plain"), "Gone".to_string()), (r("mac"), String::new())]);
         assert_eq!(super::choice_for(&format!("{}/src", r("plain"))).as_deref(), Some("Gone"));
         assert!(super::choice_for(&r("mac")).is_none(), "this Mac's own sign-in: nothing to set");
         assert!(super::project_sets_own(&r("own")).is_some_and(|w| w.contains("ANTHROPIC_API_KEY")));
@@ -176,14 +167,13 @@ pub(crate) mod tests {
         assert!(super::project_sets_own(&r("plain")).is_some_and(|w| w.contains("~/.claude/settings.json") && w.contains("apiKeyHelper")));
         assert_eq!(super::session_env(&r("plain")).unwrap().0.len(), 0, "Tern sets none: Claude Code's settings decide");
         let _ = std::fs::remove_dir_all(&u);
-        super::set_all([]);
         let _ = std::fs::remove_dir_all(&d);
     }
     /// (0.10.0) A worktree session runs in ~/.tern/worktrees, outside its project: it still has its project's account
     /// and network (they were lost: this Mac's sign-in and network, while the chip said the project's).
     #[test]
     fn a_worktree_session_has_its_projects_account_and_network() {
-        let _g = MAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let me = crate::core::told::Teller::default();
         let d = std::env::temp_dir().join(format!("tern-acct-wt-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
         let proj = d.join("shop"); let wt = d.join("worktrees/shop-w1");
         std::fs::create_dir_all(proj.join(".git/worktrees/w1")).unwrap(); std::fs::create_dir_all(wt.join("src")).unwrap();
@@ -191,9 +181,8 @@ pub(crate) mod tests {
         let root = proj.to_string_lossy().to_string();
         assert_eq!(crate::core::remote::wt::main_root(&wt.join("src").to_string_lossy()).as_deref(), Some(root.as_str()));
         assert!(crate::core::remote::wt::main_root(&root).is_none(), "the project itself is no worktree");
-        super::set_all([(root.clone(), "Work".to_string())]);
+        super::set_all(me.id(), [(root.clone(), "Work".to_string())]);
         assert_eq!(super::choice_for(&wt.to_string_lossy()).as_deref(), Some("Work"));
-        super::set_all([]);
         let _ = std::fs::remove_dir_all(&d);
     }
     /// (0.10.0) This Mac's engine reads every window's state: a second window's project has its own account, a project
@@ -201,8 +190,7 @@ pub(crate) mod tests {
     /// this Mac's sign-in and network).
     #[test]
     fn the_engine_reads_every_windows_projects_and_closed_ones_follow_the_defaults() {
-        let _g = MAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
-        let _n = crate::core::netvia::tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let me = crate::core::told::Teller::default();
         let proj = |id: &str, root: &str, key: Option<&str>| serde_json::from_value::<crate::core::store::Project>(serde_json::json!({"id": id, "name": id, "root": root, "color": "#7aa2ff", "tabs": [], "sessions": [], "split": "1", "panes": [], "claudeKey": key})).unwrap();
         let mut w1 = crate::core::store::Saved::default();
         w1.settings.claude_local = "Work".into();
@@ -210,12 +198,11 @@ pub(crate) mod tests {
         w1.projects = vec![proj("a", "/w/eng-a", Some("Client"))];
         let mut w2 = crate::core::store::Saved::default();
         w2.projects = vec![proj("b", "/w/eng-b", Some("Other")), proj("a2", "/w/eng-a", Some("Not this"))];
-        super::engine_lists(&[w1, w2], &["/w/eng-closed".to_string(), "/w/eng-b".to_string()]);
+        super::engine_lists(me.id(), &[w1, w2], &["/w/eng-closed".to_string(), "/w/eng-b".to_string()]);
         assert_eq!(super::choice_for("/w/eng-b/src").as_deref(), Some("Other"), "window 2's project");
         assert_eq!(super::choice_for("/w/eng-a").as_deref(), Some("Client"), "window 1's choice for a project open in both");
         assert_eq!(super::choice_for("/w/eng-closed").as_deref(), Some("Work"), "a closed tab's automation: the default account");
         assert_eq!(crate::core::netvia::for_dir("/w/eng-closed").map(|v| v.machine).as_deref(), Some("m-office"), "and the default network");
-        super::set_all([]); crate::core::netvia::set_all([]);
     }
     #[test]
     fn a_key_and_a_token_each_get_only_their_own_variable() {

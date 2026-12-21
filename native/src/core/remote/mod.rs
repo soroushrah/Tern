@@ -2314,21 +2314,20 @@ done
     /// a device's own key stays the device's.
     #[test]
     fn this_macs_engine_starts_a_projects_sessions_on_its_account_and_network() {
-        let _a = crate::core::accounts::tests::MAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
-        let _n = crate::core::netvia::tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let me = crate::core::told::Teller::default();
         crate::core::db::keychain::set(&crate::core::claude_keys::item("H4 Key"), "sk-ant-api03-test-h4").unwrap();
-        crate::core::accounts::set_all([("/w/h4".to_string(), "H4 Key".to_string())]);
-        crate::core::netvia::set_all([]);
+        crate::core::accounts::set_all(me.id(), [("/w/h4".to_string(), "H4 Key".to_string())]);
+        crate::core::netvia::set_all(me.id(), [("/w/h4".to_string(), None)]);
         super::host::ENGINE_TEST.with(|c| c.set(true));
         let (net, acct, gone) = super::host::local_choices(&super::host::Cred::Login, "/w/h4/sub").unwrap();
         let theirs = super::host::local_choices(&super::host::Cred::Key("sk-ant-dev".into(), "Ann's key".into()), "/w/h4").unwrap();
-        crate::core::netvia::set_all([("/w/h4".to_string(), crate::core::netvia::NetVia { machine: "m-off".into(), name: "Office".into(), claude: true, ..Default::default() })]);
+        crate::core::netvia::set_all(me.id(), [("/w/h4".to_string(), Some(crate::core::netvia::NetVia { machine: "m-off".into(), name: "Office".into(), claude: true, ..Default::default() }))]);
         crate::core::netvia::ENGINE_TEST.with(|c| c.set(true));
         let through = super::host::local_choices(&super::host::Cred::Login, "/w/h4").map(|_| ());
         crate::core::netvia::ENGINE_TEST.with(|c| c.set(false));
         super::host::ENGINE_TEST.with(|c| c.set(false));
         let outside = super::host::local_choices(&super::host::Cred::Login, "/w/h4").map(|x| x.1.len());
-        crate::core::netvia::set_all([]); crate::core::accounts::set_all([]);
+        drop(me);
         crate::core::db::keychain::set(&crate::core::claude_keys::item("H4 Key"), "").unwrap();
         assert!(net.is_empty() && acct.contains(&("ANTHROPIC_API_KEY".to_string(), "sk-ant-api03-test-h4".to_string())) && gone.contains(&"CLAUDE_CODE_OAUTH_TOKEN"), "{acct:?}");
         assert!(theirs.0.is_empty() && theirs.1.is_empty() && theirs.2.is_empty(), "a device's key stays the device's");

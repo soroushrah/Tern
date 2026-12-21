@@ -12,7 +12,7 @@ pub struct Tour { pub cx: VisualTestAppContext, pub h: AnyWindowHandle, pub ws: 
 impl Tour {
     /// Draw the window as it is now and save it as `NN-name.png`.
     pub fn shot(&mut self, name: &str) {
-        for _ in 0..3 { let _ = self.cx.update_window(self.h, |_, window, cx| window.refresh()); self.cx.run_until_parked(); }
+        for _ in 0..3 { let _ = self.cx.update_window(self.h, |_, window, _| window.refresh()); self.cx.run_until_parked(); }
         self.n += 1;
         match self.cx.capture_screenshot(self.h) {
             Ok(img) => { let p = self.dir.join(format!("{:02}-{name}.png", self.n)); if let Err(e) = img.save(&p) { eprintln!("tour: {name}: {e}") } else { println!("tour: {}", p.display()) } }
@@ -49,9 +49,18 @@ fn fixture(home: &std::path::Path) -> serde_json::Value {
         {"id": "r", "name": "api", "root": "tern://m-office/home/me/api", "color": "#e0a050", "tabs": [], "sessions": [sess("s2")], "activeSession": "s2", "split": "1", "panes": ["s2"]}],
         "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "claudeEngine": "stream",
             "remoteMacs": [{"id": "m-office", "name": "Office server", "server": true}, {"id": "m-studio", "name": "Studio"}]},
-        "automations": [{"id": "a1", "name": "Review new pull requests", "enabled": true, "describe": "Every hour, review new pull requests and put the review in the Inbox.", "trigger": {"kind": "schedule", "every_min": 60}, "steps": [{"kind": "session", "title": "PR reviewer"}], "project": proj.to_string_lossy()},
-                        {"id": "a2", "name": "Morning summary", "enabled": false, "describe": "Every weekday at 9:00, summarize yesterday's commits.", "trigger": {"kind": "schedule", "every_min": 0, "at": "09:00"}, "steps": [], "project": proj.to_string_lossy()}],
         "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}, "showTree": true})
+}
+
+/// (0.13.0) Automations live on a machine (a window keeps none of its own): the office server's two, as Agents reads
+/// them from it.
+fn automations(home: &std::path::Path) -> crate::ui::agents2::Machine2 {
+    let root = home.join("Projects/shop").to_string_lossy().to_string();
+    let a = |v: serde_json::Value| serde_json::from_value::<crate::core::remote::serverauto2::Auto2>(v).expect("a tour automation");
+    crate::ui::agents2::Machine2 { automations: vec![
+        a(json!({"id": "a1", "name": "Review new pull requests", "on": true, "root": root, "what": "Review new pull requests and put the review in the Inbox.", "when": {"kind": "time", "every_min": 60}})),
+        a(json!({"id": "a2", "name": "Morning summary", "on": false, "root": root, "what": "Summarize yesterday's commits.", "when": {"kind": "time", "at": "09:00", "days": ["mon", "tue", "wed", "thu", "fri"]}}))],
+        ..Default::default() }
 }
 
 fn databases(home: &std::path::Path) -> serde_json::Value {
@@ -102,6 +111,7 @@ fn steps(t: &mut Tour) {
     // the person has two Claude keys, one machine online
     t.ws(|w, _, cx| { let _ = crate::core::claude_keys::add(&mut w.saved.settings, "Work", "sk-ant-api03-tour"); let _ = crate::core::claude_keys::add(&mut w.saved.settings, "Personal", "sk-ant-oat01-tour");
         w.remote.states.insert("m-office".into(), crate::core::remote::client::LinkState::Online { host: "office".into(), home: "/home/me".into(), version: "0.10.0".into(), via: "direct".into(), rtt: 12 });
+        w.agents.machines.insert("m-office".into(), automations(std::path::Path::new(&std::env::var("HOME").unwrap_or_default())));
         cx.notify(); });
     t.shot("main-window");
     // adding a project / a machine
@@ -135,7 +145,7 @@ fn steps(t: &mut Tour) {
     // (0.10.0, second pass) the rest of the app
     reset(t); t.ws(|w, _, cx| { w.set_health(crate::core::claude_health::Health::Missing, cx); cx.notify(); }); t.shot("chat-claude-code-missing");
     t.ws(|w, _, cx| { w.set_health(crate::core::claude_health::Health::Ok { version: "2.1.348".into() }, cx); cx.notify(); });
-    reset(t); t.ws(|w, _, cx| { w.open_agents(cx); w.agents.page = crate::ui::agents::Page::Automation("a1".into()); cx.notify(); }); t.shot("agents-automation");
+    reset(t); t.ws(|w, _, cx| { w.open_agents(cx); w.agents.page = crate::ui::agents::Page::Auto2("m-office".into(), "a1".into()); cx.notify(); }); t.shot("agents-automation");
     reset(t); t.ws(|w, _, cx| { w.center = Center::Web; cx.notify(); }); t.shot("web-with-bookmark");
     t.ws(|w, window, cx| { w.web_open_dialog(None, None, window, cx); cx.notify(); }); t.shot("web-add-page");
     reset(t); t.ws(|w, cx_w, cx| { w.dbg.shown = true; let _ = cx_w; cx.notify(); }); t.shot("debug-panel");

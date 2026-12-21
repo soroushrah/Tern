@@ -26,6 +26,9 @@ pub struct RemoteState {
     pub net_dlg: Option<crate::ui::netui::NetDlg>,
     /// (0.9.9) projects that use this computer's network until Tern quits ("Use this computer's network for now")
     pub net_for_now: std::collections::HashSet<String>,
+    /// (0.15.0) this window's part of the network and account lists the engines read (`core::told`): it never wipes
+    /// another window's, and goes with the window
+    pub teller: crate::core::told::Teller,
     /// (0.9.9) each machine's answer: (members may use its network, you are its owner)
     pub net_members: HashMap<String, (bool, bool)>,
     /// (0.10.0) when each machine was last asked: a machine that cannot answer is asked again after a minute, never on

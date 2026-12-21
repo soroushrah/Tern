@@ -291,17 +291,16 @@ mod tests {
     /// window's account and network for the project (review M2). This Mac's own automations still get them.
     #[test]
     fn a_devices_automation_does_not_take_this_windows_project_choices() {
-        let _a = crate::core::accounts::tests::MAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
-        let _n = crate::core::netvia::tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let me = crate::core::told::Teller::default();
         let dir = "/w/m2-api";
-        crate::core::netvia::set_all([(dir.to_string(), crate::core::netvia::NetVia { machine: "m-c".into(), name: "C".into(), claude: true, ..Default::default() })]);
-        crate::core::accounts::set_all([(dir.to_string(), "B-Client".to_string())]);
+        crate::core::netvia::set_all(me.id(), [(dir.to_string(), Some(crate::core::netvia::NetVia { machine: "m-c".into(), name: "C".into(), claude: true, ..Default::default() }))]);
+        crate::core::accounts::set_all(me.id(), [(dir.to_string(), "B-Client".to_string())]);
         crate::core::netvia::ENGINE_TEST.with(|c| c.set(true));
         let mine = call_env(dir, &[], false, true);
         let theirs = call_env(dir, &[], false, false);
         let keyed = call_env(dir, &[("ANTHROPIC_API_KEY".into(), "sk-ant-dev".into())], true, false);
         crate::core::netvia::ENGINE_TEST.with(|c| c.set(false));
-        crate::core::netvia::set_all([]); crate::core::accounts::set_all([]);
+        drop(me);
         assert!(mine.unwrap_err().contains("C's network"), "this Mac's own automation: its project's network");
         let theirs = theirs.unwrap();
         assert!(!theirs.iter().any(|(k, _)| k.contains("PROXY") || k == "ANTHROPIC_API_KEY" || k == "CLAUDE_CODE_OAUTH_TOKEN"), "{theirs:?}");

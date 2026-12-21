@@ -365,7 +365,11 @@ impl Workspace {
             if open && sc.var_ref > 0 && !s.vars.contains_key(&sc.var_ref.to_string()) { want.push(sc.var_ref); }
             if let Some(v) = s.vars.get(&sc.var_ref.to_string()) { self.dbg_open_children(&s, v, &k, &mut want); }
         }
-        for r in want { if self.dbg.loading.insert((root.to_string(), r)) { let rt = root.to_string(); self.debug_cmd_then("vars", json!({"ref": r}), cx, move |w, _, _| { w.dbg.loading.remove(&(rt.clone(), r)); }); } }
+        // (0.15.0) a failed answer is asked again 3 s later, never at every frame (#230)
+        for r in want { if self.dbg.loading.insert((root.to_string(), r)) { let rt = root.to_string(); self.debug_cmd_then("vars", json!({"ref": r}), cx, move |w, got, cx| {
+            if got.is_ok() { w.dbg.loading.remove(&(rt.clone(), r)); return }
+            cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_secs(3)).await; let _ = w.update(cx, |w, cx| { w.dbg.loading.remove(&(rt, r)); cx.notify(); }); }).detach();
+        }); } }
     }
     fn dbg_open_children(&self, s: &dap::Sess, list: &[Var], prefix: &str, want: &mut Vec<i64>) {
         for v in list {
