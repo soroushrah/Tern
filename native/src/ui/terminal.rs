@@ -197,7 +197,8 @@ impl Workspace {
         self.mem_polling = true;
         cx.spawn(async move |w, cx| loop {
             let pct = cx.background_executor().spawn(async { let total = crate::core::files::run::mem_gb() * 1_073_741_824.0; std::process::Command::new("vm_stat").output().ok().map(|o| crate::core::files::run::parse_vm_stat(&String::from_utf8_lossy(&o.stdout), total)).unwrap_or(0) }).await;
-            let go = w.update(cx, |w, cx| { w.mem_used_pct = pct; let active = w.terms.iter().any(|x| matches!(x.run, Some(RunState::Running) | Some(RunState::Queued)) && !crate::core::remote::is_remote(&x.cwd)); if !active { w.mem_polling = false; w.mem_used_pct = 0; } else { w.mem_polling = false; w.schedule(cx); w.mem_polling = true; } cx.notify(); active }).unwrap_or(false);
+            // (tests: the terminals' ends wait in a queue for the test's thread; this loop lives as long as they run)
+            let go = w.update(cx, |w, cx| { #[cfg(test)] w.pump_test_terms(cx); w.mem_used_pct = pct; let active = w.terms.iter().any(|x| matches!(x.run, Some(RunState::Running) | Some(RunState::Queued)) && !crate::core::remote::is_remote(&x.cwd)); if !active { w.mem_polling = false; w.mem_used_pct = 0; } else { w.mem_polling = false; w.schedule(cx); w.mem_polling = true; } cx.notify(); active }).unwrap_or(false);
             if !go { break }
             cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
         }).detach();
@@ -256,6 +257,12 @@ impl Workspace {
         let Some(t) = self.terms.iter_mut().find(|t| t.id == tid) else { return };
         let feed = t.surf.feed(tid, wake);
         match data { Some(d) => { feed.out(d); } None => feed.end(code) }
+    }
+    /// Tests: the events of this window's terminals that waited for the test's thread (`termsurface::TEST_WAKES`).
+    #[cfg(test)]
+    pub fn pump_test_terms(&mut self, cx: &mut Context<Self>) {
+        let mine: Vec<TermEv> = { let mut q = crate::ui::termsurface::TEST_WAKES.lock().unwrap(); let (m, rest): (Vec<TermEv>, Vec<TermEv>) = q.drain(..).partition(|e| { let id = match e { TermEv::Changed(i, _) | TermEv::Exit(i, _) => i }; self.terms.iter().any(|t| &t.id == id) }); *q = rest; m };
+        for ev in mine { self.on_term(ev, cx); }
     }
     pub fn on_term(&mut self, ev: TermEv, cx: &mut Context<Self>) {
         match ev {

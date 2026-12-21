@@ -59,7 +59,10 @@ pub fn open_sized(cx: &mut TestAppContext, st: serde_json::Value, w: f32, hgt: f
     (h.into(), ws.unwrap())
 }
 fn id(s: &str) -> ElementId { ElementId::Name(SharedString::from(s.to_string())) }
-pub(crate) fn frame(cx: &mut TestAppContext, h: AnyWindowHandle) { cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); }
+pub(crate) fn frame(cx: &mut TestAppContext, h: AnyWindowHandle) {
+    // what the window's terminals' threads said meanwhile (termsurface::TEST_WAKES)
+    cx.update_window(h, |root, _, cx| { if let Ok(r) = root.downcast::<gpui_component::Root>() { let v = r.read(cx).view().clone(); if let Ok(w) = v.downcast::<Workspace>() { w.update(cx, |w, cx| w.pump_test_terms(cx)); } } }).unwrap();
+    cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); }
 fn draft(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> String { cx.read(|cx| ws.read(cx).panes_ui.get("s").map(|u| u.input.read(cx).value().to_string()).unwrap_or_default()) }
 fn focus_box(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>) {
     cx.update_window(h, |_, window, cx| { window.activate_window(); window.click(id("input-state"), cx); }).unwrap();
@@ -1816,7 +1819,7 @@ fn switching_projects_shows_the_other_projects_files(cx: &mut TestAppContext) {
 /// (a busy CI machine draws frames slowly: counting frames gave up too early there).
 pub(crate) fn wait_for(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, f: impl Fn(&mut TestAppContext) -> bool) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while std::time::Instant::now() < until { cx.update_window(h, |root, window, cx| { if let Ok(ws) = root.downcast::<gpui_component::Root>() { let v = ws.read(cx).view().clone(); if let Ok(w) = v.downcast::<Workspace>() { w.update(cx, |w, cx| { w.pump_remote(window, cx); for ev in std::mem::take(&mut *crate::ui::termsurface::TEST_WAKES.lock().unwrap()) { w.on_term(ev, cx); } }); } } }).unwrap(); frame(cx, h); if f(cx) { return } std::thread::sleep(std::time::Duration::from_millis(30)); }
+    while std::time::Instant::now() < until { cx.update_window(h, |root, window, cx| { if let Ok(ws) = root.downcast::<gpui_component::Root>() { let v = ws.read(cx).view().clone(); if let Ok(w) = v.downcast::<Workspace>() { w.update(cx, |w, cx| w.pump_remote(window, cx)); } } }).unwrap(); frame(cx, h); if f(cx) { return } std::thread::sleep(std::time::Duration::from_millis(30)); }
     panic!("never happened: {what}");
 }
 
@@ -3228,7 +3231,8 @@ fn the_type_picker_shows_only_each_types_fields(cx: &mut TestAppContext) {
     assert_eq!((c.engine, c.file.as_str(), c.name.as_str()), (crate::core::db::config::Engine::Sqlite, "/tmp/tern-app.db", "tern-app.db"));
     assert!(c.subtitle().starts_with("SQLite · tern-app.db"), "{}", c.subtitle());
     // a vector database: an address, an API key and the embedding (its key in the Keychain only)
-    click(cx, h, "db-add"); click(cx, h, "dbtype-qdrant");
+    // (picked by its name: the list is longer than the dialog)
+    click(cx, h, "db-add"); input(cx, h, "qdrant"); frame(cx, h); press(cx, h, "enter");
     clear_probes(); frame(cx, h);
     assert!(!drawn("dbdlg-file"));
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let d = w.db.dlg.as_ref().unwrap(); let (a, k, u, m, ek) = (d.host.clone(), d.pass.clone(), d.embed_url.clone(), d.embed_model.clone(), d.embed_key.clone());

@@ -317,7 +317,7 @@ mod tests {
     use super::*;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{point, px, AnyWindowHandle, TestAppContext};
-    fn frame(cx: &mut TestAppContext, h: AnyWindowHandle) { cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); }
+    fn frame(cx: &mut TestAppContext, h: AnyWindowHandle) { crate::uitests::frame(cx, h) }
     fn exe(p: &std::path::Path, body: &str) { std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, body).unwrap(); use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
     /// A project on another machine (a Tern Server, a Mac at home: the test's own host) with these files, `open` in the
     /// editor: what the ▶ runs is worked out there and runs there, in a terminal tab of that machine.

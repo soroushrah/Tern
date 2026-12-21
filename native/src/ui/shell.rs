@@ -186,6 +186,9 @@ impl Workspace {
         if let Some(root) = open { add_project(&mut saved, &root); }
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let (term_tx, mut term_rx) = futures::channel::mpsc::unbounded();
+        // (0.15.0) a terminal's own thread holds a sender too: it must never be the last one dropped (that would wake the
+        // window's task from that thread, after the window is gone); this one is kept for the life of the process
+        std::mem::forget(term_tx.clone());
         if let Some(mut orx) = OPEN_RX.lock().unwrap().take() {
             cx.spawn_in(window, async move |w, cx| { while let Some(u) = orx.next().await { let path = u.strip_prefix("file://").map(|p| p.replace("%20", " ")).unwrap_or(u); let path = path.trim_end_matches('/').to_string();
                 if w.update_in(cx, |w, window, cx| w.open_path(&path, window, cx)).is_err() { break } } }).detach();
@@ -209,9 +212,8 @@ impl Workspace {
             while let Some(ev) = term_rx.next().await {
                 let mut batch = vec![ev];
                 while let Ok(Some(x)) = term_rx.try_next() { batch.push(x); if batch.len() > 256 { break } }
+                // (0.15.0) one wake per terminal change not drawn yet (TermSurface::dirty); GPUI draws once a frame
                 if w.update(cx, |w, cx| { for ev in batch { w.on_term(ev, cx); } }).is_err() { break }
-                // (0.15.0) one redraw a frame at most, whatever the terminals print meanwhile
-                cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
             }
         }).detach();
         // spinners and pulses: 60 steps a second while one is on screen (kit::spin); the window and working sessions redraw

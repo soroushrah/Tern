@@ -26,8 +26,8 @@ pub enum Chunk { Out(Vec<u8>), End(Option<u32>) }
 /// while there are many (flow control, as VS Code's terminal: the program waits, never the window).
 #[derive(Clone)]
 pub struct Feed { tx: std::sync::mpsc::Sender<Chunk>, pending: std::sync::Arc<std::sync::atomic::AtomicUsize> }
-/// Tests: a terminal's wakes wait here for the test's own thread (`uitests::wait_for` hands them to the window), as the
-/// remote events do: GPUI's test scheduler takes no wake from another thread.
+/// Tests: what a terminal's thread tells the window waits here until the test's thread draws (`uitests::frame`), as the
+/// remote events do (TEST_PUMP): GPUI's test scheduler takes no wake from another thread while it runs.
 #[cfg(test)] pub static TEST_WAKES: std::sync::Mutex<Vec<crate::ui::terminal::TermEv>> = std::sync::Mutex::new(Vec::new());
 fn wake_window(wake: &futures::channel::mpsc::UnboundedSender<crate::ui::terminal::TermEv>, ev: crate::ui::terminal::TermEv) -> bool {
     #[cfg(test)] { let _ = wake; TEST_WAKES.lock().unwrap().push(ev); true }
@@ -64,7 +64,8 @@ impl TermSurface {
         let (tx, rx) = std::sync::mpsc::channel::<Chunk>();
         let feed = Feed { tx, pending: Default::default() };
         let (screen, pending, dirty, want, id) = (self.parser.clone(), feed.pending.clone(), self.dirty.clone(), self.want.clone(), id.to_string());
-        std::thread::Builder::new().name(format!("tern-term-{id}")).spawn(move || {
+        // (an unnamed thread, as the reader's always was: GPUI's test scheduler treats named threads as its own)
+        std::thread::spawn(move || {
             while let Ok(first) = rx.recv() {
                 // everything already waiting is parsed together, then the window is woken once
                 let (mut url, mut end) = (None, None);
@@ -88,7 +89,7 @@ impl TermSurface {
                 if url.is_some() || !dirty.swap(true, Ordering::AcqRel) { if !wake_window(&wake, crate::ui::terminal::TermEv::Changed(id.clone(), url)) { return } }
                 if let Some(code) = end { wake_window(&wake, crate::ui::terminal::TermEv::Exit(id.clone(), code)); return }
             }
-        }).ok();
+        });
         self.feed = Some(feed.clone());
         feed
     }

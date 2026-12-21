@@ -991,3 +991,13 @@ When a new bug is reported and fixed, add it here in the same change.
     a person may care about is a setting with a standard default.
 235. **A release build is checked on every pull request** (0.14.2: a helper compiled only for tests broke the release
     build, found only by a local release build): `ci.yml`'s `release-build` job runs on pull requests too.
+236. **A database engine Tern downloads is checked, whole and never in the way** (0.15.0, DuckDB on first use): DuckDB's
+    library comes from DuckDB's release only when a DuckDB connection is first used, on the machine that opens the file,
+    checked against the SHA-256 pinned in Tern, unpacked beside its place and moved in only when complete (a wrong or
+    cut download leaves nothing); the connection shows each step and a failure is said once. Oracle's client goes the
+    same way. Tests: `duckdbs_download_is_checked_and_installed_whole`, `a_setup_runs_once_says_its_steps_and_then_is_ready`,
+    `a_failed_setup_is_said_once_then_tried_again`, `a_duckdb_connection_shows_its_engine_being_set_up`.
+237. **DuckDB's SQL is judged in its own words** (0.15.0): COPY … TO and EXPORT DATABASE change things; ATTACH, INSTALL,
+    LOAD and IMPORT change the schema; `EXPLAIN (FORMAT JSON, ANALYZE) DELETE …` (any database) runs the statement and is
+    a change, not a read; a row cap survives a trailing `-- comment`. Tests: `duckdb_statements_are_judged_in_its_own_words`,
+    `duckdb_run_read_files_page_count` (with the real library when `TERN_DUCKDB_LIB` is set).
