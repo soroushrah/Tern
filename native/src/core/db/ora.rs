@@ -30,14 +30,22 @@ fn signed_by_oracle(lib: &std::path::Path) -> bool {
     ok && who.lines().any(|l| l.trim() == format!("TeamIdentifier={ORACLE_TEAM}"))
 }
 
-/// Download and unpack Instant Client (once), then check Oracle's signature.
-fn install() -> Result<(), String> {
+/// (0.15.0) Nothing more to set up for Oracle here: Instant Client downloaded (macOS); on Linux the system's own
+/// client is used (the driver says when it is missing).
+pub fn client_ready() -> bool { !cfg!(target_os = "macos") || client_installed() }
+
+/// Download and unpack Instant Client (once, through core/db/setup.rs: its steps shown on the connection), then check
+/// Oracle's signature. (0.15.0) Tern's own HTTPS, never the curl program.
+pub fn install(step: &dyn Fn(&str)) -> Result<(), String> {
     let dir = client_dir();
     let tmp = dir.with_file_name(format!("download-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp); std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     let dmg = tmp.join("ic.dmg");
-    let ok = std::process::Command::new("/usr/bin/curl").args(["-fsSL", "--max-time", "600", "-o"]).arg(&dmg).arg(url()).status().is_ok_and(|s| s.success());
-    if !ok { let _ = std::fs::remove_dir_all(&tmp); return Err("Could not download Oracle Instant Client from oracle.com (network?)".into()) }
+    let mb = |n: u64| (n + 500_000) / 1_000_000;
+    step("Downloading Oracle Instant Client…");
+    let got = crate::core::http::download_with(url(), &dmg, None, &|got, size| step(&match size { Some(s) if s > 0 => format!("Downloading Oracle Instant Client… {} of {} MB", mb(got), mb(s)), _ => format!("Downloading Oracle Instant Client… {} MB", mb(got)) }));
+    if let Err(e) = got { let _ = std::fs::remove_dir_all(&tmp); return Err(format!("Could not download Oracle Instant Client from oracle.com: {e}")) }
+    step("Checking Oracle Instant Client…");
     let mnt = tmp.join("mnt");
     let ok = std::process::Command::new("/usr/bin/hdiutil").args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-quiet", "-mountpoint"]).arg(&mnt).arg(&dmg).status().is_ok_and(|s| s.success());
     if !ok { let _ = std::fs::remove_dir_all(&tmp); return Err("Could not open the Instant Client download".into()) }
@@ -56,11 +64,11 @@ fn install() -> Result<(), String> {
 static INIT: Mutex<Option<Result<(), String>>> = Mutex::new(None);
 /// Instant Client ready to use in this process (downloaded the first time).
 pub fn ensure_client() -> Result<(), String> {
+    super::setup::wait(super::config::Engine::Oracle)?;
     let mut g = INIT.lock().unwrap();
     if let Some(Ok(())) = g.as_ref() { return Ok(()) }
-    #[cfg(not(target_os = "macos"))] { let _ = install; let _ = signed_by_oracle; *g = Some(Ok(())); return Ok(()) } // Linux: Oracle's own installed client (the driver reports when it is missing)
+    #[cfg(not(target_os = "macos"))] { let _ = signed_by_oracle; *g = Some(Ok(())); return Ok(()) } // Linux: Oracle's own installed client (the driver reports when it is missing)
     #[allow(unreachable_code)]
-    if !client_installed() { install()?; }
     if !signed_by_oracle(&client_dir().join("libclntsh.dylib")) { return Err(format!("Oracle Instant Client in {} is not signed by Oracle: not loaded. Remove that folder to download it again.", client_dir().display())) }
     let r = oracle::InitParams::new().oracle_client_lib_dir(client_dir()).map_err(err)?.init().map(|_| ()).map_err(err);
     // init can only happen once; a second try in the same run says so, which is fine when the first worked

@@ -65,8 +65,6 @@ impl Engine {
         match self { Engine::Redis | Engine::Valkey => "Redis commands", Engine::Mongodb => "MongoDB shell (db.collection.find(…))", Engine::Influxdb => "SQL (InfluxDB 3) or InfluxQL",
             Engine::Qdrant | Engine::Chroma | Engine::Weaviate | Engine::Milvus | Engine::Pinecone => "Tern's vector commands (search, get, upsert, delete)", _ => "SQL" }
     }
-    /// Ready in this version (DuckDB waits for the owner's choice of how to ship its engine: QUESTION in the 0.14.0 report).
-    pub fn ready(self) -> bool { !matches!(self, Engine::Duckdb) }
 }
 
 /// (0.14.0) A type in the picker: a database Tern speaks to with one of its drivers (wire-compatible ones included,
@@ -117,7 +115,7 @@ pub fn flavor(id: &str) -> Option<&'static Flavor> { FLAVORS.iter().find(|f| f.i
 /// The picker's entries matching what was typed (name, group or note), the often-used first.
 pub fn flavors_matching(q: &str) -> Vec<&'static Flavor> {
     let q = q.trim().to_lowercase();
-    let mut v: Vec<&Flavor> = FLAVORS.iter().filter(|f| f.engine.ready()).filter(|f| q.is_empty() || f.label.to_lowercase().contains(&q) || f.id.contains(&q) || f.group.label().to_lowercase().contains(&q) || f.note.to_lowercase().contains(&q) || f.engine.label().to_lowercase().contains(&q)).collect();
+    let mut v: Vec<&Flavor> = FLAVORS.iter().filter(|f| q.is_empty() || f.label.to_lowercase().contains(&q) || f.id.contains(&q) || f.group.label().to_lowercase().contains(&q) || f.note.to_lowercase().contains(&q) || f.engine.label().to_lowercase().contains(&q)).collect();
     v.sort_by_key(|f| { let l = f.label.to_lowercase(); (!(q.is_empty() || l.starts_with(&q)), !f.top) });
     v
 }

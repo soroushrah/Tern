@@ -326,18 +326,27 @@ impl Workspace {
     }
 }
 
-/// A file a database client opens (by its name only: nothing is read while a menu is drawn).
-pub fn is_db_file(path: &str) -> bool { let l = path.to_lowercase(); [".db", ".sqlite", ".sqlite3", ".db3", ".s3db", ".sl3"].iter().any(|e| l.ends_with(e)) }
+/// A file a database client opens, and its type (by its name only: nothing is read while a menu is drawn).
+pub fn db_file_engine(path: &str) -> Option<Engine> {
+    const FILES: [(&str, Engine); 8] = [(".db", Engine::Sqlite), (".sqlite", Engine::Sqlite), (".sqlite3", Engine::Sqlite), (".db3", Engine::Sqlite), (".s3db", Engine::Sqlite), (".sl3", Engine::Sqlite),
+        // (0.15.0)
+        (".duckdb", Engine::Duckdb), (".ddb", Engine::Duckdb)];
+    let l = path.to_lowercase();
+    FILES.iter().find(|(e, _)| l.ends_with(e)).map(|x| x.1)
+}
 
 impl Workspace {
-    /// (0.14.0) A SQLite file from the tree: the project's connection to it (made the first time, kept with the
-    /// project, opening on the machine that has the file), shown in Databases.
+    /// (0.14.0) A SQLite or (0.15.0) DuckDB file from the tree: the project's connection to it (made the first time,
+    /// kept with the project, opening on the machine that has the file), shown in Databases.
     pub fn db_open_file(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let local = crate::core::remote::split(path).map(|x| x.1.to_string()).unwrap_or(path.to_string());
-        let existing = self.db_conns().into_iter().find(|c| c.engine == Engine::Sqlite && c.file == local).map(|c| c.id);
+        let engine = db_file_engine(&local).unwrap_or(Engine::Sqlite);
+        let existing = self.db_conns().into_iter().find(|c| c.engine == engine && c.file == local).map(|c| c.id);
         let id = match existing { Some(id) => id, None => {
-            let name = std::path::Path::new(&local).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or("SQLite".into());
-            let c: crate::core::db::config::DbConn = match serde_json::from_value(json!({"id": format!("db{}", crate::core::store::uid()), "name": name, "engine": "sqlite", "flavor": "sqlite", "host": "", "file": local})) { Ok(c) => c, Err(_) => return };
+            let name = std::path::Path::new(&local).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or(engine.label().into());
+            // the flavor is the engine's own tile (its id is the engine's name)
+            let kind = serde_json::to_value(engine).unwrap_or_default();
+            let c: crate::core::db::config::DbConn = match serde_json::from_value(json!({"id": format!("db{}", crate::core::store::uid()), "name": name, "engine": kind, "flavor": kind, "host": "", "file": local})) { Ok(c) => c, Err(_) => return };
             let id = c.id.clone();
             let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
             match crate::core::remote::split(&root) {

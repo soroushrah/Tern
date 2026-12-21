@@ -94,7 +94,38 @@ pub fn classify(t: &str) -> Statement {
         _ => Kind::Other,
     };
     let no_where = (verb == "UPDATE" || verb == "DELETE") && !w.iter().any(|x| x == "WHERE");
+    // (0.15.0) EXPLAIN ANALYZE runs the statement it explains (PostgreSQL, MySQL, DuckDB), ANALYZE anywhere in its
+    // options (`EXPLAIN (FORMAT JSON, ANALYZE) …`): it is what that statement is (a change when that cannot be told)
+    if verb == "EXPLAIN" {
+        const STATEMENTS: [&str; 14] = ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "CREATE", "ALTER", "DROP", "VALUES", "TABLE", "FROM", "COPY"];
+        let at = w.iter().skip(1).position(|x| STATEMENTS.contains(&x.as_str())).map(|i| i + 1);
+        if w[1..at.unwrap_or(w.len())].iter().any(|x| x == "ANALYZE" || x == "ANALYSE") {
+            let Some(i) = at else { return Statement { text: t.to_string(), kind: Kind::Write, verb, no_where } };
+            let inner = classify(&w[i..].join(" "));
+            return Statement { text: t.to_string(), kind: inner.kind, verb, no_where: inner.no_where }
+        }
+    }
     Statement { text: t.to_string(), kind, verb, no_where }
+}
+
+/// (0.15.0) DuckDB's statements. Its own reads are reads (FROM first, SUMMARIZE, PIVOT / UNPIVOT, DESCRIBE, SHOW);
+/// what writes a file or loads code never is: COPY (to a file, or into a table) and EXPORT DATABASE change data;
+/// ATTACH / DETACH (a new file, another database to write), INSTALL / LOAD / UPDATE EXTENSIONS (code), IMPORT
+/// DATABASE, CHECKPOINT and VACUUM change the schema; SET, RESET, PRAGMA and USE stay settings (never a read, so
+/// Claude's reads refuse them).
+pub fn classify_duck(t: &str) -> Statement {
+    let base = classify(t);
+    let w = words(t);
+    let second = w.get(1).map(String::as_str);
+    let kind = match base.verb.as_str() {
+        "FROM" | "SUMMARIZE" | "PIVOT" | "UNPIVOT" | "PIVOT_WIDER" | "PIVOT_LONGER" => Kind::Read,
+        "COPY" | "EXPORT" => Kind::Write,
+        "ATTACH" | "DETACH" | "INSTALL" | "UNINSTALL" | "LOAD" | "IMPORT" | "CHECKPOINT" | "FORCE" | "VACUUM" => Kind::Schema,
+        "UPDATE" if second == Some("EXTENSIONS") => Kind::Schema,
+        _ => base.kind,
+    };
+    let no_where = base.no_where && kind == Kind::Write;
+    Statement { kind, no_where, ..base }
 }
 
 /// Can this run read-only (as Claude's reads do: one statement, a plain read)?
@@ -114,6 +145,7 @@ pub fn read_only_ok(sql: &str) -> Result<Statement, String> {
 pub fn split_for(e: Engine, text: &str) -> Vec<Statement> {
     match e {
         Engine::Mssql => split_mssql(text),
+        Engine::Duckdb => split(text).into_iter().map(|s| classify_duck(&s.text)).collect(),
         Engine::Redis | Engine::Valkey | Engine::Qdrant | Engine::Chroma | Engine::Weaviate | Engine::Milvus | Engine::Pinecone =>
             text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//")).map(|l| classify_for(e, l)).collect(),
         Engine::Mongodb => split_js(text).into_iter().map(|s| classify_for(e, s.trim())).collect(),
@@ -186,6 +218,7 @@ fn split_mssql(text: &str) -> Vec<Statement> {
 pub fn classify_for(e: Engine, text: &str) -> Statement {
     match e {
         Engine::Mssql => classify_mssql(text),
+        Engine::Duckdb => classify_duck(text),
         Engine::Redis | Engine::Valkey => super::kv::classify(text),
         Engine::Mongodb => super::mongo::classify(text),
         Engine::Influxdb => super::influx::classify(text),
@@ -195,7 +228,6 @@ pub fn classify_for(e: Engine, text: &str) -> Statement {
 }
 /// (0.14.0) Claude's reads in any language: one statement, a read.
 pub fn read_only_for(e: Engine, text: &str) -> Result<Statement, String> {
-    if e.sql() && e != Engine::Mssql { return read_only_ok(text) }
     let s = split_for(e, text);
     match s.as_slice() {
         [] => Err("Nothing to run".into()),
@@ -233,6 +265,37 @@ pub fn statement_at_for(e: Engine, text: &str, offset: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// (0.15.0) DuckDB's own statements: its reads are reads; COPY TO, EXPORT DATABASE, ATTACH, INSTALL / LOAD are
+    /// changes or worse, never a read for Claude; EXPLAIN ANALYZE is what it runs, in every database.
+    #[test]
+    fn duckdb_statements_are_judged_in_its_own_words() {
+        use super::Engine;
+        for (t, k) in [("FROM orders LIMIT 5", Kind::Read), ("SUMMARIZE orders", Kind::Read), ("PIVOT sales ON year USING sum(x)", Kind::Read), ("DESCRIBE orders", Kind::Read),
+            ("SHOW TABLES", Kind::Read), ("SELECT * FROM 'sales.csv'", Kind::Read), ("SELECT * FROM read_parquet('a.parquet')", Kind::Read), ("WITH a AS (SELECT 1) FROM a", Kind::Read),
+            ("COPY orders TO 'out.csv'", Kind::Write), ("COPY (SELECT 1) TO 'x.parquet' (FORMAT parquet)", Kind::Write), ("COPY orders FROM 'in.csv'", Kind::Write), ("EXPORT DATABASE 'dump'", Kind::Write),
+            ("ATTACH 'other.duckdb' AS o", Kind::Schema), ("DETACH o", Kind::Schema), ("INSTALL httpfs", Kind::Schema), ("LOAD httpfs", Kind::Schema), ("FORCE INSTALL spatial", Kind::Schema),
+            ("UPDATE EXTENSIONS", Kind::Schema), ("IMPORT DATABASE 'dump'", Kind::Schema), ("CHECKPOINT", Kind::Schema), ("VACUUM", Kind::Schema), ("CREATE SECRET (TYPE s3)", Kind::Schema),
+            ("SET threads = 1", Kind::Other), ("PRAGMA enable_profiling", Kind::Other), ("DELETE FROM t", Kind::Write), ("BEGIN TRANSACTION", Kind::Tx)] {
+            assert_eq!(classify_for(Engine::Duckdb, t).kind, k, "{t}");
+        }
+        assert!(!classify_for(Engine::Duckdb, "UPDATE EXTENSIONS").no_where, "not a table without WHERE");
+        assert!(classify_for(Engine::Duckdb, "DELETE FROM t").no_where);
+        for t in ["COPY orders TO 'out.csv'", "ATTACH 'x.duckdb'", "INSTALL httpfs", "LOAD httpfs", "EXPORT DATABASE 'd'", "SET threads = 1", "SELECT 1; COPY t TO 'x'"] {
+            assert!(read_only_for(Engine::Duckdb, t).is_err(), "{t} is not a read");
+        }
+        assert!(read_only_for(Engine::Duckdb, "FROM orders").is_ok() && read_only_for(Engine::Duckdb, "SUMMARIZE orders").is_ok());
+        // EXPLAIN ANALYZE runs what it explains: everywhere
+        for e in [Engine::Postgres, Engine::Mysql, Engine::Duckdb] {
+            assert_eq!(classify_for(e, "EXPLAIN ANALYZE DELETE FROM orders").kind, Kind::Write, "{e:?}");
+            assert!(classify_for(e, "EXPLAIN ANALYZE DELETE FROM orders").no_where);
+            assert_eq!(classify_for(e, "EXPLAIN (ANALYZE, BUFFERS) UPDATE t SET a = 1 WHERE id = 2").kind, Kind::Write, "{e:?}");
+            assert_eq!(classify_for(e, "EXPLAIN (FORMAT JSON, ANALYZE) DELETE FROM t WHERE id = 1").kind, Kind::Write, "{e:?}");
+            assert_eq!(classify_for(e, "EXPLAIN ANALYZE").kind, Kind::Write, "{e:?}");
+            assert_eq!(classify_for(e, "EXPLAIN ANALYZE SELECT * FROM t").kind, Kind::Read);
+            assert_eq!(classify_for(e, "EXPLAIN SELECT * FROM t").kind, Kind::Read);
+            assert!(read_only_for(e, "EXPLAIN ANALYZE DELETE FROM orders").is_err());
+        }
+    }
     #[test]
     fn sql_server_text_is_judged_by_every_statement_in_it() {
         use super::Engine;

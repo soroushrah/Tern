@@ -19,6 +19,8 @@ pub mod chart;
 pub mod mssql;
 pub mod sqlite;
 pub mod duck;
+pub mod duckget;
+pub mod setup;
 pub mod kv;
 pub mod mongo;
 pub mod influx;

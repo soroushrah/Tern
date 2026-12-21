@@ -49,6 +49,9 @@ pub async fn exec(cfg: DbConn, op: DbOp) -> Result<Value, String> {
     if let DbOp::SetEmbedKey { key } = &op { if key.is_empty() { super::keychain::remove(&format!("{}#embed", cfg.id)); } else { super::keychain::set(&format!("{}#embed", cfg.id), key)?; } return Ok(json!(true)) }
     if let DbOp::SetSshPassword { password } = &op { super::keychain::set(&format!("{}#ssh", cfg.id), password)?; return Ok(json!(true)) }
     if let DbOp::Disconnect = op { service::disconnect(&cfg.key()).await; service::disconnect(&format!("{}#read", cfg.key())).await; return Ok(json!(true)) }
+    // (0.15.0) a type that needs something on this machine first (DuckDB's engine, Oracle's client): until it is set
+    // up, Connect answers how far it is (the connection shows it, and asks again); a failure is its error
+    if let DbOp::Connect = op { if let Some(s) = super::setup::progress(cfg.engine)? { return Ok(json!({"setup": s})) } }
     // Claude's reads use a session of their own: they never touch a transaction of yours (in MariaDB a read-only
     // transaction would otherwise commit the changes you have waiting)
     let cfg = if matches!(op, DbOp::Read { .. }) { let mut c = cfg; c.session = Some(format!("{}#read", c.key())); c } else { cfg };
