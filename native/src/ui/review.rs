@@ -60,7 +60,8 @@ impl Workspace {
         let _ = window;
         let Some(root) = self.project().map(|p| p.root.clone()) else { return div().into_any_element() };
         let req = self.review.clone();
-        let git_sig = self.project().map(|p| { let mut v: Vec<_> = p.git.iter().map(|(a, b)| format!("{a}{b}")).collect(); v.sort(); v.join("|") }).unwrap_or_default();
+        // (0.15.0) the changes' fingerprint, made once when git's status is read (every frame sorted and joined them all)
+        let git_sig = self.project().map(|p| format!("{:x}.{}", p.git.sig, p.git.total)).unwrap_or_default();
         let key = format!("{}|{}|{}|{}", root, req.as_ref().map(|r| format!("{}{}{:?}", r.cwd, r.a, r.b)).unwrap_or_default(), git_sig, self.review_nonce);
         // a project on another Mac: its diff is made there and comes back (drawn when it is here)
         let remote_patch = if crate::core::remote::is_remote(&root) {

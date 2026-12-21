@@ -177,6 +177,7 @@ impl Workspace {
         crate::ui::kit::set_zoom(saved.settings.ui_zoom);
         if saved.settings.term_font > 0 { crate::ui::termsurface::set_font_size(saved.settings.term_font); }
         crate::core::termtext::set_scrollback(saved.settings.term_scrollback as usize);
+        crate::core::gitstat::set_limit(saved.settings.git_status_limit as usize);
         // (0.15.0) the plan windows this computer's sessions last reported (kept across restarts), read once here
         let plan_book = crate::core::store::beside_state("plan-limits.json"); crate::core::usage::load(&plan_book);
         let sys_light = matches!(window.appearance(), gpui_kit::WindowAppearance::Light | gpui_kit::WindowAppearance::VibrantLight);
@@ -398,9 +399,29 @@ impl Workspace {
         for (d, open) in &p.expanded { if *open { self.tree.load(d); } }
         // a project on another Mac: its git status comes when it answers
         if crate::core::remote::is_remote(&p.root) { crate::core::remote::git_async(&p.root); return }
-        let git: std::collections::HashMap<String, String> = crate::core::fsx::git_status(&p.root).into_iter().collect();
-        let branch = crate::core::fsx::git_branch(&p.root);
-        if let Some(pm) = self.project_mut() { pm.git = git; pm.branch = branch; }
+        // (0.15.0) read in the background (it ran here, on the window's thread, at each switch)
+        self.tree.git_due.insert(p.root.clone());
+    }
+    /// (0.15.0) git's status of the projects asked for, read in the background (one read at a time per project; asked
+    /// again meanwhile, read once more after). Called by the frame: `refresh_git` has no context to start it.
+    pub fn git_start(&mut self, cx: &mut Context<Self>) {
+        for root in std::mem::take(&mut self.tree.git_due) {
+            if let Some(again) = self.tree.git_busy.get_mut(&root) { *again = true; continue }
+            self.tree.git_busy.insert(root.clone(), false);
+            self.tree.git_reads += 1;
+            let lim = crate::core::gitstat::limit();
+            cx.spawn(async move |w, cx| {
+                let r2 = root.clone();
+                let (list, branch) = cx.background_executor().spawn(async move { (crate::core::gitstat::status_list(&r2, lim), crate::core::fsx::git_branch(&r2)) }).await;
+                let map = crate::core::gitstat::map_of(list, lim);
+                let _ = w.update(cx, |w, cx| {
+                    if w.tree.git_busy.remove(&root) == Some(true) { w.tree.git_due.insert(root.clone()); }
+                    let map = std::sync::Arc::new(map);
+                    for p in w.saved.projects.iter_mut().filter(|p| p.root == root) { if p.git.sig != map.sig || p.git.total != map.total { p.git = map.clone(); } p.branch = branch.clone(); }
+                    cx.notify();
+                });
+            }).detach();
+        }
     }
     pub fn project_mut(&mut self) -> Option<&mut Project> { let id = self.saved.active_id.clone()?; self.saved.projects.iter_mut().find(|p| p.id == id) }
     pub fn flash(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -542,8 +563,7 @@ impl Workspace {
         self.gx_git_changed();
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         if crate::core::remote::is_remote(&root) { crate::core::remote::git_async(&root); return }
-        let git = crate::core::fsx::git_status(&root).into_iter().collect();
-        if let Some(p) = self.project_mut() { p.git = git; }
+        self.tree.git_due.insert(root);
     }
     /// ⌥-click on a tab's ×: close all the other tabs.
     pub fn close_other_tabs(&mut self, keep: &str, cx: &mut Context<Self>) {
@@ -828,7 +848,7 @@ impl Workspace {
             .on_drop(cx.listener(move |w, p: &gpui_kit::ExternalPaths, _, cx| { cx.stop_propagation(); let v: Vec<String> = p.paths().iter().map(|x| x.to_string_lossy().to_string()).collect(); w.files_drop(v, &root, cx); }))
             .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "tree" { cx.stop_propagation(); w.files_drag_move(d.id.split('\n').map(str::to_string).collect(), &root2, cx); } }));
         // (0.8.5) the project's packages are missing or out of date: one tap installs them (ui/pkgui.rs)
-        island(t).w(px(self.saved.layout.tree)).flex_none().child(header).children(self.deps_bar(t, cx)).child(body).children(self.files_footer(t, cx)).into_any_element()
+        island(t).w(px(self.saved.layout.tree)).flex_none().child(header).children(self.deps_bar(t, cx)).child(body).children(self.git_note(t, cx)).children(self.files_footer(t, cx)).into_any_element()
     }
 
     pub(crate) fn editor_area(&self, t: &Theme, p: &Project, cx: &mut Context<Self>) -> AnyElement {
@@ -1002,7 +1022,7 @@ pub fn add_project(s: &mut Saved, root: &str) {
     let name = folder_name(&root);
     crate::core::recent::note(&mut s.recent, &root, &name, &machine, crate::core::claude::now_ms());
     let color = store::COLORS[s.projects.len() % store::COLORS.len()].to_string();
-    s.projects.push(Project { own_copy: None, id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), editor_split: None, bookmarks: vec![], java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0, net: None, claude_key: None });
+    s.projects.push(Project { own_copy: None, id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), editor_split: None, bookmarks: vec![], java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0, net: None, claude_key: None, gitignore_asked: vec![] });
     s.active_id = Some(id);
 }
 
@@ -1046,6 +1066,8 @@ impl Workspace {
         // (0.9.1) the ▶ of tests and programs in the gutter (ui/runui.rs)
         self.run_frame(window, cx);
         if self.chat.health_recheck { self.chat.health_recheck = false; self.chat.health = None; self.check_claude_health(cx); }
+        // (0.15.0) git's status, asked for since the last frame, is read in the background
+        if !self.tree.git_due.is_empty() { self.git_start(cx); }
         if self.reload_pending { self.reload_pending = false; self.editors.reload_clean(window, cx);
             // files of another Mac: asked for again (shown when they come, unless edited here)
             for p in self.editors.docs.keys().filter(|p| crate::core::remote::is_remote(p)).cloned().collect::<Vec<_>>() { if !self.editors.is_dirty(&p, cx) { crate::core::remote::read_async(&p); } } }

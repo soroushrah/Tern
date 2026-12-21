@@ -422,8 +422,8 @@ pub fn git_async(root: &str) {
     let Ok(l) = link(&id) else { return };
     rt().spawn(async move {
         if l.online(std::time::Duration::from_secs(20)).await.is_err() { return }
-        let st = l.call(Op::GitStatus { root: hp.clone() }).await; let br = l.call(Op::GitBranch { root: hp }).await;
-        let status: Vec<(String, String)> = st.ok().and_then(|v| serde_json::from_value::<Vec<(String, String)>>(v).ok()).unwrap_or_default().into_iter().map(|(p, c)| (join(&id, &p), c)).collect();
+        let st = l.call(Op::GitStatus { root: hp.clone(), limit: Some(super::gitstat::limit()) }).await; let br = l.call(Op::GitBranch { root: hp }).await;
+        let status: Vec<(String, String)> = st.ok().and_then(|v| serde_json::from_value::<Vec<(String, String)>>(v).ok()).unwrap_or_default().into_iter().map(|(p, c)| if p == super::gitstat::MORE { (p, c) } else { (join(&id, &p), c) }).collect();
         emit(RemoteUi::Git { root: r0, status, branch: br.ok().and_then(|v| v.as_str().map(str::to_string)) });
     });
 }

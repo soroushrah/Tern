@@ -56,6 +56,7 @@ pub mod editx;
 pub mod filetypes;
 pub mod review;
 pub mod gitlines;
+pub mod gitstat;
 pub mod localhistory;
 pub mod snippets;
 pub mod server;

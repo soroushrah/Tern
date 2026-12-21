@@ -10,7 +10,16 @@ use gpui_kit::prelude::*;
 use gpui_kit::{div, px, AnyElement, Context, FontWeight};
 
 /// Folders whose changes alone do not make Tern read git's status again (they are ignored by git almost always).
-const NOISY: &[&str] = &["node_modules", "target", ".build", "build", "dist", ".next", "vendor", "Pods", ".gradle", "DerivedData", ".venv", "__pycache__", ".cache"];
+/// (0.15.0) with every dependency and build folder search knows by name (core/gitstat.rs `is_dep_dir`): never by .gitignore
+const NOISY: &[&str] = &[".build"];
+/// Whether a change under `root` can change what git's status shows: not inside a dependency or build folder (by name),
+/// and not inside a folder git already gives as one new folder (`map`: its files are new whatever they become).
+pub fn moves_git(root: &str, p: &str, map: &crate::core::gitstat::GitMap) -> bool {
+    let rel = p.strip_prefix(root).unwrap_or(p).trim_start_matches('/');
+    if rel.split('/').any(|seg| NOISY.contains(&seg) || crate::core::gitstat::is_dep_dir(seg)) { return false }
+    // (the folder itself changing, e.g. removed, still counts)
+    !map.new_dirs().any(|d| p.len() > d.len() + 1 && p.starts_with(d) && p.as_bytes()[d.len()] == b'/')
+}
 
 impl Workspace {
     /// Once at start: the watcher wakes the window through the queue remote and database answers use; another Mac's
@@ -62,18 +71,22 @@ impl Workspace {
         for d in &dirs { self.tree.load(d); }
         if paths.iter().any(|p| self.editors.docs.contains_key(p)) { self.reload_clean(cx); }
         for p in paths.iter().filter(|p| self.editors.views.contains_key(*p)).cloned().collect::<Vec<_>>() { self.view_changed(&p, cx); }
-        let quiet = |p: &str| p.strip_prefix(root).unwrap_or(p).split('/').any(|seg| NOISY.contains(&seg));
-        if git || !dirs.is_empty() || paths.iter().any(|p| !quiet(p)) { self.fs_git(cx); }
+        // (0.15.0) only a change that can move git's status reads it again (writing 10,000 files into a .venv or into a
+        // folder that is already new does not), and for the project that changed, not the one shown
+        let map = self.saved.projects.iter().find(|p| p.root == root).map(|p| p.git.clone()).unwrap_or_default();
+        if git || paths.iter().any(|p| moves_git(root, p, &map)) { self.fs_git(root, cx); }
         cx.notify();
     }
-    /// git's status again, at most once a second (the last change of a burst is always read).
-    fn fs_git(&mut self, cx: &mut Context<Self>) {
+    /// git's status of a project again, at most once a second (the last change of a burst is always read).
+    fn fs_git(&mut self, root: &str, cx: &mut Context<Self>) {
         let now = crate::core::team::now();
-        if now.saturating_sub(self.tree.git_at) >= 1000 { self.tree.git_at = now; self.refresh_git(); return }
+        let read = |w: &mut Workspace, root: &str| { if remote::is_remote(root) { if w.project().is_some_and(|p| p.root == root) { w.refresh_git(); } } else { w.gx_git_changed(); w.tree.git_due.insert(root.to_string()); } };
+        if now.saturating_sub(self.tree.git_at) >= 1000 { self.tree.git_at = now; read(self, root); cx.notify(); return }
+        self.tree.git_later.insert(root.to_string());
         if self.tree.git_at > now { return } // one is already waiting
         let wait = 1000 - now.saturating_sub(self.tree.git_at);
         self.tree.git_at = now + wait;
-        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(wait)).await; let _ = w.update(cx, |w, cx| { w.refresh_git(); cx.notify(); }); }).detach();
+        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(wait)).await; let _ = w.update(cx, |w, cx| { for r in std::mem::take(&mut w.tree.git_later) { read(w, &r); } cx.notify(); }); }).detach();
     }
     /// Read every folder the tree shows again, git's status and open files (back in Tern, the reload button, ⌥⌘Y).
     pub fn fs_resync(&mut self, cx: &mut Context<Self>) {

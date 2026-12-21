@@ -831,7 +831,7 @@ impl Workspace {
     pub fn on_remote(&mut self, ev: RemoteUi, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             RemoteUi::Dir { path, entries } => { self.tree.dirs.insert(path, entries); }
-            RemoteUi::Git { root, status, branch } => { if let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == root) { p.git = status.into_iter().collect(); p.branch = branch; } }
+            RemoteUi::Git { root, status, branch } => { if let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == root) { p.git = std::sync::Arc::new(crate::core::gitstat::map_of(status, crate::core::gitstat::limit())); p.branch = branch; } }
             RemoteUi::File { path, text } => {
                 let jump = self.remote.goto.remove(&path);
                 if self.remote.opening.remove(&path) {

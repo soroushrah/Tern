@@ -73,7 +73,10 @@ pub struct Project {
     /// sign-in; else the name of one of this person's keys or tokens
     #[serde(rename = "claudeKey", default, skip_serializing_if = "Option::is_none")] pub claude_key: Option<String>,
     /// the project's database connections (passwords are in the Keychain)
-    #[serde(skip)] pub git: HashMap<String, String>, #[serde(skip)] pub branch: Option<String>, #[serde(skip)] pub touched: Vec<String>, #[serde(skip)] pub sel_dir: Option<String>,
+    /// (0.15.0) git's changes, shared (never copied while drawing) and bounded (core/gitstat.rs)
+    #[serde(skip)] pub git: std::sync::Arc<crate::core::gitstat::GitMap>, #[serde(skip)] pub branch: Option<String>, #[serde(skip)] pub touched: Vec<String>, #[serde(skip)] pub sel_dir: Option<String>,
+    /// (0.15.0) dependency folders (".venv") git sees as new for which "Add to .gitignore?" was answered (Add or Not now)
+    #[serde(rename = "gitignoreAsked", default, skip_serializing_if = "Vec::is_empty")] pub gitignore_asked: Vec<String>,
     /// (0.8.5) the "Install dependencies" bar was dismissed for this state of the lockfile (packages.rs Manager.sig)
     #[serde(rename = "depsDismissed", default, skip_serializing_if = "String::is_empty")] pub deps_dismissed: String,
     /// (0.9.1) the editor split into groups (Split Right / Down): the other groups' tabs (core/editx.rs)
@@ -106,6 +109,9 @@ pub struct Settings {
     /// (0.15.0) lines a terminal keeps above its screen (Settings → General "Terminal scrollback"; 0: the default, VS
     /// Code's 1,000)
     #[serde(rename = "termScrollback", default, skip_serializing_if = "is_zero_u")] pub term_scrollback: u32,
+    /// (0.15.0) the most changes git's status keeps (Settings → Editor "Git status limit"; 0: the default, VS Code's
+    /// git.statusLimit 10,000); past it the tree shows folders and says so once
+    #[serde(rename = "gitStatusLimit", default, skip_serializing_if = "is_zero_u")] pub git_status_limit: u32,
     #[serde(rename = "buildMode", default = "auto")] pub build_mode: String,
     #[serde(rename = "parallelBuilds", default = "auto")] pub parallel_builds: String,
     #[serde(rename = "javaHome", default)] pub java_home: String,

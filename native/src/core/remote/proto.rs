@@ -57,7 +57,9 @@ pub enum Op {
     /// `base`: a hash of the text the writer last saw there (`text_hash`); the write is refused with "conflict" when
     /// the file there is different now (changed by someone else meanwhile). None: write as before.
     Write { path: String, text: String, #[serde(default, skip_serializing_if = "Option::is_none")] base: Option<String> },
-    GitStatus { root: String },
+    /// (0.15.0) `limit`: the most changes the asker shows (its Settings → Editor → "Git status limit"); one more entry
+    /// says there were more (core/gitstat.rs). An older asker sends none: this machine's own limit.
+    GitStatus { root: String, #[serde(default, skip_serializing_if = "Option::is_none")] limit: Option<usize> },
     GitBranch { root: String },
     GitShowHead { root: String, path: String },
     /// Review's diff: `a` against `b`, or HEAD against the files (new files included)
