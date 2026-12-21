@@ -28,8 +28,8 @@ pub fn is_sqlite_file(path: &Path) -> bool {
     std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b == b"SQLite format 3\0"
 }
 
-/// `~` and `~/…` made the home folder.
-fn expand(file: &str) -> PathBuf {
+/// `~` and `~/…` made the home folder (SQLite and DuckDB files).
+pub(crate) fn expand(file: &str) -> PathBuf {
     let f = file.trim();
     let home = || std::env::var_os("HOME").map(PathBuf::from);
     if f == "~" { if let Some(h) = home() { return h } }

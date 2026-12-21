@@ -3198,8 +3198,7 @@ fn the_type_picker_shows_only_each_types_fields(cx: &mut TestAppContext) {
     click(cx, h, "rail-db");
     click(cx, h, "db-add");
     clear_probes(); frame(cx, h);
-    for id in ["dbtype-postgres", "dbtype-mysql", "dbtype-sqlite", "dbtype-mssql", "dbtype-redis", "dbtype-mongodb", "dbtype-influxdb", "dbtype-qdrant", "dbtype-pinecone", "dbtype-tidb"] { assert!(drawn(id), "{id} in the picker"); }
-    assert!(!drawn("dbtype-duckdb"), "DuckDB waits for the owner's choice");
+    for id in ["dbtype-postgres", "dbtype-mysql", "dbtype-sqlite", "dbtype-mssql", "dbtype-redis", "dbtype-mongodb", "dbtype-influxdb", "dbtype-qdrant", "dbtype-pinecone", "dbtype-tidb", "dbtype-duckdb"] { assert!(drawn(id), "{id} in the picker"); }
     // search, then Enter picks the first match
     input(cx, h, "red"); frame(cx, h);
     clear_probes(); frame(cx, h);
@@ -3216,6 +3215,13 @@ fn the_type_picker_shows_only_each_types_fields(cx: &mut TestAppContext) {
     click(cx, h, "dbdlg-type"); click(cx, h, "dbtype-sqlite");
     clear_probes(); frame(cx, h);
     assert!(drawn("dbdlg-file") && !drawn("dbconnect"), "a file opens where it is");
+    // (0.15.0) DuckDB: a type like the others, a file too (its engine comes the first time it is used)
+    click(cx, h, "dbdlg-type"); click(cx, h, "dbtype-duckdb");
+    clear_probes(); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).db.dlg.as_ref().map(|d| (d.engine, d.picking))), Some((crate::core::db::config::Engine::Duckdb, false)));
+    assert!(drawn("dbdlg-file") && !drawn("dbconnect"), "DuckDB: a file, no host");
+    click(cx, h, "dbdlg-type"); click(cx, h, "dbtype-sqlite");
+    clear_probes(); frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let f = w.db.dlg.as_ref().unwrap().file.clone(); f.update(cx, |s, cx| s.set_value("/tmp/tern-app.db", window, cx)); })).unwrap();
     click(cx, h, "dbdlg-save");
     let c = cx.read(|cx| ws.read(cx).db_conns()[0].clone());
@@ -3238,6 +3244,24 @@ fn the_type_picker_shows_only_each_types_fields(cx: &mut TestAppContext) {
     let kept = std::fs::read_to_string(&sp).unwrap_or_default() + &serde_json::to_string(&cx.read(|cx| ws.read(cx).saved.clone())).unwrap();
     assert!(!kept.contains("emb-secret") && !kept.contains("qd-secret"), "keys never in Tern's files");
     crate::core::db::keychain::remove(&q.id); crate::core::db::keychain::remove(&format!("{}#embed", q.id));
+}
+
+/// (0.15.0) DuckDB's engine is set up on the machine that opens the connection the first time: its step shows on the
+/// connection instead of its file while it downloads (any device sees it), and a failure is said in plain words where
+/// a connection's errors are, the step gone. (The download itself and its check: core::db::duckget's tests.)
+#[gpui_kit::test]
+fn a_duckdb_connection_shows_its_engine_being_set_up(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, db_state(json!([{"id": "dk", "name": "events", "engine": "duckdb", "flavor": "duckdb", "host": "", "file": "/tmp/tern-events.duckdb", "env": "local"}])));
+    click(cx, h, "rail-db");
+    let answer = |cx: &mut TestAppContext, r: Result<serde_json::Value, String>| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.db.busy.insert("dk".into()); w.db.expanded.insert("dk".into()); w.on_db("dbs\u{1}dk".into(), r, window, cx); })).unwrap(); clear_probes(); frame(cx, h); };
+    answer(cx, Ok(json!({"setup": {"group": "duckdb", "label": "DuckDB", "state": "running", "step": "Downloading DuckDB… 12 of 26 MB"}})));
+    assert!(drawn("dbc-setup-0"), "the step shows on the connection");
+    assert!(cx.read(|cx| ws.read(cx).db.busy.contains("dk")), "still busy: it waits for the set-up, then connects");
+    assert_eq!(cx.read(|cx| ws.read(cx).db.setup.get("dk").cloned()), Some("Downloading DuckDB… 12 of 26 MB".to_string()));
+    answer(cx, Err("Could not download DuckDB: no answer in time".into()));
+    let st = cx.read(|cx| { let w = ws.read(cx); (w.db.busy.contains("dk"), w.db.setup.contains_key("dk"), w.db.databases.get("dk").cloned()) });
+    assert_eq!(st, (false, false, Some(Err("Could not download DuckDB: no answer in time".to_string()))), "the error where a connection's errors are");
+    assert!(!drawn("dbc-setup-0"));
 }
 
 #[gpui_kit::test]

@@ -70,6 +70,10 @@ crypto_box = { version = "0.9", features = ["seal"] }
 tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 rusqlite = { version = "0.44", features = ["bundled", "column_decltype"] }
+# (0.15.0) DuckDB's engine is downloaded on first use (no size added to the app, no C++ build) and loaded at run time
+# through its C API; its release archive is a .tar.gz
+libloading = "0.8"
+tar = { version = "0.4", default-features = false }
 redis = { version = "1", default-features = false, features = ["tokio-rustls-comp", "acl", "streams"] }
 mongodb = "3"
 # the web panel: macOS's own WebKit (WKWebView) inside Tern's window
