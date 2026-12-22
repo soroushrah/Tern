@@ -213,7 +213,9 @@ impl Workspace {
         // the keyboard goes to that project (the next key steps on): its open file, else its file tree, else Claude's box
         if let Some((_, st)) = self.active_editor() { st.update(cx, |s, cx| s.focus(window, cx)); }
         else if self.saved.show_tree { let f = self.tree_focus.clone(); window.focus(&f, cx); }
-        else if let Some(sid) = self.project().and_then(|p| p.active_session.clone()) { self.focus_box(&sid, window, cx); }
+        else if let Some(sid) = self.project().and_then(|p| p.active_session.clone()).filter(|s| self.show_claude && self.panes_ui.contains_key(s)) { self.focus_box(&sid, window, cx); }
+        // (0.17.1) none of them shown: the window itself (what had it is gone, and the next key was lost)
+        else if let Some(f) = self.wins.root_focus.clone() { window.focus(&f, cx); }
     }
     fn focus_box(&mut self, sid: &str, window: &mut Window, cx: &mut Context<Self>) { if let Some(u) = self.panes_ui.get(sid) { let i = u.input.clone(); i.update(cx, |s, cx| s.focus(window, cx)); } }
     /// `@file#Lx-y` plus the code itself for short selections (selectionRef).

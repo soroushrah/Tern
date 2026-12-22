@@ -7855,6 +7855,13 @@ fn the_rails_views_follow_every_other_way_too(cx: &mut TestAppContext) {
     click(cx, h, "rail-db"); rail_is(cx, h, &mut bad, "Web > Databases > hide", None);
     // the open files' button comes back to the files, without the tree
     click(cx, h, "rail-docker"); click(cx, h, "rail-files"); rail_is(cx, h, &mut bad, "Docker > Files", None);
+    // the tree has the keyboard and is hidden (its key, another view): the next key still works
+    let keys = |cx: &mut TestAppContext| cx.update_window(h, |_, window, cx| { let f = ws.read(cx).tree_focus.clone(); window.focus(&f, cx); }).unwrap();
+    click(cx, h, "rail-project"); keys(cx); press(cx, h, &k); rail_is(cx, h, &mut bad, "the tree's key in the tree", None);
+    press(cx, h, &k); rail_is(cx, h, &mut bad, "and again", tree);
+    keys(cx); click(cx, h, "rail-db"); press(cx, h, &k); rail_is(cx, h, &mut bad, "tree with the keyboard > Databases > the tree's key", tree);
+    keys(cx); ex_act(cx, h, &ws, "Tern.AgentMode"); press(cx, h, &k); rail_is(cx, h, &mut bad, "tree with the keyboard > agent mode > the tree's key", tree);
+    click(cx, h, "rail-project");
     // what is saved for the next start is what is shown
     click(cx, h, "rail-project"); click(cx, h, "rail-web"); assert!(!cx.read(|cx| ws.read(cx).saved.show_tree), "a restart opens on the files, the tree hidden");
     assert!(bad.is_empty(), "{} wrong:\n{}", bad.len(), bad.join("\n"));

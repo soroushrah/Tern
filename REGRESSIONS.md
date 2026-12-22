@@ -1103,7 +1103,8 @@ When a new bug is reported and fixed, add it here in the same change.
     switched off: it stayed lit behind every view and came back when that view was hidden. Now each frame switches it off
     when another view is shown (`rail_one_view`), whatever way it came; each window has its own. A new view goes through
     `toggle_view`. Tests: `the_rails_views_are_one_group`, `the_rails_views_follow_every_other_way_too`,
-    `each_window_has_its_own_rail`.
+    `each_window_has_its_own_rail`. Hiding the tree or switching project never leaves the keyboard nowhere (the next key
+    was lost): `the_tab_keys_follow_the_view_and_the_project_keys_step_through_projects`.
 258. **Ending a session stops only the task it was doing** (0.17.1, found by CI): the task was looked up a moment after
     the session ended, so a Go on (or any message) sent right then was recorded as stopped and its finished work was never
     reviewed. What an action ends is read when it is asked, not later. Test: `going_on_at_once_never_stops_the_new_task`.

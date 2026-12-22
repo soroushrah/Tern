@@ -1122,6 +1122,8 @@ impl Workspace {
         self.debug_tick(cx);
         // (0.12.0) the main window's own context; what lives in a window of its own is not shown here (ui/wins.rs)
         if main { self.wins_main_frame(window, cx); } else { self.wins_full_frame(win, cx); }
+        // (0.17.1) the tree had the keyboard and is hidden now (whatever hid it): the window has it, so the next key works
+        if !self.saved.show_tree && self.tree_focus.is_focused(window) && let Some(f) = self.wins.root_focus.clone() { window.defer(cx, move |window, cx| window.focus(&f, cx)); }
         if main { self.web_refused(); }
         crate::ui::kit::set_view_width(window.viewport_size().width);
         // restore the open file of the active project (tabs are opened lazily, like today's Tern)
