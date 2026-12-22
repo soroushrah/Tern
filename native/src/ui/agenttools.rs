@@ -144,7 +144,7 @@ impl Workspace {
                 let op = a["op"].as_str().unwrap_or("list");
                 let id = a["id"].as_str().unwrap_or("");
                 if op == "list" || id.is_empty() {
-                    let items: Vec<String> = p.inbox.iter().filter(|i| i.state != "dismissed").take(40).map(|i| format!("- {} · id {} · {} · {}{}{}\n  {}", i.title, i.id, i.state, crate::ui::agents::ago(i.created), if i.failed { " · failed" } else { "" },
+                    let items: Vec<String> = p.inbox.iter().filter(|i| i.state != "dismissed" && !(i.kind == "turn" && i.files.is_empty())).take(40).map(|i| format!("- {} · id {} · {} · {}{}{}\n  {}", i.title, i.id, i.state, crate::ui::agents::ago(i.created), if i.failed { " · failed" } else { "" },
                         if i.checks.is_empty() { String::new() } else { format!(" · checks: {}", i.checks.iter().map(|c| format!("{} {}", c.0, if c.1 { "passed" } else { "FAILED" })).collect::<Vec<_>>().join(", ")) }, i.summary.chars().take(400).collect::<String>().replace('\n', " "))).collect();
                     return reply(Ok(if items.is_empty() { "The Inbox is empty.".into() } else { items.join("\n") }))
                 }

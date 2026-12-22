@@ -15,7 +15,9 @@ use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, SharedString, Windo
 use crate::ui::kit::px;
 
 #[derive(Clone, PartialEq, Debug, Default)]
-pub enum Page { #[default] Overview, Inbox(Option<String>), Team(String), New,
+pub enum Page { /** Now */ #[default] Overview, Inbox(Option<String>), Team(String), New,
+    /// (0.16.0) every automation of every machine
+    Autos,
     /// (0.8.2) a machine's automation (machine, id), a machine's connectors
     Auto2(String, String), Conns(String),
     /// (0.8.1) a machine's variables
@@ -24,13 +26,16 @@ pub enum Page { #[default] Overview, Inbox(Option<String>), Team(String), New,
 #[derive(Default)]
 pub struct AgentsState {
     pub page: Page,
+    /// (0.16.0) Now: the search box, the project cards whose Completed is open, one whose Clear waits for a word, the rows
+    /// cleared here (until the machine has it), and the room the page has (measured while drawn)
+    pub find: Option<Entity<InputState>>,
+    pub done_open: std::collections::HashSet<String>,
+    pub clear_ask: Option<String>,
+    pub cleared: std::collections::HashSet<String>,
+    pub width: std::rc::Rc<std::cell::Cell<f32>>,
     /// the box "What should happen by itself?" and the New automation box
     pub words: Option<Entity<InputState>>,
-    /// Send back: the comment box of an Inbox item
-    pub comment: Option<(String, Entity<InputState>)>,
-    /// an Inbox item with its other actions shown; "what was asked" shown; an automation asked about deleting
-    pub more: Option<String>,
-    pub asked: std::collections::HashSet<String>,
+    /// an automation, or a worktree's work, asked about deleting
     pub confirm_delete: Option<String>,
     /// (0.11.0) the open automation's folder as its machine says (id, files, approved, running, last lines), and when read
     pub folder: Option<(String, serde_json::Value, u64)>,
@@ -55,37 +60,21 @@ pub struct AgentsState {
     /// the machine whose "Tell me while I am away" was put in the boxes (once; never typed over)
     pub notify_filled: Option<String>,
     pub limits: std::collections::HashMap<String, crate::core::remote::serverruns::Limits>,
-    /// the Inbox shows its done items too
-    pub show_done: bool,
     /// Inbox items whose checks are running now
     pub checks_running: std::collections::HashSet<String>,
-    /// the Inbox's keys (j/k, ↩, a, e, r, c) work while the Agents page has the focus
-    pub focus: Option<gpui_kit::FocusHandle>,
-    pub want_focus: bool,
     /// work going on that a second click must not start again (a merge, a pull request)
     pub busy: std::collections::HashSet<String>,
 }
 
-/// A run's six stages as marks, the current one named (Take, Plan, Work, Check, Review, Result).
-fn stage_strip(t: &Theme, r: &crate::core::remote::serverruns::RunRec) -> gpui_kit::Div {
-    let names = ["Take", "Plan", "Work", "Check", "Review", "Result"];
-    let at = crate::core::remote::serverruns::STAGES.iter().position(|s| *s == r.stage).unwrap_or(0);
-    let mut d = div().relative().child(probe(format!("ag-strip-{}", r.id))).flex().flex_wrap().items_center().gap(px(4.)).text_size(px(11.));
-    for (i, n) in names.iter().enumerate() {
-        let (c, w) = if i < at || r.status == "review" || r.status == "done" { (t.green, FontWeight::NORMAL) } else if i == at { (t.clay, FontWeight::SEMIBOLD) } else { (t.fa, FontWeight::NORMAL) };
-        d = d.child(div().px(px(5.)).rounded(px(5.)).bg(c.opacity(0.12)).text_color(c).font_weight(w).child(n.to_string()));
-    }
-    d
-}
 /// "2 min ago"
 pub fn ago(ms: u64) -> String {
     let s = crate::core::team::now().saturating_sub(ms) / 1000;
     match s { 0..=44 => "just now".into(), 45..=3599 => format!("{} min ago", (s + 30) / 60), 3600..=86_399 => format!("{} h ago", s / 3600), _ => format!("{} d ago", s / 86_400) }
 }
-fn took(ms: u64) -> String { let s = ms / 1000; if s < 60 { format!("{s}s") } else if s < 3600 { format!("{}m", s / 60) } else { format!("{}h {}m", s / 3600, (s % 3600) / 60) } }
+pub fn took(ms: u64) -> String { let s = ms / 1000; if s < 60 { format!("{s}s") } else if s < 3600 { format!("{}m", s / 60) } else { format!("{}h {}m", s / 3600, (s % 3600) / 60) } }
 /// Plain text from markdown (for one-line previews).
 fn plain(s: &str) -> String { s.replace("**", "").replace('`', "").replace("__", "").lines().map(|l| l.trim_start_matches(['#', '-', '*', '>', ' '])).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join(" ") }
-fn one_line(s: &str, n: usize) -> String { let p = plain(s); if p.chars().count() > n { format!("{}…", p.chars().take(n).collect::<String>()) } else { p } }
+pub fn one_line(s: &str, n: usize) -> String { let p = plain(s); if p.chars().count() > n { format!("{}…", p.chars().take(n).collect::<String>()) } else { p } }
 
 /// What a working session is doing now: its current step of the todo list, else its last tool call.
 pub fn activity(s: &Session) -> Option<String> {
@@ -111,13 +100,6 @@ impl Workspace {
         self.show_claude = true;
         self.send(setup_prompt(need), Some(sid), vec![], cx);
     }
-    /// What needs the user (every project): sessions waiting for an answer, automations asking; and new Inbox items.
-    pub fn agents_counts(&self) -> (usize, usize, usize) {
-        let working = self.saved.projects.iter().flat_map(|p| p.sessions.iter()).filter(|s| s.convo.status == Status::Working).count();
-        let needs = self.saved.projects.iter().flat_map(|p| p.sessions.iter()).filter(|s| s.convo.status == Status::Waiting).count();
-        let review = self.saved.projects.iter().flat_map(|p| p.inbox.iter()).filter(|i| (i.state == "new" || i.state == "seen") && i.kind != "ask").count();
-        (working, needs, review)
-    }
     /// Select a session: its page here, its chat on the right.
     pub fn agents_pick_session(&mut self, sid: &str, cx: &mut Context<Self>) {
         if let Some(pid) = self.proj_of(sid).map(|p| p.id.clone()) { if self.saved.active_id.as_deref() != Some(pid.as_str()) { self.switch_project(&pid); } }
@@ -125,180 +107,17 @@ impl Workspace {
         self.agents.page = Page::Overview; cx.notify();
     }
 
-    // ---------------------------------------------------------------- the left list
-    pub fn agents_panel(&mut self, t: &Theme, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let (working, needs, review) = self.agents_counts();
-        let page = self.agents.page.clone();
-        let row = |id: String, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().min_h(px(30.)).px(px(8.)).py(px(3.)).flex().items_center().gap(px(8.)).rounded(px(7.)).text_size(px(13.)).when(on, |d| d.bg(t.sel)).when(!on, |d| d.hover(|s| s.bg(t.hover)));
-        let mut list = div().flex().flex_col().gap(px(1.));
-        // (0.8.0) Runs: the one list of every session and run, by what it needs (the team, the Inbox and the Now page
-        // are places in it)
-        let runs_on = matches!(page, Page::Overview | Page::Inbox(_) | Page::Team(_));
-        list = list.child(row("ag-overview".into(), runs_on).child(icon("spark", 14., t.clay)).child(div().flex_1().font_weight(FontWeight::MEDIUM).child("Inbox"))
-            .when(needs > 0, |d| d.child(div().px(px(6.)).rounded(px(8.)).bg(t.amber.opacity(0.2)).text_color(t.amber).text_size(px(11.)).child(format!("{needs} need you"))))
-            .when(review > 0, |d| d.child(div().px(px(6.)).rounded(px(8.)).bg(t.clay.opacity(0.18)).text_color(t.clay).text_size(px(11.)).child(format!("{review} to review"))))
-            .when(working > 0, |d| d.child(div().flex().items_center().gap(px(4.)).text_size(px(11.)).text_color(t.mu).child(pulse(t.clay)).child(format!("{working}"))))
-            .on_click(cx.listener(|w, _, _, cx| { w.agents.page = Page::Overview; cx.notify(); })));
-        // (0.13.0) one AUTOMATIONS list: the machines' automations (this device's engine, servers), grouped by where
-        // they run only when there is more than one place; New automation; each machine's connectors and variables
-        for e in self.agents2_list(t, page == Page::New, cx) { list = list.child(e); }
-        island(t).w(px(self.saved.layout.db)).flex_none().min_h_0().overflow_hidden()
-            .child(div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(14.)).border_b_1().border_color(t.bd).child(icon("spark", 15., t.clay)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Agents")))
-            // (0.10.0) one way in: New automation (it was an Ask box here, New automation below and a box on its page)
-            .child(div().id("ag-list").flex_1().min_h_0().overflow_y_scroll().p(px(6.)).child(list))
-            .into_any_element()
-    }
-
-    // ---------------------------------------------------------------- the middle
-    pub fn agents_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        // (0.8.0) the Inbox and a session are places in the one list
-        let body = match self.agents.page.clone() {
-            Page::Overview | Page::Inbox(_) | Page::Team(_) => self.agents_overview(t, window, cx),
-            Page::New => self.agents_new(t, window, cx),
-            Page::Auto2(m, id) => self.agents2_auto_view(t, &m, &id, cx),
-            Page::Conns(m) => self.agents2_conns_view(t, &m, window, cx),
-            Page::Vars(m) => self.vars_page(t, &m, window, cx),
-        };
-        let fh = self.agents.focus.get_or_insert_with(|| cx.focus_handle()).clone();
-        if std::mem::take(&mut self.agents.want_focus) { window.focus(&fh, cx); }
-        let inbox = matches!(self.agents.page, Page::Inbox(_) | Page::Overview);
-        island(t).flex_1().min_w_0().min_h_0().track_focus(&fh)
-            .when(inbox, |d| d.on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { let m = &e.keystroke.modifiers; if m.platform || m.control || m.alt || w.agents.comment.is_some() { return } if w.inbox_key(&e.keystroke.key, window, cx) { cx.stop_propagation(); } }))
-                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, window, cx| { if w.agents.comment.is_none() { if let Some(f) = w.agents.focus.clone() { window.focus(&f, cx); } } })))
-            .child(div().id("ag-page").flex_1().min_h_0().overflow_y_scroll().child(div().max_w(px(920.)).w_full().mx_auto().p(px(22.)).flex().flex_col().gap(px(18.)).child(body))).into_any_element()
-    }
-    fn section(&self, t: &Theme, title: &str, n: Option<usize>) -> gpui_kit::Div {
+    // ---------------------------------------------------------------- the pages: ui/agentsnow.rs
+    pub(crate) fn section(&self, t: &Theme, title: &str, n: Option<usize>) -> gpui_kit::Div {
         div().flex().items_center().gap(px(8.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(title.to_uppercase()).when_some(n, |d, n| d.child(div().text_color(t.mu).child(n.to_string())))
     }
-    fn card(&self, t: &Theme, id: String) -> gpui_kit::Stateful<gpui_kit::Div> {
+    pub(crate) fn card(&self, t: &Theme, id: String) -> gpui_kit::Stateful<gpui_kit::Div> {
         div().id(SharedString::from(id.clone())).relative().child(probe(id)).p(px(12.)).rounded(px(12.)).bg(t.island2).border_1().border_color(t.bd).flex().flex_col().gap(px(6.))
-    }
-    /// "this Mac", or the machine's name: where a project's sessions run.
-    pub fn where_of(&self, p: &crate::core::store::Project) -> String { if crate::core::remote::is_remote(&p.root) { format!("{} · {}", p.name, self.machine_name(&p.root)) } else { format!("{} · this device", p.name) } }
-    /// Agents → Runs (0.8.0): every session and run of every project in one list, by what it needs: Needs you (an
-    /// answer, right on the row), Working, To review (finished work with Tern's proof and its actions), Done. A New
-    /// task box on top starts work in any project, in the background.
-    fn agents_overview(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let mut col = div().flex().flex_col().gap(px(18.));
-        if self.auto.day0 == 0 { self.auto.day0 = crate::ui::automations::local_now().1; }
-        let day0 = self.auto.day0;
-        // New task: what Claude should do, where, in its own worktree or not
-        if self.agents.task.is_none() { self.agents.task = Some(cx.new(|cx| InputState::new(window, cx).placeholder("New task: what should Claude do?"))); }
-        let task = self.agents.task.clone().unwrap();
-        let projects: Vec<(String, String)> = self.saved.projects.iter().map(|p| (p.id.clone(), self.where_of(p))).collect();
-        let pick = self.agents.task_project.clone().filter(|id| projects.iter().any(|x| &x.0 == id)).or_else(|| self.project().map(|p| p.id.clone())).unwrap_or_default();
-        let pick_words = projects.iter().find(|x| x.0 == pick).map(|x| x.1.clone()).unwrap_or("no project".into());
-        // (0.8.x) a server's run gets its own worktree unless switched off (Discard can then take its work away)
-        let wt = self.task_wt_on(&pick);
-        col = col.child(div().flex().flex_col().gap(px(6.))
-            .child(div().flex().flex_wrap().items_center().gap(px(6.))
-                .child(div().flex_1().min_w(px(220.)).on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" && !e.keystroke.modifiers.shift { w.agents_start_task(window, cx); } })).child(Input::new(&task)))
-                // where: a tap moves to the next project (touch: no menu to aim at)
-                .child(div().id("ag-task-where").relative().child(probe("ag-task-where")).cursor_pointer().h(px(30.)).px(px(10.)).max_w(px(240.)).flex().items_center().gap(px(6.)).rounded(px(8.)).bg(t.chip).text_size(px(12.5)).child(icon("folder", 12., t.mu)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(pick_words))
-                    .on_click(cx.listener(move |w, _, _, cx| { let ids: Vec<String> = w.saved.projects.iter().map(|p| p.id.clone()).collect(); if ids.is_empty() { return } let cur = ids.iter().position(|x| *x == pick).unwrap_or(0); w.agents.task_project = Some(ids[(cur + 1) % ids.len()].clone()); cx.notify(); })))
-                .child(div().id("ag-task-wt").relative().child(probe("ag-task-wt")).cursor_pointer().h(px(30.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(12.5)).when(wt, |d| d.bg(t.sel_soft).text_color(t.tx)).when(!wt, |d| d.bg(t.chip).text_color(t.mu)).child("Own worktree")
-                    .on_click(cx.listener(|w, _, _, cx| { w.agents.task_wt = !w.agents.task_wt; cx.notify(); })))
-                .child(primary(t).id("ag-task-go").relative().child(probe("ag-task-go")).child("Start").on_click(cx.listener(|w, _, window, cx| w.agents_start_task(window, cx)))))
-            );
-        // what needs you, answered right here
-        let mut needs_el: Vec<AnyElement> = vec![];
-        for p in &self.saved.projects { for s in p.sessions.iter().filter(|s| s.convo.status == Status::Waiting) {
-            let (sid, pid) = (s.id.clone(), p.id.clone());
-            let pending = s.convo.msgs.iter().rev().find(|m| matches!(m, Msg::Perm { state: crate::core::claude::PermState::Pending, .. } | Msg::Ask { state: crate::core::claude::AskState::Pending, .. } | Msg::Plan { state: crate::core::claude::PlanState::Pending, .. })).cloned();
-            let (what, quick): (String, Option<(String, &str, &str)>) = match &pending {
-                Some(Msg::Perm { id, tool, input, .. }) => (format!("May it use {}{}?", tool.trim_start_matches("mcp__tern-db__"), input["command"].as_str().or(input["file_path"].as_str()).map(|c| format!(": {}", c.chars().take(160).collect::<String>())).unwrap_or_default()), Some((id.clone(), "Allow", "allow"))),
-                Some(Msg::Ask { questions, .. }) => (questions.first().map(|q| q.question.clone()).unwrap_or("A question".into()), None),
-                Some(Msg::Plan { id, plan, .. }) => (format!("A plan to approve: {}", one_line(plan, 200)), Some((id.clone(), "Approve", "allowAlways"))),
-                _ => ("Waiting for your answer".into(), None),
-            };
-            let (s1, s2, p2) = (sid.clone(), sid.clone(), pid.clone());
-            needs_el.push(self.card(t, format!("ag-need-{}", s.id)).border_color(t.amber.opacity(0.6))
-                .child(div().flex().items_center().gap(px(8.)).child(pulse(t.amber)).child(div().font_weight(FontWeight::SEMIBOLD).child(s.title.clone())).child(div().text_size(px(12.)).text_color(t.fa).child(p.name.clone())))
-                .child(div().text_size(px(13.)).child(what))
-                // a single question with choices: answered with one click
-                .when_some(match &pending { Some(Msg::Ask { id, questions, .. }) if questions.len() == 1 && !questions[0].multi_select && !questions[0].options.is_empty() => Some((id.clone(), questions[0].clone())), _ => None }, |d, (cid, q)| {
-                    d.child(div().flex().flex_wrap().gap(px(6.)).children(q.options.iter().enumerate().map(|(k, o)| { let (sa, ca, qq, lab) = (s1.clone(), cid.clone(), q.question.clone(), o.label.clone());
-                        ghost(t).id(SharedString::from(format!("ag-opt-{}-{k}", s.id))).relative().child(probe(format!("ag-opt-{}-{k}", s.id))).child(o.label.clone()).on_click(cx.listener(move |w, _, _, cx| { let mut m = std::collections::HashMap::new(); m.insert(qq.clone(), lab.clone()); w.answer_card(&sa, &ca, None, None, Some(m), cx); })) }))) })
-                .child(div().flex().gap(px(8.))
-                    .when_some(quick.clone(), |d, (cid, label, dec)| { let (sa, ca) = (s1.clone(), cid.clone()); d.child(primary(t).id(SharedString::from(format!("ag-quick-{}", s.id))).relative().child(probe(format!("ag-quick-{}", s.id))).child(label).on_click(cx.listener(move |w, _, _, cx| w.answer_card(&sa, &ca, Some(dec), None, None, cx)))) })
-                    .when_some(quick.filter(|q| q.2 == "allow"), |d, (cid, _, _)| { let (sb, cb) = (s1.clone(), cid.clone()); d.child(ghost(t).id(SharedString::from(format!("ag-deny-{}", s.id))).child("Deny").on_click(cx.listener(move |w, _, _, cx| w.answer_card(&sb, &cb, Some("deny"), None, None, cx)))) })
-                    .child(ghost(t).id(SharedString::from(format!("ag-need-open-{}", s.id))).relative().child(probe(format!("ag-need-open-{}", s.id))).child("Open").on_click(cx.listener(move |w, _, _, cx| { w.switch_project(&p2); w.agents_pick_session(&s2, cx); })))).into_any_element());
-        } }
-        needs_el.extend(self.agents2_needs(t, cx));
-        needs_el.extend(self.vars_cards(t, None, window, cx));
-        col = col.child(div().flex().flex_col().gap(px(8.)).child(self.section(t, "Needs you", Some(needs_el.len())))
-            .when(needs_el.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child("Nothing waits for you.")))
-            .children(needs_el));
-        // what runs now
-        let mut now: Vec<AnyElement> = vec![];
-        for p in &self.saved.projects { for s in p.sessions.iter().filter(|s| s.convo.status == Status::Working) {
-            let task = p.team.iter().rev().find(|x| x.to == s.id && x.status == "working").map(|x| x.title.clone());
-            let doing = activity(s);
-            let sid = s.id.clone(); let t0 = s.convo.turn_t0.unwrap_or(crate::core::team::now());
-            // started by another session (it handed this one a task): said on the row
-            let parent = p.team.iter().rev().find(|x| x.to == s.id).and_then(|x| p.sessions.iter().find(|y| y.id == x.from)).map(|y| y.title.clone());
-            now.push(self.card(t, format!("ag-work-{}", s.id)).cursor_pointer().hover(|x| x.border_color(t.bd2))
-                .child(div().flex().items_center().gap(px(8.)).child(pulse(t.clay)).child(div().font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(s.title.clone())).child(div().flex_1().min_w_0().text_size(px(12.)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(match parent { Some(x) => format!("{} · for {x}", self.where_of(p)), None => self.where_of(p) })).child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(format!("{} · ${:.2}", took(crate::core::team::now().saturating_sub(t0)), s.convo.cost))))
-                .when_some(doing.or(task), |d, x| d.child(div().text_size(px(12.5)).text_color(t.clay).overflow_hidden().whitespace_nowrap().text_ellipsis().child(x)))
-                .when_some(self.run_of(&s.id), |d, r| d.child(stage_strip(t, &r)))
-                .on_click(cx.listener(move |w, _, _, cx| w.agents_pick_session(&sid, cx))).into_any_element());
-        } }
-        // Tern checking finished work (its report waits for it)
-        for p in &self.saved.projects { for i in p.inbox.iter().filter(|i| self.agents.checks_running.contains(&i.id)) {
-            let id = i.id.clone();
-            now.push(self.card(t, format!("ag-chk-{}", i.id)).cursor_pointer().hover(|x| x.border_color(t.bd2))
-                .child(div().flex().items_center().gap(px(8.)).child(spin(12., t.clay)).child(div().font_weight(FontWeight::SEMIBOLD).child("Tern is checking")).child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(i.title.clone())))
-                .child(div().text_size(px(12.)).text_color(t.fa).child(format!("{}{}", p.checks.join(" · "), if i.hold.is_some() { " — its report goes out when they finish" } else { "" })))
-                .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = Page::Inbox(Some(id.clone())); cx.notify(); })).into_any_element());
-        } }
-        // runs of the machines: checked or reviewed now (their session is quiet), and those waiting their turn
-        let shown: Vec<String> = self.saved.projects.iter().flat_map(|p| p.sessions.iter().filter(|s| s.convo.status == Status::Working).map(|s| s.id.clone())).collect();
-        for r in self.remote.runs.values().flatten().filter(|r| r.status == "working" && !shown.contains(&r.sid)) {
-            let (mid, sid) = (self.remote.runs.iter().find(|(_, v)| v.iter().any(|x| x.id == r.id)).map(|x| x.0.clone()).unwrap_or_default(), r.sid.clone());
-            now.push(self.card(t, format!("ag-run2-{}", r.id)).cursor_pointer().hover(|x| x.border_color(t.bd2))
-                .child(div().flex().items_center().gap(px(8.)).child(spin(12., t.clay)).child(div().font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(r.title.clone())).child(div().flex_1().min_w_0().text_size(px(12.)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{} · {}", r.root.rsplit('/').next().unwrap_or(""), self.machine_name(&crate::core::remote::join(&mid, "/"))))).child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(format!("{} · ${:.2}", took(crate::core::team::now().saturating_sub(r.started)), r.cost))))
-                .child(div().text_size(px(12.5)).text_color(t.clay).child(r.note.clone()))
-                .child(stage_strip(t, r))
-                .on_click(cx.listener(move |w, _, _, cx| { if !sid.is_empty() { w.agents_pick_session(&sid, cx); } })).into_any_element());
-        }
-        let queued: Vec<&crate::core::remote::serverruns::RunRec> = self.remote.runs.values().flatten().filter(|r| r.status == "queued").collect();
-        if !queued.is_empty() { now.push(div().relative().child(probe("ag-queued")).px(px(12.)).text_size(px(12.5)).text_color(t.fa).child(format!("{} waiting their turn: {}", queued.len(), queued.iter().map(|r| r.title.clone()).take(4).collect::<Vec<_>>().join(" · "))).into_any_element()); }
-        col = col.child(div().flex().flex_col().gap(px(8.)).child(self.section(t, "Working", Some(now.len())))
-            .when(now.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child("Nothing is working now.")))
-            .children(now));
-        // finished work, every project: To review (until you act), then Done
-        let sel = match &self.agents.page { Page::Inbox(s) => s.clone(), _ => None };
-        let open = |i: &crate::core::team::InboxItem| (i.state == "new" || i.state == "seen") && i.kind != "ask";
-        let runs_review = self.agents2_review(t, cx);
-        let review_n: usize = self.saved.projects.iter().map(|p| p.inbox.iter().filter(|i| open(i)).count()).sum::<usize>() + runs_review.len();
-        let mut review = div().flex().flex_col().gap(px(8.)).child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().min_w_0().child(self.section(t, "To review", Some(review_n))))
-            .when_some(self.project().map(|p| (p.name.clone(), p.checks.clone(), p.checks_fix)), |d, (name, checks, checks_fix)| d.child(div().flex().items_center().gap(px(8.)).text_size(px(12.)).text_color(t.fa)
-                .child(if checks.is_empty() { format!("{}: no checks yet", name) } else { format!("{}: Tern runs {}", name, checks.join(" · ")) })
-                .child(div().id("ag-checks").relative().child(probe("ag-checks")).cursor_pointer().text_color(t.clay).hover(|s| s.text_color(t.tx)).child(if checks.is_empty() { "Ask Claude to add checks".to_string() } else if checks_fix > 0 { format!("Change (fails go back to be fixed, up to {}×)", checks_fix) } else { "Change".to_string() })
-                    .on_click(cx.listener(|w, _, _, cx| w.agents_ask_claude("Set the checks Tern runs on finished work in this project (look at how this project builds and tests, then use tern_project_checks).", cx)))))));
-        if review_n == 0 { review = review.child(div().text_size(px(12.5)).text_color(t.fa).child("Nothing to review. Finished work shows here with the files it changed and the checks Tern ran.")); }
-        review = review.children(runs_review);
-        for p in self.saved.projects.clone() {
-            let items: Vec<crate::core::team::InboxItem> = p.inbox.iter().filter(|i| open(i)).take(80).cloned().collect();
-            if items.is_empty() { continue }
-            review = review.child(self.inbox_rows(t, p, items, sel.clone(), cx));
-        }
-        col = col.child(review);
-        let done: Vec<(crate::core::store::Project, Vec<crate::core::team::InboxItem>)> = self.saved.projects.iter().map(|p| (p.clone(), p.inbox.iter().filter(|i| !matches!(i.state.as_str(), "new" | "seen" | "dismissed") && i.kind != "ask").cloned().collect::<Vec<_>>())).filter(|x| !x.1.is_empty()).collect();
-        let today = done.iter().map(|x| x.1.iter().filter(|i| i.created >= day0).count()).sum::<usize>();
-        let all: usize = done.iter().map(|x| x.1.len()).sum();
-        if all > 0 {
-            let show = self.agents.show_done;
-            let mut d = div().flex().flex_col().gap(px(8.)).child(div().flex().items_center().gap(px(10.)).child(self.section(t, "Done", None)).child(div().text_size(px(12.)).text_color(t.fa).child(format!("today {today}")))
-                .child(div().id("ag-done").relative().child(probe("ag-done")).cursor_pointer().text_size(px(12.)).text_color(t.clay).hover(|s| s.text_color(t.tx)).child(if show { "Hide".to_string() } else { format!("Show ({all})") }).on_click(cx.listener(|w, _, _, cx| { w.agents.show_done = !w.agents.show_done; cx.notify(); }))));
-            if show { for (p, items) in done { d = d.child(self.inbox_rows(t, p, items.into_iter().take(40).collect(), sel.clone(), cx)); } }
-            col = col.child(d);
-        }
-        col.into_any_element()
     }
     /// (0.8.1) While Agents is shown: each connected machine that runs runs says what they are doing.
     pub fn agents_runs_tick(&mut self, cx: &mut Context<Self>) {
-        if self.center != Center::Agents { return }
+        if !self.agents_shown() { return }
+        cx.notify(); // what hides by itself (a worker idle for 30 s) and the times
         self.agents2_tick(cx);
         let ids: Vec<String> = self.remote.states.iter().filter(|(_, s)| s.online()).map(|(i, _)| i.clone()).filter(|i| crate::core::remote::link(i).ok().is_some_and(|l| l.has("agents2"))).collect();
         for id in ids {
@@ -309,8 +128,6 @@ impl Workspace {
             }).detach();
         }
     }
-    /// The run a session of a remote project belongs to (its stage strip on the row).
-    fn run_of(&self, sid: &str) -> Option<crate::core::remote::serverruns::RunRec> { self.remote.runs.values().flatten().find(|r| r.sid == sid || r.reviewer == sid).cloned() }
     /// Start the New task: a new session in the chosen project (its own worktree when asked), the words its first
     /// message; it works in the background and shows in the list. On a machine that runs runs (0.8.1) it goes to its
     /// queue there: planned, worked, checked and reviewed with no device connected.
@@ -349,7 +166,7 @@ impl Workspace {
             return
         }
         match self.team_new_session(&pid, &title, None, None, None, wt, cx) {
-            Ok(sid) => { inp.update(cx, |s, cx| s.set_value("", window, cx)); self.send(text, Some(sid), vec![], cx); self.flash(&format!("Started \"{title}\": it shows under Working"), cx); }
+            Ok(sid) => { inp.update(cx, |s, cx| s.set_value("", window, cx)); self.send(text, Some(sid), vec![], cx); self.flash(&format!("Started \"{title}\""), cx); }
             Err(e) => self.flash(&e, cx),
         }
         cx.notify();
@@ -368,7 +185,7 @@ impl Workspace {
                 match r {
                     Ok(_) => {
                         let there = if engine { "here (it goes on when Tern is closed)" } else { "on the server" };
-                        w.flash(&format!("Started \"{title}\" {there}: it is planned, worked on, checked and reviewed; it shows under Working"), cx);
+                        w.flash(&format!("Started \"{title}\" {there}: it is planned, worked on, checked and reviewed"), cx);
                         // its session shows in the project at once
                         if engine { w.remote.synced.remove(&root); w.remote_sessions_sync(&root, cx); }
                     }
@@ -378,7 +195,7 @@ impl Workspace {
             });
         }).detach();
     }
-    fn agents_new(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn agents_new(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.agents.words.is_none() { self.agents.words = Some(cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Every night at 2:00 run the tests 5 times; when one fails only sometimes, a session finds why and fixes it"))); }
         let words = self.agents.words.clone().unwrap();
         let mine = self.ideas_all();
@@ -412,101 +229,6 @@ impl Workspace {
     }
 
 
-    /// Finished work of one project (its Inbox items): one row each, the open one with its proof and actions.
-    fn inbox_rows(&mut self, t: &Theme, p: crate::core::store::Project, items: Vec<crate::core::team::InboxItem>, sel: Option<String>, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let open_id = sel.clone();
-        let other = self.project().is_none_or(|x| x.id != p.id);
-        let wher = self.where_of(&p);
-        let mut col = div().flex().flex_col().gap(px(2.));
-        for i in items {
-            let open = open_id.as_deref() == Some(i.id.as_str());
-            let id = i.id.clone();
-            let bad = i.checks.iter().filter(|c| !c.1).count();
-            let line = div().id(SharedString::from(format!("ag-ih-{}", i.id))).relative().child(probe(format!("ag-ih-{}", i.id))).cursor_pointer().px(px(10.)).py(px(8.)).rounded(px(8.)).flex().items_center().gap(px(8.)).when(open, |d| d.bg(t.sel)).when(!open, |d| d.hover(|s| s.bg(t.hover)))
-                .child(match (i.kind.as_str(), i.failed) { ("ask", _) => pulse(t.amber).into_any_element(), (_, true) => icon("x", 12., t.red).into_any_element(), _ => icon("check", 12., t.green).into_any_element() })
-                .child(div().flex_1().min_w_0().font_weight(if i.state == "new" { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).overflow_hidden().whitespace_nowrap().text_ellipsis().child(i.title.clone()))
-                // (0.10.0) what made it: its automation's name (a newcomer could not link a review to its automation)
-                .child(div().flex_none().max_w(px(160.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.5)).text_color(t.fa).child(i.automation.as_ref().and_then(|a| self.agents.machines.values().flat_map(|m| m.automations.iter()).find(|x| &x.id == a)).map(|a| a.name.clone()).unwrap_or_else(|| wher.clone())))
-                .when(!i.files.is_empty(), |d| d.child(div().flex_none().text_size(px(11.5)).text_color(t.fa).child(format!("{} file{}", i.files.len(), if i.files.len() == 1 { "" } else { "s" }))))
-                .when(!i.checks.is_empty(), |d| d.child(div().flex_none().text_size(px(11.5)).px(px(6.)).rounded(px(6.)).bg(if bad == 0 { t.green.opacity(0.15) } else { t.red.opacity(0.15) }).text_color(if bad == 0 { t.green } else { t.red }).child(if bad == 0 { "checks pass".to_string() } else { format!("{bad} check{} fail", if bad == 1 { "" } else { "s" }) })))
-                .when(!i.pr_ci.is_empty() && !matches!(i.pr_ci.as_str(), "merged" | "closed"), |d| { let (c, l) = ci_look(&i.pr_ci, t); d.child(div().flex_none().text_size(px(11.5)).px(px(6.)).rounded(px(6.)).bg(c.opacity(0.15)).text_color(c).child(l)) })
-                .when(i.state != "new" && i.state != "seen", |d| d.child(div().flex_none().text_size(px(11.5)).text_color(t.fa).child(i.state.clone())))
-                .child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(ago(i.created)))
-                // (0.10.0) it opens (Approve, Send back…): said by the arrow, as every other opening row
-                .child(div().flex_none().child(icon(if open { "chevd" } else { "chev" }, 12., t.fa)))
-                .on_click(cx.listener(move |w, _, _, cx| {
-                    // its project becomes the one shown (its actions work there, its chat beside it)
-                    let pid = w.saved.projects.iter().find(|p| p.inbox.iter().any(|x| x.id == id)).map(|p| p.id.clone()).unwrap_or_default();
-                    if w.project().is_none_or(|p| p.id != pid) { w.switch_project(&pid); }
-                    if let Some(x) = w.saved.projects.iter_mut().find(|p| p.id == pid).and_then(|p| p.inbox.iter_mut().find(|x| x.id == id)) { if x.state == "new" { x.state = "seen".into(); } }
-                    let again = w.agents.page == Page::Inbox(Some(id.clone())); w.agents.page = Page::Inbox(if again { None } else { Some(id.clone()) }); w.agents.more = None; cx.notify(); }));
-            col = col.child(line);
-            if !open || other { continue }
-            let (iid_a, iid_b, iid_c, iid_d, iid_e, iid_f) = (i.id.clone(), i.id.clone(), i.id.clone(), i.id.clone(), i.id.clone(), i.id.clone());
-            let sess_wt = i.sid.as_ref().and_then(|s| self.sess(s)).and_then(|s| s.wt.clone());
-            let has_wt = sess_wt.as_ref().is_some_and(|w| !w.merged);
-            let more = self.agents.more.as_deref() == Some(i.id.as_str());
-            let asked_open = self.agents.asked.contains(&i.id);
-            let mut d = div().ml(px(20.)).mb(px(10.)).p(px(12.)).rounded(px(10.)).bg(t.island2).border_1().border_color(t.bd).flex().flex_col().gap(px(10.));
-            if i.kind == "ask" {
-                // (0.13.0) a question of an older automation of the window (they are gone): only put away
-                let iid = i.id.clone();
-                d = d.child(crate::ui::chat::rows::markdown(gpui_kit::ElementId::Name(SharedString::from(format!("ag-md-{}", i.id))), &i.summary.chars().take(4000).collect::<String>(), t, 13., cx))
-                    .child(div().flex().gap(px(8.)).child(ghost(t).id("ag-ask-stop").relative().child(probe("ag-ask-stop")).child("Dismiss").on_click(cx.listener(move |w, _, _, cx| w.inbox_state(&iid, "dismissed", cx)))));
-                col = col.child(d); continue
-            }
-            let mut body = div().flex().flex_col().gap(px(10.));
-            if !i.asked.is_empty() {
-                body = body.child(div().id(SharedString::from(format!("ag-ia-{}", i.id))).cursor_pointer().text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(if asked_open { "▾ What was asked" } else { "▸ What was asked" }).on_click(cx.listener(move |w, _, _, cx| { if !w.agents.asked.remove(&iid_f) { w.agents.asked.insert(iid_f.clone()); } cx.notify(); })))
-                    .when(asked_open, |x| x.child(div().pl(px(10.)).border_l_2().border_color(t.bd2).text_size(px(12.5)).text_color(t.mu).child(i.asked.chars().take(3000).collect::<String>())));
-            }
-            body = body.child(crate::ui::chat::rows::markdown(gpui_kit::ElementId::Name(SharedString::from(format!("ag-md-{}", i.id))), &i.summary.chars().take(6000).collect::<String>(), t, 13., cx));
-            if !i.files.is_empty() {
-                body = body.child(div().flex().flex_wrap().items_center().gap(px(6.)).text_size(px(12.)).child(div().text_color(t.fa).child("Changed:"))
-                    .children(i.files.iter().take(20).enumerate().map(|(k, f)| { let f2 = f.clone(); let rel = f.strip_prefix(&format!("{}/", p.root)).unwrap_or(f).to_string();
-                        div().id(SharedString::from(format!("ag-if-{}-{k}", i.id))).cursor_pointer().px(px(6.)).rounded(px(5.)).bg(t.chip).font_family(crate::theme::MONO).text_color(t.mu).hover(|s| s.text_color(t.tx)).child(rel)
-                            .on_click(cx.listener(move |w, _, window, cx| w.open_file(&f2, window, cx))) })));
-            }
-            // proof Tern got itself, apart from what the agent says
-            let running = self.agents.checks_running.contains(&i.id);
-            let checks_el = (if running { let ic = i.id.clone(); div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.mu).child(spin(11., t.mu)).child("Tern is running the checks…").child(div().id("ag-stopchecks").cursor_pointer().text_color(t.fa).hover(|s| s.text_color(t.tx)).child("Stop").on_click(move |_, _, _| crate::ui::team::stop_checks(&ic))).into_any_element() }
-                else if i.checks.is_empty() { div().text_size(px(12.)).text_color(t.fa).child(if p.checks.is_empty() { "Not verified by Tern: this project has no checks (Ask Claude to add checks, above). Only the agent's own word above." } else if i.sid.is_none() { "Nothing for Tern to check: no session changed code for this item." } else { if i.files.is_empty() { "Not checked by Tern: this work changed no files." } else { "Tern's checks did not run for this item (the work failed, or it ran on another machine). More… → Run the checks again." } }).into_any_element() }
-                else { div().flex().flex_col().gap(px(4.)).child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("VERIFIED BY TERN"))
-                    .children(i.checks.iter().map(|(cmd, ok, out)| div().flex().flex_col().gap(px(2.)).child(div().flex().items_center().gap(px(6.)).text_size(px(12.5)).child(if *ok { icon("check", 11., t.green) } else { icon("x", 11., t.red) }).child(div().font_family(crate::theme::MONO).child(cmd.clone()))).when(!*ok, |d| d.child(div().text_size(px(11.5)).font_family(crate::theme::MONO).text_color(t.mu).child(out.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")))))).into_any_element() });
-            let sid_back = i.sid.clone(); let sid_open = i.sid.clone(); let sid_merge = i.sid.clone();
-            d = d.child(div().flex().flex_wrap().gap(px(8.))
-                    .child(primary(t).id("ag-show").relative().child(probe("ag-show")).child("Show changes").on_click(cx.listener(move |w, _, _, cx| w.inbox_show_changes(&iid_a, cx))))
-                    .when(has_wt, |x| x.child(ghost(t).id("ag-merge").relative().child(probe("ag-merge")).child("Approve and merge").on_click(cx.listener(move |w, _, _, cx| { if let Some(s) = sid_merge.clone() { let i = iid_b.clone(); w.wt_merge_then(&s, cx, move |w, r, cx| { if r.is_ok() { w.inbox_state(&i, "approved", cx); } }); } }))))
-                    .when(i.pr_ci == "failing" && i.sid.is_some(), |x| { let ip = iid_c.clone(); x.child(ghost(t).id("ag-fixci").relative().child(probe("ag-fixci")).child("Fix CI").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Send the failing CI log back to the session that did it, as a new task").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| w.inbox_fix_ci(&ip, None, cx)))) })
-                    .when(has_wt && i.pr.is_some() && i.state != "pull request" && !matches!(i.pr_ci.as_str(), "merged" | "closed") && !crate::core::remote::is_remote(&p.root), |x| { let ip = iid_c.clone(); x.child(ghost(t).id("ag-push").relative().child(probe("ag-push")).child("Push to pull request").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Commit and push this work to its pull request (CI runs again)").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| w.inbox_pr(&ip, cx)))) })
-                    .when(has_wt && i.pr.is_none() && !crate::core::remote::is_remote(&p.root), |x| { let ip = iid_c.clone(); x.child(ghost(t).id("ag-pr").relative().child(probe("ag-pr")).child("Open pull request").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Push its branch and open a pull request with its report (needs a remote and the gh command)").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| w.inbox_pr(&ip, cx)))) })
-                    .when(!has_wt && !i.files.is_empty() && (!crate::core::remote::is_remote(&p.root) || self.server_team(&p.id).is_some()), |x| { let ic = iid_c.clone(); x.child(ghost(t).id("ag-commit").relative().child(probe("ag-commit")).child("Approve and commit").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Commit the files it changed, with its title as the message").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| w.inbox_commit(&ic, cx)))) })
-                    .when(!has_wt, |x| x.child(ghost(t).id("ag-ok").relative().child(probe("ag-ok")).child("Approve").on_click(cx.listener(move |w, _, _, cx| w.inbox_state(&iid_c, "approved", cx)))))
-                    .when(sid_back.is_some(), |x| x.child(ghost(t).id("ag-back").relative().child(probe("ag-back")).child("Send back…").on_click(cx.listener(move |w, _, window, cx| { let inp = cx.new(|cx| InputState::new(window, cx).placeholder("What should it change? Enter sends it as a new task")); inp.update(cx, |x, cx| x.focus(window, cx)); w.agents.comment = Some((iid_d.clone(), inp)); cx.notify(); }))))
-                    .child(div().id("ag-more").relative().child(probe("ag-more")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(12.5)).text_color(t.mu).hover(|s| s.bg(t.hover)).child(if more { "Less" } else { "More…" }).on_click(cx.listener(move |w, _, _, cx| { w.agents.more = if w.agents.more.as_deref() == Some(iid_e.as_str()) { None } else { Some(iid_e.clone()) }; cx.notify(); }))))
-                .when(more, |x| { let (r1, r2) = (i.id.clone(), i.id.clone()); x.child(div().flex().flex_wrap().gap(px(8.))
-                    .child(ghost(t).id("ag-review").relative().child(probe("ag-review")).flex().items_center().gap(px(6.)).child(icon("spark", 11., t.clay)).child("Review with a fresh Claude").on_click(cx.listener(move |w, _, _, cx| w.inbox_fresh_review(&r1, cx))))
-                    .when_some(sid_open, |d, s| d.child(ghost(t).id("ag-open-s").child("Open its session").on_click(cx.listener(move |w, _, _, cx| w.agents_pick_session(&s, cx)))))
-                    .when(i.sid.is_some(), |d| { let r3 = i.id.clone(); d.child(ghost(t).id("ag-rerun").child("Run the checks again").on_click(cx.listener(move |w, _, _, cx| { let pid = w.project().map(|p| p.id.clone()).unwrap_or_default(); w.inbox_run_checks(&pid, &r3, cx); w.flash("Running the checks", cx); }))) })
-                    .child(div().id("ag-dismiss").cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().text_size(px(12.5)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("Dismiss").on_click(cx.listener(move |w, _, _, cx| w.inbox_state(&r2, "dismissed", cx))))) })
-                .when_some(self.agents.comment.clone().filter(|(x, _)| *x == i.id), |d, (iid, inp)| { let inp2 = inp.clone(); let (i3, inp3) = (iid.clone(), inp.clone()); d.child(div().on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "enter" { let v = inp.read(cx).value().to_string(); if v.trim().is_empty() { return } w.agents.comment = None; w.agents.want_focus = true; w.inbox_send_back(&iid, &v, cx); } else if e.keystroke.key == "escape" { w.agents.comment = None; w.agents.want_focus = true; cx.notify(); } })).child(Input::new(&inp2)))
-                    // Send and Cancel (Enter and Esc as well): by a tap too
-                    .child({ div().flex().justify_end().gap(px(6.)).mt(px(4.))
-                        .child(div().id("ib-sb-no").relative().child(probe("ib-sb-no")).cursor_pointer().px(px(10.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.5)).child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.agents.comment = None; w.agents.want_focus = true; cx.notify(); })))
-                        .child(div().id("ib-sb-go").relative().child(probe("ib-sb-go")).cursor_pointer().px(px(10.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).child("Send back").on_click(cx.listener(move |w, _, _, cx| { let v = inp3.read(cx).value().to_string(); if v.trim().is_empty() { return } w.agents.comment = None; w.agents.want_focus = true; w.inbox_send_back(&i3, &v, cx); }))) }) });
-            // where a pull request was opened for it
-            if let Some(url) = i.pr.clone() { let u2 = url.clone();
-                let ci = if i.pr_ci.is_empty() { None } else { Some(ci_look(&i.pr_ci, t)) };
-                d = d.child(div().flex().flex_wrap().items_center().gap(px(8.)).text_size(px(12.5))
-                    .child(div().id("ag-pr-url").cursor_pointer().text_color(t.blue).hover(|s| s.underline()).child(format!("Pull request: {url}")).on_click(move |_, _, cx| cx.open_url(&u2)))
-                    .when_some(ci, |d, (c, l)| d.child(div().text_color(c).child(if i.pr_note.is_empty() { l.to_string() } else { format!("{l}: {}", i.pr_note) })))
-                    .when(!matches!(i.pr_ci.as_str(), "merged" | "closed"), |d| d.child(div().id("ag-ci-now").relative().child(probe("ag-ci-now")).cursor_pointer().text_color(t.fa).hover(|s| s.text_color(t.tx)).child(if self.agents.busy.contains("pr-watch") { "Checking…" } else { "Check now" }).on_click(cx.listener(|w, _, _, cx| { w.pr_watch(true, cx); cx.notify(); })))));
-            }
-            d = d.child(checks_el).child(body);
-            col = col.child(d);
-        }
-        col
-    }
     pub fn inbox_state(&mut self, iid: &str, state: &str, cx: &mut Context<Self>) {
         // an item of a team on another machine: changed there (the mirror changes at once)
         if let Some(root) = self.saved.projects.iter().find(|p| p.inbox.iter().any(|x| x.id == iid)).map(|p| p.id.clone()).and_then(|pid| self.server_team(&pid)) {
@@ -515,39 +237,6 @@ impl Workspace {
         }
         for p in self.saved.projects.iter_mut() { if let Some(x) = p.inbox.iter_mut().find(|x| x.id == iid) { x.state = state.into(); } }
         self.persist(); cx.notify();
-    }
-    /// The Inbox from the keyboard, as in Mail or Linear: j / k (or ↓ / ↑) the next / previous item (it opens), ↩ open or
-    /// close, Esc close, a approve (a worktree: merge), e dismiss, r send back, c show changes. True: the key was used.
-    pub fn inbox_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(p) = self.project().cloned() else { return false };
-        let show_done = self.agents.show_done;
-        let ids: Vec<String> = p.inbox.iter().filter(|i| i.state != "dismissed" && (show_done || i.state == "new" || i.state == "seen")).take(80).map(|i| i.id.clone()).collect();
-        let cur = match &self.agents.page { Page::Inbox(Some(id)) => ids.iter().position(|x| x == id), _ => None };
-        let open = |w: &mut Self, id: Option<String>, cx: &mut Context<Self>| { if let Some(id) = &id { if let Some(x) = w.saved.projects.iter_mut().find(|q| q.id == p.id).and_then(|q| q.inbox.iter_mut().find(|x| &x.id == id)) { if x.state == "new" { x.state = "seen".into(); } } } w.agents.page = Page::Inbox(id); w.agents.more = None; cx.notify(); };
-        match key {
-            "j" | "down" => { let n = cur.map(|c| (c + 1).min(ids.len().saturating_sub(1))).unwrap_or(0); open(self, ids.get(n).cloned(), cx); }
-            "k" | "up" => { let n = cur.map(|c| c.saturating_sub(1)).unwrap_or(0); open(self, ids.get(n).cloned(), cx); }
-            "enter" => { if cur.is_some() { open(self, None, cx); } else { open(self, ids.first().cloned(), cx); } }
-            "escape" => { if cur.is_none() { return false } open(self, None, cx); }
-            "a" | "e" | "r" | "c" => {
-                let Some(c) = cur else { return false }; let id = ids[c].clone();
-                let item = p.inbox.iter().find(|i| i.id == id).cloned().unwrap_or_default();
-                match key {
-                    "a" if item.kind == "ask" => { self.inbox_state(&id, "dismissed", cx); }
-                    "a" => { let wt = item.sid.as_ref().and_then(|s| self.sess(s)).and_then(|s| s.wt.clone()).is_some_and(|w| !w.merged);
-                        if wt { let i = id.clone(); self.wt_merge_then(item.sid.as_deref().unwrap_or(""), cx, move |w, r, cx| { if r.is_ok() { w.inbox_state(&i, "approved", cx); } }); } else { self.inbox_state(&id, "approved", cx); } }
-                    "e" => { self.inbox_state(&id, "dismissed", cx); }
-                    "r" => { if item.sid.is_none() { return false } let inp = cx.new(|cx| InputState::new(window, cx).placeholder("What should it change? Enter sends it as a new task")); inp.update(cx, |x, cx| x.focus(window, cx)); self.agents.comment = Some((id.clone(), inp)); cx.notify(); return true }
-                    _ => { self.inbox_show_changes(&id, cx); return true }
-                }
-                // decided: the next one opens (as in Mail)
-                let left: Vec<String> = self.project().map(|p| p.inbox.iter().filter(|i| i.state != "dismissed" && (show_done || i.state == "new" || i.state == "seen")).take(80).map(|i| i.id.clone()).collect()).unwrap_or_default();
-                let next = if left.contains(&id) { ids.get(c + 1).cloned() } else { left.get(c.min(left.len().saturating_sub(1))).cloned() };
-                open(self, next, cx);
-            }
-            _ => return false,
-        }
-        true
     }
     /// Open a pull request for a worktree session's work: commit what is left, push its branch, `gh pr create` with the
     /// report as the body; the item keeps the link and reads "pull request".
@@ -558,7 +247,7 @@ impl Workspace {
         let Some(wt) = item.sid.as_ref().and_then(|s| self.sess(s)).and_then(|s| s.wt.clone()) else { self.flash("Only work done in a worktree becomes a pull request", cx); reply(Err("Only work done in a worktree becomes a pull request".into())); return };
         if !self.agents.busy.insert(format!("pr-{iid}")) { reply(Err("A pull request is being opened for it already".into())); return }
         let title = item.title.split_once(" · ").map(|x| x.1.to_string()).unwrap_or(item.title.clone());
-        let body = format!("{}\n\n---\nWhat was asked:\n{}\n\nOpened from Tern's Inbox.", item.summary.chars().take(6000).collect::<String>(), item.asked.chars().take(3000).collect::<String>());
+        let body = format!("{}\n\n---\nWhat was asked:\n{}\n\nOpened from Tern.", item.summary.chars().take(6000).collect::<String>(), item.asked.chars().take(3000).collect::<String>());
         let iid = iid.to_string();
         self.flash("Opening a pull request…", cx);
         cx.spawn(async move |w, cx| {
@@ -638,7 +327,7 @@ impl Workspace {
         let from = item.task.as_ref().and_then(|t| self.saved.projects.iter().find(|p| p.id == pid).and_then(|p| p.team.iter().find(|x| &x.id == t))).map(|x| x.from.clone()).filter(|f| !f.is_empty() && f != &sid);
         let title = format!("Changes: {}", item.title.split(" · ").last().unwrap_or(&item.title).chars().take(60).collect::<String>());
         match self.team_send(&pid, from.as_deref(), &sid, &title, &format!("Feedback on your work for \"{}\":\n{comment}\n\nChange it, check it again, and report what you changed.", item.title), None, cx) {
-            Ok(t) => { if let Some(x) = self.saved.projects.iter_mut().find(|p| p.id == pid).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.parent = item.task.clone(); } self.inbox_state(iid, "sent back", cx); self.flash("Sent back as a new task: its report comes to the Inbox", cx); Ok(t.id) }
+            Ok(t) => { if let Some(x) = self.saved.projects.iter_mut().find(|p| p.id == pid).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.parent = item.task.clone(); } self.inbox_state(iid, "sent back", cx); self.flash("Sent back as a new task", cx); Ok(t.id) }
             Err(e) => { self.flash(&e, cx); Err(e) }
         }
     }
@@ -744,7 +433,7 @@ impl Workspace {
         let brief = format!("Review this finished work with fresh eyes. Read only; change nothing.\n\nWhat was asked:\n{}\n\nWhat the worker reported:\n{}\n\nFiles it changed: {}\n{}\nCheck it against what was asked: bugs, missing cases, broken behaviour, tests that do not test anything. Skip style. End with: a verdict (ready / needs changes), and a short list of the problems with file and line.",
             if item.asked.is_empty() { "(see the report)".into() } else { item.asked.chars().take(4000).collect::<String>() }, item.summary.chars().take(6000).collect::<String>(), if item.files.is_empty() { "(see git diff)".into() } else { item.files.join(", ") }, wt.map(|w| format!("Its work is in the worktree {} (branch {}); compare it with {}.\n", w.path, w.branch, w.base)).unwrap_or_default());
         let _ = self.team_send(&pid, None, &sid, &format!("Review: {}", item.title.chars().take(50).collect::<String>()), &brief, None, cx);
-        self.flash("A fresh Claude is reviewing it: its verdict comes to the Inbox", cx);
+        self.flash("A fresh Claude is reviewing it", cx);
     }
 }
 
@@ -783,10 +472,6 @@ impl Workspace {
     }
 }
 
-/// A pull request's CI as a colour and a short label.
-fn ci_look(ci: &str, t: &Theme) -> (gpui_kit::Hsla, &'static str) {
-    match ci { "passing" => (t.green, "CI passes"), "failing" => (t.red, "CI fails"), "running" => (t.amber, "CI running"), "merged" => (t.green, "merged"), "closed" => (t.fa, "closed"), _ => (t.fa, "no CI") }
-}
 /// The failing checks of a pull request, with the end of each GitHub Actions job's log (at most 3 jobs, 8000 characters).
 fn ci_logs(url: &str, _root: &str) -> String {
     if std::env::var("TERN_NO_ENGINE").is_ok() { return "(no logs in tests)".into() }

@@ -3,6 +3,7 @@
 //! not on the list) under Needs you. Everything lives on the machine: this only shows it and asks it.
 use crate::core::remote::serverauto2::{Auto2, Connector, Out};
 use crate::theme::Theme;
+use crate::ui::agentsnow::need_bg;
 use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
 use gpui_component::input::{Input, InputState};
@@ -78,47 +79,6 @@ impl Workspace {
             let _ = w.update(cx, |w, cx| { match r { Ok(v) => { if !done.is_empty() { w.flash(done, cx); } else if let Some(s) = v.as_str() { w.flash(s, cx); } } Err(e) => w.flash(&e, cx) } w.agents2_tick(cx); w.agents_runs_tick(cx); });
         }).detach();
     }
-    /// (0.13.0) The one AUTOMATIONS list: every machine's automations (this device's engine, servers), grouped under
-    /// the machine's name only when there is more than one place; New automation; each machine's connectors and
-    /// variables. Pause all on its header pauses them all (one switch, one meaning).
-    pub fn agents2_list(&mut self, t: &Theme, new_on: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut out: Vec<AnyElement> = vec![];
-        let page = self.agents.page.clone();
-        let row = |id: String, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().min_h(px(30.)).px(px(8.)).py(px(3.)).flex().items_center().gap(px(8.)).rounded(px(7.)).text_size(px(13.)).when(on, |d| d.bg(t.sel)).when(!on, |d| d.hover(|s| s.bg(t.hover)));
-        let mut machines: Vec<(String, Machine2)> = self.agents.machines.clone().into_iter().collect();
-        // this device's engine first, then the others by name
-        machines.sort_by_key(|(i, _)| (!crate::core::remote::localengine::is_engine(i), self.machine_name(&crate::core::remote::join(i, "/"))));
-        let owned = machines.iter().any(|(_, m)| !m.member);
-        let paused = machines.iter().any(|(_, m)| !m.member && m.paused);
-        out.push(div().flex().items_center().pr(px(6.)).child(div().flex_1().min_w_0().px(px(8.)).pt(px(14.)).pb(px(2.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("AUTOMATIONS"))
-            .when(owned, |d| d.child(div().id("ag-pause").relative().child(probe("ag-pause")).mt(px(12.)).cursor_pointer().text_size(px(11.)).text_color(if paused { t.amber } else { t.fa }).hover(|s| s.text_color(t.tx)).child(if paused { "Resume all" } else { "Pause all" })
-                .on_click(cx.listener(move |w, _, _, cx| w.auto_pause_all(!paused, cx))))).into_any_element());
-        let grouped = machines.len() > 1;
-        let mut n = 0usize;
-        for (mid, m) in &machines {
-            if grouped { out.push(div().relative().child(probe(format!("ag2-group-{mid}"))).px(px(8.)).pt(px(8.)).pb(px(1.)).text_size(px(11.)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(self.machine_name(&crate::core::remote::join(mid, "/"))).into_any_element()); }
-            for a in &m.automations {
-                let (m2, id) = (mid.clone(), a.id.clone());
-                let on = page == crate::ui::agents::Page::Auto2(mid.clone(), a.id.clone());
-                let sub = if !a.last_error.is_empty() { format!("Error: {}", a.last_error.chars().take(50).collect::<String>()) } else if !a.on { "Off".into() } else if m.paused { "Paused".into() } else { when_words(a, &m.connectors) };
-                out.push(row(format!("ag2-a-{n}"), on).child(sdot(if a.on && !m.paused { t.green } else { t.bd2 })).child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(a.name.clone())).child(div().text_size(px(11.)).text_color(if a.last_error.is_empty() { t.fa } else { t.red }).overflow_hidden().whitespace_nowrap().text_ellipsis().child(sub)))
-                    .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = crate::ui::agents::Page::Auto2(m2.clone(), id.clone()); w.agents.confirm_delete = None; w.agents.trail = None; cx.notify(); })).into_any_element());
-                n += 1;
-            }
-        }
-        out.push(row("ag-new".into(), new_on).text_color(t.mu).child(icon("plus", 13., t.mu)).child("New automation").on_click(cx.listener(|w, _, _, cx| { w.agents.page = crate::ui::agents::Page::New; cx.notify(); })).into_any_element());
-        for (mid, m) in &machines {
-            let place = if grouped { format!(" · {}", self.machine_name(&crate::core::remote::join(mid, "/"))) } else { String::new() };
-            let (m4, m5) = (mid.clone(), mid.clone());
-            let need = m.connectors.iter().filter(|c| !c.needs_setup.is_empty()).count();
-            out.push(row(format!("ag2-conns-{mid}"), page == crate::ui::agents::Page::Conns(mid.clone())).text_color(t.mu).child(icon("globe", 13., t.mu)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("Connectors ({}){place}", m.connectors.len())))
-                .when(need > 0, |d| d.child(div().flex_none().px(px(6.)).rounded(px(8.)).bg(t.amber.opacity(0.2)).text_color(t.amber).text_size(px(11.)).child(format!("{need} to set up"))))
-                .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = crate::ui::agents::Page::Conns(m4.clone()); w.agents.tried = None; cx.notify(); })).into_any_element());
-            let nv = self.vars.lists.get(mid).map(|l| l.len()).unwrap_or(0);
-            out.push(row(format!("ag2-vars-{mid}"), page == crate::ui::agents::Page::Vars(mid.clone())).text_color(t.mu).child(icon("lock", 13., t.mu)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(if nv > 0 { format!("Variables ({nv}){place}") } else { format!("Variables{place}") })).on_click(cx.listener(move |w, _, _, cx| { w.agents.page = crate::ui::agents::Page::Vars(m5.clone()); w.vars_refresh(&m5, cx); cx.notify(); })).into_any_element());
-        }
-        out
-    }
     /// (0.10.0) On / Off on a machine without auto2_set_on: its automations read again, then the fresh copy saved.
     fn agents2_toggle_fresh(&mut self, machine: &str, id: &str, on: bool, done: &'static str, cx: &mut Context<Self>) {
         let (m, id) = (machine.to_string(), id.to_string());
@@ -134,25 +94,10 @@ impl Workspace {
             let _ = w.update(cx, |w, cx| { match r { Ok(_) => w.flash(done, cx), Err(e) => w.flash(&e, cx) } w.agents2_tick(cx); });
         }).detach();
     }
-    /// (0.10.0) What waits on the machines and This Mac's engine (from the lists read last): (need you, to review),
-    /// counted as Needs you and To review show them. The Agents button's number adds them.
-    pub fn agents2_counts(&self) -> (usize, usize) {
-        let here: Vec<&str> = self.saved.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.as_str())).collect();
-        let mut needs = 0; let mut review = 0;
-        for (mid, runs) in &self.remote.runs {
-            needs += runs.iter().filter(|r| r.status == "needs" && (r.note.starts_with("Reached $") || !here.contains(&r.sid.as_str()))).count();
-            review += runs.iter().filter(|r| r.status == "review" && (!here.contains(&r.sid.as_str()) || crate::core::remote::localengine::is_engine(mid))).count();
-        }
-        for m in self.agents.machines.values() {
-            if !m.member { needs += m.connectors.iter().filter(|c| c.waiting).count(); }
-            needs += m.outbox.iter().filter(|o| o.state == "held" || o.state == "waiting").count();
-        }
-        (needs, review)
-    }
     /// (0.10.0) While Agents is not shown (every half minute): the machines' automations, outboxes and runs read again,
     /// so the Agents button's number shows what waits there (Agents itself reads them every 4 s while shown).
     pub fn agents2_bg_tick(&mut self, cx: &mut Context<Self>) {
-        if self.center == crate::ui::shell::Center::Agents { return }
+        if self.agents_shown() { return }
         self.agents2_tick(cx);
         let ids: Vec<String> = self.remote.states.iter().filter(|(_, s)| s.online()).map(|(i, _)| i.clone()).filter(|i| crate::core::remote::link(i).ok().is_some_and(|l| l.has("agents2"))).collect();
         for id in ids {
@@ -377,34 +322,13 @@ impl Workspace {
         if let Some(p) = self.saved.projects.iter().find(|p| p.root.trim_end_matches('/') == path.trim_end_matches('/')).map(|p| p.id.clone()) { self.switch_project(&p); }
         if !sid.is_empty() { self.agents_pick_session(sid, cx); }
     }
-    /// To review: a machine's finished runs, with their proof, and Done / Discard (asked first) / Open.
-    pub fn agents2_review(&mut self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut v = vec![];
-        let here: Vec<String> = self.saved.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.clone())).collect();
-        let confirm = self.agents.confirm_delete.clone();
-        for (mid, runs) in self.remote.runs.clone() { for r in runs.iter().filter(|r| r.status == "review" && (!here.contains(&r.sid) || crate::core::remote::localengine::is_engine(&mid))) {
-            let (m1, m2, m3, i1, i2, root, sid) = (mid.clone(), mid.clone(), mid.clone(), r.id.clone(), r.id.clone(), r.root.clone(), r.sid.clone());
-            let asking = confirm.as_deref() == Some(&format!("run:{}", r.id));
-            let proof = [if r.verdict.is_empty() { String::new() } else { r.verdict.lines().next().unwrap_or("").chars().take(160).collect() }, if r.cost > 0.0 { format!("${:.2}", r.cost) } else { String::new() }].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
-            v.push(div().id(SharedString::from(format!("ag2-rev-{}", r.id))).relative().child(probe(format!("ag2-rev-{}", r.id))).p(px(12.)).rounded(px(12.)).bg(t.island2).flex().flex_col().gap(px(6.))
-                .child(div().flex().items_center().gap(px(8.)).min_w_0().child(icon("check", 13., t.green)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::SEMIBOLD).child(r.title.clone())).child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(self.machine_name(&crate::core::remote::join(&mid, "/")))))
-                .child(div().text_size(px(12.5)).text_color(t.mu).child(r.note.clone()))
-                .when(!proof.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(proof)))
-                .child(div().flex().flex_wrap().gap(px(8.))
-                    .child(primary(t).id(SharedString::from(format!("ag2-done-{}", r.id))).relative().child(probe(format!("ag2-done-{}", r.id))).child("Done").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m1, "agents_act", json!({ "id": i1, "op": "done" }), "Done", cx))))
-                    .child(ghost(t).id(SharedString::from(format!("ag2-open-{}", r.id))).relative().child(probe(format!("ag2-open-{}", r.id))).child("Open").on_click(cx.listener(move |w, _, window, cx| w.agents2_open_run(&m3, &root, &sid, window, cx))))
-                    .child(ghost(t).id(SharedString::from(format!("ag2-discard-{}", r.id))).relative().child(probe(format!("ag2-discard-{}", r.id))).text_color(if asking { t.red } else { t.mu }).child(if asking { "Discard its work? Tap again" } else { "Discard" })
-                        .on_click(cx.listener(move |w, _, _, cx| { let k = format!("run:{i2}"); if w.agents.confirm_delete.as_deref() == Some(&k) { w.agents.confirm_delete = None; w.agents2_call(&m2, "agents_act", json!({ "id": i2, "op": "discard" }), "Discarded", cx); } else { w.agents.confirm_delete = Some(k); cx.notify(); } })))).into_any_element());
-        } }
-        v
-    }
     /// Needs you: what waits for a person in the machines' outboxes (a message to send, a card to start).
     pub fn agents2_needs(&mut self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut v = vec![];
         // (0.8.4) a run that reached its budget: go on (twice as much), or stop
         for (mid, runs) in self.remote.runs.clone() { for r in runs.iter().filter(|r| r.status == "needs" && r.note.starts_with("Reached $")) {
             let (m1, m2, i1, i2) = (mid.clone(), mid.clone(), r.id.clone(), r.id.clone());
-            v.push(div().id(SharedString::from(format!("ag2-budget-{}", r.id))).relative().child(probe(format!("ag2-budget-{}", r.id))).p(px(12.)).rounded(px(12.)).bg(t.island2).border_1().border_color(t.amber.opacity(0.6)).flex().flex_col().gap(px(6.))
+            v.push(div().id(SharedString::from(format!("ag2-budget-{}", r.id))).relative().child(probe(format!("ag2-budget-{}", r.id))).p(px(12.)).rounded(px(12.)).bg(need_bg(t)).border_1().border_color(t.amber.opacity(0.35)).flex().flex_col().gap(px(6.))
                 .child(div().flex().items_center().gap(px(8.)).child(pulse(t.amber)).child(div().font_weight(FontWeight::SEMIBOLD).child(r.title.clone())))
                 .child(div().text_size(px(13.)).child(r.note.clone()))
                 .child(div().flex().gap(px(8.)).child(primary(t).id(SharedString::from(format!("ag2-goon-{}", r.id))).relative().child(probe(format!("ag2-goon-{}", r.id))).child("Go on").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m1, "agents_act", json!({ "id": i1, "op": "go_on" }), "", cx))))
@@ -420,7 +344,7 @@ impl Workspace {
                 "mcp" => format!("the MCP server {} {}{}{}", c.mcp["command"].as_str().or(c.mcp["url"].as_str()).unwrap_or(""), c.mcp["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default(), c.mcp["env"].as_object().map(|o| format!(" · env {}", o.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(""))).collect::<Vec<_>>().join(" "))).unwrap_or_default(), c.mcp["headers"].as_object().map(|o| format!(" · headers {}", o.iter().map(|(k, v)| format!("{k}: {}", v.as_str().unwrap_or(""))).collect::<Vec<_>>().join("; "))).unwrap_or_default()),
                 _ => entry_words(c),
             };
-            v.push(div().id(SharedString::from(format!("ag2-approve-{}", c.id))).relative().child(probe(format!("ag2-approve-{}", c.id))).p(px(12.)).rounded(px(12.)).bg(t.island2).border_1().border_color(t.amber.opacity(0.6)).flex().flex_col().gap(px(6.))
+            v.push(div().id(SharedString::from(format!("ag2-approve-{}", c.id))).relative().child(probe(format!("ag2-approve-{}", c.id))).p(px(12.)).rounded(px(12.)).bg(need_bg(t)).border_1().border_color(t.amber.opacity(0.35)).flex().flex_col().gap(px(6.))
                 .child(div().flex().items_center().gap(px(8.)).child(icon("lock", 14., t.amber)).child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Approve the connector {}?", c.name))))
                 .child(div().text_size(px(13.)).child(format!("It would give {} to {to}. Approve only if that is where they belong; until then it does not run.", c.grants().join(", "))))
                 .child(div().flex().gap(px(8.)).child(primary(t).id(SharedString::from(format!("ag2-approve-go-{}", c.id))).relative().child(probe(format!("ag2-approve-go-{}", c.id))).child("Approve").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m1, "conn_approve", json!({ "id": i1, "sig": sig }), "Approved", cx))))).into_any_element());
@@ -429,7 +353,7 @@ impl Workspace {
         let here: Vec<String> = self.saved.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.clone())).collect();
         for (mid, runs) in self.remote.runs.clone() { for r in runs.iter().filter(|r| r.status == "needs" && !r.note.starts_with("Reached $") && !here.contains(&r.sid)) {
             let (m2, i2, root, sid) = (mid.clone(), r.id.clone(), r.root.clone(), r.sid.clone());
-            v.push(div().id(SharedString::from(format!("ag2-need-{}", r.id))).relative().child(probe(format!("ag2-need-{}", r.id))).p(px(12.)).rounded(px(12.)).bg(t.island2).border_1().border_color(t.amber.opacity(0.6)).flex().flex_col().gap(px(6.))
+            v.push(div().id(SharedString::from(format!("ag2-need-{}", r.id))).relative().child(probe(format!("ag2-need-{}", r.id))).p(px(12.)).rounded(px(12.)).bg(need_bg(t)).border_1().border_color(t.amber.opacity(0.35)).flex().flex_col().gap(px(6.))
                 .child(div().flex().items_center().gap(px(8.)).min_w_0().child(pulse(t.amber)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::SEMIBOLD).child(r.title.clone())))
                 .child(div().text_size(px(13.)).child(if r.note.is_empty() { "Waiting for your answer".to_string() } else { r.note.clone() }))
                 .child(div().flex().gap(px(8.)).child(primary(t).id(SharedString::from(format!("ag2-needopen-{}", r.id))).relative().child(probe(format!("ag2-needopen-{}", r.id))).child("Open").on_click(cx.listener(move |w, _, window, cx| w.agents2_open_run(&m2, &root, &sid, window, cx))))
@@ -439,7 +363,7 @@ impl Workspace {
             let name = m.automations.iter().find(|a| a.id == o.automation).map(|a| a.name.clone()).unwrap_or_default();
             let what = if o.state == "waiting" { format!("{} · {}", o.note, o.input["title"].as_str().unwrap_or("")) } else { format!("{} → {}", match o.verb.as_str() { "reply" => "Reply on the card", "set" => "Set the card's fields", "send" => "Send a message", "publish" => "Open a pull request", v => v }, o.input["text"].as_str().or(o.input["to"].as_str()).unwrap_or("").chars().take(300).collect::<String>()) };
             let (m1, m2, i1, i2) = (mid.clone(), mid.clone(), o.id.clone(), o.id.clone());
-            v.push(div().id(SharedString::from(format!("ag2-out-{}", o.id))).relative().child(probe(format!("ag2-out-{}", o.id))).p(px(12.)).rounded(px(12.)).bg(t.island2).border_1().border_color(t.amber.opacity(0.6)).flex().flex_col().gap(px(6.))
+            v.push(div().id(SharedString::from(format!("ag2-out-{}", o.id))).relative().child(probe(format!("ag2-out-{}", o.id))).p(px(12.)).rounded(px(12.)).bg(need_bg(t)).border_1().border_color(t.amber.opacity(0.35)).flex().flex_col().gap(px(6.))
                 .child(div().flex().items_center().gap(px(8.)).child(pulse(t.amber)).child(div().font_weight(FontWeight::SEMIBOLD).child(name)))
                 .child(div().text_size(px(13.)).child(what))
                 .child(div().flex().gap(px(8.)).child(primary(t).id(SharedString::from(format!("ag2-send-{}", o.id))).relative().child(probe(format!("ag2-send-{}", o.id))).child(if o.state == "waiting" { "Start" } else { "Send" }).on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m1, "outbox_act", json!({ "id": i1, "op": "send" }), "", cx))))

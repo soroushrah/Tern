@@ -178,9 +178,9 @@ impl Workspace {
                     "database" | "databases" => self.open_db(cx),
                     "docker" => { self.center = Center::Docker; self.dk_refresh(true); }
                     "web" => { self.center = Center::Web; }
-                    "agents" | "team" => { self.center = Center::Agents; }
+                    "agents" | "team" => { self.center = Center::Agents; self.agents.page = crate::ui::agents::Page::Overview; }
                     "inbox" => { self.center = Center::Agents; self.agents.page = crate::ui::agents::Page::Inbox(None); }
-                    "automations" => { self.center = Center::Agents; }
+                    "automations" => { self.center = Center::Agents; self.agents.page = crate::ui::agents::Page::Autos; }
                     s if s.starts_with("agents:") => {
                         self.center = Center::Agents;
                         let raw = a["view"].as_str().unwrap_or("");

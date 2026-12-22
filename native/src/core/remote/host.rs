@@ -778,7 +778,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, .. } if f == "agents_list" => {
             // (0.8.x) a member sees their own runs; the owner sees all
             let owner = is_owner(inner, guest);
-            json!({ "runs": super::serverruns::all(inner).into_iter().filter(|r| owner || r.by == guest).take(200).collect::<Vec<_>>(), "limits": super::serverruns::limits(inner) })
+            json!({ "runs": super::serverruns::listed(inner, super::serverruns::all(inner).into_iter().filter(|r| owner || r.by == guest).take(200).collect()), "limits": super::serverruns::limits(inner) })
         }
         Op::Call { f, args } if f == "agents_task" => {
             if super::serverauto2::paused(inner) { return Err("Everything is paused on this machine".into()) }
@@ -917,6 +917,12 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let dev = guest.to_string();
             json!(blocking(move || super::serverteam::inbox_act_by(&i2, a2["root"].as_str().unwrap_or(""), a2["id"].as_str().unwrap_or(""), a2["op"].as_str().unwrap_or(""), a2["comment"].as_str().unwrap_or(""), Some(&dev))).await?)
         }
+        // (0.16.0) Clear in a project's Completed
+        Op::Call { f, args } if f == "now_clear" => {
+            let (i2, a2, dev) = (inner.clone(), args.clone(), guest.to_string());
+            let ids = |v: &serde_json::Value| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default();
+            json!(blocking(move || Ok::<_, String>(json!({ "kept": super::serverteam::clear(&i2, a2["root"].as_str().unwrap_or(""), &ids(&a2["items"]), &ids(&a2["runs"]), &dev) }))).await?)
+        }
         Op::Call { f, args } if f == "team_cancel" => {
             let (i2, a2) = (inner.clone(), args.clone());
             json!(blocking(move || Ok::<_, String>(super::serverteam::cancel(&i2, a2["root"].as_str().unwrap_or(""), a2["sid"].as_str().unwrap_or(""), a2["task"].as_str(), a2["why"].as_str().unwrap_or("Cancelled")))).await?)
@@ -956,6 +962,12 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             may_drive_sess(inner, guest, &sid)?;
             // closed: its tasks are cancelled (whoever asked hears it), before it leaves the list
             if let Some(root) = super::serverteam::root_of(inner, &sid) { let (i, r, s2) = (inner.clone(), root, sid.clone()); blocking(move || Ok(super::serverteam::cancel(&i, &r, &s2, None, "Its session was closed"))).await?; }
+            // (0.16.0) closed with work not merged: its rows keep the way back to the worktree
+            // ("wt": false: the device discarded it)
+            if args["wt"] != false { if let Some((e, w)) = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).and_then(|e| e.wt.clone().map(|w| (e, w))) {
+                let (i, s2) = (inner.clone(), sid.clone());
+                blocking(move || { let p = if e.project.is_empty() { e.cwd.clone() } else { e.project.clone() }; if std::path::Path::new(&w.path).is_dir() && !wt_merged(&p, &w).unwrap_or(w.merged) { if let Some(root) = super::serverteam::root_of(&i, &s2) { super::serverteam::edit(&i, &root, |st| crate::core::team::keep_worktree(&mut st.inbox, &s2, &w)); } } Ok(()) }).await?;
+            } }
             reg_edit(inner, |v| v.retain(|e| e.sid != sid));
             // closed: its Claude ends too (every device showing it hears it)
             if let Some(mut s) = inner.sess.lock().unwrap().remove(&sid) { s.stdin.take(); if !s.done { let seq = s.next + 1; fan_out(&mut s, &sid, seq, &SessEv::Exited(-1), None); unsafe { libc::kill(s.pid as i32, libc::SIGTERM); } } }

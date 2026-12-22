@@ -40,6 +40,21 @@ impl Workspace {
             }))
             .into_any_element()
     }
+    /// (0.16.0) A row's ⋯ menu: the same list, of actions (nothing chosen), under the button.
+    pub fn more_button(&self, t: &Theme, id: &str, items: Vec<Item>, cx: &mut Context<Self>, on: impl Fn(&mut Workspace, String, &mut Context<Workspace>) + 'static) -> AnyElement {
+        let open = self.dd.as_ref().is_some_and(|d| d.id == id);
+        if open { OPENER_DRAWN.with(|c| c.set(true)); }
+        let (id2, on): (String, OnPick) = (id.to_string(), Rc::new(on));
+        div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).cursor_pointer().flex_none().size(px(32.)).rounded(px(8.)).flex().items_center().justify_center().text_color(t.mu).when(open, |d| d.bg(t.hover)).hover(|s| s.bg(t.hover)).child("⋯")
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if w.dd.as_ref().is_some_and(|d| d.id == id2) { w.dd = None; cx.notify(); return }
+                w.dd = Some(Open { id: id2.clone(), at: gpui_kit::point(e.position.x - px(150.), e.position.y + px(14.)), w: px(180.), items: items.clone(), sel: String::new(), on: on.clone() });
+                cx.notify();
+            }))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .into_any_element()
+    }
     /// The open dropdown's list, over everything (dialogs and Settings too): drawn last by the window.
     pub fn dropdown_view(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let d = self.dd.as_ref()?;

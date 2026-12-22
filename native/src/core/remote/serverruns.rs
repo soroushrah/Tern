@@ -74,6 +74,11 @@ pub struct RunRec {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub tern_tools: bool,
     /// (0.11.0) its automation keeps a session ready: the run uses it, and it stays started afterwards
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub keep: bool,
+    /// (0.16.0) cleared from its project's Completed; it failed and nobody looked yet (Needs you)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub cleared: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub alert: bool,
+    /// said with the list, never kept: its worktree has work that is not merged
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub open_wt: bool,
 }
 /// (0.11.0) An automation's choices for its run.
 #[derive(Clone, Debug, Default)]
@@ -125,12 +130,28 @@ pub fn all(inner: &Inner) -> Vec<RunRec> {
     v.sort_by(|a, b| b.created.cmp(&a.created));
     v
 }
+/// (0.16.0) The runs as a device lists them, each saying whether its worktree still has work that is not merged.
+pub fn listed(inner: &Inner, mut runs: Vec<RunRec>) -> Vec<RunRec> {
+    let open: std::collections::HashSet<String> = host::reg_load(host::dir_of(inner)).into_iter().filter(|e| e.wt.as_ref().is_some_and(|w| !w.merged)).map(|e| e.sid).collect();
+    let mut teams: std::collections::HashMap<String, team::TeamState> = Default::default();
+    for r in runs.iter_mut() {
+        r.open_wt = open.contains(&r.sid) && !matches!(r.status.as_str(), "queued" | "working" | "needs") && {
+            let st = teams.entry(r.root.clone()).or_insert_with(|| team::load(inner, &r.root));
+            // a finished run that changed nothing has nothing to merge
+            st.inbox.iter().find(|i| i.id == r.item).is_none_or(|i| i.failed || !i.files.is_empty())
+        };
+    }
+    runs
+}
+/// A run that is not finished works in this session (its turns are the run's, not a chat's).
+pub fn works_in(inner: &Inner, sid: &str) -> bool { all(inner).iter().any(|r| r.sid == sid && matches!(r.status.as_str(), "queued" | "working" | "needs")) }
 pub fn get(inner: &Inner, id: &str) -> Option<RunRec> { all(inner).into_iter().find(|r| r.id == id) }
 fn edit(inner: &Inner, id: &str, f: impl FnOnce(&mut RunRec)) -> Option<RunRec> {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = get(inner, id)?; let (st, sg) = (r.status.clone(), r.stage.clone()); f(&mut r);
     // since when it waits for a person (a day without an answer stops it)
     if r.status == "needs" { if st != "needs" || r.needs_at == 0 { r.needs_at = team_now(); } } else { r.needs_at = 0; }
+    if r.status == "failed" && st != "failed" { r.alert = true; }
     save(inner, &r);
     // the trail: every change of stage or state, with its note
     if r.status != st || r.stage != sg { drop(_g); trail(inner, id, &format!("{} · {}{}", r.stage, r.status, if r.note.is_empty() { String::new() } else { format!(": {}", r.note) })); }
@@ -238,6 +259,8 @@ pub fn step(inner: &Arc<Inner>) {
             ("review", _) => {
                 if r.item.is_empty() { continue }
                 let st = team::load(inner, &r.root);
+                // (0.16.0) looked at where its row was: it no longer asks
+                if r.alert && st.inbox.iter().any(|i| i.id == r.item && i.state != "new") { edit(inner, &r.id, |x| x.alert = false); }
                 if st.inbox.iter().find(|i| i.id == r.item).is_some_and(|i| matches!(i.state.as_str(), "approved" | "committed" | "merged" | "dismissed")) { edit(inner, &r.id, |x| { x.status = "done".into(); if x.ended == 0 { x.ended = now; } x.note = "Done".into(); }); }
             }
             // Take: room on this machine and for this person (a run that waits for a person gives its place back)
@@ -392,14 +415,16 @@ fn finish(inner: &Arc<Inner>, id: &str, note: &str) {
     end_processes(inner, &r);
     if !r.item.is_empty() {
         let v = r.verdict.trim().to_string();
-        team::edit(inner, &r.root, |st| if let Some(i) = st.inbox.iter_mut().find(|i| i.id == r.item) {
+        let failed = team::edit(inner, &r.root, |st| if let Some(i) = st.inbox.iter_mut().find(|i| i.id == r.item) {
             if !v.is_empty() && !i.summary.contains("Reviewer (a second Claude):") { i.summary = format!("{}\n\n**Reviewer (a second Claude):** {}", i.summary, v.chars().take(1500).collect::<String>()); }
             i.kind = "run".into();
-        });
+            i.needs
+        } else { false });
+        if failed { edit(inner, id, |x| x.alert = true); }
     }
 }
 fn stop_run(inner: &Arc<Inner>, id: &str, why: &str) {
-    let Some(r) = edit(inner, id, |x| { x.status = "stopped".into(); x.ended = team_now(); x.note = why.into(); }) else { return };
+    let Some(r) = edit(inner, id, |x| { x.status = "stopped".into(); x.ended = team_now(); x.note = why.into(); x.alert = !matches!(why, "Stopped by you" | "Discarded"); }) else { return };
     if !r.sid.is_empty() { host::end_session(inner, &r.sid, &r.sid, None); }
     if !r.reviewer.is_empty() { host::end_session(inner, &r.reviewer, &r.reviewer, None); }
 }
@@ -427,7 +452,15 @@ pub fn act(inner: &Arc<Inner>, id: &str, op: &str, by: &str) -> Result<String, S
         }
         "done" => { edit(inner, id, |x| { x.status = "done".into(); if x.ended == 0 { x.ended = team_now(); } }); if !r.item.is_empty() { let _ = team::inbox_act_by(inner, &r.root, &r.item, "approve", "", Some(by)); } Ok("Done".into()) }
         "stop" => { stop_run(inner, id, "Stopped by you"); Ok("Stopped".into()) }
-        "discard" => { stop_run(inner, id, "Discarded"); if r.worktree && !r.sid.is_empty() { let _ = host::wt_remove_of(inner, &r.sid); } edit(inner, id, |x| x.status = "done".into()); Ok("Discarded: its session ended and its worktree was removed".into()) }
+        "discard" => { stop_run(inner, id, "Discarded"); if r.worktree && !r.sid.is_empty() { let _ = host::wt_remove_of(inner, &r.sid); } edit(inner, id, |x| { x.status = "done".into(); x.cleared = true; }); if !r.item.is_empty() { let _ = team::inbox_act_by(inner, &r.root, &r.item, "dismiss", "", Some(by)); } Ok("Discarded: its session ended and its worktree was removed".into()) }
+        // (0.16.0) opened, or put away: it no longer asks; Clear: its row goes (its files, worktree and chat stay)
+        "seen" => { edit(inner, id, |x| x.alert = false); Ok("Seen".into()) }
+        "clear" => {
+            if matches!(r.status.as_str(), "queued" | "working" | "needs") { return Err("It is not finished".into()) }
+            edit(inner, id, |x| { x.cleared = true; x.alert = false; if x.status == "review" { x.status = "done".into(); if x.ended == 0 { x.ended = team_now(); } } });
+            if !r.item.is_empty() { let _ = team::inbox_act_by(inner, &r.root, &r.item, "dismiss", "", Some(by)); }
+            Ok("Cleared".into())
+        }
         _ => Err(format!("Unknown action {op}")),
     }
 }

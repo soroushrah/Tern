@@ -41,7 +41,7 @@ Top to bottom:
 - Files (only when Claude is docked at the side and the project has open file tabs): hides all open files so Claude gets the middle, and brings them back. Opening any file also brings them back.
 - Review (diff icon): toggles the Review view. A badge shows the number of changed files ("99+" above 99); tooltip "Review · N changed files".
 - In the Databases view with tabs open: "Hide the database tabs" / "Show the database tabs".
-- Agents (spark): the team of sessions, the Inbox of finished work and automations (topic agents). A badge: amber with how many things need the user (a session waiting for an answer, an automation asking), else clay with new Inbox items.
+- Agents (spark): what happens now in every project (needs you, running, completed), and automations (topic agents). A badge: how many things need the user (a question, failed work, an automation asking), nothing else.
 - Docker (box): toggles the Docker view (topic docker).
 - Web: toggles the Web panel; with pages open, a "Hide the pages" / "Show the pages" button (topic web).
 - Databases: toggles the Database view (topic databases).

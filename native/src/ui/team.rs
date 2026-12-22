@@ -194,11 +194,18 @@ impl Workspace {
                 None => (format!("{} · {}", s.title, t.title), t.brief.clone()),
             };
             let item = InboxItem { pr: first.as_ref().and_then(|f| f.pr.clone()), pr_ci: String::new(), pr_note: String::new(), id: format!("i{}", store::uid()), kind: "task".into(), title, summary: report.chars().take(4000).collect(), sid: Some(sid.to_string()), task: Some(t.id.clone()),
-                automation: None, files, checks: vec![], state: "new".into(), created: team::now(), failed, asked, hold: if t.run.is_none() && to_sender { Some((t.from.clone(), msg)) } else if t.run.is_none() && waited { Some((String::new(), msg)) } else { None } };
+                automation: None, files, checks: vec![], state: "new".into(), created: team::now(), failed, needs: failed, wt: None, asked, hold: if t.run.is_none() && to_sender { Some((t.from.clone(), msg)) } else if t.run.is_none() && waited { Some((String::new(), msg)) } else { None } };
             let iid = item.id.clone();
             let pending = self.claim_checkpoint(sid, &t.id);
             if t.run.is_none() { self.inbox_add(&p.id, item, cx); if !pending { self.team_verify(&p.id, &iid, cx); } }
             if !self.window_active { crate::core::files::notify(&format!("{} finished", s.title), &t.title); }
+        } else if s.role.as_deref() != Some("helper") {
+            // (0.16.0) a chat's own turn: the session goes to its project's Completed (failed: Needs you, unless its chat
+            // is in front of the person now)
+            let shown = self.window_active && self.show_claude && self.project().is_some_and(|q| q.id == p.id && q.active_session.as_deref() == Some(sid));
+            let (report, files) = (team::last_answer(&s.convo.msgs), self.chat.team_touched.get(sid).cloned().unwrap_or_default());
+            if let Some(q) = self.project_by_id_mut(&p.id) { let iid = team::turn_item(&mut q.inbox, sid, &s.title, &report, &files, failed); if shown { if let Some(i) = q.inbox.iter_mut().find(|i| i.id == iid) { i.needs = false; } } team::trim_inbox(&mut q.inbox); }
+            self.persist(); cx.notify();
         }
         // a session finishing can start automations (When … finishes)
         if !failed { self.auto_session_done(&p.id, sid, cx); }
@@ -216,7 +223,15 @@ impl Workspace {
         let abs: Vec<String> = files.iter().map(|f| if f.starts_with('/') { f.clone() } else { format!("{}/{}", cwd.trim_end_matches('/'), f) }).filter(|f| !others.contains(f)).collect();
         // the task whose turn this was (remembered when the turn ended; a plain chat turn has none)
         let slot = self.chat.verify_task.get_mut(sid).and_then(|q| q.pop_front()).flatten();
-        let Some(t) = slot.and_then(|tid| p.team.iter().find(|x| x.id == tid).cloned()) else { self.persist(); return };
+        let Some(t) = slot.and_then(|tid| p.team.iter().find(|x| x.id == tid).cloned()) else {
+            // (0.16.0) a chat's own turn: its row knows them too (a team elsewhere: the machine finds them itself)
+            if !abs.is_empty() && !self.team_elsewhere(&p.id) {
+                let me = self.sess(sid).map(|s| s.title.clone()).unwrap_or_default();
+                if let Some(i) = self.project_by_id_mut(&p.id).and_then(|q| q.inbox.iter_mut().find(|i| i.kind == "turn" && i.sid.as_deref() == Some(sid) && matches!(i.state.as_str(), "new" | "seen"))) { i.add_files(&me, &abs); }
+                cx.notify();
+            }
+            self.persist(); return
+        };
         if let Some(x) = self.project_by_id_mut(&p.id).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { for f in &abs { if !x.files.contains(f) { x.files.push(f.clone()); } } }
         // its Inbox item (a task's, or its run's once that is filed)
         let mut found: Option<(String, String)> = None;
@@ -276,7 +291,7 @@ impl Workspace {
         // (0.13.0) a task of an older automation of the window (run set) ends with nothing more to tell
         match t.run.clone() {
             Some(_) => {}
-            None => { self.inbox_add(&p.id, InboxItem { id: format!("i{}", store::uid()), kind: "task".into(), title: format!("{title} · {}", t.title), summary: report, sid: Some(sid.to_string()), task: Some(t.id.clone()), files, state: "new".into(), created: team::now(), failed: true, asked: t.brief.clone(), ..Default::default() }, cx); }
+            None => { self.inbox_add(&p.id, InboxItem { id: format!("i{}", store::uid()), kind: "task".into(), title: format!("{title} · {}", t.title), summary: report, sid: Some(sid.to_string()), task: Some(t.id.clone()), files, state: "new".into(), created: team::now(), failed: true, needs: !self.chat.user_stopped.contains(sid), asked: t.brief.clone(), ..Default::default() }, cx); }
         }
         // the next waiting task: not when the user stopped this worker
         if !self.chat.user_stopped.remove(sid) && !self.sess(sid).is_some_and(|s| matches!(s.convo.status, crate::core::session::Status::Working | crate::core::session::Status::Waiting)) { self.team_deliver(sid, cx); }
@@ -327,7 +342,7 @@ impl Workspace {
     }
 
     pub fn inbox_add(&mut self, pid: &str, item: InboxItem, cx: &mut Context<Self>) {
-        if let Some(q) = self.project_by_id_mut(pid) { q.inbox.insert(0, item); q.inbox.truncate(200); }
+        if let Some(q) = self.project_by_id_mut(pid) { q.inbox.insert(0, item); team::trim_inbox(&mut q.inbox); }
         self.persist(); cx.notify();
     }
     /// The project's checks (Agents → Inbox → Checks), run by Tern in the session's folder (its worktree when it has one).

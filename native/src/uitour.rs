@@ -11,7 +11,9 @@ pub struct Tour { pub cx: VisualTestAppContext, pub h: AnyWindowHandle, pub ws: 
 
 impl Tour {
     /// Draw the window as it is now and save it as `NN-name.png`.
+    /// `TERN_TOUR_ONLY=agents`: only the pictures whose name has it.
     pub fn shot(&mut self, name: &str) {
+        if std::env::var("TERN_TOUR_ONLY").is_ok_and(|o| !name.contains(&o)) { return }
         for _ in 0..3 { let _ = self.cx.update_window(self.h, |_, window, _| window.refresh()); self.cx.run_until_parked(); }
         self.n += 1;
         match self.cx.capture_screenshot(self.h) {
@@ -61,6 +63,31 @@ fn automations(home: &std::path::Path) -> crate::ui::agents2::Machine2 {
         a(json!({"id": "a1", "name": "Review new pull requests", "on": true, "root": root, "what": "Review new pull requests and put the review in the Inbox.", "when": {"kind": "time", "every_min": 60}})),
         a(json!({"id": "a2", "name": "Morning summary", "on": false, "root": root, "what": "Summarize yesterday's commits.", "when": {"kind": "time", "at": "09:00", "days": ["mon", "tue", "wed", "thu", "fri"]}}))],
         ..Default::default() }
+}
+
+fn agents_busy(w: &mut crate::ui::shell::Workspace) {
+    use crate::core::{claude::Msg, session::Status, team};
+    let now = team::now();
+    let base = w.saved.projects[0].sessions[0].clone();
+    let tool = |id: &str, name: &str, sum: &str, ms: u64, run: bool| -> Msg { Msg::Tool(Box::new(serde_json::from_value(json!({"id": id, "name": name, "summary": sum, "state": if run { "run" } else { "done" }, "ms": ms})).expect("a tour tool"))) };
+    let mk = |id: &str, title: &str, model: &str, cost: f64, mins: u64, st: Status, msgs: Vec<Msg>| { let mut s = base.clone(); s.id = id.into(); s.title = title.into(); s.model_pref = Some(model.into()); s.convo.cost = cost; s.convo.status = st; s.convo.turn_t0 = Some(now - mins * 60_000); s.convo.msgs = msgs; s };
+    let mut b = vec![tool("1", "Read", "src/app.py", 9000, false), tool("2", "Grep", "checkout", 1000, false), tool("3", "Edit", "src/app.py", 20000, false), tool("4", "Bash", "npm test", 4000, false)];
+    b.push(Msg::Tool(Box::new(serde_json::from_value(json!({"id": "sub", "name": "Task", "summary": "", "state": "run", "agent": {"description": "Find every checkout call", "type": "Explore", "status": "running", "tokens": 900, "tools": 4, "ms": 0, "last": "Grep checkout"}})).expect("a tour agent"))));
+    b.push(tool("5", "Bash", "npm test -- checkout", 0, true));
+    let mut done = mk("s-old", "Search", "sonnet", 0.4, 0, Status::Done, vec![]);
+    done.wt = Some(crate::core::store::Worktree { path: "/tmp/tour-wt".into(), branch: "tern/search".into(), base: "main".into(), base_sha: String::new(), merged: false });
+    w.chat.live.insert("s-b".into());
+    let p = &mut w.saved.projects[0];
+    p.sessions = vec![base.clone(), mk("s-m", "Release manager", "claude-sonnet-5-6", 1.10, 41, Status::Done, vec![tool("m1", "Read", "", 3000, false), tool("m2", "Bash", "", 1000, false), tool("m3", "Read", "", 6000, false)]),
+        mk("s-b", "Builder", "claude-opus-5-5", 3.40, 23, Status::Working, b), mk("s-r", "Reviewer", "claude-sonnet-5-6", 0.20, 4, Status::Working, vec![tool("r1", "Read", "", 2000, false), tool("r2", "Read", "the diff", 0, true)]),
+        mk("s-q", "Fix login bug", "claude-sonnet-5-6", 0.1, 1, Status::Waiting, vec![Msg::Perm { id: "p1".into(), tool: "Bash".into(), input: json!({"command": "npm test"}), suggestions: vec![], state: crate::core::claude::PermState::Pending, note: None }]), done];
+    let task = |id: &str, to: &str| serde_json::from_value::<team::TeamTask>(json!({"id": id, "from": "s-m", "to": to, "title": "Checkout", "brief": "", "status": "working", "created": now - 41 * 60_000})).expect("a tour task");
+    p.team = vec![task("t1", "s-b"), task("t2", "s-r")];
+    p.inbox = serde_json::from_value(json!([{"id": "d1", "kind": "task", "title": "Search · Speed up search", "summary": "Done", "sid": "s-old", "state": "new", "created": now - 600_000, "files": ["a"]},
+        {"id": "d2", "kind": "run", "title": "Nightly dependency check", "summary": "Nothing to update.", "state": "seen", "created": now - 7_200_000},
+        {"id": "d3", "kind": "task", "title": "Upgrade Vue to 3.5", "summary": "It stopped.", "state": "seen", "created": now - 90_000_000, "failed": true}])).expect("tour items");
+    let run = |id: &str, root: &str, title: &str, st: &str, note: &str| serde_json::from_value::<crate::core::remote::serverruns::RunRec>(json!({"id": id, "root": root, "title": title, "text": "", "stage": "work", "status": st, "note": note, "started": now - 120_000, "created": now - 130_000, "ended": now - 3_600_000, "cost": 0.03, "model": "claude-haiku-5-5"})).expect("a tour run");
+    w.remote.runs.insert("m-office".into(), vec![run("r1", "/home/me/api", "Nightly docs check", "working", "Editing README.md"), run("r2", "/home/me/api", "Update the changelog", "done", ""), run("r3", "/home/me/docs-site", "Fix broken links", "done", ""), run("r4", "/home/me/docs-site", "Spell check", "done", "")]);
 }
 
 fn databases(home: &std::path::Path) -> serde_json::Value {
@@ -138,7 +165,14 @@ fn steps(t: &mut Tour) {
     reset(t); t.ws(|w, _, cx| { w.center = Center::Web; cx.notify(); }); t.shot("web");
     reset(t); t.ws(|w, _, cx| w.open_agents(cx)); t.shot("agents");
     t.ws(|w, _, cx| { w.agents.page = crate::ui::agents::Page::New; cx.notify(); }); t.shot("agents-new-automation");
-    t.ws(|w, _, cx| { w.agents.page = crate::ui::agents::Page::Inbox(None); cx.notify(); }); t.shot("agents-inbox");
+    t.ws(|w, _, cx| { w.agents.page = crate::ui::agents::Page::Autos; cx.notify(); }); t.shot("agents-automations");
+    // (0.16.0) Now, busy: a question, a manager with its workers and a subagent, another machine's run, completed work
+    t.ws(|w, _, cx| { agents_busy(w); w.show_claude = false; w.agents.page = crate::ui::agents::Page::Overview; cx.notify(); });
+    t.shot("agents-now-dark");
+    t.ws(|w, _, cx| { w.agents.done_open.insert("p".into()); w.agents.clear_ask = Some("p".into()); cx.notify(); }); t.shot("agents-now-completed");
+    t.ws(|w, window, cx| { w.agents.done_open.clear(); w.agents.clear_ask = None; w.saved.settings.theme = "light".into(); w.retheme = true; cx.notify(); }); t.shot("agents-now-light");
+    t.ws(|w, _, cx| { w.show_claude = true; cx.notify(); }); t.shot("agents-now-with-chat");
+    t.ws(|w, window, cx| { w.saved.settings.theme = "dark".into(); w.remote.runs.clear(); let p = &mut w.saved.projects[0]; p.team.clear(); p.inbox.clear(); p.sessions.truncate(1); cx.notify(); }); t.shot("agents-now-all-clear");
     reset(t); t.ws(|w, window, cx| { w.open_overlay("run", window, cx); cx.notify(); }); t.shot("run-tasks");
     reset(t); t.ws(|w, window, cx| { w.open_overlay("actions", window, cx); cx.notify(); }); t.shot("find-action");
     reset(t); t.ws(|w, window, cx| { w.open_choice("model", "s", window, cx); cx.notify(); }); t.shot("claude-model-picker");

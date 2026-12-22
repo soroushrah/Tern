@@ -72,7 +72,7 @@ Every tab bar works the same (project tabs, file tabs of each editor group, sess
 
 All in one Tern, as in Chrome, VS Code and JetBrains: put a tab or a panel in a window of its own, for example the database next to a Claude session on a second monitor. Quitting Tern closes them all; the main window is the one with the project tabs.
 
-- What can go into a window of its own: every tab (a file, a Claude session, a database tab, a web page, a terminal) and every panel of the rail (Databases, Web, Docker, Agents with its Inbox, Review, Debug). A window of its own holds tabs: drop more tabs on its tab bar to put them together (a database and a session side by side in one window).
+- What can go into a window of its own: every tab (a file, a Claude session, a database tab, a web page, a terminal) and every panel of the rail (Databases, Web, Docker, Agents, Review, Debug). A window of its own holds tabs: drop more tabs on its tab bar to put them together (a database and a session side by side in one window).
 - How:
   - Drag a tab out of its tab bar (a rail button out of the rail): it becomes a window at once and follows the pointer (carry it to the other monitor); let go anywhere away from a tab bar and it stays there.
   - The window keeps the tab under the pointer exactly where it was taken, on any display (0.13.0: a second display left of, right of or above the main one works as the main one; a tab torn off there stays there).
