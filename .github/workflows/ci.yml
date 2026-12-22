@@ -1,4 +1,5 @@
-# Every pull request and every push to main: run the tests (every test, on every system: nothing is skipped to save time).
+# Every pull request runs the tests (every test, on every system: nothing is skipped to save time). A push to main does
+# not run them a second time: it only compiles them, to save the build cache pull requests read.
 # Fast because of cargo-nextest (each test its own process, many at once; native/.config/nextest.toml: no retries) and
 # because a pull request only reads the build cache main saves (saving it took ~2 minutes on every run).
 # Every run also builds the release app (a pull request's release build is checked before it merges); on main that build
@@ -30,11 +31,12 @@ jobs:
       - uses: taiki-e/install-action@nextest
       # DuckDB's engine, through Tern's own checked download (once, before the tests that use it run in parallel)
       - name: DuckDB's engine
+        if: github.event_name == 'pull_request'
         working-directory: native
         run: TERN_DUCKDB_DOWNLOAD=1 cargo nextest run --profile ci --locked -E 'test(=core::db::duck::tests::duckdb_browse_tables_describe)'
       - name: Test
         working-directory: native
-        run: cargo nextest run --profile ci --locked
+        run: cargo nextest run --profile ci --locked ${{ github.event_name == 'push' && '--no-run' || '' }}
 
   # Tern's engine without the window (what Tern Server runs) on Linux, Intel and ARM: it builds, and its tests pass
   test-linux:
@@ -54,11 +56,12 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@nextest
       - name: DuckDB's engine
+        if: github.event_name == 'pull_request'
         working-directory: native
         run: TERN_DUCKDB_DOWNLOAD=1 cargo nextest run --profile ci --locked --no-default-features -E 'test(=core::db::duck::tests::duckdb_browse_tables_describe)'
       - name: Engine tests (no window)
         working-directory: native
-        run: cargo nextest run --profile ci --locked --no-default-features
+        run: cargo nextest run --profile ci --locked --no-default-features ${{ github.event_name == 'push' && '--no-run' || '' }}
 
   # The release build, on every pull request too: code compiled only in tests (or only in release) once broke only the
   # release build (0.14.2). It reads the dependencies main compiled; on main it saves them for release tags.

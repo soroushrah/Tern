@@ -26,7 +26,7 @@ Toolchain: `export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bi
 **Testing is light locally, full in CI (owner's rule, 2026-12-15).** Locally run only the new or changed tests and the
 tests of the module you touched (`cargo test -- uitests::the_tree`, `cargo test --no-default-features core::remote`);
 never the whole suite by habit (~12 minutes and many tokens). CI (`ci.yml`) runs the full suite on Mac, Linux Intel
-and Linux ARM on every push; a merge or release waits for CI to be green. Wait for CI with one background command that
+and Linux ARM on every pull request (a push to main only compiles them); a merge or release waits for CI to be green. Wait for CI with one background command that
 reports at the end, not repeated status checks. **A failing test is never re-run to get green (owner's rule, 2026-12-16):** re-run only when no
 test ran at all (GitHub gave the job no machine: 0 steps). Every failure is root-caused and fixed in the same version
 before releasing; if it cannot be, tell the owner and let them decide. Re-runs once hid a real bug (0.9.3 → 0.9.4).
@@ -42,7 +42,7 @@ Never point a test run at `~/.tern/native/state.json`.
 
 ## Releases
 
-Pushing a branch never releases anything. `.github/workflows/ci.yml` tests every pull request and push to `main` and
+Pushing a branch never releases anything. `.github/workflows/ci.yml` tests every pull request (a push to `main` only compiles) and
 builds the release app (`release-build`).
 A `v*` tag releases: `.github/workflows/release-native.yml` takes the version from the tag, builds, and attaches `Tern-<v>.zip`, `Tern-<v>.pkg` and `latest.json` to the release. Installed apps update
 from `releases/latest/download/latest.json`. Details: [RELEASING.md](RELEASING.md).
