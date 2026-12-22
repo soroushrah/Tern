@@ -1081,3 +1081,6 @@ When a new bug is reported and fixed, add it here in the same change.
     in its next turn; a step reads the cost before the session's state;
     Stop, a restart or a limit waits until an ended turn is recorded. Tests:
     `a_turn_that_ends_while_its_budget_is_looked_at_keeps_its_files`, `recheck_v2_go_on_reviews_the_work_done_before_the_budget`.
+253. **A debug start that fails always says why** (CI, 0.16.1): the debugger's "terminated" (its answer to being told to end)
+    could be handled before the failure was written, and the session read "ended" with no reason. The reason is written
+    first; only the user's Stop, or a program that ran, stays "ended". Test: `a_failed_start_says_why_when_the_debugger_ends_too`.

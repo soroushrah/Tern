@@ -311,16 +311,24 @@ pub fn start(root: &str, name: Option<&str>, cfg: Option<Value>, file: Option<&s
     Ok(p.snapshot(None))
 }
 fn fail(p: &Proj, id: &str, e: &str) {
+    // (tests: what the debugger says meanwhile is always handled first)
+    #[cfg(test)] std::thread::sleep(Duration::from_millis(200));
     // (only this session's handles: a newer session may be starting already)
     let live = { let mut l = p.live.lock().unwrap(); if l.as_ref().is_some_and(|x| x.id == id) { l.take() } else { None } };
     let errs = live.as_ref().map(|l| l.errs.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default();
+    // (0.16.1) said first: told to end, the debugger answers "terminated", and the session then read "ended" without the
+    // reason (the same when it ended right after its error). Stopped by the user (Stop while building or starting), or a
+    // program that ran and ended: it stays as it is, nothing more is said.
+    let by_user = live.as_ref().is_some_and(|l| l.stop.load(Ordering::Relaxed));
+    let mut said = false;
+    p.sess_edit(id, |s| {
+        if by_user || (s.status == "ended" && (s.exit.is_some() || !matches!(s.text.as_str(), "" | "The debugger ended"))) { return }
+        s.status = "failed".into(); s.text = e.to_string(); s.frames.clear(); s.vars.clear(); s.scopes.clear(); said = true;
+    });
     // the debugger is told to end what it launched (a Django server must not keep its port), then it and the program
     // are stopped (their process groups): nothing of a failed start keeps running
-    if let Some(l) = live { disconnect_all(&l, Duration::from_millis(1500)); kill(&l); }
-    // stopped by the user (Stop while building or starting): it stays "Stopped", nothing more is said
-    let stopped = p.st.lock().unwrap().sess.as_ref().is_none_or(|s| s.id != id || s.status == "ended");
-    if stopped { return }
-    p.sess_edit(id, |s| { s.status = "failed".into(); s.text = e.to_string(); s.frames.clear(); s.vars.clear(); s.scopes.clear(); });
+    if let Some(l) = live { disconnect_all(&l, Duration::from_millis(1500)); kill(&l); #[cfg(test)] std::thread::sleep(Duration::from_millis(200)); }
+    if !said { return }
     p.say("err", e);
     if !errs.trim().is_empty() { p.say("err", &format!("The debugger said:\n{}", errs.trim())); }
 }
@@ -1139,7 +1147,10 @@ while True:
         resp(m, {"supportsConfigurationDoneRequest": True, "supportsConditionalBreakpoints": True, "supportsHitConditionalBreakpoints": True, "supportsLogPoints": True, "supportsTerminateRequest": True, "supportsEvaluateForHovers": True})
     elif c in ("launch", "attach"):
         launch_args = a; path = a.get("program", "")
-        if not os.path.isfile(path): resp(m, ok=False, msg="no such program: " + path); continue
+        if not os.path.isfile(path):
+            resp(m, ok=False, msg="no such program: " + path)
+            if "ends-too" in path: ev("terminated")
+            continue
         if a.get("spawnAndFail"):
             import subprocess
             # the program, launched in a session of its own (as debugpy's launcher may), and a helper in the debugger's
@@ -1315,6 +1326,18 @@ pub(crate) mod tests {
         { let tx = st.sess.unwrap().text; assert!(tx.contains("no such program"), "the debugger's own words: {tx}"); }
         assert!(start(&root2, Some("Nope"), None, None, None, None).unwrap_err().contains("No configuration \"Nope\""));
         assert!(command(&root2, "next", None).is_err(), "nothing to step");
+    }
+
+    /// (0.16.1) A failed start says why, also when the debugger's "terminated" (its answer to being told to end, or sent
+    /// right after its error) is handled first: it read "ended" and the reason was lost.
+    #[test]
+    fn a_failed_start_says_why_when_the_debugger_ends_too() {
+        for (name, program) in [("why", "nope.py"), ("why-too", "ends-too.py")] {
+            let (root, _) = project(name, json!({"program": format!("${{workspaceFolder}}/{program}")}));
+            start(&root, None, None, None, None, None).unwrap();
+            let st = until(&root, name, |s| s.sess.as_ref().is_some_and(|x| x.status == "failed"));
+            assert!(st.sess.unwrap().text.contains("no such program"), "{name}");
+        }
     }
 
     /// Claude's tool: start to a breakpoint, read the stack and variables, evaluate, step, stop — as text.
