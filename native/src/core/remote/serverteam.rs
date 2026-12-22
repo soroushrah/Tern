@@ -202,11 +202,14 @@ fn wait_recorded(inner: &Arc<Inner>, sid: &str) {
     let k = ending_key(inner, sid);
     for _ in 0..600 { if !ENDING.lock().unwrap_or_else(|e| e.into_inner()).contains(&k) { return } std::thread::sleep(std::time::Duration::from_millis(50)); }
 }
-/// A device ended a session's Claude (Stop, a restart, a rewind): its working task ends as stopped.
-pub fn session_stopped(inner: &Arc<Inner>, sid: &str) {
+/// The task a session works on now.
+pub fn working_task(inner: &Inner, sid: &str) -> Option<String> { load(inner, &root_of(inner, sid)?).tasks.into_iter().find(|t| t.to == sid && t.status == "working").map(|t| t.id) }
+/// A device ended a session's Claude (Stop, a restart, a rewind): the task it worked on then ends as stopped (never one
+/// that started since: Go on right after its budget was recorded as stopped).
+pub fn session_stopped(inner: &Arc<Inner>, sid: &str, task: &str) {
     wait_recorded(inner, sid);
     let Some(root) = root_of(inner, sid) else { return };
-    let Some(t) = load(inner, &root).tasks.into_iter().find(|t| t.to == sid && t.status == "working") else { return };
+    let Some(t) = load(inner, &root).tasks.into_iter().find(|t| t.id == task && t.status == "working") else { return };
     end_task(inner, &root, sid, &t, "stopped", "Stopped from a device before it finished.", false);
 }
 /// When the server starts: tasks it was doing end as failed (the restart ended them), held reports go out, waiting

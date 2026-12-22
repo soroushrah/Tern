@@ -244,6 +244,8 @@ fn diff_of(dir: &str, base: &str) -> String {
 /// Tests: how long a step waits between reading what a session cost and what it does (a turn may end just then),
 /// and twice that before an ended turn is recorded.
 #[cfg(test)] pub static STEP_GAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Tests: how long after a session was ended its task is written down as stopped (its next task may start before).
+#[cfg(test)] pub static STOP_GAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Move every run one step on (the 3-second beat; also right after a change).
 pub fn step(inner: &Arc<Inner>) {

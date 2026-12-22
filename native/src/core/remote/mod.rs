@@ -6602,18 +6602,23 @@ done
         /// Scenario: the first turn writes a.txt and costs $0.50 over a $0.10 budget; Go on; the rest only reports.
         /// Assertion: the run is reviewed (READY).
         #[test]
-        fn recheck_v2_go_on_reviews_the_work_done_before_the_budget() { go_on_after_the_budget("rc2-goon", 0) }
+        fn recheck_v2_go_on_reviews_the_work_done_before_the_budget() { go_on_after_the_budget("rc2-goon", 0, 0) }
         /// (0.16.1) The same when the turn ends while Tern looks at the run, between "is it busy" and "what did it cost":
         /// its session was ended before its row was made, and the row had no files (so nothing was checked or reviewed).
         #[test]
-        fn a_turn_that_ends_while_its_budget_is_looked_at_keeps_its_files() { go_on_after_the_budget("rc2-goon-gap", 700) }
-        fn go_on_after_the_budget(name: &str, gap: u64) {
+        fn a_turn_that_ends_while_its_budget_is_looked_at_keeps_its_files() { go_on_after_the_budget("rc2-goon-gap", 700, 0) }
+        /// (0.17.1) The same when Go on comes before Tern has written down that the budget ended the session: the new
+        /// task was taken for the one that was ended, and its finished work was "Stopped".
+        #[test]
+        fn going_on_at_once_never_stops_the_new_task() { go_on_after_the_budget("rc2-goon-stop", 0, 500) }
+        fn go_on_after_the_budget(name: &str, gap: u64, stop_gap: u64) {
             let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            struct Gap; impl Drop for Gap { fn drop(&mut self) { runs::STEP_GAP.store(0, std::sync::atomic::Ordering::Relaxed); } }
-            let _gap = Gap; runs::STEP_GAP.store(gap, std::sync::atomic::Ordering::Relaxed);
+            struct Gap; impl Drop for Gap { fn drop(&mut self) { runs::STEP_GAP.store(0, std::sync::atomic::Ordering::Relaxed); runs::STOP_GAP.store(0, std::sync::atomic::Ordering::Relaxed); } }
+            let _gap = Gap; runs::STEP_GAP.store(gap, std::sync::atomic::Ordering::Relaxed); runs::STOP_GAP.store(stop_gap, std::sync::atomic::Ordering::Relaxed);
+            let rest = if stop_gap > 0 { "sleep 2; " } else { "" };
             let dir = tmp(name);
             let first = format!("{}{}", if gap > 0 { "sleep 1; " } else { "" }, WRITE.replace("0.02", "0.5"));
-            let task = format!(r#"case "$l" in *"Go on with the task"*) printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Finished: all done."}}]}}}}\n'; echo '{{"type":"result","subtype":"success"}}';; *) {first};; esac"#);
+            let task = format!(r#"case "$l" in *"Go on with the task"*) {rest}printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Finished: all done."}}]}}}}\n'; echo '{{"type":"result","subtype":"success"}}';; *) {first};; esac"#);
             let b = bin(&dir, &task, SAY_READY, OK);
             super::super::rt().block_on(async {
                 let p = pair(&name.replace('-', ""), &b, Some(true)).await;
