@@ -241,6 +241,10 @@ fn diff_of(dir: &str, base: &str) -> String {
     d
 }
 
+/// Tests: how long a step waits between reading what a session cost and what it does (a turn may end just then),
+/// and twice that before an ended turn is recorded.
+#[cfg(test)] pub static STEP_GAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Move every run one step on (the 3-second beat; also right after a change).
 pub fn step(inner: &Arc<Inner>) {
     // one step at a time (the beat and a turn's end both ask): two at once could start a run, or its reviewer, twice
@@ -298,6 +302,10 @@ pub fn step(inner: &Arc<Inner>) {
             }
             // Plan and Work: the session's turn; waiting for a person shows as Needs you
             ("working" | "needs", "plan" | "work") => {
+                // what it cost first, then what its session does: a turn that ends in between is then seen as ended (the
+                // other way round it still looked busy, and its session was ended before its row was made)
+                let spent = r.cost_now(inner);
+                #[cfg(test)] std::thread::sleep(std::time::Duration::from_millis(STEP_GAP.load(std::sync::atomic::Ordering::Relaxed)));
                 let (_, sbusy, waiting) = host::sess_state(inner, &r.sid);
                 let st = team::load(inner, &r.root);
                 let t = st.tasks.iter().find(|t| t.id == r.task);
@@ -311,7 +319,6 @@ pub fn step(inner: &Arc<Inner>) {
                 if r.minutes_over(&l, now) { stop_run(inner, &r.id, &format!("Stopped after {} minutes (the time limit)", l.minutes)); continue }
                 // its budget: Claude stops there; Tern asks whether to go on (Needs you)
                 let budget = if r.budget > 0.0 { r.budget } else { l.run_usd };
-                let spent = r.cost_now(inner);
                 // a turn that finished over the budget: its row (its files) is made first, then Tern asks (Go on carries it on)
                 // (and a turn that just ended is closed by Tern first: its task done and its row made, else its files are lost)
                 if budget > 0.0 && spent >= budget && r.status != "needs" && (!sbusy && t.is_some_and(|t| t.status == "working" || t.status == "sent") || t.is_some_and(|t| t.status == "done" || t.status == "failed") && !st.inbox.iter().any(|i| i.task.as_deref() == Some(r.task.as_str()))) { continue }

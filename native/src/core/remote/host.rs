@@ -1590,9 +1590,14 @@ pub(crate) fn wt_remove_of(inner: &Inner, sid: &str) -> Result<(), String> {
 }
 /// The shell commands its last turn ran (Claude's Bash calls after the last message it was sent).
 pub(crate) fn turn_commands(inner: &Inner, sid: &str) -> Vec<String> {
+    inner.sess.lock().unwrap().get(sid).and_then(|s| s.convo.as_ref()).map(|c| commands_of(c)).unwrap_or_default()
+}
+/// A turn as it was when it ended: its answer, the files it changed, the shell commands it ran.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TurnDone { pub report: String, pub files: Vec<String>, pub cmds: Vec<String> }
+fn turn_done(s: &HostSess) -> TurnDone { TurnDone { report: s.convo.as_ref().map(|c| crate::core::team::last_answer(&c.msgs)).unwrap_or_default(), files: s.touched.clone(), cmds: s.convo.as_ref().map(|c| commands_of(c)).unwrap_or_default() } }
+fn commands_of(c: &crate::core::session::Convo) -> Vec<String> {
     use crate::core::claude::Msg as M;
-    let m = inner.sess.lock().unwrap();
-    let Some(c) = m.get(sid).and_then(|s| s.convo.as_ref()) else { return vec![] };
     let start = c.msgs.iter().rposition(|x| matches!(x, M::User { .. })).map(|i| i + 1).unwrap_or(0);
     fn walk(v: &[M], out: &mut Vec<String>) { for x in v { if let M::Tool(t) = x { if t.name == "Bash" { if let Some(cmd) = t.input.as_ref().and_then(|i| i["command"].as_str()) { out.push(cmd.to_string()); } } walk(&t.kids, out); } } }
     let mut out = vec![]; walk(&c.msgs[start..], &mut out); out
@@ -1838,6 +1843,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         let mut note: Option<(u64, String, bool)> = None;
         let mut answered_here = false;
         let mut turn_end: Option<(bool, bool)> = None;
+        let mut turn = TurnDone::default();
         let ended = matches!(ev, SessEv::Exited(_));
         let mut waiting_alone: Option<String> = None;
         let mut cost_now = 0.0f64;
@@ -1874,6 +1880,8 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
             } } }
             if ours && l.contains("\"control_cancel_request\"") { if let Ok(j) = serde_json::from_str::<serde_json::Value>(l) { let rid = j["request_id"].as_str().unwrap_or(""); s.waiting.retain(|(r, _)| r != rid); } }
         }
+        // (0.16.1) taken now: its session may be ended, or its next message sent, before the team looks at the turn
+        if turn_end.is_some() && key == sid { turn = turn_done(s); }
         // a question answered here by an Auto rule is not shown to the devices (nobody needs to answer it)
         if !answered_here { fan_out(s, &sid, seq, &ev, None); keep(s, seq, ev); }
         drop(m);
@@ -1881,7 +1889,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         for (acct, seen) in rates { crate::core::usage::note(&book, &acct, seen); }
         // a turn ended: the machine's team goes on (its task's report, checks, the next task), with or without a window
         if cost_now > 0.0 && key == sid { let e = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid); if let Some(e) = e { add_usage(&inner, &e.by_id, &e.account, cost_now); } }
-        if let Some((failed, stopped)) = turn_end { if key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::turn_end(&i, &s2, failed, stopped)); } }
+        if let Some((failed, stopped)) = turn_end { if key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || { #[cfg(test)] std::thread::sleep(std::time::Duration::from_millis(2 * super::serverruns::STEP_GAP.load(std::sync::atomic::Ordering::Relaxed))); super::serverteam::turn_end(&i, &s2, failed, stopped, turn) }); } }
         // B1: its Claude ended (with a task working it ends as failed); a question nobody can answer now is announced
         if ended && key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::claude_ended(&i, &s2)); }
         if let Some(w) = waiting_alone { if key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::notice_waiting(&i, &s2, &w)); } }

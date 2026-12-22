@@ -253,9 +253,9 @@ fn wt_changed(w: &crate::core::store::Worktree) -> Vec<String> {
 
 /// A session's turn ended here: its working task is done (its answer is the report), its work is checked, the report
 /// goes to whoever asked, and its next task starts.
-pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool) {
+pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool, turn: host::TurnDone) {
     // (0.13.0) automations started "when a session finishes" (never by a session of their own runs)
-    if !failed && !stopped { let (i, s2) = (inner.clone(), sid.to_string()); std::thread::spawn(move || super::serverauto2::session_done(&i, &s2)); }
+    if !failed && !stopped { let (i, s2, t) = (inner.clone(), sid.to_string(), turn.clone()); std::thread::spawn(move || super::serverauto2::session_done(&i, &s2, &t.report, &t.files)); }
     let Some(root) = root_of(inner, sid).or_else(|| roots(inner).into_iter().find(|r| load(inner, r).tasks.iter().any(|t| t.to == sid && t.status == "working"))) else { return };
     let st = load(inner, &root);
     let Some(t) = st.tasks.iter().find(|t| t.to == sid && t.status == "working").cloned() else {
@@ -264,7 +264,7 @@ pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool) {
         // changed files in a project with checks, Tern runs them (0.8.1: proof for all work)
         let run_session = host::reg_load(host::dir_of(inner)).iter().any(|e| e.sid == sid && matches!(e.role.as_str(), "helper" | "review")) || super::serverruns::works_in(inner, sid);
         if !stopped && !run_session {
-            let (report, mut files) = host::last_turn(inner, sid);
+            let (report, mut files) = (turn.report, turn.files);
             let me = title_of(inner, sid);
             // in its own worktree: what shell commands changed too (not merged is said, and Clear warns, for that as well)
             let known: Vec<String> = st.inbox.iter().find(|i| i.kind == "turn" && i.sid.as_deref() == Some(sid) && matches!(i.state.as_str(), "new" | "seen")).map(|i| i.files.clone()).unwrap_or_default();
@@ -281,7 +281,7 @@ pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool) {
     };
     // stopped by the user (or for them): no checks, no fix round, the next task waits for them
     if stopped { end_task(inner, &root, sid, &t, "stopped", "Stopped before it finished.", false); return }
-    let (report, mut files) = host::last_turn(inner, sid);
+    let (report, mut files) = (turn.report, turn.files);
     let cwd0 = host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == sid).map(|e| e.cwd).unwrap_or(root.clone());
     // what git sees changed counts only when no other session worked in this folder meanwhile (else it could be theirs:
     // then only this turn's own edits count, as the window does in a shared folder)
@@ -289,7 +289,7 @@ pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool) {
     let from_git = git_changed(&t.id, &cwd0);
     // in a folder shared with other working sessions: a changed file counts when this turn's own shell commands
     // named it (it is most likely theirs otherwise)
-    let cmds = if alone { vec![] } else { host::turn_commands(inner, sid) };
+    let cmds = if alone { vec![] } else { turn.cmds };
     let rel = |f: &str| f.strip_prefix(&format!("{}/", cwd0.trim_end_matches('/'))).unwrap_or(f).to_string();
     let writes = |c: &str| [">", "tee ", "sed -i", "mv ", "cp ", "touch ", "rm ", "mkdir ", "git checkout", "git apply", "patch "].iter().any(|w| c.contains(w));
     let names = |c: &str, f: &str| { let r = rel(f); c.contains(&format!(" {r}")) || c.contains(&format!(">{r}")) || c.contains(&format!("/{r}")) || c.contains(f) };

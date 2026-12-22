@@ -1075,3 +1075,8 @@ When a new bug is reported and fixed, add it here in the same change.
     that the worktree stays, and a row that is the only way to such work is kept. Tests:
     `clear_never_loses_work_that_is_not_merged`, `review_v2_a_finished_run_has_a_row_with_its_actions`,
     `now_clear_clears_for_every_device`.
+252. **A finished turn's work is taken when it ends** (CI after 0.16.0; the bug is older): a run that reached its budget as its
+    turn ended had its session ended before its row was made; the row had no files, so nothing was checked or reviewed.
+    A turn's answer, files and commands are captured with its end, never read later from a session that may be gone or
+    in its next turn; a step reads the cost before the session's state. Tests:
+    `a_turn_that_ends_while_its_budget_is_looked_at_keeps_its_files`, `recheck_v2_go_on_reviews_the_work_done_before_the_budget`.
