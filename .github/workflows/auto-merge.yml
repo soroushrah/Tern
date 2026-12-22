@@ -35,7 +35,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           REPO: ${{ github.repository }}
-          OWNER: ${{ github.repository_owner }}
+          OWNER: soroushrah
           SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           if [ -z "$GH_TOKEN" ]; then echo "Auto-merge is not set up (no RELEASE_TOKEN in the release environment): nothing merged."; exit 0; fi
