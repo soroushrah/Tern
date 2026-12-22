@@ -1084,3 +1084,17 @@ When a new bug is reported and fixed, add it here in the same change.
 253. **A debug start that fails always says why** (CI, 0.16.1): the debugger's "terminated" (its answer to being told to end)
     could be handled before the failure was written, and the session read "ended" with no reason. The reason is written
     first; only the user's Stop, or a program that ran, stays "ended". Test: `a_failed_start_says_why_when_the_debugger_ends_too`.
+254. **A web page is hidden only while something is really drawn over it** (the owner, 0.15.2: every page said "The page is
+    hidden while a card or popup is open" with nothing open, until Tern was quit). A bookmark's or a database connection's
+    form closed with Esc or a click beside it was still counted as open. What hides a page is what the frame draws
+    (`layers`), never a list of flags; a form goes with its popup; Esc closes every menu and card, wherever the keyboard
+    is. Test: `a_page_is_hidden_only_while_something_is_drawn_over_it`.
+255. **The chat starts as the person's settings say, like the standard clients** (0.17.0): `defaultMode` never applied, as
+    Tern always sent its own mode. The order is VS Code's (Tern's setting, the last picked, the person's Claude Code
+    settings on the machine that runs it, Claude Code's default); never a project's; model and effort only when chosen; a
+    member of a server never gets Skip permissions from the owner's settings. The rule for every engine: a flag only for a
+    person's choice. Tests: `a_new_session_starts_in_the_persons_mode`, `the_start_mode_of_the_persons_settings`,
+    `the_start_mode_follows_vs_codes_order`.
+256. **A machine's old Claude Code is seen and updated from Tern** (the owner: a remote project had no new models): the
+    button shows only when it is behind, runs the machine's own update, never by itself; no network or an older Tern there
+    shows nothing. Test: `claude_code_is_updated_from_the_chat_and_settings`.

@@ -13,7 +13,7 @@ pub fn state(msgs: serde_json::Value, extra: serde_json::Value) -> serde_json::V
     let mut sess = json!({"id": "s", "title": "Test", "mode": "acceptEdits", "msgs": msgs, "status": "done", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 1});
     if let (Some(o), Some(e)) = (sess.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
     json!({"projects": [{"id": "p", "name": "proj", "root": root.to_string_lossy(), "color": "#7aa2ff", "tabs": [], "sessions": [sess], "activeSession": "s", "split": "1", "panes": ["s"]}],
-        "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits"}, "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}, "showTree": true})
+        "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "startModeAsk": true}, "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}, "showTree": true})
 }
 
 /// (0.15.0) The project in its own folder (`tag`): for a test whose project's choices are read by folder (its network,
@@ -2734,7 +2734,7 @@ fn a_mac_asking_to_come_in_is_shown_and_can_be_allowed(cx: &mut TestAppContext) 
 /// With no project open (a Mac only being worked on from elsewhere), Settings still opens: Remote access is there.
 #[gpui_kit::test]
 fn settings_open_with_no_project(cx: &mut TestAppContext) {
-    let st = json!({"projects": [], "activeId": null, "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits"}, "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320}, "showTree": true});
+    let st = json!({"projects": [], "activeId": null, "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "startModeAsk": true}, "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320}, "showTree": true});
     let (h, ws) = open(cx, st);
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
@@ -3478,12 +3478,111 @@ fn web_pages_bookmarks_and_popups(cx: &mut TestAppContext) {
     assert_eq!((st.folder(&root).bookmarks.len(), st.bookmarks.len()), (0, 1), "moved to every project");
     // a popup over the page: the native page is hidden (and comes back after)
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
-    cx.update(|cx| ws.update(cx, |w, _| w.web_sync()));
+    frame(cx, h);
     assert!(cx.read(|cx| ws.read(cx).web.shown.is_none()), "hidden under the popup");
-    cx.update(|cx| ws.update(cx, |w, _| { w.overlay = None; w.web_sync(); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; cx.notify(); })); frame(cx, h);
     assert!(cx.read(|cx| ws.read(cx).web.shown.is_some()), "shown again");
     click(cx, h, "rail-webtabs");
     assert!(cx.read(|cx| ws.read(cx).web_mid_empty()), "pages hidden: Claude or the terminal may take the middle");
+}
+
+/// (0.17.0) A page stayed hidden with nothing open, until Tern was quit: "Edit bookmark" or the database connection
+/// form closed with Esc (or a click beside it) was still counted as open. What hides the page is what is drawn.
+#[gpui_kit::test]
+fn a_page_is_hidden_only_while_something_is_drawn_over_it(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    click(cx, h, "rail-web"); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let s = w.web.search.clone().unwrap(); s.update(cx, |s, cx| s.set_value("localhost:3000", window, cx)); })).unwrap();
+    click(cx, h, "web-go");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.show_claude = false; cx.notify(); })); frame(cx, h); frame(cx, h);
+    let shown = |cx: &mut TestAppContext| { frame(cx, h); frame(cx, h); cx.read(|cx| ws.read(cx).web.shown.is_some()) };
+    assert!(shown(cx), "the page shows");
+    // the bookmark's form, closed with Esc
+    click(cx, h, "web-star"); assert!(!shown(cx), "hidden under the form");
+    press(cx, h, "escape"); assert!(cx.read(|cx| ws.read(cx).overlay.is_none()));
+    assert!(shown(cx), "Esc closed the form: the page is back");
+    // the database connection's form
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.db_open_dialog(None, window, cx))).unwrap(); assert!(!shown(cx));
+    press(cx, h, "escape"); assert!(shown(cx), "and after a connection's form");
+    // a flag of something not drawn hides nothing (whatever leaves it set)
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.db_open_dialog(None, window, cx); w.overlay = None; cx.notify(); })).unwrap();
+    assert!(shown(cx), "only what is drawn counts");
+    // menus and cards hide it, and Esc closes each
+    let at = gpui_kit::point(px(200.), px(200.));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.sess_menu = Some(("s".into(), at)); cx.notify(); })); assert!(!shown(cx));
+    press(cx, h, "escape"); assert!(shown(cx), "a menu");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote.menu = true; cx.notify(); })); assert!(!shown(cx));
+    press(cx, h, "escape"); assert!(shown(cx), "the machines' menu");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.gh_signin = Some(("WDJB-MJHT".into(), "https://github.com/login/device".into())); cx.notify(); })); assert!(!shown(cx));
+    press(cx, h, "escape"); assert!(shown(cx), "a card: Esc is its Cancel");
+    // "Show Panels" while the panels are hidden is a small button, not a card
+    cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| w.zen_toggle(cx))).unwrap(); frame(cx, h);
+    assert!(drawn("zen-off") && !cx.read(|cx| ws.read(cx).layers_cover));
+}
+
+/// (0.17.0) A new session starts as VS Code's does: Tern's own setting, else the mode last picked and used, else what
+/// Claude Code's settings say; the model and effort are sent only when chosen.
+#[gpui_kit::test]
+fn a_new_session_starts_in_the_persons_mode(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({})); st["settings"]["claudeMode"] = json!("");
+    let (h, ws) = open(cx, st);
+    let new = |cx: &mut TestAppContext| { let s = cx.update(|cx| ws.update(cx, |w, cx| w.new_session(cx))); frame(cx, h); s };
+    let o = |cx: &mut TestAppContext, s: &str| cx.read(|cx| { let o = ws.read(cx).start_opts(s).unwrap(); (o.mode, o.model, o.effort) });
+    let mode = |cx: &mut TestAppContext, s: &str| cx.read(|cx| ws.read(cx).session_mode(s));
+    let s1 = new(cx);
+    assert_eq!(o(cx, &s1), (String::new(), None, None), "nothing chosen: Claude Code decides, on the machine that runs it");
+    assert_eq!(mode(cx, &s1), "manual");
+    // the chip says what that machine's settings say
+    cx.update(|cx| ws.update(cx, |w, cx| { w.claude_up.info.insert(String::new(), crate::core::claude_update::Info { version: "2.1.300".into(), start_mode: "plan".into(), ..Default::default() }); cx.notify(); }));
+    assert_eq!(mode(cx, &s1), "plan");
+    // Claude Code started: its mode is the conversation's from now on
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.on_engine(s1.clone(), crate::core::engine::EngineEv::Line(r#"{"type":"system","subtype":"init","session_id":"c1","model":"claude-opus-5-6","permissionMode":"acceptEdits","tools":["Read"]}"#.into()), window, cx))).unwrap();
+    assert_eq!((mode(cx, &s1).as_str(), o(cx, &s1).0.as_str()), ("acceptEdits", "acceptEdits"));
+    // picked with the chip and used: the next session starts there; Plan is for one session, and so is passing by
+    click(cx, h, &format!("mode-{s1}")); assert_eq!(mode(cx, &s1), "auto");
+    let s2 = new(cx); assert_eq!(o(cx, &s2).0, "", "not used yet");
+    cx.update(|cx| ws.update(cx, |w, _| w.mode_used(&s1)));
+    let s3 = new(cx); assert_eq!(o(cx, &s3).0, "auto");
+    click(cx, h, &format!("mode-{s3}")); assert_eq!(mode(cx, &s3), "plan");
+    cx.update(|cx| ws.update(cx, |w, _| w.mode_used(&s3)));
+    let s4 = new(cx); assert_eq!(o(cx, &s4).0, "auto", "Plan is not kept");
+    // Tern's own setting comes first
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_overlay("settings", window, cx); w.overlay.as_mut().unwrap().tab = "claude".into(); })).unwrap(); frame(cx, h);
+    click(cx, h, "startmode"); click(cx, h, "startmode:manual"); press(cx, h, "escape");
+    let s5 = new(cx); assert_eq!(o(cx, &s5).0, "manual");
+}
+
+/// (0.17.0) Update Claude Code: the button only when the machine is behind, its update in a terminal, then Restart; an
+/// install that cannot update itself says what it needs.
+#[gpui_kit::test]
+fn claude_code_is_updated_from_the_chat_and_settings(cx: &mut TestAppContext) {
+    use crate::core::claude_update::Info;
+    let _g = crate::backend::CLAUDE_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-clup-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+    let (f, at) = (d.join("claude"), d.to_string_lossy().to_string());
+    std::fs::write(d.join("latest"), "2.1.355\n").unwrap();
+    std::fs::write(&f, format!("#!/bin/sh\ncase \"$1\" in --version) if [ -e '{at}/new' ]; then echo '2.1.355 (Claude Code)'; else echo '2.1.300 (Claude Code)'; fi;; update) touch '{at}/new';; esac\n")).unwrap();
+    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    unsafe { std::env::set_var("TERN_CLAUDE_BIN", &f); std::env::set_var("TERN_CLAUDE_RELEASES", format!("file://{at}")); }
+    let (h, ws) = open(cx, state(json!([]), json!({}))); clear_probes(); frame(cx, h);
+    assert!(!drawn("clupdate-s"), "nothing known: nothing shown");
+    let i = crate::core::claude_update::info().unwrap();
+    assert!(i.behind() && i.cmd.ends_with("update") && i.start_mode == "manual", "{i:?}");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.claude_up.info.insert(String::new(), i); w.chat.live.insert("s".into()); cx.notify(); }));
+    clear_probes(); frame(cx, h); assert!(drawn("clupdate-s"));
+    click(cx, h, "clupdate-s");
+    let t0 = std::time::Instant::now();
+    while !d.join("new").exists() { assert!(t0.elapsed().as_secs() < 20, "the update ran in a terminal"); cx.run_until_parked(); frame(cx, h); std::thread::sleep(std::time::Duration::from_millis(50)); }
+    cx.executor().advance_clock(std::time::Duration::from_secs(4)); cx.run_until_parked(); clear_probes(); frame(cx, h);
+    assert!(!drawn("clupdate-s") && drawn("clrestart-s"), "updated: this session still runs the older one");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.kill("s"); cx.notify(); })); clear_probes(); frame(cx, h);
+    assert!(!drawn("clrestart-s"), "its next start is the new one");
+    // Homebrew: said, with its command, in Settings
+    cx.update(|cx| ws.update(cx, |w, cx| { w.claude_up.info.insert(String::new(), Info { version: "2.1.300".into(), latest: "2.1.352".into(), needs: "Installed with Homebrew: brew upgrade claude-code".into(), ..Default::default() }); cx.notify(); })); frame(cx, h);
+    click(cx, h, "clupdate-s"); clear_probes(); frame(cx, h);
+    assert!(drawn("clset-0") && drawn("clset-copy-0") && !drawn("clset-update-0"), "Settings → Claude says what it needs");
+    unsafe { std::env::remove_var("TERN_CLAUDE_BIN"); std::env::remove_var("TERN_CLAUDE_RELEASES"); }
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[gpui_kit::test]
@@ -6190,7 +6289,7 @@ fn review_073_the_sign_in_card_is_not_under_the_page(cx: &mut TestAppContext) {
     click(cx, h, "rc-gh-in");
     wait_for(cx, h, "the card with the code", |cx| cx.read(|cx| ws.read(cx).gh_signin.is_some()));
     crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
-    cx.update(|cx| ws.update(cx, |w, _| w.web_sync()));
+    frame(cx, h);
     let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied());
     let (code, copy, cancel, bar) = (get("gh-code"), get("gh-copy"), get("gh-cancel"), get("web-copy"));
     let (page_shown, on_web, tab) = cx.read(|cx| { let w = ws.read(cx); (w.web.shown.is_some(), w.center == crate::ui::shell::Center::Web, w.web.tabs.iter().map(|t| t.url.clone()).collect::<Vec<_>>()) });
@@ -6345,10 +6444,10 @@ fn recheck_073_claudes_card_and_the_sign_in_card_are_not_under_a_page(cx: &mut T
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let s = w.web.search.clone().unwrap(); s.update(cx, |s, cx| s.set_value("localhost:3000", window, cx)); })).unwrap();
     click(cx, h, "web-go");
-    cx.update(|cx| ws.update(cx, |w, _| { w.show_claude = false; w.web_sync(); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.show_claude = false; cx.notify(); })); frame(cx, h);
     let page = cx.read(|cx| ws.read(cx).web.shown.is_some());
     let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied());
-    let look = |cx: &mut TestAppContext| { crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); cx.update(|cx| ws.update(cx, |w, _| w.web_sync())); cx.read(|cx| ws.read(cx).web.shown.is_some()) };
+    let look = |cx: &mut TestAppContext| { crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); cx.read(|cx| ws.read(cx).web.shown.is_some()) };
     // Claude asks to make a codespace while the person looks at a page
     cx.update(|cx| ws.update(cx, |w, cx| { w.cs_claude_ask = Some((0, json!({"op": "codespace_create", "repo": "octo/shop"}), std::time::Instant::now())); cx.notify(); }));
     let page_with_claudes_card = look(cx);
@@ -6357,7 +6456,7 @@ fn recheck_073_claudes_card_and_the_sign_in_card_are_not_under_a_page(cx: &mut T
     cx.update(|cx| ws.update(cx, |w, cx| { w.cs_claude_ask = None; w.gh_signin = Some(("WDJB-MJHT".into(), "https://github.com/login/device".into())); cx.notify(); }));
     let page_with_sign_in = look(cx);
     let (code, cancel) = (get("gh-code"), get("gh-cancel"));
-    cx.update(|cx| ws.update(cx, |w, _| { w.gh_signin = None; w.web_sync(); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.gh_signin = None; cx.notify(); })); frame(cx, h);
     // the native page starts under its bar (the bar's 6 points of padding and its line) and fills the middle
     let page_top = bar.map(|b| b.origin.y + b.size.height + px(7.));
     let under = |b: Option<gpui_kit::Bounds<gpui_kit::Pixels>>| b.zip(page_top).is_some_and(|(b, top)| b.origin.y + b.size.height > top);

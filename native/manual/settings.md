@@ -70,7 +70,8 @@ The project's runtimes (0.8.5), like JetBrains' Project SDK and VS Code's interp
 ## Claude
 
 Defaults for Claude sessions (topic claude has the details):
-- "Default permission mode for new sessions": Ask / Auto-edit / Auto / Plan (default Auto-edit). Ask = Claude asks before every edit or command; Auto-edit = file edits go through, commands ask; Auto = Claude Code decides what is safe; Plan = Claude plans first and asks before changing anything. Each session can switch its mode in the chat.
+- "Default permission mode for new sessions": a list: Default / Ask / Auto-edit / Auto / Plan. (0.17.0) Default (what a new Tern has; before, Auto-edit, which became Default with this version) = the mode last picked in a chat, else the machine's Claude Code settings (`permissions.defaultMode`), else Ask; topic chat, "Permission modes". Ask = Claude asks before every edit or command; Auto-edit = file edits go through, commands ask; Auto = Claude Code decides what is safe; Plan = Claude plans first and asks before changing anything. Each session can switch its mode in the chat.
+- (0.17.0) "Claude Code" (first in the section): one row per machine (this device and each connected one): its version and "Latest", or "<now> → <latest>" with **Update** (runs `claude update` in a terminal on that machine; then the chat offers Restart Claude), or the command its install needs with "Copy command" (Homebrew). "Not known": no Claude Code there, or an older Tern.
 - "Model": Default / Opus / Sonnet / Haiku ("for new sessions"). Default = what Claude Code recommends for the user's plan. `/model` in a session picks any model for that session.
 - "Effort": Default / Low / Medium / High / Max ("how hard Claude thinks"). `/effort` changes it per session.
 - (0.15.0) There is no "Engine", "Live streaming" or "Keep Claude warm" any more: every session runs one engine (topic claude, "One engine"). Chat sessions are never ended for being idle.
@@ -167,7 +168,7 @@ network". Details in the remote topic ("Network through a machine").
 
 ## Claude → Account (0.9.9)
 
-Settings → Claude starts with **Account**:
+Settings → Claude has, after Claude Code's versions, **Account**:
 - "This device's sign-in": who is signed in (as `claude auth status` says) with "Sign in / Switch" (runs `claude auth
   login` in Tern's terminal).
 - Your keys and tokens, each "<name> (API key)" or "<name> (token: no claude.ai connectors)" with "Used by: …" and

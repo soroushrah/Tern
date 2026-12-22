@@ -61,6 +61,8 @@ pub struct Workspace {
     pub engines: std::sync::Arc<crate::core::engine::Engines>,
     pub tx: crate::core::engine::Tx,
     pub chat: crate::ui::chat::logic::Live,
+    /// (0.17.0) each machine's Claude Code: its version, the latest one, its update
+    pub claude_up: crate::ui::claudeup::ClaudeUp,
     pub panes_ui: std::collections::HashMap<String, crate::ui::chat::PaneUi>,
     pub window_active: bool,
     pub slash_cache: std::collections::HashMap<String, Vec<crate::core::files::Slash>>,
@@ -108,6 +110,8 @@ pub struct Workspace {
     pub cs_claude_ask: Option<(u64, serde_json::Value, std::time::Instant)>,
     /// (0.7.4) GitHub stops a connected codespace soon: (codespace, its name in Tern, when)
     pub cs_stop_note: Option<(String, String, u64)>,
+    /// (0.17.0) the popups drawn last cover what is under them (a web page hides)
+    pub layers_cover: bool,
     /// (0.11.0) Stop a codespace from the globe's menu: asked once (codespace, its name)
     pub cs_stop_ask: Option<(String, String)>,
     /// (0.11.0) a Tern Server's Team page
@@ -309,9 +313,9 @@ impl Workspace {
         // (0.13.0) the projects open now are known to Recent (an older Tern kept no list)
         for (r, n, m) in saved.projects.iter().map(|p| (p.root.clone(), p.name.clone(), crate::core::remote::split(&p.root).and_then(|(id, _)| saved.settings.remote_macs.iter().find(|m| m.id == id).map(|m| m.name.clone())).unwrap_or_default())).collect::<Vec<_>>() { crate::core::recent::known(&mut saved.recent, &r, &n, &m, 0); }
         let mut w = Workspace { wins: Default::default(), pkg: Default::default(), dbg: Default::default(), editx: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
-            engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: crate::ui::chat::logic::Live { plan_book, ..Default::default() }, panes_ui: Default::default(), window_active: true,
+            engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: crate::ui::chat::logic::Live { plan_book, ..Default::default() }, claude_up: Default::default(), panes_ui: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, focus_later: None,
-            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, cs_stop_ask: None, team_dlg: None, dd: None, copy_ask: None, commit_files: None, commit_amend: false, set_search: None, retheme: false, taking_back: Default::default(), sys_light, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
+            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, layers_cover: false, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, cs_stop_ask: None, team_dlg: None, dd: None, copy_ask: None, commit_files: None, commit_amend: false, set_search: None, retheme: false, taking_back: Default::default(), sys_light, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
         w.search_settings_changed();
         // database connections: this Mac's store
         w.db_refresh_store();
@@ -360,6 +364,7 @@ impl Workspace {
         self.fs_resync(cx);
         // back from installing or signing in elsewhere: look again
         if self.chat.health.as_ref().is_some_and(|h| !h.ok()) { self.check_claude_health(cx); }
+        if let Some(m) = self.project().map(|p| crate::ui::claudeup::machine_of(&p.root)) { self.claude_look(&m, false, cx); }
     }
     /// (0.12.0) Tern went to the back (no window of it in front).
     pub fn became_inactive(&mut self, cx: &mut Context<Self>) { if self.saved.settings.auto_save { self.flush_saves(cx); } }
@@ -1098,8 +1103,7 @@ impl Workspace {
         self.debug_tick(cx);
         // (0.12.0) the main window's own context; what lives in a window of its own is not shown here (ui/wins.rs)
         if main { self.wins_main_frame(window, cx); } else { self.wins_full_frame(win, cx); }
-        // native web pages: only the one to show now is visible (never over a popup or another view)
-        if main { self.web_sync(); } else { self.web_sync_win(); }
+        if main { self.web_refused(); }
         crate::ui::kit::set_view_width(window.viewport_size().width);
         // restore the open file of the active project (tabs are opened lazily, like today's Tern)
         if let Some(path) = self.project().and_then(|p| p.active.clone()) {
@@ -1171,6 +1175,8 @@ impl Workspace {
         };
         // (0.12.0) the popups, cards and menus are drawn in the window in use (this one, or a window of its own)
         let layers = if self.wins.layer == win || (main && self.wins.get(self.wins.layer).is_none()) { self.layers(&t, window, cx) } else { vec![] };
+        // native web pages: only the one to show now is visible (never over a popup or another view)
+        self.web_sync(win, !layers.is_empty() && self.layers_cover, cx);
         // (0.13.0) the window's title (Window menu, ⌘`, Mission Control): its project's name
         self.win_title(win, window);
         let root = div().size_full().relative().flex().flex_col().bg(t.bg).text_color(t.tx).font_family(SANS).text_size(px(14.))
@@ -1183,6 +1189,23 @@ impl Workspace {
             .children(layers);
         self.root_behavior(root, cx)
     }
+    /// The menus and small popups a click elsewhere (or Esc) closes; true when one was open.
+    pub fn close_menus(&mut self) -> bool {
+        self.ask_pop.take().is_some() | self.wins.tab_menu.take().is_some() | self.chat.sess_menu.take().is_some() | self.proj_menu.take().is_some() | self.remote.recent.menu.take().is_some() | std::mem::take(&mut self.remote.menu) | self.db.picker.take().is_some() | self.db.menu.take().is_some() | self.files.menu.take().is_some() | self.debug_close_popups() | self.run_close_popups()
+    }
+    /// (0.17.0) Esc closes what is drawn over the window, wherever the keyboard is: the open menus, else the card (its
+    /// Cancel / Later / OK). A question someone waits on (Allow / Deny) is answered with its buttons only; the popups
+    /// with a keyboard of their own (Settings, search, lists) close themselves.
+    pub fn escape_over(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.layers_cover || self.dd.is_some() || self.overlay.is_some() || self.choice.is_some() || self.popup.is_some() { return false }
+        let done = if self.close_menus() { true }
+            else if self.quit_ask { self.quit_ask = false; true }
+            else if self.db.confirm.is_some() { self.db_confirm_cancel(); true }
+            else { self.wins.where_ask.take().is_some() || self.wins.close_ask.take().is_some() || self.docker.confirm.take().is_some() || self.files.ask.take().is_some() || self.files.mover.take().is_some() || self.files.ai_new.take().is_some()
+                || self.web.cert.take().is_some() || self.copy_ask.take().is_some() || self.cs_stop_ask.take().is_some() || self.team_dlg.take().is_some() || self.gh_signin.take().is_some() || self.cs_stop_note.take().is_some() || (self.upd.card && { self.update_later(); true }) };
+        if done { cx.notify(); }
+        done
+    }
     /// (0.12.0) What every Tern window does with keys, actions and the mouse (the main window and windows of their own
     /// alike): each action acts in the window it came from (ui/wins.rs `act_in`).
     pub fn root_behavior(&self, d: gpui_kit::Div, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -1193,9 +1216,10 @@ impl Workspace {
             .capture_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| {
                 // (0.14.1) Esc during a tab drag cancels it, before whatever has the keyboard sees the key
                 if e.keystroke.key == "escape" && !w.wins.drag.is_idle() { w.drag_input(crate::ui::drag::Input::Cancel, Some(window), cx); cx.stop_propagation(); return }
+                if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() && w.escape_over(cx) { cx.stop_propagation(); return }
                 if w.web_key(e, window, cx) { cx.stop_propagation(); } }))
             .capture_any_mouse_down(cx.listener(|w, _, _, _| w.web_take_keyboard()))
-            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() | w.wins.tab_menu.take().is_some() | w.chat.sess_menu.take().is_some() | w.proj_menu.take().is_some() | w.remote.recent.menu.take().is_some() | std::mem::take(&mut w.remote.menu) | w.db.picker.take().is_some() | w.db.menu.take().is_some() | w.files.menu.take().is_some() | w.debug_close_popups() | w.run_close_popups() { cx.notify(); } }))
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.close_menus() { cx.notify(); } }))
             .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(|w, _, _, cx| { if w.chat.sess_menu.take().is_some() | w.proj_menu.take().is_some() | w.wins.tab_menu.take().is_some() { cx.notify(); } }))
             .on_scroll_wheel(cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() { cx.notify(); } }))
             .on_action(cx.listener(|w, _: &Save, window, cx| { w.act_in(window, cx); w.save_active(cx); }))
@@ -1234,6 +1258,12 @@ impl Workspace {
     /// (0.12.0) The popups, cards and menus over a window (drawn by the window in use).
     pub fn layers(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *t;
+        // (0.17.0) a form lives as long as the popup it is in, however that was closed (Esc, a click beside it, another
+        // popup): what is typed in one no longer shown is not kept
+        let kind = self.overlay.as_ref().map(|o| o.kind.as_str());
+        if kind != Some("dbconn") { self.db.dlg = None; }
+        if kind != Some("webbm") { self.web.dlg = None; }
+        if kind != Some("dkserver") { self.docker.dlg = None; }
         let ov = self.overlay_view(&t, window, cx);
         let choice = self.choice_view(&t, cx);
         let popup = self.popup.clone().map(|(title, img, z)| div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().key_context("Overlay")
@@ -1312,13 +1342,21 @@ impl Workspace {
         v.extend(self.files_overlays(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.web_overlays(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.keys_card(&t, cx).into_iter().map(|e| e.into_any_element()));
-        v.extend(self.chord_hint(&t).into_iter().map(|e| e.into_any_element()));
         v.extend(self.editx_popups(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.debug_popups(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.run_popups(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.recent_menu_view(&t, window, cx));
         v.extend(self.quit_card(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.tab_menu_view(&t, window, cx));
+        // what covers a page (it hides meanwhile); the small signs below do not
+        let was = std::mem::replace(&mut self.layers_cover, !v.is_empty());
+        // Esc must reach it: when what had the keyboard is gone (a closed form, a page), the window has it (looked at
+        // once this frame is drawn: a popup with a box of its own has the keyboard by then)
+        if self.layers_cover && !was {
+            cx.spawn_in(window, async move |w, cx| { let _ = w.update_in(cx, |w, window, cx| if w.layers_cover && let Some(f) = w.wins.root_focus.clone() && !f.contains_focused(window, cx) { window.focus(&f, cx); }); }).detach();
+        }
+        v.extend(self.chord_hint(&t).into_iter().map(|e| e.into_any_element()));
+        v.extend(self.zen_button(&t, cx));
         v
     }
 }

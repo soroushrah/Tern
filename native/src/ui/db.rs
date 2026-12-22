@@ -598,6 +598,7 @@ impl Workspace {
             .child(self.db_tab_body(t, window, cx))
             .into_any_element()
     }
+    pub fn db_confirm_cancel(&mut self) { if let Some(c) = self.db.confirm.take() { if c.act == Act::RunAll { self.db.queue.remove(&c.tab); } } }
     /// What floats over everything: the questions, a console's connection / database list, a cell's menu.
     pub fn db_overlays(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut v: Vec<AnyElement> = self.db_confirm_card(t, cx).into_iter().collect();
@@ -1064,7 +1065,7 @@ impl Workspace {
                 .child(div().text_size(px(13.)).text_color(t.mu).child(c.body.clone()))
                 .when(!c.sql.is_empty(), |d| d.child(div().p(px(8.)).rounded(px(8.)).bg(t.island2).font_family(MONO).text_size(px(12.)).max_h(px(120.)).overflow_hidden().child(c.sql.clone())))
                 .child(div().flex().justify_end().gap(px(8.))
-                    .child(div().id("dbq-cancel").relative().child(probe("dbq-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.db.confirm.take() { if c.act == Act::RunAll { w.db.queue.remove(&c.tab); } } cx.notify(); })))
+                    .child(div().id("dbq-cancel").relative().child(probe("dbq-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.db_confirm_cancel(); cx.notify(); })))
                     .child(div().id("dbq-run").relative().child(probe("dbq-run")).child(div().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).cursor_pointer().bg(if c.danger { t.red } else { t.clay }).text_color(gpui_kit::white()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(match c.act { Act::Run | Act::RunAll => "Run it", Act::Submit => "Save them", Act::DeleteRec(_) => "Delete it", Act::Quit => "Quit and roll back", Act::Disconnect(_) => "Disconnect and roll back", Act::CloseTab(_) => "Close and roll back" }))
                         .on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.db.confirm.take() { match c.act {
                             Act::Run => { let conn = w.db.tabs.iter().find(|t| t.id == c.tab).map(|t| t.conn.clone()).unwrap_or_default(); w.db_exec(&c.tab, &conn, c.sql, cx); }

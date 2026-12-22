@@ -125,12 +125,13 @@ impl Workspace {
             .on_click(cx.listener(|w, _, _, cx| { w.upd.card = true; cx.notify(); })).into_any_element())
     }
 
+    pub fn update_later(&mut self) { self.upd.card = false; if matches!(self.upd.st, St::Failed(None, _) | St::UpToDate) { self.upd.st = St::Idle; } }
     /// The card in the corner.
     pub fn update_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.upd.card { return None }
         let btn = |id: &str, label: &str, primary_btn: bool| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).h(px(30.)).px(px(14.)).flex().items_center().rounded(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
             .when(primary_btn, |d| d.bg(t.clay).text_color(t.on_clay)).when(!primary_btn, |d| d.bg(t.chip).text_color(t.tx).hover(|s| s.bg(t.hover))).child(label.to_string());
-        let later = btn("upd-later", "Later", false).on_click(cx.listener(|w, _, _, cx| { w.upd.card = false; if matches!(w.upd.st, St::Failed(None, _) | St::UpToDate) { w.upd.st = St::Idle; } cx.notify(); }));
+        let later = btn("upd-later", "Later", false).on_click(cx.listener(|w, _, _, cx| { w.update_later(); cx.notify(); }));
         let (title, body, actions): (String, Vec<AnyElement>, Vec<AnyElement>) = match &self.upd.st {
             St::Available(l) => {
                 let busy = self.any_claude_busy();

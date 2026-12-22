@@ -47,7 +47,7 @@ The Web panel shows web pages inside Tern (native macOS WebKit, Safari's engine)
 - Red badge "N error(s)" when the page's console has errors (tooltip "Errors in the page's console (Claude can read them)"). Warnings are not counted.
 - Star: outline when the page is not in the saved list (tooltip "Bookmark this page (⌘D)"), filled amber when it is (tooltip "Saved in the list: edit (⌘D)"). Click, ⌘D or Bookmarks → "Add Bookmark…": a page not saved yet opens "Add a page" filled with its title and address; a saved page opens its entry to edit (name, address, every project or only this one), never a second copy.
 - "Chrome" ("Open in Chrome"; Chrome from /Applications or ~/Applications, else the default browser: "Chrome is not installed: opened in your default browser"), Copy ("Copy the link", flash "Link copied").
-- While any card, popup or menu is open, the native page is hidden and the area reads "The page is hidden while a card or popup is open". "Loading…" shows at the top right while a page loads.
+- While any card, popup or menu is drawn over the window, the native page is hidden and the area reads "The page is hidden while a card or popup is open"; it is back as soon as that closes. (0.17.0) Esc closes the open menu or card wherever the keyboard is (a question Claude or another device waits on, Allow / Deny, is answered with its buttons). "Loading…" shows at the top right while a page loads.
 - No tab: "Open a page from the list, or type an address in its search box. Claude can open pages here, read them and see their errors."
 
 ## Find in page

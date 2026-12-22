@@ -295,17 +295,18 @@ impl Workspace {
         if self.web.active.as_deref() == Some(id) { self.web.active = self.web_visible().last().map(|t| t.id.clone()); }
         cx.notify();
     }
+    /// A site whose certificate WebKit refused since the last frame: asked about (the main window).
+    pub fn web_refused(&mut self) { if let Some(h) = crate::core::webtrust::take_refused().into_iter().last() { if !crate::core::webtrust::allowed(&h) { self.web.cert = Some(h); } } }
     /// Hide every page that is not the one to show now (another view, a hidden tab, or something drawn over it), and
-    /// unload pages beyond the few kept alive.
-    pub fn web_sync(&mut self) { self.web_sync_for(crate::ui::wins::MAIN) }
-    /// (0.12.0) The same for the window of its own drawing now.
-    pub fn web_sync_win(&mut self) { let id = self.wins.cur_id(); self.web_sync_for(id) }
-    fn web_sync_for(&mut self, win: u64) {
-        if win == crate::ui::wins::MAIN { if let Some(h) = crate::core::webtrust::take_refused().into_iter().last() { if !crate::core::webtrust::allowed(&h) { self.web.cert = Some(h); } } }
-        // popups are drawn in the window in use: only its page hides under them
-        // (0.13.0) every card modal_open() knows (the This Tab / New Tab question too), and the menus
-        let over = self.wins.layer == win && (self.modal_open() || self.web.cert.is_some() || self.gh_signin.is_some() || self.cs_claude_ask.is_some() || self.cs_stop_note.is_some() || self.cs_stop_ask.is_some() || self.team_dlg.is_some() || self.dd.is_some() || self.copy_ask.is_some() || self.overlay.is_some() || self.choice.is_some() || self.popup.is_some() || self.db.confirm.is_some() || self.docker.confirm.is_some() || self.quit_ask
-            || self.remote.menu || self.remote.ask.is_some() || self.files.menu.is_some() || self.files.ask.is_some() || self.files.mover.is_some() || self.files.ai_new.is_some() || self.db.picker.is_some() || self.db.menu.is_some() || self.chat.sess_menu.is_some() || self.ask_pop.is_some() || self.upd.card || self.wins.tab_menu.is_some());
+    /// unload pages beyond the few kept alive. For the window drawing now, once its popups are drawn: (0.17.0) `over`
+    /// is what this frame really draws over it (`layers`), never a list of flags (one left set hid every page for good).
+    pub fn web_sync(&mut self, win: u64, over: bool, cx: &mut Context<Self>) {
+        let was = self.web.shown.clone();
+        self.web_sync_for(win, over);
+        // the page's place says whether it is hidden: drawn again
+        if self.web.shown != was { cx.spawn(async move |w, cx| { let _ = w.update(cx, |_, cx| cx.notify()); }).detach(); }
+    }
+    fn web_sync_for(&mut self, win: u64, over: bool) {
         // (0.13.0) a project window shows its pages as the main window does
         let full = self.wins.is_whole(win);
         let mine = full || self.wins.cur_piece().is_some_and(|p| p.kind == "web" || (p.kind == "view" && p.id == "web"));

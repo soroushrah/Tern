@@ -387,11 +387,11 @@ impl Workspace {
     }
     fn history(&self, sid: &str) -> Vec<String> { let mut out: Vec<String> = vec![]; for m in self.sess(sid).map(|s| s.convo.msgs.as_slice()).unwrap_or(&[]) { if let Msg::User { text, .. } = m { if !text.trim().is_empty() && out.last() != Some(text) { out.push(text.clone()); } } } out }
     fn toggle_mode(&mut self, sid: &str, cx: &mut Context<Self>) {
-        let Some(s) = self.sess(sid) else { return };
-        let cur = if s.mode == "default" { "manual".to_string() } else { s.mode.clone() };
+        if self.sess(sid).is_none() { return }
+        let cur = self.session_mode(sid);
         let next = MODE_ORDER[(MODE_ORDER.iter().position(|m| *m == cur).map(|i| i + 1).unwrap_or(0)) % MODE_ORDER.len()];
         if next == "bypassPermissions" && !self.confirm_bypass { self.confirm_bypass_for = Some(sid.to_string()); cx.notify(); return }
-        self.set_mode(sid, next, cx);
+        self.set_mode(sid, next, cx); self.chat.mode_picked.insert(sid.to_string());
     }
     pub fn submit(&mut self, sid: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.draft(sid); let t = text.trim().to_string();
@@ -407,6 +407,7 @@ impl Workspace {
         }
         if t.starts_with('/') && imgs.is_empty() { let mut it = t[1..].splitn(2, char::is_whitespace); let name = it.next().unwrap_or("").to_string(); let rest = it.next().unwrap_or("").trim().to_string(); self.run_command(sid, &name, &rest, window, cx); return }
         self.set_text(sid, "", window, cx);
+        self.mode_used(sid);
         self.send(text, Some(sid.to_string()), imgs, cx);
     }
     /// A / command (ClaudePanel run()).
@@ -1055,7 +1056,7 @@ impl Workspace {
     fn composer(&mut self, t: &Theme, p: &crate::core::store::Project, s: &Session, multi: bool, ghost: Option<String>, input: Entity<TextareaState>, focused: bool, imgs: Vec<String>, improving: bool, undo: Option<String>, expand: bool, cx: &mut Context<Self>) -> AnyElement {
         let sid = s.id.clone(); let busy = is_busy(s);
         let draft_empty = self.draft(&sid).trim().is_empty();
-        let mode = mode_label(&s.mode).to_string();
+        let smode = self.session_mode(&s.id); let mode = mode_label(&smode).to_string();
         let rate = self.acct_seen(&sid).five;
         let l = |w: &mut Workspace, f: &dyn Fn(&mut Workspace, &str, &mut Window, &mut Context<Workspace>), sid: &str, window: &mut Window, cx: &mut Context<Workspace>| f(w, sid, window, cx);
         let _ = l;
@@ -1067,14 +1068,14 @@ impl Workspace {
         // an action (not a setting): a plain icon that lights up under the pointer, with its name in a tooltip
         let ghostb = |id: &str, tip: &'static str| chip(t).id(SharedString::from(format!("{id}-{sid}"))).relative().child(probe(format!("{id}-{sid}"))).px(px(8.)).bg(gpui_kit::transparent_black()).hover(|s| s.bg(t.hover).text_color(t.tx)).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx));
         // the mode in its color, also on the box's border: what Claude may do is visible at a glance
-        let mode_col = mode_color(t, &s.mode);
+        let mode_col = mode_color(t, &smode);
         // (0.10.0) the chip says the model; with none chosen yet "Model" (it said "model", which a newcomer took for a label)
         let comp_w = self.panes_ui.get(&sid).map(|u| u.comp_w.clone()).unwrap_or_default();
         let fit = toolbar_fit(comp_w.get());
         // (0.14.1) a change asked of a running Claude and not confirmed yet: "→ <model>"
         let model = match self.chat.model_change.get(&s.id) { Some(crate::core::models::Change::Requested(m)) => format!("→ {}", crate::core::models::label(m)), _ => self.session_model(&s.id).unwrap_or("Model".into()) }; static MODEL_TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"-\d.*$").unwrap()); let model = MODEL_TAIL.replace(model.trim_start_matches("claude-"), "").to_string();
         let mode_full = mode.clone();
-        let mode = mode_chip(&s.mode).to_string();
+        let mode = mode_chip(&smode).to_string();
         // one wrapping row: an item that does not fit moves to the next line by itself; send stays at the right end of the last line
         let more_open = fit == Fit::Tiny && self.panes_ui.get(&sid).is_some_and(|u| u.more_menu);
         let left = div().flex().flex_wrap().items_center().gap(px(6.))
@@ -1102,6 +1103,7 @@ impl Workspace {
             ;
         let row = left
             .child(chipb("model").child(model).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Model").build(window, cx)).on_click(on!(|w, s, window, cx| w.open_choice("model", s, window, cx))))
+            .children(self.claude_chip(t, &sid, &cwd, busy, cx))
             .child(chipb("effort").child(self.start_choice(&s.id).1.unwrap_or("Effort".into())).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Effort (how hard Claude thinks)").build(window, cx)).on_click(on!(|w, s, window, cx| w.open_choice("effort", s, window, cx))))
             .when_some(s.convo.ctx.zip(s.convo.window).filter(|(u, w)| *u > 0 && *w > 0), |d, (u, w)| d.child(context_ring(t, u, w).flex_none().relative().child(probe(format!("ring-{sid}"))).id(SharedString::from(format!("ring-{sid}"))).on_click(on!(|w, s, _, cx| w.open_screen(s, "context", cx)))))
             .when_some(rate, |d, r| d.child(chipb("meter").child(format!("{}%", if r.used > 1.0 { r.used.round() } else { (r.used * 100.).round() })).on_click(on!(|w, s, _, cx| w.open_screen(s, "usage", cx)))))
