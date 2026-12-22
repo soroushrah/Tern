@@ -10,7 +10,7 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 - "New Claude Session" (⌘⌥N, Tern.NewSession): a new session in this project (see Sessions).
 - "New Claude Session in a Git Worktree" (⌘⌥W, Tern.NewWorktreeSession): a new session working in its own git worktree and branch (see Worktree sessions).
 - "Send Selection to Claude" (⌘⌥K, Tern.SendToClaude): puts the editor selection into the message box as `@file#L10-20` followed by the code in a fence (the fence only when the selection spans under 60 lines); with no selection it inserts `@file `. It never sends: the user adds a question and presses Enter.
-- "Agent Mode: hide the file tree, give Claude the room" (⌘⌥A, Tern.AgentMode): hides the file tree, shows the Claude panel and maximizes it. Pressing it again brings the tree back and un-maximizes.
+- "Agent Mode: hide the file tree, give Claude the room" (⌘⌥A, Tern.AgentMode): hides the file tree, shows the Claude panel and maximizes it. Pressing it again brings the tree back (if it was shown before) and un-maximizes.
 - In a chat pane (fixed keys): ⌘F find in chat, ⌃C stop, ⌃O expand/collapse all tool calls, ⌃B send the running command to the background, ⌘⇧I improve the prompt.
 
 ## The Claude panel: docking, maximizing, hiding

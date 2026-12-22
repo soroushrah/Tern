@@ -3888,6 +3888,12 @@ fn claudes_tern_tools_answer_from_the_window(cx: &mut TestAppContext) {
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(format!("{root}/src/app.ts")));
     let v = ask(cx, "tern_view", json!({})).unwrap();
     assert!(v.contains("src/app.ts") && v.contains("line 1"), "{v}");
+    // (0.17.1) a view asked for is shown in place of the file tree, also when it is shown already (Review was hidden then)
+    cx.update(|cx| ws.update(cx, |w, _| w.show_tree()));
+    for (v, b) in [("docker", "rail-docker"), ("review", "rail-review"), ("review", "rail-review"), ("web", "rail-web"), ("agents", "rail-agents"), ("database", "rail-db")] {
+        assert!(ask(cx, "tern_open", json!({"view": v})).is_ok()); assert_eq!(rail_now(cx, h), (vec![b], vec![b]), "tern_open {v}");
+    }
+    assert!(ask(cx, "tern_open", json!({"view": "editor"})).is_ok()); assert_eq!(rail_now(cx, h), (vec![], vec![]), "the editor, the tree stays off");
     assert!(ask(cx, "tern_open", json!({"view": "settings:keymap"})).is_ok());
     assert_eq!(cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.tab.clone())), Some("keymap".into()));
     cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; cx.notify(); }));
@@ -7765,6 +7771,101 @@ fn every_rail_button_hides_its_view_on_a_second_click(cx: &mut TestAppContext) {
         click(cx, h, b); frame(cx, h);
         assert!(center(cx) == Center::Editor, "{b} clicked again hides its view");
     }
+}
+
+/// The rail's views (Project files, Review, Agents, Docker, Web, Databases): what is lit, and what the window draws.
+pub(crate) const RAIL: [(&str, &str); 6] = [("rail-project", "treebody"), ("rail-review", "view-review"), ("rail-agents", "view-agents"), ("rail-docker", "dk-add"), ("rail-web", "web-add"), ("rail-db", "db-add")];
+pub(crate) fn rail_now(cx: &mut TestAppContext, h: AnyWindowHandle) -> (Vec<&'static str>, Vec<&'static str>) {
+    frame(cx, h); clear_probes(); frame(cx, h);
+    (RAIL.iter().filter(|b| drawn(&format!("lit-{}", b.0))).map(|b| b.0).collect(), RAIL.iter().filter(|b| drawn(b.1)).map(|b| b.0).collect())
+}
+/// After `what`: only `want` is lit and only it is drawn (None: nothing). A wrong state is added to `bad`.
+fn rail_is(cx: &mut TestAppContext, h: AnyWindowHandle, bad: &mut Vec<String>, what: &str, want: Option<&str>) {
+    let (lit, shown) = rail_now(cx, h); let want: Vec<&str> = want.into_iter().collect();
+    if lit != want || shown != want { bad.push(format!("{what}: lit {lit:?}, shown {shown:?}, wanted {want:?}")); }
+}
+/// Start with none of them on, by real clicks only.
+fn rail_off(cx: &mut TestAppContext, h: AnyWindowHandle) { for _ in 0..8 { let (lit, _) = rail_now(cx, h); match lit.last() { Some(b) => click(cx, h, b), None => return } } panic!("the rail cannot be switched off"); }
+
+/// (0.17.1) The rail's views are one group, as VS Code's Activity Bar: at most one is on, another one takes its place,
+/// a second click hides it and nothing earlier comes back (reported: the previous one stayed lit and came back).
+#[gpui_kit::test]
+fn the_rails_views_are_one_group(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    let mut bad = vec![];
+    // every ordered pair, then hiding the second
+    for (a, _) in RAIL { for (b, _) in RAIL { if a == b { continue }
+        rail_off(cx, h);
+        click(cx, h, a); rail_is(cx, h, &mut bad, a, Some(a));
+        click(cx, h, b); rail_is(cx, h, &mut bad, &format!("{a} > {b}"), Some(b));
+        click(cx, h, b); rail_is(cx, h, &mut bad, &format!("{a} > {b} > {b}"), None);
+    } }
+    // triples, each hidden at the end
+    for [a, b, c] in [["rail-project", "rail-db", "rail-web"], ["rail-project", "rail-review", "rail-docker"], ["rail-db", "rail-project", "rail-agents"], ["rail-web", "rail-db", "rail-project"], ["rail-docker", "rail-agents", "rail-review"]] {
+        rail_off(cx, h);
+        for x in [a, b, c] { click(cx, h, x); rail_is(cx, h, &mut bad, &format!("{a} > {b} > {c}, at {x}"), Some(x)); }
+        click(cx, h, c); rail_is(cx, h, &mut bad, &format!("{a} > {b} > {c} > hide"), None);
+    }
+    // Claude and the terminal are on their own: they change nothing in the group
+    let claude = cx.read(|cx| ws.read(cx).show_claude);
+    click(cx, h, "rail-project"); click(cx, h, "rail-db");
+    assert_eq!(cx.read(|cx| ws.read(cx).show_claude), claude);
+    assert!(bad.is_empty(), "{} wrong:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// (0.17.1) The same whatever way the view changes: keys, menu actions, a file opened, New File, Hide All Panels, Agent
+/// Mode, open pages and consoles with their own button, another project.
+#[gpui_kit::test]
+fn the_rails_views_follow_every_other_way_too(cx: &mut TestAppContext) {
+    let (h, ws, r) = ex_open(cx, "railways", &[("a.ts", "a\n"), ("b.ts", "b\n")], "classic");
+    let mut bad = vec![];
+    let tree = Some("rail-project");
+    rail_off(cx, h);
+    let k = ex_key(cx, &ws, "ActivateProjectToolWindow");
+    for (b, _) in &RAIL[1..] {
+        // the tree's key: in place of the view, then off
+        click(cx, h, b); press(cx, h, &k); rail_is(cx, h, &mut bad, &format!("{b}, the tree's key"), tree);
+        // the view again, a file opened from it, the tree stays off
+        click(cx, h, b); rail_is(cx, h, &mut bad, &format!("tree > {b}"), Some(b));
+        let f = format!("{r}/b.ts"); cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&f, window, cx))).unwrap();
+        rail_is(cx, h, &mut bad, &format!("a file opened from {b}"), None);
+        press(cx, h, &k); press(cx, h, &k); rail_is(cx, h, &mut bad, "the tree's key twice", None);
+        // Select Opened File and New File show the tree in place of the view
+        for id in ["SelectOpenedFileInProjectView", "Tern.NewFile"] { click(cx, h, b); ex_act(cx, h, &ws, id); rail_is(cx, h, &mut bad, &format!("{b}, {id}"), tree); cx.update(|cx| ws.update(cx, |w, _| w.files.edit = None)); }
+        // Hide All Panels and back, from the view
+        click(cx, h, b); ex_act(cx, h, &ws, "HideAllWindows"); rail_is(cx, h, &mut bad, &format!("{b}, hide all"), None);
+        ex_act(cx, h, &ws, "HideAllWindows"); rail_is(cx, h, &mut bad, &format!("{b}, hide all and back"), None);
+        // Agent Mode and back, from the view
+        click(cx, h, b); ex_act(cx, h, &ws, "Tern.AgentMode"); rail_is(cx, h, &mut bad, &format!("{b}, agent mode"), None);
+        ex_act(cx, h, &ws, "Tern.AgentMode"); rail_is(cx, h, &mut bad, &format!("{b}, agent mode and back"), None);
+    }
+    // from the tree, both bring it back
+    click(cx, h, "rail-project");
+    for id in ["HideAllWindows", "Tern.AgentMode"] { ex_act(cx, h, &ws, id); rail_is(cx, h, &mut bad, id, None); ex_act(cx, h, &ws, id); rail_is(cx, h, &mut bad, &format!("{id} and back"), tree); }
+    // the views' own actions
+    for (id, b) in [("Tern.Agents", "rail-agents"), ("Tern.ReviewChanges", "rail-review")] {
+        ex_act(cx, h, &ws, "SelectOpenedFileInProjectView"); ex_act(cx, h, &ws, id); rail_is(cx, h, &mut bad, id, Some(b));
+        ex_act(cx, h, &ws, id); rail_is(cx, h, &mut bad, &format!("{id} twice"), None);
+    }
+    // a page open, its tabs hidden and shown: only Web is on; then the tree, then Web hidden
+    click(cx, h, "rail-project");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.web_open("http://localhost:1/", cx); })); rail_is(cx, h, &mut bad, "a page opened", Some("rail-web"));
+    click(cx, h, "rail-webtabs"); rail_is(cx, h, &mut bad, "its tabs hidden", Some("rail-web"));
+    click(cx, h, "rail-db"); rail_is(cx, h, &mut bad, "Web > Databases", Some("rail-db")); assert!(!drawn("rail-webtabs"));
+    click(cx, h, "rail-db"); rail_is(cx, h, &mut bad, "Web > Databases > hide", None);
+    // the open files' button comes back to the files, without the tree
+    click(cx, h, "rail-docker"); click(cx, h, "rail-files"); rail_is(cx, h, &mut bad, "Docker > Files", None);
+    // the tree has the keyboard and is hidden (its key, another view): the next key still works
+    let keys = |cx: &mut TestAppContext| cx.update_window(h, |_, window, cx| { let f = ws.read(cx).tree_focus.clone(); window.focus(&f, cx); }).unwrap();
+    click(cx, h, "rail-project"); keys(cx); press(cx, h, &k); rail_is(cx, h, &mut bad, "the tree's key in the tree", None);
+    press(cx, h, &k); rail_is(cx, h, &mut bad, "and again", tree);
+    keys(cx); click(cx, h, "rail-db"); press(cx, h, &k); rail_is(cx, h, &mut bad, "tree with the keyboard > Databases > the tree's key", tree);
+    keys(cx); ex_act(cx, h, &ws, "Tern.AgentMode"); press(cx, h, &k); rail_is(cx, h, &mut bad, "tree with the keyboard > agent mode > the tree's key", tree);
+    click(cx, h, "rail-project");
+    // what is saved for the next start is what is shown
+    click(cx, h, "rail-project"); click(cx, h, "rail-web"); assert!(!cx.read(|cx| ws.read(cx).saved.show_tree), "a restart opens on the files, the tree hidden");
+    assert!(bad.is_empty(), "{} wrong:\n{}", bad.len(), bad.join("\n"));
+    let _ = std::fs::remove_dir_all(&r);
 }
 
 /// A note in the chat stays inside the chat (reported: a finished background command's note carried the whole command,

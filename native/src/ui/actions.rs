@@ -117,11 +117,11 @@ impl Workspace {
             "Tern.ProjectSettings" => { if let Some(pid) = self.project().map(|p| p.id.clone()) { self.open_proj_dlg(&pid, cx); } }
             "Tern.ProjectNetwork" => { if let Some(pid) = self.project().map(|p| p.id.clone()) { self.open_net_dlg(&pid, cx); } }
             "Tern.ProjectAccount" => { if let Some(pid) = self.project().map(|p| p.id.clone()) { self.open_acct_dlg(&pid, cx); } }
-            "SelectOpenedFileInProjectView" => { self.saved.show_tree = true; self.center = Center::Editor; self.tree_reveal(true); }
+            "SelectOpenedFileInProjectView" => { self.show_tree(); self.tree_reveal(true); }
             "Tern.PreviousProject" | "Tern.NextProject" => self.cycle_project(id == "Tern.NextProject", window, cx),
             "Back" | "Forward" => self.nav_back(if id == "Back" { -1 } else { 1 }, window, cx),
-            "ActivateProjectToolWindow" => { self.saved.show_tree = !self.saved.show_tree; self.persist(); }
-            "Tern.Agents" => { if self.center == crate::ui::shell::Center::Agents { self.center = crate::ui::shell::Center::Editor; } else { self.open_agents(cx); } }
+            "ActivateProjectToolWindow" => self.toggle_tree(cx),
+            "Tern.Agents" => self.toggle_view(Center::Agents, cx),
             "Synchronize" => { self.fs_resync(cx); self.flash("Reloaded from disk", cx); }
             "Tern.Inbox" => { self.agents.page = crate::ui::agents::Page::Inbox(None); self.open_agents(cx); }
             "ActivateTerminalToolWindow" => { if self.proj_terms().next().is_none() { self.open_term(cx); } else { self.show_term = !self.show_term; } }
@@ -133,12 +133,17 @@ impl Workspace {
                 else { self.show_claude = false; if let Some((_, st)) = self.active_editor() { st.update(cx, |s, cx| s.focus(window, cx)); } }
             }
             "Tern.SendToClaude" => { if let Some(r) = self.selection_ref(cx) { self.ask_claude(r, window, cx); } }
-            "Tern.AgentMode" => { let enter = self.saved.show_tree || !self.show_claude; self.saved.show_tree = !enter; self.show_claude = true; self.saved.layout.claude_max = enter; self.persist(); }
+            "Tern.AgentMode" => {
+                // (0.17.1) the second time brings the tree back only if it was on
+                let on = self.center == Center::Editor && !self.saved.show_tree && self.show_claude && self.saved.layout.claude_max;
+                if on { self.saved.show_tree = self.editx.agent_tree.take().unwrap_or(true); } else { self.editx.agent_tree = Some(self.saved.show_tree && self.center == Center::Editor); self.saved.show_tree = false; }
+                self.center = Center::Editor; self.show_claude = true; self.saved.layout.claude_max = !on; self.persist();
+            }
             "Tern.NewWorktreeSession" => { self.new_worktree_session(cx); self.show_claude = true; }
             // (0.11.1) File → New File…: in the folder chosen in the file tree, else the project's own folder
-            "Tern.NewFile" => { if let Some(p) = self.project() { let d = p.sel_dir.clone().unwrap_or(p.root.clone()); self.saved.show_tree = true; self.files_start_new(&d, false, window, cx); } }
+            "Tern.NewFile" => { if let Some(p) = self.project() { let d = p.sel_dir.clone().unwrap_or(p.root.clone()); self.show_tree(); self.files_start_new(&d, false, window, cx); } }
             "Tern.Run" => self.open_overlay("run", window, cx), "Tern.NewSession" => { self.new_session_ui(cx); } "Tern.SwitchProject" => self.open_overlay("switcher", window, cx),
-            "Tern.ReviewChanges" => { self.center = if self.center == Center::Review { Center::Editor } else { Center::Review }; self.review = None; }
+            "Tern.ReviewChanges" => { self.toggle_view(Center::Review, cx); self.review = None; }
             "ReformatCode" => self.reformat(window, cx),
             "ShowSettings" => self.open_overlay("settings", window, cx),
             "ActivateProblemsViewToolWindow" => self.open_overlay("problems", window, cx),
@@ -208,7 +213,9 @@ impl Workspace {
         // the keyboard goes to that project (the next key steps on): its open file, else its file tree, else Claude's box
         if let Some((_, st)) = self.active_editor() { st.update(cx, |s, cx| s.focus(window, cx)); }
         else if self.saved.show_tree { let f = self.tree_focus.clone(); window.focus(&f, cx); }
-        else if let Some(sid) = self.project().and_then(|p| p.active_session.clone()) { self.focus_box(&sid, window, cx); }
+        else if let Some(sid) = self.project().and_then(|p| p.active_session.clone()).filter(|s| self.show_claude && self.panes_ui.contains_key(s)) { self.focus_box(&sid, window, cx); }
+        // (0.17.1) none of them shown: the window itself (what had it is gone, and the next key was lost)
+        else if let Some(f) = self.wins.root_focus.clone() { window.focus(&f, cx); }
     }
     fn focus_box(&mut self, sid: &str, window: &mut Window, cx: &mut Context<Self>) { if let Some(u) = self.panes_ui.get(sid) { let i = u.input.clone(); i.update(cx, |s, cx| s.focus(window, cx)); } }
     /// `@file#Lx-y` plus the code itself for short selections (selectionRef).

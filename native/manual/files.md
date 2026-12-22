@@ -5,7 +5,7 @@ The file tree (left of the editor) shows the project's folders and files and is 
 ## Showing the tree
 
 - Rail Folder button, or "Toggle Project Panel" (default ⌘1), shows / hides it. "Agent Mode: hide the file tree, give Claude the room" (⌘⌥A) hides it and maximizes Claude.
-- It is shown only while the center view is the Editor (Databases / Docker / Web show their own side panel there). The rail Folder button returns to the Editor with the tree.
+- It is shown only while the center view is the Editor (Databases / Docker / Web show their own side panel there). The rail Folder button or ⌘1 returns to the Editor with the tree; hiding such a view does not bring the tree back (0.17.1).
 - Header: project color dot, project name, and the git branch.
 - Width: drag its right edge (160–520 px).
 

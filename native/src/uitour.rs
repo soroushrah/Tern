@@ -191,6 +191,10 @@ fn steps(t: &mut Tour) {
     reset(t); t.ws(|w, cx_w, cx| { w.dbg.shown = true; let _ = cx_w; cx.notify(); }); t.shot("debug-panel");
     reset(t); t.ws(|w, window, cx| { w.pkg_dialog_open(false, window, cx); cx.notify(); }); t.shot("packages-add");
     reset(t); t.ws(|w, _, cx| { w.show_term = true; cx.notify(); }); t.shot("terminal");
+    // (0.17.1) the rail's views, one at a time
+    reset(t); t.ws(|w, _, _| w.show_tree()); t.shot("rail-1-files");
+    t.ws(|w, _, cx| w.toggle_view(crate::ui::shell::Center::Database, cx)); t.shot("rail-2-databases");
+    t.ws(|w, _, cx| w.toggle_view(crate::ui::shell::Center::Database, cx)); t.shot("rail-3-hidden");
     // (0.10.1) Find in Files from a clicked folder
     reset(t); t.ws(|w, window, cx| { let d = w.project().map(|p| format!("{}/src", p.root)).unwrap_or_default(); w.files_click(&d, true, false, false, window, cx); w.run_keymap_action("FindInPath", window, cx); cx.notify(); });
     t.ws(|w, window, cx| { if let Some(i) = w.overlay.as_ref().and_then(|o| o.input.clone()) { i.update(cx, |s, cx| s.set_value("main", window, cx)); } w.search_query(cx); cx.notify(); });

@@ -1211,13 +1211,15 @@ fn tool_reply(a: &serde_json::Value) {
 /// End a session's Claude (or a terminal): every device showing it hears that it ended; it starts again, resuming, at
 /// the next message.
 pub(crate) fn end_session(inner: &Arc<Inner>, key: &str, sid: &str, skip: Option<u64>) {
+    // (0.17.1) which task this ends: read now, before the session's next one can start (Go on, a message right after)
+    let task = if key == sid { super::serverteam::working_task(inner, sid) } else { None };
     // a tab this machine opened, closed on a device: gone for every device
     if let Some(t) = key.strip_prefix("srv/") { inner.tabs.lock().unwrap().retain(|x| x.tid != t); }
     if let Some(mut s) = inner.sess.lock().unwrap().remove(key) { s.stdin.take();
         if !s.done { let seq = s.next + 1; fan_out(&mut s, sid, seq, &SessEv::Exited(-1), skip); }
         if !s.done { if s.pty.is_some() { end_terminal(&mut s); } else { unsafe { libc::kill(s.pid as i32, libc::SIGTERM); } } } }
     // a Claude a device ended (Stop, a restart, a rewind, a new account): its task ends as stopped
-    if key == sid { let (i, s2) = (inner.clone(), sid.to_string()); std::thread::spawn(move || super::serverteam::session_stopped(&i, &s2)); }
+    if let Some(t) = task { let (i, s2) = (inner.clone(), sid.to_string()); std::thread::spawn(move || { #[cfg(test)] std::thread::sleep(std::time::Duration::from_millis(super::serverruns::STOP_GAP.load(std::sync::atomic::Ordering::Relaxed))); super::serverteam::session_stopped(&i, &s2, &t) }); }
 }
 /// This device's sessions whose Claude runs now on another account than the one it would start with: (sid, title).
 /// (0.10.0) Each against its own project's account: one on the project's own key is not stale (it was restarted after
