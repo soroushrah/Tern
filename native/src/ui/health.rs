@@ -21,6 +21,8 @@ impl Workspace {
         // the machine the shown project is on: this Mac, or a server / another Mac (its Claude Code runs the sessions)
         let root = self.project().map(|p| p.root.clone()).filter(|r| crate::core::remote::is_remote(r));
         self.chat.health_on = root.as_ref().map(|r| self.machine_name(r));
+        // (0.17.0) its version against the latest, and the mode its sessions start in
+        self.claude_look(&root.as_deref().map(crate::ui::claudeup::machine_of).unwrap_or_default(), false, cx);
         let look = self.health_look(root);
         cx.spawn(async move |w, cx| {
             let h = cx.background_executor().spawn(async move { look() }).await.unwrap_or(Health::Ok { version: String::new() });

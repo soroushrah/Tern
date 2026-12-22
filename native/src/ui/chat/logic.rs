@@ -124,6 +124,8 @@ pub struct Live {
     pub sess_rename: Option<(String, gpui_kit::Entity<gpui_component::input::InputState>)>,
     pub rename_sub: Option<gpui_kit::Subscription>,
     /// Is Claude Code installed, new enough and signed in? (None: not checked yet)
+    /// (0.17.0) sessions whose mode the person picked since their last message (`mode_used`)
+    pub mode_picked: std::collections::HashSet<String>,
     pub health: Option<crate::core::claude_health::Health>,
     /// the machine `health` is about (a server or another Mac); None: this Mac
     pub health_on: Option<String>,
@@ -151,7 +153,7 @@ fn to_blocks(text: &str, images: &[String]) -> Value {
 pub fn blank_session(w: &Workspace, title: String) -> Session { blank(w, title) }
 fn blank(w: &Workspace, title: String) -> Session {
     let st = &w.saved.settings;
-    Session { id: store::uid(), title, mode: st.claude_mode.clone(), model_pref: Some(st.model.clone()).filter(|m| !m.is_empty()), effort: Some(st.effort.clone()).filter(|e| !e.is_empty()),
+    Session { id: store::uid(), title, mode: st.start_mode().into(), model_pref: Some(st.model.clone()).filter(|m| !m.is_empty()), effort: Some(st.effort.clone()).filter(|e| !e.is_empty()),
         convo: Convo::default(), ..Default::default() }
 }
 fn slim(msgs: &[Msg]) -> Vec<Msg> {
@@ -359,12 +361,15 @@ impl Workspace {
     // ---------------------------------------------------------------- processes
     pub fn kill(&mut self, sid: &str) {
         // (a session on another machine sends no end back to the device that stopped it: nothing to wait for)
+        self.claude_up.restart.remove(sid);
         if self.chat.live.remove(sid) { if !crate::core::remote::is_remote(&self.cwd_for(sid)) { self.chat.intentional_stop.insert(sid.to_string()); } self.engines.stop(sid); }
     }
     pub fn ensure_live(&mut self, sid: &str) -> Result<(), String> {
         if self.chat.live.contains(sid) && self.engines.alive(sid) { return Ok(()) }
         let o = self.start_opts(sid)?;
         self.engines.start(sid, o, self.tx.clone())?;
+        // (it runs what is installed now)
+        self.claude_up.restart.remove(sid);
         self.chat.live.insert(sid.to_string()); self.chat.model_fixed.remove(sid); self.chat.model_said.remove(sid);
         let n = self.sess(sid).map(|s| s.convo.msgs.len()).unwrap_or(0); self.chat.proc_from.insert(sid.to_string(), n);
         if let Some(s) = self.sess_mut(sid) { s.fork = false; s.convo.last_total = 0.0; s.restart = false; }
@@ -500,6 +505,21 @@ impl Workspace {
             s.convo.status = if pending { Status::Waiting } else { Status::Working };
         }
         cx.notify();
+    }
+    /// (0.17.0) The mode a session is in (its chip, a worker's mode): the one chosen for it, else what Claude Code said it
+    /// runs in, else the one it will start in (its machine's Claude Code settings; "manual": Claude Code's default).
+    pub fn session_mode(&self, sid: &str) -> String {
+        let Some(s) = self.sess(sid) else { return "manual".into() };
+        let m = if !s.mode.is_empty() { s.mode.clone() } else { s.convo.info.as_ref().and_then(|i| i.permission_mode.clone()).filter(|m| !m.is_empty())
+            .or_else(|| self.claude_up.info.get(&crate::ui::claudeup::machine_of(&self.cwd_for(sid))).map(|i| i.start_mode.clone())).unwrap_or_default() };
+        if m.is_empty() || m == "default" { "manual".into() } else { m }
+    }
+    /// The person picked a mode with the chip (or ⇧Tab): the last one picked is where new sessions start, as in VS Code.
+    /// It counts once a message is sent in it (passing through Auto on the way to Plan is not picking Auto).
+    pub fn mode_used(&mut self, sid: &str) {
+        if !self.chat.mode_picked.remove(sid) { return }
+        let m = self.session_mode(sid);
+        if matches!(m.as_str(), "manual" | "acceptEdits" | "auto") && self.saved.settings.last_mode != m { self.saved.settings.last_mode = m; self.persist(); }
     }
     pub fn set_mode(&mut self, sid: &str, mode: &str, cx: &mut Context<Self>) {
         if self.sess(sid).is_none() { return }
@@ -923,6 +943,8 @@ impl Workspace {
             }
             _ => {}
         }
+        // (0.17.0) no mode was chosen: the one Claude Code started in is this conversation's from now on
+        if let Ev::Init { info, .. } = &ev { if let Some(m) = info.permission_mode.clone().filter(|m| !m.is_empty()) { if let Some(s) = self.sess_mut(id).filter(|s| s.mode.is_empty()) { s.mode = if m == "default" { "manual".into() } else { m }; } } }
         let reports_model = matches!(ev, Ev::Init { .. } | Ev::Model { .. });
         if let Some(s) = self.sess_mut(id) { session::reduce(&mut s.convo, ev, claude::now_ms()); }
         if reports_model { self.model_check(id, cx); }

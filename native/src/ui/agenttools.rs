@@ -84,7 +84,7 @@ impl Workspace {
             "tern_new_session" => {
                 let s = |k: &str| a[k].as_str().map(str::to_string).filter(|x| !x.is_empty());
                 // a worker gets the permission mode of the session that adds it (its manager), unless asked for another
-                let mine = me.as_deref().and_then(|m| self.sess(m)).map(|x| x.mode.clone()).filter(|m| !m.is_empty());
+                let mine = me.as_deref().filter(|m| self.sess(m).is_some()).map(|m| self.session_mode(m));
                 let mode = crate::core::team::worker_mode(s("mode").as_deref(), mine.as_deref());
                 match self.team_new_session_in(&pid, a["title"].as_str().unwrap_or(""), s("model"), s("effort"), mode, a["worktree"].as_bool().unwrap_or(false), a["repo"].as_str().unwrap_or(""), cx) {
                     Err(e) => reply(Err(e)),

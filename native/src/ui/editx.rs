@@ -466,7 +466,7 @@ impl Workspace {
     }
 
     // -------------------------------------------------------------------------------------------- drawing
-    /// The popups of this module and the "Show Panels" button while they are hidden.
+    /// The popups of this module.
     pub fn editx_popups(&mut self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out = vec![];
         if let Some(p) = &self.editx.pick {
@@ -510,11 +510,11 @@ impl Workspace {
                     .child(div().id("peek-body").p(px(10.)).max_h(px(360.)).overflow_y_scroll().overflow_x_hidden().font_family(MONO).text_size(px(13.)).text_color(t.tx).flex().flex_col().children(lines)))
                 .into_any_element());
         }
-        if self.editx.zen.is_some() {
-            out.push(div().absolute().bottom(px(38.)).right(px(18.)).child(div().id("zen-off").relative().child(probe("zen-off")).child(chip(t).cursor_pointer().child("Show Panels (Esc)"))
-                .on_click(cx.listener(|w, _, _, cx| w.zen_toggle(cx)))).into_any_element());
-        }
         out
+    }
+    pub fn zen_button(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.editx.zen.is_some().then(|| div().absolute().bottom(px(38.)).right(px(18.)).child(div().id("zen-off").relative().child(probe("zen-off")).child(chip(t).cursor_pointer().child("Show Panels (Esc)"))
+            .on_click(cx.listener(|w, _, _, cx| w.zen_toggle(cx)))).into_any_element())
     }
 }
 

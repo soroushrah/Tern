@@ -94,7 +94,11 @@ pub struct ProjectRef { pub root: String, pub active: Option<String>, pub id: St
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
-    pub theme: String, #[serde(rename = "fontSize")] pub font_size: f32, #[serde(rename = "claudeMode")] pub claude_mode: String,
+    pub theme: String, #[serde(rename = "fontSize")] pub font_size: f32, /** the mode new sessions start in ("": Default, see `start_mode`) */ #[serde(rename = "claudeMode")] pub claude_mode: String,
+    /// (0.17.0) the mode last picked in a chat (Ask, Auto-edit or Auto; Plan and Skip permissions are for one session)
+    #[serde(rename = "lastMode", default, skip_serializing_if = "String::is_empty")] pub last_mode: String,
+    /// (0.17.0) read once: before, "acceptEdits" was written for everyone, chosen or not
+    #[serde(rename = "startModeAsk", default)] pub start_mode_ask: bool,
     // (0.15.0) "claudeEngine", "cliLive" and "keepWarmMin" (the CLI engine and its helper) are gone: left unread
     #[serde(rename = "copyOnSelect", default = "yes")] pub copy_on_select: bool, #[serde(rename = "autoSave", default = "yes")] pub auto_save: bool,
     #[serde(rename = "formatOnSave", default)] pub format_on_save: bool,
@@ -234,7 +238,15 @@ fn is_zero64(n: &u64) -> bool { *n == 0 }
 fn off() -> String { "off".into() }
 fn yes() -> bool { true } fn zoom11() -> f32 { 1.1 } fn auto() -> String { "auto".into() } fn chat14() -> f32 { 14.0 } fn sans() -> String { "sans".into() }
 impl Default for Settings {
-    fn default() -> Self { serde_json::from_str(r#"{"theme":"dark","fontSize":14,"claudeMode":"acceptEdits"}"#).unwrap() }
+    fn default() -> Self { serde_json::from_str(r#"{"theme":"dark","fontSize":14,"claudeMode":"","startModeAsk":true}"#).unwrap() }
+}
+impl Settings {
+    /// (0.17.0) The mode a new session starts in, in VS Code's order: Tern's own setting, the mode last picked in a chat;
+    /// "": Claude Code's settings on its machine, else Claude Code's default (`claude_update::start_mode`, there).
+    pub fn start_mode(&self) -> &str { if self.claude_mode.is_empty() { &self.last_mode } else { &self.claude_mode } }
+    /// Settings of before 0.17.0: "acceptEdits" was Tern's own default (nobody can tell it was chosen), so it becomes
+    /// Default; any other mode was chosen and stays.
+    fn start_mode_once(&mut self) { if !self.start_mode_ask { self.start_mode_ask = true; if self.claude_mode == "acceptEdits" { self.claude_mode.clear(); } } }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -313,7 +325,7 @@ pub fn load_for(n: u32) -> Saved {
         let main = path.with_file_name("state.json");
         let settings = std::fs::read_to_string(&main).ok().and_then(|t| serde_json::from_str::<Saved>(&t).ok()).map(|s| (s.settings, s.layout));
         let mut s: Saved = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        if let Some((st, lay)) = settings { s.settings = st; if s.projects.is_empty() { s.layout = lay; } }
+        if let Some((st, lay)) = settings { s.settings = st; s.settings.start_mode_once(); if s.projects.is_empty() { s.layout = lay; } }
         return s
     }
     load_file(&path, super::import::from_web)
@@ -326,7 +338,7 @@ pub fn load_file(path: &std::path::Path, import: impl FnOnce() -> Option<Saved>)
     match std::fs::read(path) {
         Ok(b) => {
             existed = true;
-            if let Ok(s) = serde_json::from_slice(&b) { return s }
+            if let Ok(mut s) = serde_json::from_slice::<Saved>(&b) { s.settings.start_mode_once(); return s }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => existed = true,
@@ -410,6 +422,15 @@ pub struct SavedTerm { /** (0.12.0) its tab's id, kept (a window of its own hold
 mod state_file_tests {
     /// (0.14.2) "Open projects in" written by an older Tern reads as it means now: 0.14.1's This window ("replace") is
     /// This Tab, its New window ("new") New Tab, 0.13's "this" New Tab; Ask stays Ask; the next save writes the new one.
+    /// (0.17.0) "acceptEdits" was written for everyone before: it becomes Default, once; a chosen mode stays.
+    #[test]
+    fn the_start_mode_follows_vs_codes_order() {
+        let get = |m: &str| { let mut s: super::Settings = serde_json::from_str(&format!(r#"{{"theme":"dark","fontSize":14,"claudeMode":"{m}"}}"#)).unwrap(); s.start_mode_once(); s };
+        let mut s = get("acceptEdits"); assert_eq!(s.start_mode(), "");
+        assert_eq!(get("plan").start_mode(), "plan");
+        s.last_mode = "auto".into(); assert_eq!(s.start_mode(), "auto");
+        s.claude_mode = "acceptEdits".into(); s.start_mode_once(); assert_eq!(s.start_mode(), "acceptEdits", "chosen since: kept");
+    }
     #[test]
     fn an_old_open_projects_in_choice_migrates() {
         for (old, now) in [("replace", "this-tab"), ("new", "new-tab"), ("this", "new-tab"), ("", ""), ("this-tab", "this-tab"), ("new-tab", "new-tab"), ("something", "")] {

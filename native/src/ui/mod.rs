@@ -27,6 +27,7 @@ pub mod web;
 pub mod choice;
 pub mod update;
 pub mod health;
+pub mod claudeup;
 pub mod remote;
 pub mod db;
 pub mod dbcomplete;

@@ -18,6 +18,7 @@ pub mod update;
 pub mod cli;
 pub mod commands;
 pub mod claude_health;
+pub mod claude_update;
 pub mod claude_keys;
 pub mod cli_check;
 #[cfg(feature = "ui")] pub mod live_stream;

@@ -499,6 +499,9 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             // typed (0.7.0): this machine builds Claude's arguments from what the session wants, and keeps that
             let mut opts = opts;
             if let Some(o) = opts.as_mut() {
+                // (0.17.0) no mode chosen: this machine's Claude Code settings say it (a run's session: always Manual;
+                // skipping permissions by default is the owner's own choice, never given to another person)
+                if o.mode.is_empty() && !matches!(o.role.as_str(), "run" | "review" | "automation") { o.mode = crate::core::claude_update::start_mode(); if o.mode == "bypassPermissions" && !is_owner(inner, guest) { o.mode = "manual".into(); } }
                 o.mode = match o.mode.as_str() { "" | "default" | "manual" => "manual".into(), m @ ("acceptEdits" | "plan" | "auto" | "bypassPermissions" | "dontAsk") => m.to_string(), m => return Err(format!("Not a permission mode: {m} (manual, acceptEdits, plan, auto, bypassPermissions)")) };
             }
             // (0.8.x) a run's or a reviewer's session, whoever starts it: never skips permissions, none of Tern's own tools,
@@ -1351,7 +1354,7 @@ pub const VIEWER_NO: &str = "You can open and watch here (viewer). Ask the serve
 fn viewer_may(op: &Op) -> bool {
     match op {
         Op::Ping | Op::ListDir { .. } | Op::Read { .. } | Op::GitStatus { .. } | Op::GitBranch { .. } | Op::GitShowHead { .. } | Op::Patch { .. } | Op::Attach { .. } => true,
-        Op::Call { f, .. } => ["sessions", "conversation", "machine", "my_zone", "usage", "team_state", "history", "transcript", "files", "index", "search_text", "outline", "health", "fs_changes", "proc_rss", "auto2_list", "agents_list", "srv_tabs", "tools", "team", "my_account"].contains(&f.as_str()),
+        Op::Call { f, .. } => ["sessions", "conversation", "machine", "my_zone", "usage", "team_state", "history", "transcript", "files", "index", "search_text", "outline", "health", "claude_info", "fs_changes", "proc_rss", "auto2_list", "agents_list", "srv_tabs", "tools", "team", "my_account"].contains(&f.as_str()),
         _ => false,
     }
 }
@@ -1481,13 +1484,19 @@ fn chrono_month() -> String { let d = now_ms() / 86_400_000; let (y, m, _) = civ
 fn civil(z: i64) -> (i64, u32, u32) { let z = z + 719468; let era = z.div_euclid(146097); let doe = z - era * 146097; let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; let y = yoe + era * 400; let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); let mp = (5 * doy + 2) / 153; let d = (doy - (153 * mp + 2) / 5 + 1) as u32; let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; (if m <= 2 { y + 1 } else { y }, m, d) }
 
 // ---------------------------------------------------------------- the machine starts and writes to its sessions (0.6.5)
+/// (0.17.0) The mode a session the machine starts itself has: its own, else this machine's Claude Code settings' (never
+/// skipping permissions nobody chose for it; a run or an automation without one asks).
+fn machine_mode(e: &RegEntry) -> String {
+    if !e.mode.is_empty() || matches!(e.role.as_str(), "run" | "review" | "automation") { return e.mode.clone() }
+    Some(crate::core::claude_update::start_mode()).filter(|m| m != "bypassPermissions").unwrap_or_default()
+}
 /// Start a session's Claude here from what the machine's list knows of it (its folder, mode, model, effort, Claude's
 /// own id to resume): no device needed. Its output is kept for the devices that come.
 pub(crate) fn start_session(inner: &Arc<Inner>, sid: &str) -> Result<(), String> {
     let _one = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if inner.sess.lock().unwrap().get(sid).is_some_and(|s| !s.done) { return Ok(()) }
     let e = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).ok_or("No such session on this machine")?;
-    let o = crate::core::engine::StartOpts { db_tools: false, cwd: e.cwd.clone(), resume: Some(e.claude_id.clone()).filter(|c| !c.is_empty()), mode: e.mode.clone(),
+    let o = crate::core::engine::StartOpts { db_tools: false, cwd: e.cwd.clone(), resume: Some(e.claude_id.clone()).filter(|c| !c.is_empty()), mode: machine_mode(&e),
         model: Some(e.model.clone()).filter(|m| !m.is_empty()), effort: Some(e.effort.clone()).filter(|x| !x.is_empty()), sid: sid.to_string(), ..Default::default() };
     let mut args = crate::core::engine::live_args(&o);
     // (0.8.x) a run's session (and its reviewer) works on outside text: no switch to skip permissions, none of Tern's
@@ -2139,6 +2148,8 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         "tool_reply" => { tool_reply(a); json!(true) }
         // Claude Code on this machine (installed, version, signed in): the window's card for a project here
         // signed out here but a company key is set: sessions run on the key, nothing to sign in to
+        // (0.17.0) its version, the latest one, how it updates here, and the mode its sessions start in
+        "claude_info" => crate::core::claude_update::info().map(|i| i.to_json()).unwrap_or(json!(null)),
         "health" => { let h = crate::core::claude_health::check(); match h { crate::core::claude_health::Health::SignedOut { version } if company_key().is_some() => json!({"state": "ok", "version": version}), h => h.to_json() } }
         // what changed in a folder the other Mac shows (made, removed, renamed, written here — by anyone), after its last look
         "fs_changes" => { let root = s("root"); crate::core::fswatch::watch_guest(&root)?; crate::core::fswatch::drop_idle(std::time::Duration::from_secs(300)); let c = crate::core::fswatch::changes(&root, a["after"].as_u64().unwrap_or(0)); json!({"seq": c.seq, "paths": c.paths, "git": c.git, "all": c.all}) }

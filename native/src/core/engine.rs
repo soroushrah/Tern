@@ -55,7 +55,7 @@ impl Engines {
 
     pub fn start(self: &Arc<Self>, id: &str, o: StartOpts, tx: Tx) -> Result<(), String> {
         if self.alive(id) { return Ok(()) }
-        let o = StartOpts { sid: id.to_string(), ..o };
+        let mut o = StartOpts { sid: id.to_string(), ..o };
         // UI tests never reach a real Claude on this Mac (a session on another machine runs that machine's claude:
         // in tests the stand-in of remote::testkit)
         if std::env::var("TERN_NO_ENGINE").is_ok() && !super::remote::test_machine(&o.cwd) { return Err("Claude is off (UI test)".into()) }
@@ -76,6 +76,8 @@ impl Engines {
             let spec = super::remote::proto::StartSpec { acct, acct_label, acct_own, mode: o2.mode.clone(), model: o2.model.clone().unwrap_or_default(), effort: o2.effort.clone().unwrap_or_default(), resume: o2.resume.clone().unwrap_or_default(), fork: o2.fork, add_dirs: o2.add_dirs.clone(), db_tools: db, chrome: o2.chrome, suggest: o2.suggest, project: super::remote::split(&o2.project).map(|(_, p)| p.to_string()).unwrap_or_default(), title: o2.title.clone(), role: o2.role.clone() };
             return super::remote::session_start_typed(id, &full, args, o2.model.clone().unwrap_or_default(), Some(spec), tx)
         }
+        // (0.17.0) no mode chosen in Tern: the person's Claude Code settings say it (on another machine: that machine's)
+        if o.mode.is_empty() { o.mode = super::claude_update::start_mode(); }
         // (0.10.0) its network goes through a machine: a plain line in the chat when that machine goes offline (Claude
         // Code only says "Connection error" after its retries)
         let at = if o.project.is_empty() { o.cwd.clone() } else { o.project.clone() };

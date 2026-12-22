@@ -261,6 +261,10 @@ impl Workspace {
         let tool_rows = (sec == "tools").then(|| self.tools_view(t, window, cx)).unwrap_or_default();
         // (0.9.9) Settings → Network (ui/netui.rs) and Settings → Claude → Account (ui/acctui.rs)
         let net_rows = (sec == "network").then(|| self.net_settings(t, cx)).unwrap_or_default();
+        let mode_dd = (sec == "claude").then(|| { use crate::ui::dropdown::item;
+            let cur = Some(self.saved.settings.claude_mode.clone()).map(|m| if m == "default" { "manual".to_string() } else { m }).unwrap_or_default();
+            self.dropdown(t, "startmode", &cur, vec![item("", "Default"), item("manual", "Ask"), item("acceptEdits", "Auto-edit"), item("auto", "Auto"), item("plan", "Plan")], "Default", cx, |w, v, cx| { w.saved.settings.claude_mode = v; w.persist(); cx.notify(); }) });
+        let claude_rows = if sec == "claude" { self.claude_rows(t, cx) } else { vec![] };
         let acct_rows = (sec == "claude").then(|| self.account_settings(t, window, cx)).unwrap_or_default();
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         // a project on another Mac: its servers are looked for there when a file opens (not here)
@@ -352,9 +356,10 @@ impl Workspace {
                     };
                     row(&label, &hint, div().into_any_element())
                 }))
+                .children(claude_rows)
                 .children(acct_rows)
                 .when(sec == "claude", |d| d.child(div().pt(px(14.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Sessions")))
-                .when(sec == "claude", |d| d.child(row("Default permission mode for new sessions", "", seg!("mode", [("manual".to_string(), "Ask"), ("acceptEdits".to_string(), "Auto-edit"), ("auto".to_string(), "Auto"), ("plan".to_string(), "Plan")], st.claude_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.claude_mode = v).into_any_element())))
+                .when(sec == "claude", |d| d.child(row("Default permission mode for new sessions", "Default: the last one you picked, else Claude Code's settings", mode_dd.unwrap_or_else(|| div().into_any_element()))))
                 .when(sec == "claude", |d| d.child(row("Model", "for new sessions", seg!("model", [("".to_string(), "Default"), ("opus".to_string(), "Opus"), ("sonnet".to_string(), "Sonnet"), ("haiku".to_string(), "Haiku")], st.model.clone(), |w: &mut Workspace, v: String| w.saved.settings.model = v).into_any_element())))
                 .when(sec == "claude", |d| d.child(row("Effort", "how hard Claude thinks", seg!("effort", [("".to_string(), "Default"), ("low".to_string(), "Low"), ("medium".to_string(), "Medium"), ("high".to_string(), "High"), ("max".to_string(), "Max")], st.effort.clone(), |w: &mut Workspace, v: String| w.saved.settings.effort = v).into_any_element())))
                 .when(sec == "claude", |d| d.child(row("Show thinking live", "Open while it streams", seg!("think", onoff, st.show_thinking, |w: &mut Workspace, v: bool| w.saved.settings.show_thinking = v).into_any_element())))

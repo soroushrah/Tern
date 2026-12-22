@@ -521,7 +521,7 @@ impl Workspace {
     /// A card, popup or menu is drawn over the window now.
     pub fn modal_open(&self) -> bool {
         self.web.cert.is_some() || self.gh_signin.is_some() || self.cs_claude_ask.is_some() || self.cs_stop_ask.is_some() || self.team_dlg.is_some() || self.dd.is_some() || self.copy_ask.is_some() || self.overlay.is_some() || self.choice.is_some() || self.popup.is_some() || self.db.confirm.is_some() || self.docker.confirm.is_some() || self.quit_ask
-            || self.wins.where_ask.is_some() || self.wins.close_ask.is_some() || self.remote.ask.is_some() || self.files.ask.is_some() || self.files.mover.is_some() || self.files.ai_new.is_some() || self.db.dlg.is_some() || self.web.dlg.is_some() || self.db.rec.is_some() || self.db.confirm.is_some()
+            || self.wins.where_ask.is_some() || self.wins.close_ask.is_some() || self.remote.ask.is_some() || self.files.ask.is_some() || self.files.mover.is_some() || self.files.ai_new.is_some() || self.db.rec.is_some() || self.db.confirm.is_some()
     }
 
     // ------------------------------------------------------------------------------------------------ inputs
@@ -1210,6 +1210,8 @@ impl Workspace {
         let body = self.piece_view(&piece, t, window, cx);
         let layer = self.wins.layer == id;
         let layers = if layer { self.layers(t, window, cx) } else { vec![] };
+        // its page is shown (or none): every window says so each frame
+        self.web_sync(id, layer && self.layers_cover, cx);
         let toast = if layer { self.toast.clone() } else { None };
         let root = div().size_full().relative().flex().flex_col().bg(t.bg).text_color(t.tx).font_family(SANS).text_size(px(14.))
             .child(self.win_events(id, cx))
@@ -1222,8 +1224,6 @@ impl Workspace {
     }
     /// What a piece shows in its window.
     fn piece_view(&mut self, piece: &Piece, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        // its page is shown (or none): every window says so each frame
-        self.web_sync_win();
         // (0.15.0) without the sessions' messages (a pane reads its own)
         let p = self.project_chat_copy();
         match (piece.kind.as_str(), p) {

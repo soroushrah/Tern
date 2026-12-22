@@ -21,7 +21,7 @@ impl Workspace {
         if let Some((mid, _)) = crate::core::remote::split(&root) { let m = mid.to_string(); self.acct_ask_machine(&m, cx); }
         cx.notify();
     }
-    fn proj_close(&mut self) { self.remote.net_dlg = None; self.remote.acct_dlg = None; }
+    pub fn proj_close(&mut self) { self.remote.net_dlg = None; self.remote.acct_dlg = None; }
     /// Save what changed (and restart the project's Claude sessions once, only when something did).
     pub fn proj_save(&mut self, cx: &mut Context<Self>) {
         let (Some(n), Some((pid, key))) = (self.remote.net_dlg.take(), self.remote.acct_dlg.take()) else { self.proj_close(); return };

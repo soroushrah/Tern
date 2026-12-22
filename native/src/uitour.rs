@@ -49,7 +49,7 @@ fn fixture(home: &std::path::Path) -> serde_json::Value {
             "inbox": [{"id": "i1", "kind": "run", "title": "Review PR #42: fix login", "summary": "Looks good; one test missing for empty passwords.", "state": "new", "created": 1797400000000u64, "automation": "a1"},
                       {"id": "i2", "kind": "task", "title": "Upgrade Vue to 3.5", "summary": "Done: 3 files changed, tests pass.", "state": "seen", "created": 1797300000000u64}]},
         {"id": "r", "name": "api", "root": "tern://m-office/home/me/api", "color": "#e0a050", "tabs": [], "sessions": [sess("s2")], "activeSession": "s2", "split": "1", "panes": ["s2"]}],
-        "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "claudeEngine": "stream",
+        "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "startModeAsk": true, "claudeEngine": "stream",
             "remoteMacs": [{"id": "m-office", "name": "Office server", "server": true}, {"id": "m-studio", "name": "Studio"}]},
         "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}, "showTree": true})
 }
@@ -155,6 +155,12 @@ fn steps(t: &mut Tour) {
     t.ws(|w, _, cx| { w.open_proj_dlg("r", cx); cx.notify(); }); t.shot("remote-project-settings");
     reset(t); t.ws(|w, _, cx| { w.switch_project("p"); cx.notify(); });
     // Settings, every page
+    // (0.17.0) Claude Code behind on each machine (this one, one that Homebrew updates, one that is up to date)
+    { use crate::core::claude_update::Info; let i = |v: &str, l: &str, needs: &str| Info { version: v.into(), latest: l.into(), cmd: if needs.is_empty() { "claude update".into() } else { String::new() }, needs: needs.into(), start_mode: "manual".into() };
+      t.ws(move |w, _, cx| { for m in ["m-office", "m-studio"] { w.remote.states.insert(m.into(), crate::core::remote::client::LinkState::Online { host: m.into(), home: "/home/me".into(), version: "0.17.0".into(), via: String::new(), rtt: 9 }); }
+        w.claude_up.info.insert(String::new(), i("2.1.341", "2.1.355", "")); w.claude_up.info.insert("m-office".into(), i("2.1.330", "2.1.352", "Installed with Homebrew: brew upgrade claude-code")); w.claude_up.info.insert("m-studio".into(), i("2.1.355", "2.1.355", "")); cx.notify(); }); }
+    reset(t); t.shot("claude-update-chat");
+    settings(t, "claude"); t.ws(|w, _, cx| { w.dd = None; cx.notify(); }); t.shot("claude-update-settings");
     for (tab, _) in crate::ui::overlays::SETTINGS_TABS { settings(t, tab); t.shot(&format!("settings-{tab}")); }
     // databases, docker, web, agents
     reset(t); t.ws(|w, _, cx| w.open_db(cx)); t.shot("databases");

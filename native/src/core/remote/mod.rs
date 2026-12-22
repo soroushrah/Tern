@@ -2776,6 +2776,8 @@ while read l; do :; done
             let mut args2 = String::new();
             for _ in 0..100 { args2 = std::fs::read_to_string(&log).unwrap_or_default(); if !args2.is_empty() { break } tokio::time::sleep(Duration::from_millis(50)).await; }
             crate::core::browser::TEST_ON.store(false, std::sync::atomic::Ordering::SeqCst);
+            // (0.17.0) nothing chosen on the device: this machine's Claude Code settings say the mode (none: Manual), and the model
+            assert!(args2.contains("--permission-mode manual") && !args2.contains("--model") && !args2.contains("--effort"), "{args2}");
             assert!(args2.contains(&format!("@playwright/mcp@{}", crate::core::browser::MCP_VERSION)) && args2.contains("tern-db") && args2.matches("--mcp-config").count() == 1, "{args2}");
             a.stop("ty2").await;
             // its conversation, served by the machine from Claude's transcript there

@@ -896,6 +896,7 @@ impl Workspace {
             RemoteUi::State { id, state } => {
                 // remembered for the globe's menu (named as that Mac calls itself)
                 // the shown project is on this machine: its Claude Code is checked (the card says what is missing there)
+                if state.online() && !self.remote.states.get(&id).is_some_and(|s| s.online()) { self.claude_up.forget(&id); }
                 if state.online() && self.project().is_some_and(|p| remote::split(&p.root).is_some_and(|(i, _)| i == id)) { self.check_claude_health(cx); }
                 // (this Mac's engine is not a Mac of the recent list)
                 if let (false, LinkState::Online { host, .. }) = (remote::localengine::is_engine(&id), &state) {
