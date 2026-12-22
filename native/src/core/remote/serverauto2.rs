@@ -926,12 +926,11 @@ pub fn zone_for(inner: &Inner, a: &Auto2) -> String {
 /// (0.13.0) A session's turn ended well here: automations whose "when" is a session finishing (in their project; the
 /// one named, else any) start a run, the session's title and answer the card. Never for a session an automation's run
 /// started (or keeps ready): two automations would start each other for ever.
-pub fn session_done(inner: &Arc<Inner>, sid: &str) {
+pub fn session_done(inner: &Arc<Inner>, sid: &str, answer: &str, files: &[String]) {
     if paused(inner) || !automations(inner).iter().any(|a| a.on && a.when.kind == "session") { return }
     let Some(root) = super::serverteam::root_of(inner, sid) else { return };
     let title = host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == sid).map(|e| e.title).unwrap_or_default();
-    let (answer, files) = host::last_turn(inner, sid);
-    session_ended(inner, &root, sid, &title, &answer, &files);
+    session_ended(inner, &root, sid, &title, answer, files);
 }
 /// (0.13.0) A session of `root` ended a turn (here, or in a window of this machine's own device, which says so): the
 /// automations waiting for it start.
@@ -1411,8 +1410,8 @@ done
             let named = save(&inner, Auto2 { name: "Only Docs".into(), on: true, root: root.clone(), what: "x".into(), mode: "acceptEdits".into(), when: When { kind: "session".into(), session: "Docs writer".into(), ..Default::default() }, per_hour: 100, ..Default::default() }, "dev", true).unwrap();
             let w = super::super::serverteam::new_session(&inner, &root, "Worker", "", "", "acceptEdits", "", "dev", None, false).unwrap();
             let elsewhere = super::super::serverteam::new_session(&inner, &other, "Elsewhere", "", "", "acceptEdits", "", "dev", None, false).unwrap();
-            session_done(&inner, &w);
-            session_done(&inner, &elsewhere);
+            session_done(&inner, &w, "", &[]);
+            session_done(&inner, &elsewhere, "", &[]);
             let mine: Vec<RunRecLite> = runs::all(&inner).into_iter().filter(|r| r.automation == a.id).map(|r| RunRecLite { title: r.title, card: r.card, sid: r.sid }).collect();
             assert_eq!(mine.len(), 1, "one run, for the Worker only: {:?}", mine.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
             assert_eq!(mine[0].title, "Worker finished");
@@ -1422,11 +1421,11 @@ done
             let rid = runs::all(&inner).into_iter().find(|r| r.automation == a.id).unwrap().id;
             let own = super::super::serverteam::new_session(&inner, &root, "Run session", "", "", "acceptEdits", "", "dev", None, false).unwrap();
             let mut rec = runs::get(&inner, &rid).unwrap(); rec.sid = own.clone(); runs::save(&inner, &rec);
-            session_done(&inner, &own);
+            session_done(&inner, &own, "", &[]);
             assert_eq!(runs::all(&inner).iter().filter(|r| r.automation == a.id).count(), 1, "never for its own run's session");
             // Off: nothing
             set_on(&inner, &a.id, false, "dev").unwrap();
-            session_done(&inner, &w);
+            session_done(&inner, &w, "", &[]);
             assert_eq!(runs::all(&inner).iter().filter(|r| r.automation == a.id).count(), 1);
             stop_all(&inner);
         });
