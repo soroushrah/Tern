@@ -21,13 +21,24 @@ impl Workspace {
         // the machine the shown project is on: this Mac, or a server / another Mac (its Claude Code runs the sessions)
         let root = self.project().map(|p| p.root.clone()).filter(|r| crate::core::remote::is_remote(r));
         self.chat.health_on = root.as_ref().map(|r| self.machine_name(r));
-        // a key of this person's goes to that server (Settings → Remote): its own sign-in is not needed
-        if crate::core::claude_keys::move_old(&mut self.saved.settings) { self.persist(); }
-        let keyed = root.as_ref().and_then(|r| crate::core::remote::split(r).map(|(i, _)| i.to_string())).and_then(|i| self.saved.settings.remote_macs.iter().find(|m| m.id == i).cloned()).is_some_and(|m| crate::core::claude_keys::effective(&self.saved.settings, &m).is_some());
+        let look = self.health_look(root);
         cx.spawn(async move |w, cx| {
-            let h = cx.background_executor().spawn(async move { match root { Some(r) => crate::core::remote::call(&r, "health", serde_json::json!({})).ok().and_then(|v| Health::from_json(&v)).map(|h| match h { Health::SignedOut { version } if keyed && crate::core::remote::split(&r).and_then(|(i, _)| crate::core::remote::link(i).ok()).is_some_and(|l| l.has("server_team")) => Health::Ok { version }, h => h }).unwrap_or(Health::Ok { version: String::new() }), None => claude_health::check() } }).await;
+            let h = cx.background_executor().spawn(async move { look() }).await.unwrap_or(Health::Ok { version: String::new() });
             let _ = w.update(cx, |w, cx| { if w.chat.health_gen != nth { return } w.chat.health_checking = false; w.set_health(h, cx); });
         }).detach();
+    }
+    /// Asks the machine of `root` (None: this device) about its Claude Code; blocks. None: the machine did not answer.
+    fn health_look(&mut self, root: Option<String>) -> impl FnOnce() -> Option<Health> + Send + use<> {
+        use crate::core::{claude_keys, remote};
+        // a key of this person's goes to that server (Settings → Remote): its own sign-in is not needed
+        if claude_keys::move_old(&mut self.saved.settings) { self.persist(); }
+        let id = root.as_ref().and_then(|r| remote::split(r).map(|(i, _)| i.to_string()));
+        let keyed = id.as_ref().and_then(|i| self.saved.settings.remote_macs.iter().find(|m| m.id == *i)).is_some_and(|m| claude_keys::effective(&self.saved.settings, m).is_some());
+        move || {
+            let Some(r) = root else { return Some(claude_health::check()) };
+            let h = remote::call(&r, "health", serde_json::json!({})).ok().and_then(|v| Health::from_json(&v))?;
+            Some(match h { Health::SignedOut { version } if keyed && id.and_then(|i| remote::link(&i).ok()).is_some_and(|l| l.has("server_team")) => Health::Ok { version }, h => h })
+        }
     }
     pub fn set_health(&mut self, h: Health, cx: &mut Context<Self>) {
         let was_bad = self.chat.health.as_ref().is_some_and(|x| !x.ok());
@@ -55,13 +66,14 @@ impl Workspace {
         cx.spawn(async move |w, cx| {
             for _ in 0..200 { // up to 10 minutes
                 cx.background_executor().timer(Duration::from_secs(3)).await;
-                let root = w.update(cx, |w, _| w.project().map(|p| p.root.clone()).filter(|r| crate::core::remote::is_remote(r))).ok().flatten();
-                let h = cx.background_executor().spawn(async move { match root { Some(r) => crate::core::remote::call(&r, "health", serde_json::json!({})).ok().and_then(|v| Health::from_json(&v)).unwrap_or(Health::Missing), None => claude_health::check() } }).await;
-                let done = h.ok();
-                if w.update(cx, |w, cx| { if done || w.chat.health.as_ref() != Some(&h) { w.set_health(h, cx); } }).is_err() { return }
+                let Ok(look) = w.update(cx, |w, _| { let root = w.project().map(|p| p.root.clone()).filter(|r| crate::core::remote::is_remote(r)); w.health_look(root) }) else { return };
+                // (a machine that did not answer: asked again)
+                let Some(h) = cx.background_executor().spawn(async move { look() }).await else { continue };
+                // ready, or the next step (installed, now sign in: its button waits anew)
+                let Ok(done) = w.update(cx, |w, cx| { let moved = w.chat.health.as_ref() != Some(&h); let done = h.ok() || moved; if done { w.set_health(h, cx); } done }) else { return };
                 if done { break }
             }
-            let _ = w.update(cx, |w, _| w.chat.health_polling = false);
+            let _ = w.update(cx, |w, cx| { w.chat.health_polling = false; cx.notify(); });
         }).detach();
     }
 
@@ -69,6 +81,8 @@ impl Workspace {
     pub fn health_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let h = self.chat.health.as_ref().filter(|h| !h.ok())?;
         if self.chat.health_hidden && !h.blocks_sending() { return None }
+        // this project's Claude runs with a key or token (Settings → Claude, or its own settings): this device's sign-in is not needed
+        if matches!(h, Health::SignedOut { .. }) && self.project().is_some_and(|p| !crate::core::remote::is_remote(&p.root) && (self.acct_auth(p) != crate::core::usage::Auth::Other || crate::core::accounts::project_sets_own(&p.root).is_some())) { return None }
         let btn = |id: &str, label: &str, main: bool| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).h(px(30.)).px(px(13.)).flex().items_center().rounded(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
             .when(main, |d| d.bg(t.clay).text_color(t.on_clay)).when(!main, |d| d.bg(t.chip).text_color(t.tx).hover(|s| s.bg(t.hover))).child(label.to_string());
         let again = btn("hc-again", if self.chat.health_checking { "Checking…" } else { "Check again" }, false).on_click(cx.listener(|w, _, _, cx| w.check_claude_health(cx)));

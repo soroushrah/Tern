@@ -27,22 +27,22 @@ impl Health {
     pub fn blocks_sending(&self) -> bool { matches!(self, Health::Missing) }
 }
 
-fn run(claude: &str, args: &[&str]) -> Option<String> {
+/// Its output, and whether it ended well.
+fn run(claude: &str, args: &[&str]) -> Option<(bool, String)> {
     let o = Command::new(claude).args(args).env("PATH", crate::backend::extras::full_path()).output().ok()?;
-    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).to_string())
+    Some((o.status.success(), String::from_utf8_lossy(&o.stdout).to_string()))
 }
 
 /// "2.1.340 (Claude Code)" → "2.1.340"
 pub fn version_of(claude: &str) -> Option<String> {
-    let out = run(claude, &["--version"])?;
+    let (_, out) = run(claude, &["--version"]).filter(|r| r.0)?;
     regex::Regex::new(r"\d+\.\d+\.\d+").unwrap().find(&out).map(|m| m.as_str().to_string())
 }
 
-/// `claude auth status` as JSON (None: it did not answer that way).
+/// `claude auth status` as JSON (None: it did not answer that way). Signed out, it answers and ends with code 1.
 pub fn auth_status(claude: &str) -> Option<Value> {
-    let out = run(claude, &["auth", "status", "--json"]).or_else(|| run(claude, &["auth", "status"]))?;
-    let v: Value = serde_json::from_str(out.trim()).ok()?;
-    v.get("loggedIn").is_some().then_some(v)
+    let ask = |args: &[&str]| run(claude, args).and_then(|(_, out)| serde_json::from_str::<Value>(out.trim()).ok()).filter(|v| v.get("loggedIn").is_some());
+    ask(&["auth", "status", "--json"]).or_else(|| ask(&["auth", "status"]))
 }
 
 /// Other ways Claude Code can be signed in, which `loggedIn` does not report.
@@ -64,11 +64,11 @@ pub fn check() -> Health {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// A fake `claude` that prints what we tell it to (TERN_CLAUDE_BIN points Tern at it).
+    /// A fake `claude` that prints what we tell it to, with the real one's exit code: 1 when signed out (TERN_CLAUDE_BIN points Tern at it).
     fn fake(name: &str, version: &str, auth: &str) -> String {
         let d = std::env::temp_dir().join(format!("tern-health-{name}-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap();
         let f = d.join("claude");
-        std::fs::write(&f, format!("#!/bin/sh\ncase \"$1\" in --version) echo '{version} (Claude Code)';; auth) echo '{auth}';; esac\n")).unwrap();
+        std::fs::write(&f, format!("#!/bin/sh\ncase \"$1\" in --version) echo '{version} (Claude Code)';; auth) echo '{auth}'; case '{auth}' in *'\"loggedIn\": false'*|Unknown*) exit 1;; esac;; esac\n")).unwrap();
         use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
         f.to_string_lossy().to_string()
     }
