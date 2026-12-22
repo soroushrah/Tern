@@ -1039,6 +1039,14 @@ fn without_claude_code_the_chat_says_what_to_do(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, cx| { w.close_screen("s", cx); w.set_health(Health::SignedOut { version: "2.1.340".into() }, cx); }));
     clear_probes(); frame(cx, h);
     assert!(drawn("hc-signin") && drawn("hc-hide"));
+    // a project that runs with a key or token does not need this device's sign-in
+    let key = format!("health-{}", std::process::id());
+    cx.update(|cx| ws.update(cx, |w, cx| { crate::core::claude_keys::add(&mut w.saved.settings, &key, "sk-ant-oat01-test-only").unwrap(); w.saved.projects[0].claude_key = Some(key.clone()); cx.notify(); }));
+    clear_probes(); frame(cx, h);
+    assert!(!drawn("hc-signin"), "no sign-in card for a project on a token");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.projects[0].claude_key = None; let _ = crate::core::claude_keys::remove(&mut w.saved.settings, &key, &[]); cx.notify(); }));
+    clear_probes(); frame(cx, h);
+    assert!(drawn("hc-signin"));
     click(cx, h, "hc-hide"); clear_probes(); frame(cx, h);
     assert!(!drawn("hc-signin"), "Not now hides it");
     // too old: an update card
@@ -1049,6 +1057,47 @@ fn without_claude_code_the_chat_says_what_to_do(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, cx| w.set_health(Health::Ok { version: "2.1.340".into() }, cx)));
     clear_probes(); frame(cx, h);
     assert!(!drawn("hc-update") && !drawn("hc-install") && !drawn("hc-signin"));
+}
+
+/// First run, step by step with a fake Claude Code: a fix runs in the terminal, Tern notices the next step by itself
+/// (updated, now sign in: a button again, not "Waiting…"), then the sign-in, and the card goes.
+#[gpui_kit::test]
+fn tern_notices_each_step_of_setting_up_claude_code(cx: &mut TestAppContext) {
+    use crate::core::claude_health::Health;
+    if ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"].iter().any(|k| std::env::var(k).is_ok()) { return } // counts as signed in
+    let _g = crate::backend::CLAUDE_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-first-run-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("claude"); let at = d.to_string_lossy().to_string();
+    std::fs::write(&f, format!(r#"#!/bin/sh
+case "$1 $2" in
+  "--version "*) if [ -e '{at}/new' ]; then echo '2.1.354 (Claude Code)'; else echo '1.0.88 (Claude Code)'; fi;;
+  "update "*) touch '{at}/new';;
+  "auth login") touch '{at}/in';;
+  "auth status") if [ -e '{at}/in' ]; then echo '{{"loggedIn": true}}'; else echo '{{"loggedIn": false, "apiProvider": "firstParty"}}'; exit 1; fi;;
+esac
+"#)).unwrap();
+    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    unsafe { std::env::set_var("TERN_CLAUDE_BIN", &f); }
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_health(crate::core::claude_health::check(), cx)));
+    clear_probes(); frame(cx, h);
+    let step = |cx: &mut TestAppContext, button: &str, made: &str| {
+        assert!(drawn(button), "{button}");
+        click(cx, h, button);
+        assert!(cx.read(|cx| ws.read(cx).chat.health_polling), "Tern waits for {made}");
+        let t0 = std::time::Instant::now();
+        while !d.join(made).exists() { assert!(t0.elapsed().as_secs() < 20, "the terminal ran {button}"); cx.run_until_parked(); frame(cx, h); std::thread::sleep(std::time::Duration::from_millis(50)); }
+        cx.executor().advance_clock(std::time::Duration::from_secs(4)); cx.run_until_parked();
+        clear_probes(); frame(cx, h);
+        assert!(!cx.read(|cx| ws.read(cx).chat.health_polling), "noticed {made}");
+    };
+    step(cx, "hc-update", "new");
+    assert_eq!(cx.read(|cx| ws.read(cx).chat.health.clone()), Some(Health::SignedOut { version: "2.1.354".into() }));
+    step(cx, "hc-signin", "in");
+    assert_eq!(cx.read(|cx| ws.read(cx).chat.health.clone()), Some(Health::Ok { version: "2.1.354".into() }));
+    assert!(!drawn("hc-signin") && !drawn("hc-update"));
+    unsafe { std::env::remove_var("TERN_CLAUDE_BIN"); }
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[gpui_kit::test]

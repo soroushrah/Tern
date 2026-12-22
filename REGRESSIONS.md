@@ -1056,3 +1056,13 @@ When a new bug is reported and fixed, add it here in the same change.
     its visible start (never at the scrolled canvas' start), the order live, nothing torn off. Tests:
     `sorting_in_a_scrolled_project_bar_stays_in_view`, `…_file_bar_…`, `…_session_bar_…`, `…_terminal_bar_…`,
     `…_database_bar_…`, `…_page_bar_…`, `…_window_bar_…`.
+248. **"Trust this folder" says trusted only when Claude Code will not ask again** (the owner, 0.15.1: "Folder trusted",
+    and Claude Code still asked, in a terminal too). A trusted folder above (home) is not this folder's trust: only the
+    entry Claude Code reads counts (the repository's top folder, a worktree's main checkout, else the folder itself), and
+    Claude Code is stopped only after it saved it. Its question has two wordings ("No, exit" / "No, continue without its
+    permissions"; "this folder" / "this repository"). Tests: `a_trusted_folder_above_is_not_this_folders_trust`,
+    `trusted_only_once_claude_code_saved_it`; with the real one: `TERN_LIVE=<claude> cargo test live_a_folder_below -- --ignored`.
+249. **A signed-out Claude Code shows "Sign in", never "Claude Code is ready"** (found in 0.15.2's first-run check):
+    `claude auth status` answers and ends with code 1 when signed out. A fake `claude` in a test ends with the real
+    one's exit codes. Not for a project that runs with a key or token. Tests: `health_of_a_claude_code`,
+    `without_claude_code_the_chat_says_what_to_do`, `tern_notices_each_step_of_setting_up_claude_code`.
