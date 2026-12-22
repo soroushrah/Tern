@@ -368,6 +368,8 @@ impl Workspace {
         if self.chat.live.contains(sid) && self.engines.alive(sid) { return Ok(()) }
         let o = self.start_opts(sid)?;
         self.engines.start(sid, o, self.tx.clone())?;
+        // (it runs what is installed now)
+        self.claude_up.restart.remove(sid);
         self.chat.live.insert(sid.to_string()); self.chat.model_fixed.remove(sid); self.chat.model_said.remove(sid);
         let n = self.sess(sid).map(|s| s.convo.msgs.len()).unwrap_or(0); self.chat.proc_from.insert(sid.to_string(), n);
         if let Some(s) = self.sess_mut(sid) { s.fork = false; s.convo.last_total = 0.0; s.restart = false; }

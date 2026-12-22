@@ -3515,6 +3515,21 @@ fn a_page_is_hidden_only_while_something_is_drawn_over_it(cx: &mut TestAppContex
     press(cx, h, "escape"); assert!(shown(cx), "the machines' menu");
     cx.update(|cx| ws.update(cx, |w, cx| { w.gh_signin = Some(("WDJB-MJHT".into(), "https://github.com/login/device".into())); cx.notify(); })); assert!(!shown(cx));
     press(cx, h, "escape"); assert!(shown(cx), "a card: Esc is its Cancel");
+    // Esc of what is typed in stays its own while a card that came by itself is up; it closes the card otherwise
+    cx.update(|cx| ws.update(cx, |w, cx| { w.upd.card = true; w.upd.st = crate::ui::update::St::Failed(None, "no network".into()); w.show_claude = true; cx.notify(); })); frame(cx, h);
+    cx.update_window(h, |_, window, cx| { let i = ws.read(cx).panes_ui["s"].input.clone(); i.update(cx, |s, cx| s.focus(window, cx)); }).unwrap(); frame(cx, h);
+    press(cx, h, "escape"); assert!(cx.read(|cx| { let w = ws.read(cx); w.upd.card && w.layers_cover }), "the chat's Esc");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let f = w.wins.root_focus.clone().unwrap(); window.focus(&f, cx); })).unwrap();
+    press(cx, h, "escape"); assert!(!cx.read(|cx| ws.read(cx).upd.card));
+    // a card drawn in another window is not closed by this one's Esc
+    let two = cx.update(|cx| ws.update(cx, |w, cx| { w.show_claude = false; let pid = w.saved.active_id.clone().unwrap();
+        let id = w.move_to_new_window(crate::core::store::Piece { kind: "view".into(), id: "database".into(), pid }, None, cx); w.wins.layer = id; w.wins.in_use = id;
+        w.gh_signin = Some(("WDJB-MJHT".into(), "https://github.com/login/device".into())); cx.notify(); id }));
+    cx.run_until_parked();
+    let esc = |cx: &mut TestAppContext, h: AnyWindowHandle| cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.layers_cover = true; w.escape_over(window, cx) })).unwrap();
+    assert!(!esc(cx, h) && cx.read(|cx| ws.read(cx).gh_signin.is_some()), "the main window's Esc is its own");
+    let h2 = cx.read(|cx| ws.read(cx).wins.handle_of(two)).unwrap(); assert!(esc(cx, h2), "its window's Esc closes it");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.merge_all_windows(cx); w.wins.layer = crate::ui::wins::MAIN; w.wins.in_use = crate::ui::wins::MAIN; cx.notify(); })); frame(cx, h);
     // "Show Panels" while the panels are hidden is a small button, not a card
     cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| w.zen_toggle(cx))).unwrap(); frame(cx, h);
     assert!(drawn("zen-off") && !cx.read(|cx| ws.read(cx).layers_cover));

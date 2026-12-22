@@ -39,7 +39,7 @@ const MODE_ORDER: [&str; 5] = ["manual", "acceptEdits", "auto", "plan", "bypassP
 pub fn mode_chip(m: &str) -> &'static str { match m { "auto" => "Auto", _ => mode_label(m) } }
 /// The color a permission mode is shown in (none for "ask every time", the careful default).
 pub fn mode_color(t: &Theme, m: &str) -> Option<Hsla> { match m { "plan" => Some(t.blue), "acceptEdits" => Some(t.clay), "auto" => Some(t.green), "bypassPermissions" => Some(t.red), _ => None } }
-pub fn mode_label(m: &str) -> &'static str { match m { "manual" | "default" => "Ask every time", "acceptEdits" => "Auto-edit", "auto" => "Auto (Claude decides)", "plan" => "Plan", "bypassPermissions" => "Skip permissions", _ => "Auto-edit" } }
+pub fn mode_label(m: &str) -> &'static str { match m { "manual" | "default" => "Ask every time", "acceptEdits" => "Auto-edit", "auto" => "Auto (Claude decides)", "plan" => "Plan", "bypassPermissions" => "Skip permissions", "dontAsk" => "Don't ask", _ => "Auto-edit" } }
 fn status_color(t: &Theme, s: Status) -> Hsla { match s { Status::Working => t.clay, Status::Waiting => t.amber, Status::Done => t.green, Status::Error => t.red, Status::Idle => t.fa } }
 
 /// A pane being dragged by its grip (drop it on another pane to swap them).

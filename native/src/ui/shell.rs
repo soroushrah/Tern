@@ -1174,7 +1174,7 @@ impl Workspace {
             }
         };
         // (0.12.0) the popups, cards and menus are drawn in the window in use (this one, or a window of its own)
-        let layers = if self.wins.layer == win || (main && self.wins.get(self.wins.layer).is_none()) { self.layers(&t, window, cx) } else { vec![] };
+        let layers = if self.draws_layers(win) { self.layers(&t, window, cx) } else { vec![] };
         // native web pages: only the one to show now is visible (never over a popup or another view)
         self.web_sync(win, !layers.is_empty() && self.layers_cover, cx);
         // (0.13.0) the window's title (Window menu, ⌘`, Mission Control): its project's name
@@ -1189,6 +1189,8 @@ impl Workspace {
             .children(layers);
         self.root_behavior(root, cx)
     }
+    /// This window draws the popups, cards and menus now (the one in use; the main window when that one is gone).
+    fn draws_layers(&self, win: u64) -> bool { self.wins.layer == win || (win == crate::ui::wins::MAIN && self.wins.get(self.wins.layer).is_none()) }
     /// The menus and small popups a click elsewhere (or Esc) closes; true when one was open.
     pub fn close_menus(&mut self) -> bool {
         self.ask_pop.take().is_some() | self.wins.tab_menu.take().is_some() | self.chat.sess_menu.take().is_some() | self.proj_menu.take().is_some() | self.remote.recent.menu.take().is_some() | std::mem::take(&mut self.remote.menu) | self.db.picker.take().is_some() | self.db.menu.take().is_some() | self.files.menu.take().is_some() | self.debug_close_popups() | self.run_close_popups()
@@ -1196,13 +1198,20 @@ impl Workspace {
     /// (0.17.0) Esc closes what is drawn over the window, wherever the keyboard is: the open menus, else the card (its
     /// Cancel / Later / OK). A question someone waits on (Allow / Deny) is answered with its buttons only; the popups
     /// with a keyboard of their own (Settings, search, lists) close themselves.
-    pub fn escape_over(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Only in the window that draws them (Esc in another one is that window's); a card that came by itself takes Esc only
+    /// when nothing else has the keyboard (vim, a terminal, a working Claude keep theirs).
+    pub fn escape_over(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if !self.draws_layers(self.wins.id_of(window.window_handle())) || self.editx.peek.is_some() || self.editx.pick.is_some() { return false }
+        let idle = window.focused(cx).is_none() || self.wins.root_focus.as_ref().is_some_and(|f| f.is_focused(window));
         if !self.layers_cover || self.dd.is_some() || self.overlay.is_some() || self.choice.is_some() || self.popup.is_some() { return false }
         let done = if self.close_menus() { true }
             else if self.quit_ask { self.quit_ask = false; true }
             else if self.db.confirm.is_some() { self.db_confirm_cancel(); true }
+            else if self.remote.net_dlg.is_some() && self.remote.acct_dlg.is_some() { self.proj_close(); true }
+            else if self.keys.welcome { self.close_welcome(cx); true }
             else { self.wins.where_ask.take().is_some() || self.wins.close_ask.take().is_some() || self.docker.confirm.take().is_some() || self.files.ask.take().is_some() || self.files.mover.take().is_some() || self.files.ai_new.take().is_some()
-                || self.web.cert.take().is_some() || self.copy_ask.take().is_some() || self.cs_stop_ask.take().is_some() || self.team_dlg.take().is_some() || self.gh_signin.take().is_some() || self.cs_stop_note.take().is_some() || (self.upd.card && { self.update_later(); true }) };
+                || self.web.cert.take().is_some() || self.copy_ask.take().is_some() || self.cs_stop_ask.take().is_some() || self.team_dlg.take().is_some() || self.gh_signin.take().is_some() 
+                || (idle && (self.cs_stop_note.take().is_some() || (self.upd.card && { self.update_later(); true }) || (self.upd.cli_card && { self.cli_later(); true }))) };
         if done { cx.notify(); }
         done
     }
@@ -1216,7 +1225,7 @@ impl Workspace {
             .capture_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| {
                 // (0.14.1) Esc during a tab drag cancels it, before whatever has the keyboard sees the key
                 if e.keystroke.key == "escape" && !w.wins.drag.is_idle() { w.drag_input(crate::ui::drag::Input::Cancel, Some(window), cx); cx.stop_propagation(); return }
-                if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() && w.escape_over(cx) { cx.stop_propagation(); return }
+                if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() && w.escape_over(window, cx) { cx.stop_propagation(); return }
                 if w.web_key(e, window, cx) { cx.stop_propagation(); } }))
             .capture_any_mouse_down(cx.listener(|w, _, _, _| w.web_take_keyboard()))
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.close_menus() { cx.notify(); } }))

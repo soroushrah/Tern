@@ -15,17 +15,22 @@ use std::time::{Duration, Instant};
 
 /// How long an answer is good for (the machine keeps the latest version itself; this only asks it again).
 const FRESH: Duration = Duration::from_secs(3600);
+/// …and no answer (no network yet, a link that dropped, an older Tern): asked again sooner.
+const AGAIN: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 pub struct ClaudeUp {
     /// by machine ("": this device)
     pub info: std::collections::HashMap<String, Info>,
-    asked: std::collections::HashMap<String, Instant>,
+    /// when each is asked again
+    due: std::collections::HashMap<String, Instant>,
     /// machines whose update runs in a terminal now
     pub updating: std::collections::HashSet<String>,
     /// sessions that still run the version from before an update made here: Restart is offered
     pub restart: std::collections::HashSet<String>,
 }
+
+impl ClaudeUp { /** it came back (maybe with a newer Tern): asked at the next look */ pub fn forget(&mut self, m: &str) { self.due.remove(m); } }
 
 /// The machine a folder is on ("": this device, its engine too).
 pub fn machine_of(root: &str) -> String { remote::split(root).map(|(i, _)| i.to_string()).filter(|i| !remote::localengine::is_engine(i)).unwrap_or_default() }
@@ -40,13 +45,14 @@ impl Workspace {
     /// Ask a machine about its Claude Code in the background, when what is known is old (or `now`).
     pub fn claude_look(&mut self, m: &str, now: bool, cx: &mut Context<Self>) {
         if std::env::var("TERN_NO_ENGINE").is_ok() || !self.claude_online(m) { return } // tests set it themselves
-        if !now && self.claude_up.asked.get(m).is_some_and(|t| t.elapsed() < FRESH) { return }
-        self.claude_up.asked.insert(m.to_string(), Instant::now());
+        if !now && self.claude_up.due.get(m).is_some_and(|t| Instant::now() < *t) { return }
+        self.claude_up.due.insert(m.to_string(), Instant::now() + AGAIN);
         let m = m.to_string();
         cx.spawn(async move |w, cx| {
             let m2 = m.clone();
             let i = cx.background_executor().spawn(async move { ask(&m2) }).await;
-            let _ = w.update(cx, |w, cx| { match i { Some(i) => { w.claude_up.info.insert(m, i); } None => { w.claude_up.info.remove(&m); } } cx.notify(); });
+            let _ = w.update(cx, |w, cx| { if i.as_ref().is_some_and(|i| !i.latest.is_empty()) { w.claude_up.due.insert(m.clone(), Instant::now() + FRESH); }
+                match i { Some(i) => { w.claude_up.info.insert(m, i); } None => { w.claude_up.info.remove(&m); } } cx.notify(); });
         }).detach();
     }
     /// The machines Settings lists: this device and every connected one.

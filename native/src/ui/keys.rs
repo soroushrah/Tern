@@ -151,7 +151,7 @@ impl Workspace {
         self.overlay = None;
         self.keys.welcome = true; self.keys.chosen = None; self.keys.result = None; self.keys.found = keyimport::detect(&keyimport::editors_home()); cx.notify();
     }
-    fn close_welcome(&mut self, cx: &mut Context<Self>) {
+    pub fn close_welcome(&mut self, cx: &mut Context<Self>) {
         self.keys.welcome = false; self.keys.chosen = None; self.saved.settings.keymap_welcome = false; self.persist(); cx.notify();
     }
     /// Your own shortcuts of the editor of the current preset, as changes on top of it; what had no Tern action is listed.

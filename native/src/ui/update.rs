@@ -125,6 +125,7 @@ impl Workspace {
             .on_click(cx.listener(|w, _, _, cx| { w.upd.card = true; cx.notify(); })).into_any_element())
     }
 
+    pub fn cli_later(&mut self) { self.upd.cli_card = false; self.saved.settings.cli_asked = true; self.persist(); }
     pub fn update_later(&mut self) { self.upd.card = false; if matches!(self.upd.st, St::Failed(None, _) | St::UpToDate) { self.upd.st = St::Idle; } }
     /// The card in the corner.
     pub fn update_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -172,7 +173,7 @@ impl Workspace {
         if !self.upd.cli_card || self.upd.card { return None }
         let btn = |id: &str, label: &str, primary_btn: bool| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).h(px(30.)).px(px(14.)).flex().items_center().rounded(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
             .when(primary_btn, |d| d.bg(t.clay).text_color(t.on_clay)).when(!primary_btn, |d| d.bg(t.chip).text_color(t.tx).hover(|s| s.bg(t.hover))).child(label.to_string());
-        let done = |w: &mut Workspace, cx: &mut Context<Workspace>| { w.upd.cli_card = false; w.saved.settings.cli_asked = true; w.persist(); cx.notify(); };
+        let done = |w: &mut Workspace, cx: &mut Context<Workspace>| { w.cli_later(); cx.notify(); };
         Some(div().absolute().occlude().right(px(16.)).bottom(px(40.)).w(fit_w(380.)).overflow_hidden().p(px(16.)).flex().flex_col().gap(px(10.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().flex().items_center().gap(px(10.)).child(div().size(px(28.)).rounded(px(8.)).bg(t.clay.opacity(0.15)).flex().items_center().justify_center().child(icon("term", 15., t.clay)))

@@ -85,7 +85,7 @@ fn ask_latest(channel: &str) -> Option<String> {
     let base = std::env::var("TERN_CLAUDE_RELEASES").ok().or_else(|| (!cfg!(test)).then(|| RELEASES.to_string()))?;
     let url = format!("{base}/{channel}");
     let run = |bin: &str, args: &[&str]| std::process::Command::new(bin).args(args).arg(&url).env("PATH", crate::backend::extras::full_path()).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    let out = run("curl", &["-fsSL", "--connect-timeout", "5", "--max-time", "10"]).or_else(|| run("wget", &["-qO-", "-T", "10"]))?;
+    let out = run("curl", &["-fsSL", "--connect-timeout", "5", "--max-time", "10"]).or_else(|| run("wget", &["-qO-", "-t", "1", "-T", "10"]))?;
     regex::Regex::new(r"^\d+\.\d+\.\d+$").unwrap().is_match(&out).then_some(out)
 }
 
