@@ -719,6 +719,25 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// (0.17.1) The rail's views (Project files, Review, Agents, Docker, Web, Databases) are one group, as VS Code's
+    /// Activity Bar: at most one is on. The tree is on only while the middle is the editor: whatever way another view
+    /// came (a click, a key, Claude, a tab brought back), each frame switches the tree off for good (`wins_full_frame`),
+    /// so its button is never lit behind another view and it comes back only when asked for.
+    pub fn rail_one_view(&mut self) { if self.center != Center::Editor && self.saved.show_tree && self.project().is_some() { self.saved.show_tree = false; self.persist(); } }
+    /// A view's button or key: shows it in place of the one that is on; again: hides it.
+    pub fn toggle_view(&mut self, c: Center, cx: &mut Context<Self>) {
+        if self.center == c { self.center = Center::Editor; } else { self.center = c; if c == Center::Docker { self.dk_refresh(true); } }
+        cx.notify();
+    }
+    /// Project files' button, ⌘1: the same (from a window of tabs: in the whole window it belongs to).
+    pub fn toggle_tree(&mut self, cx: &mut Context<Self>) {
+        let win = self.full_of(self.wins.cur_id());
+        self.in_ctx(win, |w| { let on = w.saved.show_tree && w.center == Center::Editor; if on { w.saved.show_tree = false; } else { w.show_tree(); } w.persist(); });
+        cx.notify();
+    }
+    /// The file tree is shown, in place of the view that is on.
+    pub fn show_tree(&mut self) { self.center = Center::Editor; self.saved.show_tree = true; }
+
     /// Hide the open files and give Claude the middle, or bring them back.
     pub fn toggle_files(&mut self, cx: &mut Context<Self>) {
         let shown = !(self.show_claude && self.saved.layout.claude_max) && self.center == Center::Editor;
@@ -727,21 +746,21 @@ impl Workspace {
     }
     fn rail(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let gw = self.wins.cur_id();
-        let btn = |id: &'static str, on: bool| div().id(id).cursor_pointer().size(px(36.)).rounded(px(10.)).flex().items_center().justify_center().when(on, |d| d.bg(t.island2));
+        let btn = |id: &'static str, on: bool| div().id(id).cursor_pointer().size(px(36.)).rounded(px(10.)).flex().items_center().justify_center().when(on, |d| d.bg(t.island2).relative().child(probe(format!("lit-{id}"))));
         let tree_on = self.saved.show_tree; let rev_on = self.center == Center::Review;
         let n_changed = self.project().map(|p| p.git.len()).unwrap_or(0);
         let term_on = self.show_term && self.proj_terms().next().is_some();
         let files_btn = self.saved.layout.claude_dock == "side" && self.project().is_some_and(|p| !p.tabs.is_empty());
         let files_on = !(self.show_claude && self.saved.layout.claude_max) && self.center == Center::Editor;
         div().w(px(44.)).mr(px(8.)).flex_none().flex().flex_col().gap(px(4.)).items_center().pt(px(6.)).relative().child(self.wins.geo(gw, "bar:view".into()))
-            .child(btn("rail-project", tree_on).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Project files (⌘1)").build(window, cx)).relative().child(probe("rail-project")).child(icon("folder", 18., if tree_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| { if w.center != Center::Editor { w.center = Center::Editor; w.saved.show_tree = true; } else { w.saved.show_tree = !w.saved.show_tree; } w.persist(); cx.notify(); })))
+            .child(btn("rail-project", tree_on).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Project files (⌘1)").build(window, cx)).relative().child(probe("rail-project")).child(icon("folder", 18., if tree_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| w.toggle_tree(cx))))
             // the open files: hide them all to give Claude the middle, and bring them back (opening a file does too)
             .when(files_btn, |d| d.child(btn("rail-files", files_on).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Files").build(window, cx)).child(probe("rail-files")).relative().child(icon("files", 18., if files_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| w.toggle_files(cx)))))
             // Review, with how many files of this project are changed (a quiet badge instead of a card in the chat)
             .child(self.rail_tab(self.rail_piece(btn("rail-review", rev_on), "review", cx).relative().child(probe("rail-review")).child(icon("diff", 18., if rev_on { t.blue } else { t.mu }))
                 .when(n_changed > 0, |d| d.child(div().absolute().top(px(2.)).right(px(1.)).min_w(px(16.)).h(px(16.)).px(px(4.)).rounded(px(8.)).bg(t.clay).text_color(t.on_clay).text_size(px(10.)).font_weight(FontWeight::BOLD).flex().items_center().justify_center()
                     .child(probe("rail-review-n")).child(if n_changed > 99 { "99+".to_string() } else { n_changed.to_string() })))
-                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if n_changed > 0 { format!("Review · {n_changed} changed file{}", if n_changed == 1 { "" } else { "s" }) } else { "Review".to_string() }).build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Review { Center::Editor } else { Center::Review }; cx.notify(); })), "review", cx))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if n_changed > 0 { format!("Review · {n_changed} changed file{}", if n_changed == 1 { "" } else { "s" }) } else { "Review".to_string() }).build(window, cx)).on_click(cx.listener(|w, _, _, cx| w.toggle_view(Center::Review, cx))), "review", cx))
             // Database: connections, tables, SQL consoles
             // the database tabs: hide them to give Claude (or the terminal) the middle, and bring them back
             .when(self.center == Center::Database && !self.db_visible().is_empty(), |d| { let on = !self.db.hide_tabs; d.child(btn("rail-dbtabs", on).relative().child(probe("rail-dbtabs")).child(icon("files", 18., if on { t.blue } else { t.mu }))
@@ -753,15 +772,15 @@ impl Workspace {
                     .when(needs > 0, |d| d.child(div().absolute().top(px(2.)).right(px(1.)).min_w(px(16.)).h(px(16.)).px(px(4.)).rounded(px(8.)).bg(t.amber).text_color(t.on_clay).text_size(px(10.)).font_weight(FontWeight::BOLD).flex().items_center().justify_center().child(needs.to_string())))
                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if needs > 0 { format!("Agents · {needs} need{} you", if needs == 1 { "s" } else { "" }) } else { "Agents".to_string() }).build(window, cx))
                     // a second click hides it again, as every other view's button does
-                    .on_click(cx.listener(|w, _, _, cx| { if w.center == Center::Agents { w.center = Center::Editor; cx.notify(); } else { w.open_agents(cx); } })), "agents", cx) })
+                    .on_click(cx.listener(|w, _, _, cx| w.toggle_view(Center::Agents, cx))), "agents", cx) })
             // Docker: this Mac, the other Mac, servers
-            .child(self.rail_tab(self.rail_piece(btn("rail-docker", self.center == Center::Docker), "docker", cx).relative().child(probe("rail-docker")).child(icon("box", 18., if self.center == Center::Docker { t.blue } else { t.mu })).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Docker").build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Docker { Center::Editor } else { Center::Docker }; if w.center == Center::Docker { w.dk_refresh(true); } cx.notify(); })), "docker", cx))
+            .child(self.rail_tab(self.rail_piece(btn("rail-docker", self.center == Center::Docker), "docker", cx).relative().child(probe("rail-docker")).child(icon("box", 18., if self.center == Center::Docker { t.blue } else { t.mu })).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Docker").build(window, cx)).on_click(cx.listener(|w, _, _, cx| w.toggle_view(Center::Docker, cx))), "docker", cx))
             // Web: bookmarks and pages
-            .child(self.rail_tab(self.rail_piece(btn("rail-web", self.center == Center::Web), "web", cx).relative().child(probe("rail-web")).child(icon("web", 18., if self.center == Center::Web { t.blue } else { t.mu })).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Web").build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Web { Center::Editor } else { Center::Web }; cx.notify(); })), "web", cx))
+            .child(self.rail_tab(self.rail_piece(btn("rail-web", self.center == Center::Web), "web", cx).relative().child(probe("rail-web")).child(icon("web", 18., if self.center == Center::Web { t.blue } else { t.mu })).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Web").build(window, cx)).on_click(cx.listener(|w, _, _, cx| w.toggle_view(Center::Web, cx))), "web", cx))
             .when(self.center == Center::Web && !self.web_visible().is_empty(), |d| { let on = !self.web.hide_tabs; d.child(btn("rail-webtabs", on).relative().child(probe("rail-webtabs")).child(icon("files", 18., if on { t.blue } else { t.mu }))
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if on { "Hide the pages" } else { "Show the pages" }).build(window, cx))
                 .on_click(cx.listener(|w, _, _, cx| { w.web.hide_tabs = !w.web.hide_tabs; cx.notify(); }))) })
-            .child(self.rail_tab(self.rail_piece(btn("rail-db", self.center == Center::Database), "database", cx).relative().child(probe("rail-db")).child(icon("database", 18., if self.center == Center::Database { t.blue } else { t.mu })).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Databases").build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Database { Center::Editor } else { Center::Database }; cx.notify(); })), "database", cx))
+            .child(self.rail_tab(self.rail_piece(btn("rail-db", self.center == Center::Database), "database", cx).relative().child(probe("rail-db")).child(icon("database", 18., if self.center == Center::Database { t.blue } else { t.mu })).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Databases").build(window, cx)).on_click(cx.listener(|w, _, _, cx| w.toggle_view(Center::Database, cx))), "database", cx))
             .child(btn("rail-claude", self.show_claude).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Claude (⌘2)").build(window, cx)).child(claude_mark(20., (!self.show_claude).then_some(t.mu))).on_click(cx.listener(|w, _, _, cx| { w.show_claude = !w.show_claude; cx.notify(); })))
             .child(self.rail_tab(self.rail_piece(self.debug_rail_btn(t, cx), "debug", cx), "debug", cx))
             .child(btn("rail-term", term_on).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Terminal").build(window, cx)).child(icon("term", 18., if term_on { t.blue } else { t.mu })).on_click(cx.listener(move |w, _, _, cx| { if term_on { w.show_term = false; } else if w.proj_terms().next().is_none() { w.open_term(cx); } else { w.show_term = true; } cx.notify(); })))
@@ -1160,7 +1179,7 @@ impl Workspace {
                 if let Some(c) = claude_bottom { col = col.when(!max, |d| d.child(self.resizer(&t, "claudeH", false, cx))).child(div().h(px(claude_h)).flex_none().flex().child(c)); }
                 if let Some(tm) = term { col = col.child(self.resizer(&t, "term", false, cx)).child(div().h(px(term_h)).flex_none().flex().child(tm)); }
                 if let Some(dp) = self.debug_panel(&t, window, cx) { col = col.child(self.debug_resizer(&t, cx)).child(div().h(px(self.dbg.h)).flex_none().flex().child(dp)); }
-                let tree_on = self.saved.show_tree && self.center == Center::Editor;
+                let tree_on = self.saved.show_tree;
                 if tree_on { self.tree_reveal(false); }
                 let db_panel = match self.center { Center::Database => Some(self.db_panel(&t, window, cx)), Center::Docker => Some(self.docker_panel(&t, window, cx)), Center::Web => Some(self.web_panel(&t, window, cx)), Center::Agents => Some(self.agents_panel(&t, window, cx)), _ => None };
                 div().flex_1().flex().px(px(8.)).min_h_0()
@@ -1168,7 +1187,7 @@ impl Workspace {
                     .when(self.editx.zen.is_none(), |d| d.child(self.rail(&t, cx)))
                     .when(tree_on, |d| d.child(self.tree_panel(&t, cx)).child(self.resizer(&t, "tree", true, cx)))
                     .when_some(db_panel, |d, el| d.child(el).child(self.resizer(&t, "db", true, cx)))
-                    .child(col)
+                    .child(col).child(probe(format!("view-{}", crate::ui::wins::view_of(self.center))))
                     .when_some(claude_side, |d, c| d.child(self.resizer(&t, "claude", true, cx)).child(div().w(px(claude_w)).flex_none().flex().child(c)))
                     .into_any_element()
             }
@@ -1253,7 +1272,7 @@ impl Workspace {
             .on_action(cx.listener(|w, _: &gpui_component::input::Redo, window, cx| { w.act_in(window, cx); { if w.center == Center::Web { w.web_page_edit(true); } }; }))
             .key_context("Workspace")
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.param_info.take().is_some() { cx.notify(); } }))
-            .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleTree, window, cx| { w.act_in(window, cx); { w.saved.show_tree = !w.saved.show_tree; w.persist(); cx.notify(); }; }))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleTree, window, cx| { w.act_in(window, cx); w.toggle_tree(cx); }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::GotoClass, window, cx| { w.act_in(window, cx); w.open_overlay("classes", window, cx); }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::GotoFile, window, cx| { w.act_in(window, cx); w.open_overlay("files", window, cx); }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::GotoSymbol, window, cx| { w.act_in(window, cx); w.open_overlay("symbols", window, cx); }))

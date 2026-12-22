@@ -33,6 +33,8 @@ pub struct EditX {
     pub peek: Option<Peek>,
     /// Hide All Panels is on: what was shown before
     pub zen: Option<Zen>,
+    /// Agent Mode is on: the file tree was shown before
+    pub agent_tree: Option<bool>,
     /// the bookmarks' marks in each open editor: (its editor, the marks, their lines)
     gutters: HashMap<String, (EntityId, GutterDecorationCollection, Vec<usize>)>,
 }

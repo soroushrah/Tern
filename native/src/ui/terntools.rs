@@ -174,7 +174,7 @@ impl Workspace {
                 let v = a["view"].as_str().unwrap_or("").to_lowercase();
                 match v.as_str() {
                     "editor" => { self.center = Center::Editor; }
-                    "review" => self.run_keymap_action("Tern.ReviewChanges", window, cx),
+                    "review" => { self.center = Center::Review; self.review = None; }
                     "database" | "databases" => self.open_db(cx),
                     "docker" => { self.center = Center::Docker; self.dk_refresh(true); }
                     "web" => { self.center = Center::Web; }

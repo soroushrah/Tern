@@ -9,7 +9,7 @@ use crate::core::store::Piece;
 use crate::ui::desk::{dpt, drect, DPt, DRect, FakeDesk, Screen};
 use crate::ui::shell::Workspace;
 use crate::ui::wins::{WinKind, MAIN};
-use crate::uitests::{clear_probes, click, db_conn, db_state, drawn, files_state, frame, open, state};
+use crate::uitests::{clear_probes, click, db_conn, db_state, drawn, files_state, frame, open, rail_now, state};
 use gpui_kit::{point, px, AnyWindowHandle, AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, TestAppContext};
 use gpui_kit::test::TestWindowExt;
 use serde_json::json;
@@ -1453,4 +1453,37 @@ fn split_editor_tabs_follow_the_drag_rules(cx: &mut TestAppContext) {
     x.release(true);
     assert!(x.read(|w| w.project().unwrap().editor_split.is_none()), "then it closes: one group");
     assert_eq!(x.read(|w| w.project().unwrap().tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>()), vec![a.id.clone(), b.id.clone(), c.id.clone()]);
+}
+
+/// (0.17.1) The rail's views are one group in each window: a view in a window of its own leaves the main window's tree
+/// as it is, and a project window's Databases never hides another window's tree.
+#[gpui_kit::test]
+fn each_window_has_its_own_rail(cx: &mut TestAppContext) {
+    let (st, roots) = three_projects("rail");
+    let (h, ws) = open(cx, st);
+    frame_all(cx, &ws, h);
+    let tree = (vec!["rail-project"], vec!["rail-project"]);
+    let db = (vec!["rail-db"], vec!["rail-db"]);
+    assert_eq!(rail_now(cx, h), tree);
+    let id = cx.update(|cx| ws.update(cx, |w, cx| w.move_to_new_window(proj("p2"), None, cx)));
+    frame_all(cx, &ws, h);
+    let wh = handle(cx, &ws, id);
+    assert_eq!(rail_now(cx, wh), tree, "the new window starts as the one it came from");
+    clear_probes(); click(cx, wh, "rail-db"); assert_eq!(rail_now(cx, wh), db);
+    assert_eq!(rail_now(cx, h), tree, "the main window keeps its tree");
+    clear_probes(); click(cx, wh, "rail-db"); assert_eq!(rail_now(cx, wh), (vec![], vec![]), "hidden: nothing comes back there");
+    clear_probes(); for _ in 0..2 { click(cx, h, "rail-project"); } // the main window is in use: Docker's window belongs to it
+    // Docker in a window of its own: its button brings that window to the front, the tree here stays
+    let dk = cx.update(|cx| ws.update(cx, |w, cx| w.move_to_new_window(Piece { kind: "view".into(), id: "docker".into(), pid: String::new() }, None, cx)));
+    frame_all(cx, &ws, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).full_of(dk)), MAIN);
+    clear_probes(); click(cx, h, "rail-docker"); frame_all(cx, &ws, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).wins.in_use), dk); assert_eq!(rail_now(cx, h), tree, "Docker is not shown here: the tree stays");
+    // brought back while Databases is on: only it is on
+    clear_probes(); click(cx, h, "rail-db"); assert_eq!(rail_now(cx, h), db);
+    let dh = handle(cx, &ws, dk);
+    cx.update_window(dh, |_, window, cx| ws.update(cx, |w, cx| { w.act_in(window, cx); w.toggle_tree(cx); })).unwrap();
+    assert_eq!(rail_now(cx, h), tree, "the tree's key in the Docker window: the tree of its main window, in place of Databases");
+    assert_eq!(rail_now(cx, wh), (vec![], vec![]), "and only there");
+    for r in roots { let _ = std::fs::remove_dir_all(r); }
 }

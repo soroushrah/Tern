@@ -37,7 +37,8 @@ Every Claude session Tern starts has Tern's tools (named `mcp__tern-db__…`). T
 ## The rail (left column of buttons)
 
 Top to bottom:
-- Folder: toggles the file tree. If another center view (Review, Databases, Docker, Web) is showing, it returns to the Editor with the tree shown. Blue when the tree is on.
+- (0.17.1) Folder, Review, Agents, Docker, Web and Databases are one group, as VS Code's Activity Bar: at most one is on (blue). Another one takes its place; a second click hides it, and nothing earlier comes back. The Claude, Debug and Terminal buttons are separate: each shows / hides its own panel.
+- Folder: shows / hides the file tree (in place of the view that is on). It comes back only when asked for: this button, ⌘1, Select Opened File, New File.
 - Files (only when Claude is docked at the side and the project has open file tabs): hides all open files so Claude gets the middle, and brings them back. Opening any file also brings them back.
 - Review (diff icon): toggles the Review view. A badge shows the number of changed files ("99+" above 99); tooltip "Review · N changed files".
 - In the Databases view with tabs open: "Hide the database tabs" / "Show the database tabs".
@@ -75,10 +76,10 @@ Left to right: a chip with Macs connected to this one (remote access); ☕ keep-
 ## Panels and modes (shortcuts)
 
 Default keys of Tern classic; the VS Code, JetBrains, Sublime Text and Zed presets differ (VS Code: ⌘B tree, ⌃` terminal, ⌘Esc or ⌘2 Claude), the user can change them in Settings → Shortcuts, and tern_help topic "shortcuts" lists the current ones. A new install first asks "Where do you come from?" to pick the preset (topic settings).
-- "Toggle Project Panel" (⌘1): shows / hides the file tree.
+- "Toggle Project Panel" (⌘1): shows / hides the file tree; from Review, Agents, Databases, Docker or Web it shows the tree in their place.
 - "Toggle Terminal" (⌥F12): shows / hides the terminal panel; with no terminal in the project it opens one.
 - "Toggle Claude Panel" (⌘` and ⌘2): closed → opens Claude and puts the cursor in the message box; open but not focused → focuses the box; focused → hides Claude and returns to the editor.
-- "Agent Mode: hide the file tree, give Claude the room" (⌘⌥A): hides the tree and shows Claude maximized (taking the middle when docked at the side); pressing it again shows the tree and restores the files.
+- "Agent Mode: hide the file tree, give Claude the room" (⌘⌥A): hides the tree and shows Claude maximized (taking the middle when docked at the side); pressing it again restores the files, and the tree if it was shown before.
 - "New Claude Session" (⌘⌥N): a new Claude session tab in this project.
 - "New Claude Session in a Git Worktree" (⌘⌥W): a session working in its own git worktree and branch, so its changes stay apart until merged (Review shows Discard / Merge for it; topic claude).
 - "Send Selection to Claude" (⌘⌥K): puts `@file#Lx-y` and the selected code (if under 60 lines) into the Claude message box; with no selection just `@file `.

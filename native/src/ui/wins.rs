@@ -88,6 +88,8 @@ pub struct Ctx {
     /// welcome screen), and so are Claude's panel and the terminal shown or not
     pub full: bool,
     pub show_claude: bool,
+    /// (0.17.1) its file tree is shown (it was one for every window: Databases in one window would hide another's tree)
+    pub show_tree: bool,
     pub show_term: bool,
     pub term_max: bool,
     /// (0.13.0) its file tree's scroll and the file it last showed (each whole window keeps its own: they flipped
@@ -101,7 +103,7 @@ pub struct Ctx {
     pub review_ui: Option<crate::ui::review::ReviewUi>,
 }
 impl Default for Ctx {
-    fn default() -> Self { Ctx { active_id: None, center: Center::Editor, db_active: None, web_active: None, active_term: None, show_dbg: false, web_urlbox: None, web_urlbox_for: None, web_find: None, web_find_count: None, web_shown: None, web_url_force: false, full: false, show_claude: false, show_term: false, term_max: false, tree_scroll: None, tree_revealed: None, tree_reveal_for: None, review: None, review_ui: None } }
+    fn default() -> Self { Ctx { active_id: None, center: Center::Editor, db_active: None, web_active: None, active_term: None, show_dbg: false, web_urlbox: None, web_urlbox_for: None, web_find: None, web_find_count: None, web_shown: None, web_url_force: false, full: false, show_claude: false, show_tree: false, show_term: false, term_max: false, tree_scroll: None, tree_revealed: None, tree_reveal_for: None, review: None, review_ui: None } }
 }
 
 /// (0.14.1) A window's native side: its GPUI handle, its macOS window, the title last given to macOS. The same record
@@ -474,11 +476,11 @@ impl Workspace {
         let old = Ctx {
             active_id: self.saved.active_id.clone(), center: self.center, db_active: self.db.active.take(), web_active: self.web.active.take(), active_term: self.active_term.take(), show_dbg: self.dbg.shown,
             web_urlbox: self.web.urlbox.take(), web_urlbox_for: self.web.urlbox_for.take(), web_find: self.web.find.take(), web_find_count: self.web.find_count.take(), web_shown: self.web.shown.take(), web_url_force: self.web.url_force,
-            full, show_claude: self.show_claude, show_term: self.show_term, term_max: self.term_max,
+            full, show_claude: self.show_claude, show_tree: self.saved.show_tree, show_term: self.show_term, term_max: self.term_max,
             tree_scroll: if full { Some(std::mem::take(&mut self.tree.scroll)) } else { None }, tree_revealed: if full { self.tree.revealed.take() } else { None }, tree_reveal_for: if full { self.tree.reveal_for.take() } else { None },
             review: if full { self.review.take() } else { None }, review_ui: if full { self.review_ui.take() } else { None },
         };
-        if full { self.saved.active_id = c.active_id.filter(|a| self.saved.projects.iter().any(|p| &p.id == a)); self.show_claude = c.show_claude; self.show_term = c.show_term; self.term_max = c.term_max;
+        if full { self.saved.active_id = c.active_id.filter(|a| self.saved.projects.iter().any(|p| &p.id == a)); self.show_claude = c.show_claude; self.saved.show_tree = c.show_tree; self.show_term = c.show_term; self.term_max = c.term_max;
             self.tree.scroll = c.tree_scroll.unwrap_or_else(gpui_kit::UniformListScrollHandle::new); self.tree.revealed = c.tree_revealed; self.tree.reveal_for = c.tree_reveal_for; self.review = c.review; self.review_ui = c.review_ui; }
         else if c.active_id.as_ref().is_some_and(|a| self.saved.projects.iter().any(|p| &p.id == a)) { self.saved.active_id = c.active_id; }
         self.center = c.center; self.db.active = c.db_active; self.web.active = c.web_active; self.active_term = c.active_term; self.dbg.shown = c.show_dbg;
@@ -672,7 +674,7 @@ impl Workspace {
         let at = at.unwrap_or_else(|| self.beside_in_use());
         let title = self.piece_title(&piece);
         let kind = if piece.kind == "project" { WinKind::Project } else { WinKind::Tabs };
-        let ctx = if kind.whole() { Ctx { full: true, active_id: Some(piece.id.clone()), show_claude: self.show_claude, show_term: false, ..Ctx::default() } } else { Ctx::default() };
+        let ctx = if kind.whole() { Ctx { full: true, active_id: Some(piece.id.clone()), show_claude: self.show_claude, show_tree: self.saved.show_tree, show_term: false, ..Ctx::default() } } else { Ctx::default() };
         self.wins.list.push(Win { id, kind, h: Handle { title, ..Handle::default() }, pieces: vec![piece], active: 0, ctx, opening, open_at: at, size, place: None, over_full: false, owner: home, ever: kind.whole() });
         self.win_open(id, cx);
         self.wins_changed(cx);
@@ -693,7 +695,7 @@ impl Workspace {
         let at = self.beside_in_use();
         // (0.14.1) its size is the window in use's (a window of its own, cascaded, never a smaller window over it)
         let size = self.wins.frame(self.wins.in_use).map(|f| gpui_kit::size(rp(f.w), rp(f.h))).unwrap_or(gpui_kit::size(rp(1280.), rp(820.)));
-        let ctx = Ctx { full: true, show_claude: self.show_claude, ..Ctx::default() };
+        let ctx = Ctx { full: true, show_claude: self.show_claude, show_tree: self.saved.show_tree, ..Ctx::default() };
         self.wins.list.push(Win { id, kind: WinKind::Project, h: Handle { title: "Tern".into(), ..Handle::default() }, pieces: vec![], active: 0, ctx, opening: Opening::NewWindow, open_at: at, size, place: None, over_full: false, owner: MAIN, ever: false });
         self.win_open(id, cx);
         self.set_in_use(id);
@@ -1100,7 +1102,7 @@ impl Workspace {
             let active = sw.active.min(pieces.len() - 1);
             // (0.13.0) a project window: the main window no longer shows its projects
             let full = sw.full && pieces.iter().all(|p| p.kind == "project");
-            let ctx = if full { Ctx { full: true, active_id: Some(pieces[active].id.clone()), show_claude: self.show_claude, ..Ctx::default() } } else { Ctx::default() };
+            let ctx = if full { Ctx { full: true, active_id: Some(pieces[active].id.clone()), show_claude: self.show_claude, show_tree: self.saved.show_tree, ..Ctx::default() } } else { Ctx::default() };
             if full && self.saved.active_id.as_ref().is_some_and(|a| pieces.iter().any(|p| &p.id == a)) { self.saved.active_id = self.saved.projects.iter().map(|p| p.id.clone()).find(|x| !pieces.iter().any(|p| &p.id == x) && self.wins.holder("project", x).is_none()); self.refresh_project(); }
             let owner = if sw.owner.is_empty() { MAIN } else { self.wins.project_win(&sw.owner) };
             let kind = if full { WinKind::Project } else { WinKind::Tabs };
@@ -1158,6 +1160,7 @@ impl Workspace {
             self.center = Center::Editor;
             self.win_front(h, cx);
         } }
+        self.rail_one_view();
         if self.dbg.shown { if let Some(h) = self.wins.view_out("debug") { self.dbg.shown = false; self.win_front(h, cx); } }
         for (k, cur) in [("db", self.db.active.clone()), ("web", self.web.active.clone()), ("term", self.active_term.clone())] {
             let Some(id) = cur else { continue };
@@ -1586,8 +1589,7 @@ impl Workspace {
         // the rail buttons' own clicks: each opens its panel, a second click hides it
         match p.id.as_str() {
             "debug" => { self.dbg.shown = !self.dbg.shown; if self.dbg.shown { self.debug_load_configs(cx); } }
-            "agents" => { if self.center == Center::Agents { self.center = Center::Editor; } else { self.open_agents(cx); } }
-            v => if let Some(c) = center_of(v) { self.center = if self.center == c { Center::Editor } else { c }; if self.center == Center::Docker { self.dk_refresh(true); } },
+            v => if let Some(c) = center_of(v) { self.toggle_view(c, cx); },
         }
         cx.notify();
     }
