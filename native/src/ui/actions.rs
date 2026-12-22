@@ -123,7 +123,7 @@ impl Workspace {
             "ActivateProjectToolWindow" => { self.saved.show_tree = !self.saved.show_tree; self.persist(); }
             "Tern.Agents" => { if self.center == crate::ui::shell::Center::Agents { self.center = crate::ui::shell::Center::Editor; } else { self.open_agents(cx); } }
             "Synchronize" => { self.fs_resync(cx); self.flash("Reloaded from disk", cx); }
-            "Tern.Inbox" => { self.agents.page = crate::ui::agents::Page::Inbox(None); self.agents.want_focus = true; self.open_agents(cx); }
+            "Tern.Inbox" => { self.agents.page = crate::ui::agents::Page::Inbox(None); self.open_agents(cx); }
             "ActivateTerminalToolWindow" => { if self.proj_terms().next().is_none() { self.open_term(cx); } else { self.show_term = !self.show_term; } }
             "Tern.ToggleClaude" => {
                 let sid = p.as_ref().and_then(|p| p.active_session.clone());

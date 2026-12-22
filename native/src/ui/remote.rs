@@ -1560,11 +1560,11 @@ impl Workspace {
         let seen = self.remote.team_seen.get(root).cloned();
         let mid = remote::split(root).map(|x| x.0.to_string()).unwrap_or_default();
         let mut t = t;
-        for i in t.inbox.iter_mut() { i.files = i.files.iter().map(|f| if f.starts_with('/') { remote::join(&mid, f) } else { f.clone() }).collect(); }
+        for i in t.inbox.iter_mut() { i.files = i.files.iter().map(|f| if f.starts_with('/') { remote::join(&mid, f) } else { f.clone() }).collect(); if let Some(w) = i.wt.as_mut().filter(|w| w.path.starts_with('/')) { w.path = remote::join(&mid, &w.path); } }
         let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == root) else { return };
         // items this window made (an automation's run, a review) stay: the machine's list is the team's part
-        let mine: Vec<crate::core::team::InboxItem> = p.inbox.iter().filter(|i| i.kind != "task" && !t.inbox.iter().any(|x| x.id == i.id)).cloned().collect();
-        let mut inbox = t.inbox.clone(); inbox.extend(mine); inbox.sort_by(|a, b| b.created.cmp(&a.created));
+        let mine: Vec<crate::core::team::InboxItem> = p.inbox.iter().filter(|i| i.kind != "task" && i.state != "dismissed" && !t.inbox.iter().any(|x| x.id == i.id)).cloned().collect();
+        let mut inbox = t.inbox.clone(); inbox.extend(mine); inbox.sort_by(|a, b| b.created.cmp(&a.created)); crate::core::team::trim_inbox(&mut inbox);
         let changed = p.team != t.tasks || p.inbox != inbox || p.checks != t.checks || p.checks_fix != t.checks_fix || p.checks_limit != t.checks_limit;
         p.team = t.tasks.clone(); p.inbox = inbox; p.checks = t.checks.clone(); p.checks_fix = t.checks_fix; p.checks_limit = t.checks_limit;
         let pname = p.name.clone();

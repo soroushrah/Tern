@@ -63,6 +63,57 @@ pub struct InboxItem {
     #[serde(default, rename = "prCi", skip_serializing_if = "String::is_empty")] pub pr_ci: String,
     /// the failing checks' names (when "failing")
     #[serde(default, rename = "prNote", skip_serializing_if = "String::is_empty")] pub pr_note: String,
+    /// (0.16.0) it failed and nobody looked yet: it waits under Needs you (while "new"). Items of before have it off: on
+    /// upgrade they are under Completed, without asking
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub needs: bool,
+    /// (0.16.0) its chat was closed with work not merged: the worktree it left (the only way back to it)
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub wt: Option<crate::core::store::Worktree>,
+}
+impl InboxItem {
+    /// Its checks run now: it is not finished, and Clear leaves it. By time as well: a Tern that ended meanwhile never
+    /// said they were done.
+    pub fn checking(&self, checks: usize, limit_min: u32) -> bool {
+        let limit = if limit_min == 0 { 10 } else { limit_min as u64 };
+        self.hold.is_some() && !self.failed && self.state != "dismissed" && checks > 0 && now().saturating_sub(self.created) < (limit * checks as u64 + 1) * 60_000
+    }
+    /// More files its turn changed (found after it ended).
+    pub fn add_files(&mut self, me: &str, files: &[String]) {
+        for f in files { if !self.files.contains(f) { self.files.push(f.clone()); } }
+        if self.kind == "turn" { self.title = turn_title(me, self.files.len()); }
+    }
+    /// It waits for the person: failed, not opened yet, and its session has done nothing newer since.
+    pub fn asks(&self, all: &[InboxItem]) -> bool {
+        self.needs && self.state == "new" && !all.iter().any(|o| o.id != self.id && o.sid.is_some() && o.sid == self.sid && o.created > self.created)
+    }
+    /// It belongs in its project's Completed: not cleared, and not carried on by a follow-up (a fix round, a send back:
+    /// that one's row is the work's).
+    pub fn completed(&self, tasks: &[TeamTask]) -> bool {
+        self.state != "dismissed" && self.kind != "ask" && !(self.state == "sent back" && self.task.is_some() && tasks.iter().any(|t| t.parent == self.task))
+    }
+}
+fn turn_title(me: &str, n: usize) -> String { if n == 0 { me.to_string() } else { format!("{me} · changed {n} file{}", if n == 1 { "" } else { "s" }) } }
+/// A turn of a chat that was no team task ended: one item per session until it is cleared (a later turn updates it).
+/// Its id.
+pub fn turn_item(inbox: &mut Vec<InboxItem>, sid: &str, me: &str, report: &str, files: &[String], failed: bool) -> String {
+    let summary: String = report.chars().take(4000).collect();
+    if let Some(k) = inbox.iter().position(|i| i.kind == "turn" && i.sid.as_deref() == Some(sid) && (i.state == "new" || i.state == "seen")) {
+        let mut o = inbox.remove(k);
+        o.add_files(me, files); o.summary = summary; o.created = now(); o.failed = failed; o.needs = failed; o.state = "new".into();
+        if !files.is_empty() { o.checks.clear(); }
+        let id = o.id.clone(); inbox.insert(0, o); return id
+    }
+    let id = format!("i{}", crate::core::store::uid());
+    inbox.insert(0, InboxItem { id: id.clone(), kind: "turn".into(), title: turn_title(me, files.len()), summary, sid: Some(sid.into()), files: files.to_vec(), state: "new".into(), created: now(), failed, needs: failed, ..Default::default() });
+    id
+}
+/// Its chat is being closed with work not merged: its items keep the worktree, the only way back to it.
+pub fn keep_worktree(inbox: &mut [InboxItem], sid: &str, wt: &crate::core::store::Worktree) {
+    for i in inbox.iter_mut().filter(|i| i.sid.as_deref() == Some(sid) && i.state != "dismissed") { i.wt = Some(wt.clone()); }
+}
+/// At most 200 items: cleared ones go first, then the oldest that nothing waits for (one that asks, holds a report or is
+/// the only way to work not merged stays, up to 400).
+pub fn trim_inbox(v: &mut Vec<InboxItem>) {
+    while v.len() > 200 { match v.iter().rposition(|i| i.state == "dismissed") { Some(k) => { v.remove(k); } None => match v.iter().rposition(|i| !(i.needs && i.state == "new") && i.hold.is_none() && i.wt.is_none()) { Some(k) => { v.remove(k); } None if v.len() > 400 => { v.pop(); } None => return } } }
 }
 
 /// A pull request's state from `gh pr view --json state,statusCheckRollup`: (state, failing check names).
@@ -141,6 +192,31 @@ mod tests {
 
     use super::*;
     use crate::core::claude::Msg;
+    /// (0.16.0) what asks, what is completed, one item per chat, and trimming drops cleared ones first
+    #[test]
+    fn inbox_items_ask_complete_and_trim() {
+        let it = |id: &str, state: &str, at: u64| InboxItem { id: id.into(), kind: "task".into(), state: state.into(), created: at, sid: Some("s".into()), failed: true, needs: true, ..Default::default() };
+        let v = vec![it("a", "new", 1)];
+        assert!(v[0].asks(&v));
+        let v = vec![it("a", "new", 1), it("b", "seen", 2)];
+        assert!(!v[0].asks(&v) && !v[1].asks(&v), "its session went on; looked at");
+        assert!(!InboxItem { needs: false, ..it("a", "new", 1) }.asks(&[]), "an older Tern's item never asks");
+        let back = InboxItem { task: Some("t1".into()), ..it("a", "sent back", 1) };
+        assert!(back.completed(&[]) && !back.completed(&[TeamTask { parent: Some("t1".into()), ..Default::default() }]) && !it("a", "dismissed", 1).completed(&[]));
+        let mut v = vec![];
+        let a = turn_item(&mut v, "s", "Chat", "one", &[], false);
+        let b = turn_item(&mut v, "s", "Chat", "two", &["x".into()], true);
+        assert!(a == b && v.len() == 1 && v[0].needs && v[0].title == "Chat · changed 1 file");
+        v[0].state = "dismissed".into();
+        assert_ne!(turn_item(&mut v, "s", "Chat", "three", &[], false), a, "after Clear a new one");
+        let mut v: Vec<InboxItem> = (0..202).map(|n| it(&n.to_string(), if n == 3 { "dismissed" } else { "seen" }, 500 - n)).collect();
+        (v[201].needs, v[201].state) = (true, "new".into()); // still asks: the one before it goes
+        trim_inbox(&mut v);
+        assert!(v.len() == 200 && v[3].id == "4" && v[199].id == "201" && v[198].id == "199");
+        // its checks run: not finished; the ones of a Tern that ended long ago do not hold it for ever
+        let c = InboxItem { failed: false, hold: Some(("m".into(), "r".into())), ..it("a", "new", now()) };
+        assert!(c.checking(1, 0) && !c.checking(0, 0) && !InboxItem { created: 1, ..c.clone() }.checking(1, 0));
+    }
     #[test]
     fn the_answer_is_the_last_text_after_the_task() {
         let msgs = vec![Msg::User { text: "old".into(), images: vec![] }, Msg::Text { text: "old answer".into(), streaming: false, open: false },

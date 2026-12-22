@@ -742,12 +742,11 @@ impl Workspace {
             .when(self.center == Center::Database && !self.db_visible().is_empty(), |d| { let on = !self.db.hide_tabs; d.child(btn("rail-dbtabs", on).relative().child(probe("rail-dbtabs")).child(icon("files", 18., if on { t.blue } else { t.mu }))
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if on { "Hide the database tabs" } else { "Show the database tabs" }).build(window, cx))
                 .on_click(cx.listener(|w, _, _, cx| { w.db.hide_tabs = !w.db.hide_tabs; cx.notify(); }))) })
-            // Agents: the team, the Inbox, automations (a dot when something needs you)
-            // (0.10.0) with what waits on the machines and This Mac's engine (their last lists)
-            .child({ let (_, needs, review) = self.agents_counts(); let (n2, r2) = self.agents2_counts(); let (needs, review) = (needs + n2, review + r2); let on = self.center == Center::Agents; let n = needs + review;
+            // Agents: its number is what needs you, here and on the machines (their last lists)
+            .child({ let needs = self.needs_count(); let on = self.center == Center::Agents;
                 self.rail_tab(self.rail_piece(btn("rail-agents", on), "agents", cx).relative().child(probe("rail-agents")).child(icon("spark", 18., if on { t.blue } else { t.mu }))
-                    .when(n > 0, |d| d.child(div().absolute().top(px(2.)).right(px(1.)).min_w(px(16.)).h(px(16.)).px(px(4.)).rounded(px(8.)).bg(if needs > 0 { t.amber } else { t.clay }).text_color(t.on_clay).text_size(px(10.)).font_weight(FontWeight::BOLD).flex().items_center().justify_center().child(n.to_string())))
-                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if needs > 0 { format!("Agents · {needs} need you") } else if review > 0 { format!("Agents · {review} to review") } else { "Agents: team, Inbox, automations".to_string() }).build(window, cx))
+                    .when(needs > 0, |d| d.child(div().absolute().top(px(2.)).right(px(1.)).min_w(px(16.)).h(px(16.)).px(px(4.)).rounded(px(8.)).bg(t.amber).text_color(t.on_clay).text_size(px(10.)).font_weight(FontWeight::BOLD).flex().items_center().justify_center().child(needs.to_string())))
+                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if needs > 0 { format!("Agents · {needs} need{} you", if needs == 1 { "s" } else { "" }) } else { "Agents".to_string() }).build(window, cx))
                     // a second click hides it again, as every other view's button does
                     .on_click(cx.listener(|w, _, _, cx| { if w.center == Center::Agents { w.center = Center::Editor; cx.notify(); } else { w.open_agents(cx); } })), "agents", cx) })
             // Docker: this Mac, the other Mac, servers

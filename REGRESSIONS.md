@@ -1066,3 +1066,12 @@ When a new bug is reported and fixed, add it here in the same change.
     `claude auth status` answers and ends with code 1 when signed out. A fake `claude` in a test ends with the real
     one's exit codes. Not for a project that runs with a key or token. Tests: `health_of_a_claude_code`,
     `without_claude_code_the_chat_says_what_to_do`, `tern_notices_each_step_of_setting_up_claude_code`.
+250. **Agents: nothing needs a button press to get out of the way** (the owner, 0.16.0: finished rows piled up under "To
+    review" until each was approved). Finished work goes to its project's Completed by itself, a subagent's row goes when it
+    ends (a failed one after 30 s), an idle worker's after 30 s; what an older Tern stored never asks. The button's number is
+    what needs the person, and equals Needs you. Tests: `agents_now_is_a_tree_and_ended_work_leaves_by_itself`,
+    `a_finished_chat_is_completed_and_a_failed_one_needs_you`, `agents_runs_is_one_list_over_every_project`.
+251. **Clear never loses work** (0.16.0): it removes rows only. A row with a worktree that is not merged says so, Clear says
+    that the worktree stays, and a row that is the only way to such work is kept. Tests:
+    `clear_never_loses_work_that_is_not_merged`, `review_v2_a_finished_run_has_a_row_with_its_actions`,
+    `now_clear_clears_for_every_device`.

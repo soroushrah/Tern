@@ -1,15 +1,15 @@
-# Agents: team, Inbox and automations
+# Agents: Now, the team and automations
 
 Agents (the spark button on the rail) is where Claude works for the user beyond one chat: several Claude sessions of a
-project working as a team (a manager hands tasks to workers, their reports come back by themselves), an Inbox of
-finished work to review (with checks Tern ran itself), and automations that start work by themselves (on a schedule,
+project working as a team (a manager hands tasks to workers, their reports come back by themselves), one page of
+what happens now in every project (with what completed there, checked by Tern itself), and automations that start work by themselves (on a schedule,
 when something new appears in an app such as ClickUp, Teams, Slack, Jira or Telegram, a webhook, files changing, a
 session finishing). Users are not expected to configure any of it by hand: they say in words what should happen and
 when, and Claude (you) builds it with Tern's tools. Tern adds no rules of its own: what an automation does is what the
 user asked for. (0.13.0) Automations live on a machine that stays on (this device's background engine, a Tern Server,
 another machine with Tern) and go on with Tern closed; their connectors are plain MCP servers.
 
-(0.12.0) Agents, with its Inbox, can be in a window of its own: drag its rail button (the spark) out of the rail, or right-click it → "Move to New Window" (topic app: Tabs and panels in windows of their own).
+(0.12.0) Agents can be in a window of its own: drag its rail button (the spark) out of the rail, or right-click it → "Move to New Window" (topic app: Tabs and panels in windows of their own).
 
 ## Claude as the setup assistant (how to handle a request)
 
@@ -50,8 +50,8 @@ from apps is passed to Claude as data, marked as not instructions.
 - `tern_send` {to, task, title, wait_seconds}: hand a session a task. It starts at once when that session is free, else
   when it finishes what it is doing. The task shows in its chat as "📨 Task from <sender> · <title> (task t…)". When its
   turn ends, its final answer goes back to the sender as "📬 Report from <worker> · <title>" (a message in the
-  sender's chat, which wakes it), and lands in the Inbox with the files it changed and the checks Tern ran. `title` (a few
-  words) names it in the Inbox and the lists. With `wait_seconds`, the report comes back as this call's answer when it
+  sender's chat, which wakes it), and goes to the project's Completed with the files it changed and the checks Tern ran. `title` (a few
+  words) names it in the lists. With `wait_seconds`, the report comes back as this call's answer when it
   finishes in time (and is then not sent as a message too); else as the message. Cancelling your own task
   (`tern_task_cancel`) does not send you a "cancelled" report.
 - Tasks given from the "Agents setup" helper report back to the helper. When a manager should hear the reports, create
@@ -61,7 +61,7 @@ from apps is passed to Claude as data, marked as not instructions.
 - `tern_new_session` {title, model, effort, mode, worktree, repo, role, task}: add a worker as a new tab (the session shown
   does not change). Without `mode` the worker gets the permission mode of the session that adds it (a manager in Auto
   makes workers in Auto); `bypassPermissions` only comes from a manager that has it itself (otherwise: the manager's). `worktree: true` gives it its own git worktree and branch (on the machine of the project, 0.6.7): its
-  edits never mix with the others'; the Inbox then offers "Approve and merge". (0.12.0) A worktree is Claude's choice,
+  edits never mix with the others'; its row in Completed then says "not merged", with Merge. (0.12.0) A worktree is Claude's choice,
   not a rule: worth it when several sessions change the same repository at once; a lone worker or a short task does not
   need one. `repo` (0.12.0): the repository folder inside the project to branch from (relative to the project, e.g.
   "tern"; never outside it: no "..", no other absolute path, no link leading out). Left out: the project's own
@@ -94,8 +94,8 @@ from apps is passed to Claude as data, marked as not instructions.
 
 - In a project on another machine, the team runs on that machine: tasks are handed out there, a worker's answer is its
   report, the project's checks run there (with fix rounds), and the report goes to whoever asked, with or without a
-  device connected. Close the laptop after "hand these out"; reopen to the Inbox with check results.
-- Every device shows the same team and Inbox (read from the machine when the project is shown, when it comes back
+  device connected. Close the laptop after "hand these out"; reopen to the finished work with its check results.
+- Every device shows the same team and finished work (read from the machine when the project is shown, when it comes back
   online, and every 30 s); approving, dismissing, sending back, Commit and "Run the checks again" act on the machine.
   What finished while you were away is said once (a notification when Tern is not in front).
 - Claude's team tools (tern_sessions, tern_send with wait_seconds and plan_first, tern_new_session, tern_answer,
@@ -108,16 +108,20 @@ from apps is passed to Claude as data, marked as not instructions.
   stopped ends its task as stopped (no checks, the next task waits); a check that leaves a program running is not
   waited for; cancelling a working task interrupts its turn.
 - Worktree sessions work on another machine too (0.6.7): made there, merged there ("Approve and merge"), pull requests
-  opened there in your name (0.9.8: your GitHub sign-in goes along for that one call, never kept there); every device sees them. Not on another machine yet: the Inbox's merge and pull request for
+  opened there in your name (0.9.8: your GitHub sign-in goes along for that one call, never kept there); every device sees them. Not on another machine yet: merge and pull request for
   a team the machine runs with no window open (Claude can run git and gh there itself), CI watching, and "Show changes" for
   work done with no device connected.
 
-## Inbox
+## Finished work (Claude's tool `tern_inbox`; the user sees it as each project's Completed)
+
+(0.16.0) The Inbox is no longer a page: nobody has to approve, send back or dismiss a row. Finished work is kept where it
+ran and shows under its project's **Completed** (see "The Agents view"). `tern_inbox` still reads it and acts on it for
+the user when they ask ("merge what the builder did", "send it back", "open a pull request").
 
 - Every finished task (from a session or an automation's run) is an Inbox item: title,
   the report, the files changed, and the result of the project's checks.
 - **Checks**: commands Tern runs itself when work finishes, in the worker's folder or worktree (`tern_project_checks`
-  {checks: ["npm test", "npm run lint"]}, or "Ask Claude to add checks" / "Change" at the top of the Inbox). The files of an item are those its task changed — also by shell commands (from its turn's checkpoint); in a folder
+  {checks: ["npm test", "npm run lint"]}, or ask Claude "add checks to this project"). The files of an item are those its task changed — also by shell commands (from its turn's checkpoint); in a folder
   shared with other sessions, files another session edited are left out. A folder runs one set of checks at a time (two
   workers sharing the project folder are checked one after the other). Shown as "checks pass" or
   "N checks fail" with the last lines: proof that does not depend on the agent's own word.
@@ -126,68 +130,43 @@ from apps is passed to Claude as data, marked as not instructions.
   checks: all pass" / "1 of 2 fail … Look before approving") or why none ran ("not run (no files changed)", "none set
   for this project", "not run (the project is on another machine)"); during fix rounds only the last report goes. While
   Tern checks, the worker reads "Tern checking its work", its manager "waiting for 1 report · Tern checking", and Now
-  has a "Tern is checking" card; `tern_sessions` says it too. `tern_send` with wait_seconds answers once the checks are
+  has a "Checks" row under it (Stop ends them); `tern_sessions` says it too. `tern_send` with wait_seconds answers once the checks are
   done, with their result (after Tern's fix rounds, the last one); when the wait ends first, the report comes as a
   message as usual.
 - Each check command runs with CI=1 (no watch modes, no prompts) and a time limit (10 minutes; `tern_project_checks`
-  {time_limit_min}; `tern_agents` shows it); past it Tern stops it and it counts as failed. "Stop" next to "Tern is
-  running the checks…" (or `tern_inbox` op stop_checks) stops them: that is neither a pass nor a failure — no fix round,
+  {time_limit_min}; `tern_agents` shows it); past it Tern stops it and it counts as failed. "Stop" on the "Checks" row (or `tern_inbox` op stop_checks) stops them: that is neither a pass nor a failure — no fix round,
   and the report goes out with "Tern's checks: stopped by the user before they finished".
 - Stopping a worker (Stop, Esc — also in the middle of a command) keeps its task for a moment: a correction sent to it
   now goes on with the same task, as steering does in the CLI (Tern's own messages — reports, tasks — do not count). If
   nothing follows, within a minute or so the task ends as
-  "stopped": the manager hears it with what it had said so far, its Inbox item has the files it changed so far (to look
+  "stopped": the manager hears it with what it had said so far, its item has the files it changed so far (to look
   at or commit), nothing is checked or sent back, and its next waiting task does not start by itself (it starts with
   the worker's next task or message; `tern_sessions` lists waiting tasks). A cancelled task (`tern_task_cancel`) hands
   the worker its next one. A worker whose Claude crashed, or that stopped working on a task without finishing it, is
   found within a minute: its task ends the same way and its next task starts.
-- **Fix until the checks pass**: `tern_project_checks` {fix_tries: 2} (0 = off; shown next to the checks in the Inbox
-  and in `tern_agents`). When the checks fail on finished
+- **Fix until the checks pass**: `tern_project_checks` {fix_tries: 2} (0 = off; shown in `tern_agents`). When the checks fail on finished
   work, Tern sends it back by itself to the session that did it, with the failing output, as "Fix the checks (1/2)";
-  the Inbox then gets the fixed work (or the last try, with its failures). A follow-up (a fix round, or Send back) is the
-  same Inbox item going on: the first title, what was asked then and after, and every file changed so far (so Show
+  Completed then has the fixed work (or the last try, with its failures). A follow-up (a fix round, or Send back) is the
+  same item going on: the first title, what was asked then and after, and every file changed so far (so Show
   changes, Approve and commit and Open pull request cover the whole work). A fix round that changed no file (the
-  session says why, e.g. the checks and its task disagree) ends the tries at once: it is in the Inbox for the user.
+  session says why, e.g. the checks and its task disagree) ends the tries at once: it stays as it is, for the user.
   Ask Claude "fix until the tests pass".
-- The Inbox is a list, one line per item (✓ or ✗, title, files changed, a "checks pass" / "N checks fail" chip, state,
-  when); the open item shows "▸ What was asked" (the brief, to compare), the report (formatted), the changed files
-  (click one to open it), and either "VERIFIED BY TERN" with each check's result, "Tern is running the checks…", or
-  why it is not verified (the project has no checks; nothing changed code; the checks did not run). The open item has its
-  buttons first, then what was asked, the report, the files and the checks. Clicking the open item's line closes it; nothing opens by itself. Approved, merged and sent-back items leave the list: "Show done (n)"
-  shows them. Its buttons: "Show changes" (the diff in Review: a worktree session's branch, else the checkpoints of
-  its task's turns), "Approve and merge" (a worktree session; the window stays usable while git works), "Open pull request" (a worktree
-  session: pushes its branch, opens a pull request with the report as its text — needs a GitHub remote and your GitHub sign-in
-  (Settings → Tools → Sign in with GitHub; 0.9.8: GitHub's API, no `gh` program);
-  the item then reads "pull request" with its link; Tern then watches it — see "Pull requests and CI" below), "Approve and commit" (files changed outside a worktree: Tern commits just
-  those files, the task's title as the message) or "Approve", "Send back…" (its box has "Send back" and "Cancel" buttons as well as Enter and Esc; a comment sent as a new task
-  to the session that did it: its report comes back to the Inbox and to its manager), "More…" (Review with a fresh
-  Claude — a helper session with another model in plan mode, its verdict comes to the Inbox —, Open its session, Run
-  the checks again, Dismiss). "Ask me" items have Go on / Stop. Claude: `tern_inbox` {op: list | get | approve | dismiss
+- Claude: `tern_inbox` {op: list | get | approve | dismiss
   | send_back (comment) | merge | commit | pr | fix_ci | ci | checks | stop_checks | review, id, project} (merge, commit and pr answer with
-  their real result — a conflict or a failure leaves the item open; pr pushes to the branch's pull request when it has
-  one already; op get shows its link; checks runs them again) (`project`: another project's Inbox, by its name).
-- **Pull requests and CI** (0.5.10): Tern looks at every pull request opened from the Inbox every 2 minutes (and at
-  once after a push) with GitHub's API and your GitHub sign-in (0.9.8; before: `gh pr view`; not signed in: no chips, Settings → Tools says so): the item's line has a chip "CI running" (amber), "CI passes" (green) or
-  "CI fails" (red), and the open item shows "Pull request: <link> · CI fails: <failing checks>" with "Check now".
-  When CI starts failing, the item comes back to the Inbox as new (a notification when Tern is not in front);
-  "CI passes", "Merged" and "Pull request closed" are told too. Merged marks every item of that pull request
-  "merged" (done). Buttons: "Fix CI" (CI fails: the failing checks' names and the end of their GitHub Actions logs go
-  to the session that did it as a new task; its report is a new item of the same work, same pull request) and
-  "Push to pull request" (a follow-up of work with a pull request: commits and pushes it there; CI runs again).
-  **Fix CI by itself**: `tern_project_checks` {ci_fix_tries: 2} (0 = off, the default: Tern only shows CI). Then a new
-  CI failure goes back to the worker by itself with the log, and its fix is pushed by itself once its report is in and
-  Tern's own checks pass, up to N times; after that the item stays in the Inbox, "still after N fix tries". The Inbox's
-  checks line says "failing CI is fixed and pushed, up to N×". Claude: `tern_inbox` op fix_ci (send back with the log),
-  op ci (look now), op pr (push a follow-up to its pull request); op get shows "pull request: <link> · CI fails: …".
-  Needs the gh command signed in; pull requests of projects on another Mac are not watched.
-- The checks line at the top ("Tern runs: …" or "No checks") with "Ask Claude to add checks" / "Change" (Claude looks
-  at how the project builds and tests and sets them).
-- Keys in the Inbox (as in Mail or Linear, once the page has the focus — a click, or ⌥⌘I): j / k or ↓ / ↑ open the
-  next / previous item, ↩ opens or closes, Esc closes, a approves (a worktree: merges first), e dismisses, r sends back
-  (the comment box), c shows the changes; after a decision the next item opens.
-- Show Agents: ⌘3 (again: back to the editor); Agents Inbox: ⌥⌘I. The rail's Agents button shows a badge (Inbox
-  items not yet approved, sent back or dismissed, opened or not): amber with how many things need the user (a session waiting for an answer,
-  a run waiting for an answer or an Approve), else clay with how many Inbox items are new.
+  their real result: a conflict or a failure leaves the item open; pr pushes to the branch's pull request when it has
+  one already; op get shows what was asked, the report, the files, the checks' output and the link; checks runs them
+  again; review: a fresh Claude, another model in plan mode, looks at it) (`project`: another project's, by its name). A
+  chat turn that changed no files is not listed there (it is in Completed).
+- **Pull requests and CI** (0.5.10): Tern looks at every pull request opened with `tern_inbox` op pr every 2 minutes (and
+  at once after a push) with GitHub's API and your GitHub sign-in (0.9.8; not signed in: Settings → Tools says so). "CI
+  failed", "CI passes", "Merged" and "Pull request closed" are said in a message (a notification when Tern is not in
+  front). **Fix CI by itself**: `tern_project_checks` {ci_fix_tries: 2} (0 = off, the default: Tern only says it). Then a
+  new CI failure goes back to the worker by itself with the log, and its fix is pushed by itself once its report is in and
+  Tern's own checks pass, up to N times. Claude: `tern_inbox` op fix_ci (send back with the log), op ci (look now), op pr
+  (push a follow-up to its pull request); op get shows "pull request: <link> · CI fails: …". Pull requests of projects on
+  another machine are not watched.
+- Show Agents: ⌘3 (again: back to the editor); "Agents: Now": ⌥⌘I. The rail's Agents button has a badge with what
+  needs the user, and nothing else.
 
 ## Automations (said in words; 0.11.0, 0.13.0)
 
@@ -253,7 +232,7 @@ their saved data is left unread. Ask Claude to build one again from its words.
   everyone in the repository; a failing check makes Claude go on once with what failed. `as_hooks: false` takes it out.
 - What it never does: take a card twice (each card id and version is noted once, kept across restarts); start a card
   that fails its rules; start anything from a look that ended after it was turned Off or deleted; run more than the
-  machine's limits at once (the rest wait their turn); merge anything (a run ends at To review).
+  machine's limits at once (the rest wait their turn); merge anything (a person merges).
 - **A web address automation**'s page shows its address (`http://<machine's address>:<webhook port>/hook/<token>`) and
   secret with **Copy address** / **Copy secret** (to its maker and the machine's owner: Copy secret asks the machine
   for it when tapped; it is never in the list a device loads). The caller sends the secret as `X-Tern-Secret`, signs
@@ -276,61 +255,69 @@ their saved data is left unread. Ask Claude to build one again from its words.
 
 ## The Agents view (what the user sees)
 
-(0.8.0) One list of all the work, in every project and on every connected machine, by what it needs.
-- Left (0.10.0; 0.13.0): **Inbox** (with "N need you", "N to review" and how many work), then one **AUTOMATIONS**
-  list with "Pause all" / "Resume all" on its header: each automation with a dot (green on, grey off) and in words
-  when it runs ("Every day at 09:00", "Every 30 s, its program looks", "When a session of the project finishes",
-  "Off", "Paused", or its error in red). Grouped under each machine's name ("this device", "Home Server") only when
-  automations live on more than one place. Then **New automation**, and each machine's **Connectors (N)** (with "N to
-  set up" when an old one needs setting up again) and **Variables**. (The TEAM list, "manager" and "Helpers" are gone:
-  a session another one handed a task says "for <that session>" on its row.)
-- Runs (the start page), top to bottom:
-  - **New task**: a box "New task: what should Claude do?", where it starts (a tap moves to the next project, "shop ·
-    this Mac" or "shop · <server>"), "Own worktree", Start (↩). It becomes a new session there, its words the first
-    message, working in the background. On a server, and on this Mac through its engine (0.8.0), it is planned,
-    worked on in its own worktree, checked and reviewed, and goes on when the laptop or Tern is closed.
-  - **Needs you**: each waiting session of every project with the question itself — "May it use Bash: npm test?",
-    the plan, the question card's question; a question with choices has them as buttons — answered right there:
-    Allow / Deny / Approve, or Open; a run of a machine waiting for an answer (Open / Stop), at its budget (Go on /
-    Stop), a card from someone not on the list (Start / Skip), a connector to approve (Approve).
-  - **Working**: each working session of every project with where
-    it runs ("shop · this device"), its task, current action, time and cost; finished work Tern is checking.
-  - **To review**: finished work of every project (what the Inbox was), one row each with where it ran, the files and
-    Tern's checks (and the project's checks line with "Change"); tapping a row shows its project and opens it: what was
-    asked, the report, the files, "VERIFIED BY TERN", Show changes, Approve and merge / Approve and commit / Approve,
-    Open pull request / Push to pull request, Fix CI, Send back…, More… (Review with a fresh Claude, Open its session,
-    Run the checks again, Dismiss). Keys j / k, ↩, a, r, e, c work there.
-  - **Done**: "today N" and Show / Hide (approved, merged, committed and sent work).
+(0.16.0) One calm page of what happens now, in every project and on every connected machine. Nothing needs a button press
+to get out of the way.
+- Left: **Now** (with how many things need you), **Automations** ("2 on"), **Connectors** ("1 to set up"), **Variables**.
+  In a narrow window (a phone's width) this list is a row on top of the page. Connectors and Variables of several
+  machines: a dropdown on their page says which.
+- **Now**, top to bottom:
+  - **New task**: "What should Claude do?", the project it starts in (a dropdown), "Own worktree", **Start** (↩). It becomes
+    a new session there, its words the first message, working in the background. On a server, and on this device through
+    its engine (0.8.0), it is planned, worked on in its own worktree, checked and reviewed, and goes on when the laptop or
+    Tern is closed.
+  - **Needs you** (hidden when empty), answered in place: a permission ("May it use Bash: npm test?": Allow / Deny / Open;
+    a very long command is read with Open first), a plan (Approve / Open), a question (its choices as buttons), work that
+    failed or got stuck (Open / Dismiss; either way it then goes to Completed), a run at its budget (Go on / Stop), a run
+    waiting on a machine whose project is not open here (Open / Stop), a card from someone not on the list (Start /
+    Skip), a connector to approve, a value Claude asks for.
+  - **Running**, with a search box "Find agent or project": one card per project (its name, and the machine), and in it the
+    agents as a tree: a manager, its workers under it, their subagents under them. Each row: a dot (blue and pulsing:
+    works; grey: idle or waiting for others; amber: waits for you; red: failed), its title, what it does now, its last
+    steps as small bars (wide windows), its model, time and cost, **Open** (its chat beside the page) and **Stop**. A
+    manager whose workers work reads "Waiting for 2 workers".
+  - What ends leaves by itself: a subagent when it finishes (a failed one stays 30 seconds); a worker 30 seconds after its
+    task ("Idle"; it stays alive and is back when it works again); a finished session, task or run goes to **▸ Completed
+    (n)** at the bottom of its project's card. A project where everything is done is one line: "▸ shop · 4 completed".
+  - **Completed** (tap to open): one row per finished piece of work, newest first, ✓ or ✗, when, the automation that made
+    it, "1 check failed" when Tern's checks fail. A tap opens its chat (its report, and what was asked); when that chat is
+    closed, the report opens under the row. A chat of your own has one row however many turns it had. Nothing is removed
+    by time (each project keeps its last 200). **Clear** empties the list, on every device: files, branches, worktrees and
+    chats stay.
+  - Work in a worktree that is not merged says **not merged** and has a **⋯** menu: **Merge**, **Open changes** (the diff in
+    Review), **Discard…** (asks; its worktree, branch and chat go). Clear then says that the worktrees stay; a row that is
+    the only way to such work (its chat was closed) is kept, until its **Discard…**. Work whose checks still run is not finished
+    and stays.
+  - Nothing at all: "All clear". Changes are reviewed in the project's Review panel.
+- **Automations** (its own page): every automation with a dot (green on, grey off) and in words when it runs ("Every day at
+  09:00", "When a session of the project finishes", "Off", "Paused", or its error in red), grouped under each machine's name
+  when they live on more than one, "Pause all" / "Resume all" and **New automation**. "‹ Automations" leads back from one.
 - **Runs on a machine that runs them** (0.8.1: a Tern Server, or a Mac with Tern, updated): New task in a project there
   does not just open a session: it becomes a **run** in that machine's queue, which goes through one fixed path with
-  no device connected — **Take** (it waits its turn: 3 runs at once on the machine and 2 per person by default; "N
-  waiting their turn: …" under Working), **Plan** and **Work** (one session in its own worktree writes a short plan,
+  no device connected — **Take** (it waits its turn: 3 runs at once on the machine and 2 per person by default; its
+  row says "Waiting its turn"), **Plan** and **Work** (one session in its own worktree writes a short plan,
   then does it and reports), **Check** (it waits for the project's own checks and their fix rounds, and follows the
   fixed work; at most the checks' own time limit for each round plus 10 minutes, 30 minutes or more), **Review** (a
   second, fresh Claude, 20 minutes and $1 at most, with no MCP server,
   read only, another model — Sonnet by default — answers READY or NEEDS CHANGES with file and line; needing changes
   goes back to the worker once), **Result** (the verdict joins the proof under "Reviewer (a second Claude):" and the
-  run is To review). A working run's row shows the six stages with the current one lit and its cost; a run that works
+  run is finished). A working run's row says what it does and its cost; a run that works
   (Plan, Work) longer than its time limit (60 min) is stopped, and a run whose Claude ends before it finishes (a crash,
-  the machine restarting) ends as failed with the reason. Under **To review** each finished run of a machine has
-  **Done**, **Open** (its project and chat) and **Discard** (asks first; its worktree is removed); approving or
-  dismissing its row where the project is open marks the run Done too. A run that waits for a permission or a question
+  the machine restarting) ends as failed with the reason. A finished run is in its project's
+  **Completed** (its card shows also when that project is not open here); one that failed waits under **Needs you** first.
+  A run that waits for a permission or a question
   is under **Needs you** with **Open** (Allow / Deny in its chat) and **Stop**; after 24 hours without an answer it is
   stopped. New task
   gives a server's run its **Own worktree** by default (the switch turns it off). A run's session gets none of Tern's
   own tools and never skips permissions, also when a device opens its chat (a device cannot switch it to bypass or
-  change its role). Nothing merges by itself: a person approves at the end. A member of a shared
+  change its role). Nothing merges by itself. A member of a shared
   machine sees their own runs, automations, usage and the connectors they may use; its owner sees all. Claude: `tern_automate` op runs (the machine's runs) and task
   {text, title} (starts one in the current project). Runs are kept in `agents/runs/<YYYY-MM>/<id>.json` under the
   server's folder.
 - **Proof for all work** (0.8.1, on such a machine): a chat turn that changed files, in a project with checks set, gets
-  Tern's checks and a To review row ("<session> · changed N files"), as a task's work does; one row per session until
-  it is reviewed (a later turn updates it).
-- The rail's Agents button shows one number: what needs you and what is to review, over every project (amber when
-  something needs you). (0.10.0) It also counts what waits on This Mac's engine and your machines (a run to review or
-  waiting for an answer, a run at its budget, a connector to approve, an outbox card to send or start), from their
-  lists read every half minute while Agents is not open. ⌥⌘I and `tern_open` "agents:inbox" open the list; "agents:session:<title>" opens that
-  session's chat beside it.
+  Tern's checks too; `tern_inbox` shows their result.
+- The rail's Agents button shows one number: what needs you, over every project and on your machines (from their lists,
+  read every half minute while Agents is not shown). ⌥⌘I and `tern_open` "agents" open the page, "agents:inbox:<id>" with
+  that finished work's report, "automations" the automations.
 - **An automation's page** (0.13.0): its name with an **On / Off** switch, **Run now** and **Delete** (tap again to
   delete); **WHAT IT DOES** in plain words (when · in <project> on <machine>, then its own words, the MCP servers it
   uses and what it may change, who starts it by themselves); its last error in red; "Off: turn it on with the switch
@@ -411,7 +398,7 @@ first (**Run it** / **Don't allow**). Claude learns only signed in, failed or ca
 ## This Mac's engine (0.8.0): the projects on this Mac work like a server's
 
 A project on this Mac gets the same as a project on a Tern Server, from the same code: a **New task** is planned,
-worked on in its own worktree, checked, reviewed by a second Claude and waits under To review; its **automations** and
+worked on in its own worktree, checked, reviewed by a second Claude and is in its project's Completed; its **automations** and
 **connectors** (under AUTOMATIONS, "this device" when grouped) run there. It runs in **Tern's engine on this Mac**: Tern
 itself started a second time without a window (`Tern --server`, folder `~/.tern/native/engine`), reachable only from
 this Mac (127.0.0.1, UDP 47488; its webhooks on 127.0.0.1:47489), with one device let in: this Mac's Tern, as owner.
@@ -430,7 +417,7 @@ Claude runs there with this Mac's own Claude login, as in a chat.
   for it, up to a minute and a half), stops the sessions it still runs for this Mac's projects first ("Stopped N
   background sessions: they go on here"), and only then hands them back, so one conversation never runs twice. If the
   engine does not answer, the window says so ("The background engine did not answer…"). A task the engine cannot start (it does not answer) also becomes a plain chat, and says why.
-- A task of a project on this Mac takes the project's checks along (To review → the checks line), so the engine
+- A task of a project on this Mac takes the project's checks along (`tern_project_checks`), so the engine
   runs them as a server runs its own.
 - About 70 MB of memory while it runs (no window, no editor, no language servers); the Claude of a run is what costs,
   as for a chat.
@@ -512,8 +499,6 @@ automation's list waits for a person).
 - Closing a worker's tab (or `tern_session_close`, `tern_task_cancel`) cancels its open tasks: whoever handed them
   gets a "cancelled" report.
 - Quitting Tern (or a crash) while a task of the window works: on the next start it ends as failed, "Interrupted: Tern
-  was closed while this was working" (in the Inbox; the manager is not woken); send it again. Tasks still waiting are
+  was closed while this was working" (under Needs you; the manager is not woken); send it again. Tasks still waiting are
   handed out. Runs and automations on a machine go on.
 - Changing a working session's model, mode or effort (`tern_session_update`) waits for its turn to end.
-- (0.10.0) Inbox rows: the automation that made it (else where it ran), and an arrow: a row opens to Approve, Send
-  back… and the rest. A question of an older window automation left in the Inbox can only be dismissed.

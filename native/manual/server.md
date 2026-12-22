@@ -260,7 +260,7 @@ Codespaces and Coder do). Tern keeps a team safe from accidents and gives the ow
 - With the laptop closed, Claude sessions on the server keep running, and every paired device shows the same sessions
   (0.6.3; see "Sessions belong to the other machine" in the remote topic), and Claude's tern_run, tern_terminal,
   tern_tasks, tern_files and tern_help work with no window (0.6.4; "Work with no window" in the remote topic). Teams,
-  the Inbox (0.6.5), automations (0.6.6) and worktree sessions (0.6.7) run on the server too. Your Claude setup is
+  finished work (0.6.5), automations (0.6.6) and worktree sessions (0.6.7) run on the server too. Your Claude setup is
   copied with "Copy my Claude setup" (above); MCP servers that need programs or logins on your Mac are not.
 - Pages through the server: requests to the server's localhost reach its dev servers as `localhost` (Vite, Rails and
   Django accept them), also inside the Web panel's tunnels; each request then has a connection of its own. Answers are

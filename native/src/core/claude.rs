@@ -21,6 +21,8 @@ pub struct AgentInfo {
     #[serde(default)] pub background: bool,
     /// How many messages the conversation had when it finished (an agent shown as just finished until your next message)
     #[serde(skip)] pub done_at: Option<usize>,
+    /// (0.16.0) when it ended (ms): a failed one stays 30 s in Agents
+    #[serde(skip)] pub ended: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -237,7 +239,7 @@ pub fn result_text(c: &Value) -> String {
 
 /// The agent card a tool_use block starts with.
 fn agent_for(name: &str, input: &Value) -> Option<AgentInfo> {
-    is_agent_tool(name).then(|| AgentInfo { task_id: None, description: s(&input["description"]), kind: input["subagent_type"].as_str().unwrap_or("agent").to_string(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false, done_at: None })
+    is_agent_tool(name).then(|| AgentInfo { task_id: None, description: s(&input["description"]), kind: input["subagent_type"].as_str().unwrap_or("agent").to_string(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false, done_at: None, ended: None })
 }
 
 /// A served conversation, message by message: one of a kind this Tern does not know (from a newer machine) is left

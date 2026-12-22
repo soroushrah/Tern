@@ -155,7 +155,7 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
             let m = match block {
                 Block::Text => Msg::Text { text: String::new(), streaming: true, open: true },
                 Block::Thinking => Msg::Thinking { text: String::new(), streaming: true, open: true, ms: None, t0: Some(now) },
-                Block::Tool => { let n = name.unwrap_or_default(); Msg::Tool(Box::new(Tool { raw: None, id: id.unwrap_or_default(), agent: is_agent_tool(&n).then(|| AgentInfo { task_id: None, description: String::new(), kind: "agent".into(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false, done_at: None }), name: n, summary: String::new(), input: None, diff: None, state: ToolState::Run, result: None, t0: Some(now), ms: None, open: true, kids: vec![] })) }
+                Block::Tool => { let n = name.unwrap_or_default(); Msg::Tool(Box::new(Tool { raw: None, id: id.unwrap_or_default(), agent: is_agent_tool(&n).then(|| AgentInfo { task_id: None, description: String::new(), kind: "agent".into(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false, done_at: None, ended: None }), name: n, summary: String::new(), input: None, diff: None, state: ToolState::Run, result: None, t0: Some(now), ms: None, open: true, kids: vec![] })) }
             };
             s.msgs.push(m);
             if s.status != Status::Waiting { s.status = Status::Working; }
@@ -196,7 +196,7 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
                     if let Some(a) = t.agent.as_mut() {
                         // started in the background (an agent, or a shell: "Command running in background"): still working
                         if (launched || a.background) && !err { a.background = true; }
-                        else if a.status == AgentStatus::Running { a.status = if err { AgentStatus::Failed } else { AgentStatus::Done }; a.done_at = Some(n); }
+                        else if a.status == AgentStatus::Running { a.status = if err { AgentStatus::Failed } else { AgentStatus::Done }; a.done_at = Some(n); a.ended = Some(now); }
                     }
                 });
             }
@@ -228,7 +228,7 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
                 // a shell or watcher that ran in the background: its end is said in the chat (Claude often answers it by itself)
                 // (said by the notification, which comes once and carries Claude Code's own summary)
                 if !is_agent_tool(&t.name) && t.agent.as_ref().is_some_and(|a| a.background) && patch.status.is_some_and(|st| st != AgentStatus::Running) { if let Some(sum) = &patch.summary { shell_done = Some(sum.clone()); } }
-                let a = t.agent.get_or_insert(AgentInfo { task_id: None, description: String::new(), kind: "agent".into(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false, done_at: None });
+                let a = t.agent.get_or_insert(AgentInfo { task_id: None, description: String::new(), kind: "agent".into(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false, done_at: None, ended: None });
                 if let Some(v) = &patch.task_id { a.task_id = Some(v.clone()); }
                 if let Some(v) = &patch.description { a.description = v.clone(); }
                 if let Some(v) = &patch.kind { a.kind = v.clone(); }
@@ -238,7 +238,7 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
                 if let Some(v) = patch.ms { a.ms = v; }
                 if let Some(v) = &patch.last { a.last = Some(v.clone()); }
                 if let Some(v) = patch.background { a.background = v; }
-                if was == Some(AgentStatus::Running) && a.status != AgentStatus::Running { a.done_at = Some(n); }
+                if was == Some(AgentStatus::Running) && a.status != AgentStatus::Running { a.done_at = Some(n); a.ended = Some(now); }
             });
             if let Some(t) = shell_done { s.msgs.push(Msg::Notice { text: t }); }
         }

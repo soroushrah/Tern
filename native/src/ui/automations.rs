@@ -52,7 +52,7 @@ impl Workspace {
         for (pid, t) in &cut {
             if let Some(x) = self.project_by_id_mut(pid).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.status = "failed".into(); x.done_at = Some(team::now()); x.report = Some(WHY.into()); }
             if t.run.is_none() { let title = self.sess(&t.to).map(|s| s.title.clone()).unwrap_or("A session".into());
-                self.inbox_add(pid, InboxItem { id: format!("i{}", store::uid()), kind: "task".into(), title: format!("{title} · {}", t.title), summary: WHY.into(), sid: Some(t.to.clone()), task: Some(t.id.clone()), state: "new".into(), created: team::now(), failed: true, asked: t.brief.clone(), ..Default::default() }, cx); }
+                self.inbox_add(pid, InboxItem { id: format!("i{}", store::uid()), kind: "task".into(), title: format!("{title} · {}", t.title), summary: WHY.into(), sid: Some(t.to.clone()), task: Some(t.id.clone()), state: "new".into(), created: team::now(), failed: true, needs: true, asked: t.brief.clone(), ..Default::default() }, cx); }
         }
         let held: Vec<(String, String)> = self.saved.projects.iter().filter(|p| !self.team_elsewhere(&p.id)).flat_map(|p| p.inbox.iter().filter(|i| i.hold.is_some()).map(|i| (p.id.clone(), i.id.clone()))).collect();
         for (pid, iid) in held { self.team_verify(&pid, &iid, cx); }

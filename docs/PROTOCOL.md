@@ -109,14 +109,18 @@ Paths are the destination's own (absolute). `text_hash(t)` = `"s1:" + hex(SHA-25
 
 ## Calls (`Req.op = Call`)
 
-- **Sessions:** `sessions`, `sess_note` (title, project, mode, effort, role, claude_id), `sess_forget`, `history`,
+- **Sessions:** `sessions`, `sess_note` (title, project, mode, effort, role, claude_id), `sess_forget` (sid; `wt`: false when its worktree was discarded, 0.16.0), `history`,
   `transcript`, `rewind`, `slash`.
 - **Files and search:** `files`, `fs` (with `op`: walk, get, put, mkdir, remove, trash, …: copying and moving files), `fs_changes`, `index`, `search_text`, `text_get`, `text_put`,
   `json_patch` (RFC 7386 merge patch, plus `__tern_list` add/remove).
 - **Work with no window:** `srv_tabs`, `srv_tab_close`. Not calls (answered by the destination itself, for Claude):
   Claude's own tools tern_run, tern_terminal, tern_tasks, tern_files, tern_help and tern_sessions.
 - **Teams (`server_team`):** `team_state`, `team_send`, `team_new_session` (`worktree`), `team_cancel`, `inbox_act`.
-- **Runs (`agents2`):** `agents_list`, `agents_task`, `agents_act` (done, discard, go_on, stop), `agents_limits`,
+- **Completed (`now_clear`, 0.16.0):** `now_clear` {root, items, runs} clears finished rows for every device (files,
+  worktrees and chats stay) and answers {kept: how many it may not clear}. A team item has `needs` and a run `alert` while
+  it failed and nobody looked (`inbox_act` seen / `agents_act` seen); a listed run has `open_wt` (its worktree has work not
+  merged) and `cleared`.
+- **Runs (`agents2`):** `agents_list`, `agents_task`, `agents_act` (done, discard, go_on, stop; with `now_clear`: seen, clear), `agents_limits`,
   `agents_trail`, `agents_usage`, `agents_notify` (get, or `set` {url, headers, to, quiet, what}: how a person is told
   while away, a webhook since 0.13.0).
 - **Automations and connectors (`agents2`):** `auto2_list` (automations, connectors, outbox, paused, hook port; 0.13.0

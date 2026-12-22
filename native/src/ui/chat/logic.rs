@@ -233,15 +233,19 @@ impl Workspace {
         self.team_cancel(sid, None, "Its session was closed", cx);
         // a session on another machine: closed there too (other devices no longer get it)
         let cwd = self.cwd_for(sid);
+        let left = self.sess(sid).and_then(|s| s.wt.clone()).filter(|w| !w.merged);
         if crate::core::remote::is_remote(&cwd) {
+            let open_wt = left.is_some();
             // kept until the machine has it (it may be away): the list read later does not bring it back
             self.chat.remote_closed.insert(sid.to_string(), cwd.clone());
             let s2 = sid.to_string();
-            cx.spawn(async move |w, cx| { let ok = cx.background_executor().spawn({ let s3 = s2.clone(); async move { crate::core::remote::call(&cwd, "sess_forget", json!({ "sid": s3 })).is_ok() } }).await; if ok { let _ = w.update(cx, |w, _| { w.chat.remote_closed.remove(&s2); }); } }).detach();
+            cx.spawn(async move |w, cx| { let ok = cx.background_executor().spawn({ let s3 = s2.clone(); async move { crate::core::remote::call(&cwd, "sess_forget", json!({ "sid": s3, "wt": open_wt })).is_ok() } }).await; if ok { let _ = w.update(cx, |w, _| { w.chat.remote_closed.remove(&s2); }); } }).detach();
         }
         self.kill(sid);
         self.panes_ui.remove(sid);
         if let Some(q) = self.project_mut() {
+            // its rows in Agents keep the way back to work that is not merged
+            if let Some(w) = &left { crate::core::team::keep_worktree(&mut q.inbox, sid, w); }
             q.sessions.retain(|x| x.id != sid);
             let n = split_n(&q.split); let mut ids: Vec<String> = pane_ids(q).into_iter().filter(|x| x != sid).collect();
             for x in &q.sessions { if ids.len() < n && !ids.contains(&x.id) { ids.push(x.id.clone()); } }
@@ -799,6 +803,8 @@ impl Workspace {
         let Some((root, wt)) = self.proj_of(sid).map(|p| p.root.clone()).zip(self.sess(sid).and_then(|s| s.wt.clone())) else { return };
         // (off this window's thread: on another machine it is a call there)
         cx.background_executor().spawn(async move { let _ = crate::core::remote::wt::remove(&root, &wt.path, &wt.branch); }).detach();
+        // nothing is left to come back to
+        if let Some(w) = self.sess_mut(sid).and_then(|s| s.wt.as_mut()) { w.merged = true; }
         self.close_session(sid, cx); self.flash("Worktree discarded", cx);
     }
     pub fn set_session_cwd(&mut self, sid: &str, cwd: Option<String>, cx: &mut Context<Self>) {

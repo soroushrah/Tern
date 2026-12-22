@@ -46,7 +46,7 @@ pub fn edit<T>(inner: &Inner, root: &str, f: impl FnOnce(&mut TeamState) -> T) -
     let r = f(&mut st);
     if st != before {
         let n = st.tasks.len(); if n > 300 { st.tasks.drain(..n - 300); }
-        st.inbox.truncate(200); st.notices.truncate(100);
+        team::trim_inbox(&mut st.inbox); st.notices.truncate(100);
         if let Ok(t) = serde_json::to_string_pretty(&st) { super::auth::write_private(&file(inner, root), &t); }
     }
     r
@@ -171,7 +171,7 @@ fn end_task(inner: &Arc<Inner>, root: &str, sid: &str, t: &TeamTask, status: &st
     if t.run.is_some() { if next { deliver_soon(inner, root, sid); } return }
     let me = title_of(inner, sid);
     if !t.from.is_empty() && t.from != sid { if let Err(e) = host::send_text(inner, &t.from, &format!("{}{me} · {} (task {}, {status})\n\n{report}", team::REPORT_MARK, t.title, t.id)) { notice(inner, root, "A report could not be delivered", &format!("{me} · {}: {e}", t.title), &t.from); } }
-    edit(inner, root, |st| st.inbox.insert(0, InboxItem { id: format!("i{}", crate::core::store::uid()), kind: "task".into(), title: format!("{me} · {}", t.title), summary: report.chars().take(4000).collect(), sid: Some(sid.into()), task: Some(t.id.clone()), state: "new".into(), created: team::now(), failed: true, asked: t.brief.clone(), ..Default::default() }));
+    edit(inner, root, |st| st.inbox.insert(0, InboxItem { id: format!("i{}", crate::core::store::uid()), kind: "task".into(), title: format!("{me} · {}", t.title), summary: report.chars().take(4000).collect(), sid: Some(sid.into()), task: Some(t.id.clone()), state: "new".into(), created: team::now(), failed: true, needs: status != "stopped" || next, asked: t.brief.clone(), ..Default::default() }));
     notice(inner, root, &format!("{me}: {status}"), &t.title, sid);
     if next { deliver_soon(inner, root, sid); }
 }
@@ -242,6 +242,15 @@ fn git_changed(task: &str, dir: &str) -> Vec<String> {
     v.sort(); v
 }
 
+/// What a worktree has that its base does not: files not committed, and those of its commits.
+fn wt_changed(w: &crate::core::store::Worktree) -> Vec<String> {
+    let mut v: Vec<String> = git_state(&w.path).into_keys().collect();
+    if let Ok(o) = std::process::Command::new("git").args(["diff", "--name-only", "-z", &format!("{}...HEAD", w.base)]).current_dir(&w.path).stdin(std::process::Stdio::null()).output() {
+        if o.status.success() { v.extend(String::from_utf8_lossy(&o.stdout).split('\0').filter(|x| !x.is_empty()).map(|x| format!("{}/{x}", w.path.trim_end_matches('/')))); }
+    }
+    v.sort(); v.dedup(); v
+}
+
 /// A session's turn ended here: its working task is done (its answer is the report), its work is checked, the report
 /// goes to whoever asked, and its next task starts.
 pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool) {
@@ -250,29 +259,23 @@ pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool) {
     let Some(root) = root_of(inner, sid).or_else(|| roots(inner).into_iter().find(|r| load(inner, r).tasks.iter().any(|t| t.to == sid && t.status == "working"))) else { return };
     let st = load(inner, &root);
     let Some(t) = st.tasks.iter().find(|t| t.to == sid && t.status == "working").cloned() else {
-        // not a task: a turn the user started; when it was a long one and nobody watches, they hear it ended
-        // (0.8.1) proof for all work: a turn that changed files, in a project with checks, gets them and a To review row
-        let (report, files) = host::last_turn(inner, sid);
-        let run_session = host::reg_load(host::dir_of(inner)).iter().any(|e| e.sid == sid && matches!(e.role.as_str(), "run" | "helper" | "automation" | "review"));
-        if !failed && !stopped && !files.is_empty() && !st.checks.is_empty() && !run_session {
+        // not a task: a turn the user started
+        // (0.16.0) it goes to the project's Completed (failed: Needs you), one row per session until cleared; when it
+        // changed files in a project with checks, Tern runs them (0.8.1: proof for all work)
+        let run_session = host::reg_load(host::dir_of(inner)).iter().any(|e| e.sid == sid && matches!(e.role.as_str(), "helper" | "review")) || super::serverruns::works_in(inner, sid);
+        if !stopped && !run_session {
+            let (report, mut files) = host::last_turn(inner, sid);
             let me = title_of(inner, sid);
-            let item = InboxItem { id: format!("i{}", crate::core::store::uid()), kind: "turn".into(), title: format!("{me} · changed {} file{}", files.len(), if files.len() == 1 { "" } else { "s" }), summary: report.chars().take(4000).collect(), sid: Some(sid.into()),
-                files: files.clone(), state: "new".into(), created: team::now(), ..Default::default() };
-            // (0.8.x) one row per session while it is open: a later turn updates it (files added, the newest report) instead
-            // of a new row each turn
-            let mut iid = item.id.clone();
-            edit(inner, &root, |st| {
-                if let Some(o) = st.inbox.iter_mut().find(|i| i.kind == "turn" && i.sid.as_deref() == Some(sid) && (i.state == "new" || i.state == "seen")) {
-                    for f in &item.files { if !o.files.contains(f) { o.files.push(f.clone()); } }
-                    o.title = format!("{me} · changed {} file{}", o.files.len(), if o.files.len() == 1 { "" } else { "s" });
-                    o.summary = item.summary.clone(); o.created = item.created; o.checks.clear(); o.failed = false;
-                    iid = o.id.clone();
-                } else { st.inbox.insert(0, item); }
-            });
-            let cwd = host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == sid).map(|e| e.cwd).unwrap_or(root.clone());
-            let (i2, r2, id2) = (inner.clone(), root.clone(), iid);
-            let (cmds, limit) = (st.checks.clone(), std::time::Duration::from_secs(if st.checks_limit == 0 { 600 } else { st.checks_limit as u64 * 60 }));
-            std::thread::spawn(move || run_checks(&i2, &r2, &id2, &cwd, &cmds, limit));
+            // in its own worktree: what shell commands changed too (not merged is said, and Clear warns, for that as well)
+            let known: Vec<String> = st.inbox.iter().find(|i| i.kind == "turn" && i.sid.as_deref() == Some(sid) && matches!(i.state.as_str(), "new" | "seen")).map(|i| i.files.clone()).unwrap_or_default();
+            if let Some(w) = host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == sid).and_then(|e| e.wt) { for f in wt_changed(&w) { if !files.contains(&f) && !known.contains(&f) { files.push(f); } } }
+            let iid = edit(inner, &root, |st| team::turn_item(&mut st.inbox, sid, &me, &report, &files, failed));
+            if !failed && !files.is_empty() && !st.checks.is_empty() {
+                let cwd = host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == sid).map(|e| e.cwd).unwrap_or(root.clone());
+                let (i2, r2, id2) = (inner.clone(), root.clone(), iid);
+                let (cmds, limit) = (st.checks.clone(), std::time::Duration::from_secs(if st.checks_limit == 0 { 600 } else { st.checks_limit as u64 * 60 }));
+                std::thread::spawn(move || run_checks(&i2, &r2, &id2, &cwd, &cmds, limit));
+            }
         }
         deliver(inner, &root, sid); return
     };
@@ -318,7 +321,7 @@ pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool) {
     let item = InboxItem { id: format!("i{}", crate::core::store::uid()), kind: "task".into(), title: title.clone(), summary: report.chars().take(4000).collect(), sid: Some(sid.into()), task: Some(t.id.clone()),
         // (a tern_send waiting for this report itself gets it as its answer: no report message too)
         // (a tern_send waiting for this report gets it, with the checks' result, as its answer: held for "")
-        files: all_files.clone(), state: "new".into(), created: team::now(), failed, asked, hold: if t.waiter { Some((String::new(), msg.clone())) } else { (!t.from.is_empty()).then(|| (t.from.clone(), msg.clone())) }, pr: first.and_then(|f| f.pr), ..Default::default() };
+        files: all_files.clone(), state: "new".into(), created: team::now(), failed, needs: failed, asked, hold: if t.waiter { Some((String::new(), msg.clone())) } else { (!t.from.is_empty()).then(|| (t.from.clone(), msg.clone())) }, pr: first.and_then(|f| f.pr), ..Default::default() };
     let iid = item.id.clone();
     edit(inner, &root, |st| st.inbox.insert(0, item));
     notice(inner, &root, &format!("{me} finished"), &t.title, sid);
@@ -483,6 +486,17 @@ pub fn inbox_act_as(inner: &Arc<Inner>, root: &str, iid: &str, op: &str, comment
     }
 }
 
+/// (0.16.0) Clear in a project's Completed: its rows go, for every device. Files, branches, worktrees and chats stay.
+/// How many could not be cleared (another person's runs).
+pub fn clear(inner: &Arc<Inner>, root: &str, items: &[String], runs: &[String], by: &str) -> usize {
+    // (work that is still checked, or whose run goes on, is not finished: it stays)
+    let mine: Vec<(String, String, bool)> = super::serverruns::all(inner).into_iter().filter(|r| items.contains(&r.item)).map(|r| (r.id, r.item, matches!(r.status.as_str(), "queued" | "working" | "needs"))).collect();
+    if !items.is_empty() { edit(inner, root, |st| { let (n, limit) = (st.checks.len(), st.checks_limit as u32); for i in st.inbox.iter_mut().filter(|i| items.contains(&i.id) && !i.checking(n, limit) && !mine.iter().any(|m| m.2 && m.1 == i.id)) { i.state = "dismissed".into(); } }); }
+    // the run an item speaks for goes with it (else its row comes back where that project is not open)
+    for (id, _, _) in mine.iter().filter(|m| !m.2 && !runs.contains(&m.0)) { let _ = super::serverruns::act(inner, id, "clear", by); }
+    runs.iter().filter(|r| super::serverruns::act(inner, r, "clear", by).is_err()).count()
+}
+
 /// The team as Claude reads it (tern_sessions).
 pub fn sessions_text(inner: &Inner, root: &str) -> String {
     let st = load(inner, root);
@@ -502,7 +516,7 @@ pub fn sessions_text(inner: &Inner, root: &str) -> String {
 }
 pub fn inbox_text(inner: &Inner, root: &str) -> String {
     let st = load(inner, root);
-    let items: Vec<String> = st.inbox.iter().filter(|i| i.state != "dismissed").take(40).map(|i| format!("- {} · id {} · {}{}{}\n  {}", i.title, i.id, i.state, if i.failed { " · failed" } else { "" },
+    let items: Vec<String> = st.inbox.iter().filter(|i| i.state != "dismissed" && !(i.kind == "turn" && i.files.is_empty())).take(40).map(|i| format!("- {} · id {} · {}{}{}\n  {}", i.title, i.id, i.state, if i.failed { " · failed" } else { "" },
         if i.checks.is_empty() { String::new() } else { format!(" · checks: {}", i.checks.iter().map(|c| format!("{} {}", c.0, if c.1 { "passed" } else { "FAILED" })).collect::<Vec<_>>().join(", ")) }, i.summary.chars().take(400).collect::<String>().replace('\n', " "))).collect();
     if items.is_empty() { "The Inbox is empty.".into() } else { items.join("\n") }
 }

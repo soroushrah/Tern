@@ -2028,6 +2028,34 @@ done
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
 
+    /// (0.16.0) Clear works where the work ran, so every device sees it: the items go, a finished run is done and cleared
+    /// (its worktree and chat stay), a working one is refused; "seen" stops a failed run from asking.
+    #[test]
+    fn now_clear_clears_for_every_device() {
+        super::rt().block_on(async {
+            use super::{serverruns as sr, serverteam as team};
+            let p = pair("now-clear", "/usr/bin/false", Some(true)).await;
+            let proj = p.hdir.join("shop"); std::fs::create_dir_all(&proj).unwrap();
+            let root = proj.to_string_lossy().to_string();
+            let ev: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let a = link(&p, None, ev.clone());
+            until(&a, |s| s.online()).await;
+            assert!(a.has("now_clear"), "the machine says it can");
+            let inner = p.host.inner_arc();
+            let item = |id: &str| -> crate::core::team::InboxItem { serde_json::from_value(serde_json::json!({ "id": id, "kind": "task", "title": id, "summary": "", "state": "new", "created": 1 })).unwrap() };
+            team::edit(&inner, &root, |st| { st.inbox = vec![item("i1"), item("i2"), item("i3"), item("i4"), item("i5")]; st.checks = vec!["true".into()]; st.inbox[4].created = crate::core::team::now(); st.inbox[4].hold = Some(("s".into(), "report".into())); });
+            let run = |id: &str, status: &str, it: &str| -> sr::RunRec { serde_json::from_value(serde_json::json!({ "id": id, "root": root, "title": id, "text": "", "stage": "result", "status": status, "item": it, "created": crate::core::team::now(), "alert": status == "failed" })).unwrap() };
+            for r in [run("r2-a", "review", "i3"), run("r2-b", "working", ""), run("r2-c", "failed", ""), run("r2-d", "review", "i4")] { sr::save(&inner, &r); }
+            a.call(Op::Call { f: "agents_act".into(), args: serde_json::json!({ "id": "r2-c", "op": "seen" }) }).await.unwrap();
+            assert!(sr::get(&inner, "r2-c").is_some_and(|r| !r.alert && r.status == "failed" && !r.cleared), "looked at, still there");
+            let v = a.call(Op::Call { f: "now_clear".into(), args: serde_json::json!({ "root": root, "items": ["i1", "i4", "i5"], "runs": ["r2-a", "r2-b"] }) }).await.unwrap();
+            assert_eq!(v["kept"], 1, "the working one is not cleared: {v}");
+            let st = team::load(&inner, &root);
+            assert_eq!(st.inbox.iter().map(|i| i.state.as_str()).collect::<Vec<_>>(), ["dismissed", "new", "dismissed", "dismissed", "new"], "only what was asked for, and the cleared run's own item; one still checked stays");
+            assert!(sr::get(&inner, "r2-d").is_some_and(|r| r.cleared), "the run a cleared item speaks for does not come back");
+            assert!(sr::get(&inner, "r2-a").is_some_and(|r| r.cleared && r.status == "done") && sr::get(&inner, "r2-b").is_some_and(|r| !r.cleared && r.status == "working"));
+        });
+    }
     /// Agents → Runs (0.8.1): a task goes through the fixed path on the machine with no device needed: it waits its
     /// turn (limits), the session plans and works, Tern checks, a second Claude reviews (here it first asks for
     /// changes: the work goes back once, then it is ready), and the run ends To review with the verdict in its proof.
@@ -2208,7 +2236,8 @@ done
             for _ in 0..200 { if reports(&ev) >= 1 { break } tokio::time::sleep(Duration::from_millis(30)).await; }
             let st = state(&a).await;
             assert_eq!(st["tasks"][0]["status"], "done", "{st}");
-            assert!(st["inbox"][0]["summary"].as_str().unwrap().contains("done: fixed it") && st["inbox"][0]["files"][0].as_str().unwrap().ends_with("a.txt"), "{st}");
+            let it = st["inbox"].as_array().unwrap().iter().find(|i| i["kind"] == "task").cloned().unwrap_or_default();
+            assert!(it["summary"].as_str().is_some_and(|x| x.contains("done: fixed it")) && it["files"][0].as_str().unwrap().ends_with("a.txt"), "{st}");
             assert_eq!(reports(&ev), 1, "the report reached the manager");
             assert!(ev.lock().unwrap().iter().any(|(s, x)| s == "m1" && matches!(x, SessEv::Line(l) if l.contains("Tern's checks: none set"))), "the report says no checks ran");
             // 2. checks that fail, with one fix round: the work goes back to the worker, then the report says they fail
@@ -4959,8 +4988,10 @@ done
             let told = rv65_said(&ev, "m1", "Generated");
             let made = std::path::Path::new(&root).join("b.txt").exists();
             rv65_end(&p, &a, &bin);
-            println!("OBS b.txt made: {made}; the item: files {} checks {}; the manager was told: {told:?}", st["inbox"][0]["files"], st["inbox"][0]["checks"]);
-            assert!(made && st["inbox"][0]["checks"].as_array().is_some_and(|c| !c.is_empty()), "the work changed b.txt with a shell command; the checks did not run: {}", st["inbox"][0]);
+            // (the worker's task: the manager's own turn has a row too since 0.16.0)
+            let it = st["inbox"].as_array().and_then(|v| v.iter().find(|i| i["kind"] == "task")).cloned().unwrap_or_default();
+            println!("OBS b.txt made: {made}; the item: files {} checks {}; the manager was told: {told:?}", it["files"], it["checks"]);
+            assert!(made && it["checks"].as_array().is_some_and(|c| !c.is_empty()), "the work changed b.txt with a shell command; the checks did not run: {it}");
         });
     }
 
@@ -5430,7 +5461,7 @@ done
             let t = rv65_send(&o, &root, "", "s-own", "Owners task", "Fix the thing").await;
             rv65_task(&o, &root, &t, END, 8).await;
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let iid = rv65_state(&o, &root).await["inbox"].as_array().and_then(|v| v.first()).map(|i| i["id"].as_str().unwrap_or("").to_string()).unwrap_or_default();
+            let iid = rv65_state(&o, &root).await["inbox"].as_array().and_then(|v| v.iter().find(|i| i["kind"] == "task")).map(|i| i["id"].as_str().unwrap_or("").to_string()).unwrap_or_default();
             // the member (no key at all): the plain way is refused …
             let plain = a.call(Op::Call { f: "team_send".into(), args: serde_json::json!({ "root": root, "from": "", "to": "s-own", "title": "Plain", "brief": "PLAINWORK for the member" }) }).await.map(|_| "sent".to_string());
             // … Send back… and a sender's name are not
@@ -5577,7 +5608,7 @@ done
             let t = rv65_send(&o, &root, "", "s-own", "Owners task", "Fix the thing").await;
             rv65_task(&o, &root, &t, END, 8).await;
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let iid = rv65_state(&o, &root).await["inbox"].as_array().and_then(|v| v.first()).map(|i| i["id"].as_str().unwrap_or("").to_string()).unwrap_or_default();
+            let iid = rv65_state(&o, &root).await["inbox"].as_array().and_then(|v| v.iter().find(|i| i["kind"] == "task")).map(|i| i["id"].as_str().unwrap_or("").to_string()).unwrap_or_default();
             // her Claude's tern_send is refused (the rule) …
             let send = super::host::ask_guest("s-mem", "tern_send", &serde_json::json!({ "to": "Owners worker", "title": "By tool", "task": "TOOLSEND for the member" }), 10).await;
             // … her Claude's tern_inbox send_back is the same work

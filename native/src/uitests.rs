@@ -3923,30 +3923,17 @@ fn a_manager_hands_out_tasks_and_reports_come_back(cx: &mut TestAppContext) {
     assert!(user_msgs(cx, "s-w1").iter().any(|t| t.contains("Add tests")));
     // the view: the rail's badge, the team, the Inbox
     click(cx, h, "rail-agents");
-    // (0.8.0) the one list: Worker 1 working on the next task, the finished one under To review
+    // (0.16.0) Worker 1 works on the next task, under its manager; the finished one is folded in the project's Completed
     let iid = p.inbox.iter().find(|i| i.kind == "task" && i.title.contains("Fix login")).unwrap().id.clone();
-    assert!(drawn("ag-overview") && drawn("ag-work-s-w1") && drawn(&format!("ag-ih-{iid}")), "the Agents list");
-    assert!(!drawn("ag-ok") && !drawn("ag-merge"), "To review is a list: nothing opens by itself");
-    let first = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.title.contains("Fix login")).unwrap().id.clone());
-    click(cx, h, &format!("ag-ih-{first}"));
-    assert!(drawn("ag-ok") || drawn("ag-merge"), "the Inbox item opens with its actions");
-    assert!(drawn("ag-commit") || drawn("ag-merge") || cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.id == first).unwrap().files.is_empty()), "Approve and commit for changed files");
-    click(cx, h, &format!("ag-ih-{first}"));
-    clear_probes(); frame(cx, h);
-    assert!(!drawn("ag-ok") && !drawn("ag-merge"), "clicking it again closes it: {:?}", cx.read(|cx| ws.read(cx).agents.page.clone()));
-    // the keys, as in Mail: j opens the first, e dismisses it and the next one opens, Esc closes
-    let n_before = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().filter(|i| i.state == "new" || i.state == "seen").count());
-    press(cx, h, "j");
-    let top = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.state == "new" || i.state == "seen").unwrap().id.clone());
-    assert_eq!(cx.read(|cx| ws.read(cx).agents.page.clone()), crate::ui::agents::Page::Inbox(Some(top.clone())), "j opens the first item");
-    press(cx, h, "e");
-    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.id == top).unwrap().state.clone()), "dismissed");
-    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().filter(|i| i.state == "new" || i.state == "seen").count()), n_before - 1);
-    press(cx, h, "escape");
-    assert_eq!(cx.read(|cx| ws.read(cx).agents.page.clone()), crate::ui::agents::Page::Inbox(None), "Esc closes it");
-    // (0.8.0) a working row opens that session's chat beside the list (no page of its own)
-    click(cx, h, "ag-work-s-w1");
-    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active_session.clone()).as_deref(), Some("s-w1"), "picking a working session shows its chat");
+    assert!(drawn("ag-row-s-w1") && drawn("ag-row-s-mgr") && drawn(&format!("ag-done-{pid}")) && !drawn(&format!("ag-ih-{iid}")), "the tree, and Completed folded");
+    click(cx, h, &format!("ag-done-{pid}")); frame(cx, h);
+    assert!(drawn(&format!("ag-ih-{iid}")) && !drawn("ag-ok") && !drawn("ag-back") && !drawn("ag-show"), "the finished task, with nothing to approve");
+    // Open: that session's chat beside the list; a completed row opens its chat too
+    click(cx, h, "ag-open-s-w1");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active_session.clone()).as_deref(), Some("s-w1"), "Open shows its chat");
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_session("s-mgr", cx))); frame(cx, h);
+    click(cx, h, &format!("ag-ih-{iid}"));
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active_session.clone()).as_deref(), Some("s-w1"), "a completed row opens its chat");
     // send back: a new task to the worker; its next report is a new Inbox item
     let iid = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.title.contains("Fix login")).unwrap().id.clone());
     finish_turn(cx, h, &ws, "s-w1", "Added the tests.");
@@ -7795,21 +7782,141 @@ fn agents_runs_is_one_list_over_every_project(cx: &mut TestAppContext) {
         w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx);
     }));
     frame(cx, h); frame(cx, h);
-    assert!(drawn("ag-need-s-w1") && drawn("ag-quick-s-w1"), "the question waits under Needs you, with Allow on its row");
-    assert!(drawn("ag-work-s-shop"), "the other project's work is under Working");
-    assert!(drawn("ag-ih-i-rev"), "the other project's finished work is under To review");
-    assert!(!drawn("ag-ih-i-done") && drawn("ag-done"), "done work is folded under Done");
-    let (_, needs, review) = cx.read(|cx| ws.read(cx).agents_counts());
-    assert_eq!((needs, review), (1, 1), "the rail's number counts every project");
-    // opening the finished work shows its project and its actions
-    click(cx, h, "ag-ih-i-rev"); frame(cx, h);
-    assert_eq!(cx.read(|cx| ws.read(cx).project().map(|p| p.id.clone())), Some("p2".into()), "its project is shown");
-    assert!(drawn("ag-show") && drawn("ag-ok"), "Show changes and Approve on the open row");
-    click(cx, h, "ag-ok"); frame(cx, h);
-    assert_eq!(cx.read(|cx| ws.read(cx).saved.projects[1].inbox.iter().find(|i| i.id == "i-rev").map(|i| i.state.clone())), Some("approved".into()), "approved: done");
-    // Done shows it when asked
-    click(cx, h, "ag-done"); frame(cx, h);
-    assert!(drawn("ag-ih-i-done"));
+    assert!(drawn("ag-need-s-w1") && drawn("ag-quick-s-w1") && drawn("ag-deny-s-w1") && drawn("ag-need-open-s-w1"), "the question waits under Needs you, with Allow, Deny and Open");
+    assert!(!drawn("ag-row-s-w1"), "and not under Running too");
+    assert!(drawn("ag-row-s-shop") && drawn("ag-stop-s-shop"), "the other project's work is under Running");
+    assert!(!drawn("ag-ih-i-rev") && drawn("ag-done-p2"), "what finished there is folded");
+    assert_eq!(cx.read(|cx| ws.read(cx).needs_count()), 1, "the rail's number is what needs you only");
+    click(cx, h, "ag-done-p2"); frame(cx, h);
+    assert!(drawn("ag-ih-i-rev") && drawn("ag-ih-i-done"), "old items, looked at or not, are all in Completed");
+    // Clear: the rows go at once; the chat stays
+    click(cx, h, "ag-clear-p2"); clear_probes(); frame(cx, h);
+    assert!(!drawn("ag-done-p2") && drawn("ag-row-s-shop"), "cleared, the running one stays");
+    assert!(cx.read(|cx| ws.read(cx).sess("s-shop").is_some()), "its chat stays");
+    // the search finds a project or an agent
+    let find = cx.read(|cx| ws.read(cx).agents.find.clone()).expect("the search box");
+    cx.update_window(h, |_, window, cx| find.update(cx, |s, cx| s.set_value("nothing like it", window, cx))).unwrap(); clear_probes(); frame(cx, h);
+    assert!(!drawn("ag-row-s-shop"));
+    cx.update_window(h, |_, window, cx| find.update(cx, |s, cx| s.set_value("CHECKOUT", window, cx))).unwrap(); clear_probes(); frame(cx, h);
+    assert!(drawn("ag-row-s-shop"));
+}
+
+/// (0.16.0) Now shows what works, as a tree, and what ends goes away by itself: a subagent at once (a failed one after
+/// 30 s), an idle worker after 30 s (alive, back when it works again); a manager waiting for its workers stays above them.
+#[gpui_kit::test]
+fn agents_now_is_a_tree_and_ended_work_leaves_by_itself(cx: &mut TestAppContext) {
+    use crate::core::claude::{AgentStatus, Msg};
+    use crate::ui::agentsnow::{Dot, LINGER_MS};
+    let (st, root) = agents_state("now-tree");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let now = crate::core::team::now();
+    let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    let rows = |cx: &mut TestAppContext, at: u64| cx.read(|cx| ws.read(cx).now_cards(at).into_iter().flat_map(|c| c.rows).map(|r| (r.key, r.depth, r.dot, r.step)).collect::<Vec<_>>());
+    let agent = |id: &str| -> Msg { Msg::Tool(Box::new(serde_json::from_value(json!({"id": id, "name": "Task", "summary": "", "state": "run", "agent": {"description": "Look around", "type": "Explore", "status": "running", "tokens": 0, "tools": 0, "ms": 0}})).unwrap())) };
+    cx.update(|cx| ws.update(cx, |w, _| {
+        let s = w.sess_mut("s-w1").unwrap(); s.convo.status = crate::core::session::Status::Working; s.convo.msgs = vec![agent("a1"), agent("a2")];
+        w.project_by_id_mut(&pid).unwrap().team.push(serde_json::from_value(json!({"id": "t1", "from": "s-mgr", "to": "s-w1", "title": "Fix login", "brief": "", "status": "working", "created": now})).unwrap());
+    }));
+    let v = rows(cx, now);
+    assert_eq!(v.iter().map(|r| (r.0.as_str(), r.1, r.2)).collect::<Vec<_>>(), vec![("s-mgr", 0, Dot::Idle), ("s-w1", 1, Dot::Live), ("a1", 2, Dot::Live), ("a2", 2, Dot::Live)], "manager, worker, its subagents");
+    assert_eq!(v[0].3, "Waiting for 1 worker");
+    // one subagent finishes, the other fails
+    let end = |cx: &mut TestAppContext, k: usize, st: AgentStatus| cx.update(|cx| ws.update(cx, |w, _| if let Msg::Tool(t) = &mut w.sess_mut("s-w1").unwrap().convo.msgs[k] { let a = t.agent.as_mut().unwrap(); a.status = st; a.ended = Some(now); }));
+    end(cx, 0, AgentStatus::Done); end(cx, 1, AgentStatus::Failed);
+    let v = rows(cx, now + 1000);
+    assert!(!v.iter().any(|r| r.0 == "a1") && v.iter().any(|r| r.0 == "a2" && r.2 == Dot::Failed), "the finished one is gone, the failed one stays a moment: {v:?}");
+    assert!(!rows(cx, now + LINGER_MS + 1).iter().any(|r| r.0 == "a2"), "for 30 s");
+    // the worker ends its task: idle for 30 s, then gone; it is alive and returns when it works again
+    cx.update(|cx| ws.update(cx, |w, _| { w.sess_mut("s-w1").unwrap().convo.status = crate::core::session::Status::Done; let t = &mut w.project_by_id_mut(&pid).unwrap().team[0]; t.status = "done".into(); t.done_at = Some(now); }));
+    assert_eq!(rows(cx, now + 1000).iter().map(|r| (r.0.as_str(), r.3.as_str())).collect::<Vec<_>>(), vec![("s-w1", "Idle")]);
+    assert!(rows(cx, now + LINGER_MS + 1).is_empty());
+    assert!(cx.read(|cx| ws.read(cx).sess("s-w1").is_some()), "alive");
+    cx.update(|cx| ws.update(cx, |w, _| w.sess_mut("s-w1").unwrap().convo.status = crate::core::session::Status::Working));
+    assert_eq!(rows(cx, now + LINGER_MS + 1).len(), 1, "back");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// (0.16.0) A chat's finished turn puts its session in Completed (one row, however many turns); a failed one waits under
+/// Needs you until it is looked at; items of an older Tern never ask.
+#[gpui_kit::test]
+fn a_finished_chat_is_completed_and_a_failed_one_needs_you(cx: &mut TestAppContext) {
+    let (st, root) = agents_state("now-done");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    let done = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).now_cards(crate::core::team::now()).into_iter().flat_map(|c| c.done).map(|d| (d.key, d.title)).collect::<Vec<_>>());
+    finish_turn(cx, h, &ws, "s-w1", "Here is the answer.");
+    finish_turn(cx, h, &ws, "s-w1", "And another.");
+    let v = done(cx);
+    assert!(v.len() == 1 && v[0].1 == "Worker 1", "one row for the session: {v:?}");
+    // (the manager's chat is the one in front of the person; the worker's is not)
+    cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| { w.sess_mut("s-w1").unwrap().convo.status = crate::core::session::Status::Error; w.team_turn_end(&"s-w1".to_string(), true, cx); w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); })).unwrap();
+    clear_probes(); frame(cx, h);
+    assert_eq!((cx.read(|cx| ws.read(cx).needs_count()), done(cx).len()), (1, 0), "failed: Needs you, not Completed");
+    let id = cx.read(|cx| ws.read(cx).project().unwrap().inbox[0].id.clone());
+    click(cx, h, &format!("ag-fail-ok-{id}")); clear_probes(); frame(cx, h);
+    assert_eq!((cx.read(|cx| ws.read(cx).needs_count()), done(cx).len()), (0, 1), "looked at: Completed");
+    // a failed item stored by an older Tern
+    cx.update(|cx| ws.update(cx, |w, _| w.project_by_id_mut(&pid).unwrap().inbox = vec![serde_json::from_value(json!({"id": "old", "kind": "task", "title": "Old", "summary": "", "state": "new", "created": 5, "failed": true})).unwrap()]));
+    assert_eq!((cx.read(|cx| ws.read(cx).needs_count()), done(cx).len()), (0, 1), "an old one goes to Completed without asking");
+    // its chat is closed: the row opens its report
+    frame(cx, h); click(cx, h, &format!("ag-done-{pid}")); frame(cx, h); click(cx, h, "ag-ih-old"); frame(cx, h);
+    assert!(drawn("ag-report-old"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// (0.16.0) Work in a worktree that is not merged says so and keeps its way out (Merge, Open changes, Discard, which asks);
+/// Clear says that the worktree stays, and removes nothing but the row.
+#[gpui_kit::test]
+fn clear_never_loses_work_that_is_not_merged(cx: &mut TestAppContext) {
+    let (st, root) = agents_state("now-wt");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    let wt = format!("{root}/wt-w1"); std::fs::create_dir_all(&wt).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        w.sess_mut("s-w1").unwrap().wt = Some(crate::core::store::Worktree { path: wt.clone(), branch: "tern/w1".into(), base: "main".into(), base_sha: "0".into(), merged: false });
+        w.project_by_id_mut(&pid).unwrap().inbox = vec![serde_json::from_value(json!({"id": "i1", "kind": "task", "title": "Fix login", "summary": "Done", "sid": "s-w1", "state": "new", "created": crate::core::team::now(), "files": ["a.rs"]})).unwrap()];
+        w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx);
+    }));
+    frame(cx, h);
+    click(cx, h, &format!("ag-done-{pid}")); frame(cx, h);
+    assert!(drawn("ag-unmerged-i1") && drawn("ag-more-i1"));
+    click(cx, h, "ag-more-i1"); frame(cx, h);
+    assert!(drawn("ag-more-i1:merge") && drawn("ag-more-i1:changes") && drawn("ag-more-i1:discard"), "its menu");
+    click(cx, h, "ag-more-i1:discard"); frame(cx, h);
+    assert!(drawn("ag-discard-i1-yes") && std::path::Path::new(&wt).is_dir(), "Discard asks first");
+    click(cx, h, "ag-discard-i1-no"); frame(cx, h);
+    click(cx, h, &format!("ag-clear-{pid}")); frame(cx, h);
+    assert!(drawn(&format!("ag-clear-ask-{pid}")) && drawn("ag-ih-i1"), "Clear says what stays");
+    click(cx, h, &format!("ag-clear-ask-{pid}-yes")); clear_probes(); frame(cx, h);
+    assert!(!drawn("ag-ih-i1") && drawn("ag-clear-all"), "the row went: All clear");
+    assert!(std::path::Path::new(&wt).is_dir() && cx.read(|cx| ws.read(cx).sess("s-w1").is_some_and(|s| s.wt.is_some())), "its worktree and its chat stay");
+    // its chat closed: the row is the only way back to the worktree: marked, and kept by Clear
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        w.project_by_id_mut(&pid).unwrap().inbox[0].state = "new".into(); w.agents.cleared.clear();
+        w.close_session("s-w1", cx); w.now_clear(&pid, cx);
+        let i = &w.project_by_id(&pid).unwrap().inbox[0];
+        assert!(i.state == "new" && i.wt.as_ref().is_some_and(|x| x.path == wt), "{i:?}");
+    }));
+    clear_probes(); frame(cx, h);
+    assert!(drawn("ag-ih-i1") && drawn("ag-unmerged-i1") && drawn("ag-more-i1"), "still there, with its menu");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// (0.16.0) At a phone's width the page fits: the list is a row on top, every action of a row is inside the window.
+#[gpui_kit::test]
+fn agents_now_fits_a_phones_width(cx: &mut TestAppContext) {
+    let (st, root) = agents_state("now-phone");
+    let (h, ws) = open_sized(cx, st, 480., 800.);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.show_claude = false; w.sess_mut("s-w1").unwrap().convo.status = crate::core::session::Status::Working; w.open_agents(cx); }));
+    for _ in 0..3 { frame(cx, h); }
+    for id in ["ag-overview", "ag-autos", "ag-conns", "ag-vars", "ag-task-go", "ag-open-s-w1", "ag-stop-s-w1"] {
+        let b = probe_at(id).unwrap_or_else(|| panic!("{id} is drawn"));
+        assert!(b.origin.x >= px(0.) && b.origin.x + b.size.width <= px(480.), "{id} is outside the window: {b:?}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// New task (0.8.0): typed in the list, started as a new session of the chosen project, in the background; the list
@@ -7856,15 +7963,18 @@ fn a_machines_automations_and_what_waits_are_shown(cx: &mut TestAppContext) {
         w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx);
     }));
     frame(cx, h); frame(cx, h);
-    assert!(drawn("ag2-a-0") && drawn("ag-new") && drawn(&format!("ag2-conns-{mid}")) && drawn("ag-pause"), "the automation, New automation, Connectors and Pause all are listed");
+    assert!(drawn("ag-overview") && drawn("ag-autos") && drawn("ag-conns") && drawn("ag-vars") && !drawn("ag2-a-0"), "the left list: Now, Automations, Connectors, Variables");
     assert!(drawn("ag2-out-o1") && drawn("ag2-send-o1"), "a card from someone not on the list waits under Needs you with Start");
+    click(cx, h, "ag-autos"); frame(cx, h);
+    assert!(drawn("ag2-a-0") && drawn("ag-new") && drawn("ag-pause"), "the automation, New automation and Pause all");
     click(cx, h, "ag2-a-0"); frame(cx, h);
     assert!(drawn("ag2-onoff") && drawn("ag2-run") && drawn("ag2-what") && drawn("ag2-budget") && drawn("ag2-change") && drawn("ag2-del"), "its page");
     let words = crate::ui::agents2::when_words(&cx.read(|cx| ws.read(cx).agents.machines[&mid].automations[0].clone()), &[]);
     assert_eq!(words, "Mon, Wed at 09:00", "when, in plain words");
+    click(cx, h, "ag-back-autos"); frame(cx, h);
     click(cx, h, "ag-new"); frame(cx, h);
     assert!(drawn("au-build") && drawn("au-ideas-me") && drawn("au-tpl-0") && !drawn("au-steps") && !drawn("ag2-save"), "New automation: words, Set it up, Ideas, Examples; no form");
-    click(cx, h, &format!("ag2-conns-{mid}")); frame(cx, h);
+    click(cx, h, "ag-conns"); frame(cx, h);
     assert!(drawn("ag2-conn-add") && drawn("ag2-conn-claude") && drawn("ag2-c-0") && drawn("ag2-try-0") && drawn("ag2-rm-0") && drawn("ag2-sec-0-TRACKER_TOKEN"), "an MCP server with Try it, Remove and its secret with Set");
     assert!(drawn("ag2-c-1") && !drawn("ag2-try-1"), "an old connector is kept, said to need setting up again, and not tried");
     assert!(drawn("ag2-limits") && drawn("ag2-once-3") && drawn("ag2-sandbox"), "this machine's limits: runs at once, the reviewer, the sandbox");
@@ -7887,7 +7997,7 @@ fn the_automations_list_groups_by_machine_only_when_there_are_two(cx: &mut TestA
     frame(cx, h);
     let auto = |id: &str, name: &str| -> crate::core::remote::serverauto2::Auto2 { serde_json::from_value(json!({"id": id, "name": name, "on": true, "root": "/srv/shop", "what": "x", "when": {"kind": "hand"}})).unwrap() };
     let (m1, m2) = ("a".repeat(64), "b".repeat(64));
-    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.machines.insert(m1.clone(), crate::ui::agents2::Machine2 { automations: vec![auto("x1", "Nightly")], ..Default::default() }); w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.machines.insert(m1.clone(), crate::ui::agents2::Machine2 { automations: vec![auto("x1", "Nightly")], ..Default::default() }); w.agents.page = crate::ui::agents::Page::Autos; w.open_agents(cx); }));
     frame(cx, h); frame(cx, h);
     assert!(drawn("ag2-a-0") && !drawn("ag2-a-1"));
     assert!(!drawn(&format!("ag2-group-{m1}")), "no machine header with one place");
@@ -7895,7 +8005,8 @@ fn the_automations_list_groups_by_machine_only_when_there_are_two(cx: &mut TestA
     frame(cx, h); frame(cx, h);
     assert!(drawn("ag2-a-0") && drawn("ag2-a-1"), "both machines' automations in the one list");
     assert!(drawn(&format!("ag2-group-{m1}")) && drawn(&format!("ag2-group-{m2}")), "each under its machine's name");
-    assert!(drawn(&format!("ag2-conns-{m1}")) && drawn(&format!("ag2-conns-{m2}")), "each machine's connectors");
+    click(cx, h, "ag-conns"); frame(cx, h);
+    assert!(drawn("ag-place"), "Connectors: which machine, in a dropdown");
 }
 
 // ---- Review of Agents v2 (plans/review-agents-v2.md): each fails today for the reason in its doc.
@@ -7928,8 +8039,15 @@ fn review_v2_a_finished_run_has_a_row_with_its_actions(cx: &mut TestAppContext) 
     frame(cx, h);
     cx.update(|cx| ws.update(cx, |w, cx| { w.remote.runs.insert("e".repeat(64), vec![rv2_run("r2-rev", "review", "Ready (reviewed)")]); w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
     frame(cx, h); frame(cx, h);
-    assert!(drawn("ag-overview") && drawn("ag-task-go"), "the Runs list is drawn");
-    assert!(rv2_any("r2-rev"), "the finished run is not under To review");
+    // (0.16.0) in its project's Completed, though that project is not open here; not merged, with Discard
+    let key = format!("{}/srv/shop", "e".repeat(64));
+    assert!(drawn(&format!("ag-done-{key}")), "its project's card is drawn");
+    click(cx, h, &format!("ag-done-{key}")); frame(cx, h);
+    assert!(drawn("ag-ih-r2-rev") && drawn("ag-unmerged-r2-rev") && drawn("ag-more-r2-rev"), "the finished run, not merged, with its menu");
+    // the only way to that work: Clear keeps it
+    click(cx, h, &format!("ag-clear-{key}")); frame(cx, h);
+    click(cx, h, &format!("ag-clear-ask-{key}-yes")); clear_probes(); frame(cx, h);
+    assert!(drawn("ag-ih-r2-rev"), "kept: it is the only way to its work");
 }
 /// Defect: Pause everything (the machine's kill switch, auto2_pause) has no button: the window only offers "Pause
 /// all" for this Mac's old automations, and only when there are some. Plan: Pause everything is always in reach.
@@ -7940,7 +8058,7 @@ fn review_v2_pause_everything_is_in_reach(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, st);
     frame(cx, h);
     let a: crate::core::remote::serverauto2::Auto2 = serde_json::from_value(json!({"id": "a1", "name": "Tracker to Claude", "on": true, "root": "/srv/shop", "what": "Fix this card", "when": {"kind": "connector", "connector": "c1", "every_min": 5}})).unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.machines.insert("e".repeat(64), crate::ui::agents2::Machine2 { automations: vec![a], connectors: vec![], outbox: vec![], paused: false, hook_port: 47491, member: false, ..Default::default() }); w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.machines.insert("e".repeat(64), crate::ui::agents2::Machine2 { automations: vec![a], connectors: vec![], outbox: vec![], paused: false, hook_port: 47491, member: false, ..Default::default() }); w.agents.page = crate::ui::agents::Page::Autos; w.open_agents(cx); }));
     frame(cx, h); frame(cx, h);
     assert!(drawn("ag2-a-0"), "the machine's automation is listed");
     assert!(rv2_any("pause"), "no way to stop every automation of the machine by a tap");
@@ -7986,7 +8104,9 @@ fn the_agents_badge_counts_what_waits_on_the_machines(cx: &mut TestAppContext) {
         w.center = crate::ui::shell::Center::Editor; cx.notify();
     }));
     frame(cx, h);
-    assert_eq!(cx.read(|cx| ws.read(cx).agents2_counts()), (1, 1), "one needs you, one to review");
+    assert_eq!(cx.read(|cx| ws.read(cx).needs_count()), 1, "the card needs you; a finished run does not");
+    cx.update(|cx| ws.update(cx, |w, _| { let r = w.remote.runs.values_mut().next().unwrap(); r[0].status = "failed".into(); r[0].alert = true; }));
+    assert_eq!(cx.read(|cx| ws.read(cx).needs_count()), 2, "a failed one does, until it is looked at");
     assert!(drawn("rail-agents"));
 }
 /// Defect: a connector's program is drawn in full on its row (no "…"), so a long path pushes "Try it" out of the

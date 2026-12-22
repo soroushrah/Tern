@@ -37,6 +37,7 @@ pub mod terntools;
 pub mod team;
 pub mod automations;
 pub mod agents;
+pub mod agentsnow;
 pub mod agents2;
 pub mod agenttools;
 pub mod webpanel;

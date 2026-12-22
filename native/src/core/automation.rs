@@ -236,16 +236,16 @@ pub fn hook_ok(secret: &str, headers: &str, body: &[u8], seen: &mut Vec<String>)
 /// Ideas to start from: none needs a particular app (Claude uses the connectors the user has, or none).
 pub fn templates() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("Nightly review of the day's changes", "Every day at 18:00, start an Opus session that reviews today's git changes in this project for bugs and risky code, and put its report in the Inbox."),
-        ("A second look at finished work", "When a session in this project finishes, a second Claude reviews what it changed for bugs and missing tests, and puts its review in the Inbox."),
-        ("Weekly dependency updates as a pull request", "Every Monday at 9:00, start a Sonnet session in its own worktree that updates the project's dependencies (minor and patch versions only), runs the tests, and reports what changed; I open the pull request from the Inbox."),
-        ("Flaky test hunt", "Every night at 2:00, run the test suite 5 times. If a test fails only sometimes, start a session that finds why and fixes it; its report comes to the Inbox."),
-        ("Docs that no longer match the code", "Every Friday at 16:00, start a session that compares the README and docs with the code changed this week and updates what no longer matches; its report comes to the Inbox."),
-        ("New issues → a worker", "Every 10 minutes, check this project's issue tracker (GitHub issues, or the tracker I have connected) for new issues labelled \"tern\". For each, a Sonnet session in its own worktree works on it; its report comes to the Inbox."),
+        ("Nightly review of the day's changes", "Every day at 18:00, start an Opus session that reviews today's git changes in this project for bugs and risky code, and report what it found."),
+        ("A second look at finished work", "When a session in this project finishes, a second Claude reviews what it changed for bugs and missing tests, and reports what it found."),
+        ("Weekly dependency updates as a pull request", "Every Monday at 9:00, start a Sonnet session in its own worktree that updates the project's dependencies (minor and patch versions only), runs the tests, and reports what changed; I open the pull request."),
+        ("Flaky test hunt", "Every night at 2:00, run the test suite 5 times. If a test fails only sometimes, start a session that finds why and fixes it."),
+        ("Docs that no longer match the code", "Every Friday at 16:00, start a session that compares the README and docs with the code changed this week and updates what no longer matches."),
+        ("New issues → a worker", "Every 10 minutes, check this project's issue tracker (GitHub issues, or the tracker I have connected) for new issues labelled \"tern\". For each, a Sonnet session in its own worktree works on it."),
         ("Bug reports in my team's chat → tasks", "Every 10 minutes, check my team's chat (the chat app I have connected) for new messages that report a bug. For each, create a task in our tracker with the details and notify me."),
-        ("Release notes draft", "Every Friday at 17:00, draft release notes from this week's commits, written for users, and put them in the Inbox."),
+        ("Release notes draft", "Every Friday at 17:00, draft release notes from this week's commits, written for users, and report them."),
         ("Webhook → a task", "When the webhook 'deploy' is called, start a session that checks the deployed app's health and reports back."),
-        ("Files changed → checked", "When files under docs/ change, check the links in the changed files and report broken ones to the Inbox."),
+        ("Files changed → checked", "When files under docs/ change, check the links in the changed files and report the broken ones."),
     ]
 }
 
