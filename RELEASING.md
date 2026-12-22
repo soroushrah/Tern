@@ -18,7 +18,7 @@ A release is made by creating a version tag. Pushing code never releases anythin
    has finished its turn, checks the download (checksum, bundle id, version, signature), replaces the app and restarts it.
    Users can also check at once: Tern menu → Check for Updates…, Settings → Updates, or Search Everywhere → "updates".
 
-Tests and a release build run on every pull request and every push to `main` (`.github/workflows/ci.yml`), so a tag
+Tests run on every pull request, and a release build on every pull request and every push to `main` (`.github/workflows/ci.yml`), so a tag
 ships tested code that builds for release. On `main` that release build also saves the build cache, so a release only
 compiles Tern itself (a few minutes).
 
