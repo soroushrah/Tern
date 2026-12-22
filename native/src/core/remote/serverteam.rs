@@ -180,6 +180,7 @@ fn deliver_soon(inner: &Arc<Inner>, root: &str, sid: &str) { let (i, r, s) = (in
 pub fn claude_ended(inner: &Arc<Inner>, sid: &str) {
     // (a turn's end that came just before its exit is handled first)
     std::thread::sleep(std::time::Duration::from_millis(1500));
+    wait_recorded(inner, sid);
     if host::sess_state(inner, sid).0 { return }
     let Some(root) = root_of(inner, sid) else { return };
     let Some(t) = load(inner, &root).tasks.into_iter().find(|t| t.to == sid && t.status == "working") else { return };
@@ -189,8 +190,21 @@ pub fn claude_ended(inner: &Arc<Inner>, sid: &str) {
 pub fn reconcile_waiting(inner: &Arc<Inner>) {
     for root in roots(inner) { let mut sids: Vec<String> = load(inner, &root).tasks.iter().filter(|t| t.status == "sent").map(|t| t.to.clone()).collect(); sids.sort(); sids.dedup(); for s in sids { deliver(inner, &root, &s); } }
 }
+/// (0.16.1) Turns that ended and are not recorded yet (machine and session): whatever ends the session just then (Stop, a
+/// restart, a limit, its exit) waits for them, so finished work is never written down as stopped.
+static ENDING: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+fn ending_key(inner: &Arc<Inner>, sid: &str) -> (usize, String) { (Arc::as_ptr(inner) as usize, sid.to_string()) }
+pub fn turn_ending(inner: &Arc<Inner>, sid: &str) { ENDING.lock().unwrap_or_else(|e| e.into_inner()).push(ending_key(inner, sid)); }
+/// Held while an ended turn is recorded.
+pub struct TurnEnding(pub Arc<Inner>, pub String);
+impl Drop for TurnEnding { fn drop(&mut self) { let k = ending_key(&self.0, &self.1); let mut v = ENDING.lock().unwrap_or_else(|e| e.into_inner()); if let Some(n) = v.iter().position(|x| *x == k) { v.remove(n); } } }
+fn wait_recorded(inner: &Arc<Inner>, sid: &str) {
+    let k = ending_key(inner, sid);
+    for _ in 0..600 { if !ENDING.lock().unwrap_or_else(|e| e.into_inner()).contains(&k) { return } std::thread::sleep(std::time::Duration::from_millis(50)); }
+}
 /// A device ended a session's Claude (Stop, a restart, a rewind): its working task ends as stopped.
 pub fn session_stopped(inner: &Arc<Inner>, sid: &str) {
+    wait_recorded(inner, sid);
     let Some(root) = root_of(inner, sid) else { return };
     let Some(t) = load(inner, &root).tasks.into_iter().find(|t| t.to == sid && t.status == "working") else { return };
     end_task(inner, &root, sid, &t, "stopped", "Stopped from a device before it finished.", false);

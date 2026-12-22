@@ -1881,7 +1881,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
             if ours && l.contains("\"control_cancel_request\"") { if let Ok(j) = serde_json::from_str::<serde_json::Value>(l) { let rid = j["request_id"].as_str().unwrap_or(""); s.waiting.retain(|(r, _)| r != rid); } }
         }
         // (0.16.1) taken now: its session may be ended, or its next message sent, before the team looks at the turn
-        if turn_end.is_some() && key == sid { turn = turn_done(s); }
+        if turn_end.is_some() && key == sid { turn = turn_done(s); super::serverteam::turn_ending(&inner, &sid); }
         // a question answered here by an Auto rule is not shown to the devices (nobody needs to answer it)
         if !answered_here { fan_out(s, &sid, seq, &ev, None); keep(s, seq, ev); }
         drop(m);
@@ -1889,7 +1889,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         for (acct, seen) in rates { crate::core::usage::note(&book, &acct, seen); }
         // a turn ended: the machine's team goes on (its task's report, checks, the next task), with or without a window
         if cost_now > 0.0 && key == sid { let e = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid); if let Some(e) = e { add_usage(&inner, &e.by_id, &e.account, cost_now); } }
-        if let Some((failed, stopped)) = turn_end { if key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || { #[cfg(test)] std::thread::sleep(std::time::Duration::from_millis(2 * super::serverruns::STEP_GAP.load(std::sync::atomic::Ordering::Relaxed))); super::serverteam::turn_end(&i, &s2, failed, stopped, turn) }); } }
+        if let Some((failed, stopped)) = turn_end { if key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || { #[cfg(test)] std::thread::sleep(std::time::Duration::from_millis(2 * super::serverruns::STEP_GAP.load(std::sync::atomic::Ordering::Relaxed))); let _done = super::serverteam::TurnEnding(i.clone(), s2.clone()); super::serverteam::turn_end(&i, &s2, failed, stopped, turn) }); } }
         // B1: its Claude ended (with a task working it ends as failed); a question nobody can answer now is announced
         if ended && key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::claude_ended(&i, &s2)); }
         if let Some(w) = waiting_alone { if key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::notice_waiting(&i, &s2, &w)); } }
