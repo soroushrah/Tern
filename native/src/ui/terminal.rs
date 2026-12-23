@@ -125,6 +125,19 @@ impl Workspace {
         self.terms.push(TermTab { id: id.clone(), proj, title, cmd: None, cwd: cwd.to_string(), surf: TermSurface::new(cx), pty: None, run: None, heavy: false, after: None, env: vec![], url: None });
         self.active_term = Some(id); self.show_term = true; cx.notify();
     }
+    /// (0.18.0) The link of terminal `id` at a window point.
+    pub fn term_link_at(&mut self, id: &str, pos: gpui_kit::Point<gpui_kit::Pixels>, window: &mut Window) -> Option<crate::ui::opener::TermLink> {
+        let s = self.term_surface(id)?; if !s.bounds.get()?.contains(&pos) { return None }
+        let (r, c) = termsurface::cell_at(s, pos, window)?;
+        let (at, target) = termsurface::link_at(&mut s.screen(), r, c)?;
+        Some(crate::ui::opener::TermLink { tid: id.to_string(), at, target })
+    }
+    /// ⌘ pressed or let go with the pointer over a terminal: its link shows, or no longer.
+    pub fn term_link_keys(&mut self, cmd: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let l = if cmd { let id = self.active_term.clone().filter(|_| self.show_term); id.and_then(|id| self.term_link_at(&id, window.mouse_position(), window)) } else { None };
+        let at = window.mouse_position(); self.term_link_set(l, at, window, cx);
+        if !cmd { self.editor_tip(None, at, window, cx); }
+    }
     /// Run a finished task again as it first ran: its folder, its JDK / Android SDK, and its turn behind other heavy builds.
     pub fn run_again(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(x) = self.terms.iter().find(|x| x.id == id) else { return };
@@ -336,6 +349,8 @@ impl Workspace {
             self.bar_tab(tab, gw, "term", key, ("term", &tid), tip, cx) }).collect::<Vec<_>>();
         let shown_at = active.as_ref().and_then(|a| order.iter().position(|x| x == a));
         let vsel = active.as_ref().and_then(|a| self.terms.iter_mut().find(|x| &x.id == a)).and_then(|x| { let s = x.surf.sel; termsurface::view_sel(&mut x.surf.screen(), s) });
+        let link = self.opener.term.as_ref().filter(|l| Some(&l.tid) == active.as_ref()).map(|l| l.at);
+        let vlink = active.as_ref().filter(|_| link.is_some()).and_then(|a| self.terms.iter().find(|x| &x.id == a)).and_then(|x| termsurface::view_sel(&mut x.surf.screen(), link));
         let cur = active.as_ref().and_then(|a| self.terms.iter().find(|x| &x.id == a));
         let run = cur.and_then(|x| x.run);
         let max_on = self.term_max;
@@ -364,10 +379,10 @@ impl Workspace {
             .when(matches!(run, Some(RunState::Ok | RunState::Fail | RunState::Stopped | RunState::Skipped)), |d| d.child(chip(t).id("term-again").child(icon("play", 12., t.mu)).child("Run again").on_click(cx.listener(move |w, _, _, cx| { w.run_again(&a4, cx); }))));
         let body: AnyElement = match cur {
             Some(x) => { let (id, focus, bounds) = (x.id.clone(), x.surf.focus.clone(), x.surf.bounds.clone()); let f2 = focus.clone();
-                termsurface::mouse_and_paste(div().id("termhost"), x.id.clone(), cx).track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(6.)).pb(px(4.)).relative().overflow_hidden()
+                termsurface::mouse_and_paste(div().id("termhost"), x.id.clone(), cx).track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(6.)).pb(px(4.)).relative().overflow_hidden().when(link.is_some(), |d| d.cursor_pointer())
                     .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if let Some(b) = w.term_key(&id, &e.keystroke, cx) { w.term_send(&id, &b); cx.stop_propagation(); } }))
                     .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_, _, window, cx| window.focus(&f2, cx)))
-                    .child(termsurface::measure(bounds)).child(termsurface::drag_follow(cx.weak_entity())).child(termsurface::grid(t, &x.surf.screen(), x.pty.is_some(), vsel)).into_any_element() }
+                    .child(termsurface::measure(bounds)).child(termsurface::drag_follow(cx.weak_entity())).child(termsurface::touch_hold(cx.weak_entity(), x.id.clone())).child(termsurface::grid(t, &x.surf.screen(), x.pty.is_some(), vsel, vlink)).into_any_element() }
             None => div().flex_1().into_any_element(),
         };
         let keys = (self.term_keys && cur.is_some()).then(|| cur.map(|x| x.id.clone()).unwrap_or_default());

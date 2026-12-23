@@ -98,7 +98,7 @@ impl Workspace {
         }
         // (0.14.0) Basic Completion in a database console
         if id == "CodeCompletion" && self.center == Center::Database { self.db_complete_now(window, cx); return }
-        if EDITOR_IDS.contains(&id) || crate::ui::editx::EDITOR_IDS.contains(&id) { if self.center == Center::Editor { if let Some((path, st)) = self.active_editor() { self.editor_cmd(id, &path, &st, window, cx); } } return }
+        if EDITOR_IDS.contains(&id) || crate::ui::editx::EDITOR_IDS.contains(&id) { if self.center == Center::Editor { if let Some((path, st)) = self.active_editor() { if self.md_cmd_in_preview(id, &path, &st, window, cx) { return } self.editor_cmd(id, &path, &st, window, cx); } } return }
         // the web view: ⌘W closes the page's tab
         if id == "CloseContent" && self.center == Center::Web { if let Some(t) = self.web_shown() { self.web_close(&t, cx); return } }
         let p = self.project().cloned();

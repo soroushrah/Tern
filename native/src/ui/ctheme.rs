@@ -41,5 +41,9 @@ pub fn apply(t: &Theme, cx: &mut App) {
     c.primary = t.clay; c.primary_foreground = t.on_clay; c.primary_hover = t.clay; c.primary_active = t.clay;
     c.list_hover = t.hover; c.list_active = t.sel; c.list_active_border = t.sel;
     c.scrollbar = gpui_kit::transparent_black(); c.scrollbar_thumb = t.bd2; c.scrollbar_thumb_hover = t.fa;
+    // tables in a reply or a Markdown preview
+    c.table = t.island; c.table_even = t.island; c.table_head = t.chip; c.table_head_foreground = t.mu; c.table_hover = t.hover; c.table_row_border = t.bd;
     c.link = t.blue; c.link_hover = t.blue; c.link_active = t.blue; c.red = t.red; c.green = t.green; c.blue = t.blue; c.yellow = t.amber; c.danger = t.red; c.warning = t.amber; c.success = t.green; c.info = t.blue;
+    // texts (replies, previews) and scrollbars draw with a copy of the colours, taken in `change` above: made again
+    CTheme::sync_base(cx);
 }

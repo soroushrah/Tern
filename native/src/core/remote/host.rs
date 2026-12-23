@@ -394,7 +394,9 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
     // as a device calls itself, without anything that could forge a line in a log
     let name: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
     if version != VERSION { let _ = write_msg(send, &Msg::Denied { why: format!("The other machine has a different Tern (protocol {version}, here {VERSION}). Update both to the same version.") }).await; return None }
-    let welcome = |home: String| Msg::Welcome { home, name: inner.name.clone(), version: crate::core::update::current().to_string(), caps: super::proto::caps() };
+    let welcome = |home: String| Msg::Welcome { home, name: inner.name.clone(), version: crate::core::update::current().to_string(),
+        // (0.18.0) a viewer's device leaves out what this machine would refuse it (its files as a download, its pages)
+        caps: { let mut c = super::proto::caps(); if is_viewer(inner, guest) { c.push(super::ONLY_WATCHES.into()); } c } };
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     if inner.cfg.lock().unwrap().is_trusted(guest) {
         // seen again (not let in again if it was removed meanwhile)
@@ -1043,6 +1045,12 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             v
         }
         Op::Call { f, args } if f == "team" || f == "team_set" => { let (i2, g) = (inner.clone(), guest.to_string()); blocking(move || super::serverpeople::call(&i2, &g, &f, &args)).await? }
+        // (0.18.0) a path clicked in a terminal of this device: from the folder its shell is in now (after `cd`)
+        Op::Call { f, mut args } if f == "open_target" => {
+            let tid = args["tid"].as_str().unwrap_or("").to_string();
+            let pid = (!tid.is_empty()).then(|| { let m = inner.sess.lock().unwrap(); m.get(&format!("{guest}/pty:{tid}")).or_else(|| m.get(&srv_key(&tid))).filter(|s| !s.done).map(|s| s.pid) }).flatten();
+            blocking(move || { let at = |k: &str| args[k].as_str().unwrap_or("").to_string(); let (own, root) = (at("own"), at("root")); if let (Some(d), Some(n)) = (pid.and_then(|p| crate::core::opener::cwd_in(p, &[&own, &root])), args["near"].as_array_mut()) { n.insert(0, json!(d)); } call(&f, &args) }).await?
+        }
         Op::Call { f, args } => { let g = guest.to_string(); let _ = g; blocking(move || call(&f, &args)).await? }
         Op::PtyOpen { tid, cwd, cmd, rows, cols, task_env, java_home, android_home } => {
             forget_ended(inner);
@@ -1356,7 +1364,7 @@ pub const VIEWER_NO: &str = "You can open and watch here (viewer). Ask the serve
 fn viewer_may(op: &Op) -> bool {
     match op {
         Op::Ping | Op::ListDir { .. } | Op::Read { .. } | Op::GitStatus { .. } | Op::GitBranch { .. } | Op::GitShowHead { .. } | Op::Patch { .. } | Op::Attach { .. } => true,
-        Op::Call { f, .. } => ["sessions", "conversation", "machine", "my_zone", "usage", "team_state", "history", "transcript", "files", "index", "search_text", "outline", "health", "claude_info", "fs_changes", "proc_rss", "auto2_list", "agents_list", "srv_tabs", "tools", "team", "my_account"].contains(&f.as_str()),
+        Op::Call { f, .. } => ["sessions", "conversation", "machine", "my_zone", "usage", "team_state", "history", "transcript", "files", "index", "open_target", "search_text", "outline", "health", "claude_info", "fs_changes", "proc_rss", "auto2_list", "agents_list", "srv_tabs", "tools", "team", "my_account"].contains(&f.as_str()),
         _ => false,
     }
 }
@@ -2092,6 +2100,9 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
             let syms = futures::executor::block_on(files::search::index_symbols(root, Some(inc)));
             json!({ "files": fl, "syms": syms })
         }
+        // (0.18.0) what a clicked path means here (core/opener.rs); an HTML file's address on this machine (core/pages.rs)
+        "open_target" => crate::core::opener::host_call(a)?,
+        "page_address" => crate::core::pages::host_call(a)?,
         "search_text" => json!(files::search::search_text_impl(&s("root"), &s("q"), b("case"), a["limit"].as_u64().unwrap_or(300) as usize, b("include"))),
         // (0.8.5) the project's package managers and runtimes, read here; a runtime chosen for it is kept here
         "packages" => json!(crate::core::packages::detect(std::path::Path::new(&s("root")))),

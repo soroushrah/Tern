@@ -58,14 +58,17 @@ impl Workspace {
     /// The files come on a thread, with progress under the tree. Each name is taken there when its download starts (a
     /// file that appeared meanwhile is never replaced: the next free name); `replace`: the save panel asked the user
     /// to replace the file there and they said yes.
-    fn download_run(&mut self, plan: Vec<(String, Option<String>)>, dir: String, replace: bool, cx: &mut Context<Self>) {
+    /// (0.18.0) "Open with Default App" of a file on another machine: into the downloads folder, then opened.
+    pub fn download_and_open(&mut self, path: &str, cx: &mut Context<Self>) { let dir = self.download_dir(); let plan = downloads::plan(&[path.to_string()], &dir); self.download_go(plan, dir, false, true, cx); }
+    fn download_run(&mut self, plan: Vec<(String, Option<String>)>, dir: String, replace: bool, cx: &mut Context<Self>) { self.download_go(plan, dir, replace, false, cx) }
+    fn download_go(&mut self, plan: Vec<(String, Option<String>)>, dir: String, replace: bool, open: bool, cx: &mut Context<Self>) {
         let n = plan.len();
         if n == 0 { return }
         let what = if n == 1 { format!("Downloading {}", crate::core::xfer::base(&plan[0].0)) } else { format!("Downloading {n} items") };
         self.files.busy = Some((what.clone(), 0.));
         std::thread::spawn(move || {
             let r = downloads::fetch_as(&plan, &dir, replace, &|d, t| crate::core::remote::emit_db("files\u{1}progress".into(), Ok(json!({"what": what, "f": d as f64 / t.max(1) as f64}))));
-            crate::core::remote::emit_db("files\u{1}downloaded".into(), r.map(|paths| json!({"paths": paths, "dir": dir})));
+            crate::core::remote::emit_db("files\u{1}downloaded".into(), r.map(|paths| json!({"paths": paths, "dir": dir, "open": open})));
         });
         cx.notify();
     }
@@ -77,6 +80,7 @@ impl Workspace {
                 let paths: Vec<String> = serde_json::from_value(v["paths"].clone()).unwrap_or_default();
                 let dir = v["dir"].as_str().unwrap_or("").to_string();
                 let Some(first) = paths.first().cloned() else { return true };
+                if v["open"] == true { self.open_default_app(&first, cx); }
                 let text = if paths.len() == 1 { format!("Downloaded to {}: {}", downloads::shown(&dir), crate::core::xfer::base(&first)) } else { format!("Downloaded {} items to {}", paths.len(), downloads::shown(&dir)) };
                 self.flash_with_undo(&text, crate::ui::shell::Undo::Downloaded(first), cx);
             }

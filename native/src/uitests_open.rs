@@ -1,0 +1,391 @@
+//! (0.18.0) UI tests of opening things: the shared opener (chat, files, Markdown preview, terminal), links, pages.
+use crate::ui::shell::Workspace;
+use crate::uitests::{click, frame, open, own_folder, press, state, wait_for};
+use gpui_kit::{point, px, AnyWindowHandle, AppContext, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, TestAppContext};
+use serde_json::json;
+
+fn probe_of(k: &str) -> Bounds<Pixels> { crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(n, _)| n.as_str() == k).map(|(_, b)| *b)).unwrap_or_else(|| panic!("{k} not drawn")) }
+fn active(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> String { cx.read(|cx| ws.read(cx).project().and_then(|p| p.active.clone()).unwrap_or_default()) }
+fn toast(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> String { cx.read(|cx| ws.read(cx).toast.clone().map(|t| t.to_string()).unwrap_or_default()) }
+/// A project with a repository inside it, and the chat's last reply being `md`.
+fn chat(cx: &mut TestAppContext, tag: &str, md: &str) -> (AnyWindowHandle, Entity<Workspace>, String) { chat_with(cx, tag, md, &[]) }
+fn chat_with(cx: &mut TestAppContext, tag: &str, md: &str, more: &[&str]) -> (AnyWindowHandle, Entity<Workspace>, String) {
+    let mut st = state(json!([{"kind": "text", "text": md}]), json!({}));
+    let root = own_folder(&mut st, tag);
+    std::fs::create_dir_all(format!("{root}/repo/src/my docs")).unwrap();
+    for f in ["repo/src/deep.rs", "repo/src/my docs/a note.md", "Dockerfile"] { std::fs::write(format!("{root}/{f}"), "one\ntwo\nthree\n").unwrap(); }
+    for f in more { let p = std::path::PathBuf::from(format!("{root}/{f}")); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, "one\ntwo\nthree\n").unwrap(); }
+    let (h, ws) = open(cx, st); frame(cx, h);
+    (h, ws, root)
+}
+/// A real press and release at a point of the window.
+fn click_abs(cx: &mut TestAppContext, h: AnyWindowHandle, at: Point<Pixels>, button: MouseButton, modifiers: Modifiers) {
+    cx.update_window(h, |_, window, cx| {
+        window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers }), cx);
+        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button, position: at, modifiers, click_count: 1, first_mouse: false }), cx);
+        window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position: at, modifiers, click_count: 1 }), cx);
+    }).unwrap();
+    cx.run_until_parked(); frame(cx, h);
+}
+/// Click the first words of the reply, and wait for the answer (it comes from a background thread).
+fn click_reply(cx: &mut TestAppContext, h: AnyWindowHandle) {
+    let b = probe_of("s:0:md");
+    click_abs(cx, h, point(b.origin.x + px(6.), b.origin.y + px(9.)), MouseButton::Left, Default::default());
+}
+
+#[gpui_kit::test]
+fn a_relative_markdown_link_in_the_chat_opens_the_file(cx: &mut TestAppContext) {
+    let (h, ws, root) = chat(cx, "op-mdlink", "[the deep file](repo/src/deep.rs)");
+    click_reply(cx, h);
+    assert_eq!(active(cx, &ws), format!("{root}/repo/src/deep.rs"), "toast {:?}, url {:?}", toast(cx, &ws), cx.opened_url());
+}
+#[gpui_kit::test]
+fn a_home_path_in_the_chat_opens_that_file(cx: &mut TestAppContext) {
+    let home = std::env::var("HOME").unwrap(); let dir = format!(".tern-uitest-{}", std::process::id());
+    std::fs::create_dir_all(format!("{home}/{dir}")).unwrap(); std::fs::write(format!("{home}/{dir}/x.md"), "hi\n").unwrap();
+    let (h, ws, _) = chat(cx, "op-home", &format!("`~/{dir}/x.md` is it"));
+    click_reply(cx, h);
+    let (a, t) = (active(cx, &ws), toast(cx, &ws)); let _ = std::fs::remove_dir_all(format!("{home}/{dir}"));
+    assert_eq!(a, format!("{home}/{dir}/x.md"), "toast {t:?}");
+}
+#[gpui_kit::test]
+fn a_path_of_a_repo_inside_the_project_is_found(cx: &mut TestAppContext) {
+    let (h, ws, root) = chat(cx, "op-sub", "`src/deep.rs:2` is it");
+    click_reply(cx, h);
+    assert_eq!(active(cx, &ws), format!("{root}/repo/src/deep.rs"), "toast {:?}", toast(cx, &ws));
+}
+#[gpui_kit::test]
+fn a_path_with_spaces_or_no_known_ending_is_a_link(cx: &mut TestAppContext) {
+    let (h, ws, root) = chat(cx, "op-space", "`repo/src/my docs/a note.md` is it");
+    click_reply(cx, h);
+    assert_eq!(active(cx, &ws), format!("{root}/repo/src/my docs/a note.md"), "toast {:?}", toast(cx, &ws));
+}
+const CMD: Modifiers = Modifiers { control: false, alt: false, shift: false, platform: true, function: false };
+/// Whether it is drawn now (a probe's last place stays known after it is gone).
+fn drawn(cx: &mut TestAppContext, h: AnyWindowHandle, k: &str) -> bool { crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); crate::ui::kit::PROBES.with(|p| p.borrow().iter().any(|(n, _)| n.as_str() == k)) }
+/// A window with `file` (made in its own project with this text) open in the editor.
+fn editor(cx: &mut TestAppContext, tag: &str, file: &str, text: &str, more: &[(&str, &str)]) -> (AnyWindowHandle, Entity<Workspace>, String) {
+    let mut st = state(json!([]), json!({})); let root = own_folder(&mut st, tag);
+    for (f, t) in more.iter().chain([&(file, text)]) { let p = std::path::PathBuf::from(format!("{root}/{f}")); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, t).unwrap(); }
+    st["projects"][0]["tabs"] = json!([{"path": format!("{root}/{file}")}]); st["projects"][0]["active"] = json!(format!("{root}/{file}"));
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    (h, ws, root)
+}
+/// The middle of some text of an open editor, in the window.
+fn text_at(cx: &mut TestAppContext, ws: &Entity<Workspace>, path: &str, what: &str) -> Point<Pixels> {
+    cx.read(|cx| { let s = ws.read(cx).editors.docs[path].state.read(cx); let o = s.value().find(what).expect("in the text"); let b = s.range_to_bounds(&(o..o + what.len())).expect("shown"); point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.) })
+}
+/// ⌘-click: the pointer rests on it with ⌘ first (the editor looks the link up), then the click.
+fn cmd_click(cx: &mut TestAppContext, h: AnyWindowHandle, at: Point<Pixels>) {
+    cx.update_window(h, |_, window, cx| { window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers: CMD }), cx); }).unwrap();
+    cx.executor().advance_clock(std::time::Duration::from_millis(500)); cx.run_until_parked(); frame(cx, h);
+    click_abs(cx, h, at, MouseButton::Left, CMD);
+}
+fn web_tabs(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Vec<String> { cx.read(|cx| ws.read(cx).web.tabs.iter().map(|t| t.url.clone()).collect()) }
+fn set(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, f: impl FnOnce(&mut Workspace)) { cx.update(|cx| ws.update(cx, |w, cx| { f(w); cx.notify(); })); frame(cx, h); }
+
+#[gpui_kit::test]
+fn a_path_that_fits_several_files_lists_them_and_an_unknown_one_says_so(cx: &mut TestAppContext) {
+    let (h, ws, root) = chat_with(cx, "op-many", "`x/mod.rs:2` is it", &["a/x/mod.rs", "b/x/mod.rs"]);
+    click_reply(cx, h);
+    assert!(drawn(cx, h, "lm-menu"), "the list; toast {:?}", toast(cx, &ws));
+    click(cx, h, "lm-pick-1");
+    assert_eq!(active(cx, &ws), format!("{root}/b/x/mod.rs")); assert!(!drawn(cx, h, "lm-menu"));
+    let line = cx.read(|cx| ws.read(cx).editors.docs[&format!("{root}/b/x/mod.rs")].state.read(cx).cursor_position().line); assert_eq!(line, 1, "at line 2");
+}
+// (one window a test: the texts of the chat are kept by session and message, and these windows share both)
+#[gpui_kit::test]
+fn a_path_that_is_nowhere_says_so(cx: &mut TestAppContext) {
+    let (h, ws, _) = chat(cx, "op-none", "`x/nothing.rs:2` is it"); click_reply(cx, h);
+    assert_eq!(toast(cx, &ws), "x/nothing.rs was not found");
+}
+#[gpui_kit::test]
+fn esc_closes_a_links_menu(cx: &mut TestAppContext) {
+    let (h2, ws2, _) = chat(cx, "op-esc", "[site](https://a.b/c)"); let b = probe_of("s:0:md");
+    click_abs(cx, h2, point(b.origin.x + px(6.), b.origin.y + px(9.)), MouseButton::Right, Default::default()); assert!(drawn(cx, h2, "lm-menu"));
+    press(cx, h2, "escape"); assert!(!drawn(cx, h2, "lm-menu") && cx.read(|cx| ws2.read(cx).opener.pop.is_none()));
+}
+#[gpui_kit::test]
+fn a_folder_of_the_project_shows_in_the_tree(cx: &mut TestAppContext) {
+    let (h, ws, root) = chat(cx, "op-dir", "`repo/src/` is it"); set(cx, h, &ws, |w| w.saved.show_tree = false);
+    click_reply(cx, h); frame(cx, h);
+    assert!(cx.read(|cx| { let w = ws.read(cx); w.saved.show_tree && w.files.sel == [format!("{root}/repo/src")] }), "selected in the tree"); assert_eq!(active(cx, &ws), "");
+}
+#[gpui_kit::test]
+fn a_folder_outside_the_project_offers_a_terminal(cx: &mut TestAppContext) {
+    let out = own_folder(&mut state(json!([]), json!({})), "op-dir-out");
+    let (h, ws, _) = chat(cx, "op-dir2", &format!("`{out}/` is it")); click_reply(cx, h);
+    assert!(drawn(cx, h, "lm-term") && drawn(cx, h, "lm-reveal") && !drawn(cx, h, "lm-tree"));
+    click(cx, h, "lm-term"); assert_eq!(cx.read(|cx| ws.read(cx).terms.last().map(|t| t.cwd.clone())), Some(out));
+}
+#[gpui_kit::test]
+fn web_links_open_where_the_setting_says_and_the_menu_has_the_other(cx: &mut TestAppContext) {
+    let (h, ws, _) = chat(cx, "op-web", "[site](https://a.b/c)");
+    click_reply(cx, h); assert_eq!(cx.opened_url().as_deref(), Some("https://a.b/c"), "the browser by default"); assert!(web_tabs(cx, &ws).is_empty());
+    let b = probe_of("s:0:md"); let at = point(b.origin.x + px(6.), b.origin.y + px(9.));
+    click_abs(cx, h, at, MouseButton::Right, Default::default()); click(cx, h, "lm-tern"); assert_eq!(web_tabs(cx, &ws), ["https://a.b/c"]);
+    // Settings → General: Tern
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.center = crate::ui::shell::Center::Editor; w.web.tabs.clear(); w.open_overlay("settings", window, cx); })).unwrap();
+    frame(cx, h); click(cx, h, "seg-openlinks-Tern"); press(cx, h, "escape");
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.open_links.clone()), "tern");
+    click_reply(cx, h); assert_eq!(web_tabs(cx, &ws), ["https://a.b/c"]);
+}
+#[gpui_kit::test]
+fn links_in_a_file_open_with_a_cmd_click_and_from_its_menu(cx: &mut TestAppContext) {
+    let (h, ws, root) = editor(cx, "op-file", "docs/notes.txt", "see https://a.b/x?y=1, then\nother/b.txt:2 and nothing.rs here\n", &[("docs/other/b.txt", "1\n2\n3\n")]);
+    let f = format!("{root}/docs/notes.txt");
+    let at = text_at(cx, &ws, &f, "a.b/x"); cmd_click(cx, h, at); assert_eq!(cx.opened_url().as_deref(), Some("https://a.b/x?y=1"));
+    // its right-click menu: the link's own items
+    let menu = |cx: &mut TestAppContext, what: &str| { let at = text_at(cx, &ws, &f, what); click_abs(cx, h, at, MouseButton::Right, Default::default()); cx.read(|cx| crate::ui::opener::editor_links(&ws.read(cx).editors.docs[&f].state, &f, cx)) };
+    assert_eq!(menu(cx, "a.b/x").iter().map(|x| x.0).collect::<Vec<_>>(), ["Open in Tern", "Open in Browser"]); assert!(menu(cx, "then").is_empty());
+    let m = menu(cx, "other/b"); assert_eq!(m[0].0, "Open Link");
+    let a = m[0].1.clone(); cx.update_window(h, |_, window, cx| window.dispatch_action(Box::new(a), cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    assert_eq!(active(cx, &ws), format!("{root}/docs/other/b.txt"), "next to the file it is written in; {:?}", toast(cx, &ws));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&f, window, cx))).unwrap(); frame(cx, h); frame(cx, h);
+    let at = text_at(cx, &ws, &f, "other/b"); cmd_click(cx, h, at); assert_eq!(active(cx, &ws), format!("{root}/docs/other/b.txt"));
+}
+#[gpui_kit::test]
+fn cmd_click_on_code_still_goes_to_the_declaration(cx: &mut TestAppContext) {
+    let (h, ws, root) = editor(cx, "op-decl", "main.py", "from lib.util import helper\n\nhelper()\nopen('data/x.json')\n", &[("lib/util.py", "x = 1\ndef helper():\n    return 1\n"), ("data/x.json", "{}\n")]);
+    let f = format!("{root}/main.py");
+    let at = text_at(cx, &ws, &f, "helper()"); cmd_click(cx, h, at); wait_for(cx, h, "its declaration", |cx| active(cx, &ws).ends_with("lib/util.py"));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&f, window, cx))).unwrap(); frame(cx, h); frame(cx, h);
+    let at = text_at(cx, &ws, &f, "data/x"); cmd_click(cx, h, at); assert_eq!(active(cx, &ws), format!("{root}/data/x.json"));
+}
+/// A session in its own worktree, and a terminal there, open that copy; what only the main folder has still opens.
+#[gpui_kit::test]
+fn a_worktree_sessions_paths_open_its_own_copy(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind": "text", "text": "`src/a.rs:2` is it"}]), json!({})); let root = own_folder(&mut st, "op-wt"); let wt = format!("{}-wt", root.trim_end_matches('/'));
+    for d in [&root, &wt] { std::fs::create_dir_all(format!("{d}/src/deep")).unwrap(); for f in ["src/a.rs", "src/deep/b.rs"] { std::fs::write(format!("{d}/{f}"), "1\n2\n3\n").unwrap(); } }
+    std::fs::write(format!("{root}/src/main-only.rs"), "1\n").unwrap();
+    st["projects"][0]["sessions"][0]["wt"] = json!({"path": wt, "branch": "w", "base": "main", "baseSha": ""});
+    let (h, ws) = open(cx, st); frame(cx, h);
+    click_reply(cx, h); wait_for(cx, h, "its own copy", |cx| active(cx, &ws) == format!("{wt}/src/a.rs"));
+    let go = |cx: &mut TestAppContext, t: &str, s: crate::ui::opener::Source| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_target(t, s, point(px(300.), px(300.)), window, cx))).unwrap(); };
+    let sess = || crate::ui::opener::Source::Chat("s".into());
+    go(cx, "deep/b.rs", sess()); wait_for(cx, h, "found by its end, in its own copy", |cx| active(cx, &ws) == format!("{wt}/src/deep/b.rs"));
+    go(cx, "src/main-only.rs", sess()); wait_for(cx, h, "the project's, as its copy has none", |cx| active(cx, &ws) == format!("{root}/src/main-only.rs"));
+    terminal(cx, h, &ws, &format!("{wt}/src/deep"), "src/a.rs:3\r\n");
+    go(cx, "src/a.rs:3", crate::ui::opener::Source::Term("t1".into())); wait_for(cx, h, "a terminal's own copy", |cx| active(cx, &ws) == format!("{wt}/src/a.rs"));
+    go(cx, "src/deep/b.rs", crate::ui::opener::Source::File(format!("{wt}/src/a.rs"))); wait_for(cx, h, "a file's own copy", |cx| active(cx, &ws) == format!("{wt}/src/deep/b.rs"));
+    for d in [root, wt] { let _ = std::fs::remove_dir_all(d); }
+}
+/// The pointer rests at a point.
+fn rest(cx: &mut TestAppContext, h: AnyWindowHandle, at: Point<Pixels>, modifiers: Modifiers) {
+    cx.update_window(h, |_, window, cx| window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers }), cx)).unwrap();
+    for _ in 0..3 { cx.executor().advance_clock(std::time::Duration::from_millis(600)); cx.run_until_parked(); frame(cx, h); }
+}
+#[gpui_kit::test]
+fn the_pointer_over_a_link_says_the_files_full_path(cx: &mut TestAppContext) {
+    // an editor, with ⌘; gone on other words and when ⌘ is let go
+    let (h, ws, root) = editor(cx, "op-tip", "docs/notes.txt", "see other/b.txt:2 and more\n", &[("docs/other/b.txt", "1\n2\n")]);
+    let f = format!("{root}/docs/notes.txt"); let tip = format!("tip:{root}/docs/other/b.txt");
+    let (on, off) = (text_at(cx, &ws, &f, "other/b"), text_at(cx, &ws, &f, "more"));
+    rest(cx, h, on, CMD); assert!(drawn(cx, h, &tip)); rest(cx, h, off, CMD); assert!(!drawn(cx, h, &tip));
+    rest(cx, h, on, CMD); assert!(drawn(cx, h, &tip), "again");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.term_link_keys(false, window, cx))).unwrap(); assert!(!drawn(cx, h, &tip));
+    // a terminal, with ⌘
+    terminal(cx, h, &ws, &format!("{root}/docs"), "at other/b.txt:2 oops\r\n"); let at = cell(cx, h, &ws, 0, 6);
+    rest(cx, h, at, CMD); assert!(drawn(cx, h, &tip)); rest(cx, h, at, Default::default()); assert!(!drawn(cx, h, &tip));
+    // it covers nothing (an open web page stays), and goes with the pointer or when the window goes to the back
+    rest(cx, h, at, CMD); assert!(drawn(cx, h, &tip) && !cx.read(|cx| ws.read(cx).layers_cover)); let out = point(px(700.), px(5.));
+    rest(cx, h, out, CMD); assert!(!drawn(cx, h, &tip) && cx.read(|cx| ws.read(cx).opener.term.is_none()), "left the terminal");
+    let on = text_at(cx, &ws, &f, "other/b"); rest(cx, h, on, CMD); assert!(drawn(cx, h, &tip)); rest(cx, h, out, CMD); assert!(!drawn(cx, h, &tip), "left the editor");
+    rest(cx, h, at, CMD); assert!(drawn(cx, h, &tip)); cx.update(|cx| ws.update(cx, |w, cx| w.win_activation(crate::ui::wins::MAIN, false, cx))); assert!(!drawn(cx, h, &tip), "the window in the back");
+}
+#[gpui_kit::test]
+fn the_pointer_over_a_tools_file_says_its_full_path(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind": "tool", "id": "t1", "name": "Read", "summary": "src/deep.rs", "state": "done", "input": {"file_path": "src/deep.rs"}}]), json!({})); let root = own_folder(&mut st, "op-tool");
+    std::fs::create_dir_all(format!("{root}/src")).unwrap(); std::fs::write(format!("{root}/src/deep.rs"), "1\n").unwrap();
+    let (h, _) = open(cx, st); frame(cx, h); frame(cx, h);
+    let b = probe_of("tf:src/deep.rs"); rest(cx, h, b.center(), Default::default()); assert!(drawn(cx, h, &format!("tip:{root}/src/deep.rs")));
+}
+#[gpui_kit::test]
+fn a_finger_held_on_a_terminals_link_opens_its_menu(cx: &mut TestAppContext) {
+    let (h, ws, root) = chat(cx, "op-hold", "hi");
+    terminal(cx, h, &ws, &format!("{root}/repo"), "  --> src/deep.rs:2:1 oops\r\n");
+    let (at, far) = (cell(cx, h, &ws, 0, 9), cell(cx, h, &ws, 0, 16));
+    let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); };
+    let press = |cx: &mut TestAppContext, p| ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: p, modifiers: Default::default(), click_count: 1, first_mouse: false }));
+    let later = |cx: &mut TestAppContext| { cx.executor().advance_clock(std::time::Duration::from_secs(2)); cx.run_until_parked(); frame(cx, h); };
+    // a mouse pressed, held, then dragged: it selects, whatever is under it
+    press(cx, at); later(cx); assert!(!drawn(cx, h, "lm-menu"));
+    ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: far, pressed_button: Some(MouseButton::Left), modifiers: Default::default() }));
+    ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: far, modifiers: Default::default(), click_count: 1 })); later(cx);
+    assert_eq!(cx.read(|cx| ws.read(cx).terms[0].surf.sel), Some(((0, 9), (0, 16)))); assert!(!drawn(cx, h, "lm-menu"));
+    // a finger: a tap has no menu, held it has, and it stays when lifted
+    let touch = |cx: &mut TestAppContext, n: u64, phase| ev(cx, PlatformInput::Touch(gpui_kit::TouchEvent { id: gpui_kit::TouchId(n), phase, position: at, ..Default::default() }));
+    touch(cx, 1, gpui_kit::TouchPhase::Started); touch(cx, 1, gpui_kit::TouchPhase::Ended); later(cx); assert!(!drawn(cx, h, "lm-menu"));
+    touch(cx, 2, gpui_kit::TouchPhase::Started); later(cx); wait_for(cx, h, "its menu", |cx| cx.read(|cx| ws.read(cx).opener.pop.is_some())); touch(cx, 2, gpui_kit::TouchPhase::Ended); assert!(drawn(cx, h, "lm-menu"), "it stays");
+    click(cx, h, "lm-open"); assert_eq!(active(cx, &ws), format!("{root}/repo/src/deep.rs"));
+}
+/// A project opened through a link: a real path (from a program, a language server, Finder) is its own file, one tab.
+#[gpui_kit::test]
+fn a_real_path_in_a_linked_project_is_its_own_file(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({})); let real = own_folder(&mut st, "op-link"); std::fs::write(format!("{real}/a.rs"), "1\n2\n").unwrap();
+    let real = std::fs::canonicalize(&real).unwrap().to_string_lossy().to_string(); let link = format!("{real}-link"); let _ = std::fs::remove_file(&link); std::os::unix::fs::symlink(&real, &link).unwrap();
+    st["projects"][0]["root"] = json!(link); let (h, ws) = open(cx, st); frame(cx, h); let (r, l) = (format!("{real}/a.rs"), format!("{link}/a.rs"));
+    let run = |cx: &mut TestAppContext, f: &dyn Fn(&mut Workspace, &mut gpui_kit::Window, &mut gpui_kit::Context<Workspace>)| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| f(w, window, cx))).unwrap(); frame(cx, h); };
+    run(cx, &|w, window, cx| w.open_target(&r, crate::ui::opener::Source::Chat("s".into()), point(px(300.), px(300.)), window, cx)); wait_for(cx, h, "the project's file", |cx| active(cx, &ws) == l);
+    run(cx, &|w, window, cx| w.jump_to(&r, crate::ui::lspui::Jump::At(2, 0), window, cx)); run(cx, &|w, window, cx| w.open_hit(&r, 2, 1, 1, None, window, cx)); run(cx, &|w, window, cx| w.open_path(&r, window, cx));
+    assert_eq!(cx.read(|cx| { let w = ws.read(cx); (w.saved.projects.len(), w.project().unwrap().tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>()) }), (1, vec![l]));
+    let _ = std::fs::remove_file(link); let _ = std::fs::remove_dir_all(real);
+}
+/// A terminal of the project showing this output.
+fn terminal(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, cwd: &str, out: &str) {
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        let surf = crate::ui::termsurface::TermSurface::new(cx); let proj = w.saved.active_id.clone().unwrap();
+        w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), proj, title: "Task".into(), cmd: Some("true".into()), cwd: cwd.into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
+        w.active_term = Some("t1".into()); w.show_term = true; cx.notify(); }));
+    frame(cx, h); frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.terms[0].surf.screen().process(out.as_bytes()); cx.notify(); })); frame(cx, h);
+}
+fn cell(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, row: u16, col: u16) -> Point<Pixels> {
+    let b = cx.read(|cx| ws.read(cx).terms[0].surf.bounds.get()).expect("drawn"); let lh = crate::ui::termsurface::LINE_H() * crate::ui::kit::zoom();
+    // (the width of a cell is found by asking: the first x whose cell is `col`)
+    cx.update_window(h, |_, window, cx| { let s = &ws.read(cx).terms[0].surf; let mut x = 0.; loop { let p = point(b.origin.x + gpui_kit::px(x), b.origin.y + gpui_kit::px(lh * (row as f32 + 0.5))); if crate::ui::termsurface::cell_at(s, p, window).unwrap().1 >= col { return p + point(gpui_kit::px(1.), gpui_kit::px(0.)) } x += 0.5; } }).unwrap()
+}
+#[gpui_kit::test]
+fn links_in_a_terminal_open_with_a_cmd_click(cx: &mut TestAppContext) {
+    let (h, ws, root) = chat(cx, "op-term", "hi");
+    terminal(cx, h, &ws, &format!("{root}/repo"), "  --> src/deep.rs:2:1 oops\r\n");
+    // ⌘ over it: underlined; without ⌘ it is only text, and a plain click selects
+    let at = cell(cx, h, &ws, 0, 9);
+    let hover = |cx: &mut TestAppContext, m: Modifiers| { cx.update_window(h, |_, window, cx| { window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers: m }), cx); }).unwrap(); frame(cx, h); cx.read(|cx| ws.read(cx).opener.term.clone()) };
+    assert_eq!(hover(cx, CMD).map(|l| (l.target, l.at)), Some(("src/deep.rs:2:1".into(), ((0, 6), (0, 20))))); assert_eq!(hover(cx, Default::default()), None);
+    click_abs(cx, h, at, MouseButton::Left, Default::default()); assert_eq!(active(cx, &ws), "");
+    click_abs(cx, h, at, MouseButton::Left, CMD);
+    assert_eq!(active(cx, &ws), format!("{root}/repo/src/deep.rs"), "from the terminal's folder; {:?}", toast(cx, &ws));
+    // an address that goes on in the next row is one address
+    frame(cx, h); let cols = cx.read(|cx| ws.read(cx).terms[0].surf.size.1) as usize; let long = format!("https://a.b/{}", "x".repeat(cols + 10));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.terms[0].surf.screen().process(format!("\x1b[2J\x1b[Hsee {long} ok").as_bytes()); cx.notify(); })); frame(cx, h);
+    let at = cell(cx, h, &ws, 1, 3); click_abs(cx, h, at, MouseButton::Left, CMD); assert_eq!(cx.opened_url(), Some(long));
+    click_abs(cx, h, at, MouseButton::Right, Default::default()); assert!(drawn(cx, h, "lm-tern") && drawn(cx, h, "lm-browser") && drawn(cx, h, "lm-copy"));
+}
+#[gpui_kit::test]
+fn a_markdown_file_shows_as_code_split_or_preview(cx: &mut TestAppContext) {
+    let (h, ws, root) = editor(cx, "op-md", "docs/r.md", "[the other](b.md)\n\nText\n", &[("docs/b.md", "# B\n\nline 3\n")]);
+    let f = format!("{root}/docs/r.md");
+    assert!(drawn(cx, h, "code-editor") && !drawn(cx, h, "md-view"), "Code by default");
+    click(cx, h, "md-split"); assert!(drawn(cx, h, "code-editor") && drawn(cx, h, "md-view"));
+    click(cx, h, "md-preview"); assert!(!drawn(cx, h, "code-editor"), "the preview alone");
+    // the keyboard still works there: Go to File
+    assert!(cx.update_window(h, |_, window, cx| window.focused(cx).is_some()).unwrap());
+    // its links open next to it, in the view last chosen
+    let b = probe_of("md-view"); click_abs(cx, h, point(b.origin.x + px(30.), b.origin.y + px(24.)), MouseButton::Left, Default::default());
+    assert_eq!(active(cx, &ws), format!("{root}/docs/b.md"), "{:?}", toast(cx, &ws)); assert!(!drawn(cx, h, "code-editor"), "remembered");
+    // a line of it asked for: its text shows there, and the choice stays for the next file
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.jump_to(&format!("{root}/docs/b.md"), crate::ui::lspui::Jump::At(3, 0), window, cx))).unwrap(); frame(cx, h);
+    assert!(drawn(cx, h, "code-editor")); assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.md_view.clone()), "preview");
+    // a search hit too; a rename keeps the view
+    click(cx, h, "md-preview"); assert!(!drawn(cx, h, "code-editor"));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_hit(&format!("{root}/docs/b.md"), 3, 1, 4, None, window, cx))).unwrap(); assert!(drawn(cx, h, "code-editor"), "the hit's text shows");
+    click(cx, h, "md-preview"); press(cx, h, "cmd-f"); frame(cx, h); assert!(drawn(cx, h, "code-editor"), "Find shows the text");
+    // a key that changes text never does it unseen
+    click(cx, h, "md-preview"); let text = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).editors.docs[&format!("{root}/docs/b.md")].state.read(cx).value().to_string()); let was = text(cx);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("EditorDeleteLine", window, cx))).unwrap(); assert_eq!(text(cx), was); assert!(drawn(cx, h, "code-editor"));
+    // typed text shows in the split's preview; redraws read nothing again
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&f, window, cx))).unwrap(); frame(cx, h); click(cx, h, "md-split");
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&f].state.clone(); s.update(cx, |s, cx| { s.set_selected_range(0..0, cx); s.replace("# New\n\n", window, cx); }); }).unwrap(); frame(cx, h); frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).md_drawn_text(&f, cx)).starts_with("New"), "{:?}", cx.read(|cx| ws.read(cx).md_drawn_text(&f, cx)));
+}
+#[gpui_kit::test]
+fn an_html_file_opens_in_tern_and_in_the_browser(cx: &mut TestAppContext) {
+    let (h, ws, root) = editor(cx, "op-html", "site/a.html", "<link href=\"../css/a.css\"><p>hi", &[("css/a.css", "p{}")]);
+    click(cx, h, "pg-tern"); let t = web_tabs(cx, &ws); assert!(t.len() == 1 && t[0].starts_with("http://localhost:") && t[0].ends_with("/site/a.html"), "{t:?}");
+    assert!(cx.read(|cx| ws.read(cx).web.tabs[0].on_save), "reloaded when a file is saved");
+    set(cx, h, &ws, |w| w.center = crate::ui::shell::Center::Editor); click(cx, h, "pg-browser"); assert_eq!(cx.opened_url(), Some(t[0].clone()));
+    // from the tree and the tab too, with Open with Default App (every file)
+    set(cx, h, &ws, |w| w.files.menu = Some((vec![format!("{root}/site/a.html")], point(px(200.), px(200.))))); assert!(drawn(cx, h, "fm-page-tern") && drawn(cx, h, "fm-page-browser")); click(cx, h, "fm-app");
+    wait_for(cx, h, "the default app", |_| crate::ui::viewer::RAN.lock().unwrap().iter().any(|r| *r == format!("open {root}/site/a.html")));
+    let b = crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(n, _)| n.contains("a.html") && n.contains("tab")).map(|(_, b)| *b)).unwrap_or_else(|| panic!("{:?}", crate::ui::kit::PROBES.with(|p| p.borrow().keys().cloned().collect::<Vec<_>>())));
+    click_abs(cx, h, b.center(), MouseButton::Right, Default::default()); assert!(drawn(cx, h, "tm-page-tern") && drawn(cx, h, "tm-page-browser") && drawn(cx, h, "tm-app") && drawn(cx, h, "tm-close"));
+    set(cx, h, &ws, |w| { w.close_menus(); w.files.menu = Some((vec![format!("{root}/css/a.css")], point(px(200.), px(200.)))); }); assert!(drawn(cx, h, "fm-app") && !drawn(cx, h, "fm-page-tern"));
+}
+/// A web server on this computer's own address with one page, answering a few requests.
+fn one_page(text: &'static str) -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let a = format!("http://localhost:{}", l.local_addr().unwrap().port());
+    std::thread::spawn(move || for c in l.incoming().take(5).flatten() { use std::io::{Read, Write}; let mut c = c; let mut b = [0u8; 4096]; let _ = c.read(&mut b); let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()); });
+    a
+}
+/// A page asked for as the web panel's proxy gets it, through machine `id`.
+fn through(id: &str, url: &str) -> String {
+    use std::io::{Read, Write};
+    let port = crate::core::remote::socks::port_for(id).unwrap(); let host = url.split("://").nth(1).unwrap().split('/').next().unwrap();
+    assert!(host.starts_with(crate::core::remote::socks::LOCAL_ALIAS), "{url}");
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap(); s.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
+    write!(s, "GET {url} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap(); let mut b = String::new(); s.read_to_string(&mut b).unwrap(); b
+}
+/// Where this device may only watch, its menus leave out what that machine refuses: a file or a page brought here.
+#[gpui_kit::test]
+fn a_viewer_is_offered_no_download_and_no_page(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("op-viewer", "/usr/bin/false"); let dir = home.dir.to_string_lossy().to_string();
+    std::fs::create_dir_all(home.dir.join("proj")).unwrap(); std::fs::write(home.dir.join("proj/a.html"), "<p>hi").unwrap();
+    let me = crate::core::remote::my_id();
+    home.host.update(|c| { c.server = true; c.trusted = vec![crate::core::remote::auth::Trusted { id: me, name: "Lead".into(), added_ms: 1, last_ms: 1, role: "viewer".into(), ..Default::default() }]; });
+    let far = |p: &str| crate::core::remote::join(&home.id, &format!("{dir}/{p}"));
+    let mut st = state(json!([]), json!({})); st["projects"][0]["root"] = json!(far("proj"));
+    let (h, ws) = open(cx, st); frame(cx, h); wait_for(cx, h, "let in to watch", |_| crate::core::remote::only_watches(&far("proj")));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_target("a.html", crate::ui::opener::Source::Chat("s".into()), point(px(300.), px(300.)), window, cx))).unwrap();
+    wait_for(cx, h, "it reads the file", |cx| active(cx, &ws) == far("proj/a.html")); assert!(!drawn(cx, h, "pg-tern") && !drawn(cx, h, "pg-browser"));
+    set(cx, h, &ws, |w| w.files.menu = Some((vec![far("proj/a.html")], point(px(200.), px(200.)))));
+    for k in ["fm-app", "fm-page-tern", "fm-page-browser", "fm-download"] { assert!(!drawn(cx, h, k), "{k}"); }
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
+}
+#[gpui_kit::test]
+fn paths_and_pages_of_another_machine_open_from_there(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("op-remote", "/usr/bin/false"); let dir = home.dir.to_string_lossy().to_string();
+    for (f, t) in [("proj/repo/src/deep.rs", "1\n2\n3\n"), ("proj/a.html", "<p>hi"), ("proj/css/a.css", "p{color:red}"), ("proj/a/mod.rs", "1\n"), ("proj/b/mod.rs", "1\n"), ("more/extra.md", "x\n"), ("outside.txt", "out\n")] { let p = home.dir.join(f); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, t).unwrap(); }
+    let far = |p: &str| crate::core::remote::join(&home.id, &format!("{dir}/{p}"));
+    let mut st = state(json!([{"kind": "text", "text": "`src/deep.rs:2` is it"}]), json!({})); st["projects"][0]["root"] = json!(far("proj"));
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let go = |cx: &mut TestAppContext, t: &str| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_target(t, crate::ui::opener::Source::Chat("s".into()), point(px(300.), px(300.)), window, cx))).unwrap(); };
+    click_reply(cx, h); wait_for(cx, h, "the file whose path ends so", |cx| active(cx, &ws) == far("proj/repo/src/deep.rs"));
+    // an absolute path is that file there, also outside the project
+    go(cx, &format!("{dir}/outside.txt")); wait_for(cx, h, "the file outside the project", |cx| active(cx, &ws) == far("outside.txt"));
+    go(cx, "nope.rs"); wait_for(cx, h, "said so", |cx| toast(cx, &ws) == "nope.rs was not found");
+    // its localhost is that machine's: always in Tern
+    let dev = one_page("from its dev server"); go(cx, &format!("{dev}/")); assert_eq!(web_tabs(cx, &ws), [format!("{dev}/")]); assert_eq!(cx.opened_url(), None);
+    // (as the panel asks for it: through that machine; the name in it means nothing anywhere else)
+    let load = |url: &str| through(&home.id, &crate::ui::webpanel::load_url(url, true, true));
+    assert!(load(&format!("{dev}/")).ends_with("from its dev server"));
+    // "Open in Browser" of such a link: in Tern, and it says why
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.link_menu(&format!("{dev}/"), crate::ui::opener::Source::Chat("s".into()), point(px(300.), px(300.)), window, cx))).unwrap();
+    click(cx, h, "lm-browser"); let t = toast(cx, &ws); assert!(t.starts_with("The page is on ") && t.ends_with(": opened in Tern"), "{t}"); assert_eq!(cx.opened_url(), None);
+    set(cx, h, &ws, |w| { w.toast = None; w.web.tabs.truncate(1); });
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_page(&far("proj/a.html"), false, cx))); wait_for(cx, h, "the page, in Tern", |cx| web_tabs(cx, &ws).len() == 2);
+    let (via, t) = cx.read(|cx| { let w = ws.read(cx); (w.web.tabs[1].via_other, w.toast.clone().map(|t| t.to_string()).unwrap_or_default()) }); assert!(via && t.starts_with("The page is on "), "{t}");
+    // the page and its style really come through the link
+    let page = web_tabs(cx, &ws)[1].clone(); let got = load(&page); assert!(got.starts_with("HTTP/1.1 200") && got.ends_with("<p>hi"), "{got}");
+    assert!(load(&page.replace("a.html", "css/a.css")).ends_with("p{color:red}"));
+    // the file menu of another machine: the browser's says the same, and the default app goes through a download
+    set(cx, h, &ws, |w| w.files.menu = Some((vec![far("proj/a.html")], point(px(200.), px(200.))))); assert!(drawn(cx, h, "fm-page-tern") && drawn(cx, h, "fm-app"));
+    set(cx, h, &ws, |w| w.toast = None); click(cx, h, "fm-page-browser"); wait_for(cx, h, "said why it is in Tern", |cx| toast(cx, &ws).ends_with(": opened in Tern")); assert_eq!(cx.opened_url(), None);
+    // several files fit: a list; a folder: in the tree; outside: its menu, without Finder; the session's own folders
+    set(cx, h, &ws, |w| { w.center = crate::ui::shell::Center::Editor; w.saved.projects[0].sessions[0].add_dirs = vec![format!("{dir}/more")]; });
+    go(cx, "mod.rs"); wait_for(cx, h, "the list", |cx| cx.read(|cx| matches!(ws.read(cx).opener.pop, Some((crate::ui::opener::Pop::Many(_), _))))); click(cx, h, "lm-pick-1"); wait_for(cx, h, "the one picked", |cx| active(cx, &ws) == far("proj/b/mod.rs"));
+    go(cx, "repo/src"); wait_for(cx, h, "the folder in the tree", |cx| cx.read(|cx| ws.read(cx).files.sel.clone()) == [far("proj/repo/src")]);
+    go(cx, &format!("{dir}/more")); wait_for(cx, h, "the folder's menu", |cx| cx.read(|cx| matches!(ws.read(cx).opener.pop, Some((crate::ui::opener::Pop::Dir(_), _))))); assert!(drawn(cx, h, "lm-term") && !drawn(cx, h, "lm-reveal"));
+    go(cx, "extra.md"); wait_for(cx, h, "a file of the session's added folder", |cx| active(cx, &ws) == far("more/extra.md"));
+    // a Markdown file's picture comes from there too
+    let png = { use base64::Engine; base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==").unwrap() };
+    std::fs::write(home.dir.join("proj/p.png"), png).unwrap(); std::fs::write(home.dir.join("proj/r.md"), "![pic](p.png)\n").unwrap();
+    set(cx, h, &ws, |w| { w.files.menu = None; w.center = crate::ui::shell::Center::Editor; w.saved.settings.md_view = "preview".into(); }); go(cx, "r.md");
+    wait_for(cx, h, "the picture of the other machine", |_| crate::ui::mdview::has_picture(&far("proj/p.png")));
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&far("proj/r.md"), cx))); assert!(!crate::ui::mdview::has_picture(&far("proj/p.png")), "let go with its tab");
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
+}
+/// Front matter at the top of a file is its own list in the preview, never a heading; a table's header is readable.
+#[gpui_kit::test]
+fn a_previews_front_matter_and_tables_read_well(cx: &mut TestAppContext) {
+    let (h, ws, root) = editor(cx, "op-front", "docs/r.md", "---\ntitle: a *b* c\nowner: Sam\n---\n\nText\n", &[]);
+    click(cx, h, "md-preview"); frame(cx, h);
+    // read as YAML, a value is plain text (as Markdown its stars would be gone)
+    let shown = cx.read(|cx| ws.read(cx).md_drawn_text(&format!("{root}/docs/r.md"), cx));
+    assert!(shown.contains("a *b* c") && shown.contains("Text"), "{shown:?}");
+    cx.read(|cx| { let c = &gpui_component::Theme::global(cx).colors; let t = ws.read(cx).theme(); assert_eq!((c.table_head_foreground, c.table), (t.mu, t.island));
+        // texts draw with their own copy of the colours: it has Tern's too (links stay blue, headers readable)
+        let b = gpui_base::Theme::global(cx).tokens.colors; assert_eq!((b.foreground, b.muted_foreground, b.border), (t.tx, t.mu, t.bd)); });
+}

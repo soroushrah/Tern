@@ -1108,3 +1108,17 @@ When a new bug is reported and fixed, add it here in the same change.
 258. **Ending a session stops only the task it was doing** (0.17.1, found by CI): the task was looked up a moment after
     the session ended, so a Go on (or any message) sent right then was recorded as stopped and its finished work was never
     reviewed. What an action ends is read when it is asked, not later. Test: `going_on_at_once_never_stops_the_new_task`.
+259. **A path opens the same way wherever it is clicked** (0.18.0, the owner: "opening links and files is a mess"): a
+    relative Markdown link went to the browser, `~/x` became `/x`, a path of a repository inside the project was "not
+    found", a path with spaces was no link. The chat, terminals, files and previews all go through `open_target`
+    (`ui/opener.rs`), resolved where the project is (`core/opener.rs`); no place opens a path or a web link by itself
+    (`cx.open_url` is only for Tern's own fixed pages and sign-ins). A shell's folder is said as the project's own path
+    does, and so is every path opened (`in_roots`: a project opened through a link never shows a file twice). The session's or terminal's own folder comes first: a worktree session
+    opens its own copy, never the main one (also when the file is found by how its path ends). Tests: `uitests_open`, `core::opener`.
+260. **Texts draw with Tern's own colours** (0.18.0, found before the release): links in the chat had become plain text
+    colour and a table's header almost black on black, because the UI library copies its colours before Tern sets them.
+    After changing a theme colour, `ctheme::apply` ends with `sync_base`. Look at a real picture (dark and light, the
+    screen tour) of every new screen. Test: `a_previews_front_matter_and_tables_read_well`.
+261. **What only tells something never hides a page** (0.18.0, found in review): the full path shown over a link counted as
+    a popup, and the open web page went away. Small signs are added in `layers` after `layers_cover` is set. They go when
+    the pointer leaves or the window goes to the back. Test: `the_pointer_over_a_link_says_the_files_full_path`.

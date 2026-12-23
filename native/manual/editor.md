@@ -398,7 +398,27 @@ A ▶ beside runnable code, as GoLand, RustRover and PyCharm show it (VS Code's 
 
 ## Previews
 
-The editor has no Markdown preview. Mermaid diagrams and HTML that Claude writes in the chat are rendered in the chat (topic claude); web pages open in the Web panel (topic web).
+Markdown files have a preview and HTML files open as pages (below). Mermaid diagrams and HTML that Claude writes in the chat are rendered in the chat (topic claude); web pages open in the Web panel (topic web).
+
+## Markdown: Code, Split, Preview (0.18.0)
+
+- An open .md, .mdx or .markdown file has "Code", "Split" and "Preview" at the end of the breadcrumbs row, as PhpStorm. Code is the default; the last one chosen is how the next Markdown file opens.
+- Front matter (the `---` block at the top of a file) shows as a small list of its names and values, or as code when it is nested.
+- The preview follows the text as it is typed, with tables, code ("Copy"), Mermaid diagrams and front matter. Pictures show relative to the file (`/x.png`: from the project's folder), also on another machine (each up to 8 MB; not for a viewer of a Tern Server).
+- Links open by the rule of topic chat, "Links and paths"; `#heading` scrolls to that heading (in a file without diagrams).
+- A search hit, a `file.md:12`, Find or Replace in File while only the preview shows brings the code back for that file.
+
+## Links in files (0.18.0)
+
+- Hold ⌘ over a web address, or a path of a file that is there: it is underlined, and a file's full path shows by the pointer; ⌘-click opens it. ⌘-click on code still goes to the declaration.
+- Without a keyboard: right-click it: "Open Link", or for an address "Open in Tern" and "Open in Browser".
+- With "⌘-click adds a cursor" on (topic settings), use the right-click menu.
+
+## HTML files (0.18.0)
+
+- "Open in Tern" (the Web panel) and "Open in Browser" (the device's default browser) are at the end of the breadcrumbs row, and in the right-click menus of its row and its tab. For a project on another machine both open it in Tern (the page is on that machine; a message says so). Where you may only watch (a viewer of a Tern Server) neither is offered. Styles, scripts and pictures beside it load; in Tern the page reloads when a file is saved.
+- The machine with the file serves it on its own localhost address under a random name while Tern runs, only that project's files (or, for a file outside the project, its folder), never hidden ones such as .env.
+- On another machine: "Open in Tern" only (the browser here cannot reach that machine's page).
 
 ## Remote projects
 

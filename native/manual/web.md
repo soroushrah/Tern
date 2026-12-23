@@ -12,6 +12,8 @@ The Web panel shows web pages inside Tern (native macOS WebKit, Safari's engine)
 
 - (0.12.0) In a window of its own: drag the Web rail button out of the rail, or a page's tab out of its tab bar (right-click: "Move Tab to New Window"); the page moves live (it does not load again). Topic app: Tabs and panels in windows of their own. Page tabs can be dragged onto each other to reorder.
 
+- (0.18.0) A link in the chat, a file, a Markdown preview or a terminal: right-click → "Open in Tern"; with Settings → General "Open links in" on Tern, a click does it. An HTML file: "Open in Tern" (topic editor). Sign-in pages always use the browser.
+
 ## Saved pages (left panel)
 
 - Header "Web" and "+ Add" (opens "Add a page" filled with the shown tab's address and title).

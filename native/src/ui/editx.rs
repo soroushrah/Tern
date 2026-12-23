@@ -77,7 +77,7 @@ impl Workspace {
             "GotoTest" => self.goto_test(window, cx),
             "ShowBookmarks" => self.show_bookmarks(window, cx),
             // from the menu or Find Action with the keyboard elsewhere: the open file's command
-            _ if EDITOR_IDS.contains(&id) => { if let Some((p, st)) = self.editx_active() { self.editx_cmd(id, &p, &st, window, cx); } }
+            _ if EDITOR_IDS.contains(&id) => { if let Some((p, st)) = self.editx_active() { if self.md_cmd_in_preview(id, &p, &st, window, cx) { return true } self.editx_cmd(id, &p, &st, window, cx); } }
             _ => return false,
         }
         cx.notify(); true
@@ -440,7 +440,7 @@ impl Workspace {
             Some(path) => {
                 shown.push(path.clone());
                 if !self.editors.docs.contains_key(&path) && !self.editors.views.contains_key(&path) && !self.editors.failed.contains(&path) { if self.tab_content(&path, window, cx).is_err() { self.editors.failed.insert(path.clone()); } }
-                let el = if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { crate::ui::editor::editor_view(&st, self.saved.settings.font_size) }
+                let el = if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.file_body(t, &path, &st, |w, _| crate::ui::editor::editor_view(&st, w.saved.settings.font_size, &path), cx) }
                     else if let Some(v) = self.editors.views.get(&path).cloned() { self.file_view(t, &path, &v, cx) }
                     else { div().flex_1().flex().items_center().justify_center().text_color(t.fa).child(if self.editors.failed.contains(&path) { "This file cannot be shown" } else { "Opening…" }).into_any_element() };
                 div().flex_1().min_h_0().flex().flex_col().capture_any_mouse_down(cx.listener(move |w, _, window, cx| w.editx_focus_group(i, window, cx))).child(el).into_any_element()

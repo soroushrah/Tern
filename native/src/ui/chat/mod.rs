@@ -306,19 +306,6 @@ impl Workspace {
         self.review = Some(crate::ui::review::ReviewReq { title: "This turn".into(), cwd: self.cwd_for(sid), a: before, b: Some(after), files: files.into_iter().map(|f| (f.path, f.code)).collect(), wt_sid: None });
         self.center = crate::ui::shell::Center::Review; cx.notify();
     }
-    /// A file named in the chat (a tool card's path or an @mention): open it in the editor.
-    pub fn open_mention(&mut self, m: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let path = m.trim_start_matches('@').split(':').next().unwrap_or("");
-        // a project on another machine: its own paths (absolute there, or relative to the project), opened there
-        if let Some((id, _)) = crate::core::remote::split(&root) {
-            let full = if path.starts_with('/') { crate::core::remote::join(id, path) } else { format!("{root}/{path}") };
-            self.open_file(&full, window, cx); return
-        }
-        let full = if path.starts_with('/') { path.to_string() } else { format!("{root}/{path}") };
-        if std::path::Path::new(&full).is_file() { self.open_file(&full, window, cx); } else { self.flash(&format!("{path} was not found"), cx); }
-    }
-
     // ---------------------------------------------------------------- the message box
     /// Whether a message's buttons may act now: it was tapped, or pointed at before this press.
     pub fn msg_acts(&self, sid: &str, idx: usize) -> bool { self.panes_ui.get(sid).is_some_and(|u| u.tapped == Some(idx) || u.press_hover == Some(idx)) }

@@ -121,7 +121,7 @@ pub fn line_of(p: &mut vt100::Parser, row: u16) -> i64 { history(p) as i64 - p.s
 pub fn view_sel(p: &mut vt100::Parser, sel: Option<(TextPos, TextPos)>) -> Option<(TextPos, TextPos)> {
     let (a, b) = sel?; let top = line_of(p, 0); Some(((a.0 - top, a.1), (b.0 - top, b.1)))
 }
-pub fn grid(t: &Theme, p: &vt100::Parser, show_cursor: bool, sel: Option<(TextPos, TextPos)>) -> AnyElement {
+pub fn grid(t: &Theme, p: &vt100::Parser, show_cursor: bool, sel: Option<(TextPos, TextPos)>, link: Option<(TextPos, TextPos)>) -> AnyElement {
     let sc = p.screen(); let sel = sel.map(|(a, b)| if a <= b { (a, b) } else { (b, a) }); let (rows, cols) = sc.size(); let (cr, cc) = sc.cursor_position();
     let mono = font(MONO); let mut bold = font(MONO); bold.weight = gpui_kit::FontWeight::BOLD;
     let lines = (0..rows).map(|r| {
@@ -132,9 +132,11 @@ pub fn grid(t: &Theme, p: &vt100::Parser, show_cursor: bool, sel: Option<(TextPo
             if cell.is_some_and(|x| x.inverse()) { let f2 = bg.unwrap_or(t.island); bg = Some(fg); fg = f2; }
             if show_cursor && sc.scrollback() == 0 && r == cr && c == cc && !sc.hide_cursor() { bg = Some(t.clay); fg = t.on_clay; }
             if let Some((a, b)) = sel { if (r as i64, c) >= a && (r as i64, c) <= b { bg = Some(t.sel); } }
+            // (0.18.0) the link under the pointer while ⌘ is held
+            let under = link.filter(|(a, b)| (r as i64, c) >= *a && (r as i64, c) <= *b).map(|_| gpui_kit::UnderlineStyle { thickness: px(1.), color: Some(fg), wavy: false });
             let len = s.len(); text.push_str(&s);
-            match runs.last_mut() { Some(l) if l.color == fg && l.background_color == bg && (l.font.weight == gpui_kit::FontWeight::BOLD) == b => l.len += len,
-                _ => runs.push(TextRun { len, font: if b { bold.clone() } else { mono.clone() }, color: fg, background_color: bg, underline: None, strikethrough: None }) }
+            match runs.last_mut() { Some(l) if l.color == fg && l.background_color == bg && (l.font.weight == gpui_kit::FontWeight::BOLD) == b && l.underline == under => l.len += len,
+                _ => runs.push(TextRun { len, font: if b { bold.clone() } else { mono.clone() }, color: fg, background_color: bg, underline: under, strikethrough: None }) }
         }
         div().h(px(LINE_H())).whitespace_nowrap().child(StyledText::new(text).with_runs(runs))
     });
@@ -180,6 +182,28 @@ pub fn cell_at(surf: &TermSurface, pos: gpui_kit::Point<Pixels>, window: &mut Wi
     let lh = LINE_H() * crate::ui::kit::zoom();
     let x = (f32::from(pos.x) - f32::from(b.origin.x)).max(0.); let y = (f32::from(pos.y) - f32::from(b.origin.y)).max(0.);
     Some((((y / lh) as u16).min(surf.size.0.saturating_sub(1)), (x / cw) as u16))
+}
+/// (0.18.0) The address or path at a cell of the view: read from the whole line, also when it goes on in the next rows.
+/// Only looked for while ⌘ is held or on a right-click (never while drawing).
+pub fn link_at(p: &mut vt100::Parser, row: u16, col: u16) -> Option<((TextPos, TextPos), String)> {
+    let top = line_of(p, 0); let sc = p.screen(); let (rows, cols) = sc.size();
+    if row >= rows { return None }
+    let (mut a, mut b) = (row, row);
+    // a line goes on in the next row when the terminal wrapped it, or when text fills it to the edge and the next one
+    // starts with text (a resize forgets the first; full-screen programs wrap by themselves)
+    let text_at = |r: u16, c: u16| sc.cell(r, c).is_some_and(|x| x.is_wide_continuation() || !x.contents().trim().is_empty());
+    let on = |r: u16| sc.row_wrapped(r) || (text_at(r, cols - 1) && text_at(r + 1, 0));
+    while a > 0 && row - a < 40 && on(a - 1) { a -= 1; }
+    while b + 1 < rows && b - row < 40 && on(b) { b += 1; }
+    let mut text = String::new(); let mut cells: Vec<(usize, u16, u16)> = vec![]; let mut at = None;
+    for r in a..=b { for c in 0..cols {
+        let Some(x) = sc.cell(r, c) else { continue }; if x.is_wide_continuation() { if (r, c) == (row, col) { at = cells.last().map(|x| x.0); } continue }
+        if (r, c) == (row, col) { at = Some(text.len()); }
+        cells.push((text.len(), r, c)); let s = x.contents(); text.push_str(if s.is_empty() { " " } else { &s });
+    } }
+    let (range, target) = crate::core::opener::links_at(&text, at?, false).into_iter().next()?;
+    let mut has = cells.iter().filter(|x| range.contains(&x.0)); let first = has.next()?; let last = has.last().unwrap_or(first);
+    Some((((top + first.1 as i64, first.2), (top + last.1 as i64, last.2)), target))
 }
 /// How far a point is past the top (negative) or bottom (positive) edge of the surface, in lines; 0 inside.
 pub fn past_edge(surf: &TermSurface, pos: gpui_kit::Point<Pixels>) -> f32 {
@@ -244,8 +268,17 @@ pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInter
                 match to_app { Some(b) => w.term_send(&k1, &b), None => if let Some(mut p) = w.term_parser(&k1) { scroll_view(&mut p, whole); } }
             }
             cx.notify(); }))
+        // (0.18.0) ⌘ over an address or a path underlines it, ⌘-click opens it, a right-click (a finger held: `touch_hold`)
+        // has its menu
+        .hover_listener_mode(gpui_kit::HoverListenerMode::InputModalityIndependent)
+        .on_hover(cx.listener(|w, on: &bool, _, cx| if !on { w.link_left(cx); }))
+        .on_mouse_move(cx.listener({ let k = key.clone(); move |w, e: &gpui_kit::MouseMoveEvent, window, cx| { let l = if e.modifiers.platform && e.pressed_button.is_none() { w.term_link_at(&k, e.position, window) } else { None }; w.term_link_set(l, e.position, window, cx); } }))
+        .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener({ let k = key.clone(); move |w, e: &gpui_kit::MouseDownEvent, window, cx| if let Some(l) = w.term_link_at(&k, e.position, window) { cx.stop_propagation(); w.link_menu(&l.target, crate::ui::opener::Source::Term(l.tid.clone()), e.position, window, cx); } }))
+        .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener({ let k = key.clone(); move |w, e: &gpui_kit::MouseUpEvent, window, cx| if let Some(l) = w.opener.term_press.take() && w.term_link_at(&k, e.position, window) == Some(l.clone()) { w.term_link_set(None, e.position, window, cx); w.open_target(&l.target, crate::ui::opener::Source::Term(l.tid), e.position, window, cx); } }))
         // press: a new selection; with shift, the current one grows to here, keeping its far end (like every macOS text view)
         .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, window, cx| {
+            w.opener.term_press = if e.modifiers.platform { w.term_link_at(&k2, e.position, window) } else { None };
+            if w.opener.term_press.is_some() { return }
             let Some(c) = w.term_surface(&k2).and_then(|s| cell_at(s, e.position, window)) else { return };
             let Some(line) = w.term_parser(&k2).map(|mut p| line_of(&mut p, c.0)) else { return };
             if let Some(s) = w.term_surface(&k2) { let at = (line, c.1); s.sel = Some(match s.sel { Some((a, b)) if e.modifiers.shift => { let (lo, hi) = if a <= b { (a, b) } else { (b, a) }; if at >= lo { (lo, at) } else { (hi, at) } } _ => (at, at) }); s.selecting = true; s.drag_out = 0.; }
@@ -294,6 +327,17 @@ pub fn drag_follow(ws: gpui_kit::WeakEntity<Workspace>) -> impl IntoElement {
         window.on_mouse_event(move |e: &gpui_kit::MouseMoveEvent, phase, window, cx| { if phase == gpui_kit::DispatchPhase::Capture { let _ = w1.update(cx, |w, cx| w.term_drag_move(e, window, cx)); } });
         let w2 = ws.clone();
         window.on_mouse_event(move |e: &gpui_kit::MouseUpEvent, phase, _, cx| { if phase == gpui_kit::DispatchPhase::Capture && e.button == gpui_kit::MouseButton::Left { let _ = w2.update(cx, |w, cx| w.term_drag_end(cx)); } });
+    }).absolute().size_0()
+}
+
+/// A finger held on a link of terminal `id` opens its menu. The system's own long press: a mouse press never is one, so
+/// pressing, waiting and then dragging still selects text.
+pub fn touch_hold(ws: gpui_kit::WeakEntity<Workspace>, id: String) -> impl IntoElement {
+    gpui_kit::canvas(|_, _, _| {}, move |_, _, window, _| {
+        window.on_mouse_event(move |e: &gpui_kit::LongPressEvent, phase, window, cx| {
+            if phase != gpui_kit::DispatchPhase::Bubble || e.phase != gpui_kit::TouchPhase::Started || window.default_prevented() { return }
+            if ws.update(cx, |w, cx| w.term_touch_hold(&id, e.start_position, window, cx)).unwrap_or(false) { window.prevent_default(); cx.stop_propagation(); }
+        });
     }).absolute().size_0()
 }
 

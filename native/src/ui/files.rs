@@ -58,7 +58,7 @@ fn parent(p: &str) -> String { p.rsplit_once('/').map(|x| x.0.to_string()).unwra
 fn is_code(p: &str) -> bool { let e = p.rsplit('.').next().unwrap_or("").to_lowercase(); ["rs", "ts", "tsx", "js", "jsx", "mjs", "py", "php", "java", "kt", "go", "rb", "swift", "c", "h", "cpp", "hpp", "cs", "vue", "svelte", "scala", "dart", "m", "mm", "ex", "exs"].contains(&e.as_str()) }
 
 impl Workspace {
-    fn root(&self) -> String { self.project().map(|p| p.root.clone()).unwrap_or_default() }
+    pub(crate) fn root(&self) -> String { self.project().map(|p| p.root.clone()).unwrap_or_default() }
     /// What an action is about: the selection, else the open file.
     pub fn files_targets(&self) -> Vec<String> { if !self.files.sel.is_empty() { self.files.sel.clone() } else { self.project().and_then(|p| p.active.clone()).into_iter().collect() } }
     fn is_dir(&self, p: &str) -> bool { self.tree.dirs.values().flatten().any(|e| e.path == p && e.is_dir) || p == self.root() }
@@ -82,7 +82,7 @@ impl Workspace {
             if let Some(text) = unsaved { self.editors.carry.insert(fix0(t), text); }
             if self.editors.views.contains_key(t) { crate::ui::viewer::forget_picture(t, cx); }
             if crate::core::remote::is_remote(t) { crate::core::remote::moved(t, &fix0(t)); }
-            self.editors.changed.remove(t); self.editors.close(t);
+            self.editors.changed.remove(t); self.editors.close(t); self.md_moved(t, &fix0(t), cx);
         }
         let fix = |p: &str| if p == from { to.to_string() } else if let Some(r) = p.strip_prefix(&pre) { format!("{to}/{r}") } else { p.to_string() };
         if let Some(p) = self.project_mut() {
@@ -99,7 +99,7 @@ impl Workspace {
     }
     pub(crate) fn files_gone(&mut self, paths: &[String], cx: &mut Context<Self>) {
         let open: Vec<String> = self.project().map(|p| p.tabs.iter().map(|t| t.path.clone()).filter(|t| paths.iter().any(|g| t == g || t.starts_with(&format!("{g}/")))).collect()).unwrap_or_default();
-        for t in open { self.editors.close(&t); if let Some(p) = self.project_mut() { p.tabs.retain(|x| x.path != t); if p.active.as_deref() == Some(t.as_str()) { p.active = p.tabs.last().map(|x| x.path.clone()); } } }
+        for t in open { self.editors.close(&t); self.md_forget(&t, cx); if let Some(p) = self.project_mut() { p.tabs.retain(|x| x.path != t); if p.active.as_deref() == Some(t.as_str()) { p.active = p.tabs.last().map(|x| x.path.clone()); } } }
         // (0.9.1) the split editor's other groups and the bookmarks lose them too
         let gone = |t: &str| paths.iter().any(|g| t == g || t.starts_with(&format!("{g}/")));
         let mut far = vec![];
@@ -107,7 +107,7 @@ impl Workspace {
             if let Some(sp) = p.editor_split.as_mut() { for g in sp.groups.iter_mut() { far.extend(g.tabs.iter().filter(|t| gone(t)).cloned()); g.tabs.retain(|t| !gone(t)); } }
             p.bookmarks.retain(|b| !gone(&b.path)); crate::core::editx::normalize(p);
         }
-        for t in far { self.editors.close(&t); }
+        for t in far { self.editors.close(&t); self.md_forget(&t, cx); }
         self.files.sel.retain(|s| !paths.contains(s));
         self.persist(); cx.notify();
     }
@@ -424,7 +424,8 @@ impl Workspace {
                     .child(act!("fm-relpath", "Copy Relative Path", "", move |w, _, _, cx| { let r = w.root(); let s = f3.strip_prefix(&format!("{r}/")).unwrap_or(&f3).to_string(); cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(s)); w.files.menu = None; w.flash("Relative path copied", cx); }));
             }
             // (0.9.1) another machine's files: to this Mac's downloads folder, or asked where (as a browser's Save As)
-            if remote && !on_root {
+            let can = crate::ui::opener::can_bring(&f4);
+            if remote && !on_root && can {
                 let (q1, q2) = (paths.clone(), paths.clone());
                 col = col.child(sep())
                     .child(act!("fm-download", "Download Here", "", move |w, _, _, cx| w.download_here(q1.clone(), cx)))
@@ -432,6 +433,15 @@ impl Workspace {
             }
             // (0.14.0) a SQLite file opens as a database (TablePlus, DataGrip: a .db dropped or opened)
             if one && !on_root && crate::ui::dbkinds::db_file_engine(&f4).is_some() { let f9 = f4.clone(); col = col.child(act!("fm-opendb", "Open in Databases", "", move |w, _, window, cx| { w.files.menu = None; w.db_open_file(&f9, window, cx); })); }
+            // (0.18.0) a page in Tern or the browser; any file in the app this device opens it with
+            if one && !on_root && can && !self.is_dir(&f4) {
+                let (g1, g2, g3) = (f4.clone(), f4.clone(), f4.clone());
+                if crate::ui::opener::is_page(&f4) {
+                    col = col.child(act!("fm-page-tern", "Open in Tern", "", move |w, _, _, cx| { w.files.menu = None; w.open_page(&g1, true, cx); cx.notify(); }))
+                        .child(act!("fm-page-browser", "Open in Browser", "", move |w, _, _, cx| { w.files.menu = None; w.open_page(&g2, false, cx); cx.notify(); }));
+                }
+                col = col.child(act!("fm-app", "Open with Default App", "", move |w, _, _, cx| { w.files.menu = None; w.open_with_app(&g3, cx); cx.notify(); }));
+            }
             col = col.when(!remote, |c| c.child(act!("fm-reveal", "Reveal in Finder", "", move |w, _, _, cx| { let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&f4).status(); w.files.menu = None; cx.notify(); })))
                 .child(act!("fm-term", "Open Terminal Here", "", move |w, _, _, cx| { w.files.menu = None; w.open_term_at(&d5, cx); }))
                 .child(act!("fm-find", "Find in This Folder…", "", move |w, _, window, cx| { w.files.menu = None; w.open_overlay("text", window, cx); if let Some(o) = w.overlay.as_mut() { o.scope = Some(d6.clone()); } }))
@@ -546,6 +556,7 @@ impl Workspace {
 /// (0.9.3) Bring the tree to the open file: open its folders, scroll to its row (it shows as the active one). With
     /// `force` (Select Opened File) even when it was shown before or the setting is off; else only when it changed.
     pub fn tree_reveal(&mut self, force: bool) {
+        if !force { self.tree_show_step(); }
         if !force && !self.saved.settings.tree_follow { return }
         let Some(p) = self.project() else { return };
         let (root, Some(a)) = (p.root.trim_end_matches('/').to_string(), p.active.clone()) else { return };

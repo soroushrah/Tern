@@ -112,6 +112,10 @@ pub struct Settings {
     #[serde(rename = "chatFont", default = "sans")] pub chat_font: String, #[serde(rename = "vimInput", default)] pub vim_input: bool,
     #[serde(default)] pub chrome: bool,
     #[serde(rename = "uiZoom", default = "zoom11")] pub ui_zoom: f32,
+    /// (0.18.0) how the next Markdown file opens: the one last chosen ("": Code, "split", "preview")
+    #[serde(rename = "mdView", default, skip_serializing_if = "String::is_empty")] pub md_view: String,
+    /// (0.18.0) Settings → General "Open links in": "tern", or this device's browser ("")
+    #[serde(rename = "openLinks", default, skip_serializing_if = "String::is_empty")] pub open_links: String,
     /// (0.11.1) the terminal's font size (0: 13)
     #[serde(rename = "termFont", default, skip_serializing_if = "is_zero_u")] pub term_font: u32,
     /// (0.15.0) lines a terminal keeps above its screen (Settings → General "Terminal scrollback"; 0: the default, VS

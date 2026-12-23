@@ -1024,6 +1024,7 @@ impl Workspace {
     }
     /// A Tern window came to the front or went to the back: Tern is "in front" while any of its windows is.
     pub fn win_activation(&mut self, id: u64, on: bool, cx: &mut Context<Self>) {
+        if !on { self.link_left(cx); }
         let before = !self.wins.active.is_empty();
         if on { self.wins.active.insert(id); self.set_in_use(id); } else { self.wins.active.remove(&id); }
         self.wins_full_check();
@@ -1672,10 +1673,16 @@ impl Workspace {
         let item = |id: &str, label: &str| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).flex().items_center().px(px(10.)).h(px(28.)).rounded(px(6.)).text_size(px(13.)).text_color(t.tx).cursor_pointer().hover(|s| s.bg(t.clay).text_color(t.on_clay)).child(label.to_string());
         let (p1, p2, p3) = (piece.clone(), piece.clone(), piece.clone());
         let vw = window.viewport_size();
-        Some(div().absolute().occlude().left(menu_x(at.x, 224., vw.width)).top(at.y.min(vw.height - px(110.)).max(px(4.))).w(px(224.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+        Some(div().absolute().occlude().left(menu_x(at.x, 224., vw.width)).top(at.y.min(vw.height - px(if piece.kind == "file" { 215. } else { 110. })).max(px(4.))).w(px(224.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(!alone, |d| d.child(item("tm-new-window", if piece.kind == "view" { "Move to New Window" } else { "Move Tab to New Window" }).on_click(cx.listener(move |w, _, _, cx| { w.wins.tab_menu = None; w.move_to_new_window(p1.clone(), None, cx); cx.notify(); }))))
             .when(holder.is_some(), |d| d.child(item("tm-main-window", "Move to Main Window").on_click(cx.listener(move |w, _, _, cx| { w.wins.tab_menu = None; w.move_to_window(p2.clone(), MAIN, None, cx); w.win_front(MAIN, cx); }))))
+            // (0.18.0) a file's: its page, and the app this device opens it with
+            .when(piece.kind == "file" && crate::ui::opener::can_bring(&piece.id), |d| { let (f, f1, f2, f3) = (piece.id.clone(), piece.id.clone(), piece.id.clone(), piece.id.clone()); let page = crate::ui::opener::is_page(&f);
+                d.child(div().h(px(1.)).my(px(4.)).bg(t.bd))
+                    .when(page, |d| d.child(item("tm-page-tern", "Open in Tern").on_click(cx.listener(move |w, _, _, cx| { w.wins.tab_menu = None; w.open_page(&f1, true, cx); cx.notify(); }))))
+                    .when(page, |d| d.child(item("tm-page-browser", "Open in Browser").on_click(cx.listener(move |w, _, _, cx| { w.wins.tab_menu = None; w.open_page(&f2, false, cx); cx.notify(); }))))
+                    .child(item("tm-app", "Open with Default App").on_click(cx.listener(move |w, _, _, cx| { w.wins.tab_menu = None; w.open_with_app(&f3, cx); cx.notify(); }))) })
             .when(piece.kind != "view", |d| d.child(div().h(px(1.)).my(px(4.)).bg(t.bd)).child(item("tm-close", "Close Tab").on_click(cx.listener(move |w, _, _, cx| { w.wins.tab_menu = None; w.piece_close(&p3, cx); cx.notify(); }))))
             .into_any_element())
     }
