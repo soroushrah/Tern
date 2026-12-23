@@ -64,6 +64,7 @@ pub mod tablift;
 pub mod debugui;
 // (0.9.1) the ▶ of Go, Rust and Python tests and programs in the gutter, organize imports on save
 pub mod runui;
+pub mod taskform;
 // (0.9.1) the quick fixes of a file's other language helpers (Ruff next to basedpyright)
 pub mod langextra;
 // (0.18.0) opening links and paths, one way for the whole app

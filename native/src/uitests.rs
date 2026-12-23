@@ -9355,6 +9355,60 @@ fn the_install_bar_runs_the_install_in_a_terminal_tab(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// (0.18.1) Tern writes a project's Run tasks and debug configurations into `.tern/` and nowhere else: Add Task… and the
+/// pencil (a small form; Tab and Enter work), a task another editor's file has edited (saved as the project's own, with
+/// what it had), Delete, Add Configuration…. That other editor's files stay as they are, and still count. A file of
+/// Tern's that does not read is said in the list.
+#[gpui_kit::test]
+fn run_and_debug_write_only_into_the_projects_tern_folder(cx: &mut TestAppContext) {
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let theirs = r#"{ "version": "2.0.0", "tasks": [ { "label": "serve", "type": "shell", "command": "npm start", "options": { "cwd": "${workspaceFolder}/web" } } ] }"#;
+    let (h, ws, r) = ex_open(cx, "ownfiles", &[("main.py", "print(1)\n"), ("package.json", r#"{"scripts": {"dev": "vite"}}"#), (".vscode/tasks.json", theirs), (".vscode/launch.json", r#"{"configurations": [{"name": "Theirs", "type": "debugpy", "program": "main.py"}]}"#), (".vscode/x.code-snippets", r#"{"Hi": {"prefix": "hi", "body": "hello"}}"#)], "vscode");
+    cx.executor().allow_parking();
+    fn files(d: &std::path::Path, v: &mut std::collections::BTreeMap<String, Vec<u8>>) { for e in std::fs::read_dir(d).unwrap().flatten() { let p = e.path(); if p.is_dir() { files(&p, v); } else { v.insert(p.to_string_lossy().to_string(), std::fs::read(&p).unwrap()); } } }
+    let all = || { let mut v = Default::default(); files(std::path::Path::new(&r), &mut v); v };
+    let before = all();
+    let own = || std::fs::read_to_string(format!("{r}/.tern/tasks.json")).unwrap_or_default();
+    let shown = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.kind.clone())).unwrap_or_default();
+    let tasks = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).run_tasks().iter().map(|t| (t.group, t.title.clone(), t.cmd.clone())).collect::<Vec<_>>());
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("run", window, cx))).unwrap();
+    wait_for(cx, h, "the tasks", |cx| tasks(cx).len() == 2);
+    // a new one, by keyboard
+    click(cx, h, "run-add-task"); assert_eq!(shown(cx), "runtask");
+    input(cx, h, "hello"); press(cx, h, "tab"); input(cx, h, "echo hi"); press(cx, h, "enter");
+    wait_for(cx, h, "back in the list", |cx| shown(cx) == "run" && tasks(cx).first() == Some(&("Project", "hello".into(), "echo hi".into())));
+    assert!(own().contains("\"name\": \"hello\""), "{}", own());
+    // the other editor's one: saved as the project's own, with its folder
+    let at = tasks(cx).iter().position(|t| t.0 == "tasks.json").unwrap();
+    click(cx, h, &format!("run-edit-{at}"));
+    let command = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).task_form.as_ref().map(|f| f.command.read(cx).value().to_string())).unwrap_or_default();
+    wait_for(cx, h, "its command in the form", |cx| command(cx) == "npm start");
+    clear_probes(); frame(cx, h); assert!(!drawn("task-delete"), "not Tern's to delete");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.task_form.as_ref().unwrap().command.clone().update(cx, |i, cx| i.set_value("npm run dev", window, cx)))).unwrap();
+    click(cx, h, "task-save");
+    wait_for(cx, h, "saved", |cx| shown(cx) == "run" && tasks(cx).iter().any(|t| t.0 == "Project" && t.1 == "serve" && t.2 == format!("cd {r}/web && npm run dev")));
+    assert!(!tasks(cx).iter().any(|t| t.0 == "tasks.json"), "listed once");
+    // a name already there is said, the form stays; Delete takes one out
+    click(cx, h, "run-add-task"); input(cx, h, "hello"); press(cx, h, "tab"); input(cx, h, "x"); press(cx, h, "enter");
+    wait_for(cx, h, "said", |_| drawn("task-err")); assert_eq!(shown(cx), "runtask");
+    click(cx, h, "task-cancel"); clear_probes(); click(cx, h, "run-edit-0"); wait_for(cx, h, "read", |cx| command(cx) == "echo hi" && drawn("task-delete"));
+    click(cx, h, "task-delete");
+    wait_for(cx, h, "deleted", |cx| shown(cx) == "run" && !tasks(cx).iter().any(|t| t.1 == "hello")); assert!(own().contains("serve") && !own().contains("hello"));
+    // Add Configuration…
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.overlay = None; w.dbg.shown = true; w.debug_load_configs(cx); let _ = window; })).unwrap();
+    wait_for(cx, h, "the configurations", |cx| cx.read(|cx| ws.read(cx).dbg.configs.get(&r).is_some_and(|c| c.1.iter().any(|x| x.name == "Theirs") && c.1.iter().any(|x| x.source == "auto"))));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Tern.DebugAddConfig", window, cx))).unwrap();
+    wait_for(cx, h, "saved", |cx| cx.read(|cx| ws.read(cx).dbg.configs.get(&r).is_some_and(|c| c.1.first().is_some_and(|x| x.source == "debug.json"))));
+    let after = all(); let tern = format!("{r}/.tern/");
+    assert_eq!(after.keys().filter(|k| k.starts_with(&tern)).map(|k| &k[tern.len()..]).collect::<Vec<_>>(), ["debug.json", "tasks.json"]);
+    assert_eq!(after.iter().filter(|(k, _)| !k.starts_with(&tern)).collect::<Vec<_>>(), before.iter().collect::<Vec<_>>(), "nothing else in the project changed");
+    // a file that does not read
+    std::fs::write(format!("{r}/.tern/tasks.json"), "{ \"tasks\": [").unwrap();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("run", window, cx))).unwrap(); clear_probes();
+    wait_for(cx, h, "what is wrong", |_| drawn("run-trouble"));
+    let _ = std::fs::remove_dir_all(&r);
+}
+
 /// Add Package…: the name, Dev dependency, and the manager's own command in a terminal tab; the scripts of an open
 /// package.json run with ▶ like Run Tasks.
 #[gpui_kit::test]

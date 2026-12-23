@@ -11,6 +11,8 @@ pub mod lsp_files;
 pub mod keymap;
 pub mod keyimport;
 pub mod tasks;
+pub mod projtasks;
+pub mod jsonlist;
 pub mod packages;
 pub mod pkgsearch;
 pub mod runtimes;

@@ -121,7 +121,10 @@ mod tests {
 pub fn all_tasks(info: &crate::core::files::run::ProjectInfo, low_ram: bool, web_build: Option<String>, found: Vec<(String, String, String)>) -> Vec<RunTask> {
     let mut ts = build_tasks(info, low_ram, web_build);
     let known: std::collections::HashSet<String> = ts.iter().map(|x| x.cmd.clone()).collect();
+    let mut own = 0;
     for (title, cmd, group) in found {
+        // (0.18.1) the project's own tasks come first: someone put them there
+        if group == "Project" { ts.insert(own, RunTask { id: format!("task:{title}"), group: "Project", title, cmd, heavy: false, needs: vec![], steps: vec![] }); own += 1; continue }
         if group == "Scripts" || known.contains(&cmd) { continue }
         // (0.9.1) a language's own tasks under its own heading (Go, Cargo, Python, Django, Flask, FastAPI)
         let own: Option<&'static str> = ["Go", "Cargo", "Python", "Django", "Flask", "FastAPI", "tasks.json"].into_iter().find(|g| *g == group);
@@ -149,7 +152,7 @@ pub fn detect_tasks(root: &str) -> Vec<(String, String, String)> {
     // (0.11.3) the Run picker and the Scripts row draw from it on every frame: kept while the files it reads (and the
     // folder: a lock file or artisan added) stay the same, and 3 s at most (the other languages' files)
     static KEPT: crate::core::memo::Memo<Vec<(String, String, String)>> = crate::core::memo::Memo::new();
-    let st = crate::core::memo::stamp(&[root.to_string(), format!("{root}/package.json"), format!("{root}/composer.json"), format!("{root}/Makefile"), format!("{root}/.vscode/tasks.json"), format!("{root}/.vscode")]);
+    let st = crate::core::memo::stamp(&[root.to_string(), format!("{root}/package.json"), format!("{root}/composer.json"), format!("{root}/Makefile")].into_iter().chain(crate::core::projtasks::READ.iter().map(|f| format!("{root}/{f}"))).collect::<Vec<_>>());
     KEPT.get(root, std::time::Duration::from_secs(3), &st, || detect_tasks_now(root))
 }
 fn detect_tasks_now(root: &str) -> Vec<(String, String, String)> {
@@ -165,73 +168,15 @@ fn detect_tasks_now(root: &str) -> Vec<(String, String, String)> {
     // (0.9.1) Go, Rust (every program, workspace members, check / clippy / bench) and Python (pytest, Django, Flask,
     // FastAPI, pyproject scripts, a virtualenv to make): core/runnables.rs
     v.extend(crate::core::runnables::lang_tasks(root));
-    // (0.11.1) the project's own tasks in .vscode/tasks.json, as VS Code reads them
-    for (label, cmd) in vscode_tasks(root) { v.push((label, cmd, "tasks.json".into())); }
     if std::path::Path::new(&format!("{root}/gradlew")).exists() { for (t, c) in [("build", "./gradlew build"), ("test", "./gradlew test"), ("assembleDebug", "./gradlew assembleDebug")] { v.push((t.into(), c.into(), "Gradle".into())); } }
-    v
+    // (0.18.1) the project's own tasks (.tern/tasks.json), then those it has for another editor: core/projtasks.rs
+    let own: Vec<_> = crate::core::projtasks::lines(root, &|n| by_name(&v, n)).into_iter().map(|(t, cmd)| (t.name, cmd, if t.own { "Project" } else { "tasks.json" }.to_string())).collect();
+    v.splice(0..0, own); v
 }
-
-/// (0.11.1) The tasks of `.vscode/tasks.json` (VS Code's format, comments and trailing commas allowed), each as one
-/// command: shell and process tasks (`command` + `args`), npm tasks (`script`), `options.cwd` and `options.env`, and
-/// `dependsOn` run first. `${workspaceFolder}` is the project. (label, command)
-pub fn vscode_tasks(root: &str) -> Vec<(String, String)> {
-    let Ok(t) = std::fs::read_to_string(format!("{root}/.vscode/tasks.json")) else { return vec![] };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&crate::core::dap_adapters::strip_jsonc(&t)) else { return vec![] };
-    let list = v["tasks"].as_array().cloned().unwrap_or_default();
-    let label = |x: &serde_json::Value| x["label"].as_str().map(str::to_string).or_else(|| x["script"].as_str().map(|s| format!("npm: {s}"))).unwrap_or_default();
-    fn one(root: &str, list: &[serde_json::Value], x: &serde_json::Value, depth: u32, label: &dyn Fn(&serde_json::Value) -> String) -> Option<String> {
-        if depth > 8 { return None }
-        let sub = |s: &str| s.replace("${workspaceFolder}", root).replace("${workspaceRoot}", root).replace("${workspaceFolderBasename}", root.rsplit('/').next().unwrap_or(""));
-        let q = |s: &str| if s.is_empty() || s.chars().any(|c| c.is_whitespace() || "\"'$`\\|&;<>()*?!#~".contains(c)) { format!("'{}'", s.replace('\'', "'\\''")) } else { s.to_string() };
-        let mut own = if x["type"] == "npm" { x["script"].as_str().map(|s| format!("npm run {}", q(s))) } else {
-            let cmd = x["command"].as_str().map(sub)?;
-            let args: Vec<String> = x["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().or_else(|| a["value"].as_str())).map(|a| q(&sub(a))).collect();
-            Some(if args.is_empty() { cmd } else { format!("{cmd} {}", args.join(" ")) })
-        }.filter(|c| !c.trim().is_empty());
-        if let Some(c) = own.as_mut() {
-            let env: Vec<String> = x["options"]["env"].as_object().into_iter().flatten().filter(|(k, _)| k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).filter_map(|(k, v)| v.as_str().map(|v| format!("{k}={}", q(&sub(v))))).collect();
-            if !env.is_empty() { *c = format!("{} {c}", env.join(" ")); }
-            if let Some(cwd) = x["options"]["cwd"].as_str() { *c = format!("cd {} && {c}", q(&sub(cwd))); }
-        }
-        let deps: Vec<String> = match &x["dependsOn"] { serde_json::Value::String(s) => vec![s.clone()], serde_json::Value::Array(a) => a.iter().filter_map(|d| d.as_str().map(str::to_string)).collect(), _ => vec![] };
-        let mut parts: Vec<String> = deps.iter().filter_map(|d| list.iter().find(|y| label(y) == *d).and_then(|y| one(root, list, y, depth + 1, label))).collect();
-        if let Some(c) = own { parts.push(c); }
-        (!parts.is_empty()).then(|| parts.join(" && "))
-    }
-    list.iter().filter_map(|x| { let l = label(x); if l.is_empty() { return None } one(root, &list, x, 0, &label).map(|c| (l, c)) }).collect()
+/// A task's command by its name; a package script as "npm: <script>" too.
+fn by_name(v: &[(String, String, String)], name: &str) -> Option<String> {
+    let script = name.strip_prefix("npm:").map(str::trim);
+    v.iter().find(|(t, _, _)| t == name).or_else(|| script.and_then(|s| v.iter().find(|(t, _, g)| t == s && g == "Scripts"))).map(|x| x.1.clone())
 }
-/// (0.11.1) Whether a task of `.vscode/tasks.json` keeps running (VS Code's `isBackground`: a watcher, a dev server).
-pub fn vscode_task_background(root: &str, label: &str) -> bool {
-    let Ok(t) = std::fs::read_to_string(format!("{root}/.vscode/tasks.json")) else { return false };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&crate::core::dap_adapters::strip_jsonc(&t)) else { return false };
-    v["tasks"].as_array().into_iter().flatten().any(|x| x["label"].as_str() == Some(label) && x["isBackground"] == true)
-}
-/// (0.11.1) A task of `.vscode/tasks.json` by its label (a debug configuration's `preLaunchTask`), as one command.
-pub fn vscode_task(root: &str, label: &str) -> Option<String> { vscode_tasks(root).into_iter().find(|(l, _)| l == label).map(|x| x.1) }
-/// (0.11.1) What "Add Task…" puts in a project that has no tasks.json yet (as VS Code's Configure Task does).
-pub const TASKS_TEMPLATE: &str = "{\n  // Tasks Tern lists under Run (and a debug configuration's preLaunchTask runs), as in VS Code\n  \"version\": \"2.0.0\",\n  \"tasks\": [\n    {\n      \"label\": \"My task\",\n      \"type\": \"shell\",\n      \"command\": \"echo Hello\"\n    }\n  ]\n}\n";
-
-#[cfg(test)]
-mod vscode_tasks_tests {
-    /// (0.11.1) .vscode/tasks.json as VS Code reads it: comments, shell and process tasks with args (quoted), npm
-    /// tasks, cwd and env, dependsOn first; ${workspaceFolder} is the project.
-    #[test]
-    fn tasks_json_becomes_run_tasks() {
-        let d = std::env::temp_dir().join(format!("tern-tasksjson-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join(".vscode")).unwrap();
-        std::fs::write(d.join(".vscode/tasks.json"), r#"{
-  // ours
-  "version": "2.0.0",
-  "tasks": [
-    { "label": "build", "type": "shell", "command": "cargo", "args": ["build", "--release"], },
-    { "label": "serve", "type": "process", "command": "${workspaceFolder}/bin/serve", "args": ["--port", "8080", "two words"], "options": { "cwd": "${workspaceFolder}/web", "env": { "MODE": "dev" } }, "dependsOn": "build" },
-    { "type": "npm", "script": "lint" },
-  ]
-}"#).unwrap();
-        let root = d.to_string_lossy().to_string();
-        let v = super::vscode_tasks(&root);
-        let _ = std::fs::remove_dir_all(&d);
-        assert_eq!(v[0], ("build".to_string(), "cargo build --release".to_string()));
-        assert_eq!(v[1].1, format!("cargo build --release && cd {root}/web && MODE=dev {root}/bin/serve --port 8080 'two words'"));
-        assert_eq!(v[2], ("npm: lint".to_string(), "npm run lint".to_string()));
-    }
-}
+/// Any task of Run by its name, as one command line: the project's own first.
+pub fn resolve_task(root: &str, name: &str) -> Option<String> { by_name(&detect_tasks(root), name) }

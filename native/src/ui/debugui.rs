@@ -503,15 +503,15 @@ impl Workspace {
         }
         cx.notify();
     }
-    /// Add Configuration…: the picked configuration (Tern's own) saved into .vscode/launch.json, then opened.
+    /// Add Configuration…: the picked configuration (one Tern made) saved into .tern/debug.json, then opened.
     fn debug_add_config(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.dbg_root() else { return };
         let list = self.dbg.configs.get(&root).map(|c| c.1.clone()).unwrap_or_default();
         let name = self.debug_config_name();
         let cfg = list.iter().find(|c| Some(&c.name) == name.as_ref() && c.source == "auto").or_else(|| list.iter().find(|c| c.source == "auto")).map(|c| c.json.clone())
             .unwrap_or_else(|| json!({"type": "pwa-node", "request": "launch", "name": "Launch Program", "program": "${file}"}));
-        self.debug_cmd_then("add_config", json!({"config": cfg}), cx, move |w, r, cx| {
-            if let Ok(v) = r { if let Some(f) = v.as_str().map(str::to_string) { w.flash("Added to .vscode/launch.json", cx); crate::ui::shell::with_ws(cx, move |w, window, cx| w.open_file(&f, window, cx)); } }
+        self.debug_cmd_then("save_config", json!({"config": cfg}), cx, move |w, r, cx| {
+            if let Ok(v) = r { if let Some(f) = v.as_str().map(str::to_string) { w.flash("Added to .tern/debug.json", cx); crate::ui::shell::with_ws(cx, move |w, window, cx| w.open_file(&f, window, cx)); } }
             w.debug_load_configs(cx);
         });
     }
@@ -694,11 +694,11 @@ impl Workspace {
             .when(list.is_empty(), |d| d.child(div().px(px(10.)).py(px(8.)).text_size(px(13.)).text_color(t.mu).child("No configurations: open the file to debug, or Add Configuration…")))
             .children(list.into_iter().enumerate().map(|(i, c)| { let on = cur.as_deref() == Some(c.name.as_str()); let n = c.name.clone(); let pid = format!("dbg-cfg-{i}");
                 div().id(SharedString::from(pid.clone())).relative().child(probe(pid)).cursor_pointer().flex().items_center().gap(px(8.)).px(px(10.)).h(px(30.)).rounded(px(6.)).text_size(px(13.)).when(on, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
-                    .child(div().flex_1().truncate().text_color(t.tx).child(c.name.clone())).child(div().text_size(px(11.5)).text_color(t.fa).child(if c.source == "auto" { "Tern" } else { "launch.json" }))
+                    .child(div().flex_1().truncate().text_color(t.tx).child(c.name.clone())).child(div().text_size(px(11.5)).text_color(t.fa).child(if c.source == "auto" { "Tern".to_string() } else { c.source.clone() }))
                     .on_click(cx.listener(move |w, _, _, cx| { if let Some(r) = w.dbg_root() { w.dbg.chosen.insert(r, n.clone()); } w.dbg.picker = false; w.redraw(DEBUG, cx); })) }))
             .when_some(err, |d, e| d.child(div().px(px(10.)).py(px(6.)).text_size(px(12.)).text_color(t.red).child(e)))
             .child(div().h(px(1.)).my(px(4.)).bg(t.bd))
-            .child(div().id("dbg-addcfg").relative().child(probe("dbg-addcfg")).cursor_pointer().flex().items_center().px(px(10.)).h(px(30.)).rounded(px(6.)).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child("Add Configuration… (to .vscode/launch.json)")
+            .child(div().id("dbg-addcfg").relative().child(probe("dbg-addcfg")).cursor_pointer().flex().items_center().px(px(10.)).h(px(30.)).rounded(px(6.)).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child("Add Configuration…")
                 .on_click(cx.listener(|w, _, window, cx| { w.dbg.picker = false; w.debug_add_config(window, cx); })))
             .into_any_element()
     }

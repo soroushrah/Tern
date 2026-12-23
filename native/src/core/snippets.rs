@@ -74,25 +74,9 @@ pub fn langs_of(path: &str) -> Vec<&'static str> {
     }
 }
 
-/// JSON with comments and trailing commas (VS Code's snippet files) as plain JSON.
-pub fn strip_jsonc(s: &str) -> String {
-    let b = s.as_bytes(); let mut out = String::with_capacity(s.len()); let mut i = 0; let mut in_str = false;
-    while i < b.len() {
-        let c = b[i];
-        if in_str { out.push(c as char); if c == b'\\' && i + 1 < b.len() { out.push(b[i + 1] as char); i += 2; continue } if c == b'"' { in_str = false; } i += 1; continue }
-        if c == b'"' { in_str = true; out.push('"'); i += 1; continue }
-        if c == b'/' && b.get(i + 1) == Some(&b'/') { while i < b.len() && b[i] != b'\n' { i += 1; } continue }
-        if c == b'/' && b.get(i + 1) == Some(&b'*') { i += 2; while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') { i += 1; } i += 2; continue }
-        if c == b',' { let mut j = i + 1; while j < b.len() && (b[j] as char).is_whitespace() { j += 1; } if j < b.len() && (b[j] == b'}' || b[j] == b']') { i += 1; continue } }
-        out.push(c as char); i += 1;
-    }
-    // (bytes pushed one by one: put the UTF-8 back together)
-    String::from_utf8(out.chars().map(|c| c as u32 as u8).collect()).unwrap_or_default()
-}
-
 /// A VS Code snippet file: its snippets for these languages (unless one says its own `scope`).
 pub fn parse_file(json: &str, langs: &[&str], source: &str) -> Result<Vec<Snippet>, String> {
-    let v: serde_json::Value = serde_json::from_str(&strip_jsonc(json)).map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&crate::core::jsonlist::strip_comments(json)).map_err(|e| e.to_string())?;
     let o = v.as_object().ok_or("A snippet file is a JSON object")?;
     let strs = |x: &serde_json::Value| -> Vec<String> { match x { serde_json::Value::String(s) => vec![s.clone()], serde_json::Value::Array(a) => a.iter().filter_map(|y| y.as_str().map(str::to_string)).collect(), _ => vec![] } };
     Ok(o.iter().filter_map(|(name, s)| {
@@ -103,12 +87,18 @@ pub fn parse_file(json: &str, langs: &[&str], source: &str) -> Result<Vec<Snippe
     }).collect())
 }
 
-/// The project's snippets (`.vscode/*.code-snippets`), read here.
+/// The project's snippets, read here: its own (`.tern/snippets/*.json`), then those it already has for another editor
+/// (`.vscode/*.code-snippets`: read, never written). One of the same name and languages in both: its own.
 pub fn project_here(root: &str) -> Vec<Snippet> {
-    let Ok(rd) = std::fs::read_dir(std::path::Path::new(root).join(".vscode")) else { return vec![] };
-    let mut files: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "code-snippets")).collect();
-    files.sort();
-    files.into_iter().take(50).filter(|f| std::fs::metadata(f).is_ok_and(|m| m.len() < 1 << 20)).flat_map(|f| std::fs::read_to_string(&f).ok().and_then(|t| parse_file(&t, &[], "Project").ok()).unwrap_or_default()).collect()
+    let of = |dir: &str, ext: &str| -> Vec<Snippet> {
+        let Ok(rd) = std::fs::read_dir(std::path::Path::new(root).join(dir)) else { return vec![] };
+        let mut files: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == ext)).collect();
+        files.sort();
+        files.into_iter().take(50).filter(|f| std::fs::metadata(f).is_ok_and(|m| m.len() < 1 << 20)).flat_map(|f| std::fs::read_to_string(&f).ok().and_then(|t| parse_file(&t, &[], "Project").ok()).unwrap_or_default()).collect()
+    };
+    let mut v = of(".tern/snippets", "json"); let own = v.len();
+    for s in of(".vscode", "code-snippets") { if !v[..own].iter().any(|x| x.name == s.name && x.scope == s.scope) { v.push(s); } }
+    v
 }
 pub const HOST_CALLS: &[&str] = &["snippets"];
 pub fn host_call(a: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -438,6 +428,9 @@ mod tests {
         std::fs::write(d.join(".vscode/team.code-snippets"), f).unwrap(); std::fs::write(d.join(".vscode/settings.json"), "{}").unwrap();
         let ps = project_here(&d.to_string_lossy());
         assert_eq!(ps.len(), 2); assert!(ps.iter().all(|x| x.source == "Project"));
+        // its own come first, and win on the same name
+        std::fs::create_dir_all(d.join(".tern/snippets")).unwrap(); std::fs::write(d.join(".tern/snippets/web.json"), r#"{"Print": {"prefix": "own", "body": "x", "scope": "javascript,typescript"}, "Mine": {"prefix": "m", "body": "y"}}"#).unwrap();
+        assert_eq!(project_here(&d.to_string_lossy()).iter().map(|s| (s.name.clone(), s.prefix[0].clone())).collect::<Vec<_>>(), [("Print", "own"), ("Mine", "m"), ("Every file", "hdr")].map(|(a, b)| (a.to_string(), b.to_string())));
         let ts = for_file("/x/a.ts", &ps, &[]);
         assert_eq!(ts.first().map(|x| x.name.as_str()), Some("Print"), "the project's before the built-in ones");
         assert!(for_file("/x/a.py", &ps, &[]).iter().all(|x| x.name != "Print"), "not for Python");

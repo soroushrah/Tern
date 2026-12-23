@@ -32,7 +32,7 @@ pub struct Form { pub idx: Option<usize>, pub lang: String, pub name: Entity<Inp
 pub struct SnipUi {
     pub session: Option<Session>,
     pub pick: Option<Pick>,
-    /// each project's own snippets (.vscode/*.code-snippets, read where it is) and when they were read
+    /// each project's own snippets (.tern/snippets, read where it is) and when they were read
     projects: HashMap<String, (Rc<Vec<Snippet>>, std::time::Instant)>,
     loading: HashSet<String>,
     /// bumped when the snippets a file can use change (a project's were read, yours were changed)
@@ -403,7 +403,7 @@ impl Workspace {
             .child(div().w(px(110.)).flex_none().font_family(MONO).text_size(px(12.5)).text_color(t.clay).overflow_hidden().whitespace_nowrap().child(prefix))
             .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(13.)).text_color(t.tx).child(name)).child(div().text_size(px(11.5)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(what)));
         let mut out = div().flex().flex_col().gap(px(10.)).pt(px(6.))
-            .child(div().text_size(px(12.5)).text_color(t.mu).child("VS Code's snippet format: $1, ${1:placeholder}, ${1|one,two|}, $0 and variables such as $TM_FILENAME, $TM_SELECTED_TEXT, $CLIPBOARD, $CURRENT_YEAR. In a file: completion offers them, Tab after a prefix expands one, Insert Live Template (⌘J) lists them, Surround With (⌘⌥T) wraps the selection. The project's .vscode/*.code-snippets are used too."))
+            .child(div().text_size(px(12.5)).text_color(t.mu).child("$1, ${1:placeholder}, ${1|one,two|}, $0 and variables such as $TM_FILENAME, $TM_SELECTED_TEXT, $CLIPBOARD, $CURRENT_YEAR. In a file: completion offers them, Tab after a prefix expands one, Insert Live Template (⌘J) lists them, Surround With (⌘⌥T) wraps the selection. The project's own are in .tern/snippets."))
             .child(langs)
             .child(div().flex().items_center().gap(px(8.)).child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(13.5)).child("Your snippets")).child(div().flex_1())
                 .child(primary(t).id("sn-add").relative().child(probe("sn-add")).child("Add snippet").on_click(cx.listener(move |w, _, window, cx| w.snip_form_open(None, window, cx)))));

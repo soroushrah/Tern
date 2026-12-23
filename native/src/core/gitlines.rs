@@ -710,6 +710,17 @@ filename f.txt
         std::fs::create_dir_all(d.join(".vscode")).unwrap(); std::fs::write(d.join(".vscode/x.code-snippets"), r#"{"Hi": {"prefix": "hi", "body": "hello"}}"#).unwrap();
         let rroot = crate::core::remote::join(&home.id, &d.to_string_lossy());
         assert_eq!(crate::core::snippets::project(&rroot).iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["Hi"]);
+        // its Run tasks: added, read and taken out there, in its own .tern folder
+        use crate::core::projtasks::call as tasks;
+        tasks(&rroot, "save", serde_json::json!({"was": null, "name": "hello", "command": "echo hi"})).expect("saved there");
+        assert!(std::fs::read_to_string(d.join(".tern/tasks.json")).unwrap().contains("echo hi"));
+        assert_eq!(tasks(&rroot, "get", serde_json::json!({"name": "hello"})).unwrap()["command"], "echo hi");
+        assert_eq!(tasks(&rroot, "save", serde_json::json!({"was": null, "name": "hello", "command": "x"})).unwrap_err(), "There is already a task called \"hello\"");
+        tasks(&rroot, "remove", serde_json::json!({"name": "hello"})).unwrap();
+        assert!(tasks(&rroot, "get", serde_json::json!({"name": "hello"})).is_err());
+        // a debug configuration too
+        let f = crate::core::dap::call_any(&rroot, "save_config", serde_json::json!({"config": {"name": "A", "type": "debugpy"}})).expect("saved there");
+        assert_eq!(f, crate::core::remote::join(&home.id, &d.join(".tern/debug.json").to_string_lossy())); assert!(d.join(".tern/debug.json").exists());
     }
 
     #[test]

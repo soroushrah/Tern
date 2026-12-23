@@ -2184,6 +2184,7 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         f if crate::core::gitlines::HOST_CALLS.contains(&f) => crate::core::gitlines::host_call(a)?,
         f if crate::core::localhistory::HOST_CALLS.contains(&f) => crate::core::localhistory::host_call(a)?,
         f if crate::core::snippets::HOST_CALLS.contains(&f) => crate::core::snippets::host_call(a)?,
+        f if crate::core::projtasks::HOST_CALLS.contains(&f) => crate::core::projtasks::host_call(a)?,
         _ => return Err(format!("Tern on the other machine does not know \"{f}\" (update both to the same version)")),
     })
 }

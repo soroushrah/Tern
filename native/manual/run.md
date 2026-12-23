@@ -7,7 +7,7 @@ To debug a program instead (breakpoints, stepping, variables): the Run menu → 
 ## The Run list
 
 - Open: the ▶ button, "Run Tasks" (⌃R; the user can change the key in Settings → Shortcuts), tern_open `{"view": "run"}` or tern_action Tern.Run.
-- Box: "Run a script, sync Capacitor, build an APK…". Typing filters by title and command (fuzzy, top 60). With an empty box the tasks are grouped under headers in this order: Spring Boot (or Java), Capacitor, Android, iOS, Scripts, then (0.9.1) Go, Cargo, Python, Django, Flask, FastAPI (in the order the project has them).
+- Box: "Run a script, sync Capacitor, build an APK…". Typing filters by title and command (fuzzy, top 60). With an empty box the tasks are grouped under headers in this order: Project (the project's own, 0.18.1), Spring Boot (or Java), Capacitor, Android, iOS, Scripts, then (0.9.1) Go, Cargo, Python, Django, Flask, FastAPI (in the order the project has them).
 - While Tern reads the project: "Looking at the project…". Nothing found: "No run tasks found here (package.json scripts, Capacitor, Go, Cargo, Python, Make…)"; nothing matches: "No matching tasks".
 - Each row: icon, title, the command (cut at 110 characters; the combined build shows "web build + sync, then Gradle and Xcode one after the other"), and on the right "needs <tool>" in amber when a required tool is missing, or "heavy".
 - ↑↓ and Enter (or click) run the task; footer "↑↓ navigate · ⏎ run"; Esc closes.
@@ -22,11 +22,20 @@ To debug a program instead (breakpoints, stepping, variables): the Run menu → 
 - Java: pom.xml (Maven) or build.gradle(.kts) (Gradle), a wrapper (`./mvnw`, `./gradlew`), Spring Boot, Kotlin, the Java version, and Spring profiles from `src/main/resources/application-<profile>.properties|yml|yaml`.
 - Also (listed at the end under Scripts, titled "name (Composer)", "name (Laravel)", "name (Make)", "name (Gradle)"): composer.json scripts, `php artisan serve` / `php artisan test` when `artisan` exists, Makefile targets (`make <target>`), and Gradle wrapper build / test / assembleDebug when not already listed.
 - (0.9.1) Go, Rust and Python, each under its own header (see "Go, Rust and Python" below).
-- (0.11.1) `.vscode/tasks.json` (VS Code's format, comments allowed), under the header "TASKS.JSON", each by its label:
-  shell and process tasks (`command` and `args`), npm tasks (`script`), `options.cwd`, `options.env`, and `dependsOn`
-  (those first); `${workspaceFolder}` is the project. **Add Task…** (at the bottom of the Run list) opens
-  `.vscode/tasks.json`, made from a template (one example task) when the project has none; a file there is never
-  written over. A debug configuration's `preLaunchTask` runs one of them (topic debug).
+- (0.18.1) The project's own tasks, first in the list under "PROJECT": **Add Task…** (at the bottom of the list) asks for a
+  "Name" and a "Command" (Tab goes to the other box, Enter saves); the pencil on a task's row edits it, with "Delete" and
+  "Open file". They are kept with the project in `.tern/tasks.json`, so they can be shared in git; on a remote project
+  they are kept there. The file can be edited by hand too (comments are allowed; an edit in the form leaves them):
+  `{ "tasks": [ { "name": "serve", "command": "npm start", "folder": "web", "env": { "MODE": "dev" }, "first": ["build"], "keepsRunning": true } ] }`.
+  Only `name` and `command` are needed. `folder` is inside the project; `first` are tasks to run before it, by name (its
+  own or any other in the list; a package script also as "npm: <script>"); `keepsRunning` is a server or a watcher that
+  does not end; `${projectFolder}` is the project's folder. A file that does not read as JSON is said in red at the bottom
+  of the list (tap it to open the file).
+- (0.11.1) A project that already has a `.vscode/tasks.json`: its tasks are listed under "TASKS.JSON", each by its label,
+  and run: shell and process tasks (`command` and `args`), npm tasks (`script`), `options.cwd`, `options.env`, and
+  `dependsOn` (those first). Tern only reads that file. The pencil on such a task saves it to `.tern/tasks.json`, with
+  everything it had; the project's own comes first on the same name.
+- A debug configuration's `preLaunchTask` can name any task of the list (topic debug).
 
 ## The tasks (titles and ids)
 
@@ -36,7 +45,7 @@ The id is what tern_run takes. Heavy tasks are marked.
 - Capacitor (`cap` run through npx / pnpm exec / yarn / bunx): "Build web (<script>) + sync Android & iOS" (or "Sync Android & iOS" without a web build script) `cap:sync-all`, "Build web + sync Android" / "Sync Android" `cap:sync-android`, "Build web + sync iOS" / "Sync iOS" `cap:sync-ios`. With both platforms also "Build Android debug APK + iOS simulator app" `both:build` (heavy; three steps: web build + sync of both, then the Gradle debug build, then the xcodebuild simulator build). This combined task is inserted as the 4th task of the whole list, which in a Java + Capacitor project puts it among the Java tasks.
 - Android (needs JDK and Android SDK; heavy): "Build debug APK (web + sync + Gradle)" `android:apk-debug` (prints ✔ android/app/build/outputs/apk/debug/app-debug.apk), "Gradle only: assemble debug (skip web build)" `android:gradle-debug`, "Build release APK" `android:apk-release`, "Build release bundle (AAB)" `android:aab-release`, "Run on device or emulator" `android:run` (`cap run android`), "Open in Android Studio (heavy)" `android:studio` (`cap open android`; not queued as heavy despite its title).
 - iOS (needs Xcode, plus CocoaPods for a workspace; heavy): "Build for simulator (web + sync + xcodebuild)" `ios:build` (Debug, iphonesimulator, derived data in `ios/build`, no code signing, `-jobs 2` in low-RAM mode; prints ✔ ios/build/Build/Products/Debug-iphonesimulator/App.app), "xcodebuild only (skip web build)" `ios:xcodebuild`, "Run on simulator or device" `ios:run` (`cap run ios`), "Open in Xcode" `ios:xcode`.
-- Scripts: every package.json script as `<pm> run <name>`, id `script:<name>`. Extra detected commands have ids `x:<command>`.
+- Scripts: every package.json script as `<pm> run <name>`, id `script:<name>`. Extra detected commands have ids `x:<command>`; the project's own tasks `task:<name>`.
 
 ## Build memory and order
 

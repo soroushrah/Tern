@@ -494,7 +494,7 @@ When a new bug is reported and fixed, add it here in the same change.
     program (Django on :8000 crashing while starting) killed only the debugger, and the program kept its port. Now the
     debugger is told `disconnect` with terminateDebuggee, then the debugger's process group and every program it
     reported launching (`process` events) are ended. Tests: `a_failed_start_ends_what_it_launched`.
-128. **Add Configuration… never rewrites launch.json** (review 0.9.1): it parsed the file and wrote it pretty-printed,
+128. **Add Configuration… never rewrites the project's file** (review 0.9.1): it parsed the file and wrote it pretty-printed,
     losing every comment. Now the configuration is inserted as text at the end of "configurations" (a comma after the
     last one, its indentation); a file whose list Tern cannot find for certain is not touched (said). Tests:
     `add_configuration_keeps_the_users_comments`.
@@ -1189,3 +1189,8 @@ When a new bug is reported and fixed, add it here in the same change.
     and a kept drawing that is not as high as its box is drawn again (`ui/parts.rs`: `part_high`, `measure`;
     `a_long_message_fits_its_box_when_the_panel_gets_narrower`). The tests' comparison from scratch measures the heights
     afresh too: it used the kept one and could never see this.
+274. **Tern writes nothing into another product's folder** (0.18.1, reported by the owner): Add Task… and Add
+    Configuration… wrote `.vscode/tasks.json` and `.vscode/launch.json`. A project's tasks, debug configurations and
+    snippets live in its `.tern/` folder now; what a project already has in the other place is only read, and still
+    listed and run. Tests: `run_and_debug_write_only_into_the_projects_tern_folder`,
+    `tasks_are_saved_to_terns_own_folder_only`, `add_configuration_keeps_the_users_comments`.

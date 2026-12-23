@@ -1,0 +1,234 @@
+//! A project's own Run tasks, kept with the project in `.tern/tasks.json` (share it in git): added and edited in Run
+//! (Add Task…, the pencil), or by hand:
+//!
+//! ```json
+//! { "tasks": [
+//!   { "name": "serve", "command": "npm start -- --port 8080",
+//!     "folder": "web", "env": { "MODE": "dev" }, "first": ["build"], "keepsRunning": true }
+//! ] }
+//! ```
+//!
+//! Only `name` and `command` are needed. `folder` is inside the project, `first` are tasks to run before it (its own,
+//! or any other in Run), `keepsRunning` says it does not end by itself (a server, a watcher). `${projectFolder}` is the
+//! project's folder. Comments are allowed, and an edit in Run leaves them.
+//!
+//! Tasks a project already has for another editor (`.vscode/tasks.json`) are listed and run too, but that file is only
+//! read: editing one of them in Run saves it to `.tern/tasks.json`, which comes first on the same name.
+use crate::core::jsonlist;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub const FILE: &str = ".tern/tasks.json";
+const OTHER: &str = ".vscode/tasks.json";
+/// The files Run's tasks are read from, and their folders (what a kept list of them is stamped with).
+pub const READ: [&str; 4] = [".tern", FILE, ".vscode", OTHER];
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Task {
+    pub name: String, pub command: String,
+    /// Inside the project ("" the project's own).
+    #[serde(default)] pub folder: String,
+    #[serde(default)] pub env: Vec<(String, String)>, #[serde(default)] pub first: Vec<String>, #[serde(default)] pub keeps_running: bool,
+    /// From `.tern/tasks.json` (else from the other editor's file).
+    #[serde(default)] pub own: bool,
+}
+
+fn text(root: &str, file: &str) -> Option<String> { std::fs::read_to_string(format!("{}/{file}", root.trim_end_matches('/'))).ok() }
+fn words(v: &Value) -> Vec<String> { match v { Value::String(s) => vec![s.clone()], Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(), _ => vec![] } }
+fn env_of(v: &Value) -> Vec<(String, String)> { v.as_object().into_iter().flatten().filter(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect() }
+/// A word for the shell, quoted when it must be.
+fn q(s: &str) -> String { if s.is_empty() || s.chars().any(|c| c.is_whitespace() || "\"'$`\\|&;<>()*?!#~".contains(c)) { format!("'{}'", s.replace('\'', "'\\''")) } else { s.to_string() } }
+
+/// The project's own tasks, and what is wrong with the file, if anything.
+fn own(root: &str) -> (Vec<Task>, Option<String>) {
+    let Some(t) = text(root, FILE) else { return (vec![], None) };
+    let v = match jsonlist::read(&t, FILE) { Ok(v) => v, Err(e) => return (vec![], Some(e)) };
+    (v["tasks"].as_array().into_iter().flatten().filter_map(|x| Some(Task {
+        name: x["name"].as_str().filter(|n| !n.trim().is_empty())?.to_string(), command: x["command"].as_str().unwrap_or("").to_string(), folder: x["folder"].as_str().unwrap_or("").to_string(),
+        env: env_of(&x["env"]), first: words(&x["first"]), keeps_running: x["keepsRunning"] == true, own: true,
+    })).collect(), None)
+}
+/// The tasks of the other editor's file: shell and process tasks (`command` and `args`), npm tasks (`script`),
+/// `options.cwd` and `options.env`, `dependsOn` and `isBackground`, as tasks of Tern's own form.
+fn others(root: &str) -> Vec<Task> {
+    let Some(v) = text(root, OTHER).and_then(|t| jsonlist::read(&t, OTHER).ok()) else { return vec![] };
+    let base = root.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+    let sub = |s: &str| s.replace("${workspaceFolder}", "${projectFolder}").replace("${workspaceRoot}", "${projectFolder}").replace("${workspaceFolderBasename}", &base);
+    v["tasks"].as_array().into_iter().flatten().filter_map(|x| {
+        let name = x["label"].as_str().map(str::to_string).or_else(|| x["script"].as_str().map(|s| format!("npm: {s}"))).filter(|n| !n.is_empty())?;
+        let command = if x["type"] == "npm" { x["script"].as_str().map(|s| format!("npm run {}", q(s))).unwrap_or_default() } else {
+            let args: Vec<String> = x["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().or_else(|| a["value"].as_str())).map(|a| q(&sub(a))).collect();
+            match x["command"].as_str() { Some(c) if args.is_empty() => sub(c), Some(c) => format!("{} {}", sub(c), args.join(" ")), None => String::new() }
+        };
+        let cwd = sub(x["options"]["cwd"].as_str().unwrap_or(""));
+        let folder = match cwd.strip_prefix("${projectFolder}") { Some(r) if r.is_empty() || r.starts_with('/') => r.trim_matches('/').to_string(), _ => cwd };
+        let env = env_of(&x["options"]["env"]).into_iter().map(|(k, v)| (k, sub(&v))).collect();
+        Some(Task { name, command, folder, env, first: words(&x["dependsOn"]), keeps_running: x["isBackground"] == true, own: false })
+    }).collect()
+}
+/// The tasks of the project: its own, then the other editor's that have another name.
+pub fn list(root: &str) -> Vec<Task> {
+    let mut v = own(root).0;
+    for t in others(root) { if !v.iter().any(|x| x.name == t.name) { v.push(t); } }
+    v
+}
+/// What is wrong with `.tern/tasks.json`, if anything.
+pub fn trouble(root: &str) -> Option<String> { own(root).1 }
+
+/// A task as one command line, for the project's folder: the tasks it wants first, then its folder, environment and
+/// command. `found`: any other task of Run by its name. A task that waits for itself is left out where it comes round.
+fn line(root: &str, t: &Task, all: &[Task], found: &dyn Fn(&str) -> Option<String>, on: &mut Vec<String>) -> Option<String> {
+    let root = root.trim_end_matches('/');
+    if on.contains(&t.name) || on.len() > 8 { return None }
+    on.push(t.name.clone());
+    let mut parts: Vec<String> = t.first.iter().filter_map(|n| match all.iter().find(|x| x.name == *n) {
+        // (one that goes to a folder of its own does so in a shell of its own: the next starts where it should)
+        Some(x) => line(root, x, all, found, on).map(|l| if l.contains("cd ") { format!("({l})") } else { l }),
+        None => found(n),
+    }).collect();
+    on.pop();
+    let sub = |s: &str| s.replace("${projectFolder}", root);
+    if !t.command.trim().is_empty() {
+        let env: String = t.env.iter().map(|(k, v)| format!("{k}={} ", q(&sub(v)))).collect();
+        let folder = sub(&t.folder);
+        let cd = if folder.is_empty() || folder == "." { String::new() } else { format!("cd {} && ", q(&if folder.starts_with('/') { folder } else { format!("{root}/{folder}") })) };
+        parts.push(format!("{cd}{env}{}", sub(&t.command)));
+    }
+    (!parts.is_empty()).then(|| parts.join(" && "))
+}
+/// The tasks as Run lists them: (the task, its command line).
+pub fn lines(root: &str, found: &dyn Fn(&str) -> Option<String>) -> Vec<(Task, String)> {
+    let all = list(root);
+    all.iter().filter_map(|t| line(root, t, &all, found, &mut vec![]).map(|l| (t.clone(), l))).collect()
+}
+/// Whether a task is one that keeps running (a server, a watcher).
+pub fn keeps_running(root: &str, name: &str) -> bool { list(root).iter().any(|t| t.name == name && t.keeps_running) }
+
+/// Add Task… and the pencil: a task saved to `.tern/tasks.json`. `was`: the name of the task edited (None: a new one).
+/// One of the other editor's file becomes the project's own, with everything it had; that file stays as it is.
+pub fn save(root: &str, was: Option<&str>, name: &str, command: &str) -> Result<(), String> {
+    let (name, command) = (name.trim(), command.trim());
+    if name.is_empty() { return Err("A task needs a name".into()) }
+    let path = format!("{}/{FILE}", root.trim_end_matches('/'));
+    let old = match std::fs::read_to_string(&path) { Ok(t) => Some(t), Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, Err(e) => return Err(format!("{FILE}: {e}")) };
+    if let Some(e) = trouble(root) { return Err(e) }
+    let own = own(root).0; let mine = was.and_then(|w| own.iter().find(|t| t.name == w));
+    if own.iter().any(|t| t.name == name) && mine.is_none_or(|t| t.name != name) { return Err(format!("There is already a task called \"{name}\"")) }
+    let from = mine.cloned().or_else(|| was.and_then(|w| others(root).into_iter().find(|t| t.name == w)));
+    if was.is_some() && from.is_none() { return Err(format!("There is no task called \"{}\" any more", was.unwrap_or(""))) }
+    if command.is_empty() && from.as_ref().is_none_or(|t| t.first.is_empty()) { return Err("A task needs a command".into()) }
+    let new = match (mine, &old) {
+        (Some(t), Some(text)) => {
+            let mut f = vec![("name", json!(name))]; if t.command != command { f.push(("command", json!(command))); }
+            jsonlist::set(text, FILE, "tasks", &t.name, &f)?
+        }
+        _ => {
+            let mut item = json!({"name": name, "command": command});
+            if let Some(t) = from {
+                if !t.folder.is_empty() { item["folder"] = json!(t.folder); }
+                if !t.env.is_empty() { item["env"] = Value::Object(t.env.into_iter().map(|(k, v)| (k, json!(v))).collect()); }
+                if !t.first.is_empty() { item["first"] = json!(t.first); }
+                if t.keeps_running { item["keepsRunning"] = json!(true); }
+            }
+            jsonlist::add(old.as_deref(), FILE, "tasks", &item)?
+        }
+    };
+    crate::core::fsx::write_file(&path, &new)
+}
+/// A task of the project's own taken out of `.tern/tasks.json`.
+pub fn remove(root: &str, name: &str) -> Result<(), String> {
+    let path = format!("{}/{FILE}", root.trim_end_matches('/'));
+    let old = std::fs::read_to_string(&path).map_err(|e| format!("{FILE}: {e}"))?;
+    let new = jsonlist::take(&old, FILE, "tasks", name)?;
+    if new == old { return Ok(()) }
+    crate::core::fsx::write_file(&path, &new)
+}
+
+pub const HOST_CALLS: &[&str] = &["project_tasks"];
+/// One action on a project's tasks, on the machine that has the project.
+pub fn host_call(a: &Value) -> Result<Value, String> {
+    let s = |k: &str| a[k].as_str().unwrap_or(""); let root = s("root");
+    match s("op") {
+        "get" => list(root).into_iter().find(|t| t.name == s("name")).map(|t| json!(t)).ok_or_else(|| trouble(root).unwrap_or_else(|| format!("There is no task called \"{}\" any more", s("name")))),
+        "save" => save(root, a["was"].as_str(), s("name"), s("command")).map(|_| Value::Null),
+        "remove" => remove(root, s("name")).map(|_| Value::Null),
+        "trouble" => Ok(json!(trouble(root))),
+        o => Err(format!("Tern on the other machine does not know \"project_tasks {o}\" (update both to the same version)")),
+    }
+}
+/// The same where the project is (waits: not on the window's thread).
+pub fn call(root: &str, op: &str, mut args: Value) -> Result<Value, String> {
+    args["op"] = json!(op); args["root"] = json!(root);
+    if crate::core::remote::is_remote(root) { return crate::core::remote::call(root, "project_tasks", args) }
+    host_call(&args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const THEIRS: &str = r#"{
+  // ours
+  "version": "2.0.0",
+  "tasks": [
+    { "label": "build", "type": "shell", "command": "cargo", "args": ["build", "--release"], },
+    { "label": "serve", "type": "process", "command": "${workspaceFolder}/bin/serve", "args": ["--port", "8080", "two words"], "options": { "cwd": "${workspaceFolder}/web", "env": { "MODE": "dev" } }, "dependsOn": "build", "isBackground": true },
+    { "type": "npm", "script": "lint" },
+  ]
+}"#;
+    fn project(name: &str) -> String { let d = std::env::temp_dir().join(format!("tern-projtasks-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join(".vscode")).unwrap(); std::fs::write(d.join(OTHER), THEIRS).unwrap(); d.to_string_lossy().to_string() }
+    fn cmd(root: &str, name: &str) -> String { lines(root, &|_| None).into_iter().find(|(t, _)| t.name == name).map(|x| x.1).unwrap_or_default() }
+
+    /// Tasks a project already has for another editor are listed and run: comments, shell and process tasks with args
+    /// (quoted), npm tasks, folder and environment, the ones wanted first.
+    #[test]
+    fn another_editors_tasks_are_listed_and_run() {
+        let r = project("theirs"); let v = lines(&r, &|_| None);
+        assert_eq!(v.iter().map(|(t, c)| (t.name.as_str(), t.own, c.clone())).collect::<Vec<_>>(), vec![
+            ("build", false, "cargo build --release".to_string()),
+            ("serve", false, format!("cargo build --release && cd {r}/web && MODE=dev {r}/bin/serve --port 8080 'two words'")),
+            ("npm: lint", false, "npm run lint".to_string())]);
+        assert!(keeps_running(&r, "serve") && !keeps_running(&r, "build"));
+        let _ = std::fs::remove_dir_all(&r);
+    }
+    /// A project's own tasks: the documented form, `first` with any task of Run, a folder of one task not carried into
+    /// the next, and two that wait for each other.
+    #[test]
+    fn a_projects_own_tasks_are_read() {
+        let r = project("own"); std::fs::create_dir_all(format!("{r}/.tern")).unwrap();
+        std::fs::write(format!("{r}/{FILE}"), r#"{ "tasks": [ // ours
+            {"name": "gen", "command": "make gen", "folder": "api"},
+            {"name": "serve", "command": "./serve ${projectFolder}/data", "env": {"A": "x y"}, "first": ["gen", "lint", "nothing"], "keepsRunning": true},
+            {"name": "all", "first": ["gen", "build"]},
+            {"name": "a", "command": "one", "first": "b"}, {"name": "b", "command": "two", "first": ["a"]},
+            {"name": "", "command": "no name"}, {"name": "empty"},
+        ] }"#).unwrap();
+        let v = lines(&r, &|n| (n == "lint").then(|| "npm run lint".into())); let c = |n: &str| v.iter().find(|x| x.0.name == n).map(|x| x.1.clone());
+        assert_eq!(c("serve").unwrap(), format!("(cd {r}/api && make gen) && npm run lint && A='x y' ./serve {r}/data"), "its own serve, not the other file's");
+        assert_eq!(c("all").unwrap(), format!("(cd {r}/api && make gen) && cargo build --release"));
+        assert_eq!((c("a").unwrap().as_str(), c("b").unwrap().as_str()), ("two && one", "one && two"));
+        assert!(c("empty").is_none() && keeps_running(&r, "serve") && v.iter().filter(|x| x.0.name == "serve").count() == 1);
+        std::fs::write(format!("{r}/{FILE}"), "{ \"tasks\": [").unwrap();
+        assert!(trouble(&r).unwrap().contains(FILE) && save(&r, None, "x", "y").is_err(), "a file that does not read is said and never written");
+        assert_eq!(std::fs::read_to_string(format!("{r}/{FILE}")).unwrap(), "{ \"tasks\": [");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+    /// Add, edit and delete write `.tern/tasks.json` and nothing else; one edited from the other file keeps all it had.
+    #[test]
+    fn tasks_are_saved_to_terns_own_folder_only() {
+        let r = project("save");
+        save(&r, None, " hello ", "echo hi").unwrap();
+        save(&r, Some("serve"), "serve", "./serve --port 9000").unwrap();
+        assert_eq!(cmd(&r, "hello"), "echo hi");
+        assert_eq!(cmd(&r, "serve"), format!("cargo build --release && cd {r}/web && MODE=dev ./serve --port 9000"));
+        assert!(keeps_running(&r, "serve"));
+        assert_eq!(save(&r, None, "hello", "x").unwrap_err(), "There is already a task called \"hello\"");
+        assert!(save(&r, Some("serve"), "hello", "x").is_err() && save(&r, None, "", "x").is_err() && save(&r, None, "x", " ").is_err() && save(&r, Some("gone"), "x", "y").is_err());
+        save(&r, Some("hello"), "bye", "echo bye").unwrap();
+        assert_eq!((cmd(&r, "hello").as_str(), cmd(&r, "bye").as_str()), ("", "echo bye"));
+        remove(&r, "serve").unwrap();
+        assert!(cmd(&r, "serve").contains("--port 8080"), "the other file's one is listed again");
+        assert_eq!(std::fs::read_to_string(format!("{r}/{OTHER}")).unwrap(), THEIRS, "the other editor's file is never changed");
+        assert_eq!(std::fs::read_dir(format!("{r}/.vscode")).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+}

@@ -81,6 +81,7 @@ impl Workspace {
         match key {
             "up" => { if let Some(o) = self.overlay.as_mut() { o.sel = o.sel.saturating_sub(1); } self.search_moved(); }
             "down" => { if let Some(o) = self.overlay.as_mut() { o.sel = (o.sel + 1).min(n.saturating_sub(1)); } self.search_moved(); }
+            "tab" | "shifttab" if kind == "runtask" => self.task_form_tab(window, cx),
             "tab" | "shifttab" if kind == "search" => self.search_tab(key == "tab", window, cx),
             "enter" => match kind.as_str() {
                 "search" => self.search_enter(window, cx),
@@ -93,6 +94,7 @@ impl Workspace {
                     if line > 0 { self.nav_record(cx); if let Some(p) = self.project().and_then(|p| p.active.clone()) { if let Some(d) = self.editors.docs.get(&p) { let st = d.state.clone(); st.update(cx, |s, cx| s.set_cursor_position(gpui_component::input::Position { line: (line - 1) as u32, character: (col.max(1) - 1) as u32 }, window, cx)); } } } }
                 "structure" | "problems" | "callhier" => self.lang_overlay_enter(&kind, window, cx),
                 "pkgadd" | "pkgremove" => self.pkg_dialog_enter(window, cx),
+                "runtask" => self.task_form_save(window, cx),
                 "rename" => { let v = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default(); self.overlay = None; if !v.is_empty() { self.do_rename(v, window, cx); } }
                 "run" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); if let Some(t) = self.run_tasks_shown(cx).get(sel).cloned() { self.pick_run(t, cx); } }
                 _ => {}
@@ -212,6 +214,7 @@ impl Workspace {
                     .into_any_element()
             }
             "run" => self.run_picker_view(t, cx),
+            "runtask" => self.task_form_view(t, cx),
             "pkgadd" | "pkgremove" => self.pkg_dialog_view(t, cx),
             "settings" => self.settings_view(t, window, cx),
             "remote" => self.remote_view(t, cx),
@@ -393,6 +396,13 @@ impl Workspace {
         let Some(p) = self.project().cloned() else { return };
         let jh = p.java_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.java_home.clone()); let ah = p.android_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.android_home.clone());
         let root = p.root.clone();
+        // (0.18.1) the project's own tasks file, when it does not read: said in the list, never left out silently
+        self.task_trouble = None;
+        cx.spawn({ let root = root.clone(); async move |w, cx| {
+            let r = root.clone();
+            let bad = cx.background_executor().spawn(async move { crate::core::projtasks::call(&r, "trouble", serde_json::json!({})).ok().and_then(|v| v.as_str().map(str::to_string)) }).await;
+            if let Some(e) = bad { let _ = w.update(cx, |w, cx| { w.task_trouble = Some((root, e)); cx.notify(); }); }
+        } }).detach();
         // a project on another Mac: its tasks and tools are looked at there
         if crate::core::remote::is_remote(&root) { crate::core::remote::run_info_async(&root, p.java_home.as_deref().unwrap_or(""), p.android_home.as_deref().unwrap_or("")); return }
         cx.spawn(async move |w, cx| {
@@ -421,23 +431,6 @@ impl Workspace {
         if !m.is_empty() { self.flash(&format!("Needs {} — see the hint below", m.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join(", ")), cx); return }
         self.overlay = None; self.run_task(t, None, cx);
     }
-    /// (0.11.1) Add Task…: the project's .vscode/tasks.json, made from a template when there is none (a file there is
-    /// never written over), opened in the editor.
-    pub fn run_add_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let path = format!("{}/.vscode/tasks.json", root.trim_end_matches('/'));
-        self.overlay = None;
-        if crate::core::remote::is_remote(&root) {
-            let (r2, p2) = (root.clone(), path.clone());
-            let host = crate::core::remote::split(&path).map(|x| x.1.to_string()).unwrap_or_default();
-            let missing = crate::core::remote::call(&r2, "text_get", serde_json::json!({ "path": host })).map(|v| v.is_null()).unwrap_or(false);
-            if missing { let _ = crate::core::fsx::write_file(&p2, crate::core::tasks::TASKS_TEMPLATE); }
-        } else if !std::path::Path::new(&path).exists() {
-            if let Err(e) = crate::core::fsx::write_file(&path, crate::core::tasks::TASKS_TEMPLATE) { self.flash(&e, cx); return }
-        }
-        self.open_file(&path, window, cx);
-        cx.notify();
-    }
     fn run_picker_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(p) = self.project_frame_copy() else { return div().into_any_element() };
         let o = self.overlay.as_ref().unwrap(); let (sel, inp) = (o.sel, o.input.clone().unwrap());
@@ -456,6 +449,10 @@ impl Workspace {
                 .child(div().size(px(32.)).rounded(px(10.)).flex().items_center().justify_center().bg(t.clay.opacity(0.15)).child(icon(match task.group { "Capacitor" => "branch", "Scripts" => "term", _ => "play" }, 13., t.clay)))
                 .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).overflow_hidden().whitespace_nowrap().text_ellipsis().child(task.title.clone())).child(div().font_family(MONO).text_size(px(12.5)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(meta)))
                 .child(if !m.is_empty() { div().text_size(px(13.)).text_color(t.amber).child(format!("needs {}", m[0].0)).into_any_element() } else if task.heavy { div().text_size(px(13.)).text_color(t.fa).child("heavy").into_any_element() } else { div().into_any_element() })
+                // (0.18.1) the project's own tasks are edited here
+                .when(matches!(task.group, "Project" | "tasks.json"), |d| { let n = task.title.clone(); let pid = format!("run-edit-{i}");
+                    d.child(div().id(SharedString::from(pid.clone())).relative().child(probe(pid)).cursor_pointer().flex_none().size(px(28.)).rounded(px(7.)).flex().items_center().justify_center().hover(|s| s.bg(t.hover)).child(icon("pencil", 13., t.mu))
+                        .on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.task_form_open(Some(n.clone()), window, cx); }))) })
                 .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; w.redraw(OVER, cx); } } }))
                 .on_click(cx.listener(move |w, _, _, cx| w.pick_run(t2.clone(), cx))).into_any_element());
         }
@@ -472,11 +469,12 @@ impl Workspace {
                 .when(data.is_none(), |d| d.child(div().p(px(14.)).text_color(t.mu).child("Looking at the project…")))
                 .when(data.is_some() && shown.is_empty(), |d| d.child(div().p(px(14.)).text_color(t.mu).child(if all_n > 0 { "No matching tasks" } else { "No run tasks found here (package.json scripts, Capacitor, Go, Cargo, Python, Make…)" })))
                 .child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows)))
+            .when_some(self.task_trouble.clone().filter(|x| x.0 == p.root), |d, (_, e)| d.child(div().id("run-trouble").relative().child(probe("run-trouble")).cursor_pointer().px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(13.)).text_color(t.red).child(e).on_click(cx.listener(|w, _, window, cx| w.task_file_open(window, cx)))))
             .when(!miss.is_empty(), |d| d.child(div().px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(13.)).text_color(t.amber).children(miss.iter().map(|(n, f)| div().child(format!("{n} not found. {f}"))))))
             .child(div().flex().items_center().gap(px(16.)).px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
                 .child(div().flex().gap(px(4.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(4.)).child(kbd(t, "⏎")).child("run"))
-                // (0.11.1) the project's own tasks: .vscode/tasks.json (made from a template when there is none), opened
-                .child(div().id("run-add-task").relative().child(probe("run-add-task")).cursor_pointer().text_color(t.blue).child("Add Task…").on_click(cx.listener(|w, _, window, cx| w.run_add_task(window, cx))))
+                // the project's own tasks: .tern/tasks.json, through a small form
+                .child(div().id("run-add-task").relative().child(probe("run-add-task")).cursor_pointer().text_color(t.blue).child("Add Task…").on_click(cx.listener(|w, _, window, cx| w.task_form_open(None, window, cx))))
                 .child(div().flex_1())
                 .when(data.as_ref().is_some_and(|d| d.0.capacitor.is_some()) && !scripts.is_empty(), |d| d.child("Web build script").children(scripts.iter().map(|sname| { let on = web.as_deref() == Some(sname.as_str()); let n2 = sname.clone();
                     div().id(SharedString::from(format!("wb-{sname}"))).px(px(8.)).h(px(22.)).flex().items_center().rounded(px(6.)).when(on, |d| d.bg(t.chip).text_color(t.tx)).child(sname.clone()).on_click(cx.listener(move |w, _, _, cx| { if let Some(p) = w.project_mut() { p.web_build = Some(n2.clone()); } w.persist(); cx.notify(); })) }))))
