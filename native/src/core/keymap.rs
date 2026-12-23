@@ -30,6 +30,8 @@ pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     ("Tern.ReviewChanges", "Review Changes", &["meta+alt+d"]), ("Tern.OpenFolder", "Open Folder…", &[]), ("ShowSettings", "Settings", &["meta+,"]), ("Tern.Keymap", "Keyboard Shortcuts", &[]), ("Tern.ToggleTheme", "Toggle Light/Dark Theme", &[]),
     // the Edit menu's commands, also in Find Action (a tap: no menu bar or keys needed); their keys are the menu's
     ("CloseAllEditorsButActive", "Close Other Tabs", &[]),
+    // (0.18.1) the project's terminals (a terminal tab's menu has the same)
+    ("Tern.CloseAllTerminals", "Close All Terminals", &[]), ("Tern.CloseOtherTerminals", "Close Other Terminals", &[]),
     // (0.8.4) languages: the file's structure, quick fixes, the type's declaration, the project's problems
     ("FileStructurePopup", "File Structure", &["meta+f12", "ctrl+alt+f"]), ("ShowIntentionActions", "Show Context Actions (Quick Fix)", &["alt+enter"]),
     ("GotoTypeDeclaration", "Go to Type Declaration", &["ctrl+shift+b"]), ("ActivateProblemsViewToolWindow", "Problems", &["meta+6"]),

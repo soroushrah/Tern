@@ -3480,6 +3480,7 @@ dependencies = [
  "gpui-pre-shared-string",
  "gpui-pre-sum-tree",
  "gpui-pre-util",
+ "hdrhistogram",
  "heapless",
  "icu_segmenter",
  "image",
@@ -3841,6 +3842,7 @@ dependencies = [
  "async-task",
  "backtrace",
  "bitflags 2.13.2",
+ "criterion",
  "derive_more",
  "embed-resource",
  "etagere",
@@ -3855,6 +3857,7 @@ dependencies = [
  "gpui-pre-shared-string",
  "gpui-pre-sum-tree",
  "gpui-pre-util",
+ "hdrhistogram",
  "heapless",
  "icu_segmenter",
  "image",
@@ -4527,6 +4530,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
 dependencies = [
  "hashbrown 0.17.2",
+]
+
+[[package]]
+name = "hdrhistogram"
+version = "7.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f49d1053f4708f0af3cf9fc5bffc7e68a914a3c45becb231c80068c9c3f78bea"
+dependencies = [
+ "byteorder",
+ "num-traits",
 ]
 
 [[package]]
@@ -10779,7 +10792,7 @@ dependencies = [
 
 [[package]]
 name = "tern-native"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -10791,6 +10804,7 @@ dependencies = [
  "gpui-base",
  "gpui-component",
  "gpui-kit",
+ "gpui-pre",
  "gpui-pre-refineable",
  "gpui-pre-sum-tree",
  "grep-matcher",

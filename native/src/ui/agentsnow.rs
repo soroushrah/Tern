@@ -4,7 +4,8 @@
 //! Nothing needs a button press to get out of the way: a subagent goes when it finishes (a failed one after 30 s), a
 //! worker 30 s after its last task, a finished session or run goes to its project's Completed until Clear. The items
 //! and runs live where the work runs; this only draws them.
-use crate::core::claude::{AgentStatus, Msg, Tool, ToolState};
+#[allow(unused_imports)] use crate::ui::parts::{CLAUDE, VIEW};
+use crate::core::claude::{AgentStatus, Msg, Msgs, Tool, ToolState};
 use crate::core::remote::{self, serverruns::RunRec};
 use crate::core::session::Status;
 use crate::core::store::{Project, Session};
@@ -46,16 +47,16 @@ const BARS_W: f32 = 190.;
 /// The background of what needs the person: a tint over the card colour, so it stays clean on a light page too.
 pub fn need_bg(t: &Theme) -> gpui_kit::Hsla { t.island.blend(t.amber.opacity(0.12)) }
 /// The last steps of a turn as small bars: as wide as they took, the one going on lit.
-fn bars(msgs: &[Msg]) -> Vec<(f32, bool)> {
+fn bars(msgs: &Msgs) -> Vec<(f32, bool)> {
     let start = msgs.iter().rposition(|m| matches!(m, Msg::User { .. })).unwrap_or(0);
-    let mut v: Vec<(f32, bool)> = msgs[start..].iter().rev().filter_map(|m| if let Msg::Tool(t) = m { Some((8. + ((t.ms.unwrap_or(0) as f32 / 1000.).sqrt() * 7.).min(40.), t.state == ToolState::Run)) } else { None }).take(6).collect();
+    let mut v: Vec<(f32, bool)> = msgs.iter().skip(start).rev().filter_map(|m| if let Msg::Tool(t) = m { Some((8. + ((t.ms.unwrap_or(0) as f32 / 1000.).sqrt() * 7.).min(40.), t.state == ToolState::Run)) } else { None }).take(6).collect();
     for b in v.iter_mut().filter(|b| b.1) { b.0 = 40.; }
     // the newest that fit the column whole (a cut bar looks broken)
     let mut w = 0.; v.retain(|b| { w += b.0 + 3.; w <= BARS_W + 3. });
     v.reverse(); v
 }
 /// The subagents of a conversation still worth a row: running, or failed less than 30 s ago.
-fn agents_now<'a>(l: &'a [Msg], depth: usize, now: u64, out: &mut Vec<(usize, &'a Tool)>) {
+fn agents_now<'a>(l: &'a Msgs, depth: usize, now: u64, out: &mut Vec<(usize, &'a Tool)>) {
     for m in l { if let Msg::Tool(t) = m {
         let show = t.is_agent() && t.agent.as_ref().is_some_and(|a| a.status == AgentStatus::Running || (a.status == AgentStatus::Failed && a.ended.is_some_and(|e| now.saturating_sub(e) < LINGER_MS)));
         if show { out.push((depth, t)); }
@@ -206,7 +207,7 @@ impl Workspace {
             Go::Agent(s, id) => { self.agents_pick_session(s, cx); self.open_agent(s, Some(id.clone()), cx); }
             Go::Run(m, root, sid) => self.agents2_open_run(m, root, sid, window, cx),
             // its chat is closed: the report, right under its row
-            Go::Report(i) => { self.agents.page = if self.agents.page == Page::Inbox(Some(i.clone())) { Page::Overview } else { Page::Inbox(Some(i.clone())) }; cx.notify(); }
+            Go::Report(i) => { self.agents.page = if self.agents.page == Page::Inbox(Some(i.clone())) { Page::Overview } else { Page::Inbox(Some(i.clone())) }; self.redraw(VIEW, cx); }
         }
     }
     fn now_stop(&mut self, h: &Halt, cx: &mut Context<Self>) {
@@ -216,7 +217,7 @@ impl Workspace {
             Halt::Run(m, id) => self.agents2_call(m, "agents_act", serde_json::json!({ "id": id, "op": "stop" }), "Stopped", cx),
             Halt::Checks(i) => crate::ui::team::stop_checks(i),
         }
-        cx.notify();
+        self.redraw(VIEW.and(CLAUDE), cx);
     }
     /// A failed one was looked at (opened, or put away): it goes to its project's Completed.
     fn now_seen(&mut self, d_item: Option<&str>, run: Option<&(String, String)>, cx: &mut Context<Self>) {
@@ -241,7 +242,7 @@ impl Workspace {
         for d in &go { self.agents.cleared.insert(d.key.clone()); }
         let there = self.saved.projects.iter().find(|p| p.id == card).map(|p| p.id.clone()).and_then(|p| self.server_team(&p));
         for p in self.saved.projects.iter_mut().filter(|p| p.id == card) { for i in p.inbox.iter_mut().filter(|i| items.contains(&i.id)) { i.state = "dismissed".into(); } }
-        self.persist(); cx.notify();
+        self.persist(); self.redraw(VIEW, cx);
         // where the work ran
         let mut calls: Vec<(String, Vec<String>, Vec<String>)> = vec![];
         if let Some(r) = there { let runs = remote::split(&r).and_then(|(m, _)| by_machine.remove(m)).unwrap_or_default(); if !items.is_empty() || !runs.is_empty() { calls.push((r, items, runs)); } }
@@ -261,7 +262,7 @@ impl Workspace {
     /// ⋯ of a completed row whose work is not merged.
     fn now_more(&mut self, d: &Done, what: &str, cx: &mut Context<Self>) {
         let here = d.sid.clone().filter(|s| self.sess(s).is_some());
-        if what == "discard" { self.agents.confirm_delete = Some(format!("wt:{}", d.key)); cx.notify(); return }
+        if what == "discard" { self.agents.confirm_delete = Some(format!("wt:{}", d.key)); self.redraw(VIEW, cx); return }
         let Some(sid) = here else { return };
         if self.sess(&sid).is_some_and(crate::ui::chat::logic::is_busy) { self.flash("It is working: wait until it finishes", cx); return }
         if let Some(pid) = self.proj_of(&sid).map(|p| p.id.clone()) { self.switch_project(&pid); }
@@ -309,7 +310,7 @@ impl Workspace {
                 .when(sel, |d| d.bg(t.sel_soft).font_weight(FontWeight::SEMIBOLD)).when(!sel, |d| d.hover(|s| s.bg(t.hover)))
                 .child(div().when(wide, |d| d.flex_1()).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
                 .when(!n.is_empty() && (wide || hot), |d| d.child(div().flex_none().text_size(px(12.)).text_color(if hot { t.amber } else { t.mu }).child(n)))
-                .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = to.clone(); w.agents.tried = None; w.agents.confirm_delete = None; if let Page::Vars(m) = &to { if !m.is_empty() { w.vars_refresh(m, cx); } } cx.notify(); })).into_any_element()).collect()
+                .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = to.clone(); w.agents.tried = None; w.agents.confirm_delete = None; if let Page::Vars(m) = &to { if !m.is_empty() { w.vars_refresh(m, cx); } } w.redraw(VIEW, cx); })).into_any_element()).collect()
     }
     pub fn agents_panel(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.agents_compact(window) { return div().into_any_element() }
@@ -323,8 +324,8 @@ impl Workspace {
     // ---------------------------------------------------------------- the page
     pub fn agents_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let places = self.agent_places();
-        let pick = |w: &Self, m: &str, to: fn(String) -> Page, cx: &mut Context<Self>| (places.len() > 1).then(|| w.dropdown(t, "ag-place", m, places.iter().map(|i| item(i.clone(), w.machine_name(&remote::join(i, "/")))).collect(), "", cx, move |w, v, cx| { if matches!(to(String::new()), Page::Vars(_)) { w.vars_refresh(&v, cx); } w.agents.page = to(v); w.agents.tried = None; cx.notify(); }));
-        let back = |cx: &mut Context<Self>| div().id("ag-back-autos").relative().child(probe("ag-back-autos")).cursor_pointer().self_start().min_h(px(28.)).flex().items_center().text_size(px(13.)).text_color(t.mu).hover(|s| s.text_color(t.tx)).child("‹ Automations").on_click(cx.listener(|w, _, _, cx| { w.agents.page = Page::Autos; cx.notify(); }));
+        let pick = |w: &Self, m: &str, to: fn(String) -> Page, cx: &mut Context<Self>| (places.len() > 1).then(|| w.dropdown(t, "ag-place", m, places.iter().map(|i| item(i.clone(), w.machine_name(&remote::join(i, "/")))).collect(), "", cx, move |w, v, cx| { if matches!(to(String::new()), Page::Vars(_)) { w.vars_refresh(&v, cx); } w.agents.page = to(v); w.agents.tried = None; w.redraw(VIEW, cx); }));
+        let back = |cx: &mut Context<Self>| div().id("ag-back-autos").relative().child(probe("ag-back-autos")).cursor_pointer().self_start().min_h(px(28.)).flex().items_center().text_size(px(13.)).text_color(t.mu).hover(|s| s.text_color(t.tx)).child("‹ Automations").on_click(cx.listener(|w, _, _, cx| { w.agents.page = Page::Autos; w.redraw(VIEW, cx); }));
         let none = || div().text_size(px(13.)).text_color(t.mu).child("No machine is connected yet").into_any_element();
         let now = matches!(self.agents.page, Page::Overview | Page::Inbox(_) | Page::Team(_));
         let body = match self.agents.page.clone() {
@@ -340,7 +341,7 @@ impl Workspace {
         let nav = self.agents_compact(window).then(|| div().flex_none().flex().flex_wrap().gap(px(4.)).p(px(8.)).children(self.agents_nav(t, false, cx)));
         // the room it has, measured while drawn (the chat beside it, a small window): rows show less when it is narrow
         let cell = self.agents.width.clone();
-        let measure = gpui_kit::canvas(move |b, window, _| { let w = b.size.width / px(1.); if (cell.replace(w) - w).abs() > 1. { window.on_next_frame(|window, _| window.refresh()); } }, |_, _, _, _| {}).absolute().inset_0();
+        let measure = gpui_kit::canvas(move |b, window, _| { let w = b.size.width / px(1.); if (cell.replace(w) - w).abs() > 1. { let v = window.current_view(); window.on_next_frame(move |_, cx| cx.notify(v)); } }, |_, _, _, _| {}).absolute().inset_0();
         let page = div().id("ag-page").flex_1().min_h_0().overflow_y_scroll().child(div().relative().child(measure).max_w(px(if now { 1100. } else { 920. })).w_full().mx_auto().p(px(if now { 6. } else { 22. })).flex().flex_col().gap(px(18.)).child(body));
         // Now is cards on the window itself; the other pages are one panel
         if now { div().flex_1().min_w_0().min_h_0().flex().flex_col().children(nav).child(page).into_any_element() } else { island(t).flex_1().min_w_0().min_h_0().children(nav).child(page).into_any_element() }
@@ -353,7 +354,7 @@ impl Workspace {
         let paused = ms.iter().any(|(_, m)| !m.member && m.paused);
         let mut col = div().flex().flex_col().gap(px(12.)).child(div().flex().flex_wrap().items_center().gap(px(8.)).child(div().flex_1().min_w(px(140.)).text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Automations"))
             .when(ms.iter().any(|(_, m)| !m.member), |d| d.child(ghost(t).id("ag-pause").relative().child(probe("ag-pause")).when(paused, |d| d.text_color(t.amber)).child(if paused { "Resume all" } else { "Pause all" }).on_click(cx.listener(move |w, _, _, cx| w.auto_pause_all(!paused, cx)))))
-            .child(primary(t).id("ag-new").relative().child(probe("ag-new")).child("New automation").on_click(cx.listener(|w, _, _, cx| { w.agents.page = Page::New; cx.notify(); }))));
+            .child(primary(t).id("ag-new").relative().child(probe("ag-new")).child("New automation").on_click(cx.listener(|w, _, _, cx| { w.agents.page = Page::New; w.redraw(VIEW, cx); }))));
         let mut n = 0;
         for (mid, m) in &ms {
             if m.automations.is_empty() { continue }
@@ -366,7 +367,7 @@ impl Workspace {
                     .child(sdot(if a.on && !m.paused { t.green } else { t.fa }))
                     .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(a.name.clone())).child(div().text_size(px(12.5)).text_color(if a.last_error.is_empty() { t.mu } else { t.red }).overflow_hidden().whitespace_nowrap().text_ellipsis().child(sub)))
                     .child(icon("chev", 12., t.fa))
-                    .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = to.clone(); w.agents.confirm_delete = None; w.agents.trail = None; cx.notify(); })));
+                    .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = to.clone(); w.agents.confirm_delete = None; w.agents.trail = None; w.redraw(VIEW, cx); })));
                 n += 1;
             }
             col = col.child(list);
@@ -440,12 +441,12 @@ impl Workspace {
         let places: Vec<crate::ui::dropdown::Item> = self.saved.projects.iter().map(|p| crate::ui::dropdown::Item { value: p.id.clone(), label: p.name.clone(), note: if remote::is_remote(&p.root) { self.machine_name(&p.root) } else { String::new() } }).collect();
         // (0.8.x) a server's run gets its own worktree unless switched off (Discard can then take its work away)
         let wt = self.task_wt_on(&pick);
-        let drop = self.dropdown(t, "ag-task-where", &pick, places, "No project", cx, |w, v, cx| { w.agents.task_project = Some(v); cx.notify(); });
+        let drop = self.dropdown(t, "ag-task-where", &pick, places, "No project", cx, |w, v, cx| { w.agents.task_project = Some(v); w.redraw(VIEW, cx); });
         col = col.child(div().flex().flex_wrap().items_center().gap(px(10.))
             .child(div().flex_1().min_w(px(220.)).on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" && !e.keystroke.modifiers.shift { w.agents_start_task(window, cx); } })).child(Input::new(&task).large()))
             .child(drop)
             .child(div().id("ag-task-wt").relative().child(probe("ag-task-wt")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(8.)).text_size(px(13.)).when(wt, |d| d.bg(t.sel_soft).text_color(t.tx).child(icon("check", 11., t.blue))).when(!wt, |d| d.bg(t.chip).text_color(t.mu)).child("Own worktree")
-                .on_click(cx.listener(|w, _, _, cx| { w.agents.task_wt = !w.agents.task_wt; cx.notify(); })))
+                .on_click(cx.listener(|w, _, _, cx| { w.agents.task_wt = !w.agents.task_wt; w.redraw(VIEW, cx); })))
             .child(primary(t).h(px(36.)).px(px(20.)).id("ag-task-go").relative().child(probe("ag-task-go")).child("Start").on_click(cx.listener(|w, _, window, cx| w.agents_start_task(window, cx)))));
         let needs = self.now_needs(t, window, cx);
         let none = needs.is_empty();
@@ -495,10 +496,10 @@ impl Workspace {
             .child(div().flex_none().child(if open { "▾" } else { "▸" }))
             .child(div().flex_1().min_w_0().flex().overflow_hidden().whitespace_nowrap().map(|d| if one { d.child(div().min_w_0().overflow_hidden().text_ellipsis().font_weight(FontWeight::BOLD).text_color(t.tx).child(c.name.clone())).child(div().flex_none().child(format!("\u{a0}· {n} completed"))) } else { d.child(format!("Completed ({n})")) }))
             .child(div().id(SharedString::from(format!("ag-clear-{}", c.key))).relative().child(probe(format!("ag-clear-{}", c.key))).cursor_pointer().flex_none().h(px(32.)).px(px(12.)).flex().items_center().rounded(px(8.)).hover(|s| s.bg(t.hover).text_color(t.tx)).child("Clear")
-                .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if open_wt > 0 { w.agents.clear_ask = Some(k1.clone()); cx.notify(); } else { w.now_clear(&k1, cx); } })))
-            .on_click(cx.listener(move |w, _, _, cx| { let was = open; if was { w.agents.done_open.remove(&k2); if matches!(w.agents.page, Page::Inbox(_)) { w.agents.page = Page::Overview; } } else { w.agents.done_open.insert(k2.clone()); } cx.notify(); })));
+                .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if open_wt > 0 { w.agents.clear_ask = Some(k1.clone()); w.redraw(VIEW, cx); } else { w.now_clear(&k1, cx); } })))
+            .on_click(cx.listener(move |w, _, _, cx| { let was = open; if was { w.agents.done_open.remove(&k2); if matches!(w.agents.page, Page::Inbox(_)) { w.agents.page = Page::Overview; } } else { w.agents.done_open.insert(k2.clone()); } w.redraw(VIEW, cx); })));
         if self.agents.clear_ask.as_deref() == Some(c.key.as_str()) {
-            el = el.child(self.now_ask(t, format!("ag-clear-ask-{}", c.key), format!("{open_wt} not merged. Clear keeps the worktree and the chat: merge there later."), "Clear", false, cx.listener(move |w, _: &gpui_kit::ClickEvent, _, cx| w.now_clear(&k3, cx)), cx.listener(move |w, _: &gpui_kit::ClickEvent, _, cx| { let _ = &k4; w.agents.clear_ask = None; cx.notify(); })));
+            el = el.child(self.now_ask(t, format!("ag-clear-ask-{}", c.key), format!("{open_wt} not merged. Clear keeps the worktree and the chat: merge there later."), "Clear", false, cx.listener(move |w, _: &gpui_kit::ClickEvent, _, cx| w.now_clear(&k3, cx)), cx.listener(move |w, _: &gpui_kit::ClickEvent, _, cx| { let _ = &k4; w.agents.clear_ask = None; w.redraw(VIEW, cx); })));
         }
         if open { for d in c.done { el = el.child(self.now_done(t, d, report.as_deref(), cx)); } }
         el.into_any_element()
@@ -547,7 +548,7 @@ impl Workspace {
                 .on_click(cx.listener(move |w, _, window, cx| w.now_open(&go, window, cx))));
         if asks {
             let d2 = d.clone();
-            el = el.child(self.now_ask(t, format!("ag-discard-{}", d.key), "Discard its worktree, branch and chat? This cannot be undone.".into(), "Discard", true, cx.listener(move |w, _: &gpui_kit::ClickEvent, _, cx| w.now_discard(&d2, cx)), cx.listener(|w, _: &gpui_kit::ClickEvent, _, cx| { w.agents.confirm_delete = None; cx.notify(); })));
+            el = el.child(self.now_ask(t, format!("ag-discard-{}", d.key), "Discard its worktree, branch and chat? This cannot be undone.".into(), "Discard", true, cx.listener(move |w, _: &gpui_kit::ClickEvent, _, cx| w.now_discard(&d2, cx)), cx.listener(|w, _: &gpui_kit::ClickEvent, _, cx| { w.agents.confirm_delete = None; w.redraw(VIEW, cx); })));
         }
         if report == Some(d.key.as_str()) { if let Some(i) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|i| i.id == d.key)).cloned() {
             el = el.child(div().relative().child(probe(format!("ag-report-{}", d.key))).px(px(16.)).pb(px(14.)).flex().flex_col().gap(px(8.))

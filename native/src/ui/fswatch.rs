@@ -2,6 +2,7 @@
 //! commands, the other Mac. A local project is watched (core/fswatch.rs: one batch a moment after the first change);
 //! a project on another Mac is asked every 2 s while Tern is in front; coming back to Tern, the toolbar's reload button
 //! and Reload All from Disk (⌥⌘Y) read every shown folder again.
+#[allow(unused_imports)] use crate::ui::parts::{BARS, CENTER, OVER, TREE};
 use crate::core::{fswatch, remote};
 use crate::theme::Theme;
 use crate::ui::kit::*;
@@ -83,18 +84,21 @@ impl Workspace {
         // folder that is already new does not), and for the project that changed, not the one shown
         let map = self.saved.projects.iter().find(|p| p.root == root).map(|p| p.git.clone()).unwrap_or_default();
         if git || paths.iter().any(|p| moves_git(root, p, &map)) { self.fs_git(root, cx); }
-        cx.notify();
+        // (0.18.1) the files' own places: the tree when a folder it shows changed, the editor when an open file did (a
+        // build writing thousands of files drew the whole window four times a second)
+        if !dirs.is_empty() { self.redraw(TREE, cx); }
+        if paths.iter().any(|p| self.editors.docs.contains_key(p) || self.editors.views.contains_key(p) || self.project().is_some_and(|x| x.active.as_ref() == Some(p))) { self.redraw(CENTER.and(TREE).and(BARS), cx); }
     }
     /// git's status of a project again, at most once a second (the last change of a burst is always read).
     fn fs_git(&mut self, root: &str, cx: &mut Context<Self>) {
         let now = crate::core::team::now();
         let read = |w: &mut Workspace, root: &str| { if remote::is_remote(root) { if w.project().is_some_and(|p| p.root == root) { w.refresh_git(); } } else { w.gx_git_changed(); w.tree.git_due.insert(root.to_string()); } };
-        if now.saturating_sub(self.tree.git_at) >= 1000 { self.tree.git_at = now; read(self, root); cx.notify(); return }
+        if now.saturating_sub(self.tree.git_at) >= 1000 { self.tree.git_at = now; read(self, root); self.redraw(OVER, cx); return }
         self.tree.git_later.insert(root.to_string());
         if self.tree.git_at > now { return } // one is already waiting
         let wait = 1000 - now.saturating_sub(self.tree.git_at);
         self.tree.git_at = now + wait;
-        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(wait)).await; let _ = w.update(cx, |w, cx| { for r in std::mem::take(&mut w.tree.git_later) { read(w, &r); } cx.notify(); }); }).detach();
+        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(wait)).await; let _ = w.update(cx, |w, cx| { for r in std::mem::take(&mut w.tree.git_later) { read(w, &r); } w.redraw(OVER, cx); }); }).detach();
     }
     /// Read every folder the tree shows again, git's status and open files (back in Tern, the reload button, ⌥⌘Y).
     pub fn fs_resync(&mut self, cx: &mut Context<Self>) {
@@ -146,20 +150,20 @@ impl Workspace {
         if self.editors.changed.contains(path) && remote::is_remote(path) {
             let (p1, p2) = (path.to_string(), path.to_string());
             return Some(bar().bg(t.amber.opacity(0.10)).child(div().flex_1().min_w(px(160.)).text_color(t.tx).font_weight(FontWeight::MEDIUM).child("This file changed on the other machine since you last saw it. Your save did not overwrite it."))
-                .child(ghost(t).id("disk-load").relative().child(probe("disk-load")).child("Load Their Version").on_click(cx.listener(move |w, _, _, cx| { w.remote.take_theirs.insert(p1.clone()); remote::read_async(&p1); cx.notify(); })))
-                .child(ghost(t).id("disk-keep").relative().child(probe("disk-keep")).child("Keep Mine").on_click(cx.listener(move |w, _, _, cx| { let text = w.editors.docs.get(&p2).map(|d| d.state.read(cx).value().to_string()); if let Some(text) = text { w.editors.sent.entry(p2.clone()).or_default().push(text.clone()); remote::write_over(&p2, &text); } w.editors.changed.remove(&p2); cx.notify(); })))
+                .child(ghost(t).id("disk-load").relative().child(probe("disk-load")).child("Load Their Version").on_click(cx.listener(move |w, _, _, cx| { w.remote.take_theirs.insert(p1.clone()); remote::read_async(&p1); w.redraw(CENTER, cx); })))
+                .child(ghost(t).id("disk-keep").relative().child(probe("disk-keep")).child("Keep Mine").on_click(cx.listener(move |w, _, _, cx| { let text = w.editors.docs.get(&p2).map(|d| d.state.read(cx).value().to_string()); if let Some(text) = text { w.editors.sent.entry(p2.clone()).or_default().push(text.clone()); remote::write_over(&p2, &text); } w.editors.changed.remove(&p2); w.redraw(CENTER, cx); })))
                 .child({ let p3 = path.to_string(); ghost(t).id("disk-discard").relative().child(probe("disk-discard")).child("Discard Mine").on_click(cx.listener(move |w, _, window, cx| {
                     // the user's edits go; the editor shows the last text it had from the other machine (the tab can close)
                     let saved = w.editors.docs.get(&p3).map(|d| d.saved.clone()).unwrap_or_default();
                     w.editors.set_text(&p3, saved, window, cx); w.editors.changed.remove(&p3); w.editors.sent.remove(&p3);
-                    w.remote.take_theirs.insert(p3.clone()); remote::read_async(&p3); cx.notify(); })) })
+                    w.remote.take_theirs.insert(p3.clone()); remote::read_async(&p3); w.redraw(CENTER, cx); })) })
                 .into_any_element())
         }
         if self.editors.changed.contains(path) {
             let (p1, p2) = (path.to_string(), path.to_string());
             return Some(bar().bg(t.amber.opacity(0.10)).child(div().flex_1().min_w(px(160.)).text_color(t.tx).font_weight(FontWeight::MEDIUM).child("This file changed on disk, and you have unsaved edits."))
-                .child(ghost(t).id("disk-load").relative().child(probe("disk-load")).child("Load Disk Version").on_click(cx.listener(move |w, _, window, cx| { w.editors.take_disk(&p1, true, window, cx); cx.notify(); })))
-                .child(ghost(t).id("disk-keep").relative().child(probe("disk-keep")).child("Keep Mine").on_click(cx.listener(move |w, _, window, cx| { w.editors.take_disk(&p2, false, window, cx); cx.notify(); }))).into_any_element())
+                .child(ghost(t).id("disk-load").relative().child(probe("disk-load")).child("Load Disk Version").on_click(cx.listener(move |w, _, window, cx| { w.editors.take_disk(&p1, true, window, cx); w.redraw(CENTER, cx); })))
+                .child(ghost(t).id("disk-keep").relative().child(probe("disk-keep")).child("Keep Mine").on_click(cx.listener(move |w, _, window, cx| { w.editors.take_disk(&p2, false, window, cx); w.redraw(CENTER, cx); }))).into_any_element())
         }
         None
     }

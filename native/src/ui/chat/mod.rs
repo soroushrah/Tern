@@ -8,7 +8,7 @@ pub mod admin;
 pub mod scroller;
 pub mod vlist;
 
-use crate::core::claude::{AgentStatus, Msg, Tool, ToolState};
+use crate::core::claude::{AgentStatus, Msg, Msgs, Tool, ToolState};
 use crate::core::session::Status;
 use crate::core::store::Session;
 use crate::theme::{Theme, MONO};
@@ -116,24 +116,28 @@ pub enum Fit { Full, Compact, Narrow, Tiny }
 /// (0.10.0) Thinking at `k` that holds the only answer to the message right before it: your message, then thinking,
 /// and no reply text until your next message (the model wrote its answer in its thinking; seen after messages sent
 /// while it worked).
-pub fn answer_in_thinking(l: &[Msg], k: usize) -> bool {
+pub fn answer_in_thinking(l: &Msgs, k: usize) -> bool {
     if !matches!(l.get(k), Some(Msg::Thinking { text, .. }) if !text.trim().is_empty()) { return false }
     let mut i = k; while i > 0 && matches!(l.get(i - 1), Some(Msg::Thinking { .. })) { i -= 1; }
     if !(i > 0 && matches!(l.get(i - 1), Some(Msg::User { .. }))) { return false }
-    !l[k + 1..].iter().take_while(|m| !matches!(m, Msg::User { .. })).any(|m| matches!(m, Msg::Text { text, .. } if !text.trim().is_empty()))
+    !l.iter().skip(k + 1).take_while(|m| !matches!(m, Msg::User { .. })).any(|m| matches!(m, Msg::Text { text, .. } if !text.trim().is_empty()))
 }
 pub fn toolbar_fit(width: f32) -> Fit { if width >= 1000. || width <= 0. { Fit::Full } else if width >= 600. { Fit::Compact } else if width >= 470. { Fit::Narrow } else { Fit::Tiny } }
 
-pub fn find_tool<'a>(l: &'a [Msg], id: &str) -> Option<&'a Tool> { for m in l { if let Msg::Tool(t) = m { if t.id == id { return Some(t) } if let Some(x) = find_tool(&t.kids, id) { return Some(x) } } } None }
-pub fn collect_agents(l: &[Msg]) -> Vec<Tool> { let mut out = vec![]; for m in l { if let Msg::Tool(t) = m { if t.is_agent() { out.push((**t).clone()); } out.extend(collect_agents(&t.kids)); } } out }
-fn running_tool(l: &[Msg], only_bash: bool) -> Option<&Tool> { for m in l.iter().rev() { if let Msg::Tool(t) = m { if let Some(k) = running_tool(&t.kids, only_bash) { return Some(k) } if t.state == ToolState::Run && !t.is_agent() && (!only_bash || t.name == "Bash") { return Some(t) } } } None }
+pub fn find_tool<'a>(l: &'a Msgs, id: &str) -> Option<&'a Tool> { for m in l { if let Msg::Tool(t) = m { if t.id == id { return Some(t) } if let Some(x) = find_tool(&t.kids, id) { return Some(x) } } } None }
+/// Every sub-agent of a conversation, those of its agents included (pointed at, never copied: this runs at each drawing).
+pub fn collect_agents(l: &Msgs) -> Vec<&Tool> {
+    fn walk<'a>(l: &'a Msgs, out: &mut Vec<&'a Tool>) { for m in l { if let Msg::Tool(t) = m { if t.is_agent() { out.push(t); } walk(&t.kids, out); } } }
+    let mut out = vec![]; walk(l, &mut out); out
+}
+fn running_tool(l: &Msgs, only_bash: bool) -> Option<&Tool> { for m in l.iter().rev() { if let Msg::Tool(t) = m { if let Some(k) = running_tool(&t.kids, only_bash) { return Some(k) } if t.state == ToolState::Run && !t.is_agent() && (!only_bash || t.name == "Bash") { return Some(t) } } } None }
 
 /// A finished thinking block with no text that is followed by another thinking block: shown as part of that one.
-fn merges_into_next(l: &[Msg], i: usize) -> bool {
+fn merges_into_next(l: &Msgs, i: usize) -> bool {
     matches!(l.get(i), Some(Msg::Thinking { text, streaming: false, .. }) if text.trim().is_empty()) && matches!(l.get(i + 1), Some(Msg::Thinking { .. }))
 }
 /// The time of the thinking blocks merged into block `k` (those right before it).
-fn merged_think_ms(l: &[Msg], k: usize) -> u64 {
+fn merged_think_ms(l: &Msgs, k: usize) -> u64 {
     let mut ms = 0; let mut i = k;
     while i > 0 && merges_into_next(l, i - 1) { if let Some(Msg::Thinking { ms: Some(m), .. }) = l.get(i - 1) { ms += m; } i -= 1; }
     ms
@@ -210,38 +214,32 @@ impl Workspace {
             InputEvent::Change => {
                 let v = st.read(cx).value().to_string();
                 w.chat.drafts.insert(s1.clone(), v.clone());
-                if let Some(s) = w.sess_mut(&s1) { if s.convo.suggestion.is_some() && !v.is_empty() { s.convo.suggestion = None; } }
+                // (0.18.1) the session is changed only when it changes: each letter copied it, wrote the state file and drew the
+                // conversation again
+                if !v.is_empty() && w.sess(&s1).is_some_and(|s| s.convo.suggestion.is_some()) { if let Some(s) = w.sess_mut(&s1) { s.convo.suggestion = None; } }
                 if let Some(ui) = w.panes_ui.get_mut(&s1) { let key = menu_key(&v); if key != ui.menu_key { ui.menu_key = key; ui.sel = 0; ui.dismissed = false; } }
-                cx.notify();
+                w.redraw(w.chat_parts(), cx);
             }
             InputEvent::Focus => { if w.sess(&s2).is_some_and(|s| !is_busy(s)) { w.warm(&s2); } }
             _ => {}
         });
-        self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, list: cx.new(|_| ChatList::default()), rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, tapped: None, press: None, hover_msg: None, press_hover: None, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
+        let list = cx.new(|cx| { cx.subscribe(&scroller, |_: &mut ChatList, _, _: &scroller::Moved, cx| cx.notify()).detach(); ChatList::default() });
+        self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, list, rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, tapped: None, press: None, hover_msg: None, press_hover: None, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
             find: None, find_only: false, find_cur: 0, agent: None, task: None, sel: 0, dismissed: false, menu_key: String::new(), hist_idx: -1, hist_draft: String::new(), imgs: vec![], improving: false, undo_text: None,
             hide_changed: 0, show_done: false, screen: None, picker: None, ask: HashMap::new(), ask_inputs: HashMap::new(), plan_fb: HashMap::new(), chord_x: 0, vim_normal: false, vim_pending: false, mention: None, mention_ask: None, fm_scroll: Default::default(), status_line: String::new(), status_key: (u64::MAX, Status::Idle),
             screen_input: None, admin: Default::default(), screen_data: None, placeholder: "Ask Claude…", _subs: vec![sub], comp_w: Rc::new(std::cell::Cell::new(0.)), more_menu: false, sel_scope: gpui_base::TextSelectionScopeId::new() });
     }
     fn ui(&mut self, sid: &str) -> Option<&mut PaneUi> { self.panes_ui.get_mut(sid) }
-    /// A step of the spinners: the window, and the conversations of working sessions (their activity line and running
-    /// tools spin); the other conversations keep their cached drawing.
-    pub fn tick_animations(&mut self, cx: &mut Context<Self>) {
-        let busy: Vec<String> = self.saved.projects.iter().flat_map(|p| p.sessions.iter()).filter(|s| is_busy(s) || s.convo.msgs.iter().rev().take(30).any(|m| matches!(m, Msg::Tool(t) if t.state == crate::core::claude::ToolState::Run))).map(|s| s.id.clone()).collect();
-        // only conversations on screen: telling a view that is not drawn to redraw makes GPUI redraw the whole window
-        let shown = std::mem::take(&mut self.chat.lists_shown);
-        for sid in busy { if !shown.contains(&sid) { continue } if let Some(u) = self.panes_ui.get(&sid) { u.list.update(cx, |_, cx| cx.notify()); } }
-        cx.notify();
-    }
     fn bump(&mut self, sid: &str) { if let Some(u) = self.ui(sid) { u.ui_ver += 1; } }
-    pub fn toggle_open(&mut self, sid: &str, key: &str, was_open: bool, cx: &mut Context<Self>) { if let Some(u) = self.ui(sid) { u.open.insert(key.to_string(), !was_open); u.ui_ver += 1; } cx.notify(); }
-    pub fn open_agent(&mut self, sid: &str, id: Option<String>, cx: &mut Context<Self>) { if let Some(u) = self.ui(sid) { u.agent = id; } cx.notify(); }
-    pub fn open_screen(&mut self, sid: &str, screen: &str, cx: &mut Context<Self>) { if let Some(u) = self.ui(sid) { u.screen = Some(screen.to_string()); u.screen_data = None; u.screen_input = None; u.admin = Default::default(); } self.load_screen(sid, cx); cx.notify(); }
+    pub fn toggle_open(&mut self, sid: &str, key: &str, was_open: bool, cx: &mut Context<Self>) { if let Some(u) = self.ui(sid) { u.open.insert(key.to_string(), !was_open); u.ui_ver += 1; } self.redraw(self.chat_parts(), cx); }
+    pub fn open_agent(&mut self, sid: &str, id: Option<String>, cx: &mut Context<Self>) { if let Some(u) = self.ui(sid) { u.agent = id; } self.redraw(self.chat_parts(), cx); }
+    pub fn open_screen(&mut self, sid: &str, screen: &str, cx: &mut Context<Self>) { if let Some(u) = self.ui(sid) { u.screen = Some(screen.to_string()); u.screen_data = None; u.screen_input = None; u.admin = Default::default(); } self.load_screen(sid, cx); self.redraw(self.chat_parts(), cx); }
     pub fn ask_ui(&self, sid: &str, id: &str) -> AskUi { self.panes_ui.get(sid).and_then(|u| u.ask.get(id).cloned()).unwrap_or_default() }
     pub fn ask_update(&mut self, sid: &str, id: &str, qs: &[crate::core::claude::Question], f: &dyn Fn(&mut AskUi, &[crate::core::claude::Question]) -> Option<HashMap<String, String>>, cx: &mut Context<Self>) {
         let mut a = self.ask_ui(sid, id); let r = f(&mut a, qs);
         if let Some(u) = self.ui(sid) { u.ask.insert(id.to_string(), a); u.ui_ver += 1; }
         if let Some(ans) = r { self.answer_card(sid, id, None, None, Some(ans), cx); }
-        cx.notify();
+        self.redraw(self.chat_parts(), cx);
     }
     /// The question card's keyboard (AskCard onKey): ↑↓ move, number keys and Space pick, Enter picks / sends, ←→ ⇥ change question.
     pub fn ask_key(&mut self, sid: &str, id: &str, qs: &[crate::core::claude::Question], k: &gpui_kit::Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -249,7 +247,7 @@ impl Workspace {
         // typing in "something else": the field has the keys; Esc or ↑ go back to the options
         let typing = self.panes_ui.get(sid).and_then(|u| u.ask_inputs.get(id)).is_some_and(|(ins, _)| ins.iter().any(|i| gpui_kit::Focusable::focus_handle(i.read(cx), cx).is_focused(window)));
         if typing {
-            if k.key == "escape" || k.key == "up" { let f = self.panes_ui[sid].ask_inputs[id].1.clone(); let mut a = self.ask_ui(sid, id); let q = &qs[a.step.min(qs.len() - 1)]; a.hi = q.options.len().saturating_sub(1); self.store_ask(sid, id, a); window.focus(&f, cx); cx.notify(); return true }
+            if k.key == "escape" || k.key == "up" { let f = self.panes_ui[sid].ask_inputs[id].1.clone(); let mut a = self.ask_ui(sid, id); let q = &qs[a.step.min(qs.len() - 1)]; a.hi = q.options.len().saturating_sub(1); self.store_ask(sid, id, a); window.focus(&f, cx); self.redraw(self.chat_parts(), cx); return true }
             return false
         }
         let mut a = self.ask_ui(sid, id); let multi = qs.len() > 1; let review = multi && a.step >= qs.len();
@@ -287,17 +285,17 @@ impl Workspace {
                 _ => return false,
             }
         }
-        self.store_ask(sid, id, a); cx.notify(); true
+        self.store_ask(sid, id, a); self.redraw(self.chat_parts(), cx); true
     }
     fn store_ask(&mut self, sid: &str, id: &str, a: AskUi) { if let Some(u) = self.panes_ui.get_mut(sid) { u.ask.insert(id.to_string(), a); u.ui_ver += 1; } }
     pub fn plan_feedback(&mut self, sid: &str, id: &str, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         let fb = if on { Some(cx.new(|cx| InputState::new(window, cx).placeholder("What should change?"))) } else { None };
         if let Some(f) = &fb { f.update(cx, |s, cx| s.focus(window, cx)); }
         if let Some(u) = self.ui(sid) { match fb { Some(f) => { u.plan_fb.insert(id.to_string(), f); } None => { u.plan_fb.remove(id); } } u.ui_ver += 1; }
-        cx.notify();
+        self.redraw(self.chat_parts(), cx);
     }
     fn last_before(&self, sid: &str, i: usize, user: bool) -> String {
-        self.sess(sid).and_then(|s| s.convo.msgs[..i.min(s.convo.msgs.len())].iter().rev().find_map(|m| match (m, user) { (Msg::User { text, .. }, true) | (Msg::Text { text, .. }, false) => Some(text.clone()), _ => None })).unwrap_or_default()
+        self.sess(sid).and_then(|s| s.convo.msgs.iter().take(i.min(s.convo.msgs.len())).rev().find_map(|m| match (m, user) { (Msg::User { text, .. }, true) | (Msg::Text { text, .. }, false) => Some(text.clone()), _ => None })).unwrap_or_default()
     }
     pub fn copy_last_before(&mut self, sid: &str, i: usize, cx: &mut Context<Self>) { let t = self.last_before(sid, i, false); cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); self.flash("Copied", cx); }
     pub fn retry_before(&mut self, sid: &str, i: usize, cx: &mut Context<Self>) { let t = self.last_before(sid, i, true); self.send(t, Some(sid.to_string()), vec![], cx); }
@@ -365,14 +363,14 @@ impl Workspace {
                 // (still reading the project: what is found so far, and asked again in a moment)
                 if !(indexing && rows.is_empty() && u.mention.is_some()) { u.mention = Some((q.clone(), rows)); }
                 if u.sel >= u.mention.as_ref().map(|m| m.1.len()).unwrap_or(0) { u.sel = 0; }
-                cx.notify();
+                w.redraw(w.chat_parts(), cx);
                 indexing
             }).unwrap_or(false);
             if !again { return }
             cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
         }).detach();
     }
-    fn history(&self, sid: &str) -> Vec<String> { let mut out: Vec<String> = vec![]; for m in self.sess(sid).map(|s| s.convo.msgs.as_slice()).unwrap_or(&[]) { if let Msg::User { text, .. } = m { if !text.trim().is_empty() && out.last() != Some(text) { out.push(text.clone()); } } } out }
+    fn history(&self, sid: &str) -> Vec<String> { let mut out: Vec<String> = vec![]; for m in self.sess(sid).into_iter().flat_map(|s| s.convo.msgs.iter()) { if let Msg::User { text, .. } = m { if !text.trim().is_empty() && out.last() != Some(text) { out.push(text.clone()); } } } out }
     fn toggle_mode(&mut self, sid: &str, cx: &mut Context<Self>) {
         if self.sess(sid).is_none() { return }
         let cur = self.session_mode(sid);
@@ -533,7 +531,7 @@ impl Workspace {
             _ => handled = false,
         }
         if !handled { cx.propagate(); }
-        cx.notify();
+        self.redraw(self.chat_parts(), cx);
     }
     /// A small vim for the message box (vimKey): Esc → normal; h j k l w b 0 $ x dd i a A I o. True when it took the key.
     fn vim_key(&mut self, sid: &str, k: &gpui_kit::Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -568,7 +566,7 @@ impl Workspace {
             "d" => { if let Some(u) = self.ui(sid) { u.vim_pending = true; } }
             _ => {}
         }
-        cx.notify(); true
+        self.redraw(self.chat_parts(), cx); true
     }
     fn pick_command(&mut self, sid: &str, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         if crate::core::commands::is_action(name) || screens::screen_for(name).is_some() { self.run_command(sid, name, "", window, cx); } else { self.set_text(sid, &format!("/{name} "), window, cx); }
@@ -606,11 +604,11 @@ impl Workspace {
                 .when(x.unread, |d| d.child(div().text_color(t.clay).child("•")))
                 // the active tab's ⋯: the same menu as a right-click (Rename…, Fork, Close, Close other sessions), by a tap
                 .when(on && renaming.is_none(), |d| { let m2 = x.id.clone(); d.child(div().id(SharedString::from(format!("smore-{}", x.id))).relative().child(probe(format!("smore-{}", x.id))).rounded(px(4.)).px(px(2.)).text_color(t.fa).hover(|s| s.bg(t.bd2)).child("⋯")
-                    .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = Some((m2.clone(), e.position())); cx.notify(); }))) })
+                    .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = Some((m2.clone(), e.position())); w.redraw(w.chat_parts(), cx); }))) })
                 .child(div().id(SharedString::from(format!("sx-{}", x.id))).relative().child(probe(format!("sx-{}", x.id))).rounded(px(4.)).flex().text_color(t.fa).when(!on, |d| d.invisible().group_hover(SharedString::from(format!("stab-{}", x.id)), |s| s.visible())).hover(|s| s.bg(t.bd2))
                     .child(icon("x", 12., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.close_session(&close, cx); })))
                 .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.chat.sess_rename.as_ref().is_some_and(|(s, _)| *s == ren) { return } if e.click_count() >= 2 { w.start_rename(&ren, window, cx); } else { w.set_session(&id, cx); } }))
-                .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = Some((menu.clone(), e.position)); cx.notify(); }))
+                .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = Some((menu.clone(), e.position)); w.redraw(w.chat_parts(), cx); }))
                 // drag a tab onto another to put it there (left of it when moving left, right of it when moving right)
                 // (0.12.0) out of the bar, into a window of its own
                 .on_drag(TabDrag::tab(crate::core::store::Piece { kind: "session".into(), id: drag_id, pid: p.id.clone() }, "session", x.title.clone()), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx));
@@ -668,7 +666,8 @@ impl Workspace {
         self.ensure_pane(&sid, window, cx);
         // (0.12.0) its box works in whichever window shows it
         { let inp = self.panes_ui[&sid].input.clone(); self.adopt_textarea(&inp, window, cx); }
-        let Some(s) = self.sess(&sid).cloned() else { return div().into_any_element() };
+        // (its messages are shared, not copied: core/msgs.rs)
+        let Some(s) = self.sess(&sid).cloned().map(Rc::new) else { return div().into_any_element() };
         let focused = p.active_session.as_deref() == Some(sid.as_str());
         // apply a text set from outside (Edit on a message, rewind) where the window is at hand
         if let Some(txt) = self.panes_ui[&sid].pending_text.borrow_mut().take() { let inp = self.panes_ui[&sid].input.clone(); inp.update(cx, |st, cx| { st.set_value(txt, window, cx); let end = st.value().len(); st.set_selected_range(end..end, cx); st.focus(window, cx); }); }
@@ -681,12 +680,12 @@ impl Workspace {
                 let inp = cx.new(|cx| InputState::new(window, cx).placeholder("Type something else…"));
                 let (s1, id1, qq, multi, n, f2) = (sid.clone(), id.clone(), q.question.clone(), q.multi_select, questions.len(), focus.clone());
                 subs.push(cx.subscribe_in(&inp, window, move |w: &mut Workspace, st, ev: &InputEvent, window, cx| match ev {
-                    InputEvent::Change => { let v = st.read(cx).value().to_string(); let mut a = w.ask_ui(&s1, &id1); if !multi && !v.trim().is_empty() { a.pick.insert(qq.clone(), vec![]); } a.other.insert(qq.clone(), v); a.hi = usize::MAX / 2; if let Some(u) = w.panes_ui.get_mut(&s1) { u.ask.insert(id1.clone(), a); u.ui_ver += 1; } cx.notify(); }
+                    InputEvent::Change => { let v = st.read(cx).value().to_string(); let mut a = w.ask_ui(&s1, &id1); if !multi && !v.trim().is_empty() { a.pick.insert(qq.clone(), vec![]); } a.other.insert(qq.clone(), v); a.hi = usize::MAX / 2; if let Some(u) = w.panes_ui.get_mut(&s1) { u.ask.insert(id1.clone(), a); u.ui_ver += 1; } w.redraw(w.chat_parts(), cx); }
                     InputEvent::PressEnter { .. } => { let a = w.ask_ui(&s1, &id1); if a.other.get(&qq).is_some_and(|x| !x.trim().is_empty()) {
                         let qs = w.sess(&s1).and_then(|s| s.convo.msgs.iter().find_map(|m| if let Msg::Ask { id, questions, .. } = m { (id == &id1).then(|| questions.clone()) } else { None })).unwrap_or_default();
                         if n == 1 || qi + 1 > n { let a2 = w.ask_ui(&s1, &id1); if qs.iter().all(|q| a2.done(q)) { let ans = qs.iter().map(|q| (q.question.clone(), a2.answer_of(q).join(", "))).collect(); w.answer_card(&s1, &id1, None, None, Some(ans), cx); } }
                         else { let mut a = w.ask_ui(&s1, &id1); a.step = qi + 1; a.hi = 0; if let Some(u) = w.panes_ui.get_mut(&s1) { u.ask.insert(id1.clone(), a); u.ui_ver += 1; } window.focus(&f2, cx); }
-                        cx.notify(); } }
+                        w.redraw(w.chat_parts(), cx); } }
                     _ => {}
                 }));
                 inputs.push(inp);
@@ -754,13 +753,12 @@ impl Workspace {
             let list = self.panes_ui[&sid].list.clone();
             if list.read(cx).snap.as_ref().map(|x| x.key) != Some(key) {
                 let u = &self.panes_ui[&sid];
-                let snap = ListSnap { key, sid: sid.clone(), ws: cx.weak_entity(), scroller: u.scroller.clone(), rows: u.rows.clone(), sess: Rc::new(s.clone()), t: *t, cfont, multi,
+                let snap = ListSnap { key, sid: sid.clone(), ws: cx.weak_entity(), scroller: u.scroller.clone(), rows: u.rows.clone(), sess: s.clone(), t: *t, cfont, multi,
                     expand: u.expand_all || u.find.is_some(), open: u.open.clone(), show_thinking: self.saved.settings.show_thinking, one_line: self.saved.settings.tool_one_line, chat_size: self.saved.settings.chat_size,
                     ask: u.ask.clone(), plan_fb: u.plan_fb.clone(), ask_inputs: u.ask_inputs.clone(), find_q: find_q.clone().unwrap_or_default(), tapped: u.tapped };
                 list.update(cx, |l, cx| { l.snap = Some(Rc::new(snap)); cx.notify(); });
             }
-            self.chat.lists_shown.insert(sid.clone());
-            list.cached(gpui_kit::StyleRefinement::default().flex_1().min_h_0().w_full()).into_any_element()
+            div().flex_1().min_h_0().w_full().flex().flex_col().child(list).into_any_element()
         };
         let dock = self.dock(t, p, &s, multi, focused, window, cx);
         let ov = self.overlays(t, p, &s, window, cx);
@@ -778,7 +776,7 @@ impl Workspace {
             // a press anywhere in the chat puts away an older message's buttons (a press on a message shows its own:
             // its own handler comes after this one)
             .capture_any_mouse_down(cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, _| { if let Some(u) = w.ui(&sid6) { u.press = Some(e.position); u.press_hover = u.hover_msg; } }))
-            .capture_any_mouse_up(cx.listener(move |w, e: &gpui_kit::MouseUpEvent, _, cx| { if let Some(u) = w.ui(&sid7) { let tap = u.press.take().is_some_and(|p| (p.x - e.position.x).abs() < gpui_kit::px(5.) && (p.y - e.position.y).abs() < gpui_kit::px(5.)); u.press = tap.then_some(e.position); if tap && u.tapped.take().is_some() { u.ui_ver += 1; cx.notify(); } } }))
+            .capture_any_mouse_up(cx.listener(move |w, e: &gpui_kit::MouseUpEvent, _, cx| { if let Some(u) = w.ui(&sid7) { let tap = u.press.take().is_some_and(|p| (p.x - e.position.x).abs() < gpui_kit::px(5.) && (p.y - e.position.y).abs() < gpui_kit::px(5.)); u.press = tap.then_some(e.position); if tap && u.tapped.take().is_some() { u.ui_ver += 1; w.redraw(w.chat_parts(), cx); } } }))
             .on_mouse_move(cx.listener(move |w, e: &gpui_kit::MouseMoveEvent, _, cx| { if e.pressed_button.is_none() && w.chat.sel_pane.as_deref() != Some(sid5.as_str()) { w.select_in_pane(&sid5, cx); } }))
             .when(multi, |d| d.drag_over::<PaneDrag>(move |st, dr: &PaneDrag, _, _| if dr.from != pane_ix { st.border_color(tdrop.clay).bg(tdrop.clay.opacity(0.06)) } else { st })
                 .on_drop(cx.listener(move |w, dr: &PaneDrag, _, cx| { if dr.from != pane_ix { w.swap_panes(dr.from, pane_ix, cx); } }))).relative().flex_1().min_w_0().min_h_0().flex().flex_col().rounded(px(14.))
@@ -856,8 +854,8 @@ impl Workspace {
             .child(div().min_w(px(62.)).text_size(px(12.)).text_color(t.fa).flex().justify_end().child(if q.is_empty() { String::new() } else if n == 0 { "No results".into() } else { format!("{} / {}", cur + 1, n) }))
             .child(iconbtn(t).id("fprev").size(px(26.)).hover(|s| s.bg(t.hover)).child("↑").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { u.find_cur = u.find_cur.saturating_sub(1); } w.find_scroll(&s1, cx); })))
             .child(iconbtn(t).id("fnext").size(px(26.)).hover(|s| s.bg(t.hover)).child("↓").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s2) { u.find_cur += 1; } w.find_scroll(&s2, cx); })))
-            .child(chip(t).id("fonly").when(only, |d| d.bg(t.sel_soft).text_color(t.tx)).child("Only matches").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s3) { u.find_only = !u.find_only; } cx.notify(); })))
-            .child(iconbtn(t).id("fclose").size(px(26.)).hover(|s| s.bg(t.hover)).child(icon("x", 13., t.mu)).on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s4) { u.find = None; u.ui_ver += 1; } cx.notify(); })))
+            .child(chip(t).id("fonly").when(only, |d| d.bg(t.sel_soft).text_color(t.tx)).child("Only matches").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s3) { u.find_only = !u.find_only; } w.redraw(w.chat_parts(), cx); })))
+            .child(iconbtn(t).id("fclose").size(px(26.)).hover(|s| s.bg(t.hover)).child(icon("x", 13., t.mu)).on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s4) { u.find = None; u.ui_ver += 1; } w.redraw(w.chat_parts(), cx); })))
             .into_any_element())
     }
     /// Scroll to the message holding the current match.
@@ -868,7 +866,7 @@ impl Workspace {
         let mut k = u.find_cur; let mut target = None;
         for (i, m) in s.convo.msgs.iter().enumerate() { let c = serde_json::to_string(m).unwrap_or_default().to_lowercase().matches(q.as_str()).count(); if k < c { target = Some(i); break } k -= c; }
         if let Some(i) = target { let row = u.rows.iter().position(|r| matches!(r, Row::Msg(x) if *x == i)); if let Some(r) = row { let sc = u.scroller.clone(); sc.update(cx, |s, cx| { s.scroll_to_item(r, cx); }); } }
-        cx.notify();
+        self.redraw(self.chat_parts(), cx);
     }
     pub fn open_find(&mut self, sid: &str, window: &mut Window, cx: &mut Context<Self>) {
         let f = cx.new(|cx| InputState::new(window, cx).placeholder("Search the whole conversation (thoughts, tool calls, results)…"));
@@ -876,7 +874,7 @@ impl Workspace {
         let sub = cx.subscribe(&f, move |w: &mut Workspace, _, ev: &InputEvent, cx| { match ev { InputEvent::Change => { if let Some(u) = w.ui(&s2) { u.find_cur = usize::MAX / 2; u.ui_ver += 1; } let n = 0; let _ = n; w.find_last(&s2, cx); } InputEvent::PressEnter { shift, .. } => { if let Some(u) = w.ui(&s2) { if *shift { u.find_cur = u.find_cur.saturating_sub(1); } else { u.find_cur += 1; } } w.find_scroll(&s2, cx); } _ => {} } });
         f.update(cx, |s, cx| s.focus(window, cx));
         if let Some(u) = self.ui(sid) { u.find = Some(f); u._subs.push(sub); u.ui_ver += 1; }
-        cx.notify();
+        self.redraw(self.chat_parts(), cx);
     }
     fn find_last(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some(u) = self.panes_ui.get(sid) else { return }; let Some(f) = u.find.clone() else { return };
@@ -900,7 +898,7 @@ impl Workspace {
                 let out = crate::core::files::shell_exec(&cwd, &format!("printf '%s' '{}' | {cmd}", j.replace('\'', "'\\''"))).ok()?;
                 Some(regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap().replace_all(out.lines().next().unwrap_or(""), "").chars().take(200).collect::<String>())
             }).await.unwrap_or_default();
-            let _ = w.update(cx, |w, cx| { if let Some(u) = w.ui(&sid) { if u.status_line != line { u.status_line = line; cx.notify(); } } });
+            let _ = w.update(cx, |w, cx| { if let Some(u) = w.ui(&sid) { if u.status_line != line { u.status_line = line; w.redraw(w.chat_parts(), cx); } } });
         }).detach();
     }
 
@@ -914,7 +912,7 @@ impl Workspace {
         let ghost = s.convo.suggestion.clone().filter(|_| !busy && text.is_empty() && imgs.is_empty() && u.screen.is_none() && u.picker.is_none());
         // the agents row: those working, and those that finished since your last message (as the CLI lists them); older
         // ones stay in the conversation
-        let agents: Vec<Tool> = collect_agents(&s.convo.msgs).into_iter().filter(|a| a.agent.as_ref().is_some_and(|x| x.status == AgentStatus::Running || x.done_at.is_some_and(|i| !s.convo.msgs.iter().skip(i).any(|m| matches!(m, Msg::User { .. }))))).collect();
+        let agents: Vec<&Tool> = collect_agents(&s.convo.msgs).into_iter().filter(|a| a.agent.as_ref().is_some_and(|x| x.status == AgentStatus::Running || x.done_at.is_some_and(|i| !s.convo.msgs.iter().skip(i).any(|m| matches!(m, Msg::User { .. }))))).collect();
         let ph: &'static str = if ghost.is_some() { "" } else if self.saved.settings.vim_input && self.panes_ui[&sid].vim_normal { "-- NORMAL --  (i to type)" } else { "Ask Claude…" };
         if self.panes_ui[&sid].placeholder != ph { if let Some(u) = self.panes_ui.get_mut(&sid) { u.placeholder = ph; } input.update(cx, |st, cx| st.set_placeholder(ph, window, cx)); }
         let changed = p.git.len();
@@ -928,11 +926,11 @@ impl Workspace {
                     .child(div().size(px(30.)).rounded(px(9.)).flex().items_center().justify_center().font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).when(on, |d| d.bg(t.clay).text_color(t.on_clay)).when(!on, |d| d.bg(t.clay.opacity(0.14)).text_color(t.clay)).child("/"))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.)).child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone())).child(div().text_size(px(13.)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(if desc.is_empty() { match src.as_str() { "skill" => "Skill".to_string(), "user" => "Your command".into(), "project" => "Project command".into(), _ => "Custom command".into() } } else { desc.clone() })))
                     .child(div().flex_none().max_w(px(110.)).px(px(8.)).py(px(2.)).rounded(px(999.)).bg(t.chip).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(src.to_uppercase()))
-                    .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { if u.sel != i { u.sel = i; cx.notify(); } } }))
+                    .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { if u.sel != i { u.sel = i; w.redraw(w.chat_parts(), cx); } } }))
                     .on_click(cx.listener(move |w, _, window, cx| w.pick_command(&s2, &nm, window, cx)))
             }).collect::<Vec<_>>();
             let sd = sid.clone();
-            d = d.child(div().absolute().occlude().on_mouse_down_out(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&sd) { u.dismissed = true; } cx.notify(); })).left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).max_h(px(360.)).flex().flex_col().bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().overflow_hidden()
+            d = d.child(div().absolute().occlude().on_mouse_down_out(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&sd) { u.dismissed = true; } w.redraw(w.chat_parts(), cx); })).left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).max_h(px(360.)).flex().flex_col().bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().overflow_hidden()
                 .child(div().id("smlist").flex().flex_col().p(px(6.)).overflow_y_scroll().child(div().flex_none().flex().flex_col().gap(px(2.)).children(list)))
                 .child(div().flex().items_center().gap(px(12.)).px(px(12.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
                     .child(div().flex().gap(px(3.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(3.)).child(kbd(t, "⏎")).child("select")).child(div().flex().gap(px(3.)).child(kbd(t, "esc")).child("close")).child(div().flex_1()).child(format!("{n} command{}", if n > 1 { "s" } else { "" }))));
@@ -944,12 +942,12 @@ impl Workspace {
                     .child(div().size(px(30.)).rounded(px(9.)).flex().items_center().justify_center().font_family(MONO).text_color(t.clay).bg(t.clay.opacity(0.14)).child("@"))
                     // the typed letters bold, as in Go to File
                     .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::SEMIBOLD).child(crate::ui::search::hl_text(&base, hl, from, t))).child(div().text_size(px(13.)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(crate::ui::search::hl_text(f, hl, 0, t))))
-                    .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { if u.sel != i { u.sel = i; cx.notify(); } } }))
+                    .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { if u.sel != i { u.sel = i; w.redraw(w.chat_parts(), cx); } } }))
                     .on_click(cx.listener(move |w, _, window, cx| { let t = regex::Regex::new(r"@([^\s@]*)$").unwrap().replace(&w.draft(&s2), format!("@{f2} ")).to_string(); w.set_text(&s2, &t, window, cx); }))
             }).collect::<Vec<_>>();
             let sd = sid.clone();
             let scroll = self.panes_ui[&sid].fm_scroll.clone();
-            d = d.child(div().absolute().occlude().on_mouse_down_out(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&sd) { u.dismissed = true; } cx.notify(); })).left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).max_h(px(360.)).flex().flex_col().bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().overflow_hidden()
+            d = d.child(div().absolute().occlude().on_mouse_down_out(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&sd) { u.dismissed = true; } w.redraw(w.chat_parts(), cx); })).left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).max_h(px(360.)).flex().flex_col().bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().overflow_hidden()
                 .child(div().id("fmlist").flex().flex_col().p(px(6.)).overflow_y_scroll().track_scroll(&scroll).children(list)));
         }
         // background tasks; an agent's own task shows once, as the agent (below)
@@ -966,7 +964,7 @@ impl Workspace {
                 .children(agents.iter().filter(|a| show_done || a.agent.as_ref().is_some_and(|x| x.status == AgentStatus::Running)).map(|a| { let ag = a.agent.clone().unwrap(); let (s1, id) = (sid.clone(), a.id.clone());
                     achip(t, SharedString::from(format!("ag-{}", a.id))).child(div().size(px(8.)).flex_none().rounded(px(4.)).bg(match ag.status { AgentStatus::Running => t.clay, AgentStatus::Done => t.green, AgentStatus::Failed => t.red, AgentStatus::Stopped => t.fa })).child(chip_text(if ag.description.is_empty() { &ag.kind } else { &ag.description })).child(div().flex_none().text_color(t.fa).text_size(px(11.5)).child(fmt_k(ag.tokens)))
                         .on_click(cx.listener(move |w, _, _, cx| w.open_agent(&s1, Some(id.clone()), cx))) }))
-                .when(fin > 0, |d| d.child(achip(t, "ag-fin".into()).opacity(0.7).child(format!("{} {fin} finished agent{}", if show_done { "Hide" } else { "Show" }, if fin == 1 { "" } else { "s" })).on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s5) { u.show_done = !u.show_done; } cx.notify(); })))).into_any_element()));
+                .when(fin > 0, |d| d.child(achip(t, "ag-fin".into()).opacity(0.7).child(format!("{} {fin} finished agent{}", if show_done { "Hide" } else { "Show" }, if fin == 1 { "" } else { "s" })).on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s5) { u.show_done = !u.show_done; } w.redraw(w.chat_parts(), cx); })))).into_any_element()));
         }
         if let Some(todos) = s.convo.todos.as_ref().filter(|x| !x.is_empty()) {
             let done = todos.iter().filter(|x| x.status == "completed").count(); let cur = todos.iter().find(|x| x.status == "in_progress");
@@ -983,7 +981,7 @@ impl Workspace {
                 .child(icon("lock", 15., t.amber))
                 .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).child("Claude Code doesn't trust this folder yet"))
                     .child(div().text_size(px(12.5)).text_color(t.mu).child("So this project's own allow rules, plugins and hooks are off. Trust it only if it is your code or your team's.")))
-                .child(chip(t).id("trust-later").child(probe("trust-later".to_string())).relative().child("Not now").on_click(cx.listener(move |w, _, _, cx| { w.chat.untrusted.remove(&s1); cx.notify(); })))
+                .child(chip(t).id("trust-later").child(probe("trust-later".to_string())).relative().child("Not now").on_click(cx.listener(move |w, _, _, cx| { w.chat.untrusted.remove(&s1); w.redraw(w.chat_parts(), cx); })))
                 .child(primary(t).id("trust-now").child(probe("trust-now".to_string())).relative().when(busy, |d| d.opacity(0.6)).child(if busy { "Trusting…" } else { "Trust this folder" }).on_click(cx.listener(move |w, _, _, cx| w.trust_folder(&s2, cx)))).into_any_element()));
         }
         if self.chat.restart_wait.contains(&sid) {
@@ -992,7 +990,7 @@ impl Workspace {
             d = d.child(wrap(div().flex().items_center().gap(px(10.)).px(px(12.)).py(px(8.)).rounded(px(12.)).bg(t.island2).border_1().border_color(t.amber).child(probe(format!("rwait-{sid}"))).relative()
                 .child(icon("term", 15., t.amber))
                 .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).child(what)).child(div().text_size(px(12.5)).text_color(t.mu).child("Claude started work in the background (a shell or an agent) that would stop. Restart when it is done.")))
-                .child(chip(t).id("rwait-later").child(probe("rwait-later".to_string())).relative().child("Later").on_click(cx.listener(move |w, _, _, cx| { w.chat.restart_wait.remove(&s1); cx.notify(); })))
+                .child(chip(t).id("rwait-later").child(probe("rwait-later".to_string())).relative().child("Later").on_click(cx.listener(move |w, _, _, cx| { w.chat.restart_wait.remove(&s1); w.redraw(w.chat_parts(), cx); })))
                 .child(primary(t).id("rwait-now").child(probe("rwait-now".to_string())).relative().child("Restart now").on_click(cx.listener(move |w, _, _, cx| w.restart_now(&s2, cx)))).into_any_element()));
         }
         if !s.convo.queued.is_empty() {
@@ -1010,7 +1008,7 @@ impl Workspace {
         if !s.queue.is_empty() {
             d = d.child(wrap(div().flex().gap(px(6.)).flex_wrap().children(s.queue.iter().enumerate().map(|(i, q)| { let s1 = sid.clone();
                 div().flex().items_center().gap(px(6.)).pl(px(10.)).pr(px(4.)).py(px(2.)).rounded(px(999.)).bg(t.chip).border_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu).child(q.chars().take(40).collect::<String>())
-                    .child(div().id(SharedString::from(format!("uq-{i}"))).text_color(t.fa).child("✕").on_click(cx.listener(move |w, _, _, cx| { w.unqueue(&s1, i); cx.notify(); }))) })).into_any_element()));
+                    .child(div().id(SharedString::from(format!("uq-{i}"))).text_color(t.fa).child("✕").on_click(cx.listener(move |w, _, _, cx| { w.unqueue(&s1, i); w.redraw(w.chat_parts(), cx); }))) })).into_any_element()));
         }
         // (changed files are not a card here any more: the Review icon on the left shows how many)
         let _ = (changed, hide_changed, focused);
@@ -1069,7 +1067,7 @@ impl Workspace {
             .child(chipb("folder").flex_shrink(1.).min_w(px(44.)).max_w(px(match fit { Fit::Full => 150., Fit::Compact => 110., Fit::Narrow | Fit::Tiny => 44. })).child(icon("folder", 13., t.mu)).when(!matches!(fit, Fit::Narrow | Fit::Tiny), |d| d.child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(folder.clone())))
                 .tooltip({ let f = folder.clone(); move |window, cx| gpui_component::tooltip::Tooltip::new(format!("Working folder: {f}")).build(window, cx) }).on_click(on!(|w, s, _, cx| w.open_screen(s, "folder", cx))))
             .when(fit == Fit::Tiny, |d| d.child(chipb("more").when(more_open, |d| d.bg(t.sel_soft).text_color(t.tx)).child("⋯").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Dictate, restart, improve, expand, search").build(window, cx))
-                .on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.more_menu = !u.more_menu; } cx.notify(); }))))
+                .on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.more_menu = !u.more_menu; } w.redraw(w.chat_parts(), cx); }))))
             // attach a picture or a file from anywhere (as a drop or a paste does): the standard file picker
             // a new line in the message (Enter sends; ⇧Enter or ⌥Enter add a line): by a tap too
             .child(ghostb("newline", "New line (⇧Enter)").child("↵").on_click(on!(|w, s, window, cx| { let d = w.draft(s); w.set_text(s, &format!("{d}\n"), window, cx); })))
@@ -1083,8 +1081,8 @@ impl Workspace {
             .when(fit != Fit::Tiny, |d| d.child(ghostb("improve", "Improve the prompt (⌘⇧I)").when(improving, |d| d.bg(t.sel_soft).text_color(t.tx)).when(draft_empty && !improving, |d| d.opacity(0.5)).child(if improving { "Improving…" } else if fit == Fit::Full { "✨ Improve" } else { "✨" })
                 .on_click(on!(|w, s, _, cx| w.improve(s, cx)))))
             .when(undo.is_some() && !improving, |d| d.child(chipb("undo").child("↶ Original").on_click(on!(|w, s, window, cx| { let u = w.ui(s).and_then(|u| u.undo_text.take()); if let Some(u) = u { w.set_text(s, &u, window, cx); } }))))
-            .when(!s.convo.msgs.is_empty() && fit != Fit::Tiny, |d| d.child(ghostb("expand", "Expand or collapse all tool calls (⌃O)").when(expand, |d| d.bg(t.sel_soft).text_color(t.tx)).child("⇱").on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.expand_all = !u.expand_all; u.ui_ver += 1; } cx.notify(); })))
-                .child(ghostb("find", "Search in this chat (⌘F)").child(icon("search", 13., t.mu)).on_click(on!(|w, s, window, cx| { if w.panes_ui.get(s).is_some_and(|u| u.find.is_some()) { if let Some(u) = w.ui(s) { u.find = None; u.ui_ver += 1; } cx.notify(); } else { w.open_find(s, window, cx); } }))))
+            .when(!s.convo.msgs.is_empty() && fit != Fit::Tiny, |d| d.child(ghostb("expand", "Expand or collapse all tool calls (⌃O)").when(expand, |d| d.bg(t.sel_soft).text_color(t.tx)).child("⇱").on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.expand_all = !u.expand_all; u.ui_ver += 1; } w.redraw(w.chat_parts(), cx); })))
+                .child(ghostb("find", "Search in this chat (⌘F)").child(icon("search", 13., t.mu)).on_click(on!(|w, s, window, cx| { if w.panes_ui.get(s).is_some_and(|u| u.find.is_some()) { if let Some(u) = w.ui(s) { u.find = None; u.ui_ver += 1; } w.redraw(w.chat_parts(), cx); } else { w.open_find(s, window, cx); } }))))
             .child(chipb("mode").flex_shrink(1.).min_w(px(40.)).when_some(mode_col, |d, c| d.text_color(c).bg(c.opacity(0.12))).child(icon("pencil", 13., mode_col.unwrap_or(t.mu))).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(mode))
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(format!("{mode_full} · click to change (⇧Tab)")).build(window, cx)).on_click(on!(|w, s, _, cx| w.toggle_mode(s, cx))))
             ;
@@ -1105,32 +1103,32 @@ impl Workspace {
         let cw = comp_w.clone();
         div().key_context("Composer").relative().child(probe(format!("comp-{sid}")))
             // its width picks the toolbar's layout; crossing into another layout draws once more
-            .child(gpui_kit::canvas(move |b, window, _| { let w = f32::from(b.size.width) / crate::ui::kit::zoom(); let old = cw.get(); cw.set(w); if toolbar_fit(old) != toolbar_fit(w) { window.refresh(); } }, |_, _, _, _| {}).absolute().inset_0())
+            .child(gpui_kit::canvas(move |b, window, _| { let w = f32::from(b.size.width) / crate::ui::kit::zoom(); let old = cw.get(); cw.set(w); if toolbar_fit(old) != toolbar_fit(w) { let v = window.current_view(); window.on_next_frame(move |_, cx| cx.notify(v)); } }, |_, _, _, _| {}).absolute().inset_0())
             .when(more_open, |d| d.child({
                 let item = |id: &str, label: &str| div().id(SharedString::from(format!("{id}-{sid}"))).relative().child(probe(format!("{id}-{sid}"))).px(px(10.)).h(px(30.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(label.to_string());
-                macro_rules! close_and { ($f:expr) => {{ let s1 = sid.clone(); cx.listener(move |w: &mut Workspace, _: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut Context<Workspace>| { if let Some(u) = w.ui(&s1) { u.more_menu = false; } let f: &dyn Fn(&mut Workspace, &str, &mut Window, &mut Context<Workspace>) = &$f; f(w, &s1, window, cx); cx.notify(); }) }}; }
+                macro_rules! close_and { ($f:expr) => {{ let s1 = sid.clone(); cx.listener(move |w: &mut Workspace, _: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut Context<Workspace>| { if let Some(u) = w.ui(&s1) { u.more_menu = false; } let f: &dyn Fn(&mut Workspace, &str, &mut Window, &mut Context<Workspace>) = &$f; f(w, &s1, window, cx); w.redraw(w.chat_parts(), cx); }) }}; }
                 div().absolute().occlude().left(px(10.)).bottom(gpui_kit::relative(1.)).mb(px(6.)).w(px(220.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
                     .child(item("more-mic", "🎙 Dictate").on_click(close_and!(|w, s, window, cx| w.toggle_voice(s, window, cx))))
                     .child(item("more-restart", "↻ Restart Claude").on_click(close_and!(|w, s, _, cx| w.restart_session(s, cx))))
                     .child(item("more-improve", "✨ Improve the prompt").on_click(close_and!(|w, s, _, cx| w.improve(s, cx))))
                     .when(!s.convo.msgs.is_empty(), |d| d
-                        .child(item("more-expand", if expand { "⇱ Collapse tool calls" } else { "⇱ Expand tool calls" }).on_click(close_and!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.expand_all = !u.expand_all; u.ui_ver += 1; } cx.notify(); })))
+                        .child(item("more-expand", if expand { "⇱ Collapse tool calls" } else { "⇱ Expand tool calls" }).on_click(close_and!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.expand_all = !u.expand_all; u.ui_ver += 1; } w.redraw(w.chat_parts(), cx); })))
                         .child(item("more-find", "Search in this chat").on_click(close_and!(|w, s, window, cx| w.open_find(s, window, cx)))))
             })).capture_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, window, cx| { if w.vim_key(&s_v, &e.keystroke, window, cx) { cx.stop_propagation(); } })).flex().flex_col().gap(px(8.)).p(px(10.)).rounded(px(14.)).bg(t.island2).border_1().border_color(match (mode_col, focused) { (Some(c), true) => c.opacity(0.75), (Some(c), false) => c.opacity(0.4), (None, true) => t.clay.opacity(0.5), (None, false) => t.bd2 })
             .on_action(act_key!(CEnter, "enter")).on_action(act_key!(CNewline, "newline")).on_action(act_key!(CUp, "up")).on_action(act_key!(CDown, "down")).on_action(act_key!(CTab, "tab"))
             .on_action(act_key!(CShiftTab, "shifttab")).on_action(act_key!(CEsc, "esc")).on_action(act_key!(CRight, "right")).on_action(act_key!(CExpand, "expand")).on_action(act_key!(CBg, "bg"))
             .on_action(act_key!(CImprove, "improve")).on_action(act_key!(CChordX, "chordx")).on_action(act_key!(CChordS, "chords"))
             .when(!imgs.is_empty(), |d| d.child(div().flex().gap(px(6.)).flex_wrap().px(px(8.)).pt(px(6.)).children(imgs.iter().enumerate().map(|(i, u)| { let s1 = sid.clone(); div().relative().h(px(48.)).rounded(px(7.)).bg(t.chip).flex().items_center().when_some(rows::image_of(u), |d, im| d.child(gpui_kit::img(gpui_kit::ImageSource::Image(im)).h(px(48.)).rounded(px(7.))))
-                .child(div().id(SharedString::from(format!("rmimg-{i}"))).absolute().top(px(-5.)).right(px(-5.)).size(px(16.)).rounded(px(8.)).bg(t.bg).flex().items_center().justify_center().text_size(px(11.)).child("✕").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { if i < u.imgs.len() { u.imgs.remove(i); } } cx.notify(); }))) }))))
+                .child(div().id(SharedString::from(format!("rmimg-{i}"))).absolute().top(px(-5.)).right(px(-5.)).size(px(16.)).rounded(px(8.)).bg(t.bg).flex().items_center().justify_center().text_size(px(11.)).child("✕").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { if i < u.imgs.len() { u.imgs.remove(i); } } w.redraw(w.chat_parts(), cx); }))) }))))
             .child(div().relative().font_family(chat_font(&self.saved.settings.chat_font)).text_size(px(size)).line_height(px(size * 1.6))
                 .when_some(ghost, |d, g| d.child(div().absolute().top(px(2.)).left(px(4.)).right(px(4.)).pr(px(36.)).text_color(t.tx).opacity(0.5).max_h(px(size * 3.3)).overflow_hidden().child(g).child(div().id(SharedString::from(format!("take-sug-{sid}"))).relative().child(probe(format!("take-sug-{sid}"))).absolute().right_0().top(px(1.)).cursor_pointer().child(kbd(t, "→"))
                     // a tap on → takes the suggestion (as → or Tab does)
-                    .on_click(on!(|w, s, window, cx| { if let Some(g) = w.sess(s).and_then(|x| x.convo.suggestion.clone()) { w.set_text(s, &g, window, cx); if let Some(x) = w.sess_mut(s) { x.convo.suggestion = None; } cx.notify(); } })))))
+                    .on_click(on!(|w, s, window, cx| { if let Some(g) = w.sess(s).and_then(|x| x.convo.suggestion.clone()) { w.set_text(s, &g, window, cx); if let Some(x) = w.sess_mut(s) { x.convo.suggestion = None; } w.redraw(w.chat_parts(), cx); } })))))
                 .child({ let (ws, s9) = (cx.weak_entity(), sid.clone()); Textarea::new(&input).appearance(false).aria_label("Ask Claude").text_size(px(size)).on_paste(move |item, _window, cx| {
                     let mut images = vec![]; let mut paths = vec![];
                     for e in item.entries() { match e { gpui_kit::ClipboardEntry::Image(im) => images.push(rows::data_url(im.format, &im.bytes)), gpui_kit::ClipboardEntry::ExternalPaths(p) => paths.extend(p.paths().iter().cloned()), _ => {} } }
                     if images.is_empty() && paths.is_empty() { return false }
-                    let _ = ws.update(cx, |w, cx| { if let Some(u) = w.panes_ui.get_mut(&s9) { u.imgs.extend(images); } w.attach_paths(&s9, &paths, cx); cx.notify(); });
+                    let _ = ws.update(cx, |w, cx| { if let Some(u) = w.panes_ui.get_mut(&s9) { u.imgs.extend(images); } w.attach_paths(&s9, &paths, cx); w.redraw(w.chat_parts(), cx); });
                     true
                 }) }))
             .child(row)
@@ -1148,7 +1146,7 @@ impl Workspace {
             let (s1, s2) = (sid.clone(), sid.clone());
             out.push(div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().child(div().w(fit_w(420.)).p(px(18.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).flex().flex_col().gap(px(14.))
                 .child(div().child("Skip permissions starts Claude with --dangerously-skip-permissions: it runs any command and edits any file without asking. Continue?"))
-                .child(div().flex().gap(px(8.)).justify_end().child(ghost(t).id("byp-no").child("Cancel").on_click(cx.listener(move |w, _, _, cx| { w.confirm_bypass_for = None; let _ = &s1; cx.notify(); })))
+                .child(div().flex().gap(px(8.)).justify_end().child(ghost(t).id("byp-no").child("Cancel").on_click(cx.listener(move |w, _, _, cx| { w.confirm_bypass_for = None; let _ = &s1; w.redraw(w.chat_parts(), cx); })))
                     .child(primary(t).id("byp-yes").child("Continue").on_click(cx.listener(move |w, _, _, cx| { w.confirm_bypass_for = None; w.confirm_bypass = true; w.set_mode(&s2, "bypassPermissions", cx); }))))).into_any_element());
         }
         out
@@ -1232,11 +1230,16 @@ fn activity_line(t: &Theme, s: &Session) -> AnyElement {
         };
         el = el.child(div().flex_none().child(what));
     }
-    if let Some(stats) = turn_stats(s, crate::core::claude::now_ms()) { el = el.child(div().flex_none().text_color(t.fa).child(stats)); }
+    if let Some(stats) = turn_stats(s, crate::core::claude::now_ms()) { if let Some(t0) = s.convo.turn_t0 { crate::ui::kit::clock(t0, 1000); } el = el.child(div().flex_none().text_color(t.fa).child(stats)); }
     el.into_any_element()
 }
 /// "1m 4s · ↓ 2.3k tokens · esc to stop" for the turn in progress: its time, and the tokens Claude has written in it
 /// (counted from the text, thinking and tool calls so far, as the CLI estimates them while they stream).
+/// About how long a value is as text, without writing it out (a file Claude writes was turned into JSON at every drawing).
+fn json_len(v: &serde_json::Value) -> usize {
+    use serde_json::Value::*;
+    match v { Null | Bool(_) => 4, Number(_) => 3, String(s) => s.len() + 2, Array(a) => 2 + a.iter().map(|x| json_len(x) + 1).sum::<usize>(), Object(o) => 1 + o.iter().map(|(k, x)| k.len() + 4 + json_len(x)).sum::<usize>() }
+}
 pub fn turn_stats(s: &Session, now: u64) -> Option<String> {
     let t0 = s.convo.turn_t0?;
     let secs = now.saturating_sub(t0) / 1000;
@@ -1245,11 +1248,11 @@ pub fn turn_stats(s: &Session, now: u64) -> Option<String> {
     fn chars(m: &Msg) -> usize {
         match m {
             Msg::Text { text, .. } | Msg::Thinking { text, .. } => text.len(),
-            Msg::Tool(t) => t.input.as_ref().map(|i| i.to_string().len()).unwrap_or(0) + t.kids.iter().map(chars).sum::<usize>(),
+            Msg::Tool(t) => t.input.as_ref().map(json_len).unwrap_or(0) + t.kids.iter().map(chars).sum::<usize>(),
             _ => 0,
         }
     }
-    let n = s.convo.msgs[from..].iter().map(chars).sum::<usize>() / 4;
+    let n = s.convo.msgs.iter().skip(from).map(chars).sum::<usize>() / 4;
     Some(if n > 0 { format!("{time} · ↓ {} tokens · esc to stop", rows::fmt_k(n as u64)) } else { format!("{time} · esc to stop") })
 }
 /// Round meter: how full the context window is.

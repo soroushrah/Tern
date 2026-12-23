@@ -2,6 +2,7 @@
 //! (gpui-kit's test harness). Run with: cargo test uitests -- --test-threads=1
 use crate::ui::shell::Workspace;
 use gpui_kit::test::TestWindowExt;
+#[allow(unused_imports)] use crate::uihands::Hands;
 use gpui_kit::{point, px, size, AnyWindowHandle, AppContext, ElementId, Entity, SharedString, TestAppContext};
 use serde_json::json;
 
@@ -51,7 +52,7 @@ pub fn open_sized(cx: &mut TestAppContext, st: serde_json::Value, w: f32, hgt: f
     cx.update(|cx| { gpui_kit::init(cx); gpui_component::init(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx); crate::ui::choice::bind_keys(cx); crate::ui::webpanel::bind_keys(cx); crate::ui::actions::bind(cx, &crate::core::keymap::load().0);
         let _ = cx.text_system().add_fonts(crate::assets::FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()); });
     let mut ws = None;
-    let h = cx.open_window(size(px(w), px(hgt)), |window, cx| { let w = cx.new(|cx| Workspace::new(None, window, cx)); ws = Some(w.clone()); gpui_component::Root::new(w, window, cx) });
+    let h = cx.open_window(size(px(w), px(hgt)), |window, cx| { let w = cx.new(|cx| Workspace::new(None, window, cx)); ws = Some(w.clone()); let root = crate::ui::wins::PanelWin::main(w, cx); gpui_component::Root::new(root, window, cx) });
     // this window's own connection store (a test of the other Mac's store sets a global path meanwhile)
     let own = f.with_file_name(format!("{stem}.databases.json"));
     if let Some(w) = &ws { cx.update(|cx| w.update(cx, |w, _| { if w.db.store_path != own { w.db.store_path = own.clone(); w.db.store_at = None; w.db_refresh_store(); } })); }
@@ -61,16 +62,18 @@ pub fn open_sized(cx: &mut TestAppContext, st: serde_json::Value, w: f32, hgt: f
 fn id(s: &str) -> ElementId { ElementId::Name(SharedString::from(s.to_string())) }
 pub(crate) fn frame(cx: &mut TestAppContext, h: AnyWindowHandle) {
     // what the window's terminals' threads said meanwhile (termsurface::TEST_WAKES)
-    cx.update_window(h, |root, _, cx| { if let Ok(r) = root.downcast::<gpui_component::Root>() { let v = r.read(cx).view().clone(); if let Ok(w) = v.downcast::<Workspace>() { w.update(cx, |w, cx| w.pump_test_terms(cx)); } } }).unwrap();
-    cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); }
+    cx.update_window(h, |root, _, cx| { if let Ok(r) = root.downcast::<gpui_component::Root>() { let v = r.read(cx).view().clone(); if let Some(w) = v.downcast::<crate::ui::wins::PanelWin>().ok().and_then(|p| p.read(cx).ws.upgrade()) { w.update(cx, |w, cx| w.pump_test_terms(cx)); } } }).unwrap();
+    // as the app draws, then compared with the window built from scratch (uihands.rs)
+    for _ in 0..2 { cx.update_window(h, |_, window, cx| window.app_frame(cx)).unwrap(); cx.run_until_parked(); }
+    cx.update_window(h, |_, window, cx| window.checked_frame(cx)).unwrap(); }
 fn draft(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> String { cx.read(|cx| ws.read(cx).panes_ui.get("s").map(|u| u.input.read(cx).value().to_string()).unwrap_or_default()) }
 fn focus_box(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>) {
     cx.update_window(h, |_, window, cx| { window.activate_window(); window.click(id("input-state"), cx); }).unwrap();
     frame(cx, h);
     let _ = ws;
 }
-fn input(cx: &mut TestAppContext, h: AnyWindowHandle, t: &str) { cx.update_window(h, |_, window, cx| window.input(t, cx)).unwrap(); cx.run_until_parked(); }
-pub(crate) fn press(cx: &mut TestAppContext, h: AnyWindowHandle, k: &str) { cx.update_window(h, |_, window, cx| window.press(k, cx)).unwrap(); cx.run_until_parked(); frame(cx, h); }
+fn input(cx: &mut TestAppContext, h: AnyWindowHandle, t: &str) { cx.update_window(h, |_, window, cx| window.hand_input(t, cx)).unwrap(); cx.run_until_parked(); }
+pub(crate) fn press(cx: &mut TestAppContext, h: AnyWindowHandle, k: &str) { cx.update_window(h, |_, window, cx| window.hand_press(k, cx)).unwrap(); cx.run_until_parked(); frame(cx, h); }
 
 #[gpui_kit::test]
 fn selecting_across_messages_copies_the_text(cx: &mut TestAppContext) {
@@ -78,7 +81,7 @@ fn selecting_across_messages_copies_the_text(cx: &mut TestAppContext) {
     frame(cx, h);
     let pr = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(n, _)| n.contains(k)).map(|(_, b)| *b)).unwrap_or_else(|| panic!("{k} not drawn"));
     let (a, b) = (pr("s:1:md"), pr("s:3:md"));
-    cx.update_window(h, |_, window, cx| window.drag(point(a.origin.x + px(1.), a.origin.y + px(6.)), point(b.origin.x + b.size.width - px(2.), b.origin.y + b.size.height - px(4.)), cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.hand_drag(point(a.origin.x + px(1.), a.origin.y + px(6.)), point(b.origin.x + b.size.width - px(2.), b.origin.y + b.size.height - px(4.)), cx)).unwrap();
     cx.run_until_parked();
     let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
     assert!(clip.contains("Alpha answer line") && clip.contains("second question") && clip.contains("Omega"), "copied: {clip:?}");
@@ -126,7 +129,7 @@ fn dragging_from_the_empty_margin_selects_from_the_nearest_line(cx: &mut TestApp
     let pr = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(n, _)| n.contains(k)).map(|(_, b)| *b)).unwrap_or_else(|| panic!("{k} not drawn"));
     let (a, b) = (pr("s:1:md"), pr("s:3:md"));
     // start left of the text (the margin), end right of the last line, past its end
-    cx.update_window(h, |_, window, cx| window.drag(point(a.origin.x - px(8.), a.origin.y + px(6.)), point(b.origin.x + b.size.width + px(6.), b.origin.y + px(6.)), cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.hand_drag(point(a.origin.x - px(8.), a.origin.y + px(6.)), point(b.origin.x + b.size.width + px(6.), b.origin.y + px(6.)), cx)).unwrap();
     cx.run_until_parked();
     let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
     assert!(clip.starts_with("Alpha") && clip.contains("Omega answer line"), "copied: {clip:?}");
@@ -141,7 +144,7 @@ fn wide_chat_margin_drag_selects_text_not_the_whole_chat(cx: &mut TestAppContext
     let pr = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(n, _)| n.contains(k)).map(|(_, b)| *b)).unwrap_or_else(|| panic!("{k} not drawn"));
     let (a, b) = (pr("s:1:md"), pr("s:3:md"));
     assert!(a.origin.x > px(150.), "the chat is centred with wide margins: {:?}", a.origin.x);
-    cx.update_window(h, |_, window, cx| window.drag(point(a.origin.x - px(120.), a.origin.y + px(6.)), point(b.origin.x + b.size.width + px(100.), b.origin.y + px(6.)), cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.hand_drag(point(a.origin.x - px(120.), a.origin.y + px(6.)), point(b.origin.x + b.size.width + px(100.), b.origin.y + px(6.)), cx)).unwrap();
     cx.run_until_parked();
     let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
     assert!(clip.starts_with("Alpha") && clip.contains("Omega answer line") && !clip.contains("first question"), "copied: {clip:?}");
@@ -217,13 +220,13 @@ fn a_question_card_can_be_selected_and_copied(cx: &mut TestAppContext) {
     // drag over the question text
     let qb = get("s:1:aq");
     let (a, b) = (point(qb.origin.x + px(2.), qb.origin.y + px(8.)), point(qb.origin.x + px(120.), qb.origin.y + px(8.)));
-    cx.update_window(h, |_, window, cx| window.drag(a, b, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| window.hand_drag(a, b, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
     let sel = cx.update_window(h, |_, window, cx| gpui_base::TextSelection::selected_text(window, cx)).unwrap();
     assert!(!sel.trim().is_empty() && "Which database should the app use?".starts_with(sel.trim()), "the question's text is selected: {sel:?}");
     // a drag over an option's text selects it and does not answer
     let ob = get("s:1:qo0.0");
     let (a, b) = (point(ob.origin.x + px(60.), ob.origin.y + ob.size.height / 2. - px(6.)), point(ob.origin.x + px(110.), ob.origin.y + ob.size.height / 2. - px(6.)));
-    cx.update_window(h, |_, window, cx| window.drag(a, b, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| window.hand_drag(a, b, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
     let sel = cx.update_window(h, |_, window, cx| gpui_base::TextSelection::selected_text(window, cx)).unwrap();
     assert!(!sel.trim().is_empty() && "Postgres".contains(sel.trim()), "the option's text is selected: {sel:?}");
     assert!(sent(cx, &ws).iter().all(|v| v["type"] != "control_response"), "selecting an option's text does not answer");
@@ -242,7 +245,7 @@ pub(crate) fn click(cx: &mut TestAppContext, h: AnyWindowHandle, name: &str) {
     frame(cx, h);
     let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn; drawn: {:?}", crate::ui::kit::PROBES.with(|p| p.borrow().keys().cloned().collect::<Vec<_>>())));
     let c = point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.);
-    cx.update_window(h, |_, window, cx| window.drag(c, c, cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.hand_drag(c, c, cx)).unwrap();
     cx.run_until_parked(); frame(cx, h);
 }
 
@@ -358,7 +361,7 @@ fn clicking_a_file_name_in_a_reply_opens_it(cx: &mut TestAppContext) {
     // "It is in " is about 9 characters: click a little to the right of that
     for dx in [70.0f32, 80., 90., 100.] {
         let pt = point(b.origin.x + px(dx), b.origin.y + px(10.));
-        cx.update_window(h, |_, window, cx| window.drag(pt, pt, cx)).unwrap(); cx.run_until_parked();
+        cx.update_window(h, |_, window, cx| window.hand_drag(pt, pt, cx)).unwrap(); cx.run_until_parked();
         if cx.read(|cx| ws.read(cx).project().unwrap().active.clone()).is_some() { break }
     }
     let active = cx.read(|cx| ws.read(cx).project().unwrap().active.clone()).unwrap_or_default();
@@ -377,13 +380,13 @@ fn panel_edges_resize_and_panes_swap_by_dragging(cx: &mut TestAppContext) {
     let pr = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn"));
     let before = cx.read(|cx| ws.read(cx).saved.layout.claude);
     let r = pr("rz-claude"); let c = point(r.origin.x + px(4.), r.origin.y + px(100.));
-    cx.update_window(h, |_, window, cx| window.drag(c, point(c.x - px(110.), c.y), cx)).unwrap(); cx.run_until_parked();
+    cx.update_window(h, |_, window, cx| window.hand_drag(c, point(c.x - px(110.), c.y), cx)).unwrap(); cx.run_until_parked();
     let after = cx.read(|cx| ws.read(cx).saved.layout.claude);
     assert!((after - before - 100.).abs() < 2., "the Claude panel grew by the drag (zoom 1.1): {before} → {after}");
     // drag the first pane's grip onto the second pane
     let g = pr("grip-s"); let to = pr("grip-s2");
     let from = point(g.origin.x + g.size.width / 2., g.origin.y + g.size.height / 2.);
-    cx.update_window(h, |_, window, cx| window.drag(from, point(to.origin.x + px(200.), to.origin.y + px(200.)), cx)).unwrap(); cx.run_until_parked();
+    cx.update_window(h, |_, window, cx| window.hand_drag(from, point(to.origin.x + px(200.), to.origin.y + px(200.)), cx)).unwrap(); cx.run_until_parked();
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().panes.clone()), vec!["s2".to_string(), "s".to_string()]);
 }
 
@@ -813,7 +816,7 @@ fn a_new_version_is_offered_and_waits_for_claude(cx: &mut TestAppContext) {
     click(cx, h, "st-update");
     assert!(cx.read(|cx| ws.read(cx).upd.card));
     // Claude is working: updating waits for it (nothing is downloaded or restarted yet)
-    cx.update(|cx| ws.update(cx, |w, _| { w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Working; }));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Working; cx.notify(); }));
     click(cx, h, "upd-now");
     assert_eq!(cx.read(|cx| ws.read(cx).upd.st.clone()), St::Waiting(l.clone()));
     click(cx, h, "upd-cancel");
@@ -887,7 +890,7 @@ fn a_popup_keeps_clicks_and_scrolling_away_from_what_is_behind(cx: &mut TestAppC
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, _| { let _ = window; assert!(w.overlay.is_some(), "settings still open"); })).unwrap();
     // a click on the dimmed background closes the popup, and does not press the button behind it
     let n = cx.read(|cx| ws.read(cx).project().unwrap().sessions.len());
-    cx.update_window(h, |_, window, cx| window.drag(new_btn, new_btn, cx)).unwrap(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| window.hand_drag(new_btn, new_btn, cx)).unwrap(); frame(cx, h);
     assert!(cx.read(|cx| ws.read(cx).overlay.is_none()), "the click closed the popup");
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().sessions.len()), n, "the New session button behind the popup was not pressed");
     assert_eq!(last_answer_y(cx, h), before, "the chat behind the popup did not scroll");
@@ -1338,7 +1341,7 @@ fn a_selection_in_a_long_chat_survives_scrolling_far_away(cx: &mut TestAppContex
     let (last, b) = *drawn(cx).iter().filter(|(_, b)| b.origin.y > px(0.) && b.origin.y < px(850.)).last().expect("a question on screen");
     assert_eq!(last, 78, "the chat starts at its end");
     let y = b.origin.y + px(10.);
-    cx.update_window(h, |_, window, cx| window.drag(point(b.origin.x + px(2.), y), point(b.origin.x + px(300.), y), cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| window.hand_drag(point(b.origin.x + px(2.), y), point(b.origin.x + px(300.), y), cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
     assert!(sel(cx).contains("Question number 39"), "selected: {:?}", sel(cx));
     // scroll up about 30 screens' worth, in trackpad-sized steps
     let at = point(b.origin.x + px(100.), px(300.));
@@ -1410,7 +1413,7 @@ fn a_selection_stays_in_its_own_chat_when_two_are_side_by_side(cx: &mut TestAppC
         let mut v: Vec<usize> = crate::ui::kit::PROBES.with(|p| p.borrow().keys().filter(|k| k.starts_with(pre) && k.ends_with(":u")).filter_map(|k| k.split(':').nth(1)?.parse().ok()).collect()); v.sort(); v };
     let rows = shown(cx, "s:");
     let (a, b) = (get(&format!("s:{}:u", rows[rows.len().saturating_sub(3)])), get(&format!("s:{}:u", rows[rows.len() - 1])));
-    cx.update_window(h, |_, window, cx| window.drag(point(a.origin.x + px(2.), a.origin.y + px(8.)), point(b.origin.x + px(60.), b.origin.y + px(8.)), cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.hand_drag(point(a.origin.x + px(2.), a.origin.y + px(8.)), point(b.origin.x + px(60.), b.origin.y + px(8.)), cx)).unwrap();
     cx.run_until_parked(); frame(cx, h);
     let t = sel(cx);
     assert!(t.contains("Left question") && t.contains("Left answer"), "the left chat is selected: {t:?}");
@@ -1421,7 +1424,7 @@ fn a_selection_stays_in_its_own_chat_when_two_are_side_by_side(cx: &mut TestAppC
     assert!(all.contains("Left") && !all.contains("Right"), "select all takes the left chat only: {all:?}");
     // and the right chat selects on its own
     let r = { let rr = shown(cx, "s2:"); get(&format!("s2:{}:u", rr[rr.len() - 1])) };
-    cx.update_window(h, |_, window, cx| window.drag(point(r.origin.x + px(2.), r.origin.y + px(8.)), point(r.origin.x + px(80.), r.origin.y + px(8.)), cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.hand_drag(point(r.origin.x + px(2.), r.origin.y + px(8.)), point(r.origin.x + px(80.), r.origin.y + px(8.)), cx)).unwrap();
     cx.run_until_parked(); frame(cx, h);
     let t = sel(cx);
     assert!(t.contains("Right") && !t.contains("Left"), "only the right chat now: {t:?}");
@@ -1445,7 +1448,7 @@ fn shift_click_beside_the_text_still_extends_the_selection(cx: &mut TestAppConte
     let q = |i: usize| get(&format!("s:{}:u", i * 2));
     // (two questions both on screen at the bottom of the chat)
     let a = q(5);
-    cx.update_window(h, |_, window, cx| window.drag(point(a.origin.x + px(2.), a.origin.y + px(8.)), point(a.origin.x + px(40.), a.origin.y + px(8.)), cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.hand_drag(point(a.origin.x + px(2.), a.origin.y + px(8.)), point(a.origin.x + px(40.), a.origin.y + px(8.)), cx)).unwrap();
     cx.run_until_parked(); frame(cx, h);
     assert!(!sel(cx).is_empty());
     // the empty space left of a later question (questions sit on the right)
@@ -1555,32 +1558,6 @@ fn the_tiny_toolbar_keeps_its_tools_in_a_menu(cx: &mut TestAppContext) {
     assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("more-s") && !p.borrow().contains_key("mic-s")), "⋯ instead of the small tools");
     click(cx, cx.windows()[0], "more-s");
     assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("more-restart-s") && p.borrow().contains_key("more-find-s")), "the menu lists them");
-}
-
-/// A conversation is drawn again only when it changes: a redraw elsewhere in the window (a spinner, typing, Claude
-/// working in another session) reuses its last drawing. Rebuilding every visible chat on every frame made scrolling lag.
-#[gpui_kit::test]
-fn a_conversation_is_not_redrawn_when_something_else_changes(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, long_chat());
-    frame(cx, h); frame(cx, h);
-    // the way the app draws a frame (the test helper's render_frame refreshes, which ignores every cache)
-    let draw = |cx: &mut TestAppContext| { cx.run_until_parked(); cx.update_window(h, |_, window, cx| { window.draw(cx).clear(cx); }).unwrap(); cx.run_until_parked(); };
-    draw(cx); draw(cx);
-    let n = || crate::ui::chat::LIST_RENDERS.with(|c| c.get());
-    let before = n();
-    // the window redraws for something else, several times
-    for _ in 0..5 { cx.update(|cx| ws.update(cx, |w, cx| { w.flash("hello", cx); cx.notify(); })); draw(cx); }
-    assert_eq!(n(), before, "the conversation kept its drawing");
-    // the conversation itself changes: it is drawn again, with the new message
-    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s") { s.convo.msgs.push(crate::core::claude::Msg::User { text: "new question".into(), images: vec![] }); } cx.notify(); }));
-    draw(cx);
-    assert!(n() > before, "a change in the conversation draws it again");
-    // a working session's conversation moves with the spinner steps
-    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s") { s.convo.status = crate::core::session::Status::Working; } cx.notify(); }));
-    draw(cx);
-    let b2 = n();
-    cx.update(|cx| ws.update(cx, |w, cx| w.tick_animations(cx))); draw(cx);
-    assert!(n() > b2, "the spinner step redraws the working conversation");
 }
 
 /// Keys typed in a terminal reach the program, not the IDE: Tab completes (it used to move the focus), ⌃R searches
@@ -1864,11 +1841,17 @@ fn switching_projects_shows_the_other_projects_files(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(other);
 }
 
+/// The Workspace a window shows.
+pub(crate) fn workspace(root: &gpui_kit::AnyView, cx: &gpui_kit::App) -> Option<Entity<Workspace>> {
+    let v = root.clone().downcast::<gpui_component::Root>().ok()?.read(cx).view().clone();
+    v.downcast::<crate::ui::wins::PanelWin>().ok()?.read(cx).ws.upgrade()
+}
+
 /// Wait for something that comes from the network (real threads), drawing meanwhile. Up to 30 seconds by the clock
 /// (a busy CI machine draws frames slowly: counting frames gave up too early there).
 pub(crate) fn wait_for(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, f: impl Fn(&mut TestAppContext) -> bool) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while std::time::Instant::now() < until { cx.update_window(h, |root, window, cx| { if let Ok(ws) = root.downcast::<gpui_component::Root>() { let v = ws.read(cx).view().clone(); if let Ok(w) = v.downcast::<Workspace>() { w.update(cx, |w, cx| w.pump_remote(window, cx)); } } }).unwrap(); frame(cx, h); if f(cx) { return } std::thread::sleep(std::time::Duration::from_millis(30)); }
+    while std::time::Instant::now() < until { cx.update_window(h, |root, window, cx| { if let Some(w) = workspace(&root, cx) { w.update(cx, |w, cx| w.pump_remote(window, cx)); } }).unwrap(); frame(cx, h); if f(cx) { return } std::thread::sleep(std::time::Duration::from_millis(30)); }
     panic!("never happened: {what}");
 }
 
@@ -1876,7 +1859,7 @@ pub(crate) fn wait_for(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, 
 fn wait_live(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, f: impl Fn(&mut TestAppContext) -> bool) {
     for _ in 0..300 {
         let evs: Vec<_> = std::mem::take(&mut *crate::core::remote::TEST_ENGINE_Q.lock().unwrap());
-        if !evs.is_empty() { cx.update_window(h, |root, window, cx| { if let Ok(ws) = root.downcast::<gpui_component::Root>() { let v = ws.read(cx).view().clone(); if let Ok(w) = v.downcast::<Workspace>() { w.update(cx, |w, cx| for (id, e) in evs { w.on_engine(id, e, window, cx); }); } } }).unwrap(); }
+        if !evs.is_empty() { cx.update_window(h, |root, window, cx| { if let Some(w) = workspace(&root, cx) { w.update(cx, |w, cx| for (id, e) in evs { w.on_engine(id, e, window, cx); }); } }).unwrap(); }
         wait_for(cx, h, what, |_| true); if f(cx) { return } std::thread::sleep(std::time::Duration::from_millis(30));
     }
     panic!("never happened: {what}");
@@ -2958,7 +2941,7 @@ fn risky_statements_are_asked_about_first(cx: &mut TestAppContext) {
     assert_eq!(run(cx, "dbp", "UPDATE orders SET qty = 2 WHERE id = 4").as_deref(), Some("A production database"));
     assert!(run(cx, "dbp", "ALTER TABLE orders ADD x INT").unwrap().contains("saved at once"), "a schema change commits at once: said first");
     // quitting with changes not committed is asked about
-    cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| { w.db.confirm = None; let k = w.db_shown().map(|t| w.db_tab_key(&t)).unwrap(); assert!(k.starts_with("dbp#"), "a console has its own session: {k}"); w.db.tx.insert(k, (true, 2)); w.quit_or_ask(cx); })).unwrap();
+    cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| { w.db.confirm = None; let k = w.db_shown().map(|t| w.db_tab_key(&t)).unwrap(); assert!(k.starts_with("dbp#"), "a console has its own session: {k}"); w.db.tx.insert(k, (true, 2)); w.quit_or_ask(cx); cx.notify(); })).unwrap();
     frame(cx, h);
     assert_eq!(cx.read(|cx| ws.read(cx).db.confirm.as_ref().map(|c| (c.title.clone(), c.act.clone()))), Some(("2 changes not committed".to_string(), crate::ui::db::Act::Quit)));
     assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("db-commit")), "the Commit / Roll back bar shows");
@@ -3001,7 +2984,7 @@ fn claudes_database_changes_run_without_asking_when_set_to_auto(cx: &mut TestApp
     st["projects"][0]["sessions"][0]["msgs"] = json!([{"kind":"user","text":"go"}]);
     let (h, ws) = open(cx, st);
     let perm = |rid: &str, sql: &str| crate::core::claude::Ev::Perm { request_id: rid.into(), tool: "mcp__tern-db__db_execute".into(), input: json!({"connection": "dba", "sql": sql}), tool_use_id: None, suggestions: vec![] };
-    let send = |cx: &mut TestAppContext, e: crate::core::claude::Ev| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.apply_ev("s", e, window, cx))).unwrap(); frame(cx, h); };
+    let send = |cx: &mut TestAppContext, e: crate::core::claude::Ev| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.apply_ev("s", e, window, cx); cx.notify(); })).unwrap(); frame(cx, h); };
     // a data change: Auto, answered by Tern
     send(cx, perm("r1", "UPDATE orders SET qty = 2 WHERE id = 4"));
     let r = sent(cx, &ws).into_iter().find(|v| v["type"] == "control_response" && v["response"]["request_id"] == "r1").expect("answered by itself");
@@ -3015,7 +2998,7 @@ fn claudes_database_changes_run_without_asking_when_set_to_auto(cx: &mut TestApp
 #[gpui_kit::test]
 fn a_sql_console_is_one_click_away(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, db_state(json!([db_conn("dbl", "local")])));
-    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.show_claude = false; cx.notify(); }));
     click(cx, h, "rail-db");
     click(cx, h, "db-empty-sql");
     assert_eq!(cx.read(|cx| ws.read(cx).db.tabs.len()), 1, "the empty view's button (Claude hidden: the middle shows it)");
@@ -3045,7 +3028,7 @@ fn databases_without_a_tab_give_claude_the_middle(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_console_chooses_where_it_runs_and_how_it_commits(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, db_state(json!([db_conn("dba", "local"), db_conn("dbb", "staging")])));
-    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.show_claude = false; cx.notify(); }));
     click(cx, h, "rail-db");
     click(cx, h, "db-new-sql");
     let tab = cx.read(|cx| ws.read(cx).db_shown().unwrap());
@@ -3056,7 +3039,7 @@ fn a_console_chooses_where_it_runs_and_how_it_commits(cx: &mut TestAppContext) {
     click(cx, h, "db-auto");
     assert!(cx.read(|cx| ws.read(cx).db_tab_cfg(&tab).unwrap().auto_commit()), "this console: auto commit");
     // with changes waiting, it can't move before Commit / Roll back
-    cx.update(|cx| ws.update(cx, |w, _| { let k = w.db_tab_key(&tab); w.db.tx.insert(k, (true, 1)); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { let k = w.db_tab_key(&tab); w.db.tx.insert(k, (true, 1)); cx.notify(); }));
     click(cx, h, "db-manual");
     assert!(cx.read(|cx| ws.read(cx).db_tab_cfg(&tab).unwrap().auto_commit()), "refused: commit or roll back first");
 }
@@ -3068,7 +3051,7 @@ fn the_sql_console_completes_tables_and_columns(cx: &mut TestAppContext) {
     use crate::core::db::complete::TableCols;
     use crate::core::db::driver::{Column, TableInfo};
     let (h, ws) = open(cx, db_state(json!([db_conn("dbl", "local")])));
-    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.show_claude = false; cx.notify(); }));
     click(cx, h, "rail-db");
     // what the tree already knows (no server in tests)
     cx.update(|cx| ws.update(cx, |w, _| {
@@ -3127,7 +3110,7 @@ fn a_sqlite_file_opens_with_its_chart_and_time_range(cx: &mut TestAppContext) {
         INSERT INTO metrics (ts, cpu, host) VALUES (datetime('now','-30 minutes'), 0.5, 'a'), (datetime('now','-20 minutes'), 0.7, 'a'), (datetime('now','-10 minutes'), 0.6, 'b'),
         (datetime('now','-3 days'), 0.2, 'a'), (datetime('now','-40 days'), 0.1, 'b');").unwrap(); }
     let (h, ws) = open(cx, db_state(json!([])));
-    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.show_claude = false; cx.notify(); }));
     let path = file.to_string_lossy().to_string();
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.db_open_file(&path, window, cx))).unwrap();
     let conn = cx.read(|cx| ws.read(cx).db_conns().into_iter().find(|c| c.file == path).expect("a connection to the file").id);
@@ -3170,7 +3153,7 @@ fn a_vector_collection_finds_similar_records_and_deletes_after_asking(cx: &mut T
     f.on("POST", "/collections/docs/points/delete", 200, r#"{"result":{"operation_id":1,"status":"completed"},"status":"ok"}"#);
     let conn = json!({"id": "dbq", "name": "vectors", "engine": "qdrant", "flavor": "qdrant", "host": f.addr, "port": 0, "user": "", "database": "", "env": "local"});
     let (h, ws) = open(cx, db_state(json!([conn])));
-    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.show_claude = false; cx.notify(); }));
     click(cx, h, "rail-db");
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.db_open_table("dbq", "default", "docs", None, window, cx))).unwrap();
     let tab = cx.read(|cx| ws.read(cx).db_shown().unwrap());
@@ -3354,7 +3337,7 @@ fn a_remote_projects_connection_is_kept_on_the_other_mac(cx: &mut TestAppContext
     let (h, ws) = open(cx, st);
     // from here on, the in-process "other Mac" keeps its own store
     *crate::core::db::store::PATH_OVERRIDE.lock().unwrap() = Some(host_store.clone());
-    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.show_claude = false; cx.notify(); }));
     click(cx, h, "rail-db");
     click(cx, h, "db-add"); click(cx, h, "dbtype-mariadb");
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let n = w.db.dlg.as_ref().unwrap().name.clone(); n.update(cx, |s, cx| s.set_value("on the other Mac", window, cx)); })).unwrap();
@@ -3417,7 +3400,7 @@ fn docker_shows_containers_and_asks_before_removing(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_bin, log) = fake_docker();
     let (h, ws) = open(cx, state(json!([]), json!({})));
-    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.show_claude = false; cx.notify(); }));
     click(cx, h, "rail-docker");
     wait_for(cx, h, "the containers", |cx| cx.read(|cx| matches!(ws.read(cx).docker.snaps.get("here"), Some(Ok(_)))));
     frame(cx, h);
@@ -3467,7 +3450,7 @@ fn web_pages_bookmarks_and_popups(cx: &mut TestAppContext) {
     click(cx, h, "web-go");
     let tab = cx.read(|cx| ws.read(cx).web.tabs.iter().map(|t| t.url.clone()).collect::<Vec<_>>());
     assert_eq!(tab, vec!["http://localhost:3000".to_string()]);
-    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.show_claude = false; cx.notify(); }));
     frame(cx, h);
     assert!(drawn("web-chrome") && drawn("web-copy") && drawn("rail-webtabs"), "the page's bar, and the rail can hide pages");
     // keep it: in this project's folder, then in every project
@@ -3610,7 +3593,7 @@ fn a_remote_projects_docker_is_the_other_macs(cx: &mut TestAppContext) {
     let mut st = state(json!([]), json!({}));
     st["projects"][0]["root"] = json!(crate::core::remote::join(&home.id, &home.dir.to_string_lossy()));
     let (h, ws) = open(cx, st);
-    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.show_claude = false; cx.notify(); }));
     click(cx, h, "rail-docker");
     // the first ask can come before the link is up: the panel asks again every few seconds
     for _ in 0..400 { if cx.read(|cx| matches!(ws.read(cx).docker.snaps.get(&format!("m:{}", home.id)), Some(Ok(_)))) { break } cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.pump_remote(window, cx); w.dk_refresh(false); })).unwrap(); std::thread::sleep(std::time::Duration::from_millis(30)); }
@@ -4418,7 +4401,7 @@ fn the_tree_and_open_files_follow_changes_made_outside_tern(cx: &mut TestAppCont
     // deleted while open: the tab says so; saving puts it back
     std::fs::remove_file(&a).unwrap();
     wait_for(cx, h, "the deleted bar", |cx| { flush(cx); cx.read(|cx| ws.read(cx).editors.gone.contains(&a)) });
-    cx.update(|cx| ws.update(cx, |w, cx| { let _ = w.editors.save(&a, cx); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { let _ = w.editors.save(&a, cx); cx.notify(); }));
     assert!(std::path::Path::new(&a).exists() && !cx.read(|cx| ws.read(cx).editors.gone.contains(&a)), "saved back");
     // not watched (as on an older Mac): Reload All from Disk (⌥⌘Y) and coming back to Tern read it all again
     cx.update(|cx| ws.update(cx, |w, _| { w.tree.watched.take(); for (r, _) in w.tree.watched_all.drain() { crate::core::fswatch::unwatch(&r); } }));
@@ -5688,7 +5671,7 @@ fn review_070_a_drag_inside_an_older_message_still_selects_its_text(cx: &mut Tes
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"first question about the login"},{"kind":"text","text":"an answer"},{"kind":"user","text":"second question"},{"kind":"text","text":"another"}]), json!({})));
     frame(cx, h); frame(cx, h);
     let a = rv070_probe("s:0:u");
-    cx.update_window(h, |_, window, cx| window.drag(point(a.origin.x + px(1.), a.origin.y + a.size.height / 2.), point(a.origin.x + a.size.width - px(1.), a.origin.y + a.size.height / 2.), cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.hand_drag(point(a.origin.x + px(1.), a.origin.y + a.size.height / 2.), point(a.origin.x + a.size.width - px(1.), a.origin.y + a.size.height / 2.), cx)).unwrap();
     cx.run_until_parked(); frame(cx, h);
     let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
     println!("OBS copied by the drag: {clip:?}; tapped: {:?}", cx.read(|cx| ws.read(cx).panes_ui.values().map(|u| u.tapped).collect::<Vec<_>>()));
@@ -5696,7 +5679,7 @@ fn review_070_a_drag_inside_an_older_message_still_selects_its_text(cx: &mut Tes
     // a double click on a word still picks the word
     let b = rv070_probe("s:0:u");
     let at = point(b.origin.x + px(12.), b.origin.y + b.size.height / 2.);
-    cx.update_window(h, |_, window, cx| { window.drag(at, at, cx); }).unwrap();
+    cx.update_window(h, |_, window, cx| { window.hand_drag(at, at, cx); }).unwrap();
     cx.run_until_parked();
 }
 
@@ -5712,7 +5695,7 @@ fn review_070_a_press_elsewhere_hides_an_older_messages_buttons_again(cx: &mut T
     // a press on Claude's answer below it
     let m = crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(n, _)| n.contains("s:1:md")).map(|(_, b)| *b)).expect("the answer");
     let c = point(m.origin.x + px(4.), m.origin.y + m.size.height / 2.);
-    cx.update_window(h, |_, window, cx| window.drag(c, c, cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.hand_drag(c, c, cx)).unwrap();
     cx.run_until_parked();
     crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
     let still = crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("ua-edit-0"));
@@ -5964,12 +5947,12 @@ fn review_072_a_press_just_beside_the_resize_grip_grabs_it(cx: &mut TestAppConte
     let before = cx.read(|cx| ws.read(cx).saved.layout.claude);
     // the control: a drag that starts inside the gap
     let c = point(r.origin.x + r.size.width / 2., r.origin.y + px(100.));
-    cx.update_window(h, |_, window, cx| window.drag(c, point(c.x - px(55.), c.y), cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| window.hand_drag(c, point(c.x - px(55.), c.y), cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
     let mid = cx.read(|cx| ws.read(cx).saved.layout.claude);
     // 3 points left of the gap (inside "16 points")
     let r = rv070_probe("rz-claude");
     let c = point(r.origin.x - px(3.), r.origin.y + px(100.));
-    cx.update_window(h, |_, window, cx| window.drag(c, point(c.x - px(55.), c.y), cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| window.hand_drag(c, point(c.x - px(55.), c.y), cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
     let after = cx.read(|cx| ws.read(cx).saved.layout.claude);
     println!("OBS the grip is {:?} wide; the Claude panel: {before} → {mid} (a drag from inside the gap) → {after} (a drag from 3 points beside it)", r.size.width);
     assert!((mid - before).abs() > 20., "the control: a drag from inside the gap resizes");
@@ -6000,7 +5983,7 @@ fn review_072_the_key_rows_arrows_follow_application_cursor_mode(cx: &mut TestAp
     wait_for(cx, h, "the arrow arrived", |cx| cx.read(|cx| { let s = ws.read(cx).terms[0].surf.screen().screen().contents(); s.contains("^[[A") || s.contains("^[OA") }));
     let screen = cx.read(|cx| ws.read(cx).terms[0].surf.screen().screen().contents());
     // ⇞ on an alternate screen (less, vim, Claude Code's own screen): what it does
-    cx.update(|cx| ws.update(cx, |w, cx| { let p = &mut w.terms[0].surf.screen(); p.process(b"\x1b[?1049h"); let before = p.screen().scrollback(); let _ = cx; println!("OBS alternate screen: {}, scrollback before ⇞: {before}", p.screen().alternate_screen()); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { let p = &mut w.terms[0].surf.screen(); p.process(b"\x1b[?1049h"); let before = p.screen().scrollback(); cx.notify(); println!("OBS alternate screen: {}, scrollback before ⇞: {before}", p.screen().alternate_screen()); }));
     click(cx, h, "tk-pgup");
     let sb = cx.read(|cx| ws.read(cx).terms[0].surf.screen().screen().scrollback());
     println!("OBS the keyboard's ↑ in this mode sends {by_keyboard:?}; the row's ↑ arrived as {}; ⇞ on an alternate screen moved the view by {sb} lines and sent nothing", if screen.contains("^[OA") { "^[OA" } else { "^[[A" });
@@ -6041,7 +6024,7 @@ fn review_072_a_tap_in_the_slash_menu_takes_the_row_and_a_tap_outside_closes_it(
     // a tap outside: on Claude's answer
     let m = crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(k, _)| k.contains("s:1:md")).map(|(_, b)| *b)).expect("the answer");
     let c = point(m.origin.x + px(4.), m.origin.y + m.size.height / 2.);
-    cx.update_window(h, |_, window, cx| window.drag(c, c, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| window.hand_drag(c, c, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
     let closed = cx.update(|cx| ws.update(cx, |w, _| w.slash_items_pub("s").is_empty()));
     let kept = draft(cx, &ws);
     // typing on opens it again; a tap on one of its rows takes that command
@@ -6064,7 +6047,7 @@ fn review_072_a_tap_in_the_slash_menu_takes_the_row_and_a_tap_outside_closes_it(
     let at = on.expect("the pointer never came onto a row of the menu");
     let at = point(at.x, at.y - px(10.));
     let before = draft(cx, &ws);
-    cx.update_window(h, |_, window, cx| window.drag(at, at, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| window.hand_drag(at, at, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
     let (after, choice, open_now) = (draft(cx, &ws), cx.read(|cx| ws.read(cx).choice.as_ref().map(|c| c.kind)), cx.update(|cx| ws.update(cx, |w, _| w.slash_items_pub("s").len())));
     println!("OBS a tap outside closed it: {closed} (the box keeps {kept:?}); a tap in the box then: {after_box_tap} rows; after two backspaces the rows are {rows:?}; a tap on that row at {at:?}: the box {before:?} → {after:?}, a picker {choice:?}, rows now {open_now}");
     assert!(closed, "a tap outside did not close the / menu");
@@ -6128,7 +6111,7 @@ fn review_072_a_tap_where_a_hidden_button_is_does_nothing(cx: &mut TestAppContex
     println!("OBS the first message's bubble ends at y {:?}; Claude's answer starts at y {:?}: {:?} between them", bubble.origin.y + bubble.size.height, answer.origin.y, answer.origin.y - (bubble.origin.y + bubble.size.height));
     // a selection from the first answer to the second: what is copied
     let (a, b) = (pr("s:1:md"), pr("s:3:md"));
-    cx.update_window(h, |_, window, cx| window.drag(point(a.origin.x + px(1.), a.origin.y + px(6.)), point(b.origin.x + b.size.width - px(2.), b.origin.y + b.size.height - px(4.)), cx)).unwrap();
+    cx.update_window(h, |_, window, cx| window.hand_drag(point(a.origin.x + px(1.), a.origin.y + px(6.)), point(b.origin.x + b.size.width - px(2.), b.origin.y + b.size.height - px(4.)), cx)).unwrap();
     cx.run_until_parked();
     let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
     println!("OBS copied across the second message: {clip:?}");
@@ -6139,14 +6122,14 @@ fn review_072_a_tap_where_a_hidden_button_is_does_nothing(cx: &mut TestAppContex
     let e = rv070_probe("ua-edit-0");
     let at = point(e.origin.x + e.size.width / 2., e.origin.y + e.size.height / 2.);
     let m = pr("s:3:md"); let c = point(m.origin.x + px(4.), m.origin.y + m.size.height / 2.);
-    cx.update_window(h, |_, window, cx| window.drag(c, c, cx)).unwrap(); cx.run_until_parked();
+    cx.update_window(h, |_, window, cx| window.hand_drag(c, c, cx)).unwrap(); cx.run_until_parked();
     clear_probes(); frame(cx, h);
     assert!(!drawn("ua-edit-0"), "the control: the first message's buttons are hidden again");
     // something is being written
     cx.update_window(h, |_, window, cx| { let i = ws.read(cx).panes_ui["s"].input.clone(); i.update(cx, |s, cx| s.set_value("a long message I am still writing", window, cx)); }).unwrap();
     frame(cx, h);
     // a tap there: nothing is shown at that place
-    cx.update_window(h, |_, window, cx| window.drag(at, at, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| window.hand_drag(at, at, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
     let now = draft(cx, &ws);
     println!("OBS a tap at {at:?} (nothing shown there): the message box now has {now:?}");
     // (a pointer that moves there first counts as pointing at the message, as a mouse does; whether a real touch does
@@ -7833,7 +7816,7 @@ fn the_rails_views_follow_every_other_way_too(cx: &mut TestAppContext) {
         rail_is(cx, h, &mut bad, &format!("a file opened from {b}"), None);
         press(cx, h, &k); press(cx, h, &k); rail_is(cx, h, &mut bad, "the tree's key twice", None);
         // Select Opened File and New File show the tree in place of the view
-        for id in ["SelectOpenedFileInProjectView", "Tern.NewFile"] { click(cx, h, b); ex_act(cx, h, &ws, id); rail_is(cx, h, &mut bad, &format!("{b}, {id}"), tree); cx.update(|cx| ws.update(cx, |w, _| w.files.edit = None)); }
+        for id in ["SelectOpenedFileInProjectView", "Tern.NewFile"] { click(cx, h, b); ex_act(cx, h, &ws, id); rail_is(cx, h, &mut bad, &format!("{b}, {id}"), tree); cx.update(|cx| ws.update(cx, |w, cx| { w.files.edit = None; cx.notify(); })); }
         // Hide All Panels and back, from the view
         click(cx, h, b); ex_act(cx, h, &ws, "HideAllWindows"); rail_is(cx, h, &mut bad, &format!("{b}, hide all"), None);
         ex_act(cx, h, &ws, "HideAllWindows"); rail_is(cx, h, &mut bad, &format!("{b}, hide all and back"), None);
@@ -8032,7 +8015,7 @@ fn agents_now_is_a_tree_and_ended_work_leaves_by_itself(cx: &mut TestAppContext)
     let rows = |cx: &mut TestAppContext, at: u64| cx.read(|cx| ws.read(cx).now_cards(at).into_iter().flat_map(|c| c.rows).map(|r| (r.key, r.depth, r.dot, r.step)).collect::<Vec<_>>());
     let agent = |id: &str| -> Msg { Msg::Tool(Box::new(serde_json::from_value(json!({"id": id, "name": "Task", "summary": "", "state": "run", "agent": {"description": "Look around", "type": "Explore", "status": "running", "tokens": 0, "tools": 0, "ms": 0}})).unwrap())) };
     cx.update(|cx| ws.update(cx, |w, _| {
-        let s = w.sess_mut("s-w1").unwrap(); s.convo.status = crate::core::session::Status::Working; s.convo.msgs = vec![agent("a1"), agent("a2")];
+        let s = w.sess_mut("s-w1").unwrap(); s.convo.status = crate::core::session::Status::Working; s.convo.msgs = vec![agent("a1"), agent("a2")].into();
         w.project_by_id_mut(&pid).unwrap().team.push(serde_json::from_value(json!({"id": "t1", "from": "s-mgr", "to": "s-w1", "title": "Fix login", "brief": "", "status": "working", "created": now})).unwrap());
     }));
     let v = rows(cx, now);
@@ -9902,7 +9885,7 @@ fn settings_files_choose_where_downloads_go(cx: &mut TestAppContext) {
     // "On" is the switch's first half
     let b = crate::ui::kit::PROBES.with(|p| p.borrow().get("set-ctl:Ask where to save each download").copied()).unwrap();
     let c = point(b.origin.x + px(16.), b.origin.y + b.size.height / 2.);
-    cx.update_window(h, |_, window, cx| window.drag(c, c, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| window.hand_drag(c, c, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
     assert!(cx.read(|cx| ws.read(cx).saved.settings.download_ask));
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -10230,7 +10213,7 @@ fn change_bars_follow_typing_and_the_popup_reverts_or_stages(cx: &mut TestAppCon
     let st = gx_state(cx, &ws, &path);
     let at = cx.read(|cx| { let s = st.read(cx); let b = s.row_bounds(2).expect("line 3 drawn"); let y = b.origin.y + b.size.height / 2.;
         (0..200).map(|dx| point(b.origin.x + px(dx as f32), y)).find(|p| matches!(s.hit_test(*p), Some(gpui_component::input::InputHit { area: gpui_component::input::InputHitArea::Gutter { column: Some(gpui_component::input::GutterColumn::Decorations), .. }, .. }))).expect("a change bar column") });
-    cx.update_window(h, |_, window, cx| window.drag(at, at, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| window.hand_drag(at, at, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
     assert!(cx.read(|cx| ws.read(cx).gx.pop.is_some()), "the popup opened");
     click(cx, h, "gx-revert");
     assert_eq!(ed(cx, &ws, &path), body, "HEAD's lines are back");
@@ -10298,7 +10281,7 @@ fn blame_annotates_the_file_and_shows_a_commit(cx: &mut TestAppContext) {
     let st = gx_state(cx, &ws, &path);
     let (col, row) = (crate::ui::kit::PROBES.with(|p| p.borrow().get("gx-blame-col").copied()).unwrap(), cx.read(|cx| st.read(cx).row_bounds(0).unwrap()));
     let at = point(col.origin.x + px(20.), row.origin.y + row.size.height / 2.);
-    cx.update_window(h, |_, window, cx| window.drag(at, at, cx)).unwrap(); gx_settle(cx, h);
+    cx.update_window(h, |_, window, cx| window.hand_drag(at, at, cx)).unwrap(); gx_settle(cx, h);
     let info = cx.read(|cx| ws.read(cx).gx.commit.as_ref().and_then(|c| c.info.clone()));
     assert_eq!(info.and_then(|i| i.ok()).map(|i| i.message), Some("the first version".to_string()));
     click(cx, h, "gx-copyhash");
@@ -10642,7 +10625,7 @@ fn the_network_defaults_checkboxes_restart_the_sessions_that_follow_it(cx: &mut 
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
     frame(cx, h); click(cx, h, "set-tab-network"); frame(cx, h);
     click(cx, h, "netd"); click(cx, h, "netd:m-office"); frame(cx, h);
-    let busy = |cx: &mut TestAppContext| cx.update(|cx| ws.update(cx, |w, _| { if let Some(s) = w.sess_mut("s") { s.convo.status = crate::core::session::Status::Working; s.restart = false; } }));
+    let busy = |cx: &mut TestAppContext| cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s") { s.convo.status = crate::core::session::Status::Working; s.restart = false; } cx.notify(); }));
     let restart = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).sess("s").is_some_and(|s| s.restart));
     busy(cx); click(cx, h, "netd-web");
     assert!(!restart(cx), "the web pages' box changes no session");
@@ -10960,7 +10943,7 @@ fn an_answer_written_in_thinking_is_shown_open() {
     let u = |t: &str| Msg::User { text: t.into(), images: vec![] };
     let th = |t: &str| Msg::Thinking { text: t.into(), streaming: false, open: false, ms: Some(10), t0: None };
     let tx = |t: &str| Msg::Text { text: t.into(), streaming: false, open: false };
-    let l = vec![u("how long?"), th(""), th("About 3 hours."), u("ok"), th("Let me check."), tx("Here it is.")];
+    let l: crate::core::claude::Msgs = vec![u("how long?"), th(""), th("About 3 hours."), u("ok"), th("Let me check."), tx("Here it is.")].into();
     assert!(crate::ui::chat::answer_in_thinking(&l, 2), "the only answer");
     assert!(!crate::ui::chat::answer_in_thinking(&l, 1), "empty thinking");
     assert!(!crate::ui::chat::answer_in_thinking(&l, 4), "there is a reply after it");

@@ -4,6 +4,7 @@
 //! Tern waits for the second key), double ⌥ (hold) + ↑ / ↓ to add cursors in the JetBrains preset, ⌥ keys that type a
 //! character on this keyboard (@ [ { | on German or French layouts) typing it in text instead of running a shortcut,
 //! the web view keeping its own keys (⌘T ⌘L ⌘R ⌘[ ⌘] ⌘D), and ⌘-click adding a cursor for Sublime Text people.
+#[allow(unused_imports)] use crate::ui::parts::{OVER};
 use crate::core::{keyimport, keymap};
 use crate::theme::Theme;
 use crate::ui::kit::*;
@@ -262,7 +263,7 @@ impl Workspace {
         let search: Entity<InputState> = match self.overlay.as_ref().and_then(|o| o.inputs.get("keysearch")).cloned() {
             Some(i) => i,
             None => { let i = cx.new(|cx| InputState::new(window, cx).placeholder("Search by name"));
-                let sub = cx.subscribe(&i, |_: &mut Workspace, _, ev: &InputEvent, cx| { if matches!(ev, InputEvent::Change) { cx.notify(); } });
+                let sub = cx.subscribe(&i, |w: &mut Workspace, _, ev: &InputEvent, cx| { if matches!(ev, InputEvent::Change) { w.redraw(OVER, cx); } });
                 if let Some(o) = self.overlay.as_mut() { o.inputs.insert("keysearch".into(), i.clone()); o._subs.push(sub); } i }
         };
         let q = search.read(cx).value().to_string().to_lowercase();
@@ -273,7 +274,7 @@ impl Workspace {
         // the editors on this Mac: looked at once when the section opens, in the background (not at every redraw)
         if self.keys.sc_found.is_none() && !self.keys.sc_detecting {
             self.keys.sc_detecting = true; let home = keyimport::editors_home();
-            cx.spawn(async move |w, cx| { let f = cx.background_executor().spawn(async move { keyimport::detect(&home) }).await; let _ = w.update(cx, |w, cx| { w.keys.sc_found = Some(f); w.keys.sc_detecting = false; cx.notify(); }); }).detach();
+            cx.spawn(async move |w, cx| { let f = cx.background_executor().spawn(async move { keyimport::detect(&home) }).await; let _ = w.update(cx, |w, cx| { w.keys.sc_found = Some(f); w.keys.sc_detecting = false; w.redraw(OVER, cx); }); }).detach();
         }
         let own = self.keys.sc_found.as_ref().and_then(|v| v.iter().find(|f| f.preset == preset).and_then(|f| f.own.as_ref().map(|_| f.from.clone())));
         // the preset's own keys, made once per preset (each row compares with them)
@@ -298,8 +299,8 @@ impl Workspace {
                     .child(div().text_size(px(12.)).text_color(t.fa).child(if cmd_cursor { "⌘-click and ⌥-click add a cursor; Go → Go to Definition (or its key) goes to the definition" } else { "⌥-click adds a cursor" })))
                 .child(div().flex().flex_wrap().items_center().gap(px(8.))
                     .child(div().w(px(240.)).max_w_full().child(Input::new(&search).small()))
-                    .child(b("sc-bykey".into(), if rec.as_deref() == Some(BY_KEY) { "Press the keys…" } else { "Find by pressing keys" }).on_click(cx.listener(|w, _, _, cx| { w.keys.rec_first = None; w.key_rec = if w.key_rec.as_deref() == Some(BY_KEY) { None } else { Some(BY_KEY.into()) }; cx.notify(); })))
-                    .when_some(by_key.clone(), |d, k| d.child(b("sc-bykey-clear".into(), &format!("{} ✕", keymap::label(&k))).on_click(cx.listener(|w, _, _, cx| { w.keys.by_key = None; cx.notify(); })))))
+                    .child(b("sc-bykey".into(), if rec.as_deref() == Some(BY_KEY) { "Press the keys…" } else { "Find by pressing keys" }).on_click(cx.listener(|w, _, _, cx| { w.keys.rec_first = None; w.key_rec = if w.key_rec.as_deref() == Some(BY_KEY) { None } else { Some(BY_KEY.into()) }; w.redraw(OVER, cx); })))
+                    .when_some(by_key.clone(), |d, k| d.child(b("sc-bykey-clear".into(), &format!("{} ✕", keymap::label(&k))).on_click(cx.listener(|w, _, _, cx| { w.keys.by_key = None; w.redraw(OVER, cx); })))))
                 .child(div().flex().flex_wrap().items_center().gap(px(10.))
                     .child(div().flex_1().min_w(px(200.)).text_size(px(12.5)).text_color(t.fa).child("Click Change, then press the new keys (⌘, ⌃ or ⌥ with a key, or an F-key; ⌘K then a key makes a chord). Esc cancels. Every F-key shortcut also has a second key, for keyboards whose F-keys set brightness and sound."))
                     .when(!changed.is_empty(), |d| d.child(b("sc-reset-all".into(), &format!("Reset all ({})", changed.len())).on_click(cx.listener(|w, _, _, cx| w.reset_shortcut(None, cx)))))));
@@ -333,7 +334,7 @@ impl Workspace {
                         .when(!recording && a.keys.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.fa).child("none")))
                         .when(!recording, |d| d.children(a.keys.iter().map(|k| kbd(t, keymap::label(k))))))
                     .child(div().flex().gap(px(4.))
-                        .child(b(format!("sc-change-{i}"), if recording { "Cancel" } else { "Change" }).on_click(cx.listener(move |w, _, _, cx| { w.keys.rec_first = None; w.key_rec = if w.key_rec.as_deref() == Some(id1.as_str()) { None } else { Some(id1.clone()) }; cx.notify(); })))
+                        .child(b(format!("sc-change-{i}"), if recording { "Cancel" } else { "Change" }).on_click(cx.listener(move |w, _, _, cx| { w.keys.rec_first = None; w.key_rec = if w.key_rec.as_deref() == Some(id1.as_str()) { None } else { Some(id1.clone()) }; w.redraw(OVER, cx); })))
                         .when(!a.keys.is_empty() && !recording, |d| d.child(b(format!("sc-clear-{i}"), "Clear").on_click(cx.listener(move |w, _, _, cx| w.set_shortcut(&id2, None, cx)))))
                         .when(is_changed && !recording, |d| d.child(b(format!("sc-reset-{i}"), "Reset").on_click(cx.listener(move |w, _, _, cx| w.reset_shortcut(Some(&id3), cx)))))))
                 .when_some(fkey_hint, |d, h| d.child(div().relative().child(probe(format!("sc-fkey-{i}"))).text_size(px(12.)).text_color(t.fa).child(h)))

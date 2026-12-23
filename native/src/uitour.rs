@@ -70,7 +70,7 @@ fn agents_busy(w: &mut crate::ui::shell::Workspace) {
     let now = team::now();
     let base = w.saved.projects[0].sessions[0].clone();
     let tool = |id: &str, name: &str, sum: &str, ms: u64, run: bool| -> Msg { Msg::Tool(Box::new(serde_json::from_value(json!({"id": id, "name": name, "summary": sum, "state": if run { "run" } else { "done" }, "ms": ms})).expect("a tour tool"))) };
-    let mk = |id: &str, title: &str, model: &str, cost: f64, mins: u64, st: Status, msgs: Vec<Msg>| { let mut s = base.clone(); s.id = id.into(); s.title = title.into(); s.model_pref = Some(model.into()); s.convo.cost = cost; s.convo.status = st; s.convo.turn_t0 = Some(now - mins * 60_000); s.convo.msgs = msgs; s };
+    let mk = |id: &str, title: &str, model: &str, cost: f64, mins: u64, st: Status, msgs: Vec<Msg>| { let mut s = base.clone(); s.id = id.into(); s.title = title.into(); s.model_pref = Some(model.into()); s.convo.cost = cost; s.convo.status = st; s.convo.turn_t0 = Some(now - mins * 60_000); s.convo.msgs = msgs.into(); s };
     let mut b = vec![tool("1", "Read", "src/app.py", 9000, false), tool("2", "Grep", "checkout", 1000, false), tool("3", "Edit", "src/app.py", 20000, false), tool("4", "Bash", "npm test", 4000, false)];
     b.push(Msg::Tool(Box::new(serde_json::from_value(json!({"id": "sub", "name": "Task", "summary": "", "state": "run", "agent": {"description": "Find every checkout call", "type": "Explore", "status": "running", "tokens": 900, "tools": 4, "ms": 0, "last": "Grep checkout"}})).expect("a tour agent"))));
     b.push(tool("5", "Bash", "npm test -- checkout", 0, true));
@@ -114,7 +114,7 @@ pub fn run(dir: Option<&str>) {
     cx.update(|cx| { gpui_kit::init(cx); gpui_component::init(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx); crate::ui::choice::bind_keys(cx); crate::ui::webpanel::bind_keys(cx); crate::ui::actions::bind(cx, &crate::core::keymap::load().0);
         let _ = cx.text_system().add_fonts(crate::assets::FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()); });
     let mut ws: Option<Entity<Workspace>> = None;
-    let h = cx.open_offscreen_window(size(px(1440.), px(900.)), |window, cx| { let w = cx.new(|cx| Workspace::new(None, window, cx)); ws = Some(w.clone()); cx.new(|cx| gpui_component::Root::new(w, window, cx)) }).unwrap();
+    let h = cx.open_offscreen_window(size(px(1440.), px(900.)), |window, cx| { let w = cx.new(|cx| Workspace::new(None, window, cx)); ws = Some(w.clone()); let root = crate::ui::wins::PanelWin::main(w, cx); cx.new(|cx| gpui_component::Root::new(root, window, cx)) }).unwrap();
     cx.run_until_parked();
     let mut t = Tour { cx, h: h.into(), ws: ws.unwrap(), dir, n: 0 };
     steps(&mut t);
@@ -220,5 +220,16 @@ fn steps(t: &mut Tour) {
     t.shot("windows-rail-menu");
     t.ws(|w, _, cx| { w.wins.tab_menu = None; w.merge_all_windows(cx); cx.notify(); });
     t.shot("windows-merged-back");
+    // (0.18.1) a terminal tab's menu; the question before terminals close while something runs in them
+    reset(t);
+    t.ws(|w, _, cx| { use crate::ui::terminal::{RunState, TermTab};
+        for (id, title, run) in [("tc1", "Terminal 1", None), ("tc2", "npm run dev", Some(RunState::Running)), ("tc3", "Tests", Some(RunState::Ok))] { let surf = crate::ui::termsurface::TermSurface::new(cx); surf.screen().process(b"  VITE ready in 312 ms\r\n\r\n[ended]\r\n"); w.terms.push(TermTab { id: id.into(), proj: "p".into(), title: title.into(), cmd: run.map(|_| "npm run dev".into()), cwd: std::env::temp_dir().to_string_lossy().to_string(), surf, pty: None, run, heavy: false, after: None, env: vec![], url: None }); }
+        w.active_term = Some("tc2".into()); w.show_term = true; w.wins.tab_menu = Some((crate::core::store::Piece { kind: "term".into(), id: "tc2".into(), pid: "p".into() }, point(px(560.), px(560.)))); cx.notify(); });
+    t.shot("termclose-menu");
+    t.ws(|w, _, cx| { w.wins.tab_menu = None; w.term_ask = Some(crate::ui::termclose::TermAsk::picture()); cx.notify(); });
+    t.shot("termclose-question");
+    t.ws(|w, _, cx| { w.saved.settings.theme = "light".into(); cx.notify(); });
+    t.shot("termclose-question-light");
+    t.ws(|w, _, cx| { w.term_ask = None; w.saved.settings.theme = "dark".into(); w.terms.clear(); w.show_term = false; cx.notify(); });
 
 }

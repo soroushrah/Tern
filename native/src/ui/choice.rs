@@ -1,5 +1,6 @@
 //! A keyboard-first list like today's ChoicePicker / ResumePicker: type to filter, ↑/↓ move, Enter picks, Esc closes.
 //! Used for /model, /effort and /resume (grouped by day).
+#[allow(unused_imports)] use crate::ui::parts::{OVER};
 use crate::theme::Theme;
 use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
@@ -36,7 +37,7 @@ impl Workspace {
         let ph = match kind { "model" => "Choose a model…", "effort" => "How hard should Claude think?", _ => "Resume a conversation…" };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
         input.update(cx, |s, cx| s.focus(window, cx));
-        let sub = cx.subscribe(&input, |w: &mut Workspace, _, ev: &InputEvent, cx| { if let InputEvent::Change = ev { if let Some(c) = w.choice.as_mut() { c.sel = 0; } cx.notify(); } });
+        let sub = cx.subscribe(&input, |w: &mut Workspace, _, ev: &InputEvent, cx| { if let InputEvent::Change = ev { if let Some(c) = w.choice.as_mut() { c.sel = 0; } w.redraw(OVER, cx); } });
         let s = self.sess(sid).cloned();
         let cur_model = s.as_ref().and_then(|s| s.model_pref.clone()).unwrap_or(self.saved.settings.model.clone());
         let cur_eff = s.as_ref().and_then(|s| s.effort.clone()).unwrap_or(self.saved.settings.effort.clone());
@@ -109,7 +110,7 @@ impl Workspace {
                 .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).overflow_hidden().whitespace_nowrap().text_ellipsis().child(it.name.clone())).when(!it.desc.is_empty(), |d| d.child(div().mt(px(3.)).text_size(px(13.)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(it.desc.clone()))))
                 .when(!it.badge.is_empty(), |d| d.child(div().flex_none().text_size(px(13.)).text_color(t.fa).child(it.badge.clone())))
                 .when(it.on, |d| d.child(div().text_color(t.clay).child("✓")))
-                .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(c) = w.choice.as_mut() { if c.sel != i { c.sel = i; cx.notify(); } } }))
+                .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(c) = w.choice.as_mut() { if c.sel != i { c.sel = i; w.redraw(OVER, cx); } } }))
                 .on_click(cx.listener(move |w, _, window, cx| w.choice_pick(it2.clone(), window, cx))).into_any_element());
         }
         let empty = shown.is_empty();

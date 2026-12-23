@@ -3,6 +3,7 @@
 //! drag to move, drop from Finder to copy, Move to…, delete to the Trash with ⌘Z, copy path, reveal in Finder, a terminal
 //! or a search in that folder. And Claude: ask about these files, write a new file, update references after a rename or
 //! move, and a check before deleting code other files still mention.
+#[allow(unused_imports)] use crate::ui::parts::{OVER, STATUS, TREE};
 use crate::core::xfer;
 use crate::theme::Theme;
 use crate::ui::kit::*;
@@ -118,17 +119,17 @@ impl Workspace {
         let cmd = cmd || self.files.multi;
         let f = self.tree_focus.clone(); window.focus(&f, cx);
         self.files.menu = None; self.files.edit = None;
-        if cmd { if let Some(i) = self.files.sel.iter().position(|x| x == path) { self.files.sel.remove(i); } else { self.files.sel.push(path.to_string()); } self.files.anchor = Some(path.to_string()); cx.notify(); return }
+        if cmd { if let Some(i) = self.files.sel.iter().position(|x| x == path) { self.files.sel.remove(i); } else { self.files.sel.push(path.to_string()); } self.files.anchor = Some(path.to_string()); self.redraw(TREE, cx); return }
         if shift {
             let rows = self.project().map(|p| crate::ui::tree::rows(&self.tree, &p.root, &p.expanded)).unwrap_or_default();
             let a = self.files.anchor.clone().unwrap_or_else(|| path.to_string());
             let (i, j) = (rows.iter().position(|r| r.path == a), rows.iter().position(|r| r.path == path));
             if let (Some(i), Some(j)) = (i, j) { let (lo, hi) = if i <= j { (i, j) } else { (j, i) }; self.files.sel = rows[lo..=hi].iter().map(|r| r.path.clone()).collect(); }
-            cx.notify(); return
+            self.redraw(TREE, cx); return
         }
         self.files.sel = vec![path.to_string()]; self.files.anchor = Some(path.to_string());
         if let Some(p) = self.project_mut() { p.sel_dir = is_dir.then(|| path.to_string()); }
-        if is_dir { self.toggle_dir(path); cx.notify(); } else {
+        if is_dir { self.toggle_dir(path); self.redraw(TREE, cx); } else {
             self.open_file(path, window, cx);
             // the keyboard stays in the tree (arrows, Enter to rename, ⌘C …), as in PhpStorm and VS Code; click the editor to type
             let f = self.tree_focus.clone(); window.focus(&f, cx);
@@ -156,7 +157,7 @@ impl Workspace {
             (true, false, "z") => self.files_undo(cx),
             _ => return false,
         }
-        cx.notify();
+        self.redraw(TREE, cx);
         true
     }
 
@@ -165,21 +166,21 @@ impl Workspace {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(if dir { "Folder name" } else { "File name, e.g. utils.ts (folders/ are made too)" }));
         input.update(cx, |s, cx| s.focus(window, cx));
         if parent_dir != self.root() { if let Some(p) = self.project_mut() { p.expanded.insert(parent_dir.to_string(), true); } self.tree.load(parent_dir); }
-        self.files.edit = Some(Edit::New { parent: parent_dir.to_string(), dir, input }); self.files.menu = None; cx.notify();
+        self.files.edit = Some(Edit::New { parent: parent_dir.to_string(), dir, input }); self.files.menu = None; self.redraw(TREE, cx);
     }
     pub fn files_start_rename(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let name = xfer::base(path);
         let input = cx.new(|cx| { let mut s = InputState::new(window, cx); s.set_value(name.clone(), window, cx); s });
         // the name without its extension is selected (as Finder does)
         input.update(cx, |s, cx| { s.focus(window, cx); let end = if self.is_dir(path) { name.len() } else { name.rfind('.').filter(|i| *i > 0).unwrap_or(name.len()) }; s.set_selected_range(0..end, cx); });
-        self.files.edit = Some(Edit::Rename { path: path.to_string(), input }); self.files.menu = None; cx.notify();
+        self.files.edit = Some(Edit::Rename { path: path.to_string(), input }); self.files.menu = None; self.redraw(TREE, cx);
     }
     /// Enter in the name box: make the file / folder, or rename.
     pub fn files_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(edit) = self.files.edit.take() else { return };
         let f = self.tree_focus.clone(); window.focus(&f, cx);
         let name = match &edit { Edit::New { input, .. } | Edit::Rename { input, .. } => input.read(cx).value().trim().to_string() };
-        if name.is_empty() || name == "." || name == ".." || name.contains('\0') { cx.notify(); return }
+        if name.is_empty() || name == "." || name == ".." || name.contains('\0') { self.redraw(TREE, cx); return }
         match edit {
             Edit::New { parent: pd, dir, .. } => {
                 let path = format!("{pd}/{}", name.trim_start_matches('/'));
@@ -193,7 +194,7 @@ impl Workspace {
             Edit::Rename { path, .. } => {
                 if name.contains('/') { self.flash("A name cannot have a slash (use Move to… or drag it)", cx); return }
                 let to = format!("{}/{name}", parent(&path));
-                if to == path { cx.notify(); return }
+                if to == path { self.redraw(TREE, cx); return }
                 match xfer::op(&path, json!({"op": "rename", "from": path, "to": to})) {
                     Ok(_) => { self.files_moved(&path, &to, cx); self.reload_dirs(&[parent(&path)]); if is_code(&path) || self.is_dir(&to) { self.files.refs = Some((path, to)); } }
                     Err(e) => self.flash(&e, cx),
@@ -265,7 +266,7 @@ impl Workspace {
         let self_copies = srcs.iter().any(|s| parent(s) == dir);
         if taken.is_empty() && !self_copies { let plan = srcs.iter().map(|s| (s.clone(), Some(xfer::base(s)))).collect(); self.files_run(plan, dir, mv, cx); return }
         if taken.is_empty() && self_copies && !mv { self.files_resolve(srcs, dir, mv, xfer::Clash::KeepBoth, cx); return }
-        self.files.ask = Some(Ask::Clash { srcs, dir, mv, taken }); cx.notify();
+        self.files.ask = Some(Ask::Clash { srcs, dir, mv, taken }); self.redraw(OVER, cx);
     }
     fn files_resolve(&mut self, srcs: Vec<String>, dir: String, mv: bool, how: xfer::Clash, cx: &mut Context<Self>) {
         // Replace: what has those names goes to the Trash first (⌘Z in the tree puts it back)
@@ -306,7 +307,7 @@ impl Workspace {
         let dirs: Vec<String> = xfer::op(&root, json!({"op": "dirs", "root": root})).ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Move to which folder? Type to filter"));
         input.update(cx, |s, cx| s.focus(window, cx));
-        self.files.mover = Some((paths, input, dirs)); self.files.menu = None; cx.notify();
+        self.files.mover = Some((paths, input, dirs)); self.files.menu = None; self.redraw(OVER, cx);
     }
 
     // ---------------------------------------------------------------- delete, undo
@@ -319,7 +320,7 @@ impl Workspace {
         if !confirmed {
             let code: Vec<String> = paths.iter().filter(|p| is_code(p) || self.is_dir(p)).cloned().collect();
             let refs: Vec<(String, Vec<String>)> = if code.is_empty() { vec![] } else { xfer::op(&root, json!({"op": "mentions", "root": root, "paths": code})).ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default() };
-            if paths.len() > 1 || paths.iter().any(|p| self.is_dir(p)) || !refs.is_empty() { self.files.ask = Some(Ask::Delete { paths, refs }); self.files.menu = None; cx.notify(); return }
+            if paths.len() > 1 || paths.iter().any(|p| self.is_dir(p)) || !refs.is_empty() { self.files.ask = Some(Ask::Delete { paths, refs }); self.files.menu = None; self.redraw(OVER, cx); return }
         }
         match xfer::op(&paths[0], json!({"op": "trash", "paths": paths})).and_then(|v| serde_json::from_value::<Vec<(String, String)>>(v).map_err(|e| e.to_string())) {
             Ok(done) => { let n = done.len(); self.files.undo.push(done); self.files_gone(&paths, cx); self.reload_dirs(&paths.iter().map(|p| parent(p)).collect::<Vec<_>>()); self.flash_undo(&format!("Moved {n} item{} to the Trash · ⌘Z in the tree puts {} back", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" }), cx); }
@@ -331,7 +332,7 @@ impl Workspace {
     pub fn flash_with_undo(&mut self, text: &str, undo: crate::ui::shell::Undo, cx: &mut Context<Self>) {
         self.toast = Some(text.to_string().into()); self.toast_undo = Some(undo); self.toast_gen += 1; cx.notify();
         let shown_gen = self.toast_gen;
-        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(6000)).await; let _ = w.update(cx, |w, cx| { if w.toast_gen == shown_gen { w.toast = None; w.toast_undo = None; cx.notify(); } }); }).detach();
+        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(6000)).await; let _ = w.update(cx, |w, cx| { if w.toast_gen == shown_gen { w.toast = None; w.toast_undo = None; w.redraw(STATUS.and(OVER), cx); } }); }).detach();
     }
     pub fn files_undo(&mut self, cx: &mut Context<Self>) {
         let Some(items) = self.files.undo.pop() else { self.flash("Nothing to put back", cx); return };
@@ -376,7 +377,7 @@ impl Workspace {
     fn files_ai_new(&mut self, dir: &str, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("What should the new file do? Claude picks the name and follows the project's style"));
         input.update(cx, |s, cx| s.focus(window, cx));
-        self.files.ai_new = Some((dir.to_string(), input)); self.files.menu = None; cx.notify();
+        self.files.ai_new = Some((dir.to_string(), input)); self.files.menu = None; self.redraw(OVER, cx);
     }
 
     // ---------------------------------------------------------------- what floats over the tree
@@ -403,7 +404,7 @@ impl Workspace {
                 .child(it("fm-ainew", "New file with Claude…", "").child(icon("spark", 12., t.clay)).on_click(cx.listener(move |w, _, window, cx| w.files_ai_new(&d3, window, cx))))
                 // several files by taps (as ⌘-click): Done in the tree's header ends it
                 .child(act!("fm-locate", "Select Opened File", "", move |w, _, _, cx| { w.files.menu = None; w.tree_reveal(true); cx.notify(); }))
-                .child(act!("fm-multi", if self.files.multi { "Stop Selecting Several" } else { "Select Several" }, "⌘-click", move |w, _, _, cx| { w.files.multi = !w.files.multi; w.files.menu = None; cx.notify(); }))
+                .child(act!("fm-multi", if self.files.multi { "Stop Selecting Several" } else { "Select Several" }, "⌘-click", move |w, _, _, cx| { w.files.multi = !w.files.multi; w.files.menu = None; w.redraw(TREE, cx); }))
                 // files from anywhere into this folder (as a drop from Finder or a paste does): the standard file picker
                 .child({ let d7 = dir.clone(); act!("fm-addfiles", "Add Files…", "", move |w, _, _, cx| { w.files.menu = None; let d8 = d7.clone();
                     let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: true, directories: true, multiple: true, prompt: Some("Add".into()) });
@@ -440,9 +441,9 @@ impl Workspace {
                     col = col.child(act!("fm-page-tern", "Open in Tern", "", move |w, _, _, cx| { w.files.menu = None; w.open_page(&g1, true, cx); cx.notify(); }))
                         .child(act!("fm-page-browser", "Open in Browser", "", move |w, _, _, cx| { w.files.menu = None; w.open_page(&g2, false, cx); cx.notify(); }));
                 }
-                col = col.child(act!("fm-app", "Open with Default App", "", move |w, _, _, cx| { w.files.menu = None; w.open_with_app(&g3, cx); cx.notify(); }));
+                col = col.child(act!("fm-app", "Open with Default App", "", move |w, _, _, cx| { w.files.menu = None; w.open_with_app(&g3, cx); w.redraw(OVER, cx); }));
             }
-            col = col.when(!remote, |c| c.child(act!("fm-reveal", "Reveal in Finder", "", move |w, _, _, cx| { let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&f4).status(); w.files.menu = None; cx.notify(); })))
+            col = col.when(!remote, |c| c.child(act!("fm-reveal", "Reveal in Finder", "", move |w, _, _, cx| { let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&f4).status(); w.files.menu = None; w.redraw(OVER, cx); })))
                 .child(act!("fm-term", "Open Terminal Here", "", move |w, _, _, cx| { w.files.menu = None; w.open_term_at(&d5, cx); }))
                 .child(act!("fm-find", "Find in This Folder…", "", move |w, _, window, cx| { w.files.menu = None; w.open_overlay("text", window, cx); if let Some(o) = w.overlay.as_mut() { o.scope = Some(d6.clone()); } }))
                 // (0.9.1) read it again from disk (on empty space: the whole project, as ⌥⌘Y)
@@ -462,7 +463,7 @@ impl Workspace {
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(format!("{} name{} already in {}", taken.len(), if taken.len() == 1 { " is" } else { "s are" }, rel(dir))))
                     .child(div().text_size(px(12.5)).font_family(crate::theme::MONO).text_color(t.mu).child(taken.iter().take(6).cloned().collect::<Vec<_>>().join(", ")))
                     .child(div().flex().justify_end().gap(px(8.))
-                        .child(btn("fq-cancel", "Cancel", false, t.chip).on_click(cx.listener(|w, _, _, cx| { w.files.ask = None; cx.notify(); })))
+                        .child(btn("fq-cancel", "Cancel", false, t.chip).on_click(cx.listener(|w, _, _, cx| { w.files.ask = None; w.redraw(OVER, cx); })))
                         .child(btn("fq-skip", "Skip those", false, t.chip).on_click(cx.listener(move |w, _, _, cx| { w.files.ask = None; w.files_resolve(s1.clone(), d1.clone(), m, xfer::Clash::Skip, cx); })))
                         .child(btn("fq-both", "Keep both", false, t.chip).on_click(cx.listener(move |w, _, _, cx| { w.files.ask = None; w.files_resolve(s2.clone(), d2.clone(), m, xfer::Clash::KeepBoth, cx); })))
                         .child(btn("fq-replace", "Replace", true, t.red).on_click(cx.listener(move |w, _, _, cx| { w.files.ask = None; w.files_resolve(s3.clone(), d3.clone(), m, xfer::Clash::Replace, cx); })))))
@@ -478,7 +479,7 @@ impl Workspace {
                     .children(used.into_iter().map(|u| div().text_size(px(12.5)).text_color(t.amber).child(u)))
                     .child(div().text_size(px(12.)).text_color(t.fa).child("⌘Z in the tree, or Finder's Put Back, brings them back."))
                     .child(div().flex().flex_wrap().justify_end().gap(px(8.))
-                        .child(btn("fd-cancel", "Cancel", false, t.chip).on_click(cx.listener(|w, _, _, cx| { w.files.ask = None; cx.notify(); })))
+                        .child(btn("fd-cancel", "Cancel", false, t.chip).on_click(cx.listener(|w, _, _, cx| { w.files.ask = None; w.redraw(OVER, cx); })))
                         .when(!refs.is_empty(), |d| d.child(btn("fd-claude", "Ask Claude to clean up first", false, t.chip).on_click(cx.listener(move |w, _, window, cx| { w.files.ask = None; let r = w.root(); let list = p1.iter().map(|p| format!("`{}`", p.strip_prefix(&format!("{r}/")).unwrap_or(p))).collect::<Vec<_>>().join(", "); w.ask_claude(format!("I want to delete {list}. Other files still use it: update or remove those uses so nothing breaks, then delete it."), window, cx); }))))
                         .child(btn("fd-yes", "Move to Trash", true, t.red).on_click(cx.listener(move |w, _, _, cx| { w.files.ask = None; w.files_delete(p2.clone(), true, cx); })))))
                     .into_any_element());
@@ -493,14 +494,14 @@ impl Workspace {
                 .child(div().id("fmv-list").max_h(px(320.)).overflow_y_scroll().flex().flex_col().children(list.into_iter().enumerate().map(|(i, d)| { let (p, d2) = (paths.clone(), d.clone());
                     div().id(SharedString::from(format!("fmv-{i}"))).relative().child(probe(format!("fmv-{i}"))).cursor_pointer().px(px(8.)).min_h(px(28.)).flex().items_center().gap(px(8.)).rounded(px(6.)).text_size(px(13.)).hover(|s| s.bg(t.hover)).child(icon("folder", 13., t.mu)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(rel(&d)))
                         .on_click(cx.listener(move |w, _, _, cx| { w.files.mover = None; w.files_drag_move(p.clone(), &d2, cx); })) })))
-                .child(div().flex().justify_end().child(btn("fmv-cancel", "Cancel", false, t.chip).on_click(cx.listener(|w, _, _, cx| { w.files.mover = None; cx.notify(); })))))
+                .child(div().flex().justify_end().child(btn("fmv-cancel", "Cancel", false, t.chip).on_click(cx.listener(|w, _, _, cx| { w.files.mover = None; w.redraw(OVER, cx); })))))
                 .into_any_element());
         }
         if let Some((dir, input)) = self.files.ai_new.clone() {
             let d2 = dir.clone();
             v.push(scrim().child(card(540., false).child(div().flex().items_center().gap(px(8.)).child(icon("spark", 14., t.clay)).child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(format!("New file in {} with Claude", rel(&dir)))))
-                .child(div().on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" { let what = w.files.ai_new.as_ref().map(|x| x.1.read(cx).value().to_string()).unwrap_or_default(); if what.trim().is_empty() { return } w.files.ai_new = None; let r = w.root(); let where_ = d2.strip_prefix(&format!("{r}/")).map(|s| format!("`{s}/`")).unwrap_or("the project's root".into()); w.ask_claude(format!("Create a new file in {where_}: {what}. Pick a fitting name, follow this project's existing style and conventions (look at nearby files first), and wire it in where needed."), window, cx); } else if e.keystroke.key == "escape" { w.files.ai_new = None; cx.notify(); } })).child(Input::new(&input)))
-                .child(div().flex().justify_end().child(btn("fai-cancel", "Cancel", false, t.chip).on_click(cx.listener(|w, _, _, cx| { w.files.ai_new = None; cx.notify(); })))))
+                .child(div().on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" { let what = w.files.ai_new.as_ref().map(|x| x.1.read(cx).value().to_string()).unwrap_or_default(); if what.trim().is_empty() { return } w.files.ai_new = None; let r = w.root(); let where_ = d2.strip_prefix(&format!("{r}/")).map(|s| format!("`{s}/`")).unwrap_or("the project's root".into()); w.ask_claude(format!("Create a new file in {where_}: {what}. Pick a fitting name, follow this project's existing style and conventions (look at nearby files first), and wire it in where needed."), window, cx); } else if e.keystroke.key == "escape" { w.files.ai_new = None; w.redraw(OVER, cx); } })).child(Input::new(&input)))
+                .child(div().flex().justify_end().child(btn("fai-cancel", "Cancel", false, t.chip).on_click(cx.listener(|w, _, _, cx| { w.files.ai_new = None; w.redraw(OVER, cx); })))))
                 .into_any_element());
         }
         v
@@ -519,7 +520,7 @@ impl Workspace {
             return Some(line().child(div().id("git-cap").relative().child(probe("git-cap")).flex_1().min_w_0().child(format!("{} of {} changes shown", fmt_n(p.git.len()), fmt_n(p.git.total))))
                 .child(div().id("git-cap-x").relative().child(probe("git-cap-x")).flex_none().cursor_pointer().p(px(4.)).child(icon("x", 11., t.fa))
                     .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Settings → Editor → Git status limit").build(window, cx))
-                    .on_click(cx.listener(move |w, _, _, cx| { w.files.git_cap_hidden.insert(r2.clone()); cx.notify(); }))).into_any_element())
+                    .on_click(cx.listener(move |w, _, _, cx| { w.files.git_cap_hidden.insert(r2.clone()); w.redraw(TREE, cx); }))).into_any_element())
         }
         if crate::core::remote::is_remote(&root) { return None }
         let pre = format!("{root}/");
@@ -529,8 +530,8 @@ impl Workspace {
             .child(btn("gi-add", "Add").on_click(cx.listener(move |w, _, _, cx| {
                 match crate::core::gitstat::add_to_gitignore(&root1, &r1) { Ok(()) => { w.flash(&format!("{r1} added to .gitignore"), cx); } Err(e) => w.flash(&format!("Could not change .gitignore: {e}"), cx) }
                 if let Some(p) = w.project_mut() { p.gitignore_asked.push(r1.clone()); }
-                w.persist(); w.refresh_git(); cx.notify(); })))
-            .child(btn("gi-no", "Not now").on_click(cx.listener(move |w, _, _, cx| { if let Some(p) = w.project_mut() { p.gitignore_asked.push(r2.clone()); } w.persist(); cx.notify(); })))
+                w.persist(); w.refresh_git(); w.redraw(TREE, cx); })))
+            .child(btn("gi-no", "Not now").on_click(cx.listener(move |w, _, _, cx| { if let Some(p) = w.project_mut() { p.gitignore_asked.push(r2.clone()); } w.persist(); w.redraw(TREE, cx); })))
             .into_any_element())
     }
     pub fn files_footer(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -546,7 +547,7 @@ impl Workspace {
             .child(div().id("fr-claude").relative().child(probe("fr-claude")).flex_none().cursor_pointer().h(px(24.)).px(px(8.)).flex().items_center().gap(px(5.)).rounded(px(6.)).bg(t.clay).text_color(t.on_clay).font_weight(FontWeight::SEMIBOLD).child(icon("spark", 11., t.on_clay)).child("Update references")
                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Ask Claude to update every import and reference to the new name or place").build(window, cx))
                 .on_click(cx.listener(move |w, _, window, cx| { w.files.refs = None; let r = w.root(); let rel = |p: &str| p.strip_prefix(&format!("{r}/")).unwrap_or(p).to_string(); w.ask_claude(format!("I renamed / moved `{}` to `{}`. Find and update every import, path and reference to it in this project (code, configs, docs), then check it still builds.", rel(&f2), rel(&t2)), window, cx); })))
-            .child(div().id("fr-x").relative().child(probe("fr-x")).flex_none().cursor_pointer().child(icon("x", 11., t.fa)).on_click(cx.listener(|w, _, _, cx| { w.files.refs = None; cx.notify(); })))
+            .child(div().id("fr-x").relative().child(probe("fr-x")).flex_none().cursor_pointer().child(icon("x", 11., t.fa)).on_click(cx.listener(|w, _, _, cx| { w.files.refs = None; w.redraw(TREE, cx); })))
             .into_any_element())
     }
 }
@@ -590,10 +591,10 @@ impl Workspace {
             let ic = if r.is_dir { icon("folder", 16., t.mu).into_any_element() } else { crate::ui::tree::file_badge(if r.path == NEW_ROW { "new.txt" } else { &r.path }, 22.) };
             return div().id(SharedString::from(format!("t:edit:{}", r.path))).h(px(30.)).w_full().flex().items_center().gap(px(7.)).pr(px(16.)).pl(px(16. + r.depth as f32 * 16. + 20.))
                 .child(ic)
-                .child(div().flex_1().on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" { cx.stop_propagation(); w.files_commit(window, cx); } else if e.keystroke.key == "escape" { cx.stop_propagation(); w.files.edit = None; let f = w.tree_focus.clone(); window.focus(&f, cx); cx.notify(); } })).child(Input::new(&input).xsmall()))
+                .child(div().flex_1().on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" { cx.stop_propagation(); w.files_commit(window, cx); } else if e.keystroke.key == "escape" { cx.stop_propagation(); w.files.edit = None; let f = w.tree_focus.clone(); window.focus(&f, cx); w.redraw(TREE, cx); } })).child(Input::new(&input).xsmall()))
                 // ✓ keeps the name, ✕ throws it away (Enter and Esc as well): by a tap too
                 .child(div().id("t:ok").relative().child(probe("t:ok")).cursor_pointer().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_color(t.green).child("✓").on_click(cx.listener(|w, _, window, cx| w.files_commit(window, cx))))
-                .child(div().id("t:no").relative().child(probe("t:no")).cursor_pointer().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_color(t.mu).child("✕").on_click(cx.listener(|w, _, window, cx| { w.files.edit = None; let f = w.tree_focus.clone(); window.focus(&f, cx); cx.notify(); })))
+                .child(div().id("t:no").relative().child(probe("t:no")).cursor_pointer().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_color(t.mu).child("✕").on_click(cx.listener(|w, _, window, cx| { w.files.edit = None; let f = w.tree_focus.clone(); window.focus(&f, cx); w.redraw(TREE, cx); })))
                 .into_any_element()
         }
         let sel = self.files.sel.contains(&r.path);
@@ -609,7 +610,7 @@ impl Workspace {
         // a full-width row (its highlight too), inset from the panel's edges
         let row = crate::ui::tree::row(t, r, active, sel, git, touched)
             .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { let m = e.modifiers(); w.files_click(&p1, is_dir, m.platform, m.shift, window, cx); }))
-            .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); if !w.files.sel.contains(&p2) { w.files.sel = vec![p2.clone()]; } w.files.menu = Some((w.files.sel.clone(), e.position)); cx.notify(); }))
+            .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); if !w.files.sel.contains(&p2) { w.files.sel = vec![p2.clone()]; } w.files.menu = Some((w.files.sel.clone(), e.position)); w.redraw(TREE, cx); }))
             .on_drag(crate::ui::chat::TabDrag { kind: "tree", id: dragging.join("\n"), title: if dragging.len() == 1 { xfer::base(&p3) } else { format!("{} items", dragging.len()) }, piece: None, bar: String::new() }, move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }))
             .external_drag_payload(move |_: &crate::ui::chat::TabDrag, window, cx| { crate::ui::dragout::start(out.clone(), window, cx); None })
             .drag_over::<crate::ui::chat::TabDrag>(move |st, d, _, _| if d.kind == "tree" && is_dir { st.bg(tt.blue.opacity(0.18)) } else { st })
@@ -620,7 +621,7 @@ impl Workspace {
         let p4 = path.clone();
         div().w_full().px(px(6.)).relative().child(row)
             .when(sel, |d| d.child(div().absolute().right(px(12.)).top(px(4.)).child(div().id(SharedString::from(format!("t:more:{path}"))).relative().child(probe(format!("t:more:{path}"))).cursor_pointer().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(5.)).bg(tt.chip).text_color(tt.mu).child("⋯")
-                .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { cx.stop_propagation(); if !w.files.sel.contains(&p4) { w.files.sel = vec![p4.clone()]; } w.files.menu = Some((w.files.sel.clone(), e.position())); cx.notify(); })))))
+                .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { cx.stop_propagation(); if !w.files.sel.contains(&p4) { w.files.sel = vec![p4.clone()]; } w.files.menu = Some((w.files.sel.clone(), e.position())); w.redraw(TREE, cx); })))))
             .into_any_element()
     }
 }

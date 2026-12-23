@@ -995,6 +995,12 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let pids: Vec<Option<u32>> = args["tids"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).map(|t| inner.sess.lock().unwrap().get(&format!("{guest}/proc:{t}")).filter(|x| !x.done).map(|x| x.pid)).collect();
             blocking(move || Ok(json!(pids.into_iter().map(|p| p.and_then(crate::core::lsp_recipes::rss_kb)).collect::<Vec<_>>()))).await?
         }
+        // (0.18.1) what still runs in a device's terminals here (asked before their tabs close): its own, and the tabs this
+        // machine opened itself; one that ended runs nothing
+        Op::Call { f, args } if f == "term_running" => {
+            let pids: Vec<Option<u32>> = args["tids"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).map(|t| { let k = skey(inner, guest, &format!("pty:{t}")); inner.sess.lock().unwrap().get(&k).filter(|x| !x.done).map(|x| x.pid) }).collect();
+            blocking(move || Ok(json!(crate::core::termbusy::running(&pids)))).await?
+        }
         // (0.11.0) Docker Auto is machine-wide: the owner's (members when the owner allows it)
         Op::Call { f, args } if f == "dbstore" && args["op"] == "dk_allow" && !is_owner(inner, guest) && !inner.cfg.lock().unwrap().team.members_switches => return Err("Only the server's owner can change Docker's Auto".into()),
         // (0.11.0) Ask to join another person's session; its person answers (Let them type = shared)
@@ -1470,7 +1476,7 @@ pub(crate) fn answer_waiting(inner: &Inner, sid: &str, allow: bool, answers: &se
     let mut b = line.clone().into_bytes(); b.push(b'\n');
     s.stdin.as_ref().ok_or("not-running")?.send(b).map_err(|_| "not-running".to_string())?;
     s.waiting.retain(|(r, _)| *r != rid);
-    if let Some(c) = s.convo.as_mut() { for x in c.msgs.iter_mut() { match x { M::Perm { id, state, .. } if *id == rid => *state = if allow { PermState::Allowed } else { PermState::Denied }, M::Plan { id, state, .. } if *id == rid => *state = if allow { PlanState::Approved } else { PlanState::Rejected }, M::Ask { id, state, .. } if *id == rid => *state = AskState::Answered, _ => {} } } }
+    if let Some(c) = s.convo.as_mut() { c.msgs.each_mut(|m| m.is_card(&rid), |x| match x { M::Perm { state, .. } => *state = if allow { PermState::Allowed } else { PermState::Denied }, M::Plan { state, .. } => *state = if allow { PlanState::Approved } else { PlanState::Rejected }, M::Ask { state, .. } => *state = AskState::Answered, _ => {} }); }
     if let Some(e) = super::proto::echo_line("this machine", &line) { s.next += 1; let seq = s.next; let ev = SessEv::Line(e); fan_out(s, sid, seq, &ev, None); keep(s, seq, ev); }
     Ok(what.into())
 }
@@ -1618,8 +1624,8 @@ fn turn_done(s: &HostSess) -> TurnDone { TurnDone { report: s.convo.as_ref().map
 fn commands_of(c: &crate::core::session::Convo) -> Vec<String> {
     use crate::core::claude::Msg as M;
     let start = c.msgs.iter().rposition(|x| matches!(x, M::User { .. })).map(|i| i + 1).unwrap_or(0);
-    fn walk(v: &[M], out: &mut Vec<String>) { for x in v { if let M::Tool(t) = x { if t.name == "Bash" { if let Some(cmd) = t.input.as_ref().and_then(|i| i["command"].as_str()) { out.push(cmd.to_string()); } } walk(&t.kids, out); } } }
-    let mut out = vec![]; walk(&c.msgs[start..], &mut out); out
+    fn walk(v: &crate::core::msgs::Msgs, out: &mut Vec<String>) { for x in v { if let M::Tool(t) = x { if t.name == "Bash" { if let Some(cmd) = t.input.as_ref().and_then(|i| i["command"].as_str()) { out.push(cmd.to_string()); } } walk(&t.kids, out); } } }
+    let mut out = vec![]; walk(&c.msgs.since(start), &mut out); out
 }
 pub(crate) fn notify_ui(inner: &Inner, title: &str, text: &str) { (inner.ui)(HostEv::Notice { title: title.into(), text: text.into() }); }
 
@@ -1881,7 +1887,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
                     let before = c.cost;
                     crate::core::session::reduce(c, e, now);
                     if c.cost > before { cost_now += c.cost - before; }
-                    if c.msgs.len() > 600 { let n = c.msgs.len() - 400; c.msgs.drain(..n); }
+                    if c.msgs.len() > 600 { let n = c.msgs.len() - 400; c.msgs.drop_first(n); }
                 }
             }
             if ours && l.contains("\"type\":\"result\"") { s.busy = false; }
@@ -2040,8 +2046,8 @@ pub(crate) fn watch_disk(inner: &Arc<Inner>) {
 }
 /// A session's conversation from Claude's transcript here (fitted like the transcript: long outputs cut, the oldest
 /// messages left out when it is too large to send).
-pub fn conversation_of(e: &RegEntry) -> Vec<crate::core::claude::Msg> {
-    if e.claude_id.is_empty() { return vec![] }
+pub fn conversation_of(e: &RegEntry) -> crate::core::msgs::Msgs {
+    if e.claude_id.is_empty() { return Default::default() }
     let lines = fit_transcript(crate::core::files::transcript(&e.cwd, &e.claude_id));
     crate::core::claude::msgs_from_transcript(&lines, &e.cwd)
 }

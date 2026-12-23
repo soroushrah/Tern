@@ -1,5 +1,6 @@
 //! Overlays (Overlays.tsx, Settings.tsx, RunPicker.tsx): Search Everywhere with its tabs (All, Classes, Files,
 //! Symbols, Actions, Text, Recent), the project switcher, the commit dialog, settings and the run picker.
+#[allow(unused_imports)] use crate::ui::parts::{OVER};
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
@@ -36,7 +37,7 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
 
 /// (`hits`: a fixed list of places put in by Find Usages and the like; `sr`: Search Everywhere's and Find in Files' rows)
 /// Pointing at a Switch Project row selects it (as the arrows do).
-fn sw_hover(d: gpui_kit::Stateful<gpui_kit::Div>, k: usize, cx: &mut Context<Workspace>) -> gpui_kit::Stateful<gpui_kit::Div> { d.on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != k { o.sel = k; cx.notify(); } } })) }
+fn sw_hover(d: gpui_kit::Stateful<gpui_kit::Div>, k: usize, cx: &mut Context<Workspace>) -> gpui_kit::Stateful<gpui_kit::Div> { d.on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != k { o.sel = k; w.redraw(OVER, cx); } } })) }
 /// (0.13.0) A row of Switch Project: an open project (its index), a recent one, or Open Folder….
 #[derive(Clone)]
 pub enum SwRow { Open(usize), Recent(crate::core::recent::RecentProject), OpenFolder }
@@ -62,7 +63,7 @@ impl Workspace {
         let mut subs = vec![];
         if let Some(i) = &input {
             i.update(cx, |s, cx| s.focus(window, cx));
-            subs.push(cx.subscribe(i, |w: &mut Workspace, _, ev: &InputEvent, cx| { if let InputEvent::Change = ev { if let Some(o) = w.overlay.as_mut() { o.sel = 0; } w.search_changed(cx); cx.notify(); } }));
+            subs.push(cx.subscribe(i, |w: &mut Workspace, _, ev: &InputEvent, cx| { if let InputEvent::Change = ev { if let Some(o) = w.overlay.as_mut() { o.sel = 0; } w.search_changed(cx); w.redraw(OVER, cx); } }));
         }
         let focus = cx.focus_handle(); if input.is_none() { window.focus(&focus, cx); }
         let _ = &root;
@@ -196,14 +197,14 @@ impl Workspace {
                             .child(tick(f.ticked)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).child(rel))
                             .when(!word.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(t.fa).child(word)))
                             .when(!f.by.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(t.amber).child(f.by.clone())))
-                            .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.commit_files.as_mut().and_then(|v| v.get_mut(i)) { x.ticked = !x.ticked; } cx.notify(); })));
+                            .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.commit_files.as_mut().and_then(|v| v.get_mut(i)) { x.ticked = !x.ticked; } w.redraw(OVER, cx); })));
                     }
                 }
                 modal(560.).child(div().h(px(52.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child("Commit"))
                     .child(div().p(px(16.)).flex().flex_col().gap(px(12.)).child(list).child(Input::new(&inp))
                         .child(div().flex().items_center().gap(px(8.))
                             .child(div().id("cm-amend").relative().child(probe("cm-amend")).cursor_pointer().flex().items_center().gap(px(6.)).text_size(px(13.)).child(tick(amend)).child("Amend")
-                                .on_click(cx.listener(|w, _, _, cx| { w.commit_amend = !w.commit_amend; cx.notify(); })))
+                                .on_click(cx.listener(|w, _, _, cx| { w.commit_amend = !w.commit_amend; w.redraw(OVER, cx); })))
                             .child(div().flex_1())
                             .child(ghost(t).id("cm-cancel").child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.overlay = None; cx.notify(); })))
                             .child(primary(t).id("cm-go").relative().child(probe("cm-go")).flex().items_center().child(if amend && n == 0 { "Amend".to_string() } else { format!("Commit {n} file{}", if n == 1 { "" } else { "s" }) }).on_click(cx.listener(|w, _, _, cx| w.do_commit(cx))))))
@@ -246,7 +247,7 @@ impl Workspace {
         let st = self.saved.settings.clone();
         let sec = self.overlay.as_ref().map(|o| o.tab.clone()).filter(|t| SETTINGS_TABS.iter().any(|x| x.0 == t)).unwrap_or("general".into());
         // (0.11.1) the search box (made once; typing redraws), and what it finds
-        if self.set_search.is_none() { let i = cx.new(|cx| InputState::new(window, cx).placeholder("Search")); let sub = cx.subscribe(&i, |_: &mut Workspace, _, ev: &InputEvent, cx| { if let InputEvent::Change = ev { cx.notify(); } }); self.set_search = Some((i, sub)); }
+        if self.set_search.is_none() { let i = cx.new(|cx| InputState::new(window, cx).placeholder("Search")); let sub = cx.subscribe(&i, |w: &mut Workspace, _, ev: &InputEvent, cx| { if let InputEvent::Change = ev { w.redraw(OVER, cx); } }); self.set_search = Some((i, sub)); }
         let search = self.set_search.as_ref().map(|x| x.0.clone()).unwrap();
         let query = search.read(cx).value().to_string();
         let searching = !query.trim().is_empty();
@@ -301,7 +302,7 @@ impl Workspace {
                     head.into_iter().chain(ids.iter().filter_map(|id| SETTINGS_TABS.iter().find(|x| x.0 == *id)).map(|(id, title)| { let on = sec == *id; let id2 = id.to_string();
                     div().id(SharedString::from(format!("set-tab-{id}"))).relative().child(probe(format!("set-tab-{id}"))).cursor_pointer().h(px(30.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(13.5))
                         .when(on, |d| d.bg(t.sel).text_color(t.tx).font_weight(FontWeight::MEDIUM)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
-                        .child(title.to_string()).on_click(cx.listener(move |w, _, window, cx| { if id2 == "keymap" { w.keys.sc_found = None; } if let Some(o) = w.overlay.as_mut() { o.tab = id2.clone(); } if let Some((i, _)) = w.set_search.as_ref() { let i = i.clone(); i.update(cx, |s, cx| s.set_value("", window, cx)); } cx.notify(); })).into_any_element() })).collect::<Vec<_>>() })))
+                        .child(title.to_string()).on_click(cx.listener(move |w, _, window, cx| { if id2 == "keymap" { w.keys.sc_found = None; } if let Some(o) = w.overlay.as_mut() { o.tab = id2.clone(); } if let Some((i, _)) = w.set_search.as_ref() { let i = i.clone(); i.update(cx, |s, cx| s.set_value("", window, cx)); } w.redraw(OVER, cx); })).into_any_element() })).collect::<Vec<_>>() })))
             .child(div().id("set-body").relative().child(probe("set-body")).flex_1().min_w_0().min_h_0().overflow_y_scroll().overflow_x_hidden().px(px(24.)).pb(px(22.)).pt(px(14.)).flex().flex_col()
                 // (0.11.1) a search typed: the options found, each opening its section (the sections are not shown meanwhile)
                 .when(searching, |d| d.child(div().relative().child(probe("set-found")).flex().flex_col().gap(px(2.))
@@ -310,7 +311,7 @@ impl Workspace {
                         div().id(SharedString::from(format!("set-hit-{i}"))).relative().child(probe(format!("set-hit-{i}"))).cursor_pointer().px(px(10.)).py(px(7.)).rounded(px(8.)).hover(|s| s.bg(t.hover)).flex().flex_col().gap(px(2.))
                             .child(div().flex().gap(px(8.)).child(div().text_size(px(13.5)).text_color(t.tx).child(label.clone())).child(div().text_size(px(12.)).text_color(t.fa).child(title.to_string())))
                             .when(!words.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(words.clone())))
-                            .on_click(cx.listener(move |w, _, window, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = sid2.clone(); } if let Some((i, _)) = w.set_search.as_ref() { let i = i.clone(); i.update(cx, |s, cx| s.set_value("", window, cx)); } cx.notify(); })) }))))
+                            .on_click(cx.listener(move |w, _, window, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = sid2.clone(); } if let Some((i, _)) = w.set_search.as_ref() { let i = i.clone(); i.update(cx, |s, cx| s.set_value("", window, cx)); } w.redraw(OVER, cx); })) }))))
                 .child(div().mb(px(4.)).text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(SETTINGS_TABS.iter().find(|x| x.0 == sec).map(|x| x.1).unwrap_or("")))
                 .when_some(snips, |d, x| d.child(x))
                 .when(sec == "general", |d| d.child(row("Theme", "", seg!("theme", [("system".to_string(), "System"), ("dark".to_string(), "Dark"), ("light".to_string(), "Light")], st.theme.clone(), |w: &mut Workspace, v: String| { w.saved.settings.theme = v; let th = w.theme(); let _ = th; w.retheme = true; }).into_any_element())))
@@ -454,7 +455,7 @@ impl Workspace {
                 .child(div().size(px(32.)).rounded(px(10.)).flex().items_center().justify_center().bg(t.clay.opacity(0.15)).child(icon(match task.group { "Capacitor" => "branch", "Scripts" => "term", _ => "play" }, 13., t.clay)))
                 .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).overflow_hidden().whitespace_nowrap().text_ellipsis().child(task.title.clone())).child(div().font_family(MONO).text_size(px(12.5)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(meta)))
                 .child(if !m.is_empty() { div().text_size(px(13.)).text_color(t.amber).child(format!("needs {}", m[0].0)).into_any_element() } else if task.heavy { div().text_size(px(13.)).text_color(t.fa).child("heavy").into_any_element() } else { div().into_any_element() })
-                .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }))
+                .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; w.redraw(OVER, cx); } } }))
                 .on_click(cx.listener(move |w, _, _, cx| w.pick_run(t2.clone(), cx))).into_any_element());
         }
         let chips: Vec<AnyElement> = data.as_ref().map(|(info, tc)| tc.tools.iter().filter(|x| x.name != "adb" && (x.name != "CocoaPods" || info.capacitor.as_ref().is_some_and(|c| c.ios == "workspace")) && (info.capacitor.is_some() || x.name.is_empty() || (info.java.is_some() && (x.name == "JDK" || x.name == "Maven")))).map(|x|

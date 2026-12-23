@@ -1,5 +1,6 @@
 //! The terminal panel (TerminalPanel.tsx): tabs of login shells and run tasks in PTYs (extras.rs term_open logic),
 //! drawn with the native terminal grid. Run tasks show running / finished / failed, Stop, Run again, Ask Claude to fix.
+#[allow(unused_imports)] use crate::ui::parts::{OVER, STATUS, TERM};
 use crate::theme::Theme;
 use crate::ui::termsurface::{self, TermSurface};
 use crate::ui::kit::*;
@@ -13,7 +14,7 @@ use std::io::{Read, Write};
 /// A terminal's process: here (a pty), or on another Mac (`remote`: its id there; input and size go through the link).
 /// (0.15.0) The process itself belongs to the terminal's reader thread (it waits for its end and says the exit code); the
 /// window keeps only what stops it, so it never waits on a program.
-pub struct Pty { pub writer: Box<dyn Write + Send>, pub master: Option<Box<dyn portable_pty::MasterPty + Send>>, pub killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>, pub remote: Option<String> }
+pub struct Pty { pub writer: Box<dyn Write + Send>, pub master: Option<Box<dyn portable_pty::MasterPty + Send>>, pub killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>, pub remote: Option<String>, /** its shell here (what runs in it: core/termbusy.rs) */ pub pid: Option<u32> }
 impl Pty {
     pub fn resize(&self, rows: u16, cols: u16) {
         if let Some(t) = &self.remote { crate::core::remote::pty_resize(t, rows, cols); return }
@@ -50,6 +51,8 @@ pub struct TermTab { pub id: String, pub proj: String, pub title: String, pub cm
 /// printed), or its program ended (with its exit code when known).
 pub enum TermEv { Changed(String, Option<String>), Exit(String, Option<u32>) }
 
+#[cfg(test)] thread_local! { /// How often the memory in use was read (one reader, every 4 seconds).
+    pub static MEM_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
 impl Workspace {
     fn spawn_pty(&mut self, id: &str, cwd: &str, cmd: Option<&str>, rows: u16, cols: u16) -> Result<Pty, String> { self.spawn_pty_env(id, cwd, cmd, rows, cols, &[]) }
     fn spawn_pty_env(&mut self, id: &str, cwd: &str, cmd: Option<&str>, rows: u16, cols: u16, env: &[(String, String)]) -> Result<Pty, String> {
@@ -58,7 +61,7 @@ impl Workspace {
         if crate::core::remote::is_remote(cwd) {
             let te = (!env.is_empty()).then(|| { let g = |k: &str| env.iter().find(|x| x.0 == k).map(|x| x.1.clone()).unwrap_or_default(); (g("TERN_JAVA_HOME"), g("TERN_ANDROID_HOME")) });
             crate::core::remote::pty_open(id, cwd, cmd.map(str::to_string), rows, cols, te)?;
-            return Ok(Pty { writer: Box::new(RemoteIn(id.to_string())), master: None, killer: None, remote: Some(id.to_string()) })
+            return Ok(Pty { writer: Box::new(RemoteIn(id.to_string())), master: None, killer: None, remote: Some(id.to_string()), pid: None })
         }
         let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
@@ -73,7 +76,7 @@ impl Workspace {
         // commands fail (never quietly this computer's network instead)
         match crate::core::netvia::command_env(cwd) { Ok(v) => for (k, x) in v { c.env(k, x); }, Err(e) => { for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] { c.env(k, "http://127.0.0.1:9"); } c.env("TERN_NETWORK", e); } }
         let mut child = pair.slave.spawn_command(c).map_err(|e| e.to_string())?;
-        let killer = child.clone_killer();
+        let killer = child.clone_killer(); let pid = child.process_id();
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
         let wake = self.term_tx.clone();
@@ -86,7 +89,7 @@ impl Workspace {
             let code = child.wait().ok().map(|s| s.exit_code());
             feed.end(code);
         });
-        Ok(Pty { writer: queued(writer), master: Some(pair.master), killer: Some(killer), remote: None })
+        Ok(Pty { writer: queued(writer), master: Some(pair.master), killer: Some(killer), remote: None, pid })
     }
     /// (0.11.1) The shell tabs of projects on this device as they are now (kept with the projects: opened again at the
     /// next start, in their folder, with their name). Commands and tasks are not run again; projects on other machines
@@ -194,14 +197,17 @@ impl Workspace {
     }
     /// Start every queued run that may start now: its step before finished well, and a heavy build waits for another
     /// only when the person set "Parallel builds" to Off.
-    pub fn schedule(&mut self, cx: &mut Context<Self>) {
+    pub fn schedule(&mut self, cx: &mut Context<Self>) { self.start_queued(); self.mem_poll(cx); }
+    /// The queued tabs that may start now.
+    fn start_queued(&mut self) -> bool {
+        let mut changed = false;
         let parallel = crate::core::tasks::parallel_for(&self.saved.settings.parallel_builds);
         for i in 0..self.terms.len() {
             if self.terms[i].run != Some(RunState::Queued) { continue }
             if let Some(dep) = self.terms[i].after.clone() {
                 let d = self.terms.iter().find(|x| x.id == dep).and_then(|x| x.run);
                 if matches!(d, Some(RunState::Queued) | Some(RunState::Running)) { continue }
-                if d != Some(RunState::Ok) { self.terms[i].run = Some(RunState::Skipped); let title = self.terms.iter().find(|x| x.id == dep).map(|x| x.title.clone()).unwrap_or("the previous step".into()); self.terms[i].surf.screen().process(format!("\x1b[2mSkipped: \"{title}\" did not finish successfully\x1b[0m\r\n").as_bytes()); continue }
+                if d != Some(RunState::Ok) { changed = true; self.terms[i].run = Some(RunState::Skipped); let title = self.terms.iter().find(|x| x.id == dep).map(|x| x.title.clone()).unwrap_or("the previous step".into()); self.terms[i].surf.screen().process(format!("\x1b[2mSkipped: \"{title}\" did not finish successfully\x1b[0m\r\n").as_bytes()); continue }
             }
             if self.terms[i].heavy {
                 let other = self.terms.iter().any(|x| x.heavy && x.run == Some(RunState::Running));
@@ -209,12 +215,15 @@ impl Workspace {
                 if other && !parallel { continue }
             }
             let (id, cwd, cmd, env) = (self.terms[i].id.clone(), self.terms[i].cwd.clone(), self.terms[i].cmd.clone(), self.terms[i].env.clone());
-            let (r, c) = self.terms[i].surf.size;
+            let (r, c) = self.terms[i].surf.size; changed = true;
             match self.spawn_pty_env(&id, &cwd, cmd.as_deref(), r, c, &env) { Ok(pty) => { self.terms[i].pty = Some(pty); self.terms[i].run = Some(RunState::Running); } Err(e) => { self.terms[i].run = Some(RunState::Fail); self.terms[i].surf.screen().process(e.as_bytes()); } }
         }
-        self.mem_poll(cx);
+        changed
     }
-    /// While runs are going, RAM use is read every 4 s (heavy builds wait for it; the status bar shows it).
+    /// While runs are going, RAM use is read every 4 s (the status bar shows it), by one loop however many run.
+    /// (0.18.1) The loop starts the queued tabs itself: it called `schedule`, which started another loop, which read at
+    /// once and started another: hundreds of `vm_stat` a second after a minute of any task (the whole computer slow, and
+    /// Tern seconds behind after the task was closed, until they had all ended).
     fn mem_poll(&mut self, cx: &mut Context<Self>) {
         // runs on this Mac only: a task of a project on another Mac uses that Mac's memory
         let active = self.terms.iter().any(|x| matches!(x.run, Some(RunState::Running) | Some(RunState::Queued)) && !crate::core::remote::is_remote(&x.cwd));
@@ -223,11 +232,12 @@ impl Workspace {
         cx.spawn(async move |w, cx| loop {
             let pct = cx.background_executor().spawn(async { let total = crate::core::files::run::mem_gb() * 1_073_741_824.0; std::process::Command::new("vm_stat").output().ok().map(|o| crate::core::files::run::parse_vm_stat(&String::from_utf8_lossy(&o.stdout), total)).unwrap_or(0) }).await;
             // (tests: the terminals' ends wait in a queue for the test's thread; this loop lives as long as they run)
-            let go = w.update(cx, |w, cx| { #[cfg(test)] w.pump_test_terms(cx); w.mem_used_pct = pct; let active = w.terms.iter().any(|x| matches!(x.run, Some(RunState::Running) | Some(RunState::Queued)) && !crate::core::remote::is_remote(&x.cwd)); if !active { w.mem_polling = false; w.mem_used_pct = 0; } else { w.mem_polling = false; w.schedule(cx); w.mem_polling = true; } cx.notify(); active }).unwrap_or(false);
+            let go = w.update(cx, |w, cx| { #[cfg(test)] { w.pump_test_terms(cx); MEM_READS.with(|c| c.set(c.get() + 1)); } let was = std::mem::replace(&mut w.mem_used_pct, pct); let active = w.terms.iter().any(|x| matches!(x.run, Some(RunState::Running) | Some(RunState::Queued)) && !crate::core::remote::is_remote(&x.cwd)); let started = active && w.start_queued(); if !active { w.mem_polling = false; w.mem_used_pct = 0; } if started { cx.notify(); } else if was != w.mem_used_pct { w.redraw(STATUS, cx); } active }).unwrap_or(false);
             if !go { break }
             cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
         }).detach();
     }
+    /// Close a terminal now, whatever runs in it (what a person closes goes through `close_terms`, which asks).
     pub fn close_term(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(i) = self.terms.iter().position(|t| t.id == id) {
             let t = self.terms.remove(i);
@@ -254,7 +264,7 @@ impl Workspace {
     }
     pub fn pick_term(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(t) = self.terms.iter().find(|t| t.id == id) { self.term_last.insert(t.proj.clone(), id.to_string()); }
-        self.active_term = Some(id.to_string()); cx.notify();
+        self.active_term = Some(id.to_string()); self.redraw(TERM.and(OVER), cx);
     }
     /// Rename a terminal tab in place (double-click its name): Enter or a click elsewhere keeps it, Escape does not.
     pub fn start_term_rename(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -267,13 +277,13 @@ impl Workspace {
             InputEvent::PressEnter { .. } | InputEvent::Blur => { let v = st.read(cx).value().to_string(); w.finish_term_rename(&id2, Some(v), cx); }
             _ => {}
         }));
-        self.term_rename = Some((id.to_string(), inp)); cx.notify();
+        self.term_rename = Some((id.to_string(), inp)); self.redraw(TERM.and(OVER), cx);
     }
     pub fn finish_term_rename(&mut self, id: &str, title: Option<String>, cx: &mut Context<Self>) {
         if self.term_rename.as_ref().is_none_or(|(s, _)| s != id) { return }
         self.term_rename = None; self.term_rename_sub = None;
         if let Some(t) = title.map(|t| t.trim().chars().take(40).collect::<String>()).filter(|t| !t.is_empty()) { if let Some(x) = self.terms.iter_mut().find(|x| x.id == id) { x.title = t; } }
-        cx.notify();
+        self.redraw(TERM.and(OVER), cx);
     }
     /// A terminal of another machine: its output and its end go through the same parser thread as a local one's (in
     /// order), never parsed on the window's thread.
@@ -286,12 +296,15 @@ impl Workspace {
     /// Tests: the events of this window's terminals that waited for the test's thread (`termsurface::TEST_WAKES`).
     #[cfg(test)]
     pub fn pump_test_terms(&mut self, cx: &mut Context<Self>) {
+        crate::ui::termsurface::test_pumping();
         let mine: Vec<TermEv> = { let mut q = crate::ui::termsurface::TEST_WAKES.lock().unwrap(); let (m, rest): (Vec<TermEv>, Vec<TermEv>) = q.drain(..).partition(|e| { let id = match e { TermEv::Changed(i, _) | TermEv::Exit(i, _) => i }; self.terms.iter().any(|t| &t.id == id) }); *q = rest; m };
         for ev in mine { self.on_term(ev, cx); }
     }
     pub fn on_term(&mut self, ev: TermEv, cx: &mut Context<Self>) {
         match ev {
-            TermEv::Changed(id, url) => { if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) { t.surf.dirty.store(false, std::sync::atomic::Ordering::Release); if url.is_some() { t.url = url; } } cx.notify(); return }
+            TermEv::Changed(id, url) => { if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) { t.surf.dirty.store(false, std::sync::atomic::Ordering::Release);
+                // (0.18.1) its text: the terminal panel, and only when this tab is the one on screen
+                if url.is_some() && t.url != url { t.url = url; cx.notify(); } else if self.term_drawn.values().any(|x| *x == id) { self.redraw(TERM, cx); } } return }
             TermEv::Exit(id, given) => {
                 if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) {
                     let code = given;
@@ -314,6 +327,7 @@ impl Workspace {
         let gw = self.wins.cur_id();
         if self.proj_terms().next().is_none() { if self.wins.cur_piece().is_some() { return div().flex_1().into_any_element() } self.open_term(cx); }
         let active = self.active_term_id();
+        match &active { Some(a) => { self.term_drawn.insert(gw, a.clone()); } None => { self.term_drawn.remove(&gw); } }
         // start the active tab's process at the size it has on screen
         if let Some(a) = active.clone() {
             let idx = self.terms.iter().position(|x| x.id == a);
@@ -338,7 +352,10 @@ impl Workspace {
                 .child(match x.run { Some(RunState::Running) => spin(13., t.clay).into_any_element(), Some(RunState::Queued) => div().size(px(8.)).rounded(px(4.)).border_1().border_color(t.amber).into_any_element(), Some(RunState::Skipped) => icon("x", 13., t.fa).into_any_element(), Some(RunState::Ok) => icon("check", 13., t.green).into_any_element(), Some(RunState::Fail) => icon("x", 13., t.red).into_any_element(), Some(RunState::Stopped) => icon("stop", 13., t.fa).into_any_element(), None => icon("term", 13., t.mu).into_any_element() })
                 .when(ren.is_none(), |d| d.child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone())))
                 .when_some(ren.clone(), |d, inp| d.max_w(px(240.)).child(div().w(px(150.)).child(gpui_component::input::Input::new(&inp).xsmall().appearance(false))))
-                .child(div().id(SharedString::from(format!("ttx-{}", x.id))).rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 12., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.close_term(&cl, cx); })))
+                .child(div().id(SharedString::from(format!("ttx-{}", x.id))).rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 12., t.fa)).relative().child(probe(format!("ttx-{}", x.id)))
+                    // (0.18.1) ⌥: the others, as on a file's tab
+                    .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { cx.stop_propagation(); if e.modifiers().alt { w.close_other_terms(&cl, cx); } else { w.close_terms(vec![cl.clone()], None, cx); } })))
+                .child(crate::ui::termclose::tab_hold(cx.weak_entity(), crate::core::store::Piece { kind: "term".into(), id: x.id.clone(), pid: x.proj.clone() }))
                 .relative().child(probe(format!("tt-{}", x.id)))
                 .when(hint == Some(i), |d| d.border_l_2().border_color(t.clay)).when(hint == Some(n) && i + 1 == n, |d| d.border_r_2().border_color(t.clay))
                 .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.wins.tab_menu = Some((crate::core::store::Piece { kind: "term".into(), id: menu_id.clone(), pid: pid.clone() }, e.position)); cx.notify(); }))

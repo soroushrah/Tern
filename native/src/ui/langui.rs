@@ -4,6 +4,7 @@
 //! commands that fall back without a helper (Find Usages as text matches, Reformat with the helper when the project
 //! has no formatter, Go to Type Declaration, Show Context Actions). The structure is read where the project is
 //! (core/outline.rs; another machine's file is outlined there), never on the window's thread.
+#[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER};
 use crate::core::lsp::{self, Status};
 use crate::core::outline::Item;
 use crate::theme::Theme;
@@ -130,7 +131,7 @@ impl Workspace {
                     let line = w.editors.docs.get(&path).map(|d| d.state.read(cx).cursor_position().line + 1).unwrap_or(1);
                     if let Some(o) = w.overlay.as_mut() { o.sel = items.iter().rposition(|i| i.line <= line && line <= i.end).unwrap_or(0); }
                 }
-                cx.notify();
+                w.redraw(CENTER, cx);
             });
         }).detach();
     }
@@ -160,7 +161,7 @@ impl Workspace {
             let sel = items.iter().rposition(|i| i.line <= line && line <= i.end).unwrap_or(0);
             if let Some(o) = self.overlay.as_mut() { o.sel = sel; }
         }
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// The rows File Structure shows: (index in the outline, item), filtered by its box.
     fn structure_rows(&self, cx: &mut Context<Self>) -> Option<Vec<Item>> {
@@ -205,7 +206,7 @@ impl Workspace {
             .when(e > 0, |d| d.child(div().flex().items_center().gap(px(4.)).child(div().text_color(t.red).child("✕")).child(e.to_string())))
             .when(w > 0, |d| d.child(div().flex().items_center().gap(px(4.)).child(div().text_color(t.amber).child("⚠")).child(w.to_string())))
             .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Problems").build(window, cx))
-            .on_click(cx.listener(|w, _, window, cx| { w.open_overlay("problems", window, cx); cx.notify(); })).into_any_element())
+            .on_click(cx.listener(|w, _, window, cx| { w.open_overlay("problems", window, cx); w.redraw(OVER, cx); })).into_any_element())
     }
 
     // ------------------------------------------------------------------------------------------- helpers' menu
@@ -220,7 +221,7 @@ impl Workspace {
             // (0.9.1) a set-up can be stopped from here (a tap)
             .when(matches!(st, Some(Status::Installing(_))), |d| { let g = li.group; d.child(div().id("st-lsp-cancel").relative().child(probe("st-lsp-cancel")).cursor_pointer().px(px(8.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(12.)).child("Cancel")
                 .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.cancel_helper_setup(g, cx); }))) })
-            .on_click(cx.listener(|w, _, window, cx| { w.open_overlay("lsphelpers", window, cx); w.lang.mem_at = None; cx.notify(); })).into_any_element())
+            .on_click(cx.listener(|w, _, window, cx| { w.open_overlay("lsphelpers", window, cx); w.lang.mem_at = None; w.redraw(OVER, cx); })).into_any_element())
     }
     /// The memory of the project's running helpers, read where they run (asked again every 2 s while the menu shows).
     fn read_memory(&mut self, cx: &mut Context<Self>) {
@@ -231,9 +232,9 @@ impl Workspace {
         cx.spawn(async move |w, cx| {
             let servers: Vec<Arc<lsp::Server>> = list.iter().map(|x| x.1.clone()).collect();
             let kb = cx.background_executor().spawn(async move { lsp::memory_of(&servers) }).await;
-            let _ = w.update(cx, |w, cx| { w.lang.mem_pending = false; w.lang.mem_at = Some(std::time::Instant::now()); w.lang.mem = list.iter().map(|x| x.0.clone()).zip(kb).collect(); cx.notify();
+            let _ = w.update(cx, |w, cx| { w.lang.mem_pending = false; w.lang.mem_at = Some(std::time::Instant::now()); w.lang.mem = list.iter().map(|x| x.0.clone()).zip(kb).collect(); w.redraw(OVER, cx);
                 // read again while the menu shows
-                if w.overlay.as_ref().is_some_and(|o| o.kind == "lsphelpers") { cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(2100)).await; let _ = w.update(cx, |_, cx| cx.notify()); }).detach(); } });
+                if w.overlay.as_ref().is_some_and(|o| o.kind == "lsphelpers") { cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(2100)).await; let _ = w.update(cx, |w, cx| w.redraw(OVER, cx)); }).detach(); } });
         }).detach();
     }
     /// Install a helper now (the menu's or Settings' button), where the project is.
@@ -302,7 +303,7 @@ impl Workspace {
                             .when(i == sel, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
                             .child(letter(&it.kind, t)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.5)).child(it.name.clone()))
                             .child(div().text_size(px(12.)).text_color(t.fa).child(format!(":{}", it.line)))
-                            .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }))
+                            .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; w.redraw(OVER, cx); } } }))
                             .on_click(cx.listener(move |w, _, window, cx| w.structure_go(i, window, cx)))
                     })).into_any_element(),
                 };
@@ -330,7 +331,7 @@ impl Workspace {
                         .child(div().w(px(14.)).text_color(c).child(g)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).child(msg))
                         .when(!src.is_empty(), |x| x.child(div().text_size(px(12.)).text_color(t.fa).child(src)))
                         .child(div().text_size(px(12.)).text_color(t.fa).child(format!("{}:{}", d.range.start.line + 1, d.range.start.character + 1)))
-                        .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }))
+                        .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; w.redraw(OVER, cx); } } }))
                         .on_click(cx.listener(move |w, _, window, cx| w.problem_go(i, window, cx))).into_any_element());
                 }
                 let empty = list.is_empty();
@@ -391,7 +392,7 @@ impl Workspace {
                 .into_any_element());
         }
         body.push(div().px(px(14.)).py(px(10.)).flex().items_center().gap(px(8.)).child(div().flex_1().text_size(px(12.)).text_color(t.fa).child("Helpers stop by themselves after 10 minutes in another project."))
-            .child(ghost(t).id("lh-settings").relative().child(probe("lh-settings")).flex().items_center().child("Settings…").on_click(cx.listener(|w, _, window, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "lsp".into(); } cx.notify(); }))).into_any_element());
+            .child(ghost(t).id("lh-settings").relative().child(probe("lh-settings")).flex().items_center().child("Settings…").on_click(cx.listener(|w, _, window, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "lsp".into(); } w.redraw(OVER, cx); }))).into_any_element());
         modal.child(div().h(px(48.)).flex_none().flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Language helpers")).child(kbd(t, "esc")))
             .child(div().id("lh-list").overflow_y_scroll().flex().flex_col().children(body)).into_any_element()
     }
@@ -408,7 +409,7 @@ impl Workspace {
             let (r2, j2) = (root.clone(), java.clone());
             cx.spawn(async move |w, cx| {
                 let v = cx.background_executor().spawn(async move { crate::core::lsp_recipes::report_any(&r2, &j2) }).await;
-                let _ = w.update(cx, |w, cx| { w.lang.report_pending = false; w.lang.report = Some((root, std::time::Instant::now(), v)); cx.notify(); });
+                let _ = w.update(cx, |w, cx| { w.lang.report_pending = false; w.lang.report = Some((root, std::time::Instant::now(), v)); w.redraw(OVER, cx); });
             }).detach();
         }
         let Some((_, _, v)) = self.lang.report.clone() else { return div().py(px(10.)).text_size(px(13.)).text_color(t.mu).child(if crate::core::remote::is_remote(&self.project().map(|p| p.root.clone()).unwrap_or_default()) { "Asking the other machine…" } else { "Looking for the helpers…" }).into_any_element() };
@@ -619,7 +620,7 @@ impl Workspace {
         if let Some(o) = self.overlay.as_mut() { o.sel = 0; }
         let n = c.rows.len();
         for i in (0..n).rev() { self.calls_toggle(i, cx); }
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// A row opens (its callers or callees asked for) or closes.
     pub fn calls_toggle(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -628,7 +629,7 @@ impl Workspace {
         if r.loading || r.leaf { return }
         if r.open {
             let end = c.rows[i + 1..].iter().position(|x| x.depth <= r.depth).map(|k| i + 1 + k).unwrap_or(c.rows.len());
-            c.rows.drain(i + 1..end); c.rows[i].open = false; cx.notify(); return
+            c.rows.drain(i + 1..end); c.rows[i].open = false; self.redraw(OVER, cx); return
         }
         c.rows[i].loading = true;
         let (srv, incoming, id) = (c.srv.clone(), c.incoming, r.id);
@@ -646,10 +647,10 @@ impl Workspace {
                 let kids: Vec<CallRow> = list.into_iter().filter_map(|x| { let it = x[if incoming { "from" } else { "to" }].clone(); if it.is_null() { return None } let from = x["fromRanges"].as_array().cloned().unwrap_or_default(); Some((it, from)) }).collect::<Vec<_>>().into_iter().map(|(it, from)| c.row(it, depth, from)).collect();
                 if kids.is_empty() { c.rows[i].leaf = true; } else { c.rows[i].open = true; }
                 let at = i + 1; c.rows.splice(at..at, kids);
-                cx.notify();
+                w.redraw(OVER, cx);
             });
         }).detach();
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// A row's place: a caller at its call (incoming), a callee or the function itself at its definition.
     fn calls_place(c: &CallTree, r: &CallRow) -> Option<Spot> {
@@ -688,7 +689,7 @@ impl Workspace {
                 .child(div().flex_none().text_size(px(13.5)).child(name))
                 .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.)).text_color(t.fa).child(format!("{}{calls}", if detail.is_empty() { String::new() } else { format!("  {detail}") })))
                 .child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(format!("{rel}:{line}")))
-                .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }))
+                .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; w.redraw(OVER, cx); } } }))
                 .on_click(cx.listener(move |w, _, window, cx| w.calls_go(i, window, cx))).into_any_element()
         }).collect();
         let empty = c.rows.iter().all(|r| r.leaf) && c.rows.len() == c.roots.len();
@@ -746,7 +747,7 @@ impl Workspace {
         Some(div().id("lh-restart").relative().child(probe("lh-restart")).flex_none().flex().flex_wrap().items_center().gap(px(10.)).px(px(16.)).py(px(6.)).text_size(px(12.5)).border_b_1().border_color(t.bd).bg(t.blue.opacity(0.08))
             .child(div().flex_1().min_w(px(160.)).text_color(t.tx).child(format!("Restart {} to use {}?", c.label, c.runtime)))
             .child(primary(t).id("lh-restart-go").relative().child(probe("lh-restart-go")).flex().items_center().child("Restart").on_click(cx.listener(move |w, _, window, cx| w.restart_helper(&k1, window, cx))))
-            .child(ghost(t).id("lh-restart-later").relative().child(probe("lh-restart-later")).flex().items_center().child("Later").on_click(cx.listener(move |w, _, _, cx| { w.lang.rt_later.insert(k2.clone(), v2.clone()); w.lang.rt_ask.retain(|x| x.key != k2); cx.notify(); })))
+            .child(ghost(t).id("lh-restart-later").relative().child(probe("lh-restart-later")).flex().items_center().child("Later").on_click(cx.listener(move |w, _, _, cx| { w.lang.rt_later.insert(k2.clone(), v2.clone()); w.lang.rt_ask.retain(|x| x.key != k2); w.redraw(OVER, cx); })))
             .into_any_element())
     }
     /// Restart a helper (the card's Restart): stopped, then started again for the open files of its language, with

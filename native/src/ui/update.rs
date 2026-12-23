@@ -1,5 +1,6 @@
 //! "A new version is out": checked at launch and every few hours; a card in the corner offers it,
 //! a chip in the status bar keeps offering it after "Later". Updating waits for Claude to finish.
+#[allow(unused_imports)] use crate::ui::parts::{BARS, OVER};
 use crate::core::update::{self, Latest};
 use crate::theme::Theme;
 use crate::ui::kit::*;
@@ -92,7 +93,7 @@ impl Workspace {
         // the card and the chip show the progress while it downloads
         cx.spawn(async move |w, cx| loop {
             cx.background_executor().timer(Duration::from_millis(500)).await;
-            match w.update(cx, |w, cx| { let on = matches!(w.upd.st, St::Downloading(_)); if on { cx.notify(); } on }) { Ok(true) => {} _ => return }
+            match w.update(cx, |w, cx| { let on = matches!(w.upd.st, St::Downloading(_)); if on { w.redraw(OVER.and(BARS), cx); } on }) { Ok(true) => {} _ => return }
         }).detach();
         cx.spawn(async move |w, cx| {
             let l2 = l.clone(); let app2 = app.clone();
@@ -108,7 +109,7 @@ impl Workspace {
                     if let Err(e) = update::swap_after_exit(&new, &app) { w.upd.st = St::Failed(Some(l), e); cx.notify(); return }
                     // everything to disk, then quit: the swap script waits for this process, replaces the app and opens it
                     w.flush_saves(cx);
-                    crate::core::store::save(&crate::ui::chat::logic::slim_saved(&w.saved));
+                    w.save_now();
                     // sessions on another machine go on there (other devices may show them): only this Mac's end
                     for sid in w.saved.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.clone())).filter(|sid| !crate::core::remote::is_remote(&w.cwd_for(sid))).collect::<Vec<_>>() { w.kill(&sid); }
                     cx.quit();

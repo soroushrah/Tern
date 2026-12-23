@@ -310,6 +310,8 @@ pub fn run() {
             // (0.14.1) Tern moves its windows from its own bars (`Workspace::drag_area`): macOS no longer drags the strip
             // where the project tabs are too
             app_owns_titlebar_drag: true,
+            // (measuring only: src/ui/measure.rs types without taking the keyboard, so the window is not the active one)
+            #[cfg(feature = "measure")] inactive_frame_interval: None,
             ..Default::default()
         };
         let task = gpui_kit::open_window(opts, cx, move |window, cx| {
@@ -318,9 +320,10 @@ pub fn run() {
             // the red X quits Tern after asking (also in full screen); the window stays until you answer
             window.on_window_should_close(cx, |_, cx| { ui::shell::with_ws(cx, |w, _, cx| w.ask_quit(cx)); false });
             let ws = cx.new(|cx| ui::shell::Workspace::new(open, window, cx));
-            cx.new(|cx| gpui_component::Root::new(ws, window, cx))
+            let root = ui::wins::PanelWin::main(ws, cx);
+            cx.new(|cx| gpui_component::Root::new(root, window, cx))
         });
         task.detach();
-        cx.activate(true);
+        if cfg!(not(feature = "measure")) { cx.activate(true); }
     });
 }

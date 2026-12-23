@@ -320,7 +320,10 @@ pub fn state_path_for(n: u32) -> std::path::PathBuf {
 /// Set when the saved state could not be read: where the unreadable file was kept (Tern says so at start-up).
 pub static BROKEN_STATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// The saved state; the first time, what today's Tern (web build) had: projects, sessions, settings, layout.
+/// The window's state with its conversations, and what saves it from now on (only what changed: core/chatstore.rs).
+pub fn open() -> (Saved, super::chatstore::Saver) { let mut s = load(); let v = super::chatstore::Saver::open(&state_path(), &mut s); (s, v) }
+/// The saved state without its conversations' messages (they are in the database beside it, see `open`); the first
+/// time, what today's Tern (web build) had: projects, sessions, settings, layout.
 pub fn load() -> Saved { load_for(super::instance::n()) }
 pub fn load_for(n: u32) -> Saved {
     let path = if n > 1 && std::env::var("TERN_NATIVE_STATE").is_err() { state_path_for(n) } else { state_path() };
@@ -350,7 +353,7 @@ pub fn load_file(path: &std::path::Path, import: impl FnOnce() -> Option<Saved>)
     if existed {
         // never overwrite a file we cannot read: keep it next to the new one, so nothing is lost
         let keep = path.with_file_name(format!("state.unreadable-{}.json", super::claude::now_ms()));
-        if std::fs::rename(path, &keep).is_ok() { *BROKEN_STATE.lock().unwrap() = Some(keep.to_string_lossy().to_string()); }
+        if std::fs::rename(path, &keep).is_ok() { super::chatstore::move_aside(path, &keep); *BROKEN_STATE.lock().unwrap() = Some(keep.to_string_lossy().to_string()); }
         else if path.exists() { return existing_user() } // (it stays where it is: nothing is written over it)
     }
     let s = import().unwrap_or_else(|| if existed { existing_user() } else { new_install() }); save_to(path, &s); s
@@ -384,11 +387,14 @@ pub fn other_windows_quiet() -> Vec<Saved> {
     let own = state_path();
     windows_quiet().into_iter().filter(|(p, _)| *p != own).map(|(_, s)| s).collect()
 }
-pub fn save(s: &Saved) { save_to(&state_path(), s) }
 /// Save to the file the app opened (a test's file stays its own even when another test points TERN_NATIVE_STATE elsewhere).
 pub fn save_to(p: &std::path::Path, s: &Saved) {
-    let p = p.to_path_buf(); let _ = std::fs::create_dir_all(p.parent().unwrap());
-    if let Ok(t) = serde_json::to_string(s) { let tmp = p.with_extension("tmp"); if std::fs::write(&tmp, t).is_ok() { let _ = std::fs::rename(tmp, p); } }
+    if let Ok(t) = serde_json::to_string(s) { write_state(p, &t); }
+}
+/// The state file replaced in one step (a crash in the middle leaves the one before).
+pub fn write_state(p: &std::path::Path, text: &str) -> bool {
+    let _ = std::fs::create_dir_all(p.parent().unwrap());
+    let tmp = p.with_extension("tmp"); std::fs::write(&tmp, text).is_ok() && std::fs::rename(tmp, p).is_ok()
 }
 /// (0.10.0) The project a session's folder belongs to: the longest project root that holds it, else a project whose
 /// session works in that worktree (a remote one too), else the main checkout of a git worktree on this computer (Tern's

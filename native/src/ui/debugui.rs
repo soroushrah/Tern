@@ -7,6 +7,7 @@
 //! The window only shows: the session, its breakpoints and everything it knows live where the project is
 //! (core/dap.rs, here or on the other machine through its link). A local project's changes arrive as they happen
 //! (dap::on_change); a remote one's through a long poll on a thread of its own while the project is open.
+#[allow(unused_imports)] use crate::ui::parts::{BARS, CENTER, DEBUG, OVER};
 use crate::core::dap::{self, Line, State, Var};
 use crate::core::dap_adapters::{self as ad, Config};
 use crate::theme::{Theme, MONO};
@@ -64,7 +65,7 @@ pub struct DebugUi {
     fetching: HashSet<String>, again: HashSet<String>,
     wake: Option<futures::channel::mpsc::UnboundedSender<()>>,
     gutter: Rc<RefCell<GutterView>>,
-    colls: HashMap<EntityId, LineDecorationCollection>,
+    pub(crate) colls: HashMap<EntityId, LineDecorationCollection>,
     hovers: HashMap<EntityId, Rc<dyn HoverProvider>>,
     /// the stop the editor was taken to already (once per stop)
     jumped: Option<(String, u64)>,
@@ -210,7 +211,7 @@ fn status_text(st: &State) -> String {
 }
 
 impl Workspace {
-    fn dbg_root(&self) -> Option<String> { self.project().map(|p| p.root.clone()) }
+    pub fn dbg_root(&self) -> Option<String> { self.project().map(|p| p.root.clone()) }
     fn dbg_state(&self) -> Option<&State> { self.dbg.st.get(&self.dbg_root()?) }
 
     /// Every frame: the active project's debugging is known (a remote one's long poll runs), its files' gutters draw
@@ -349,7 +350,7 @@ impl Workspace {
             if fresh { self.dbg.jumped = Some(rev_key); if let Some((path, line)) = at { if self.project().is_some_and(|p| p.root == root) { self.debug_jump(&path, line, cx); } } }
         }
         self.debug_load_open(root, cx);
-        cx.notify();
+        self.redraw(DEBUG.and(CENTER).and(BARS), cx);
     }
     fn debug_jump(&mut self, path: &str, line: u32, cx: &mut Context<Self>) {
         let (p, l) = (path.to_string(), line as usize);
@@ -368,7 +369,7 @@ impl Workspace {
         // (0.15.0) a failed answer is asked again 3 s later, never at every frame (#230)
         for r in want { if self.dbg.loading.insert((root.to_string(), r)) { let rt = root.to_string(); self.debug_cmd_then("vars", json!({"ref": r}), cx, move |w, got, cx| {
             if got.is_ok() { w.dbg.loading.remove(&(rt.clone(), r)); return }
-            cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_secs(3)).await; let _ = w.update(cx, |w, cx| { w.dbg.loading.remove(&(rt, r)); cx.notify(); }); }).detach();
+            cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_secs(3)).await; let _ = w.update(cx, |w, cx| { w.dbg.loading.remove(&(rt, r)); w.redraw(DEBUG, cx); }); }).detach();
         }); } }
     }
     fn dbg_open_children(&self, s: &dap::Sess, list: &[Var], prefix: &str, want: &mut Vec<i64>) {
@@ -392,7 +393,7 @@ impl Workspace {
                     Ok(_) => { w.dbg.err = None; w.debug_fetch(&root, cx); }
                     Err(e) => { w.dbg.err = Some(e.clone()); w.flash(&e.chars().take(160).collect::<String>(), cx); }
                 }
-                cx.notify();
+                w.redraw(DEBUG.and(CENTER).and(BARS), cx);
             });
         }).detach();
     }
@@ -403,7 +404,7 @@ impl Workspace {
         let task = cx.background_executor().spawn({ let (r, f) = (root.clone(), file.clone()); async move { dap::call_any(&r, "configs", json!({"file": f})) } });
         cx.spawn(async move |w, cx| { let got = task.await; let _ = w.update(cx, |w, cx| {
             if let Ok(v) = got { let list: Vec<Config> = serde_json::from_value(v["configs"].clone()).unwrap_or_default(); w.dbg.configs.insert(root, (file, list, v["error"].as_str().map(str::to_string))); }
-            cx.notify(); }); }).detach();
+            w.redraw(DEBUG, cx); }); }).detach();
     }
     fn debug_config_name(&self) -> Option<String> {
         let root = self.dbg_root()?;
@@ -517,7 +518,7 @@ impl Workspace {
     pub fn debug_gutter_down(&mut self, id: EntityId, row: u32, right: bool, pos: Point<Pixels>, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(path) = self.dbg_path_of(id) else { return false };
         if ad::lang_of_file(&path).is_none() { return false }
-        if right { self.dbg.menu = Some((path, row, pos)); self.dbg.press = None; cx.notify(); return true }
+        if right { self.dbg.menu = Some((path, row, pos)); self.dbg.press = None; self.redraw(OVER, cx); return true }
         self.dbg.press = Some((path, row, std::time::Instant::now()));
         true
     }
@@ -525,7 +526,7 @@ impl Workspace {
     pub fn debug_gutter_up(&mut self, id: EntityId, row: Option<u32>, pos: Point<Pixels>, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some((path, line, t0)) = self.dbg.press.take() else { return false };
         if self.dbg_path_of(id).as_deref() != Some(path.as_str()) || row != Some(line) { return true }
-        if t0.elapsed() >= std::time::Duration::from_millis(500) { self.dbg.menu = Some((path, line, pos)); cx.notify(); return true }
+        if t0.elapsed() >= std::time::Duration::from_millis(500) { self.dbg.menu = Some((path, line, pos)); self.redraw(OVER, cx); return true }
         self.debug_cmd("bp_toggle", json!({"path": path, "line": line}), cx);
         true
     }
@@ -539,7 +540,7 @@ impl Workspace {
         f.update(cx, |s, cx| s.focus(window, cx));
         for i in [&cond, &hit, &log] { self.dbg.subs.push(cx.subscribe(i, |w: &mut Workspace, _, ev: &InputEvent, cx| if let InputEvent::PressEnter { .. } = ev { w.debug_edit_save(cx); })); }
         self.dbg.edit = Some(BpEdit { path: path.to_string(), line, at, cond, hit, log });
-        self.dbg.menu = None; cx.notify();
+        self.dbg.menu = None; self.redraw(DEBUG.and(CENTER).and(BARS), cx);
     }
     fn debug_edit_save(&mut self, cx: &mut Context<Self>) {
         let Some(e) = self.dbg.edit.take() else { return };
@@ -574,7 +575,7 @@ impl Workspace {
                 .child(div().relative().child(probe("dbg-bpedit")).font_weight(FontWeight::SEMIBOLD).child(format!("Breakpoint · {}:{}", short(&e.path), e.line)))
                 .child(field("Condition", &e.cond)).child(field("Hit count", &e.hit)).child(field("Log message (a logpoint: logs, never stops)", &e.log))
                 .child(div().flex().justify_end().gap(px(8.))
-                    .child(ghost(t).id("dbg-bpedit-cancel").child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.dbg.edit = None; cx.notify(); })))
+                    .child(ghost(t).id("dbg-bpedit-cancel").child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.dbg.edit = None; w.redraw(OVER, cx); })))
                     .child(primary(t).id("dbg-bpedit-save").relative().child(probe("dbg-bpedit-save")).child("Save").on_click(cx.listener(|w, _, _, cx| w.debug_edit_save(cx)))))
                 ));
         }
@@ -604,7 +605,7 @@ impl Workspace {
     pub fn debug_resizer(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         div().id("rz-debug").relative().child(probe("rz-debug")).flex_none().h(px(8.)).w_full().cursor_row_resize().flex().items_center().justify_center()
             .child(div().rounded(px(2.)).h(px(2.)).w(px(40.)).bg(t.bd))
-            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, e: &gpui_kit::MouseDownEvent, _, cx| { w.resizing = Some(("debug", f32::from(e.position.y), w.dbg.h)); cx.stop_propagation(); cx.notify(); }))
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, e: &gpui_kit::MouseDownEvent, _, cx| { w.resizing = Some(("debug", f32::from(e.position.y), w.dbg.h)); cx.stop_propagation(); w.redraw(OVER, cx); }))
             .into_any_element()
     }
 
@@ -643,7 +644,7 @@ impl Workspace {
             .child(div().id("dbg-config").relative().child(probe("dbg-config")).cursor_pointer().h(px(28.)).px(px(10.)).rounded(px(8.)).bg(t.chip).flex().items_center().gap(px(6.)).max_w(px(280.)).overflow_hidden().text_size(px(13.)).text_color(t.tx)
                 .child(div().truncate().child(name)).child(icon("chevd", 12., t.mu))
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|w, _, _, cx| { w.dbg.picker = !w.dbg.picker; if w.dbg.picker { w.debug_load_configs(cx); } cx.notify(); })))
+                .on_click(cx.listener(|w, _, _, cx| { w.dbg.picker = !w.dbg.picker; if w.dbg.picker { w.debug_load_configs(cx); } w.redraw(DEBUG, cx); })))
             .child(if stopped { tb("dbg-continue", "play", "Continue (F5)", true, t.green).on_click(cx.listener(|w, _, _, cx| w.debug_cmd("continue", json!({}), cx))) }
                 else if running { tb("dbg-pause", "dbg-pause", "Pause", true, t.amber).on_click(cx.listener(|w, _, _, cx| w.debug_cmd("pause", json!({}), cx))) }
                 else { tb("dbg-start", "play", "Start Debugging (F5)", !active, t.green).on_click(cx.listener(|w, _, _, cx| w.debug_start(None, cx))) })
@@ -672,8 +673,8 @@ impl Workspace {
     fn debug_tabs(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let tab = |id: &'static str, label: &'static str, on: bool| div().id(id).relative().child(probe(id)).cursor_pointer().h(px(26.)).px(px(10.)).rounded(px(7.)).flex().items_center().text_size(px(12.5)).when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu)).child(label);
         div().flex().items_center().gap(px(2.)).flex_none()
-            .child(tab("dbg-tab-debugger", "Debugger", self.dbg.tab == "debugger").on_click(cx.listener(|w, _, _, cx| { w.dbg.tab = "debugger"; cx.notify(); })))
-            .child(tab("dbg-tab-console", "Console", self.dbg.tab == "console").on_click(cx.listener(|w, _, _, cx| { w.dbg.tab = "console"; cx.notify(); })))
+            .child(tab("dbg-tab-debugger", "Debugger", self.dbg.tab == "debugger").on_click(cx.listener(|w, _, _, cx| { w.dbg.tab = "debugger"; w.redraw(DEBUG, cx); })))
+            .child(tab("dbg-tab-console", "Console", self.dbg.tab == "console").on_click(cx.listener(|w, _, _, cx| { w.dbg.tab = "console"; w.redraw(DEBUG, cx); })))
             .into_any_element()
     }
     fn debug_picker(&self, t: &Theme, root: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -685,7 +686,7 @@ impl Workspace {
             .children(list.into_iter().enumerate().map(|(i, c)| { let on = cur.as_deref() == Some(c.name.as_str()); let n = c.name.clone(); let pid = format!("dbg-cfg-{i}");
                 div().id(SharedString::from(pid.clone())).relative().child(probe(pid)).cursor_pointer().flex().items_center().gap(px(8.)).px(px(10.)).h(px(30.)).rounded(px(6.)).text_size(px(13.)).when(on, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
                     .child(div().flex_1().truncate().text_color(t.tx).child(c.name.clone())).child(div().text_size(px(11.5)).text_color(t.fa).child(if c.source == "auto" { "Tern" } else { "launch.json" }))
-                    .on_click(cx.listener(move |w, _, _, cx| { if let Some(r) = w.dbg_root() { w.dbg.chosen.insert(r, n.clone()); } w.dbg.picker = false; cx.notify(); })) }))
+                    .on_click(cx.listener(move |w, _, _, cx| { if let Some(r) = w.dbg_root() { w.dbg.chosen.insert(r, n.clone()); } w.dbg.picker = false; w.redraw(DEBUG, cx); })) }))
             .when_some(err, |d, e| d.child(div().px(px(10.)).py(px(6.)).text_size(px(12.)).text_color(t.red).child(e)))
             .child(div().h(px(1.)).my(px(4.)).bg(t.bd))
             .child(div().id("dbg-addcfg").relative().child(probe("dbg-addcfg")).cursor_pointer().flex().items_center().px(px(10.)).h(px(30.)).rounded(px(6.)).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child("Add Configuration… (to .vscode/launch.json)")
@@ -789,7 +790,7 @@ impl Workspace {
         if scope { if open { self.dbg.closed.insert(key.into()); self.dbg.open.remove(key); } else { self.dbg.closed.remove(key); self.dbg.open.insert(key.into()); } }
         else if open { self.dbg.open.remove(key); } else { self.dbg.open.insert(key.into()); }
         if let Some(r) = self.dbg_root() { self.debug_load_open(&r, cx); }
-        cx.notify();
+        self.redraw(DEBUG, cx);
     }
     fn debug_console_view(&self, t: &Theme, root: &str, st: &State, cx: &mut Context<Self>) -> AnyElement {
         // (0.9.1) a list that draws only the rows in view (it drew up to 1,500 lines every frame)
@@ -823,8 +824,9 @@ impl Workspace {
 mod tests {
     use super::*;
     use gpui_kit::test::TestWindowExt;
+    #[allow(unused_imports)] use crate::uihands::Hands;
     use gpui_kit::{point, px, AnyWindowHandle, TestAppContext};
-    fn frame(cx: &mut TestAppContext, h: AnyWindowHandle) { cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); }
+    fn frame(cx: &mut TestAppContext, h: AnyWindowHandle) { cx.update_window(h, |_, window, cx| window.checked_frame(cx)).unwrap(); cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.checked_frame(cx)).unwrap(); }
     /// A project with the fake debugger (core/dap.rs fake) and its program open in the editor.
     fn open_project(cx: &mut TestAppContext, name: &str) -> (AnyWindowHandle, Entity<Workspace>, String, String) {
         let d = std::env::temp_dir().join(format!("tern-dbgui-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
@@ -898,7 +900,7 @@ mod tests {
         assert!(cx.read(|cx| ws.read(cx).dbg.menu.is_some()), "right-click opens the breakpoint menu");
         tap(cx, h, "dbgm-cond"); frame(cx, h);
         assert!(cx.read(|cx| ws.read(cx).dbg.edit.is_some()), "the condition card");
-        cx.update_window(h, |_, window, cx| window.input("x > 100", cx)).unwrap(); frame(cx, h);
+        cx.update_window(h, |_, window, cx| window.hand_input("x > 100", cx)).unwrap(); frame(cx, h);
         tap(cx, h, "dbg-bpedit-save");
         wait(cx, h, &ws, "the condition", |w| w.dbg_state().is_some_and(|s| s.bps.iter().any(|b| b.line == 6 && b.cond == "x > 100")));
         assert!(cx.read(|cx| ws.read(cx).dbg.gutter.borrow().bps[&prog].contains(&(6, BP_COND))), "a conditional breakpoint's mark");
@@ -937,12 +939,12 @@ mod tests {
         cx.update(|cx| ws.update(cx, |w, cx| { w.keymap = crate::core::keymap::build_for("vscode", &Default::default()); crate::ui::actions::bind(cx, &w.keymap.clone()); }));
         cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&prog].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_cursor_position(gpui_component::input::Position { line: 3, character: 0 }, window, cx); }); }).unwrap();
         frame(cx, h);
-        cx.update_window(h, |_, window, cx| window.press("f9", cx)).unwrap();
+        cx.update_window(h, |_, window, cx| window.hand_press("f9", cx)).unwrap();
         wait(cx, h, &ws, "F9", |w| w.dbg_state().is_some_and(|s| s.bps.iter().any(|b| b.line == 4)));
-        cx.update_window(h, |_, window, cx| window.press("f5", cx)).unwrap();
+        cx.update_window(h, |_, window, cx| window.hand_press("f5", cx)).unwrap();
         wait(cx, h, &ws, "F5 started it", |w| stopped_at(w, 4));
         assert!(cx.read(|cx| ws.read(cx).dbg.shown), "the panel opens with a session");
-        cx.update_window(h, |_, window, cx| window.press("f10", cx)).unwrap();
+        cx.update_window(h, |_, window, cx| window.hand_press("f10", cx)).unwrap();
         wait(cx, h, &ws, "F10", |w| stopped_at(w, 5));
         // Claude continues it with its tool: the window sees the end
         let out = dap::tool(&root, &json!({"op": "continue", "wait_seconds": 20})).unwrap();
@@ -1075,7 +1077,7 @@ while True:
         cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&main, window, cx))).unwrap(); frame(cx, h);
         wait(cx, h, &ws, "the Java helper runs", |w| w.lsp.running(&root).iter().any(|(_, s)| s.group == "java"));
         dap::toggle(&root, &format!("{root}/prog.py"), 4);
-        cx.update(|cx| ws.update(cx, |w, cx| { w.dbg.shown = true; w.debug_load_configs(cx); }));
+        cx.update(|cx| ws.update(cx, |w, cx| { w.dbg.shown = true; w.debug_load_configs(cx); cx.notify(); }));
         wait(cx, h, &ws, "the configurations", |w| w.dbg.configs.get(&root).is_some_and(|c| c.1.iter().any(|x| x.name == "Java")));
         cx.update(|cx| ws.update(cx, |w, cx| w.debug_start(Some("Java".into()), cx)));
         wait(cx, h, &ws, "stopped at the breakpoint", |w| stopped_at(w, 4));

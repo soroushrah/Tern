@@ -1,6 +1,7 @@
 pub mod claude;
 pub mod session;
 pub mod store;
+pub mod chatstore;
 pub mod fsx;
 pub mod engine;
 pub mod files;
@@ -14,6 +15,7 @@ pub mod packages;
 pub mod pkgsearch;
 pub mod runtimes;
 pub mod termtext;
+pub mod termbusy;
 pub mod update;
 pub mod cli;
 pub mod commands;
@@ -32,6 +34,7 @@ pub mod xfer;
 pub mod downloads;
 pub mod manual;
 pub mod memo;
+pub mod msgs;
 pub mod models;
 /// (0.13.0) recent projects, here and on machines
 pub mod recent;

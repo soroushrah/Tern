@@ -147,6 +147,13 @@ bug is reported and fixed, add it to the list in the same change.
   it). `core::db::keychain::get` is already kept that way.
 - **A fix covers the whole app (rule, owner 2026-12-18).** When a bug is fixed, search the whole app for the same
   pattern and fix every place in the same change, with one shared solution, not piece by piece as each is reported.
+- **Fix the cause and keep the feature (rule, owner 2026-12-23).** Something slow or broken is fixed where it is wrong,
+  found by measuring: never by doing it less often, hiding it, or taking a feature or an ability away. And the fix leaves
+  every feature as it was.
+- **A window is drawn in parts (0.18.1, `ui/parts.rs`).** Each keeps its drawing until its own data changes. What happens
+  often (output, typing, streaming, a tick) and what is done inside one part calls `redraw(PARTS, cx)`; `cx.notify()` on the
+  Workspace draws everything, for what changes the whole window. Something that turns or pulses is `kit::spin` / `kit::pulse`,
+  never an animation that draws again. Measure with `native/scripts/measure-redraw.sh`.
 - No feature may get worse than it was.
 - Stability over features: test with real data before calling something done.
 - **Never rely on the maintainer's Mac (rule for code and tests).** People's Macs differ (shell files, PATH, Homebrew or

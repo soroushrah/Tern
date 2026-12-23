@@ -12,6 +12,7 @@ use crate::ui::wins::{WinKind, MAIN};
 use crate::uitests::{clear_probes, click, db_conn, db_state, drawn, files_state, frame, open, rail_now, state};
 use gpui_kit::{point, px, AnyWindowHandle, AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, TestAppContext};
 use gpui_kit::test::TestWindowExt;
+#[allow(unused_imports)] use crate::uihands::Hands;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -27,11 +28,11 @@ fn frame_all(cx: &mut TestAppContext, ws: &Entity<Workspace>, h: AnyWindowHandle
     cx.run_until_parked();
     frame(cx, h);
     let ids: Vec<u64> = wins(cx, ws).into_iter().map(|w| w.0).collect();
-    for id in ids { if let Some(wh) = cx.read(|cx| ws.read(cx).wins.handle_of(id)) { let _ = cx.update_window(wh, |_, window, cx| window.render_frame(cx)); } }
+    for id in ids { if let Some(wh) = cx.read(|cx| ws.read(cx).wins.handle_of(id)) { let _ = cx.update_window(wh, |_, window, cx| window.checked_frame(cx)); } }
     cx.run_until_parked();
 }
 /// Draw one window by itself (its probes are the ones read next).
-fn frame_win(cx: &mut TestAppContext, ws: &Entity<Workspace>, id: u64) { clear_probes(); let wh = handle(cx, ws, id); cx.update_window(wh, |_, window, cx| window.render_frame(cx)).unwrap(); cx.run_until_parked(); cx.update_window(wh, |_, window, cx| window.render_frame(cx)).unwrap(); }
+fn frame_win(cx: &mut TestAppContext, ws: &Entity<Workspace>, id: u64) { clear_probes(); let wh = handle(cx, ws, id); cx.update_window(wh, |_, window, cx| window.checked_frame(cx)).unwrap(); cx.run_until_parked(); cx.update_window(wh, |_, window, cx| window.checked_frame(cx)).unwrap(); }
 
 /// The main display (1440×900, its menu bar 25 points) and maybe a second one (1920×1080) on one side of it, in the
 /// desktop's points (the main display's top left is 0,0; y down): left of it has negative x, above it negative y.
@@ -118,6 +119,8 @@ impl<'a> H<'a> {
         if heard && self.d.moving().is_none() { if let Some(w) = self.pressed.filter(|w| self.read(|x| x.wins.kind(*w).is_some())) {
             let local = p.local_in(self.frame_of(w).origin());
             let wh = handle(self.cx, &self.ws, w); ev(self.cx, wh, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: local, modifiers: Modifiers::default(), click_count: 1 }));
+            // (macOS tells where the pointer is after a drag too: what it is over lights up)
+            ev(self.cx, wh, PlatformInput::MouseMove(MouseMoveEvent { position: local, pressed_button: None, modifiers: Modifiers::default() }));
         } }
         self.tick();
         self.pressed = None;
@@ -212,7 +215,7 @@ fn setup(cx: &mut TestAppContext, k: Kind) -> Setup {
             let ids: Vec<String> = (0..3).map(|i| cx.update(|cx| ws.update(cx, |w, cx| { let id = format!("tw{i}"); let proj = w.saved.active_id.clone().unwrap(); let root = w.project().unwrap().root.clone();
                 // a finished task's tab: no shell is started in a test
                 w.terms.push(crate::ui::terminal::TermTab { id: id.clone(), proj, title: format!("T{i}"), cmd: Some("true".into()), cwd: root, surf: crate::ui::termsurface::TermSurface::new(cx), pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
-                w.show_term = true; id }))).collect();
+                w.show_term = true; cx.notify(); id }))).collect();
             (pc("term", &ids[0]), pc("term", &ids[1]), pc("term", &ids[2]))
         }
         Kind::Docker => (pc("view", "docker"), pc("view", "review"), pc("view", "agents")),
@@ -421,7 +424,7 @@ fn a_shaky_click_on_a_rail_button_or_a_tab_still_acts(cx: &mut TestAppContext) {
     x.press(MAIN, r); x.to(dpt(r.x + 3., r.y + 1.)); x.to(dpt(r.x + 4., r.y + 2.)); x.release(true);
     assert_eq!(x.read(|w| w.center), crate::ui::shell::Center::Docker, "Docker opened");
     assert!(wins(x.cx, &x.ws).is_empty());
-    x.ws(|w, _| w.active_term = Some(b.id.clone()));
+    x.ws(|w, cx| { w.active_term = Some(b.id.clone()); cx.notify(); });
     let t = x.at(MAIN, &main_probe(&a), false);
     x.press(MAIN, t); x.to(dpt(t.x + 3., t.y)); x.to(dpt(t.x + 4., t.y + 1.)); x.release(true);
     assert_eq!(x.read(|w| w.active_term.clone()), Some(a.id.clone()), "the tab was chosen");
@@ -1247,7 +1250,7 @@ fn many(cx: &mut TestAppContext, b: Bar, n: usize, w: f32) -> Many {
         Bar::Project => (MAIN, "project", (0..n).map(|i| format!("ptab-p{i}")).collect(), vec!["open-folder", "connect-mac"]),
         Bar::File => { let ps: Vec<String> = cx.read(|cx| ws.read(cx).project().unwrap().tabs.iter().map(|t| format!("tab:{}", t.path)).collect()); (MAIN, "file", ps, vec![]) }
         Bar::Session => (MAIN, "session", (0..n).map(|i| format!("stab-s{i}")).collect(), vec!["new-session", "new-wt"]),
-        Bar::Term => { let t2 = titles.clone(); let ids: Vec<String> = cx.update(|cx| ws.update(cx, |w, cx| { let ids: Vec<String> = (0..n).map(|i| term(w, i, &t2[i], cx)).collect(); w.show_term = true; w.active_term = ids.last().cloned(); ids }));
+        Bar::Term => { let t2 = titles.clone(); let ids: Vec<String> = cx.update(|cx| ws.update(cx, |w, cx| { let ids: Vec<String> = (0..n).map(|i| term(w, i, &t2[i], cx)).collect(); w.show_term = true; w.active_term = ids.last().cloned(); cx.notify(); ids }));
             (MAIN, "term", ids.iter().map(|i| format!("tt-{i}")).collect(), vec!["new-term"]) }
         Bar::Db => { let t2 = titles.clone(); let ids: Vec<String> = cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_db(cx); let ids: Vec<String> = (0..n).map(|_| w.db_open_console("c1", "shop", None, window, cx)).collect(); for (i, id) in ids.iter().enumerate() { if let Some(t) = w.db.tabs.iter_mut().find(|t| t.id == *id) { t.title = t2[i].clone(); } } ids })).unwrap();
             (MAIN, "db", ids.iter().map(|i| format!("dbtab-{i}")).collect(), vec!["db-tab-new"]) }

@@ -1,6 +1,6 @@
 [package]
 name = "tern-native"
-version = "0.18.0"
+version = "0.18.1"
 license = "FSL-1.1-ALv2"
 edition = "2024"
 
@@ -93,6 +93,8 @@ default = ["ui"]
 ui = ["dep:merman", "dep:gpui-kit", "dep:gpui-base", "dep:gpui-component", "dep:sum_tree", "dep:refineable", "dep:ropey", "dep:wry", "dep:objc2-app-kit", "dep:objc2-web-kit", "dep:block2"]
 # developer only: the screen tour (src/uitour.rs) draws real screens to PNG for UX reviews; never in a release
 tour = ["ui", "gpui-kit/test-support"]
+# developer only: processor use and key-to-screen times in the real window (src/ui/measure.rs); never in a release
+measure = ["ui", "gpui-kit/profiler"]
 
 [profile.release]
 opt-level = 3
@@ -107,6 +109,8 @@ overflow-checks = false
 # the window's tests (UI tests) need GPUI's test platform: on the Mac only (Linux tests the engine)
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui-kit = { version = "0.13", default-features = false, features = ["gpui-pre", "component", "assets", "test-support"] }
+# (0.18.1) the UI tests compare what a window shows with the window built from scratch (src/uihands.rs)
+gpui-pre = { version = "=0.3.16", default-features = false, features = ["bench-support"] }
 # (0.11.4) tests read the chat's diagrams with the same SVG reader the window uses
 usvg = "0.49"
 

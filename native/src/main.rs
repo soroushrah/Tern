@@ -6,9 +6,12 @@ mod core;
 #[cfg(feature = "ui")] mod theme;
 #[cfg(feature = "ui")] mod ui;
 #[cfg(feature = "ui")] mod app;
+#[cfg(all(test, feature = "ui"))] mod uihands;
 #[cfg(all(test, feature = "ui"))] mod uitests;
 #[cfg(all(test, feature = "ui"))] mod uitests_wins;
 #[cfg(all(test, feature = "ui"))] mod uitests_open;
+#[cfg(all(test, feature = "ui"))] mod uitests_parts;
+#[cfg(all(test, feature = "ui"))] mod uitests_termclose;
 #[cfg(feature = "tour")] mod uitour;
 
 

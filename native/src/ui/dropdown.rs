@@ -15,7 +15,14 @@ use std::rc::Rc;
 pub struct Item { pub value: String, pub label: String, pub note: String }
 pub fn item(value: impl Into<String>, label: impl Into<String>) -> Item { Item { value: value.into(), label: label.into(), note: String::new() } }
 
-thread_local! { static OPENER_DRAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! {
+    /// The parts of the windows (ui/parts.rs; 0: around them) whose last drawing has the open list's button in it.
+    static OPENER_IN: std::cell::RefCell<std::collections::HashSet<(u64, u8)>> = Default::default();
+    static DRAWING_IN: std::cell::Cell<(u64, u8)> = const { std::cell::Cell::new((0, 0)) };
+}
+/// Part `part` of window `win` is built from here on: what its last drawing had is said again.
+pub fn drawing_in(win: u64, part: u8) { DRAWING_IN.with(|c| c.set((win, part))); OPENER_IN.with(|o| { o.borrow_mut().remove(&(win, part)); }); }
+fn opener_drawn() { OPENER_IN.with(|o| { o.borrow_mut().insert(DRAWING_IN.with(|c| c.get())); }); }
 type OnPick = Rc<dyn Fn(&mut Workspace, String, &mut Context<Workspace>)>;
 /// The open dropdown (one at a time): where its list opens, its items, what is chosen, and what a pick does.
 pub struct Open { pub id: String, pub at: gpui_kit::Point<gpui_kit::Pixels>, pub w: gpui_kit::Pixels, pub items: Vec<Item>, pub sel: String, pub on: OnPick }
@@ -26,7 +33,7 @@ impl Workspace {
     pub fn dropdown(&self, t: &Theme, id: &str, sel: &str, items: Vec<Item>, empty: &str, cx: &mut Context<Self>, on: impl Fn(&mut Workspace, String, &mut Context<Workspace>) + 'static) -> AnyElement {
         let label = items.iter().find(|i| i.value == sel).map(|i| i.label.clone()).unwrap_or_else(|| empty.to_string());
         let open = self.dd.as_ref().is_some_and(|d| d.id == id);
-        if open { OPENER_DRAWN.with(|c| c.set(true)); }
+        if open { opener_drawn(); }
         let (id2, sel2, on): (String, String, OnPick) = (id.to_string(), sel.to_string(), Rc::new(on));
         div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).cursor_pointer().h(px(28.)).min_w(px(140.)).max_w(px(320.)).px(px(10.)).flex().items_center().gap(px(8.))
             .rounded(px(8.)).border_1().border_color(if open { t.clay } else { t.bd2 }).bg(t.chip).text_size(px(13.)).hover(|s| s.bg(t.hover))
@@ -43,7 +50,7 @@ impl Workspace {
     /// (0.16.0) A row's ⋯ menu: the same list, of actions (nothing chosen), under the button.
     pub fn more_button(&self, t: &Theme, id: &str, items: Vec<Item>, cx: &mut Context<Self>, on: impl Fn(&mut Workspace, String, &mut Context<Workspace>) + 'static) -> AnyElement {
         let open = self.dd.as_ref().is_some_and(|d| d.id == id);
-        if open { OPENER_DRAWN.with(|c| c.set(true)); }
+        if open { opener_drawn(); }
         let (id2, on): (String, OnPick) = (id.to_string(), Rc::new(on));
         div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).cursor_pointer().flex_none().size(px(32.)).rounded(px(8.)).flex().items_center().justify_center().text_color(t.mu).when(open, |d| d.bg(t.hover)).hover(|s| s.bg(t.hover)).child("⋯")
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| {
@@ -59,9 +66,15 @@ impl Workspace {
     pub fn dropdown_view(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let d = self.dd.as_ref()?;
         // the screen that opened it is gone (Settings or a dialog closed some other way): the list goes too, never a
-        // pick for a screen no longer there
-        if !OPENER_DRAWN.with(|c| c.replace(false)) { cx.spawn(async move |w, cx| { let _ = w.update(cx, |w, cx| { w.dd = None; cx.notify(); }); }).detach(); return None }
-        let id = d.id.clone();
+        // pick for a screen no longer there. Looked at once the whole window is drawn (the parts are built after this)
+        let (win, ws) = (self.wins.layer, cx.weak_entity()); let id = d.id.clone(); let i2 = id.clone();
+        let gone = gpui_kit::canvas(move |_, _, cx| {
+            let _ = ws.update(cx, |w, cx| {
+                let shown = w.parts_shown();
+                let there = OPENER_IN.with(|o| o.borrow().iter().any(|(x, p)| *x == win && (*p == 0 || shown & (1 << *p) != 0)));
+                if !there { let i3 = i2.clone(); cx.spawn(async move |w, cx| { let _ = w.update(cx, |w, cx| { if w.dd.as_ref().is_some_and(|d| d.id == i3) { w.dd = None; cx.notify(); } }); }).detach(); }
+            });
+        }, |_, _, _, _| {}).absolute().size_0();
         let mut list = div().occlude().w(d.w).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation());
         for (i, it) in d.items.iter().enumerate() {
@@ -76,6 +89,7 @@ impl Workspace {
         }
         // a tap anywhere else closes it (as a Mac pop-up menu)
         Some(div().absolute().inset_0().occlude().on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { w.dd = None; cx.notify(); }))
+            .child(gone)
             .child(popup_at(d.at, div().id("dd-list").max_h(popup_max_h()).overflow_y_scroll().rounded(px(10.)).child(list).into_any_element()))
             .into_any_element())
     }

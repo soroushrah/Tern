@@ -8,7 +8,7 @@
 //! Claude Code feature shows up here first.
 #![cfg(test)]
 
-use crate::core::claude::{self, AgentStatus, AskState, Ev, Msg, PermState, PlanState, ToolState};
+use crate::core::claude::{self, AgentStatus, AskState, Ev, Msg, Msgs, PermState, PlanState, ToolState};
 use crate::core::engine::{EngineEv, Engines, StartOpts};
 use crate::core::session::{self, Convo, Status};
 use crate::ui::chat::logic::card_response;
@@ -101,16 +101,16 @@ impl Live {
         let (resp, _) = card_response(&card, decision, None, answers.clone()).unwrap();
         self.eng.write(&self.id, &json!({ "type": "control_response", "response": { "subtype": "success", "request_id": id, "response": resp } }).to_string()).unwrap();
         let ok = decision != Some("deny");
-        for m in self.c.msgs.iter_mut() { match m {
-            Msg::Ask { id: i, state, answers: a, .. } if *i == id => { *state = AskState::Answered; *a = answers.clone(); }
-            Msg::Plan { id: i, state, .. } if *i == id => { *state = if ok { PlanState::Approved } else { PlanState::Rejected }; }
-            Msg::Perm { id: i, state, .. } if *i == id => { *state = if ok { PermState::Allowed } else { PermState::Denied }; }
+        self.c.msgs.each_mut(|m| m.is_card(&id), |m| match m {
+            Msg::Ask { state, answers: a, .. } => { *state = AskState::Answered; *a = answers.clone(); }
+            Msg::Plan { state, .. } => { *state = if ok { PlanState::Approved } else { PlanState::Rejected }; }
+            Msg::Perm { state, .. } => { *state = if ok { PermState::Allowed } else { PermState::Denied }; }
             _ => {}
-        } }
+        });
         self.c.status = Status::Working;
     }
     fn text(&self) -> String { self.c.msgs.iter().filter_map(|m| if let Msg::Text { text, .. } = m { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n") }
-    fn tools(&self) -> Vec<&claude::Tool> { fn walk<'a>(l: &'a [Msg], out: &mut Vec<&'a claude::Tool>) { for m in l { if let Msg::Tool(t) = m { out.push(t); walk(&t.kids, out); } } } let mut v = vec![]; walk(&self.c.msgs, &mut v); v }
+    fn tools(&self) -> Vec<&claude::Tool> { fn walk<'a>(l: &'a Msgs, out: &mut Vec<&'a claude::Tool>) { for m in l { if let Msg::Tool(t) = m { out.push(t); walk(&t.kids, out); } } } let mut v = vec![]; walk(&self.c.msgs, &mut v); v }
     fn dump(&self) {
         eprintln!("--- status {:?}, {} messages", self.c.status, self.c.msgs.len());
         for m in &self.c.msgs { eprintln!("  {}", serde_json::to_string(m).unwrap_or_default().chars().take(220).collect::<String>()); }
@@ -235,9 +235,9 @@ fn live_stream_agent() {
     if !on() { return }
     let mut l = Live::start("agent", "acceptEdits"); needs_mcp_time();
     l.send("Use the Agent tool with subagent_type general-purpose and the prompt: 'Read notes.txt and report how many lines it has.' Then tell me the number.");
-    l.until(120, "the agent to start", |c| { fn any(l: &[Msg]) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.agent.is_some())) } any(&c.msgs) });
+    l.until(120, "the agent to start", |c| { fn any(l: &Msgs) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.agent.is_some())) } any(&c.msgs) });
     // Claude Code may move the agent to the background and end the turn: its end comes later, then Claude answers
-    l.until(180, "the agent to finish", |c| { fn done(l: &[Msg]) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.is_agent() && t.agent.as_ref().is_some_and(|a| a.status != AgentStatus::Running))) } done(&c.msgs) });
+    l.until(180, "the agent to finish", |c| { fn done(l: &Msgs) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.is_agent() && t.agent.as_ref().is_some_and(|a| a.status != AgentStatus::Running))) } done(&c.msgs) });
     l.idle(180);
     l.until(60, "Claude's answer", |c| c.msgs.iter().any(|m| matches!(m, Msg::Text { text, streaming: false, .. } if text.contains('3'))));
     let a = l.tools().into_iter().find(|t| t.agent.is_some()).cloned().unwrap();
@@ -255,8 +255,8 @@ fn live_stream_background_agent() {
     if !on() { return }
     let mut l = Live::start("bgagent", "acceptEdits"); needs_mcp_time();
     l.send("Use the Agent tool with run_in_background set to true, subagent_type general-purpose, prompt: 'Run the Bash command sleep 10, then reply: finished.' End your turn right after starting it, saying only: launched.");
-    l.until(120, "the background agent", |c| { fn any(l: &[Msg]) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.agent.as_ref().is_some_and(|a| a.background))) } any(&c.msgs) });
-    l.until(180, "the background agent to finish", |c| { fn done(l: &[Msg]) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.agent.as_ref().is_some_and(|a| a.background && a.status == AgentStatus::Done))) } done(&c.msgs) });
+    l.until(120, "the background agent", |c| { fn any(l: &Msgs) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.agent.as_ref().is_some_and(|a| a.background))) } any(&c.msgs) });
+    l.until(180, "the background agent to finish", |c| { fn done(l: &Msgs) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.agent.as_ref().is_some_and(|a| a.background && a.status == AgentStatus::Done))) } done(&c.msgs) });
     l.idle(120);
     l.report();
 }
@@ -268,7 +268,7 @@ fn live_stream_stop() {
     if !on() { return }
     let mut l = Live::start("stop", "acceptEdits"); needs_mcp_time();
     l.send("Run the Bash command: sleep 60. Then say done.");
-    l.until(90, "the command to run", |c| { fn run(l: &[Msg]) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.name == "Bash" && t.state == ToolState::Run)) } run(&c.msgs) });
+    l.until(90, "the command to run", |c| { fn run(l: &Msgs) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.name == "Bash" && t.state == ToolState::Run)) } run(&c.msgs) });
     let t0 = Instant::now();
     l.control("interrupt");
     l.idle(15);
@@ -304,7 +304,7 @@ fn live_stream_message_while_working() {
     if !on() { return }
     let mut l = Live::start("midturn", "acceptEdits"); needs_mcp_time();
     l.send("Run the Bash command: sleep 10. Then reply with: first done.");
-    l.until(90, "the command to run", |c| { fn run(l: &[Msg]) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.name == "Bash" && t.state == ToolState::Run)) } run(&c.msgs) });
+    l.until(90, "the command to run", |c| { fn run(l: &Msgs) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.name == "Bash" && t.state == ToolState::Run)) } run(&c.msgs) });
     l.send_queued("Also: end your reply with the word BANANA.");
     assert_eq!(l.c.queued.len(), 1, "shown as queued");
     l.idle(120);
@@ -326,7 +326,7 @@ fn live_stream_stop_with_a_queued_message() {
     if !on() { return }
     let mut l = Live::start("stopq", "acceptEdits"); needs_mcp_time();
     l.send("Run the Bash command: sleep 30. Then reply with: done.");
-    l.until(90, "the command to run", |c| { fn run(l: &[Msg]) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.name == "Bash" && t.state == ToolState::Run)) } run(&c.msgs) });
+    l.until(90, "the command to run", |c| { fn run(l: &Msgs) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.name == "Bash" && t.state == ToolState::Run)) } run(&c.msgs) });
     l.send_queued("Reply with exactly: QUEUED-RAN");
     std::thread::sleep(Duration::from_secs(1));
     l.control("interrupt");
@@ -343,7 +343,7 @@ fn live_stream_take_back_a_queued_message() {
     if !on() { return }
     let mut l = Live::start("takeback", "acceptEdits"); needs_mcp_time();
     l.send("Run the Bash command: sleep 8. Then reply with: first done.");
-    l.until(90, "the command to run", |c| { fn run(l: &[Msg]) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.name == "Bash" && t.state == ToolState::Run)) } run(&c.msgs) });
+    l.until(90, "the command to run", |c| { fn run(l: &Msgs) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.name == "Bash" && t.state == ToolState::Run)) } run(&c.msgs) });
     let uuid = "11111111-2222-4333-8444-555555555555";
     let line = json!({ "type": "user", "uuid": uuid, "message": { "role": "user", "content": [{ "type": "text", "text": "Reply with exactly: SHOULD-NOT-RUN" }] } });
     l.eng.write(&l.id, &line.to_string()).unwrap();

@@ -1,6 +1,7 @@
 //! The window's upkeep of Agents (every 20 s): the team's tasks a quit or crash cut off, tasks whose session died, the
 //! Inbox's pull requests, and Pause all. (0.13.0) Automations no longer run in the window: they live on a machine (this
 //! device's engine, a Tern Server: core/remote/serverauto2.rs) and go on with Tern closed.
+#[allow(unused_imports)] use crate::ui::parts::{VIEW};
 use crate::core::store;
 use crate::core::team::{self, InboxItem};
 use crate::ui::shell::Workspace;
@@ -35,7 +36,7 @@ impl Workspace {
         for sid in dead { let why = if self.chat.user_stopped.contains(&sid) { "Stopped before it finished." } else { "Its session stopped working on it without finishing (it crashed, or its turn ended early)." }; self.team_task_died(&sid, why, cx); }
         self.pr_watch(false, cx);
         self.auto.day0 = local_now().1;
-        if self.center == crate::ui::shell::Center::Agents { cx.notify(); }
+        if self.center == crate::ui::shell::Center::Agents { self.redraw(VIEW, cx); }
     }
 
     /// After a quit, crash or restart: tasks that were working when Tern closed end as interrupted (whoever
@@ -83,7 +84,7 @@ impl Workspace {
                 w.flash(&msg, cx); w.agents2_tick(cx);
             });
         }).detach();
-        cx.notify();
+        self.redraw(VIEW, cx);
     }
     /// (0.13.0) A session of a project on this device finished a turn: this device's engine hears it, so its
     /// automations "when a session finishes" start (sessions the engine runs itself it knows already).

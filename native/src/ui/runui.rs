@@ -9,6 +9,7 @@
 //! breakpoints, as Zed does (a line with a breakpoint shows the breakpoint); a tap on the line number still toggles a
 //! breakpoint. Also here: "Organize imports on save" and "Rust: check with Clippy" (Settings → Editor), and the file
 //! tree's New ▸ Go File / Rust File / Python File.
+#[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER};
 use crate::core::runnables::{self, Runnable};
 use crate::theme::Theme;
 use crate::ui::kit::*;
@@ -36,7 +37,7 @@ pub struct RunUi {
     view: Rc<RefCell<View>>,
     /// each open file's runnables, for the text they were found in
     scans: HashMap<String, (Rope, Vec<Runnable>)>,
-    colls: HashMap<EntityId, LineDecorationCollection>,
+    pub(crate) colls: HashMap<EntityId, LineDecorationCollection>,
     /// what each test did the last time it ran: file → test key → passed (None: no test ran)
     pub results: HashMap<String, HashMap<String, Option<bool>>>,
     pub pending: Vec<Pending>,
@@ -131,7 +132,7 @@ impl Workspace {
             let marks: Vec<(usize, u8)> = self.runx.scans[&path].1.iter().filter(|r| !taken.iter().any(|(bp, l)| *bp == path && *l == r.line))
                 .map(|r| (r.line as usize - 1, match res.and_then(|m| m.get(&r.key)) { Some(Some(true)) => 1, Some(Some(false)) => 2, Some(None) => 3, None => 0 })).collect();
             let same = self.runx.view.borrow().marks.get(&path) == Some(&marks);
-            if !same { self.runx.view.borrow_mut().marks.insert(path, marks); }
+            if !same { self.runx.view.borrow_mut().marks.insert(path, marks); self.parts_fresh(CENTER); }
         }
     }
     /// The runs started from a ▶ that ended: each test's result from the output, the ▶'s own from it (or from how the
@@ -171,7 +172,7 @@ impl Workspace {
     pub fn run_gutter_down(&mut self, id: EntityId, row: usize, pos: Point<Pixels>, cx: &mut Context<Self>) -> bool {
         let Some(path) = self.editors.docs.iter().find(|(_, d)| d.state.entity_id() == id).map(|(p, _)| p.clone()) else { return false };
         if !self.runx.view.borrow().marks.get(&path).is_some_and(|m| m.iter().any(|(r, _)| *r == row)) { return false }
-        self.runx.menu = Some((path, row as u32 + 1, pos)); self.runx.pressed = true; cx.notify();
+        self.runx.menu = Some((path, row as u32 + 1, pos)); self.runx.pressed = true; self.redraw(OVER, cx);
         true
     }
     /// A click elsewhere closes the ▶'s menu.
@@ -280,7 +281,7 @@ impl Workspace {
                 // the buffer is still the text the helper formatted, and the helper's copy of it is that version
                 let cur = now(w, cx);
                 if !answer_applies(&text, cur.as_deref()) || !w.lsp.edit_fits(&path, cur.as_deref().unwrap_or(""), v0.map(|v| v as i64)) { w.flash(SKIPPED, cx); return }
-                if w.edit_buffer(&path, &edits, window, cx) > 0 { save(w, cx); } cx.notify();
+                if w.edit_buffer(&path, &edits, window, cx) > 0 { save(w, cx); } w.redraw(CENTER, cx);
             });
         }).detach();
     }
@@ -338,7 +339,7 @@ mod tests {
     fn wait(cx: &mut TestAppContext, p: &Proj, what: &str, f: impl Fn(&Workspace) -> bool) {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(40);
         while std::time::Instant::now() < until {
-            cx.update_window(p.h, |root, window, cx| { if let Ok(r) = root.downcast::<gpui_component::Root>() { let v = r.read(cx).view().clone(); if let Ok(w) = v.downcast::<Workspace>() { w.update(cx, |w, cx| { w.pump_remote(window, cx); w.debug_pump(cx); }); } } }).unwrap();
+            cx.update_window(p.h, |root, window, cx| { if let Some(w) = crate::uitests::workspace(&root, cx) { w.update(cx, |w, cx| { w.pump_remote(window, cx); w.debug_pump(cx); }); } }).unwrap();
             frame(cx, p.h);
             if cx.read(|cx| f(p.ws.read(cx))) { return }
             std::thread::sleep(std::time::Duration::from_millis(30));

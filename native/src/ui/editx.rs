@@ -4,6 +4,7 @@
 //! Organize Imports, Peek Definition, change case / sort lines / transpose, Hide All Panels (zen), Go to Test (and
 //! back), and bookmarks in code (a mark in the gutter, a list, saved with the project). Every one is in a menu and in
 //! Find Action (by touch), and its keys come from the keymap preset (core/keymap.rs).
+#[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER};
 use crate::core::editx as ex;
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
@@ -159,14 +160,14 @@ impl Workspace {
     fn open_pick(&mut self, kind: &'static str, title: String, rows: Vec<PickRow>, sel: usize, held: bool, window: &mut Window, cx: &mut Context<Self>) {
         let focus = cx.focus_handle(); window.focus(&focus, cx);
         let sel = sel.min(rows.len().saturating_sub(1));
-        self.editx.pick = Some(Pick { kind, title, rows, sel, held, focus }); cx.notify();
+        self.editx.pick = Some(Pick { kind, title, rows, sel, held, focus }); self.redraw(OVER, cx);
     }
     /// ⌃Tab (⌃⇧Tab backwards): the open tabs, the most recently used first; held ⌃ and Tab again moves, letting ⌃ go
     /// opens it (VS Code's editor history, JetBrains' Switcher). Opened from a menu: a list to tap.
     fn switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let back = window.modifiers().shift;
         if let Some(p) = self.editx.pick.as_mut().filter(|p| p.kind == "switcher") {
-            let n = p.rows.len().max(1); p.sel = if back { (p.sel + n - 1) % n } else { (p.sel + 1) % n }; cx.notify(); return
+            let n = p.rows.len().max(1); p.sel = if back { (p.sel + n - 1) % n } else { (p.sel + 1) % n }; self.redraw(OVER, cx); return
         }
         let Some(p) = self.project() else { return };
         if p.tabs.is_empty() { self.flash("No open tabs", cx); return }
@@ -187,7 +188,7 @@ impl Workspace {
         }
         self.focus_active(window, cx); cx.notify();
     }
-    fn pick_close(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.editx.pick = None; self.focus_active(window, cx); cx.notify(); }
+    fn pick_close(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.editx.pick = None; self.focus_active(window, cx); self.redraw(OVER, cx); }
     /// Recent Locations (JetBrains ⌘⇧E): the places of Back / Forward, the newest first, each with its line's text
     /// (an open file's from its editor; the others read where they are, off the window's thread).
     fn recent_locations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -331,7 +332,7 @@ impl Workspace {
             if lines.is_empty() { if let Some(g) = self.editx.gutters.remove(&r.path) { g.1.dispose(cx); } }
             else { let marks = Self::bm_marks(&st, &lines, cx); if let Some(g) = self.editx.gutters.get_mut(&r.path) { g.1.set(marks, cx); g.2 = lines; } } }
         if let Some(p) = self.editx.pick.as_mut() { p.sel = p.sel.min(p.rows.len().saturating_sub(1)); if p.rows.is_empty() { self.editx.pick = None; } }
-        self.persist(); cx.notify();
+        self.persist(); self.redraw(CENTER.and(OVER), cx);
     }
 
     // -------------------------------------------------------------------------------------------- language server
@@ -393,7 +394,7 @@ impl Workspace {
                 Some((dp, line, first, lines))
             }) {
                 None => w.flash(&if word.is_empty() { "No definition here".to_string() } else { format!("No definition found for “{word}”") }, cx),
-                Some((dp, line, first, lines)) => { let focus = cx.focus_handle(); window.focus(&focus, cx); w.editx.peek = Some(Peek { path: dp, line, first, lines, focus }); cx.notify(); }
+                Some((dp, line, first, lines)) => { let focus = cx.focus_handle(); window.focus(&focus, cx); w.editx.peek = Some(Peek { path: dp, line, first, lines, focus }); w.redraw(OVER, cx); }
             });
         }).detach();
     }
@@ -487,8 +488,8 @@ impl Workspace {
             let hint = match kind { "switcher" => "Hold ⌃ and press Tab to move, let go to open · ↑↓ ⏎ · Esc", "bookmarks" => "⏎ or a tap goes there · ✕ removes · Esc", _ => "↑↓ ⏎ or a tap · Esc" };
             out.push(div().absolute().occlude().inset_0().bg(t.scrim).flex().justify_center().pt(px(90.)).key_context("Overlay").track_focus(&p.focus)
                 .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, window, cx| w.pick_close(window, cx)))
-                .on_action(cx.listener(|w, _: &crate::ui::overlays::OvUp, _, cx| { if let Some(p) = w.editx.pick.as_mut() { p.sel = p.sel.saturating_sub(1); } cx.notify(); }))
-                .on_action(cx.listener(|w, _: &crate::ui::overlays::OvDown, _, cx| { if let Some(p) = w.editx.pick.as_mut() { p.sel = (p.sel + 1).min(p.rows.len().saturating_sub(1)); } cx.notify(); }))
+                .on_action(cx.listener(|w, _: &crate::ui::overlays::OvUp, _, cx| { if let Some(p) = w.editx.pick.as_mut() { p.sel = p.sel.saturating_sub(1); } w.redraw(OVER, cx); }))
+                .on_action(cx.listener(|w, _: &crate::ui::overlays::OvDown, _, cx| { if let Some(p) = w.editx.pick.as_mut() { p.sel = (p.sel + 1).min(p.rows.len().saturating_sub(1)); } w.redraw(OVER, cx); }))
                 .on_action(cx.listener(|w, _: &crate::ui::overlays::OvEnter, window, cx| { let i = w.editx.pick.as_ref().map(|p| p.sel).unwrap_or(0); w.pick_open(i, window, cx); }))
                 .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, window, cx| w.pick_close(window, cx)))
                 // the switcher: ⌃ let go opens the chosen tab
@@ -502,13 +503,13 @@ impl Workspace {
         if let Some(pk) = &self.editx.peek {
             let lines = pk.lines.iter().enumerate().map(|(k, l)| { let n = pk.first + k; div().flex().gap(px(12.)).when(n == pk.line, |d| d.bg(t.sel_soft)).child(div().w(px(44.)).flex_none().text_color(t.fa).flex().justify_end().child(format!("{}", n + 1))).child(div().whitespace_nowrap().child(if l.is_empty() { " ".to_string() } else { l.replace('\t', "    ") })) }).collect::<Vec<_>>();
             out.push(div().absolute().occlude().inset_0().flex().justify_center().pt(px(110.)).key_context("Overlay").track_focus(&pk.focus)
-                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, window, cx| { w.editx.peek = None; w.focus_active(window, cx); cx.notify(); }))
+                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, window, cx| { w.editx.peek = None; w.focus_active(window, cx); w.redraw(OVER, cx); }))
                 .on_action(cx.listener(|w, _: &crate::ui::overlays::OvEnter, window, cx| w.peek_open(window, cx)))
-                .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, window, cx| { w.editx.peek = None; w.focus_active(window, cx); cx.notify(); }))
+                .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, window, cx| { w.editx.peek = None; w.focus_active(window, cx); w.redraw(OVER, cx); }))
                 .child(div().id("peek").relative().child(probe("peek")).on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).w(fit_w(760.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().flex().flex_col().overflow_hidden()
                     .child(div().h(px(40.)).flex().items_center().gap(px(10.)).px(px(14.)).border_b_1().border_color(t.bd).child(crate::ui::tree::file_badge(&pk.path, 18.)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(format!("{}:{}", name_of(&pk.path), pk.line + 1)))
                         .child(div().id("peek-open").relative().child(probe("peek-open")).child(primary(t).child("Open ⏎")).on_click(cx.listener(|w, _, window, cx| w.peek_open(window, cx))))
-                        .child(div().id("peek-x").p(px(4.)).rounded(px(5.)).cursor_pointer().hover(|s| s.bg(t.bd2)).child(icon("x", 13., t.fa)).on_click(cx.listener(|w, _, window, cx| { w.editx.peek = None; w.focus_active(window, cx); cx.notify(); }))))
+                        .child(div().id("peek-x").p(px(4.)).rounded(px(5.)).cursor_pointer().hover(|s| s.bg(t.bd2)).child(icon("x", 13., t.fa)).on_click(cx.listener(|w, _, window, cx| { w.editx.peek = None; w.focus_active(window, cx); w.redraw(OVER, cx); }))))
                     .child(div().id("peek-body").p(px(10.)).max_h(px(360.)).overflow_y_scroll().overflow_x_hidden().font_family(MONO).text_size(px(13.)).text_color(t.tx).flex().flex_col().children(lines)))
                 .into_any_element());
         }

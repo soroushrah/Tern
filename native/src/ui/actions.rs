@@ -113,6 +113,7 @@ impl Workspace {
             "CloseContent" => { if let Some(a) = p.as_ref().and_then(|p| p.active.clone()) { self.close_tab(&a, cx); } }
             // (⌥-click on a tab's ✕ as well): by a tap from Find Action
             "CloseAllEditorsButActive" => { if let Some(a) = p.as_ref().and_then(|p| p.active.clone()) { self.close_other_tabs(&a, cx); } }
+            "Tern.CloseAllTerminals" | "Tern.CloseOtherTerminals" => self.term_close_command(id == "Tern.CloseOtherTerminals", cx),
             "PreviousTab" | "NextTab" => self.cycle_tab(id == "NextTab", window, cx),
             "Tern.ProjectSettings" => { if let Some(pid) = self.project().map(|p| p.id.clone()) { self.open_proj_dlg(&pid, cx); } }
             "Tern.ProjectNetwork" => { if let Some(pid) = self.project().map(|p| p.id.clone()) { self.open_net_dlg(&pid, cx); } }

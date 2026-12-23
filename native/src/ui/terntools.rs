@@ -44,7 +44,7 @@ impl Workspace {
             // answered, or the tool stopped waiting: a card still open says it expired
             let _ = w.update(cx, |w, cx| {
                 let open = w.sess(&sid).is_some_and(|s| s.convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::Perm { id, state: crate::core::claude::PermState::Pending, .. } if *id == rid)));
-                if open { if let Some(s) = w.sess_mut(&sid) { for m in s.convo.msgs.iter_mut() { if let crate::core::claude::Msg::Perm { id, state, note, .. } = m { if *id == rid { *state = crate::core::claude::PermState::Denied; *note = Some("expired".into()); } } } } cx.notify(); }
+                if open { if let Some(s) = w.sess_mut(&sid) { s.convo.msgs.each_mut(|m| m.is_card(&rid), |m| if let crate::core::claude::Msg::Perm { state, note, .. } = m { *state = crate::core::claude::PermState::Denied; *note = Some("expired".into()); }); } cx.notify(); }
             });
             return
         }).detach();

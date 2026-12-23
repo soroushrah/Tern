@@ -115,6 +115,8 @@ Paths are the destination's own (absolute). `text_hash(t)` = `"s1:" + hex(SHA-25
   `open_target` {target, root, near, dirs, exact, tid} (0.18.0: what a clicked path means there) → {kind: file, dir, many or none, paths, line, col},
   `page_address` {path, root} (0.18.0: an HTML file's address on that machine's own localhost),
   `json_patch` (RFC 7386 merge patch, plus `__tern_list` add/remove).
+- **Terminals:** `term_running` {tids} (0.18.1: what still runs in the asking device's terminals there, asked before
+  they close) → for each, its programs' command lines (none: an idle shell, or it ended).
 - **Work with no window:** `srv_tabs`, `srv_tab_close`. Not calls (answered by the destination itself, for Claude):
   Claude's own tools tern_run, tern_terminal, tern_tasks, tern_files, tern_help and tern_sessions.
 - **Teams (`server_team`):** `team_state`, `team_send`, `team_new_session` (`worktree`), `team_cancel`, `inbox_act`.

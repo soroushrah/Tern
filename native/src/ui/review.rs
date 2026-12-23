@@ -1,5 +1,6 @@
 //! Review: the changed files against HEAD (Review.tsx), a turn's checkpoint diff, or a worktree session's branch
 //! (AgentDiff.tsx) — drawn with the component library's diff view, with Tern's file actions.
+#[allow(unused_imports)] use crate::ui::parts::{CENTER, VIEW};
 use crate::theme::Theme;
 use crate::ui::kit::*;
 use crate::ui::shell::{Center, Workspace};
@@ -76,7 +77,7 @@ impl Workspace {
                         let (root2, req2, key2) = (root.clone(), req.clone(), key.clone());
                         cx.spawn(async move |w, cx| {
                             let p = cx.background_executor().spawn(async move { patch_for(&root2, req2.as_ref()) }).await;
-                            let _ = w.update(cx, |w, cx| { if w.remote.patches.values().filter(|v| v.is_some()).count() >= 8 { w.remote.patches.retain(|_, v| v.is_none()); } w.remote.patches.insert(key2, Some(p)); cx.notify(); });
+                            let _ = w.update(cx, |w, cx| { if w.remote.patches.values().filter(|v| v.is_some()).count() >= 8 { w.remote.patches.retain(|_, v| v.is_none()); } w.remote.patches.insert(key2, Some(p)); w.redraw(VIEW, cx); });
                         }).detach();
                     }
                     return div().size_full().flex().items_center().justify_center().text_color(t.mu).child("Reading the changes…").into_any_element() }
@@ -89,7 +90,9 @@ impl Workspace {
             let list: Vec<(String, usize, usize)> = files.iter().map(|f| (f.path().to_string(), f.additions(), f.deletions())).collect();
             let split = self.review_ui.as_ref().map(|u| u.split).unwrap_or(false);
             let cur = self.review_ui.as_ref().and_then(|u| u.cur.clone()).filter(|c| list.iter().any(|x| &x.0 == c)).or(list.first().map(|x| x.0.clone()));
-            let state = match self.review_ui.as_ref() { Some(u) => { let st = u.state.clone(); st.update(cx, |s, cx| s.set_files(files, cx)); st } None => cx.new(|cx| DiffState::new(files, cx)) };
+            let state = match self.review_ui.as_ref() { Some(u) => { let st = u.state.clone(); st.update(cx, |s, cx| s.set_files(files, cx)); st } None => { let d = cx.new(|cx| DiffState::new(files, cx));
+                // (it colours its text in the background and says so itself; it is not a view of its own)
+                cx.observe(&d, |w, _, cx| w.redraw(CENTER, cx)).detach(); d } };
             state.update(cx, |s, cx| s.set_mode(if split { DiffMode::Split } else { DiffMode::Unified }, cx));
             let edit = self.review_ui.as_ref().is_some_and(|u| u.edit);
             let hunks = patch_hunks(&patch);
@@ -99,30 +102,30 @@ impl Workspace {
         let (state, split, list, cur, edit) = (u.state.clone(), u.split, u.files.clone(), u.cur.clone(), u.edit);
         let sel = state.read(cx).selected_lines();
         let cur_abs = cur.as_ref().map(|c| format!("{}/{c}", req.as_ref().map(|r| r.cwd.clone()).unwrap_or(root.clone())));
-        if edit { if let Some(f) = cur_abs.as_ref() { if !self.editors.docs.contains_key(f) { let _ = self.editors.open(f, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save_pub(p.to_string(), cx); } w.review_nonce += 1; cx.notify(); }); } } }
+        if edit { if let Some(f) = cur_abs.as_ref() { if !self.editors.docs.contains_key(f) { let _ = self.editors.open(f, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save_pub(p.to_string(), cx); } w.review_nonce += 1; w.redraw(VIEW, cx); }); } } }
         let wt = req.as_ref().and_then(|r| r.wt_sid.clone());
         let head_title = req.as_ref().map(|r| r.title.clone());
         let head = div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(12.)).border_b_1().border_color(t.bd)
             .child(ghost(t).id("rv-back").child("← Back to editor").on_click(cx.listener(|w, _, _, cx| { w.center = Center::Editor; w.review = None; cx.notify(); })))
             .when_some(head_title, |d, x| d.child(div().font_weight(FontWeight::SEMIBOLD).child(x)))
             .child(div().flex_1())
-            .child(ghost(t).id("rv-mode").child(if split { "Unified" } else { "Side by side" }).on_click(cx.listener(|w, _, _, cx| { if let Some(u) = w.review_ui.as_mut() { u.split = !u.split; let m = if u.split { DiffMode::Split } else { DiffMode::Unified }; let st = u.state.clone(); st.update(cx, |s, cx| s.set_mode(m, cx)); } cx.notify(); })))
+            .child(ghost(t).id("rv-mode").child(if split { "Unified" } else { "Side by side" }).on_click(cx.listener(|w, _, _, cx| { if let Some(u) = w.review_ui.as_mut() { u.split = !u.split; let m = if u.split { DiffMode::Split } else { DiffMode::Unified }; let st = u.state.clone(); st.update(cx, |s, cx| s.set_mode(m, cx)); } w.redraw(VIEW, cx); })))
             .when(req.is_none(), |d| d
                 .child(ghost(t).id("rv-revsel").relative().child(probe("rv-revsel")).when(sel.is_none(), |d| d.opacity(0.5)).child("Revert selection").on_click(cx.listener(|w, _, _, cx| w.revert_selection(cx))))
-                .child(ghost(t).id("rv-edit").relative().child(probe("rv-edit")).when(edit, |d| d.bg(t.sel_soft)).when(cur.is_none(), |d| d.opacity(0.5)).child(if edit { "Done editing" } else { "Edit file" }).on_click(cx.listener(|w, _, _, cx| { if let Some(u) = w.review_ui.as_mut() { u.edit = !u.edit; } cx.notify(); })))
+                .child(ghost(t).id("rv-edit").relative().child(probe("rv-edit")).when(edit, |d| d.bg(t.sel_soft)).when(cur.is_none(), |d| d.opacity(0.5)).child(if edit { "Done editing" } else { "Edit file" }).on_click(cx.listener(|w, _, _, cx| { if let Some(u) = w.review_ui.as_mut() { u.edit = !u.edit; } w.redraw(VIEW, cx); })))
                 .child(ghost(t).id("rv-reject").when(cur.is_none(), |d| d.opacity(0.5)).child("Reject file").on_click(cx.listener(|w, _, _, cx| w.review_file_act("reject", cx))))
                 .child(ghost(t).id("rv-stage").when(cur.is_none(), |d| d.opacity(0.5)).child("Stage file").on_click(cx.listener(|w, _, _, cx| w.review_file_act("stage", cx))))
                 .child(primary(t).id("rv-commit").when(list.is_empty(), |d| d.opacity(0.5)).child("Commit…").on_click(cx.listener(|w, _, window, cx| w.open_overlay("commit", window, cx)))))
             .when_some(wt, |d, sid| { let (s1, s2) = (sid.clone(), sid.clone()); let merged = self.sess(&sid).and_then(|s| s.wt.as_ref().map(|w| w.merged)).unwrap_or(false);
                 d.child(ghost(t).id("rv-discard").text_color(t.red).child("Discard").on_click(cx.listener(move |w, _, _, cx| { w.center = Center::Editor; w.review = None; w.wt_discard(&s1, cx); })))
-                 .child(primary(t).id("rv-merge").when(merged, |d| d.opacity(0.5)).child(if merged { "Merged" } else { "Merge" }).on_click(cx.listener(move |w, _, _, cx| { w.wt_merge_then(&s2, cx, |w, _, cx| { w.review_nonce += 1; cx.notify(); }); w.review_nonce += 1; cx.notify(); }))) });
+                 .child(primary(t).id("rv-merge").when(merged, |d| d.opacity(0.5)).child(if merged { "Merged" } else { "Merge" }).on_click(cx.listener(move |w, _, _, cx| { w.wt_merge_then(&s2, cx, |w, _, cx| { w.review_nonce += 1; w.redraw(VIEW, cx); }); w.review_nonce += 1; w.redraw(VIEW, cx); }))) });
         let body: AnyElement = if list.is_empty() {
             div().flex_1().flex().items_center().justify_center().child(div().flex().flex_col().items_center().text_color(t.fa).child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).mb(px(6.)).child("No changes")).child("The working tree matches HEAD.")).into_any_element()
         } else {
             let files = div().id("rv-files").w(px(260.)).flex_none().border_r_1().border_color(t.bd).overflow_y_scroll().py(px(6.)).children(list.iter().map(|(f, a, dl)| { let on = cur.as_deref() == Some(f.as_str()); let f2 = f.clone(); let name = f.rsplit('/').next().unwrap_or(f).to_string();
                 div().id(SharedString::from(format!("rvf-{f}"))).h(px(30.)).flex().items_center().gap(px(8.)).px(px(12.)).text_size(px(13.)).when(on, |d| d.bg(t.sel)).when(!on, |d| d.hover(|s| s.bg(t.hover)))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name)).child(div().text_size(px(12.)).text_color(t.green).child(format!("+{a}"))).child(div().text_size(px(12.)).text_color(t.red).child(format!("−{dl}")))
-                    .on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.review_ui.as_mut() { u.cur = Some(f2.clone()); let st = u.state.clone(); let p = f2.clone(); st.update(cx, |s, cx| { s.set_all_files_collapsed(true, cx); s.set_file_collapsed(&p, false, cx); }); } cx.notify(); })) }));
+                    .on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.review_ui.as_mut() { u.cur = Some(f2.clone()); let st = u.state.clone(); let p = f2.clone(); st.update(cx, |s, cx| { s.set_all_files_collapsed(true, cx); s.set_file_collapsed(&p, false, cx); }); } w.redraw(VIEW, cx); })) }));
             let editor = if edit { cur_abs.as_ref().and_then(|f| self.editors.docs.get(f)).map(|d| (d.state.clone(), cur_abs.clone().unwrap_or_default())) } else { None };
             // each change has ↶ in the gutter: a tap reverts that change (no line selection needed: touch)
             // (only for the working tree against HEAD: what a revert changes; a turn's, an Inbox item's or a worktree's

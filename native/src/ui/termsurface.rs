@@ -29,6 +29,13 @@ pub struct Feed { tx: std::sync::mpsc::Sender<Chunk>, pending: std::sync::Arc<st
 /// Tests: what a terminal's thread tells the window waits here until the test's thread draws (`uitests::frame`), as the
 /// remote events do (TEST_PUMP): GPUI's test scheduler takes no wake from another thread while it runs.
 #[cfg(test)] pub static TEST_WAKES: std::sync::Mutex<Vec<crate::ui::terminal::TermEv>> = std::sync::Mutex::new(Vec::new());
+/// Tests: output taken by the parser threads, and output the window's queue was told of (`caught_up`).
+#[cfg(test)] static TEST_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)] static TEST_TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)] static TEST_PUMPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)] pub fn test_pumping() { TEST_PUMPED.store(TEST_TOLD.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst); }
+/// No terminal's screen changed since the window last heard from its thread.
+#[cfg(test)] pub fn caught_up() -> bool { TEST_TAKEN.load(std::sync::atomic::Ordering::SeqCst) == TEST_PUMPED.load(std::sync::atomic::Ordering::SeqCst) }
 fn wake_window(wake: &futures::channel::mpsc::UnboundedSender<crate::ui::terminal::TermEv>, ev: crate::ui::terminal::TermEv) -> bool {
     #[cfg(test)] { let _ = wake; TEST_WAKES.lock().unwrap().push(ev); true }
     #[cfg(not(test))] { wake.unbounded_send(ev).is_ok() }
@@ -71,6 +78,7 @@ impl TermSurface {
         std::thread::spawn(move || {
             let _ended = ended;
             while let Ok(first) = rx.recv() {
+                #[cfg(test)] TEST_TAKEN.fetch_add(1, Ordering::SeqCst);
                 // everything already waiting is parsed together, then the window is woken once
                 let (mut url, mut end) = (None, None);
                 let mut next = Some(first);
@@ -91,7 +99,8 @@ impl TermSurface {
                     next = rx.try_recv().ok();
                 }
                 if url.is_some() || !dirty.swap(true, Ordering::AcqRel) { if !wake_window(&wake, crate::ui::terminal::TermEv::Changed(id.clone(), url)) { return } }
-                if let Some(code) = end { wake_window(&wake, crate::ui::terminal::TermEv::Exit(id.clone(), code)); return }
+                #[cfg(test)] if end.is_none() { TEST_TOLD.fetch_add(1, Ordering::SeqCst); }
+                if let Some(code) = end { wake_window(&wake, crate::ui::terminal::TermEv::Exit(id.clone(), code)); #[cfg(test)] TEST_TOLD.fetch_add(1, Ordering::SeqCst); return }
             }
         });
         self.feed = Some(feed.clone());
@@ -316,7 +325,8 @@ pub fn scroll_steps(acc: &mut f32, lines: f32) -> i64 {
 }
 
 pub fn measure(bounds: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
-    gpui_kit::canvas(move |b, _, _| { bounds.set(Some(b)); }, |_, _, _, _| {}).absolute().inset_0()
+    // its size is known once it is drawn: with another size it is drawn again (its program starts, or is told its size)
+    gpui_kit::canvas(move |b, window, _| { if bounds.replace(Some(b)).map(|x| x.size) != Some(b.size) { let v = window.current_view(); window.on_next_frame(move |_, cx| cx.notify(v)); } }, |_, _, _, _| {}).absolute().inset_0()
 }
 
 /// Follows a selection drag over the whole window while a terminal surface is drawn: past the surface's edges (where it

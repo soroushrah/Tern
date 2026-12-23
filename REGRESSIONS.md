@@ -1122,3 +1122,28 @@ When a new bug is reported and fixed, add it here in the same change.
 261. **What only tells something never hides a page** (0.18.0, found in review): the full path shown over a link counted as
     a popup, and the open web page went away. Small signs are added in `layers` after `layers_cover` is set. They go when
     the pointer leaves or the window goes to the back. Test: `the_pointer_over_a_link_says_the_files_full_path`.
+262. **A spinner, a cursor or a terminal's line never draws the window again** (0.18.1, the owner: with one running task
+    Tern used 167% CPU and typing lagged). Every step of a spinner built the whole window: files, editor, terminal, chat,
+    and copied the project's conversations. Now a spinner turns on the graphics card (`kit::spin`), and the window is in
+    parts (`ui/parts.rs`, as Zed's panels) that keep their drawing until their own data changes: what happens often
+    says which part changed (`redraw(PARTS, cx)`), never `cx.notify()` on the Workspace. Tests: `uitests_parts` (they count
+    builds, not time).
+263. **A part of the window is never left behind** (0.18.1): what keeps its drawing must hear of every change (theme, zoom,
+    git, problems, files, another project, a machine, windows of their own). Every UI test draws each frame twice, from
+    what is kept and afresh, and fails when they differ (`checked_frame`). Something that is not a view (`DiffState`, a
+    list's state) needs an observer that redraws its part. What the pointer lit goes dark when it leaves, also a row that
+    scrolled under a still pointer. Test: `a_row_goes_dark_when_the_pointer_leaves`.
+264. **A loop that watches something runs once** (0.18.1): the memory reader started another of itself at every reading,
+    hundreds of `vm_stat` a second after a minute of any task, and Tern stayed slow for many seconds after the task was
+    closed, until they had all ended. A repeating reader is one loop with a flag. Test: `the_memory_is_read_by_one_reader`.
+265. **Only what changed is written to disk** (0.18.1; 2 GB in 4 minutes while sessions worked): each piece of Claude's
+    answer, and each letter typed to Claude, marked everything as changed, and every second all conversations were copied
+    and written again. Conversations are rows of `state.chats.db` and only the changed ones are written; `state.json` holds
+    the rest and is written only when it differs. An older Tern's state is taken over at the first start. Tests:
+    `core::chatstore`, `typing_builds_where_it_is_typed`.
+266. **A window no one sees does nothing** (0.18.1): hidden, minimized or fully covered, it draws no frame, however many
+    spinners, terminals and answers go on in it (`scripts/measure-redraw.sh`, "window hidden").
+267. **Closing a terminal asks when something runs in it** (0.18.1): ✕ killed a dev server without a word. Every way (✕, ⌥
+    on ✕, the tab's menu, the actions, ⌘W and the red button of a window of its own) goes through `close_terms`: one
+    question that names each tab and its program; Cancel closes none. The terminal's own machine says what runs, off the
+    window's thread; no answer is asked about too. Tests: `uitests_termclose`, `core::termbusy`.

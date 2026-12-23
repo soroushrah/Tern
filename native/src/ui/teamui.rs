@@ -2,6 +2,7 @@
 //! Add a person (a pairing string for them), Suspend / Resume, Remove (what it stops is said first; their work given
 //! to someone or turned off; Undo within 20 days), access ending on a date, the owner's settings, and the activity.
 //! Members see the people and their roles only. Everything is done by the server (core/remote/serverpeople.rs).
+#[allow(unused_imports)] use crate::ui::parts::{OVER};
 use crate::core::remote;
 use crate::theme::{Theme, MONO};
 use gpui_component::Sizable;
@@ -34,7 +35,7 @@ impl Workspace {
         self.overlay = None;
         self.team_dlg = Some(TeamDlg { machine: machine.into(), name, ..Default::default() });
         self.team_load(cx);
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     fn team_load(&mut self, cx: &mut Context<Self>) { self.team_call("team", json!({}), cx) }
     /// Ask the server; its answer (the Team page's data) is shown.
@@ -49,7 +50,7 @@ impl Workspace {
                 Ok(v) if v.is_array() => { let who = d.activity.as_ref().map(|a| a.0.clone()).unwrap_or_default(); d.activity = Some((who, v.as_array().cloned().unwrap_or_default())); }
                 Ok(v) => { d.data = Some(v); d.err = None; }
                 Err(e) => d.err = Some(e),
-            } } cx.notify(); });
+            } } w.redraw(OVER, cx); });
         }).detach();
     }
     fn team_set(&mut self, args: Value, cx: &mut Context<Self>) { self.team_call("team_set", args, cx) }
@@ -107,14 +108,14 @@ impl Workspace {
                 let mut items = vec![crate::ui::dropdown::item("", "Turn off")];
                 for o in &others { items.push(crate::ui::dropdown::item(o.clone(), format!("Give to {o}"))); }
                 let gv = div().flex().flex_wrap().items_center().gap(px(6.)).child(div().text_size(px(12.5)).text_color(t.mu).child("Their work:"))
-                    .child(self.dropdown(t, "tm-give", &give, items, "Turn off", cx, |w, v, cx| { if let Some(r) = w.team_dlg.as_mut().and_then(|d| d.removing.as_mut()) { r.2 = v; } cx.notify(); }));
+                    .child(self.dropdown(t, "tm-give", &give, items, "Turn off", cx, |w, v, cx| { if let Some(r) = w.team_dlg.as_mut().and_then(|d| d.removing.as_mut()) { r.2 = v; } w.redraw(OVER, cx); }));
                 let (p6, g6) = (person.clone(), give.clone());
                 body = body.child(div().relative().child(probe("tm-removing")).my(px(6.)).p(px(10.)).rounded(px(10.)).border_1().border_color(t.red).flex().flex_col().gap(px(8.))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Remove {person}?")))
                     .child(div().text_size(px(13.)).text_color(t.mu).child(if words.is_empty() { "Reading what it stops…".to_string() } else { format!("Stops: {words}. Undo within 20 days.") }))
                     .child(gv)
                     .child(div().flex().justify_end().gap(px(8.))
-                        .child(crate::ui::kit::ghost(t).id("tm-rm-cancel").relative().child(probe("tm-rm-cancel")).flex().items_center().child("Cancel").on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.team_dlg.as_mut() { d.removing = None; } cx.notify(); })))
+                        .child(crate::ui::kit::ghost(t).id("tm-rm-cancel").relative().child(probe("tm-rm-cancel")).flex().items_center().child("Cancel").on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.team_dlg.as_mut() { d.removing = None; } w.redraw(OVER, cx); })))
                         .child(div().id("tm-rm-yes").relative().child(probe("tm-rm-yes")).cursor_pointer().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).bg(t.red).text_color(gpui_kit::white()).text_size(px(13.)).child("Remove")
                             .on_click(cx.listener(move |w, _, _, cx| { if let Some(d) = w.team_dlg.as_mut() { d.removing = None; } w.team_set(json!({ "op": "remove", "person": p6, "give_to": g6 }), cx); })))));
             }
@@ -164,7 +165,7 @@ impl Workspace {
         if let Some((who, lines)) = activity {
             let mut a = div().id("tm-activity-list").relative().child(probe("tm-activity")).mt(px(8.)).p(px(10.)).rounded(px(10.)).bg(t.island2).flex().flex_col().gap(px(3.)).max_h(px(260.)).overflow_y_scroll()
                 .child(div().flex().items_center().child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child(if who.is_empty() { "Activity".to_string() } else { format!("Activity · {who}") }))
-                    .child(b("tm-act-close".into(), "Close").on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.team_dlg.as_mut() { d.activity = None; } cx.notify(); }))));
+                    .child(b("tm-act-close".into(), "Close").on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.team_dlg.as_mut() { d.activity = None; } w.redraw(OVER, cx); }))));
             if lines.is_empty() { a = a.child(div().text_size(px(12.5)).text_color(t.fa).child("Nothing yet")); }
             for l in lines.iter().take(200) { a = a.child(div().text_size(px(12.)).font_family(MONO).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis()
                 .child(format!("{}  {}  {}  {}", when(l["at"].as_u64().unwrap_or(0)), l["person"].as_str().unwrap_or(""), l["action"].as_str().unwrap_or(""), l["target"].as_str().unwrap_or("")))); }
@@ -173,7 +174,7 @@ impl Workspace {
         Some(div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().key_context("Overlay")
             .child(div().id("tm-card").w(px(620.)).max_w(gpui_kit::relative(0.94)).max_h(gpui_kit::relative(0.9)).overflow_y_scroll().p(px(18.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().flex().flex_col().gap(px(8.))
                 .child(div().flex().items_center().child(div().relative().child(probe("tm-title")).flex_1().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(format!("Team · {name}")))
-                    .child(crate::ui::kit::ghost(t).id("tm-close").relative().child(probe("tm-close")).flex().items_center().child("Done").on_click(cx.listener(|w, _, _, cx| { w.team_dlg = None; cx.notify(); }))))
+                    .child(crate::ui::kit::ghost(t).id("tm-close").relative().child(probe("tm-close")).flex().items_center().child("Done").on_click(cx.listener(|w, _, _, cx| { w.team_dlg = None; w.redraw(OVER, cx); }))))
                 .child(body))
             .into_any_element())
     }

@@ -51,31 +51,54 @@ pub fn ghost(t: &Theme) -> gpui_kit::Div { div().cursor_pointer().h(px(28.)).px(
 /// .island: a panel
 pub fn island(t: &Theme) -> gpui_kit::Div { div().bg(t.island).border_1().border_color(t.bd).rounded(px(14.)).flex().flex_col().min_w_0().min_h_0().overflow_hidden() }
 
-// Spinners and pulsing dots move from one clock, redrawn by the ticker (shell.rs, Workspace::tick_animations) while one
-// is on screen. The ticker redraws the window and only the conversations of working sessions; every other conversation
-// keeps its cached drawing. (Before, each animation frame rebuilt every visible chat, tables and all: with a long chat
-// on screen that took half the main thread while Claude worked, and scrolling lagged.)
-thread_local! { static ANIMATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-/// How often the ticker redraws while something animates: 60 a second. Cheap, because each conversation is a cached view
-/// (chat/mod.rs ChatList) and only the window around them and a working session's own conversation redraw.
-pub const ANIM_TICK_MS: u64 = 16;
-/// Was a spinner or a pulse drawn since the last call? (the ticker asks, and redraws only then)
-pub fn take_animating() -> bool { ANIMATING.with(|a| a.replace(false)) }
-/// Where an animation of `period_ms` is now, 0..1.
-fn phase(period_ms: u128) -> f32 {
-    ANIMATING.with(|a| a.set(true));
-    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    (ms % period_ms) as f32 / period_ms as f32
+// (0.18.1) Spinners and pulsing dots are moved by the window itself (GPUI's timed transformations): the picture on
+// screen turns, and nothing of Tern is built again for it. (Before, a clock of Tern's redrew the whole window 60 times a
+// second while one was on screen: a running tab alone took more than one core.) They do not move with Reduce Motion, and
+// a hidden or minimized window draws no frames at all.
+/// Steps a second of a spinner while nothing else changes (as VS Code's progress ring).
+const SPIN_FPS: f32 = 20.;
+fn moving(x: gpui_kit::TimedTransformation) -> gpui_kit::TimedTransformation {
+    // (measuring: with no limit, so the numbers never depend on this)
+    #[cfg(feature = "measure")] { if std::env::var("TERN_SPIN_FULL").is_ok() { return x } }
+    x.with_max_fps(SPIN_FPS)
 }
 /// .spin: the clay ring that turns while Claude works
 pub fn spin(size: f32, color: Hsla) -> impl IntoElement {
-    use gpui_kit::{Transformation, percentage};
-    icon("spin", size, color).with_transformation(Transformation::rotate(percentage(phase(1000))))
+    #[cfg(test)] MOVING.with(|m| m.set(m.get() + 1));
+    icon("spin", size, color).with_timed_transformation(moving(gpui_kit::TimedTransformation::rotation(std::time::Duration::from_millis(1000), gpui_kit::Transformation::default())))
 }
 /// .pulse: a dot that breathes (working / waiting)
 pub fn pulse(color: Hsla) -> impl IntoElement {
-    let d = phase(1600);
-    div().size(px(7.)).rounded(px(4.)).bg(color).flex_none().opacity(0.35 + 0.65 * (1.0 - (d * 2.0 - 1.0).abs()))
+    #[cfg(test)] MOVING.with(|m| m.set(m.get() + 1));
+    let full = gpui_kit::Transformation::default();
+    icon("dot", 7., color).with_timed_transformation(moving(gpui_kit::TimedTransformation::new(std::time::Duration::from_millis(1600)).from(full).to(full.with_alpha(0.35)).alternate()))
+}
+#[cfg(test)]
+thread_local! { /// Spinners and pulses built so far.
+    pub static MOVING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
+// (0.18.1) A time that runs ("3.4s", "12s", "1m 4s") changes at known moments: the view it is in is drawn again when it does, and
+// only that view. Whoever draws one says so (`clock`); shell.rs asks which are due (`clocks_due`).
+thread_local! {
+    static DRAWING: std::cell::Cell<Option<gpui_kit::EntityId>> = const { std::cell::Cell::new(None) };
+    static CLOCKS: std::cell::RefCell<std::collections::HashMap<gpui_kit::EntityId, u64>> = Default::default();
+}
+/// The view being drawn now (each view of Tern says so first): its clocks start afresh.
+pub fn drawing(view: gpui_kit::EntityId) { DRAWING.with(|d| d.set(Some(view))); CLOCKS.with(|c| { c.borrow_mut().remove(&view); }); }
+/// The view being drawn shows the time since `t0` (ms), in steps of `step` ms: it changes at the next one.
+pub fn clock(t0: u64, step: u64) {
+    let now = crate::core::claude::now_ms();
+    let next = t0 + (now.saturating_sub(t0) / step + 1) * step;
+    if let Some(v) = DRAWING.with(|d| d.get()) { CLOCKS.with(|c| { let mut c = c.borrow_mut(); let e = c.entry(v).or_insert(next); *e = (*e).min(next); }); }
+}
+/// A time that runs is on screen (tests).
+#[cfg(test)] pub fn clock_shown() -> bool { CLOCKS.with(|c| !c.borrow().is_empty()) }
+/// The views whose shown time changes now, and in how many ms to ask again.
+pub fn clocks_due(now: u64) -> (Vec<gpui_kit::EntityId>, u64) {
+    CLOCKS.with(|c| { let mut c = c.borrow_mut();
+        let due: Vec<_> = c.iter().filter(|(_, at)| **at <= now).map(|(v, _)| *v).collect();
+        for v in &due { c.remove(v); }
+        (due, c.values().min().map(|at| at - now).unwrap_or(250).clamp(20, 250)) })
 }
 /// .sdot
 pub fn sdot(color: Hsla) -> gpui_kit::Div { div().size(px(7.)).rounded(px(4.)).bg(color).flex_none() }
@@ -94,18 +117,21 @@ pub fn probe(name: impl Into<String>) -> gpui_kit::AnyElement {
 pub fn chat_font(setting: &str) -> &'static str { match setting { "mono" => crate::theme::MONO, "serif" => "New York", _ => ".SystemUIFont" } }
 
 #[cfg(test)]
-mod anim_tests {
-    /// A spinner on screen asks the slow ticker for redraws; with none on screen nothing redraws by itself.
+mod clock_tests {
+    use super::*;
+    /// A time on screen asks for its own view once a second, and nothing asks when none is shown.
     #[test]
-    fn spinners_redraw_through_the_slow_ticker_only_while_drawn() {
-        let _ = super::take_animating();
-        assert!(!super::take_animating(), "nothing drawn, nothing to redraw");
-        let _ = super::spin(12., gpui_kit::black());
-        assert!(super::take_animating(), "a spinner was drawn: the ticker redraws");
-        assert!(!super::take_animating(), "once, until it is drawn again");
-        let _ = super::pulse(gpui_kit::black());
-        assert!(super::take_animating());
-        assert!(super::ANIM_TICK_MS <= 17, "spinners move at 60 frames a second (the heavy chats stay cached)");
+    fn a_running_time_redraws_its_view_once_a_second() {
+        CLOCKS.with(|c| c.borrow_mut().clear());
+        let v = gpui_kit::EntityId::from(7u64);
+        let now = crate::core::claude::now_ms();
+        assert!(clocks_due(now).0.is_empty(), "no time shown, nothing to redraw");
+        drawing(v); clock(now - 3_400, 1000); clock(now - 9_100, 1000);
+        assert!(clocks_due(now + 10).0.is_empty(), "not before the next full second");
+        assert_eq!(clocks_due(now + 650).0, vec![v], "the first of its times that changes");
+        assert!(clocks_due(now + 5_000).0.is_empty(), "once, until it is drawn again");
+        drawing(v); clock(now, 1000); drawing(v);
+        assert!(clocks_due(now + 5_000).0.is_empty(), "drawn again without a time: no more redraws");
     }
 }
 

@@ -40,7 +40,7 @@ impl Workspace {
             _ => return };
         if sc == "usage" { self.fetch_plan_limits(sid, cx); }
         let rx = self.ctl(sid, sub, extra); let sid = sid.to_string();
-        cx.spawn(async move |w, cx| { let r = rx.await.unwrap_or(Err("cancelled".into())); let _ = w.update(cx, |w, cx| { if let Some(u) = w.panes_ui.get_mut(&sid) { u.screen_data = Some(r); } cx.notify(); }); }).detach();
+        cx.spawn(async move |w, cx| { let r = rx.await.unwrap_or(Err("cancelled".into())); let _ = w.update(cx, |w, cx| { if let Some(u) = w.panes_ui.get_mut(&sid) { u.screen_data = Some(r); } w.redraw(w.chat_parts(), cx); }); }).detach();
     }
     /// Fast mode: the session sets it for itself (Claude Code refuses a typed `/fast` in `-p`, "not available in the
     /// Agent SDK", but takes the session setting).
@@ -55,7 +55,7 @@ impl Workspace {
         let resume = self.sess(sid).and_then(|s| s.convo.cli_id.clone()).map(|c| format!(" --resume {c}")).unwrap_or_default();
         self.run_in_terminal(&format!("Claude /{name}"), &format!("cd '{dir}' && claude{resume} '/{name}'"), cx);
     }
-    pub fn close_screen(&mut self, sid: &str, cx: &mut Context<Self>) { if let Some(u) = self.panes_ui.get_mut(sid) { u.screen = None; u.screen_data = None; u.screen_input = None; u.picker = None; } cx.notify(); }
+    pub fn close_screen(&mut self, sid: &str, cx: &mut Context<Self>) { if let Some(u) = self.panes_ui.get_mut(sid) { u.screen = None; u.screen_data = None; u.screen_input = None; u.picker = None; } self.redraw(self.chat_parts(), cx); }
 
     pub fn screen_view(&mut self, t: &Theme, p: &Project, s: &Session, sc: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let sid = s.id.clone();

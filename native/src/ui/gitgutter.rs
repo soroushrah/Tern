@@ -9,6 +9,7 @@
 //! - Annotate with Git Blame: author and date of every line in a column left of the editor, the current line's at the
 //!   end of the line, a tap shows the commit (message, author, date, files) with "Copy hash".
 //! - Show Local History: the file's versions, one against the current text, "Revert to this version".
+#[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER, STATUS};
 use crate::core::gitlines::{self, Blame, CommitInfo, Hunk, Kind};
 use crate::core::localhistory::{self, Entry};
 use crate::theme::{Theme, MONO};
@@ -175,7 +176,7 @@ impl Workspace {
                 if let Ok(h) = r { if d.ver == g { d.hunks = h; d.gen_at = g; w.gx_draw(&p, cx); } }
                 let again = w.gx.docs.get_mut(&p).map(|d| std::mem::take(&mut d.again) || d.ver != g).unwrap_or(false);
                 if again { w.gx_refresh(&p, cx); }
-                cx.notify();
+                w.redraw(CENTER.and(STATUS).and(OVER), cx);
             });
         }).detach();
     }
@@ -245,7 +246,7 @@ impl Workspace {
         st.update(cx, |s, cx| s.set_cursor_position(gpui_component::input::Position { line: line as u32, character: 0 }, window, cx));
         let at = st.read(cx).row_bounds(line).map(|b| gpui_kit::point(b.origin.x + gpui_kit::px(48.), b.origin.y + b.size.height)).unwrap_or_else(|| gpui_kit::point(gpui_kit::px(320.), gpui_kit::px(240.)));
         self.gx.pop = Some(ChangePop { path, idx: i, at });
-        cx.notify();
+        self.redraw(CENTER.and(STATUS).and(OVER), cx);
     }
 
     // ------------------------------------------------------------------------------------------------- blame
@@ -253,7 +254,7 @@ impl Workspace {
     pub fn gx_toggle_blame(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.project().and_then(|p| p.active.clone()).filter(|p| self.editors.docs.contains_key(p)) else { self.flash("Open a file to annotate it", cx); return };
         if !self.gx.blame_on.remove(&path) { self.gx.blame_on.insert(path.clone()); self.gx_blame_fetch(&path, cx); } else { self.gx.commit = None; }
-        cx.notify();
+        self.redraw(CENTER.and(STATUS).and(OVER), cx);
     }
     fn gx_blame_fetch(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(d) = self.gx.docs.get_mut(path) else { return };
@@ -269,22 +270,22 @@ impl Workspace {
                 d.blame_busy = false;
                 match r { Ok(b) => { d.blame = Some(Rc::new(b)); d.blame_gen = g; } Err(e) => { w.gx.blame_on.remove(&p); w.flash(&e, cx); } }
                 if w.gx.docs.get(&p).is_some_and(|d| d.ver != g) && w.gx.blame_on.contains(&p) { w.gx_blame_fetch(&p, cx); }
-                cx.notify();
+                w.redraw(CENTER.and(STATUS).and(OVER), cx);
             });
         }).detach();
     }
     /// Show the commit of a line (blame's tap).
     pub fn gx_show_commit(&mut self, path: &str, line: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(c) = self.gx.docs.get(path).and_then(|d| d.blame.as_ref()).and_then(|b| b.of_line(line)).cloned() else { return };
-        if c.uncommitted() { self.gx.commit = Some(CommitPop { path: path.to_string(), sha: c.sha, at, info: Some(Err("Not committed yet: these lines changed since the last commit.".into())) }); cx.notify(); return }
+        if c.uncommitted() { self.gx.commit = Some(CommitPop { path: path.to_string(), sha: c.sha, at, info: Some(Err("Not committed yet: these lines changed since the last commit.".into())) }); self.redraw(CENTER.and(STATUS).and(OVER), cx); return }
         self.gx.commit = Some(CommitPop { path: path.to_string(), sha: c.sha.clone(), at, info: None });
         let (p, sha) = (path.to_string(), c.sha);
         cx.spawn(async move |w, cx| {
             let s2 = sha.clone();
             let r = cx.background_executor().spawn(async move { gitlines::commit(&p, &s2) }).await;
-            let _ = w.update(cx, |w, cx| { if let Some(c) = w.gx.commit.as_mut().filter(|c| c.sha == sha) { c.info = Some(r); } cx.notify(); });
+            let _ = w.update(cx, |w, cx| { if let Some(c) = w.gx.commit.as_mut().filter(|c| c.sha == sha) { c.info = Some(r); } w.redraw(CENTER.and(STATUS).and(OVER), cx); });
         }).detach();
-        cx.notify();
+        self.redraw(CENTER.and(STATUS).and(OVER), cx);
     }
     /// The status bar's blame of the current line (Annotate on): a tap shows its commit.
     pub fn gx_status_chip(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -313,10 +314,10 @@ impl Workspace {
                 let first = r.as_ref().ok().and_then(|l| l.first().map(|e| e.id()));
                 if let Some(h) = w.gx.history.as_mut().filter(|h| h.path == path) { h.list = Some(r); }
                 if let Some(id) = first { w.gx_history_pick(&id, cx); }
-                cx.notify();
+                w.redraw(CENTER.and(STATUS).and(OVER), cx);
             });
         }).detach();
-        cx.notify();
+        self.redraw(CENTER.and(STATUS).and(OVER), cx);
     }
     pub fn gx_history_pick(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(h) = self.gx.history.as_mut() else { return };
@@ -331,12 +332,12 @@ impl Workspace {
                 let patch = r.as_ref().ok().map(|old| gitlines::unified(&name, old, &cur, 3));
                 let Some(h) = w.gx.history.as_mut().filter(|h| h.path == path && h.sel.as_deref() == Some(id.as_str())) else { return };
                 h.empty_diff = patch.as_ref().is_some_and(|p| p.is_empty());
-                h.diff = patch.filter(|p| !p.is_empty()).map(|p| { let files = gpui_component::diff::DiffFile::parse(&p).unwrap_or_default(); cx.new(|cx| gpui_component::diff::DiffState::new(files, cx)) });
+                h.diff = patch.filter(|p| !p.is_empty()).map(|p| { let files = gpui_component::diff::DiffFile::parse(&p).unwrap_or_default(); { let d = cx.new(|cx| gpui_component::diff::DiffState::new(files, cx)); cx.observe(&d, |w, _, cx| w.redraw(CENTER, cx)).detach(); d } });
                 h.text = Some(r);
-                cx.notify();
+                w.redraw(CENTER.and(STATUS).and(OVER), cx);
             });
         }).detach();
-        cx.notify();
+        self.redraw(CENTER.and(STATUS).and(OVER), cx);
     }
     /// Put the chosen version in the editor (an edit: ⌘Z takes it back; the text before is kept as a version first).
     pub fn gx_history_revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -388,7 +389,7 @@ impl Workspace {
                     Some(InputHit { area: InputHitArea::Gutter { column: Some(GutterColumn::Decorations), .. }, row: Some(r), .. }) => Some(r),
                     _ => None,
                 });
-                if let Some(i) = row.and_then(|r| hunk_at(&h1, r)) { w.gx.pop = Some(ChangePop { path: p1.clone(), idx: i, at: gpui_kit::point(e.position.x + gpui_kit::px(10.), e.position.y + gpui_kit::px(8.)) }); w.gx.commit = None; cx.stop_propagation(); cx.notify(); }
+                if let Some(i) = row.and_then(|r| hunk_at(&h1, r)) { w.gx.pop = Some(ChangePop { path: p1.clone(), idx: i, at: gpui_kit::point(e.position.x + gpui_kit::px(10.), e.position.y + gpui_kit::px(8.)) }); w.gx.commit = None; cx.stop_propagation(); w.redraw(CENTER.and(STATUS).and(OVER), cx); }
             }));
         // Annotate: who and when, line by line, left of the editor
         if let Some(b) = blame.clone() {
@@ -456,7 +457,7 @@ impl Workspace {
         let (p1, p2, i) = (pop.path.clone(), pop.path.clone(), pop.idx);
         let more = old.as_ref().map(|o| o.len().saturating_sub(14)).unwrap_or(0);
         let card = div().id("gx-pop").relative().child(probe("gx-pop")).occlude().w(px(520.)).max_w(px(640.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().p(px(10.)).flex().flex_col().gap(px(8.))
-            .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.gx.pop = None; cx.notify(); }))
+            .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.gx.pop = None; w.redraw(CENTER.and(STATUS).and(OVER), cx); }))
             .child(div().flex().items_center().gap(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx)
                 .child(div().w(px(4.)).h(px(14.)).rounded(px(2.)).bg(bar_color(t, h.kind))).child(title).child(div().flex_1())
                 .child(div().text_size(px(12.)).font_weight(FontWeight::NORMAL).text_color(t.fa).child(format!("{} of {n}", i + 1))))
@@ -469,7 +470,7 @@ impl Workspace {
                 .child(div().flex_1())
                 .child(ghost(t).id("gx-prev").child("↑").on_click(cx.listener(|w, _, window, cx| w.gx_next_change(false, window, cx))))
                 .child(ghost(t).id("gx-next").child("↓").on_click(cx.listener(|w, _, window, cx| w.gx_next_change(true, window, cx))))
-                .child(ghost(t).id("gx-close").child("✕").on_click(cx.listener(|w, _, _, cx| { w.gx.pop = None; cx.notify(); }))));
+                .child(ghost(t).id("gx-close").child("✕").on_click(cx.listener(|w, _, _, cx| { w.gx.pop = None; w.redraw(CENTER.and(STATUS).and(OVER), cx); }))));
         gpui_kit::deferred(gpui_kit::anchored().position(pop.at).child(card)).with_priority(2).into_any_element()
     }
 
@@ -491,12 +492,12 @@ impl Workspace {
                         .when(more > 0, |d| d.child(div().text_color(t.fa).child(format!("and {more} more files")))))
                     .child(div().flex().gap(px(8.))
                         .child(ghost(t).id("gx-copyhash").relative().child(probe("gx-copyhash")).child("Copy hash").on_click(cx.listener(move |w, _, _, cx| { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(sha.clone())); w.flash("Commit hash copied", cx); })))
-                        .child(ghost(t).id("gx-commit-close").child("Close").on_click(cx.listener(|w, _, _, cx| { w.gx.commit = None; cx.notify(); }))))
+                        .child(ghost(t).id("gx-commit-close").child("Close").on_click(cx.listener(|w, _, _, cx| { w.gx.commit = None; w.redraw(CENTER.and(STATUS).and(OVER), cx); }))))
                     .into_any_element()
             }
         };
         let card = div().id("gx-commit").relative().child(probe("gx-commit")).occlude().w(px(460.)).max_w(gpui_kit::relative(0.94)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().p(px(12.)).text_size(px(13.))
-            .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.gx.commit = None; cx.notify(); }))
+            .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.gx.commit = None; w.redraw(CENTER.and(STATUS).and(OVER), cx); }))
             .child(body);
         gpui_kit::deferred(gpui_kit::anchored().position(c.at).child(card)).with_priority(2).into_any_element()
     }
@@ -531,7 +532,7 @@ impl Workspace {
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.tx).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("Local History: {name}")))
                     .child(div().text_size(px(12.)).text_color(t.fa).child("older version on the left, the editor's text on the right")))
                 .child(primary(t).id("lh-revert").relative().child(probe("lh-revert")).when(!can, |d| d.opacity(0.5)).child("Revert to this version").on_click(cx.listener(move |w, _, window, cx| { if can { w.gx_history_revert(window, cx); } })))
-                .child(ghost(t).id("lh-close").relative().child(probe("lh-close")).child("Close").on_click(cx.listener(|w, _, _, cx| { w.gx.history = None; cx.notify(); }))))
+                .child(ghost(t).id("lh-close").relative().child(probe("lh-close")).child("Close").on_click(cx.listener(|w, _, _, cx| { w.gx.history = None; w.redraw(CENTER.and(STATUS).and(OVER), cx); }))))
             .child(div().flex_1().min_h_0().flex()
                 .child(div().w(px(250.)).flex_none().border_r_1().border_color(t.bd).flex().flex_col().min_h_0().child(list))
                 .child(right))

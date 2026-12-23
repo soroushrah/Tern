@@ -1,7 +1,7 @@
 //! One chat item drawn like today's chat (chat.tsx + ClaudePanel renderMsg + the chat CSS): your message bubble, Claude's
 //! reply (Markdown), thinking, tool cards (with sub-agents and nested calls), permission / question / plan cards, the
 //! turn footer, notices, errors and checkpoints.
-use crate::core::claude::{AgentStatus, AskState, Msg, PermState, PlanState, Question, Tool, ToolState};
+use crate::core::claude::{AgentStatus, AskState, Msg, Msgs, PermState, PlanState, Question, Tool, ToolState};
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
@@ -250,7 +250,7 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
             let ws3 = c.ws.clone();
             // a tap (it came up where it went down: the pane said so just before this) marks this message; seen on the
             // way up, before the message's text takes it for selecting
-            let tap = move |_: &gpui_kit::MouseUpEvent, _: &mut Window, cx: &mut App| { let _ = ws3.update(cx, |w, cx| { if let Some(u) = w.ui(&sid3) { if u.press.take().is_some() && u.tapped != Some(idx) { u.tapped = Some(idx); u.ui_ver += 1; cx.notify(); } } }); };
+            let tap = move |_: &gpui_kit::MouseUpEvent, _: &mut Window, cx: &mut App| { let _ = ws3.update(cx, |w, cx| { if let Some(u) = w.ui(&sid3) { if u.press.take().is_some() && u.tapped != Some(idx) { u.tapped = Some(idx); u.ui_ver += 1; w.redraw(w.chat_parts(), cx); } } }); };
             let small = |id: &str, label: &'static str| div().id(eid(&c.sid, idx, id)).relative().when(acts, |d| d.child(probe(format!("ua-{id}-{idx}")))).px(px(6.)).py(px(1.)).rounded(px(6.)).bg(t.bg).border_1().border_color(t.bd).text_color(t.mu).text_size(px(12.)).child(label);
             // its buttons under the bubble, never on its text: in the flow for the last message and the one tapped,
             // below it on hover for the others (as Claude's own apps do)
@@ -457,7 +457,7 @@ pub fn tool_card(t: &Theme, m: &Tool, c: &RowCtx, key: &str, cx: &mut App) -> Op
     Some(el.into_any_element())
 }
 /// The last `n` tool calls of an agent (name, what, still running), oldest first.
-pub fn agent_steps(kids: &[Msg], n: usize) -> Vec<(String, String, bool)> {
+pub fn agent_steps(kids: &Msgs, n: usize) -> Vec<(String, String, bool)> {
     let mut v: Vec<(String, String, bool)> = kids.iter().rev().filter_map(|k| if let Msg::Tool(x) = k { Some((x.name.clone(), x.summary.clone(), x.state == ToolState::Run)) } else { None }).take(n).collect();
     v.reverse(); v
 }
@@ -469,7 +469,7 @@ pub fn changed_lines(old: &str, new: &str) -> (usize, usize) {
     let suf = o[pre..].iter().rev().zip(n[pre..].iter().rev()).take_while(|(a, b)| a == b).count();
     (n.len() - pre - suf, o.len() - pre - suf)
 }
-fn count_tools(kids: &[Msg]) -> usize { kids.iter().filter(|k| matches!(k, Msg::Tool(_))).count() }
+fn count_tools(kids: &Msgs) -> usize { kids.iter().filter(|k| matches!(k, Msg::Tool(_))).count() }
 /// A finished tool's result in short: a few lines (and how many more), or a count; and whether it failed.
 pub fn result_preview(m: &Tool) -> Option<(Vec<String>, usize, bool)> {
     const SKIP: [&str; 5] = ["TodoWrite", "AskUserQuestion", "ExitPlanMode", "EnterPlanMode", "Skill"];
@@ -507,9 +507,15 @@ fn mini_diff(t: &Theme, del: &str, add: &str, big: bool) -> AnyElement {
         .children(add.lines().take(if big { 200 } else { 1 }).map(|l| line(l, t.add_bg, "+")))
         .into_any_element()
 }
+/// The time since `t0`, as it runs: "3.4s", then "12s", "1m 4s"; the view it is in is drawn again when it changes.
+fn running_time(t0: u64) -> String {
+    let ms = crate::core::claude::now_ms().saturating_sub(t0);
+    crate::ui::kit::clock(t0, if ms < 10_000 { 100 } else { 1000 });
+    match ms { 0..10_000 => format!("{}.{}s", ms / 1000, ms % 1000 / 100), 10_000..60_000 => format!("{}s", ms / 1000), _ => format!("{}m {}s", ms / 60_000, ms % 60_000 / 1000) }
+}
 /// Seconds since a tool started, ticking.
 pub fn elapsed(t: &Theme, t0: Option<u64>) -> AnyElement {
-    match t0 { Some(t0) => div().flex_none().text_size(px(12.)).text_color(t.clay).child(fmt_ms(crate::core::claude::now_ms().saturating_sub(t0))).into_any_element(), None => div().into_any_element() }
+    match t0 { Some(t0) => div().flex_none().text_size(px(12.)).text_color(t.clay).child(running_time(t0)).into_any_element(), None => div().into_any_element() }
 }
 
 /// The questions as plain text, to paste elsewhere (another AI, a message): each question with its numbered options.
@@ -650,7 +656,7 @@ mod preview_tests {
     use super::*;
     use crate::core::claude::{Diff, Tool, ToolState};
     fn tool(name: &str, state: ToolState, result: Option<&str>, diff: Option<(&str, &str)>) -> Tool {
-        Tool { raw: None, id: "t".into(), name: name.into(), summary: String::new(), input: None, diff: diff.map(|(d, a)| Diff { del: d.into(), add: a.into() }), state, result: result.map(String::from), t0: None, ms: None, open: false, agent: None, kids: vec![] }
+        Tool { raw: None, id: "t".into(), name: name.into(), summary: String::new(), input: None, diff: diff.map(|(d, a)| Diff { del: d.into(), add: a.into() }), state, result: result.map(String::from), t0: None, ms: None, open: false, agent: None, kids: Default::default() }
     }
     #[test]
     fn a_finished_tool_shows_its_result_in_short() {

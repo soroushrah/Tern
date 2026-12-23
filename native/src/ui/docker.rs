@@ -2,6 +2,7 @@
 //! containers grouped by compose project; on the right the place's overview (containers, images, volumes, networks) or a
 //! container's details and actions (Logs and Shell open terminals, Run command…, Restart, Stop / Start, Remove, Ask
 //! Claude), with its overview, recent logs and inspect. A place is read every few seconds while it is shown.
+#[allow(unused_imports)] use crate::ui::parts::{OVER, VIEW};
 use crate::core::docker::{Container, DockerOp, DockerServer, Snapshot};
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
@@ -100,14 +101,14 @@ impl Workspace {
             ["test"] => { if let Some(d) = self.docker.dlg.as_mut() { d.testing = false; d.test = Some(r.and_then(|v| serde_json::from_value::<Snapshot>(v).map_err(|e| e.to_string())).map(|s| format!("Docker {} · {} containers", s.version, s.containers.len()))); } }
             _ => {}
         }
-        cx.notify();
+        self.redraw(VIEW, cx);
     }
     fn dk_action(&mut self, place: &str, action: &str, target: &str, cx: &mut Context<Self>) {
         let what = match action { "start" => "Started", "stop" => "Stopped", "restart" => "Restarted", "rm" => "Removed", "rmi" => "Image removed", "volume_rm" => "Volume removed", x => x };
         self.docker.busy.insert(target.to_string(), action.to_string());
         if action == "rm" && self.docker.sel.as_deref() == Some(target) { self.docker.sel = None; }
         self.dk_req(format!("act\u{1}{place}\u{1}{target}\u{1}{what}"), place, DockerOp::Action { action: action.into(), target: target.into() });
-        cx.notify();
+        self.redraw(VIEW, cx);
     }
     /// A terminal running docker for that place: here (this Mac), on the other Mac, or here talking to a server over SSH.
     fn dk_terminal(&mut self, place: &str, title: &str, args: &str, cx: &mut Context<Self>) {
@@ -149,7 +150,7 @@ impl Workspace {
                 .when(self.docker.loading.contains(&key) && snap.is_none(), |d| d.child(spin(12., t.mu)))
                 // (Docker's own contexts are changed with `docker context`, not here)
                 .when(key != "here" && !key.starts_with("m:") && !key.starts_with("ctx:"), |d| d.child(div().id(SharedString::from(format!("dkp-edit-{pi}"))).relative().child(probe(format!("dkp-edit-{pi}"))).flex_none().cursor_pointer().px(px(4.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("⋯").on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.dk_open_dialog(Some(k2.clone()), window, cx); }))))
-                .on_click(cx.listener(move |w, _, _, cx| { w.docker.place = Some(k1.clone()); w.docker.sel = None; w.dk_refresh(true); cx.notify(); })));
+                .on_click(cx.listener(move |w, _, _, cx| { w.docker.place = Some(k1.clone()); w.docker.sel = None; w.dk_refresh(true); w.redraw(VIEW, cx); })));
             if !on { continue }
             match snap {
                 Some(Err(_)) => {} // (0.10.0) "not reached" under its name; why and what to do: once, in the view beside it
@@ -164,7 +165,7 @@ impl Workspace {
                         if !proj.is_empty() { let g2 = gkey.clone(); let up = cs.iter().filter(|c| c.state == "running").count();
                             list = list.child(row(format!("dkg-{gi}")).pl(px(22.)).child(icon(if closed { "chev" } else { "chevd" }, 11., t.fa)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.mu).font_weight(FontWeight::SEMIBOLD).text_size(px(12.)).child(proj.clone()))
                                 .child(div().flex_none().text_size(px(11.)).text_color(t.fa).child(format!("{up}/{}", cs.len())))
-                                .on_click(cx.listener(move |w, _, _, cx| { if !w.docker.collapsed.remove(&g2) { w.docker.collapsed.insert(g2.clone()); } cx.notify(); }))); }
+                                .on_click(cx.listener(move |w, _, _, cx| { if !w.docker.collapsed.remove(&g2) { w.docker.collapsed.insert(g2.clone()); } w.redraw(VIEW, cx); }))); }
                         if closed { continue }
                         for c in cs { let sel = self.docker.sel.as_deref() == Some(c.name.as_str()); let n = c.name.clone();
                             list = list.child(row(format!("dkc-{}", c.name)).pl(px(if proj.is_empty() { 26. } else { 38. })).when(sel, |d| d.bg(t.hover))
@@ -172,7 +173,7 @@ impl Workspace {
                                 .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(if c.service.is_empty() { c.name.clone() } else { c.service.clone() }))
                                 .when(!c.cpu.is_empty() && c.state == "running", |d| d.child(div().flex_none().text_size(px(11.)).text_color(t.fa).child(c.cpu.clone())))
                                 .when(self.docker.busy.contains_key(&c.name), |d| d.child(spin(11., t.mu)))
-                                .on_click(cx.listener(move |w, _, _, cx| { w.docker.sel = Some(n.clone()); w.docker.detail = "overview"; w.dk_refresh(true); cx.notify(); }))); }
+                                .on_click(cx.listener(move |w, _, _, cx| { w.docker.sel = Some(n.clone()); w.docker.detail = "overview"; w.dk_refresh(true); w.redraw(VIEW, cx); }))); }
                     }
                 }
                 None => {}
@@ -180,10 +181,10 @@ impl Workspace {
         }
         let allow = self.dk_allow_now();
         let seg3 = |id: &'static str, cur: u8, v: u8, l: &str| div().id(SharedString::from(format!("{id}-{v}"))).relative().child(probe(format!("{id}-{v}"))).cursor_pointer().h(px(22.)).px(px(8.)).flex().items_center().rounded(px(6.)).text_size(px(11.5)).when(cur == v, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(cur != v, |d| d.text_color(t.mu)).child(l.to_string())
-            .on_click(cx.listener(move |w, _, _, cx| { let mut a = w.dk_allow_now(); a.change = v; w.dk_allow(a); cx.notify(); }));
+            .on_click(cx.listener(move |w, _, _, cx| { let mut a = w.dk_allow_now(); a.change = v; w.dk_allow(a); w.redraw(VIEW, cx); }));
         div().w(px(self.saved.layout.db)).flex_none().min_h_0().flex().flex_col().rounded(px(14.)).bg(t.island).border_1().border_color(t.bd).overflow_hidden()
             .child(div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(12.)).border_b_1().border_color(t.bd).child(icon("box", 15., t.blue)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::SEMIBOLD).child("Docker"))
-                .child(div().id("dk-refresh").relative().child(probe("dk-refresh")).flex_none().cursor_pointer().size(px(26.)).flex().items_center().justify_center().rounded(px(7.)).hover(|s| s.bg(t.hover)).child(icon("reload", 13., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.dk_refresh(true); cx.notify(); })))
+                .child(div().id("dk-refresh").relative().child(probe("dk-refresh")).flex_none().cursor_pointer().size(px(26.)).flex().items_center().justify_center().rounded(px(7.)).hover(|s| s.bg(t.hover)).child(icon("reload", 13., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.dk_refresh(true); w.redraw(VIEW, cx); })))
                 .child(div().id("dk-add").relative().child(probe("dk-add")).flex_none().cursor_pointer().h(px(26.)).px(px(9.)).flex().items_center().gap(px(4.)).rounded(px(7.)).bg(t.chip).text_size(px(12.5)).hover(|s| s.bg(t.hover)).child(icon("plus", 12., t.mu)).child("Server")
                     .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Add a server whose Docker you reach over SSH").build(window, cx))
                     .on_click(cx.listener(|w, _, window, cx| w.dk_open_dialog(None, window, cx)))))
@@ -193,7 +194,7 @@ impl Workspace {
             .child(div().flex_none().border_t_1().border_color(t.bd).px(px(12.)).py(px(8.)).flex().flex_col().gap(px(6.)).text_size(px(12.))
                 .child(div().flex().items_center().gap(px(8.)).child(div().flex_1().min_w_0().text_color(t.fa).child("Claude may see containers and logs"))
                     .child(div().id("dk-read").relative().child(probe("dk-read")).cursor_pointer().w(px(30.)).h(px(18.)).rounded(px(9.)).bg(if allow.read { t.green } else { t.bd2 }).flex().items_center().px(px(2.)).when(allow.read, |d| d.justify_end()).child(div().size(px(14.)).rounded(px(7.)).bg(gpui_kit::white()))
-                        .on_click(cx.listener(|w, _, _, cx| { let mut a = w.dk_allow_now(); a.read = !a.read; w.dk_allow(a); cx.notify(); }))))
+                        .on_click(cx.listener(|w, _, _, cx| { let mut a = w.dk_allow_now(); a.read = !a.read; w.dk_allow(a); w.redraw(VIEW, cx); }))))
                 .child(div().flex().flex_wrap().items_center().gap(px(8.)).child(div().flex_1().min_w(px(120.)).text_color(t.fa).child("Claude may run commands, start, stop"))
                     .child(div().flex().flex_none().p(px(2.)).rounded(px(7.)).bg(t.island2).child(seg3("dk-change", allow.change, 0, "Off")).child(seg3("dk-change", allow.change, 1, "Ask")).child(seg3("dk-change", allow.change, 2, "Auto")))))
             .into_any_element()
@@ -229,7 +230,7 @@ impl Workspace {
                     .on_click(cx.listener(move |w, _, _, cx| { let _ = std::process::Command::new("/usr/bin/open").arg(&a2).spawn(); w.flash("Starting… then Try again", cx); }))); }
                 if let Some(c) = colima { let c2 = c.to_string(); acts = acts.child(primary(t).id("dk-start-colima").relative().child(probe("dk-start-colima")).child("Start Colima")
                     .on_click(cx.listener(move |w, _, _, cx| { let home = crate::backend::extras::home(); w.run_in_terminal_at("Start Colima", &format!("'{c2}' start"), &home, cx); w.show_term = true; cx.notify(); }))); }
-                acts = acts.child(ghost(t).id("dk-retry").relative().child(probe("dk-retry")).child("Try again").on_click(cx.listener(|w, _, _, cx| { w.dk_refresh(true); cx.notify(); })));
+                acts = acts.child(ghost(t).id("dk-retry").relative().child(probe("dk-retry")).child("Try again").on_click(cx.listener(|w, _, _, cx| { w.dk_refresh(true); w.redraw(VIEW, cx); })));
                 div().flex_1().flex().flex_col().items_center().justify_center().gap(px(12.)).p(px(24.)).text_color(t.mu).text_size(px(13.5))
                     .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child(if here { "Docker isn't running" } else { "Docker isn't reachable there" }))
                     .when(nothing, |d| d.child(div().text_color(t.fa).child("Install OrbStack, Colima or Docker Desktop")))
@@ -248,7 +249,7 @@ impl Workspace {
     fn dk_overview(&mut self, t: &Theme, place: &str, s: &Snapshot, cx: &mut Context<Self>) -> AnyElement {
         let view = if self.docker.view.is_empty() { "containers" } else { self.docker.view };
         let seg = |v: &'static str, l: String| { let on = view == v; div().id(SharedString::from(format!("dkv-{v}"))).relative().child(probe(format!("dkv-{v}"))).cursor_pointer().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(6.)).text_size(px(12.5)).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l)
-            .on_click(cx.listener(move |w, _, _, cx| { w.docker.view = v; cx.notify(); })) };
+            .on_click(cx.listener(move |w, _, _, cx| { w.docker.view = v; w.redraw(VIEW, cx); })) };
         let head = div().flex_none().flex().flex_wrap().items_center().gap(px(8.)).px(px(12.)).py(px(8.)).border_b_1().border_color(t.bd)
             .child(div().flex().p(px(2.)).rounded(px(8.)).bg(t.island2).child(seg("containers", format!("Containers {}", s.containers.len()))).child(seg("images", format!("Images {}", s.images.len()))).child(seg("volumes", format!("Volumes {}", s.volumes.len()))).child(seg("networks", format!("Networks {}", s.networks.len()))))
             .child(div().flex_1()).child(div().text_size(px(12.)).text_color(t.fa).child(format!("Docker {}", s.version)));
@@ -261,12 +262,12 @@ impl Workspace {
                 for (i, im) in s.images.iter().enumerate() { let (p, idn) = (place_s.clone(), im.id.clone()); let label = format!("{}:{}", im.repo, im.tag);
                     rows = rows.child(div().flex().items_center().gap(px(10.)).px(px(12.)).py(px(5.)).text_size(px(12.5)).border_b_1().border_color(t.bd).child(cell(im.repo.clone(), 260.).font_weight(FontWeight::MEDIUM)).child(cell(im.tag.clone(), 120.).font_family(MONO)).child(cell(im.size.clone(), 90.)).child(cell(im.created.clone(), 130.).text_color(t.mu)).child(cell(if im.used > 0 { format!("{} container{}", im.used, if im.used == 1 { "" } else { "s" }) } else { "—".into() }, 80.).text_color(t.mu))
                         .child(div().id(SharedString::from(format!("dk-rmi-{i}"))).relative().child(probe(format!("dk-rmi-{i}"))).cursor_pointer().px(px(8.)).h(px(22.)).flex().items_center().rounded(px(6.)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.red).bg(t.hover)).child("Remove")
-                            .on_click(cx.listener(move |w, _, _, cx| { w.docker.confirm = Some((format!("Remove image {label}?"), "Containers using it must be removed first. It can be pulled again later.".into(), p.clone(), "rmi".into(), idn.clone())); cx.notify(); })))); } }
+                            .on_click(cx.listener(move |w, _, _, cx| { w.docker.confirm = Some((format!("Remove image {label}?"), "Containers using it must be removed first. It can be pulled again later.".into(), p.clone(), "rmi".into(), idn.clone())); w.redraw(OVER, cx); })))); } }
             "volumes" => { rows = rows.child(hdr(&[("NAME", 360.), ("DRIVER", 120.)]));
                 for (i, v) in s.volumes.iter().enumerate() { let (p, n) = (place_s.clone(), v.name.clone());
                     rows = rows.child(div().flex().items_center().gap(px(10.)).px(px(12.)).py(px(5.)).text_size(px(12.5)).border_b_1().border_color(t.bd).child(cell(v.name.clone(), 360.).font_family(MONO)).child(cell(v.driver.clone(), 120.).text_color(t.mu))
                         .child(div().id(SharedString::from(format!("dk-rmv-{i}"))).relative().child(probe(format!("dk-rmv-{i}"))).cursor_pointer().px(px(8.)).h(px(22.)).flex().items_center().rounded(px(6.)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.red).bg(t.hover)).child("Remove")
-                            .on_click(cx.listener(move |w, _, _, cx| { w.docker.confirm = Some((format!("Remove volume {n}?"), "Its data is deleted for good.".into(), p.clone(), "volume_rm".into(), n.clone())); cx.notify(); })))); } }
+                            .on_click(cx.listener(move |w, _, _, cx| { w.docker.confirm = Some((format!("Remove volume {n}?"), "Its data is deleted for good.".into(), p.clone(), "volume_rm".into(), n.clone())); w.redraw(OVER, cx); })))); } }
             "networks" => { rows = rows.child(hdr(&[("NAME", 300.), ("DRIVER", 120.), ("ID", 140.)]));
                 for n in &s.networks { rows = rows.child(div().flex().gap(px(10.)).px(px(12.)).py(px(5.)).text_size(px(12.5)).border_b_1().border_color(t.bd).child(cell(n.name.clone(), 300.)).child(cell(n.driver.clone(), 120.).text_color(t.mu)).child(cell(n.id.clone(), 140.).font_family(MONO).text_color(t.fa))); } }
             _ => { rows = rows.child(hdr(&[("", 10.), ("NAME", 220.), ("IMAGE", 220.), ("STATUS", 150.), ("PORTS", 170.), ("CPU", 60.), ("MEMORY", 150.)]));
@@ -276,7 +277,7 @@ impl Workspace {
                         .child(cell(c.name.clone(), 220.).font_weight(FontWeight::MEDIUM)).child(cell(c.image.clone(), 220.).text_color(t.mu)).child(cell(c.status.clone(), 150.).text_color(t.mu))
                         .child(cell(c.ports.iter().map(|p| format!("{}→{}", p.host, p.container)).collect::<Vec<_>>().join(", "), 170.).font_family(MONO).text_size(px(11.5)))
                         .child(cell(c.cpu.clone(), 60.)).child(cell(c.mem.split(" / ").next().unwrap_or("").to_string(), 150.).text_color(t.mu))
-                        .on_click(cx.listener(move |w, _, _, cx| { w.docker.sel = Some(n.clone()); w.docker.detail = "overview"; cx.notify(); }))); } }
+                        .on_click(cx.listener(move |w, _, _, cx| { w.docker.sel = Some(n.clone()); w.docker.detail = "overview"; w.redraw(VIEW, cx); }))); } }
         }
         div().flex_1().min_h_0().flex().flex_col().child(head).child(div().id("dk-rows").flex_1().min_h_0().overflow_scroll().child(rows)).into_any_element()
     }
@@ -290,7 +291,7 @@ impl Workspace {
         let key = format!("{place}\u{1}{}", c.name);
         let detail = if self.docker.detail.is_empty() { "overview" } else { self.docker.detail };
         let head = div().flex_none().flex().items_center().gap(px(10.)).px(px(14.)).py(px(10.)).border_b_1().border_color(t.bd)
-            .child(div().id("dk-back").relative().child(probe("dk-back")).cursor_pointer().size(px(26.)).flex().items_center().justify_center().rounded(px(7.)).hover(|s| s.bg(t.hover)).child(icon("back", 14., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.docker.sel = None; cx.notify(); })))
+            .child(div().id("dk-back").relative().child(probe("dk-back")).cursor_pointer().size(px(26.)).flex().items_center().justify_center().rounded(px(7.)).hover(|s| s.bg(t.hover)).child(icon("back", 14., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.docker.sel = None; w.redraw(VIEW, cx); })))
             .child(div().size(px(10.)).flex_none().rounded(px(5.)).bg(state_color(t, &c.state)))
             .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(c.name.clone())).child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.)).text_color(t.mu).child(format!("{} · {}{}", c.image, c.status, if c.health.is_empty() { String::new() } else { format!(" · {}", c.health) }))))
             .when_some(busy, |d, a| d.child(div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.mu).child(spin(12., t.mu)).child(format!("{a}…"))));
@@ -299,10 +300,10 @@ impl Workspace {
         let actions = div().flex_none().flex().flex_wrap().items_center().gap(px(8.)).px(px(14.)).py(px(8.)).border_b_1().border_color(t.bd)
             .child(b("dk-logs", "Logs").child(icon("term", 11., t.mu)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Follow its logs in a terminal").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| { let a = format!("logs -f --tail 200 '{}'", n1.replace('\'', "")); w.dk_terminal(&p1, &format!("logs · {n1}"), &a, cx); })))
             .when(running, |d| d.child(b("dk-shell", "Shell").child(icon("term", 11., t.mu)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("A shell inside it, in a terminal").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| { let a = crate::core::docker::shell_args(&n2); w.dk_terminal(&p2, &format!("shell · {n2}"), &a, cx); })))
-                .child(b("dk-run", "Run command…").on_click(cx.listener(move |w, _, window, cx| { let inp = cx.new(|cx| InputState::new(window, cx).placeholder("A command to run inside, then Enter")); inp.update(cx, |s, cx| s.focus(window, cx)); w.docker.run = Some((n3.clone(), inp)); let _ = &p3; cx.notify(); }))))
+                .child(b("dk-run", "Run command…").on_click(cx.listener(move |w, _, window, cx| { let inp = cx.new(|cx| InputState::new(window, cx).placeholder("A command to run inside, then Enter")); inp.update(cx, |s, cx| s.focus(window, cx)); w.docker.run = Some((n3.clone(), inp)); let _ = &p3; w.redraw(VIEW, cx); }))))
             .child(b("dk-restart", "Restart").on_click(cx.listener(move |w, _, _, cx| w.dk_action(&p4, "restart", &n4, cx))))
             .child(if running { b("dk-stop", "Stop").on_click(cx.listener(move |w, _, _, cx| w.dk_action(&p5, "stop", &n5, cx))) } else { b("dk-start", "Start").on_click(cx.listener(move |w, _, _, cx| w.dk_action(&p5, "start", &n5, cx))) })
-            .child(b("dk-rm", "Remove").text_color(t.red).on_click(cx.listener(move |w, _, _, cx| { w.docker.confirm = Some((format!("Remove {n6}?"), "The container is stopped and deleted (its image and named volumes stay).".into(), p6.clone(), "rm".into(), n6.clone())); cx.notify(); })))
+            .child(b("dk-rm", "Remove").text_color(t.red).on_click(cx.listener(move |w, _, _, cx| { w.docker.confirm = Some((format!("Remove {n6}?"), "The container is stopped and deleted (its image and named volumes stay).".into(), p6.clone(), "rm".into(), n6.clone())); w.redraw(OVER, cx); })))
             .child(div().flex_1())
             .child(div().id("dk-ask").relative().child(probe("dk-ask")).flex_none().cursor_pointer().h(px(28.)).px(px(12.)).flex().items_center().gap(px(6.)).rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(icon("spark", 12., t.on_clay)).child("Ask Claude")
                 .on_click(cx.listener(move |w, _, window, cx| { let p = w.dk_place(); w.dk_ask_claude(&p, &c2, window, cx); })));
@@ -311,15 +312,15 @@ impl Workspace {
             div().flex_none().flex().items_center().gap(px(8.)).px(px(14.)).py(px(8.)).border_b_1().border_color(t.bd).bg(t.island2)
                 .child(div().text_size(px(12.5)).text_color(t.mu).child("Run in it:"))
                 .child(div().flex_1().on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| {
-                    if e.keystroke.key == "escape" { w.docker.run = None; cx.notify(); }
+                    if e.keystroke.key == "escape" { w.docker.run = None; w.redraw(VIEW, cx); }
                     if e.keystroke.key == "enter" { let cmd = w.docker.run.as_ref().map(|x| x.1.read(cx).value().to_string()).unwrap_or_default(); if cmd.trim().is_empty() { return }
                         let a = format!("exec -it '{}' sh -c '{}'", nr.replace('\'', ""), cmd.replace('\'', "'\\''")); w.docker.run = None; w.dk_terminal(&pr, &format!("{} · {}", nr, cmd.chars().take(24).collect::<String>()), &a, cx); }
                 })).child(Input::new(&inp).small()))
                 .child(div().text_size(px(11.5)).text_color(t.fa).child("opens in a terminal"))
                 // ✕ leaves it (Esc as well): by a tap too
-                .child(div().id("dk-run-no").relative().child(probe("dk-run-no")).cursor_pointer().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_color(t.mu).child("✕").on_click(cx.listener(|w, _, _, cx| { w.docker.run = None; cx.notify(); }))) });
+                .child(div().id("dk-run-no").relative().child(probe("dk-run-no")).cursor_pointer().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_color(t.mu).child("✕").on_click(cx.listener(|w, _, _, cx| { w.docker.run = None; w.redraw(VIEW, cx); }))) });
         let seg = |v: &'static str, l: &str| { let on = detail == v; div().id(SharedString::from(format!("dkd-{v}"))).relative().child(probe(format!("dkd-{v}"))).cursor_pointer().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(6.)).text_size(px(12.5)).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l.to_string())
-            .on_click(cx.listener(move |w, _, _, cx| { w.docker.detail = v; w.dk_refresh(true); if v == "inspect" { let (p, n) = (w.dk_place(), w.docker.sel.clone().unwrap_or_default()); w.dk_req(format!("inspect\u{1}{p}\u{1}{n}"), &p, DockerOp::Inspect { container: n.clone() }); } cx.notify(); })) };
+            .on_click(cx.listener(move |w, _, _, cx| { w.docker.detail = v; w.dk_refresh(true); if v == "inspect" { let (p, n) = (w.dk_place(), w.docker.sel.clone().unwrap_or_default()); w.dk_req(format!("inspect\u{1}{p}\u{1}{n}"), &p, DockerOp::Inspect { container: n.clone() }); } w.redraw(VIEW, cx); })) };
         let tabs = div().flex_none().flex().items_center().gap(px(8.)).px(px(14.)).py(px(6.)).border_b_1().border_color(t.bd).child(div().flex().p(px(2.)).rounded(px(8.)).bg(t.island2).child(seg("overview", "Overview")).child(seg("logs", "Logs")).child(seg("inspect", "Inspect")));
         // Copy the logs or the details (no drag-selecting needed: touch)
         let copy_text: Option<String> = match detail { "logs" => self.docker.logs.get(&key).and_then(|r| r.as_ref().ok()).cloned(), "inspect" => self.docker.inspect.get(&key).and_then(|r| r.as_ref().ok()).map(|v| serde_json::to_string_pretty(v).unwrap_or_default()), _ => None };
@@ -365,7 +366,7 @@ impl Workspace {
             .child(div().w(px(440.)).max_w(gpui_kit::relative(0.9)).p(px(18.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.red).shadow_lg().flex().flex_col().gap(px(10.))
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(title)).child(div().text_size(px(13.)).text_color(t.mu).child(body))
                 .child(div().flex().justify_end().gap(px(8.))
-                    .child(div().id("dkq-cancel").relative().child(probe("dkq-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.docker.confirm = None; cx.notify(); })))
+                    .child(div().id("dkq-cancel").relative().child(probe("dkq-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.docker.confirm = None; w.redraw(OVER, cx); })))
                     .child(div().id("dkq-yes").relative().child(probe("dkq-yes")).child(div().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).cursor_pointer().bg(t.red).text_color(gpui_kit::white()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Remove"))
                         .on_click(cx.listener(|w, _, _, cx| { if let Some((_, _, p, a, tg)) = w.docker.confirm.take() { w.dk_action(&p, &a, &tg, cx); } })))))
             .into_any_element()]
@@ -424,7 +425,7 @@ impl Workspace {
         if let Some(p) = &pw { let _ = crate::core::db::keychain::set(&format!("{}#ssh", s.id), p); }
         if let Some(d) = self.docker.dlg.as_mut() { d.testing = true; d.test = None; }
         std::thread::spawn(move || { let r = crate::core::docker::exec(Some(&s), DockerOp::Snapshot { stats: false }); crate::core::db::keychain::remove(&format!("{}#ssh", s.id)); crate::core::remote::emit_db("dk\u{1}test".into(), r); });
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     pub fn dk_dialog_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(d) = self.docker.dlg.as_ref() else { return div().into_any_element() };

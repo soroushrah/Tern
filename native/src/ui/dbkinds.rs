@@ -2,6 +2,7 @@
 //! editor for a document, a Redis value, a vector's metadata), adding and deleting records of databases without SQL,
 //! a vector database's similarity search (with scores), a time range (Last hour / 24 h / 7 days / custom) for a table
 //! with a time column, and the line chart of any result with a time column (Grafana, InfluxDB's Data Explorer).
+#[allow(unused_imports)] use crate::ui::parts::{OVER, VIEW};
 use crate::core::db::chart::{self, Range};
 use crate::core::db::config::{Engine, Group};
 use crate::core::db::driver::{Change, Rows, Search};
@@ -74,7 +75,7 @@ impl Workspace {
     pub fn db_set_range(&mut self, tab: &str, r: Range, cx: &mut Context<Self>) {
         let table = { let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == tab) else { return }; t.time.range = r; t.offset = 0; matches!(t.kind, TabKind::Table { .. }) };
         if table && self.db_time_col(tab).is_some() { self.db_reload_pub(tab, cx); }
-        cx.notify();
+        self.redraw(VIEW, cx);
     }
 
     /// The bar under a table's toolbar: the range, the JSON view, Add, and a vector database's similarity search.
@@ -111,7 +112,7 @@ impl Workspace {
                 let (a, b) = match w.db.tabs.iter().find(|x| x.id == tb).map(|x| x.time.range) { Some(Range::Between(a, b)) => (chart::iso(a), chart::iso(b)), _ => (chart::iso(now_ms() - 86_400_000), chart::iso(now_ms())) };
                 let f = cx.new(|cx| { let mut s = InputState::new(window, cx).placeholder("From, e.g. 2026-12-01 00:00"); s.set_value(a, window, cx); s });
                 let to = cx.new(|cx| { let mut s = InputState::new(window, cx).placeholder("To"); s.set_value(b, window, cx); s });
-                if let Some(x) = w.db.tabs.iter_mut().find(|x| x.id == tb) { x.time.custom = Some((f, to)); } cx.notify(); })));
+                if let Some(x) = w.db.tabs.iter_mut().find(|x| x.id == tb) { x.time.custom = Some((f, to)); } w.redraw(VIEW, cx); })));
             bar = bar.child(div().text_size(px(12.)).text_color(t.fa).child(if table { "Time" } else { "Chart" })).child(seg);
             if let Some((f, to)) = custom { let tb = tab.to_string();
                 bar = bar.child(div().w(px(160.)).child(Input::new(&f).small())).child(div().text_color(t.fa).child("–")).child(div().w(px(160.)).child(Input::new(&to).small()))
@@ -123,8 +124,8 @@ impl Workspace {
         if has_docs || records {
             bar = bar.child(div().flex_1());
             if has_docs { let tb = tab.to_string(); bar = bar.child(div().flex().flex_none().p(px(2.)).rounded(px(8.)).bg(t.island2)
-                .child(chip("db-view-table".into(), "Table".into(), !json).on_click({ let tb = tb.clone(); cx.listener(move |w, _, _, cx| { if let Some(x) = w.db.tabs.iter_mut().find(|x| x.id == tb) { x.json = false; } cx.notify(); }) }))
-                .child(chip("db-view-json".into(), "JSON".into(), json).on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.db.tabs.iter_mut().find(|x| x.id == tb) { x.json = true; } cx.notify(); })))); }
+                .child(chip("db-view-table".into(), "Table".into(), !json).on_click({ let tb = tb.clone(); cx.listener(move |w, _, _, cx| { if let Some(x) = w.db.tabs.iter_mut().find(|x| x.id == tb) { x.json = false; } w.redraw(VIEW, cx); }) }))
+                .child(chip("db-view-json".into(), "JSON".into(), json).on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.db.tabs.iter_mut().find(|x| x.id == tb) { x.json = true; } w.redraw(VIEW, cx); })))); }
             if records { let tb = tab.to_string(); bar = bar.child(btn("db-rec-add", if e == Engine::Influxdb { "+ Point" } else { "+ Add" }).on_click(cx.listener(move |w, _, window, cx| w.db_rec_open(&tb, None, window, cx)))); }
         }
         Some(bar.into_any_element())
@@ -149,7 +150,7 @@ impl Workspace {
         let tv = x.time.clone();
         let table = matches!(x.kind, TabKind::Table { .. });
         let hide = { let tb = tab.to_string(); div().id("db-chart-toggle").relative().child(probe("db-chart-toggle")).cursor_pointer().px(px(8.)).h(px(22.)).flex().items_center().rounded(px(6.)).text_size(px(12.)).text_color(t.mu).hover(|s| s.bg(t.hover)).child(if tv.chart_off { "Show chart" } else { "Hide chart" })
-            .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.db.tabs.iter_mut().find(|x| x.id == tb) { x.time.chart_off = !x.time.chart_off; } cx.notify(); })) };
+            .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.db.tabs.iter_mut().find(|x| x.id == tb) { x.time.chart_off = !x.time.chart_off; } w.redraw(VIEW, cx); })) };
         if tv.chart_off { return Some(div().flex_none().flex().justify_end().px(px(10.)).py(px(2.)).border_b_1().border_color(t.bd).child(hide).into_any_element()) }
         // a console's range picks among its own points (counted back from the newest); a table's was asked of the database
         let newest = c.points.last().map(|p| p.0).unwrap_or(0);
@@ -165,10 +166,10 @@ impl Workspace {
         // a few series: chips; more (a list that grows with the result): a dropdown (review 0.14.0)
         let mut pick = div().flex().flex_wrap().gap(px(4.)).min_w_0();
         if series_names.len() > 4 { let tb = tab.to_string();
-            pick = pick.child(div().max_w(px(220.)).child(self.dropdown(t, "db-series", &si.to_string(), series_names.iter().map(|(i, n)| crate::ui::dropdown::item(i.to_string(), n.clone())).collect(), "Series", cx, move |w, v, cx| { if let Some(x) = w.db.tabs.iter_mut().find(|x| x.id == tb) { x.time.series = v.parse().unwrap_or(0); } cx.notify(); })));
+            pick = pick.child(div().max_w(px(220.)).child(self.dropdown(t, "db-series", &si.to_string(), series_names.iter().map(|(i, n)| crate::ui::dropdown::item(i.to_string(), n.clone())).collect(), "Series", cx, move |w, v, cx| { if let Some(x) = w.db.tabs.iter_mut().find(|x| x.id == tb) { x.time.series = v.parse().unwrap_or(0); } w.redraw(VIEW, cx); })));
         } else if series_names.len() > 1 { for (i, n) in series_names { let tb = tab.to_string(); let on = i == si;
             pick = pick.child(div().id(SharedString::from(format!("db-series-{i}"))).relative().child(probe(format!("db-series-{i}"))).cursor_pointer().h(px(22.)).max_w(px(160.)).px(px(8.)).flex().items_center().rounded(px(6.)).text_size(px(12.)).when(on, |d| d.bg(t.blue.opacity(0.18)).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover))).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(n))
-                .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.db.tabs.iter_mut().find(|x| x.id == tb) { x.time.series = i; } cx.notify(); }))); } }
+                .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.db.tabs.iter_mut().find(|x| x.id == tb) { x.time.series = i; } w.redraw(VIEW, cx); }))); } }
         let n = data.len();
         let chart_el = gpui_component::chart::LineChart::new(data).id(SharedString::from(format!("db-chart-{tab}"))).x(move |p: &(i64, f64)| SharedString::from(label(p.0))).y(|p: &(i64, f64)| p.1).stroke(t.blue).linear().x_tick_count(6)
             .tooltip_title(|p: &(i64, f64)| SharedString::from(format!("{} UTC", chart::iso(p.0))));
@@ -217,14 +218,14 @@ impl Workspace {
         let ed = cx.new(|cx| EditorState::new(window, cx).language("json").default_value(text));
         ed.update(cx, |s, cx| s.focus(window, cx));
         self.db.rec = Some(RecEdit { tab: tab.into(), row, key, old, editor: ed, err: None });
-        cx.notify();
+        self.redraw(VIEW, cx);
     }
     /// Save the JSON editor's record (held for Commit when the connection is manual, as every change).
     pub fn db_rec_save(&mut self, cx: &mut Context<Self>) {
         let Some(r) = self.db.rec.as_ref() else { return };
         let (tab, key, old_doc) = (r.tab.clone(), r.key.clone(), r.old.clone());
         let text = r.editor.read(cx).value().to_string();
-        let v: Value = match serde_json::from_str(&text) { Ok(v) => v, Err(e) => { if let Some(r) = self.db.rec.as_mut() { r.err = Some(format!("Not JSON: {e}")); } cx.notify(); return } };
+        let v: Value = match serde_json::from_str(&text) { Ok(v) => v, Err(e) => { if let Some(r) = self.db.rec.as_mut() { r.err = Some(format!("Not JSON: {e}")); } self.redraw(VIEW, cx); return } };
         let Some(e) = self.db_tab_engine(&tab) else { return };
         let Some(x) = self.db.tabs.iter().find(|x| x.id == tab) else { return };
         let TabKind::Table { db, table } = &x.kind else { return };
@@ -246,14 +247,14 @@ impl Workspace {
         let (db, table, conn) = (db.clone(), table.clone(), x.conn.clone());
         self.db.rec = None;
         self.db_req_pub(format!("rec\u{1}{tab}"), &conn, DbOp::Change { db, table, change: ch });
-        cx.notify();
+        self.redraw(VIEW, cx);
     }
     /// Ask before deleting row `row`'s record: the question names its key, and the key (not the row) is what is deleted.
     pub fn db_ask_delete(&mut self, tab: &str, row: usize, cx: &mut Context<Self>) {
         self.db.menu = None;
         let Some(key) = self.db.tabs.iter().find(|x| x.id == tab).and_then(|x| x.rows.as_ref()).and_then(|r| r.as_ref().ok()).and_then(|r| r.key_col.and_then(|k| r.rows.get(row).and_then(|w| w.get(k).cloned().flatten()))) else { self.flash("This record has no key to delete it by", cx); return };
         self.db.confirm = Some(crate::ui::db::Confirm { title: "Delete this record?".into(), body: format!("{} is deleted from the database (on a manual-commit connection it waits for Commit).", key.chars().take(120).collect::<String>()), tab: tab.into(), sql: String::new(), danger: true, act: crate::ui::db::Act::DeleteRec(key) });
-        cx.notify();
+        self.redraw(VIEW, cx);
     }
     /// Delete a record by its key (after the question).
     pub fn db_rec_delete(&mut self, tab: &str, key: &str, cx: &mut Context<Self>) {
@@ -262,7 +263,7 @@ impl Workspace {
         let ch = Change { op: "delete".into(), key: Some(key.to_string()), values: Default::default() };
         let (db, table, conn) = (db.clone(), table.clone(), x.conn.clone());
         self.db_req_pub(format!("rec\u{1}{tab}"), &conn, DbOp::Change { db, table, change: ch });
-        cx.notify();
+        self.redraw(VIEW, cx);
     }
     /// The edited cells of a table of a database without SQL, as changes of their records.
     pub fn db_submit_records(&mut self, tab: &str, cx: &mut Context<Self>) {
@@ -305,7 +306,7 @@ impl Workspace {
         let (db, table, conn) = (db.clone(), table.clone(), x.conn.clone());
         if let Some(x) = self.db.tabs.iter_mut().find(|x| x.id == tab) { x.loading = true; x.searched = true; x.msg = None; }
         self.db_req_pub(format!("search\u{1}{tab}"), &conn, DbOp::Search { db, table, search: s });
-        cx.notify();
+        self.redraw(VIEW, cx);
     }
 
     /// The JSON editor's card.
@@ -314,13 +315,13 @@ impl Workspace {
         let title = if r.row.is_some() { "Edit the record" } else { "Add a record" };
         let ed = r.editor.clone(); let err = r.err.clone();
         Some(div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center()
-            .on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "escape" { w.db.rec = None; cx.notify(); } }))
+            .on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "escape" { w.db.rec = None; w.redraw(OVER, cx); } }))
             .child(div().w(fit_w(620.)).h(px(460.)).max_h(gpui_kit::relative(0.9)).p(px(16.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().flex().flex_col().gap(px(10.))
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(title))
                 .child(div().flex_1().min_h_0().rounded(px(8.)).border_1().border_color(t.bd).font_family(MONO).text_size(px(13.)).child(Editor::new(&ed).bordered(false).h_full()))
                 .when_some(err, |d, e| d.child(div().text_size(px(12.5)).text_color(t.red).child(e)))
                 .child(div().flex().justify_end().gap(px(8.))
-                    .child(div().id("dbrec-cancel").relative().child(probe("dbrec-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.db.rec = None; cx.notify(); })))
+                    .child(div().id("dbrec-cancel").relative().child(probe("dbrec-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.db.rec = None; w.redraw(OVER, cx); })))
                     .child(div().id("dbrec-save").relative().child(probe("dbrec-save")).child(primary(t).child("Save")).on_click(cx.listener(|w, _, _, cx| w.db_rec_save(cx))))))
             .into_any_element())
     }

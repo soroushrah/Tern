@@ -1,5 +1,6 @@
 //! Remote projects in the window: Connect to a Mac (ID, password, the other Mac's folders), the question a Mac
 //! asking to come in raises here, the Remote access settings, and what comes back from the other Mac.
+#[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER};
 use crate::core::fsx::Entry;
 use crate::core::remote::{self, client::LinkState, host::HostEv, RemoteUi};
 use crate::theme::{Theme, MONO};
@@ -186,8 +187,8 @@ impl Workspace {
             self.persist();
         }
         let Some(d) = self.remote.dlg.as_mut() else { return };
-        if id.is_empty() { d.err = Some("Paste its ID first".into()); cx.notify(); return }
-        if id == remote::my_id() { d.err = Some("That is this device's own ID. Paste the other one.".into()); cx.notify(); return }
+        if id.is_empty() { d.err = Some("Paste its ID first".into()); self.redraw(OVER, cx); return }
+        if id == remote::my_id() { d.err = Some("That is this device's own ID. Paste the other one.".into()); self.redraw(OVER, cx); return }
         d.err = None; d.target = Some(id.clone()); d.browse = None;
         let pw = Some(pw).filter(|p| !p.is_empty());
         if pw.is_none() { remote::reconnect(&id); }
@@ -196,7 +197,7 @@ impl Workspace {
             Ok(l) => { if fresh && !l.state().online() { l.retry(None); } let st = l.state(); self.remote.states.insert(id.clone(), st.clone()); if let LinkState::Online { home, .. } = st { self.remote_browse(&remote::join(&id, &home), cx); } }
             Err(e) => { if let Some(d) = self.remote.dlg.as_mut() { d.err = Some(e); d.target = None; } }
         }
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// Install on a server over SSH: Tern Server is installed (or updated) there with your own ssh, then Tern connects
     /// to it with the pairing string it shows, all by itself.
@@ -204,7 +205,7 @@ impl Workspace {
         let Some(d) = self.remote.dlg.as_mut() else { return };
         if d.ssh_busy { return }
         let target = d.ssh.read(cx).value().trim().to_string();
-        if let Err(e) = crate::core::serversetup::ssh_args(&target) { d.err = Some(e); cx.notify(); return }
+        if let Err(e) = crate::core::serversetup::ssh_args(&target) { d.err = Some(e); self.redraw(OVER, cx); return }
         let pw = d.ssh_pw.read(cx).value().to_string();
         let used_pw = !pw.is_empty();
         d.ssh_pw.update(cx, |s, cx| s.set_value("", window, cx));
@@ -223,15 +224,15 @@ impl Workspace {
                     Err(e) if e == "password" => { d.ssh_need_pw = true; d.err = Some(if used_pw { "Wrong password: type it again (or set up an SSH key: ssh-copy-id)".into() } else { "This server asks for a password: type it below and press Install and connect".into() }); }
                     Err(e) => { d.err = Some(e); }
                 }
-                cx.notify();
+                w.redraw(OVER, cx);
         }, cx);
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// Long work off the window's thread (an install, a codespace starting): each line it says shows in the dialog,
     /// then `done` gets its result.
     fn with_progress<T: Send + 'static>(&mut self, job: impl FnOnce(Box<dyn Fn(String) + Send + Sync>) -> T + Send + 'static, done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static, cx: &mut Context<Self>) {
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
-        cx.spawn(async move |w, cx| { use futures::StreamExt; while let Some(l) = rx.next().await { let _ = w.update(cx, |w, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_lines.push(l); let n = d.ssh_lines.len(); if n > 8 { d.ssh_lines.drain(..n - 8); } } cx.notify(); }); } }).detach();
+        cx.spawn(async move |w, cx| { use futures::StreamExt; while let Some(l) = rx.next().await { let _ = w.update(cx, |w, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_lines.push(l); let n = d.ssh_lines.len(); if n > 8 { d.ssh_lines.drain(..n - 8); } } w.redraw(OVER, cx); }); } }).detach();
         let task = cx.background_executor().spawn(async move { job(Box::new(move |l| { let _ = tx.unbounded_send(l); })) });
         cx.spawn(async move |w, cx| { let r = task.await; let _ = w.update(cx, |w, cx| done(w, r, cx)); }).detach();
     }
@@ -262,7 +263,7 @@ impl Workspace {
             let _ = w.update(cx, |w, cx| { if let Some(d) = w.remote.dlg.as_mut() { if let Some(c) = d.cs.as_mut() {
                 // the sign-in was refused (revoked on GitHub): forgotten, and the Sign in button shows again
                 if [r.0.as_ref().err(), r.1.as_ref().err()].iter().any(|e| e.is_some_and(|e| e == crate::core::github::SIGNED_OUT)) { c.signed_in = false; c.login = None; c.list = None; d.err = Some(crate::core::github::SIGNED_OUT.into()); }
-                else { c.login = r.0.ok(); c.list = Some(r.1); } } } cx.notify(); });
+                else { c.login = r.0.ok(); c.list = Some(r.1); } } } w.redraw(OVER, cx); });
         }).detach();
     }
     /// Sign in with GitHub (device flow, as GitHub's own CLI): the code copied, GitHub's page in the system browser
@@ -275,7 +276,7 @@ impl Workspace {
                 w.gh_signin = Some((dc.user_code.clone(), dc.verification_uri.clone()));
                 w.overlay = None; w.remote.dlg = None;
                 if !cfg!(test) { cx.open_url(&dc.verification_uri); }
-                cx.notify();
+                w.redraw(OVER, cx);
             });
             let mut every = dc.interval.max(5);
             let until = std::time::Instant::now() + std::time::Duration::from_secs(dc.expires_in);
@@ -311,7 +312,7 @@ impl Workspace {
                     .child(b("gh-copy", "Copy").on_click(cx.listener(move |w, _, _, cx| { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(c2.clone())); w.flash("Copied", cx); })))
                     .child(b("gh-page", "Open GitHub's page again").on_click(cx.listener(move |_, _, _, cx| { cx.open_url(&u2); })))
                     .child(div().flex_1())
-                    .child(b("gh-cancel", "Cancel").on_click(cx.listener(|w, _, _, cx| { w.gh_signin = None; cx.notify(); })))))
+                    .child(b("gh-cancel", "Cancel").on_click(cx.listener(|w, _, _, cx| { w.gh_signin = None; w.redraw(OVER, cx); })))))
             .into_any_element())
     }
     /// A GitHub error in the codespaces part: said in the dialog (or as a message when it is closed); a refused sign-in
@@ -322,7 +323,7 @@ impl Workspace {
             Some(d) => { if let Some(c) = d.cs.as_mut() { c.busy = None; if out { c.signed_in = false; c.login = None; c.list = None; } } d.err = Some(e); }
             None => self.flash(&e, cx),
         }
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// Connect to a codespace made from Tern's setup (any version of it): its identity and this device given to it,
     /// started if stopped, then connected by the ID Tern made for it. One tap.
@@ -375,7 +376,7 @@ impl Workspace {
                 Err(e) => w.cs_fail(e, cx),
             });
         }).detach();
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// A deleted codespace leaves the globe's menu (disconnected first).
     pub fn cs_forget_entry(&mut self, name: &str) {
@@ -388,7 +389,7 @@ impl Workspace {
     fn cs_devices(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn(async move { crate::core::github::devices() }).await;
-            let _ = w.update(cx, |w, cx| { if r.as_ref().err().is_some_and(|e| e == crate::core::github::SIGNED_OUT) { return w.cs_fail(r.err().unwrap_or_default(), cx) } if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.devices = Some(r); } cx.notify(); });
+            let _ = w.update(cx, |w, cx| { if r.as_ref().err().is_some_and(|e| e == crate::core::github::SIGNED_OUT) { return w.cs_fail(r.err().unwrap_or_default(), cx) } if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.devices = Some(r); } w.redraw(OVER, cx); });
         }).detach();
     }
     /// Forget a device (the person said yes): its secret goes; each codespace drops it at its next start.
@@ -422,9 +423,9 @@ impl Workspace {
                 Err(e) if e == crate::core::github::RESTART => { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.restart_ask = Some(ask.clone()); } }
                 Err(e) => w.cs_fail(e, cx),
             }
-            cx.notify();
+            w.redraw(OVER, cx);
         }, cx);
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// A codespace runs (Tern's setup in it): remembered under its server's ID, then connected with no pairing code
     /// (the codespace knows this device already; its Tern Server may take a minute to start: connecting retries).
@@ -495,7 +496,7 @@ impl Workspace {
     pub fn cs_stop_tick(&mut self, cx: &mut Context<Self>) {
         let now = crate::core::claude::now_ms();
         // a notice whose time has passed goes by itself
-        if self.cs_stop_note.as_ref().is_some_and(|n| now > n.2 + 60_000) { self.cs_stop_note = None; cx.notify(); }
+        if self.cs_stop_note.as_ref().is_some_and(|n| now > n.2 + 60_000) { self.cs_stop_note = None; self.redraw(OVER, cx); }
         // (0.11.0) how long each codespace has run, as seen here
         let mut up_changed = false;
         for m in self.saved.settings.remote_macs.iter_mut().filter(|m| !m.codespace.is_empty()) {
@@ -540,11 +541,11 @@ impl Workspace {
                     if at != m.stop_at_ms { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == m.id) { x.stop_at_ms = at; } w.persist(); }
                     let now = crate::core::claude::now_ms();
                     // said once per stop, within its last ten minutes
-                    if at == 0 || now + 10 * 60_000 < at || now > at + 60_000 || !w.remote.cs_warned.insert(format!("{}:{at}", m.codespace)) { cx.notify(); return }
+                    if at == 0 || now + 10 * 60_000 < at || now > at + 60_000 || !w.remote.cs_warned.insert(format!("{}:{at}", m.codespace)) { w.redraw(OVER, cx); return }
                     let clock = crate::core::codespaces::clock(at);
                     if !cfg!(test) { crate::core::files::notify(&format!("GitHub stops {} at {clock}", m.name), "Unless it sees use in its own editor. Its files are kept; Claude sessions and terminals there stop. Start it again from Tern's globe."); }
                     w.cs_stop_note = Some((m.codespace.clone(), m.name.clone(), at));
-                    cx.notify();
+                    w.redraw(OVER, cx);
                 });
             }).detach();
         }
@@ -561,7 +562,7 @@ impl Workspace {
                 .child(div().relative().child(probe("cs-stopask")).font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(format!("Stop {name}?")))
                 .child(div().text_size(px(13.)).text_color(t.mu).child("What runs there stops; its files are kept."))
                 .child(div().flex().justify_end().gap(px(8.)).pt(px(4.))
-                    .child(div().id("cs-stopask-cancel").relative().child(probe("cs-stopask-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.cs_stop_ask = None; cx.notify(); })))
+                    .child(div().id("cs-stopask-cancel").relative().child(probe("cs-stopask-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.cs_stop_ask = None; w.redraw(OVER, cx); })))
                     .child(div().id("cs-stopask-yes").relative().child(probe("cs-stopask-yes")).child(div().h(px(28.)).px(px(14.)).flex().items_center().rounded(px(8.)).cursor_pointer().bg(t.red).text_color(gpui_kit::white()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Stop"))
                         .on_click(cx.listener(move |w, _, _, cx| { w.cs_stop_ask = None; w.cs_stop_now(&cs, cx); })))))
             .into_any_element())
@@ -584,7 +585,7 @@ impl Workspace {
                 .child(div().text_size(px(13.)).text_color(t.mu).child("Unless it sees use in its own editor (VS Code, the codespace's page on GitHub): work through Tern is not counted. Its files are kept; Claude sessions and terminals running there stop. Starting it again now gives it a fresh idle time (what runs there stops now instead)."))
                 .child(div().flex().flex_wrap().justify_end().gap(px(8.))
                     .child(div().id("cs-stop-again").relative().child(probe("cs-stop-again")).child(ghost(t).child("Start it again now")).on_click(cx.listener(move |w, _, window, cx| { w.cs_stop_note = None; w.open_remote(window, cx); w.cs_open(window, cx); w.cs_connect_r(&cs, true, cx); })))
-                    .child(div().id("cs-stop-ok").relative().child(probe("cs-stop-ok")).child(primary(t).child("OK")).on_click(cx.listener(|w, _, _, cx| { w.cs_stop_note = None; cx.notify(); })))))
+                    .child(div().id("cs-stop-ok").relative().child(probe("cs-stop-ok")).child(primary(t).child("OK")).on_click(cx.listener(|w, _, _, cx| { w.cs_stop_note = None; w.redraw(OVER, cx); })))))
             .into_any_element())
     }
     /// New codespace: first the sizes GitHub offers (and the question), then create, set up and connect.
@@ -594,9 +595,9 @@ impl Workspace {
         c.machines = None; c.machine.clear();
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn(async move { crate::core::github::machines(&repo) }).await;
-            let _ = w.update(cx, |w, cx| { if let Err(e) = &r { if e == crate::core::github::SIGNED_OUT { return w.cs_fail(e.clone(), cx) } } if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { if let Ok(m) = &r { c.machine = m.first().map(|x| x.0.clone()).unwrap_or_default(); } c.machines = Some(r); } cx.notify(); });
+            let _ = w.update(cx, |w, cx| { if let Err(e) = &r { if e == crate::core::github::SIGNED_OUT { return w.cs_fail(e.clone(), cx) } } if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { if let Ok(m) = &r { c.machine = m.first().map(|x| x.0.clone()).unwrap_or_default(); } c.machines = Some(r); } w.redraw(OVER, cx); });
         }).detach();
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     fn cs_create(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) else { return };
@@ -608,11 +609,11 @@ impl Workspace {
             let up = cx.background_executor().spawn(async move { crate::core::github::is_set_up(&r2, &b2) }).await;
             let _ = w.update(cx, |w, cx| match up {
                 Ok(true) => { let m = w.remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).map(|c| c.machine.clone()).unwrap_or_default(); w.cs_go(repo.clone(), None, branch.clone(), m, false, cx) }
-                Ok(false) => { if let Some(x) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { x.setup_ask = Some((repo.clone(), branch.clone())); } cx.notify(); }
+                Ok(false) => { if let Some(x) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { x.setup_ask = Some((repo.clone(), branch.clone())); } w.redraw(OVER, cx); }
                 Err(e) => w.cs_fail(e, cx),
             });
         }).detach();
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     pub(crate) fn cs_stop(&mut self, name: &str, cx: &mut Context<Self>) {
         let n = name.to_string();
@@ -669,7 +670,7 @@ impl Workspace {
                         let line = format!("{name} restarts in {mins} minute{} for an update (it waits for running work)", if mins == 1 { "" } else { "s" });
                         if w.window_active { w.flash(&line, cx); } else { crate::core::files::notify(&name, &line); }
                     }
-                    w.remote.loads.insert(id, v); cx.notify(); }); }
+                    w.remote.loads.insert(id, v); w.redraw(OVER, cx); }); }
             }).detach();
         }
     }
@@ -772,7 +773,7 @@ impl Workspace {
                 let (id7, again) = (m.id.clone(), m.cs_again);
                 acts = acts.child(chip_btn(format!("rmac-csagain-{i}"), if again { "Start again: on" } else { "Start again: off" }).when(again, |d| d.bg(t.sel_soft))
                     .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id7) { x.cs_again = !again; } w.persist(); w.flash(if again { "Start again: off" } else { "Start again: on (when GitHub stops it and you still use it)" }, cx); cx.notify(); })));
-                if online { let (cs6, n6) = (m.codespace.clone(), m.name.clone()); acts = acts.child(chip_btn(format!("rmac-csstop-{i}"), "Stop").text_color(t.red).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.remote.menu = false; w.cs_stop_ask = Some((cs6.clone(), n6.clone())); cx.notify(); }))); }
+                if online { let (cs6, n6) = (m.codespace.clone(), m.name.clone()); acts = acts.child(chip_btn(format!("rmac-csstop-{i}"), "Stop").text_color(t.red).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.remote.menu = false; w.cs_stop_ask = Some((cs6.clone(), n6.clone())); w.redraw(OVER, cx); }))); }
             }
             if any { body = body.child(acts); }
             // its own recent projects (a tap opens; not connected: it connects first)
@@ -836,7 +837,7 @@ impl Workspace {
                 let jump = self.remote.goto.remove(&path);
                 if self.remote.opening.remove(&path) {
                     match text {
-                        Ok(t) => { remote::seen(&path, &t); self.editors.views.remove(&path); let carried = self.editors.carry.remove(&path); self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); });
+                        Ok(t) => { remote::seen(&path, &t); self.editors.views.remove(&path); let carried = self.editors.carry.remove(&path); self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); w.redraw(CENTER, cx); });
                             // a refused save of this file: the user's text comes back as unsaved edits, with the question
                             if let Some(mine) = self.remote.refused.remove(&path) { self.editors.set_unsaved(&path, mine, window, cx); self.editors.changed.insert(path.clone()); }
                             else if let Some(mine) = carried { self.editors.set_unsaved(&path, mine, window, cx); }
@@ -847,7 +848,7 @@ impl Workspace {
                         // editor, unsaved, with the question (Keep Mine puts the file back)
                         Err(e) if self.remote.refused.contains_key(&path) => {
                             let mine = self.remote.refused.remove(&path).unwrap_or_default();
-                            self.editors.open_text(&path, String::new(), window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } cx.notify(); });
+                            self.editors.open_text(&path, String::new(), window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.redraw(CENTER, cx); });
                             self.editors.set_unsaved(&path, mine, window, cx); self.editors.changed.insert(path.clone());
                             if let Some(p) = self.project_mut() { if !p.tabs.iter().any(|t| t.path == path) { p.tabs.push(crate::core::store::Tab { path: path.clone(), dirty: false }); } p.active = Some(path.clone()); }
                             self.center = crate::ui::shell::Center::Editor;
@@ -1010,7 +1011,7 @@ impl Workspace {
                             let _ = w.update(cx, |w, cx| match r { Ok(m) => w.flash(&m, cx), Err(e) => w.flash(&format!("Not copied: {e}"), cx) }); }).detach();
                     }))))
                     // Done: closes, the machine stays connected (no folder forced)
-                    .child(btn("rb-done", "").flex_none().child(ghost(t).child(if pick { "Cancel" } else { "Done" })).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; cx.notify(); })))
+                    .child(btn("rb-done", "").flex_none().child(ghost(t).child(if pick { "Cancel" } else { "Done" })).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; w.redraw(OVER, cx); })))
                     .child(btn("rb-open", "").flex_none().child(primary(t).child("Open This Folder")).on_click(cx.listener(move |w, _, _, cx| w.remote_open_folder_asking(&p2, cx)))))
                 .into_any_element();
         }
@@ -1030,7 +1031,7 @@ impl Workspace {
                 // (0.10.0) three ways in, picked first (a newcomer met the hardest one first and the easy one as a link at the bottom)
                 .child(div().flex().p(px(2.)).rounded(px(9.)).bg(t.island2).children([("rc-tab-mac", "Has Tern", tab == 0), ("rc-tab-ssh", "Install Tern on a server", tab == 1), ("rc-tab-cs", "GitHub codespace", tab == 2)].into_iter().enumerate().map(|(k, (id, label, on))|
                     div().id(id).relative().child(probe(id)).cursor_pointer().flex_1().h(px(28.)).flex().items_center().justify_center().rounded(px(7.)).text_size(px(13.)).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(label)
-                        .on_click(cx.listener(move |w, _, window, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_open = k == 1; if k != 2 { d.cs = None; } } if k == 2 { w.cs_open(window, cx); } cx.notify(); })))))
+                        .on_click(cx.listener(move |w, _, window, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_open = k == 1; if k != 2 { d.cs = None; } } if k == 2 { w.cs_open(window, cx); } w.redraw(OVER, cx); })))))
                 .when(tab == 0, |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child("Tern with a window: its ID from Settings → Sharing there. Tern Server: the pairing string from tern-server pair.")))
                 // Paste (⌘V as well): the ID or pairing string is what a tablet user pastes first
                 .when(tab == 0, |d| d.child(div().flex().gap(px(6.)).child(div().flex_1().min_w_0().child(Input::new(&idi))).child({ let i2 = idi.clone(); btn("rc-paste", "").flex_none().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).child("Paste")
@@ -1050,7 +1051,7 @@ impl Workspace {
                 // no Tern Server yet: install it from here with your own ssh (keys, ~/.ssh/config), then it connects
                 .when(tab == 1, |d| d.child(div().flex().flex_col().gap(px(8.))
                     .when(!ssh_open, |x| x.child(btn("rc-ssh", "").flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.blue).child("No Tern Server there yet? Install it over SSH…")
-                        .on_click(cx.listener(|w, _, window, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_open = true; let s = d.ssh.clone(); s.update(cx, |s, cx| s.focus(window, cx)); } cx.notify(); }))))
+                        .on_click(cx.listener(|w, _, window, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_open = true; let s = d.ssh.clone(); s.update(cx, |s, cx| s.focus(window, cx)); } w.redraw(OVER, cx); }))))
                     .when(ssh_open, |x| x
                         .child(div().text_size(px(12.5)).text_color(t.fa).child("Uses your SSH login once to install Tern. Then Tern connects on its own."))
                         .child(Input::new(&sshi))
@@ -1063,7 +1064,7 @@ impl Workspace {
             ))
             // Cancel and Connect stay at the bottom, outside what scrolls
             .child(div().flex_none().relative().child(probe("rc-foot")).flex().justify_end().gap(px(8.)).px(px(16.)).py(px(10.)).border_t_1().border_color(t.bd)
-                    .child(btn("rc-cancel", "").child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; cx.notify(); })))
+                    .child(btn("rc-cancel", "").child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; w.redraw(OVER, cx); })))
                     .when(tab == 0, |d| d.child(btn("rc-go", "").child(primary(t).child(if busy || waiting { "Connecting…" } else { "Connect" })).on_click(cx.listener(|w, _, _, cx| w.remote_connect(cx))))))
             .into_any_element()
     }
@@ -1082,7 +1083,7 @@ impl Workspace {
         let mut col = div().border_t_1().border_color(t.bd).pt(px(10.)).flex().flex_col().gap(px(6.))
             .child(div().flex().items_center().gap(px(8.)).child(div().flex_1().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("GitHub codespaces"))
                 .when_some(c.login.clone(), |r, l| r.child(div().text_size(px(12.)).text_color(t.fa).child(format!("as {l}")))
-                    .child(btn("rc-gh-out".into()).h(px(28.)).px(px(8.)).flex().items_center().text_size(px(12.5)).text_color(t.blue).child("Sign out").on_click(cx.listener(|w, _, _, cx| { crate::core::github::sign_out(); if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.login = None; c.list = None; c.signed_in = false; c.devices = None; } if let Some(d) = w.remote.dlg.as_mut() { d.note = Some("Signed out on this device. To end Tern's access to your GitHub account on every device, revoke Tern at github.com/settings/applications".into()); } cx.notify(); })))))
+                    .child(btn("rc-gh-out".into()).h(px(28.)).px(px(8.)).flex().items_center().text_size(px(12.5)).text_color(t.blue).child("Sign out").on_click(cx.listener(|w, _, _, cx| { crate::core::github::sign_out(); if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.login = None; c.list = None; c.signed_in = false; c.devices = None; } if let Some(d) = w.remote.dlg.as_mut() { d.note = Some("Signed out on this device. To end Tern's access to your GitHub account on every device, revoke Tern at github.com/settings/applications".into()); } w.redraw(OVER, cx); })))))
             .child(div().text_size(px(12.5)).text_color(t.mu).child("Claude, terminals and files run in the codespace. It stops 4 hours after it starts (files kept; Connect starts it again)."));
         if !c.signed_in {
             return col.child(div().text_size(px(13.)).child("Sign in with GitHub once. Nothing to install."))
@@ -1095,7 +1096,7 @@ impl Workspace {
                 .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(format!("Start {name} again for this device?")))
                 .child(div().text_size(px(12.5)).text_color(t.mu).child("To let this device in, it starts again: sessions and terminals there stop (files are kept)."))
                 .child(div().flex().justify_end().gap(px(8.))
-                    .child(small("rc-cs-restart-no".into(), "Not now", false).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.restart_ask = None; } cx.notify(); })))
+                    .child(small("rc-cs-restart-no".into(), "Not now", false).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.restart_ask = None; } w.redraw(OVER, cx); })))
                     .child(small("rc-cs-restart-yes".into(), "Start it again", true).on_click(cx.listener(|w, _, _, cx| w.cs_restart(cx)))))).into_any_element()
         }
         if let Some(name) = c.delete_ask.clone() {
@@ -1105,7 +1106,7 @@ impl Workspace {
                 .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(format!("Delete {what}?")))
                 .child(div().text_size(px(12.5)).text_color(t.amber).child(format!("{}Its files and anything not pushed to GitHub are gone for good, Claude's sessions there too. GitHub stops billing its storage.", if x.unpushed { "It has work that is not pushed to GitHub. " } else { "" })))
                 .child(div().flex().justify_end().gap(px(8.))
-                    .child(small("rc-cs-del-no".into(), "Cancel", false).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.delete_ask = None; } cx.notify(); })))
+                    .child(small("rc-cs-del-no".into(), "Cancel", false).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.delete_ask = None; } w.redraw(OVER, cx); })))
                     .child(btn("rc-cs-del-yes".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.red).text_color(gpui_kit::white()).text_size(px(12.5)).child("Delete").on_click(cx.listener(|w, _, _, cx| w.cs_delete(cx)))))).into_any_element()
         }
         if let Some((repo, branch)) = c.setup_ask.clone() {
@@ -1115,7 +1116,7 @@ impl Workspace {
                 .child(div().text_size(px(12.5)).text_color(t.mu).child(format!("Tern adds one file to the repository, {} (a commit on {on}). It keeps the repository's own dev container settings and adds Tern Server and Claude Code, which then start in every codespace made from it. Codespaces made before stay as they are.", crate::core::github::DEVCONTAINER)))
                 .child(div().text_size(px(12.5)).text_color(t.amber).child("GitHub bills each hour it runs, plus storage (free hours first)."))
                 .child(div().flex().justify_end().gap(px(8.))
-                    .child(btn("rc-cs-ask-no".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Cancel").on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.setup_ask = None; } cx.notify(); })))
+                    .child(btn("rc-cs-ask-no".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Cancel").on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.setup_ask = None; } w.redraw(OVER, cx); })))
                     .child(btn("rc-cs-ask-yes".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).child("Set up and make a codespace").on_click(cx.listener(|w, _, _, cx| w.cs_setup_then(cx)))))).into_any_element()
         }
         let mut col = col
@@ -1146,7 +1147,7 @@ impl Workspace {
                     .when(running, |r| r.child(btn(format!("rc-cs-stop-{i}")).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Stop")
                         .on_click(cx.listener(move |w, _, _, cx| w.cs_stop(&n2, cx)))))
                     .child(btn(format!("rc-cs-del-{i}")).h(px(28.)).px(px(8.)).flex().items_center().rounded(px(7.)).text_size(px(12.5)).text_color(t.red).child("Delete")
-                        .on_click(cx.listener(move |w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.delete_ask = Some(n3.clone()); } cx.notify(); })))
+                        .on_click(cx.listener(move |w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.delete_ask = Some(n3.clone()); } w.redraw(OVER, cx); })))
                     .when(x.config != crate::core::github::DEVCONTAINER, |r| r.child(div().text_size(px(11.5)).text_color(t.fa).child("made without Tern's setup")))
                     .when(x.config == crate::core::github::DEVCONTAINER, |r| r.child(btn(format!("rc-cs-go-{i}")).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5))
                         .child(if busy.as_deref() == Some(n1.as_str()) { "Starting…" } else { "Connect" })
@@ -1163,12 +1164,12 @@ impl Workspace {
                 for (i, (name, what)) in ms.iter().enumerate() {
                     let (n, sel) = (name.clone(), *name == c.machine);
                     row = row.child(btn(format!("rc-cs-m-{i}")).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).text_size(px(12.5)).bg(if sel { t.sel_soft } else { t.chip }).child(what.clone())
-                        .on_click(cx.listener(move |w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.machine = n.clone(); } cx.notify(); })));
+                        .on_click(cx.listener(move |w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.machine = n.clone(); } w.redraw(OVER, cx); })));
                 }
                 col = col.child(row)
                     .child(div().text_size(px(12.5)).text_color(t.amber).child("This creates a codespace on your GitHub account. GitHub bills it for every hour it runs, plus its storage (your plan's free hours count first). Stop it, or let it stop when idle, to stop the hours."))
                     .child(div().flex().justify_end().gap(px(8.))
-                        .child(btn("rc-cs-cancel".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Cancel").on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.machines = None; } cx.notify(); })))
+                        .child(btn("rc-cs-cancel".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Cancel").on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.machines = None; } w.redraw(OVER, cx); })))
                         .child(btn("rc-cs-create".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).child("Create and connect").on_click(cx.listener(|w, _, _, cx| w.cs_create(cx)))));
             }
         }
@@ -1191,9 +1192,9 @@ impl Workspace {
                     let what = match (this, named.is_empty()) { (true, _) => "This device".to_string(), (false, true) => format!("Another device · {code}"), (false, false) => format!("{named} · {code}") };
                     box_ = box_.child(div().flex().flex_wrap().items_center().gap(px(8.))
                         .child(div().flex_1().min_w(px(160.)).text_size(px(12.5)).child(format!("{what}{}", at.get(..10).map(|d| format!(" · added {d}")).unwrap_or_default())))
-                        .when(!asking, |r| r.child(small(format!("rc-cs-forget-{i}"), "Forget", false).on_click(cx.listener(move |w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.forget_ask = Some(s1.clone()); } cx.notify(); }))))
+                        .when(!asking, |r| r.child(small(format!("rc-cs-forget-{i}"), "Forget", false).on_click(cx.listener(move |w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.forget_ask = Some(s1.clone()); } w.redraw(OVER, cx); }))))
                         .when(asking, |r| r.child(div().text_size(px(12.)).text_color(t.amber).child(if this { "Forget this device?" } else { "Forget it?" }))
-                            .child(small("rc-cs-forget-no".into(), "Cancel", false).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.forget_ask = None; } cx.notify(); })))
+                            .child(small("rc-cs-forget-no".into(), "Cancel", false).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.forget_ask = None; } w.redraw(OVER, cx); })))
                             .child(small("rc-cs-forget-yes".into(), "Forget", true).on_click(cx.listener(|w, _, _, cx| w.cs_forget(cx))))));
                 }
                 col.child(box_)
@@ -1261,11 +1262,11 @@ impl Workspace {
             let Ok(go_on) = w.update(cx, |w, cx| {
                 if !w.cs_claude_ask.as_ref().is_some_and(|x| x.0 == n) { return false }
                 if crate::core::db::mcp::web_waiting(n) { return true }
-                w.cs_claude_ask = None; cx.notify(); false
+                w.cs_claude_ask = None; w.redraw(OVER, cx); false
             }) else { return };
             if !go_on { return }
         }).detach();
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// Claude asks to make a codespace (billed) and, when its repository is not set up yet, to commit Tern's file:
     /// Allow / Deny, on top of everything, answerable by touch.
@@ -1283,8 +1284,8 @@ impl Workspace {
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(if del { format!("Claude wants to delete the codespace {cs}") } else if stop { format!("Claude wants to stop the codespace {cs}") } else { format!("Claude wants to make a codespace for {repo}") }))
                 .child(div().text_size(px(13.)).text_color(if known.unpushed && del { t.amber } else { t.mu }).child(if del { format!("{}Its files and anything not pushed to GitHub are gone for good, Claude's sessions there too.", if known.unpushed { "It has work that is not pushed to GitHub. " } else { "" }) } else if stop { "Claude sessions and terminals running there stop, also those of your other devices (its files are kept).".to_string() } else { format!("GitHub bills it for every hour it runs, plus its storage. If {repo} is not set up for Tern yet, Tern also adds {} to it (a commit on {on}).", crate::core::github::DEVCONTAINER) }))
                 .child(div().flex().justify_end().gap(px(8.))
-                    .child(div().id("cs-claude-deny").relative().child(probe("cs-claude-deny")).child(ghost(t).child("Deny")).on_click(cx.listener(|w, _, _, cx| { if let Some((n, a, _)) = w.cs_claude_ask.take() { crate::core::db::mcp::web_reply(n, Err(match a["op"].as_str() { Some("codespace_delete") => "The user said no: the codespace stays".into(), Some("codespace_stop") => "The user said no: the codespace keeps running".into(), _ => "The user said no: no codespace was made, nothing was committed".into() })); } cx.notify(); })))
-                    .child(div().id("cs-claude-allow").relative().child(probe("cs-claude-allow")).child(primary(t).child("Allow")).on_click(cx.listener(|w, _, _, cx| { if let Some((n, a, _)) = w.cs_claude_ask.take() { if crate::core::db::mcp::web_waiting(n) { w.cs_tool_run(n, a, cx); } else { w.flash("Claude no longer waits for this: nothing was made", cx); } } cx.notify(); })))))
+                    .child(div().id("cs-claude-deny").relative().child(probe("cs-claude-deny")).child(ghost(t).child("Deny")).on_click(cx.listener(|w, _, _, cx| { if let Some((n, a, _)) = w.cs_claude_ask.take() { crate::core::db::mcp::web_reply(n, Err(match a["op"].as_str() { Some("codespace_delete") => "The user said no: the codespace stays".into(), Some("codespace_stop") => "The user said no: the codespace keeps running".into(), _ => "The user said no: no codespace was made, nothing was committed".into() })); } w.redraw(OVER, cx); })))
+                    .child(div().id("cs-claude-allow").relative().child(probe("cs-claude-allow")).child(primary(t).child("Allow")).on_click(cx.listener(|w, _, _, cx| { if let Some((n, a, _)) = w.cs_claude_ask.take() { if crate::core::db::mcp::web_waiting(n) { w.cs_tool_run(n, a, cx); } else { w.flash("Claude no longer waits for this: nothing was made", cx); } } w.redraw(OVER, cx); })))))
             .into_any_element())
     }
     /// A Mac asking to come in: Allow / Deny, on top of everything.
@@ -1295,8 +1296,8 @@ impl Workspace {
                 .child(div().flex().items_center().gap(px(8.)).child(icon("globe", 16., t.amber)).child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{name} wants to connect"))))
                 .child(div().text_size(px(13.)).text_color(t.mu).child(format!("ID {} · If you allow it, it can open and change your files and run Claude here, now and later (until you remove it in Settings → Sharing).", remote::short(&id))))
                 .child(div().flex().justify_end().gap(px(8.))
-                    .child(div().id("ra-deny").relative().child(probe("ra-deny")).child(ghost(t).child("Deny")).on_click(cx.listener(move |w, _, _, cx| { remote::answer(ask, false); w.remote.ask = None; cx.notify(); })))
-                    .child(div().id("ra-allow").relative().child(probe("ra-allow")).child(primary(t).child("Allow")).on_click(cx.listener(move |w, _, _, cx| { remote::answer(ask, true); w.remote.ask = None; cx.notify(); })))))
+                    .child(div().id("ra-deny").relative().child(probe("ra-deny")).child(ghost(t).child("Deny")).on_click(cx.listener(move |w, _, _, cx| { remote::answer(ask, false); w.remote.ask = None; w.redraw(OVER, cx); })))
+                    .child(div().id("ra-allow").relative().child(probe("ra-allow")).child(primary(t).child("Allow")).on_click(cx.listener(move |w, _, _, cx| { remote::answer(ask, true); w.remote.ask = None; w.redraw(OVER, cx); })))))
             .into_any_element())
     }
 
@@ -1442,11 +1443,11 @@ impl Workspace {
                     .child(icon("globe", 14., t.blue)).child(div().relative().child(probe("rm-old")).flex_1().min_w_0().child(format!("{host} has Tern {version} (here {cur}). Update it from here: it restarts when Claude is done there, and reconnects by itself.")))
                     .child(div().id("rm-update").relative().child(probe("rm-update")).cursor_pointer().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child("Update it")
                         .on_click(cx.listener(move |w, _, _, cx| {
-                            let (r2, v2, id2) = (r1.clone(), v1.clone(), id.clone()); w.remote.updating.insert(id2.clone()); cx.notify();
+                            let (r2, v2, id2) = (r1.clone(), v1.clone(), id.clone()); w.remote.updating.insert(id2.clone()); w.redraw(OVER, cx);
                             cx.spawn(async move |w, cx| {
                                 let r = cx.background_executor().spawn(async move { crate::core::remote::update_other(&r2) }).await;
                                 let _ = w.update(cx, |w, cx| { match r { Ok(()) => w.flash("It updates when Claude is done there, then reconnects", cx),
-                                    Err(e) => { w.remote.updating.remove(&id2); w.flash(&if e.contains("does not know") { format!("Tern {v2} there cannot be updated from here: update it there once (Tern menu → Check for Updates…)") } else { e }, cx) } } cx.notify(); });
+                                    Err(e) => { w.remote.updating.remove(&id2); w.flash(&if e.contains("does not know") { format!("Tern {v2} there cannot be updated from here: update it there once (Tern menu → Check for Updates…)") } else { e }, cx) } } w.redraw(OVER, cx); });
                             }).detach();
                         })))
                     .into_any_element())
@@ -1463,7 +1464,7 @@ impl Workspace {
         let btn = |idn: &str, l: &str| div().id(SharedString::from(idn.to_string())).relative().child(probe(idn.to_string())).cursor_pointer().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(l.to_string());
         Some(div().mx(px(8.)).mb(px(6.)).px(px(12.)).py(px(6.)).flex().items_center().gap(px(10.)).rounded(px(10.)).bg(t.island2).border_1().border_color(color).text_size(px(13.))
             .child(icon("globe", 14., color)).child(div().relative().child(probe("rm-banner")).flex_1().min_w_0().child(text))
-            .when(retry, |d| d.child(btn("rm-retry", if matches!(&st, LinkState::Offline(w) if w == "Disconnected") { "Connect" } else { "Try again" }).on_click(cx.listener(move |_, _, _, cx| { remote::reconnect(&i1); cx.notify(); }))))
+            .when(retry, |d| d.child(btn("rm-retry", if matches!(&st, LinkState::Offline(w) if w == "Disconnected") { "Connect" } else { "Try again" }).on_click(cx.listener(move |w, _, _, cx| { remote::reconnect(&i1); w.redraw(OVER, cx); }))))
             .when(matches!(st, LinkState::Denied(_)), |d| d.child(btn("rm-pw", "Use password…").on_click(cx.listener(move |w, _, window, cx| { w.open_remote(window, cx); let id = i2.clone(); if let Some(dl) = w.remote.dlg.as_ref() { let inp = dl.id.clone(); inp.update(cx, |s, cx| s.set_value(id, window, cx)); } }))))
             .into_any_element())
     }
@@ -1523,7 +1524,7 @@ impl Workspace {
                 let list: Vec<remote::RemoteSession> = remote::sessions(&r2)?.into_iter().filter(|e| !closed.contains(&e.sid)).collect();
                 let mid = remote::split(&r2).map(|x| x.0.to_string()).unwrap_or_default();
                 // the conversation from Claude's transcript there: for a session new here, or one that went on meanwhile
-                let mut msgs: HashMap<String, Vec<crate::core::claude::Msg>> = HashMap::new();
+                let mut msgs: HashMap<String, crate::core::msgs::Msgs> = HashMap::new();
                 for e in &list {
                     let k = known.get(&e.sid);
                     let behind = k.is_none_or(|k| !k.live && e.rev > k.rev);
@@ -1533,7 +1534,7 @@ impl Workspace {
                     if remote::link(&mid).ok().is_some_and(|l| l.has("conversations")) {
                         // message by message: one of a kind this Tern does not know (a newer machine) is left out, the rest shows
                         let Ok(v) = remote::call(&r2, "conversation", serde_json::json!({ "sid": e.sid })) else { continue };
-                        let m: Vec<crate::core::claude::Msg> = crate::core::claude::msgs_lenient(&v);
+                        let m: crate::core::msgs::Msgs = crate::core::claude::msgs_lenient(&v).into();
                         if m.is_empty() && k.is_some() { continue }
                         msgs.insert(e.sid.clone(), m); continue
                     }
@@ -1595,7 +1596,7 @@ impl Workspace {
         }
         if added { self.schedule(cx); cx.notify(); }
     }
-    fn apply_remote_sessions(&mut self, root: &str, list: Vec<remote::RemoteSession>, mut msgs: HashMap<String, Vec<crate::core::claude::Msg>>, cx: &mut Context<Self>) {
+    fn apply_remote_sessions(&mut self, root: &str, list: Vec<remote::RemoteSession>, mut msgs: HashMap<String, crate::core::msgs::Msgs>, cx: &mut Context<Self>) {
         use crate::core::session::Status;
         let Some(mid) = remote::split(root).map(|x| x.0.to_string()) else { return };
         let host_root = remote::split(root).map(|x| x.1.to_string()).unwrap_or_default();

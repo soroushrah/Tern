@@ -332,3 +332,12 @@ mod tests {
         assert_eq!(u64::from(d), 2); assert_eq!(f32::from(b.origin.x), -140.);
     }
 }
+/// The measured window (scripts/measure-redraw.sh): on screen by a strip of 4 points at the main display's right edge.
+#[cfg(all(target_os = "macos", feature = "measure"))]
+pub fn measure_place(win: usize) {
+    use objc2::{class, msg_send, runtime::AnyObject};
+    unsafe {
+        let screen: *mut AnyObject = msg_send![class!(NSScreen), mainScreen]; let f: objc2_foundation::NSRect = msg_send![screen, frame];
+        let _: () = msg_send![win as *mut AnyObject, setFrameOrigin: objc2_foundation::NSPoint { x: f.origin.x + f.size.width - 4., y: f.origin.y + 40. }];
+    }
+}

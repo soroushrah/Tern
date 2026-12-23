@@ -1,5 +1,7 @@
 pub mod kit;
 pub mod shell;
+// (0.18.1) the window in parts: each keeps its drawing until it changes
+pub mod parts;
 pub mod netui;
 pub mod projui;
 pub mod toolsui;
@@ -15,6 +17,7 @@ pub mod review;
 pub mod gitgutter;
 pub mod snippetsui;
 pub mod terminal;
+pub mod termclose;
 pub mod termsurface;
 pub mod overlays;
 pub mod search;
@@ -67,3 +70,5 @@ pub mod langextra;
 pub mod opener;
 // (0.18.0) a Markdown file's Code / Split / Preview
 pub mod mdview;
+// (0.18.1) developer only: what Tern costs while something runs (scripts/measure-redraw.sh)
+#[cfg(feature = "measure")] pub mod measure;

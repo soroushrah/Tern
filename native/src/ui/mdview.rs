@@ -1,6 +1,7 @@
 //! (0.18.0) A Markdown file as Code, Split or Preview (as PhpStorm): the preview is drawn by the chat's own Markdown
 //! view, from the editor's text as it is typed. Its pictures are the ones next to the file (another machine's are
 //! fetched in the background and kept, a bounded amount), its links open as everywhere (ui/opener.rs).
+#[allow(unused_imports)] use crate::ui::parts::{CENTER};
 use crate::core::opener;
 use crate::core::remote;
 use crate::theme::Theme;
@@ -120,7 +121,7 @@ impl Workspace {
     }
     /// Code / Split / Preview of a file: also how the next Markdown file opens.
     pub fn set_md_mode(&mut self, path: &str, m: Mode, cx: &mut Context<Self>) {
-        self.mdv.modes.borrow_mut().insert(path.to_string(), m); self.saved.settings.md_view = m.id().into(); self.persist(); cx.notify();
+        self.mdv.modes.borrow_mut().insert(path.to_string(), m); self.saved.settings.md_view = m.id().into(); self.persist(); self.redraw(CENTER, cx);
     }
     /// A place in the text was asked for (a search hit, `a.md:12`): the text shows.
     pub fn md_show_code(&mut self, path: &str) { if self.mdv.modes.borrow().get(path) == Some(&Mode::Preview) || (is_md(path) && self.md_mode(path) == Mode::Preview) { self.mdv.modes.borrow_mut().insert(path.to_string(), Mode::Code); } }
@@ -174,12 +175,12 @@ impl Workspace {
     /// changes text only brings it back (never a change nobody sees). False: not in Preview, or it needs no text shown.
     pub fn md_cmd_in_preview(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.md_mode(path) != Mode::Preview || id == "GotoLine" { return false }
-        match id { "Find" => self.md_then(path, st, Box::new(gpui_component::input::Search), window, cx), "Replace" => self.md_then(path, st, Box::new(gpui_component::input::Replace), window, cx), _ => { self.md_show_code(path); cx.notify(); } }
+        match id { "Find" => self.md_then(path, st, Box::new(gpui_component::input::Search), window, cx), "Replace" => self.md_then(path, st, Box::new(gpui_component::input::Replace), window, cx), _ => { self.md_show_code(path); self.redraw(CENTER, cx); } }
         true
     }
     /// An editor command asked for while only the preview shows: the text comes back, then it runs there.
     fn md_then(&mut self, path: &str, st: &Entity<EditorState>, a: Box<dyn gpui_kit::Action>, window: &mut Window, cx: &mut Context<Self>) {
-        self.md_show_code(path); cx.notify(); let st = st.clone();
+        self.md_show_code(path); self.redraw(CENTER, cx); let st = st.clone();
         window.on_next_frame(move |window, cx| { st.update(cx, |s, cx| s.focus(window, cx)); window.on_next_frame(move |window, cx| window.dispatch_action(a, cx)); });
     }
     fn md_preview(&self, t: &Theme, path: &str, st: &Entity<EditorState>, cx: &mut Context<Self>) -> AnyElement {

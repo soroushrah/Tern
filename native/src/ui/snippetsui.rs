@@ -2,6 +2,7 @@
 //! server's items, expanded by Tab after a prefix, listed by Insert Live Template (⌘J, JetBrains), and Surround With
 //! (⌘⌥T) wraps the selection. Inside a snippet Tab / ⇧Tab go from place to place (the places of one number are typed
 //! together), Esc ends it; a place with choices shows them to tap. Settings → Snippets: your own, per language.
+#[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER};
 use crate::core::snippets::{self, Ctx, Expansion, Snippet, Stop, UserSnippet};
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
@@ -146,7 +147,7 @@ impl Workspace {
             cx.spawn(async move |w, cx| {
                 let r3 = r2.clone();
                 let got = cx.background_executor().spawn(async move { snippets::project(&r3) }).await;
-                let _ = w.update(cx, |w, cx| { w.gx.snip.loading.remove(&r2); let same = w.gx.snip.projects.get(&r2).is_some_and(|x| *x.0 == got); w.gx.snip.projects.insert(r2, (Rc::new(got), std::time::Instant::now())); if !same { w.gx.snip.ver += 1; cx.notify(); } });
+                let _ = w.update(cx, |w, cx| { w.gx.snip.loading.remove(&r2); let same = w.gx.snip.projects.get(&r2).is_some_and(|x| *x.0 == got); w.gx.snip.projects.insert(r2, (Rc::new(got), std::time::Instant::now())); if !same { w.gx.snip.ver += 1; w.redraw(CENTER, cx); } });
             }).detach();
         }
         // completion: the language server's provider (as the language side set it) inside Tern's
@@ -304,7 +305,7 @@ impl Workspace {
         if items.is_empty() { self.flash("No snippets for this file", cx); return }
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(if kind == "surround" { "Surround with…" } else { "Insert live template…" }));
         input.update(cx, |s, cx| s.focus(window, cx));
-        let sub = cx.subscribe(&input, |w: &mut Workspace, _, ev: &InputEvent, cx| { if matches!(ev, InputEvent::Change) { if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = 0; } cx.notify(); } });
+        let sub = cx.subscribe(&input, |w: &mut Workspace, _, ev: &InputEvent, cx| { if matches!(ev, InputEvent::Change) { if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = 0; } w.redraw(OVER, cx); } });
         self.gx.snip.pick = Some(Pick { kind, path, items, input, sel: 0, range, _sub: sub });
         cx.notify();
     }
@@ -360,8 +361,8 @@ impl Workspace {
             let sel = p.sel.min(list.len().saturating_sub(1));
             let title = if p.kind == "surround" { "Surround With" } else { "Insert Live Template" };
             let card = div().id("sn-pick").relative().child(probe("sn-pick")).occlude().key_context("SnipPick").w(px(440.)).max_w(gpui_kit::relative(0.94)).max_h(px(380.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().flex().flex_col().overflow_hidden()
-                .on_action(cx.listener(|w, _: &PkUp, _, cx| { if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = p.sel.saturating_sub(1); } cx.notify(); }))
-                .on_action(cx.listener(|w, _: &PkDown, _, cx| { let n = w.snip_pick_list(cx).len(); if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = (p.sel + 1).min(n.saturating_sub(1)); } cx.notify(); }))
+                .on_action(cx.listener(|w, _: &PkUp, _, cx| { if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = p.sel.saturating_sub(1); } w.redraw(OVER, cx); }))
+                .on_action(cx.listener(|w, _: &PkDown, _, cx| { let n = w.snip_pick_list(cx).len(); if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = (p.sel + 1).min(n.saturating_sub(1)); } w.redraw(OVER, cx); }))
                 .on_action(cx.listener(move |w, _: &PkEnter, window, cx| { let i = w.gx.snip.pick.as_ref().map(|p| p.sel).unwrap_or(0); w.snip_pick_choose(i, window, cx); }))
                 .on_action(cx.listener(|w, _: &PkEsc, window, cx| w.snip_pick_close(window, cx)))
                 .on_mouse_down_out(cx.listener(|w, _, window, cx| w.snip_pick_close(window, cx)))
