@@ -231,5 +231,40 @@ fn steps(t: &mut Tour) {
     t.ws(|w, _, cx| { w.saved.settings.theme = "light".into(); cx.notify(); });
     t.shot("termclose-question-light");
     t.ws(|w, _, cx| { w.term_ask = None; w.saved.settings.theme = "dark".into(); w.terms.clear(); w.show_term = false; cx.notify(); });
+    lists(t);
 
+}
+
+/// (0.18.1) The long lists: Claude's screens, a subagent, a Markdown file with diagrams, Move to….
+fn lists(t: &mut Tour) {
+    use gpui_kit::point;
+    use std::rc::Rc;
+    reset(t);
+    let root = t.ws(|w, _, _| w.root());
+    t.ws(|w, _, cx| { w.retheme = true; w.set_session("s", cx); });
+    let _ = std::fs::create_dir_all(format!("{root}/.claude"));
+    let _ = std::fs::write(format!("{root}/.claude/settings.local.json"), json!({"permissions": {"allow": (0..80).map(|i| format!("Bash(npm run part{i}:*)")).collect::<Vec<_>>(), "deny": ["Read(.env)"]}}).to_string());
+    let _ = std::fs::write(format!("{root}/.claude/settings.json"), json!({"hooks": {"PostToolUse": (0..30).map(|i| json!({"matcher": format!("Edit{i}"), "hooks": [{"type": "command", "command": format!("npm run lint{i}")}]})).collect::<Vec<_>>()}}).to_string());
+    let kid = |i: usize| json!({"kind": "tool", "id": format!("k{i}"), "name": "Bash", "summary": format!("step {i}"), "state": "done", "result": "done\nand more", "input": {"command": "ls"}});
+    let msgs = json!([{"kind": "user", "text": "Look at everything"}, {"kind": "tool", "id": "a1", "name": "Task", "summary": "look", "state": "run", "input": {"prompt": "Look at everything"}, "agent": {"description": "Look at the shop", "type": "Explore", "status": "running", "tokens": 1200, "tools": 60, "ms": 5000},
+        "kids": (0..60).map(|i| if i % 4 == 3 { json!({"kind": "text", "text": format!("Part {i} is **fine**: `total()` adds up the lines.")}) } else { kid(i) }).collect::<Vec<_>>()}]);
+    t.ws(|w, _, cx| { w.overlay = None; w.center = crate::ui::shell::Center::Editor; w.show_claude = true; w.sess_mut("s").unwrap().convo.msgs = serde_json::from_value(msgs).unwrap(); cx.notify(); }); t.shot("lists-chat");
+    t.ws(|w, _, cx| w.open_agent("s", Some("a1".into()), cx)); t.shot("lists-subagent");
+    t.ws(|w, _, cx| w.open_agent("s", None, cx));
+    for (sc, data) in [("resume", Some(json!((0..80).map(|i| json!({"id": format!("c{i}"), "title": format!("Fix the total of order {i}"), "turns": 3 + i, "mtime": 1797400000 - i * 5000})).collect::<Vec<_>>()))), ("rewind", None), ("permissions", None), ("hooks", None), ("agents", None),
+        ("mcp", Some(json!({"mcpServers": [{"name": "github", "status": "connected", "tools": [1, 2]}, {"name": "jira", "status": "failed"}]}))), ("workspace", Some(json!({"diff": {"stats": {"filesCount": 60, "linesAdded": 120, "linesRemoved": 7}, "perFileStats": (0..60).map(|i| json!({"path": format!("src/f{i}.ts"), "status": "modified", "added": 2, "removed": 1})).collect::<Vec<_>>()}}))),
+        ("skills", Some(json!({"skills": (0..40).map(|i| json!({"name": format!("skill-{i}"), "description": "Reviews the change and says what is wrong with it. ".repeat(1 + i % 4)})).collect::<Vec<_>>()}))), ("side", None)] {
+        t.ws(|w, _, cx| w.open_screen("s", sc, cx)); t.cx.run_until_parked();
+        t.ws(|w, _, cx| { if let Some(d) = data { w.panes_ui.get_mut("s").unwrap().screen_data = Some(Rc::new(Ok(d))); } if sc == "side" { w.panes_ui.get_mut("s").unwrap().admin.log = (0..12).map(|i| (format!("Question {i}?"), "The total adds up the lines, then takes the **discount** off.".into())).collect(); } cx.notify(); });
+        t.shot(&format!("lists-{sc}"));
+    }
+    t.ws(|w, _, cx| w.close_screen("s", cx));
+    let md: String = "# Orders\n\nHow an order is worked out.\n\n".to_string() + &(0..12).map(|i| format!("## Part {i}\n\nThe lines are added up, then **the discount** is taken off ([more](README.md)).\n\n```mermaid\nflowchart LR\n A[Order {i}] --> B{{Discount?}}\n B -->|yes| C[Take off]\n B -->|no| D[Total]\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n")).collect::<String>();
+    let f = format!("{root}/ORDERS.md"); let _ = std::fs::write(&f, md);
+    t.ws(|w, window, cx| { w.show_claude = false; w.show_term = false; w.open_file(&f, window, cx); w.set_md_mode(&f, crate::ui::mdview::Mode::Preview, cx); });
+    for _ in 0..12 { let _ = t.cx.update_window(t.h, |_, window, _| window.refresh()); t.cx.run_until_parked(); std::thread::sleep(std::time::Duration::from_millis(80)); }
+    t.shot("lists-markdown"); t.ws(|w, _, cx| w.set_md_mode(&f, crate::ui::mdview::Mode::Split, cx)); t.shot("lists-markdown-split");
+    t.ws(|w, window, cx| { let input = cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder("Move to which folder? Type to filter")); w.files.mover = Some((vec![f.clone()], input, (0..90).map(|i| format!("{root}/src/area{i}")).collect())); cx.notify(); }); t.shot("lists-move-to");
+    t.ws(|w, _, cx| { w.files.mover = None; w.dd = Some(crate::ui::dropdown::Open { id: "tour".into(), at: point(px(500.), px(120.)), w: px(220.), items: (0..90).map(|i| crate::ui::dropdown::item(format!("v{i}"), format!("Choice {i}"))).collect(), sel: "v45".into(), on: Rc::new(|_, _, _| {}) }); cx.notify(); }); t.shot("lists-dropdown");
+    t.ws(|w, _, cx| { w.dd = None; w.open_agents(cx); w.agents.page = crate::ui::agents::Page::Overview; w.saved.projects[0].inbox = (0..60).map(|i| serde_json::from_value(json!({"id": format!("i{i}"), "kind": "turn", "title": format!("Work {i}"), "summary": "Done: tests pass.", "sid": "s", "files": [], "state": "seen", "created": 1000 - i})).unwrap()).collect(); w.agents.done_open.insert("p".into()); cx.notify(); }); t.shot("lists-agents-now");
 }
