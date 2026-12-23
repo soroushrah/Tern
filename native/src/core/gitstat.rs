@@ -148,6 +148,15 @@ impl GitMap {
     pub fn capped(&self) -> bool { self.total > self.map.len() }
     /// (path, code) of every change kept (a folder of new files ends with `/`).
     pub fn iter(&self) -> impl Iterator<Item = (&str, &'static str)> { self.map.iter().map(|(k, v)| (&**k, code_str(*v))) }
+    /// The new files and folders, as `porcelain` gives them for `root`. None when that is not certain (`root` is not the
+    /// repository's own folder, or nothing is known yet): then git is asked.
+    pub fn new_in(&self, root: &str) -> Option<Vec<Raw>> {
+        if self.map.is_empty() || !std::path::Path::new(root).join(".git").exists() { return None }
+        // (git gives real paths: the project may be reached through a link)
+        let under = |r: &str| { let pre = format!("{}/", r.trim_end_matches('/')); self.map.keys().all(|k| k.starts_with(&pre)).then_some(pre) };
+        let pre = under(root).or_else(|| under(std::fs::canonicalize(root).ok()?.to_str()?))?;
+        Some(self.map.iter().filter(|(_, c)| **c == b'?').map(|(k, _)| Raw { xy: *b"??", path: k[pre.len()..].to_string(), orig: None }).collect())
+    }
     /// The folders of new files git gave as one entry (without the `/`).
     pub fn new_dirs(&self) -> impl Iterator<Item = &str> { self.map.iter().filter(|(k, _)| k.ends_with('/')).map(|(k, _)| k.trim_end_matches('/')) }
     /// A file's or folder's code: its own, or "?" inside a folder of new files.
@@ -230,6 +239,31 @@ mod tests {
         d
     }
     fn many(dir: &std::path::Path, n: usize) { std::fs::create_dir_all(dir).unwrap(); for i in 0..n { let sub = dir.join(format!("d{}", i / 500)); if i % 500 == 0 { std::fs::create_dir_all(&sub).unwrap(); } std::fs::write(sub.join(format!("f{i}.py")), "x").unwrap(); } }
+
+    /// (0.18.1) Review opens with git's status as the tree has it, not asked for again: the same changes, new folders
+    /// listed as they are now. Where that status is not certain git is asked.
+    #[test]
+    fn review_reads_the_same_changes_with_the_status_the_tree_has() {
+        use crate::core::review::{patch_for, patch_with};
+        let d = repo("known"); let root = d.to_string_lossy().to_string();
+        many(&d.join(".venv/lib"), 50); many(&d.join("fresh"), 700); std::fs::create_dir_all(d.join("src/ü")).unwrap(); std::fs::write(d.join("src/b.txt"), "b\n").unwrap(); sh(&d, &["add", "src"]); sh(&d, &["commit", "-qm", "two"]);
+        std::fs::write(d.join("a.txt"), "b\n").unwrap(); std::fs::write(d.join("new file.rs"), "fn x() {}\n").unwrap(); std::fs::write(d.join("src/ü/c.txt"), "c").unwrap(); std::fs::write(d.join("src/staged.txt"), "s\n").unwrap(); sh(&d, &["add", "src/staged.txt"]);
+        let map = || map_of(status_list(&root, DEFAULT_LIMIT), DEFAULT_LIMIT);
+        let m = map(); let p = patch_with(&root, None, &m);
+        assert_eq!(p, patch_for(&root, None)); assert_eq!(p.matches("diff --git ").count(), 704);
+        // the tree's status is what is used; a file new inside a folder it has is there, one gone is not
+        std::fs::write(d.join("late.txt"), "l\n").unwrap(); std::fs::write(d.join("fresh/late.txt"), "l\n").unwrap(); std::fs::remove_file(d.join("new file.rs")).unwrap();
+        let p = patch_with(&root, None, &m);
+        assert!(!p.contains("b/late.txt") && p.contains("b/fresh/late.txt") && !p.contains("new file.rs"));
+        assert_eq!(patch_with(&root, None, &map()), patch_for(&root, None));
+        let link = format!("{root}-link"); let _ = std::fs::remove_file(&link); std::os::unix::fs::symlink(&d, &link).unwrap();
+        assert!(map().new_in(&link).is_some()); assert_eq!(patch_with(&link, None, &map()), patch_for(&root, None)); let _ = std::fs::remove_file(&link);
+        // a project that is a folder of the repository, and a status not read yet: git is asked
+        let sub = format!("{root}/src"); let ms = map_of(status_list(&sub, DEFAULT_LIMIT), DEFAULT_LIMIT);
+        assert!(ms.new_in(&sub).is_none() && GitMap::default().new_in(&root).is_none());
+        assert_eq!(patch_with(&sub, None, &ms), patch_for(&sub, None)); assert!(patch_for(&sub, None).contains("c.txt"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     /// The owner's ~/ai-lab: a .venv and a folder of unknown name, untracked, and no .gitignore. git gives one entry for
     /// each folder, the tree still shows every file under them as new, and nothing depends on .gitignore.

@@ -144,7 +144,7 @@ impl Workspace {
             // (0.11.1) File → New File…: in the folder chosen in the file tree, else the project's own folder
             "Tern.NewFile" => { if let Some(p) = self.project() { let d = p.sel_dir.clone().unwrap_or(p.root.clone()); self.show_tree(); self.files_start_new(&d, false, window, cx); } }
             "Tern.Run" => self.open_overlay("run", window, cx), "Tern.NewSession" => { self.new_session_ui(cx); } "Tern.SwitchProject" => self.open_overlay("switcher", window, cx),
-            "Tern.ReviewChanges" => { self.toggle_view(Center::Review, cx); self.review = None; }
+            "Tern.ReviewChanges" => { self.review = None; self.toggle_view(Center::Review, cx); }
             "ReformatCode" => self.reformat(window, cx),
             "ShowSettings" => self.open_overlay("settings", window, cx),
             "ActivateProblemsViewToolWindow" => self.open_overlay("problems", window, cx),

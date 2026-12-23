@@ -763,7 +763,7 @@ impl Workspace {
     pub fn rail_one_view(&mut self) { if self.center != Center::Editor && self.saved.show_tree && self.project().is_some() { self.saved.show_tree = false; self.persist(); } }
     /// A view's button or key: shows it in place of the one that is on; again: hides it.
     pub fn toggle_view(&mut self, c: Center, cx: &mut Context<Self>) {
-        if self.center == c { self.center = Center::Editor; } else { self.center = c; if c == Center::Docker { self.dk_refresh(true); } }
+        if self.center == c { self.center = Center::Editor; } else { self.center = c; if c == Center::Docker { self.dk_refresh(true); } if c == Center::Review { self.review_ahead(cx); } }
         cx.notify();
     }
     /// Project files' button, ⌘1: the same (from a window of tabs: in the whole window it belongs to).

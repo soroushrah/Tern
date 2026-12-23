@@ -519,6 +519,11 @@ fn a_long_list_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
     built(cx, h, "Review"); let n = rows("rvf-"); assert!((10..80).contains(&n), "{n} rows of 700 changed files");
     let first = crate::ui::kit::PROBES.with(|p| p.borrow().iter().filter(|(k, _)| k.starts_with("rvf-")).map(|(_, b)| b.center()).min_by(|a, b| a.y.partial_cmp(&b.y).unwrap())).unwrap();
     wheel(cx, first, -200_000.); assert!(drawn("rvf-new699.txt"), "the wheel goes to the last one");
+    // (its changes are read from the click on, not from the next frame)
+    cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| {
+        let review = crate::ui::shell::Center::Review; w.toggle_view(review, cx); w.review_nonce += 1; let n = w.remote.patches.len();
+        w.toggle_view(review, cx); assert_eq!(w.remote.patches.len(), n + 1, "read at once");
+    })).unwrap();
     // Commit
     change(cx, h, &ws, |w, window, cx| w.open_overlay("commit", window, cx));
     wait_for(cx, h, "the files to commit", |_| drawn("cm-f-0"));

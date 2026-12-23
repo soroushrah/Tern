@@ -10,7 +10,7 @@ use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, SharedString, Windo
 use crate::ui::kit::px;
 use std::rc::Rc;
 // the review data and git actions live in the engine (they run on another machine for a remote project)
-pub use crate::core::review::{file_act, patch_for, revert_lines, ReviewReq};
+pub use crate::core::review::{file_act, patch_with, revert_lines, ReviewReq};
 #[allow(unused_imports)] use crate::core::review::git_out;
 
 pub struct ReviewUi { pub key: String, pub state: Entity<DiffState>, pub split: bool, pub files: Rc<Vec<(String, usize, usize)>>, pub cur: Option<String>, pub edit: bool,
@@ -66,28 +66,38 @@ fn hunks_of(files: &[DiffFile], patch: &str) -> Vec<(String, usize, usize, usize
     out
 }
 impl Workspace {
+    /// What Review shows: the project, what is compared, and git's status then (another one is read again).
+    fn review_key(&self, root: &str) -> String {
+        // (0.15.0) the changes' fingerprint, made once when git's status is read (every frame sorted and joined them all)
+        let git_sig = self.project().map(|p| format!("{:x}.{}", p.git.sig, p.git.total)).unwrap_or_default();
+        format!("{}|{}|{}|{}", root, self.review.as_ref().map(|r| format!("{}{}{:?}", r.cwd, r.a, r.b)).unwrap_or_default(), git_sig, self.review_nonce)
+    }
+    /// The changes for `key` are read, once: in the background (0.15.0; git ran on the window's thread while drawing), or
+    /// on the machine that has the project. Review is drawn when they are here.
+    fn review_read(&mut self, root: &str, key: &str, cx: &mut Context<Self>) {
+        if self.remote.patches.contains_key(key) { return }
+        self.remote.patches.insert(key.to_string(), None);
+        let req = self.review.clone();
+        if crate::core::remote::is_remote(root) { crate::core::remote::patch_async(root, req.as_ref().map(|r| r.a.clone()), req.as_ref().and_then(|r| r.b.clone()), key.to_string()); return }
+        // (git's status as the tree has it; one is being read, after Stage file say: git is asked)
+        let late = self.tree.git_due.contains(root) || self.tree.git_busy.contains_key(root);
+        let known = self.project().filter(|_| !late).map(|p| p.git.clone()).unwrap_or_default();
+        let root = root.to_string();
+        self.changes_come(key.to_string(), move || patch_with(&root, req.as_ref(), &known), cx);
+    }
+    /// Review was opened: its changes are read from now, not from the next frame.
+    pub fn review_ahead(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let key = self.review_key(&root);
+        if self.review_ui.as_ref().is_none_or(|u| u.key != key) { self.review_read(&root, &key, cx); }
+    }
     pub fn review_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let _ = window;
         let Some(root) = self.project().map(|p| p.root.clone()) else { return div().into_any_element() };
-        let req = self.review.clone();
-        // (0.15.0) the changes' fingerprint, made once when git's status is read (every frame sorted and joined them all)
-        let git_sig = self.project().map(|p| format!("{:x}.{}", p.git.sig, p.git.total)).unwrap_or_default();
-        let key = format!("{}|{}|{}|{}", root, req.as_ref().map(|r| format!("{}{}{:?}", r.cwd, r.a, r.b)).unwrap_or_default(), git_sig, self.review_nonce);
-        // a project on another Mac: its diff is made there and comes back (drawn when it is here); (0.15.0) a project here
-        // too is read in the background (git ran on the window's thread while drawing)
+        let (req, key) = (self.review.clone(), self.review_key(&root));
         let made = if self.review_ui.as_ref().is_some_and(|u| u.key == key) { None } else {
-            match self.remote.patches.get(&key).cloned() {
-                Some(Some(p)) => Some(p),
-                Some(None) => return div().size_full().flex().items_center().justify_center().text_color(t.mu).child("Reading the changes…").into_any_element(),
-                None => {
-                    self.remote.patches.insert(key.clone(), None);
-                    if crate::core::remote::is_remote(&root) { crate::core::remote::patch_async(&root, req.as_ref().map(|r| r.a.clone()), req.as_ref().and_then(|r| r.b.clone()), key.clone()); }
-                    else {
-                        let (root2, req2) = (root.clone(), req.clone());
-                        self.changes_come(key.clone(), move || patch_for(&root2, req2.as_ref()), cx);
-                    }
-                    return div().size_full().flex().items_center().justify_center().text_color(t.mu).child("Reading the changes…").into_any_element() }
-            }
+            self.review_read(&root, &key, cx);
+            match self.remote.patches.get(&key).cloned().flatten() { Some(p) => Some(p), None => return div().size_full().flex().items_center().justify_center().text_color(t.mu).child("Reading the changes…").into_any_element() }
         };
         if self.review_ui.as_ref().is_none_or(|u| u.key != key) {
             let (files, list, hunks) = made.map(|m| (m.files.clone(), m.list.clone(), m.hunks.clone())).unwrap_or_default();
@@ -156,8 +166,10 @@ impl Workspace {
     /// The patch for Review's `key` is made and read in the background, then Review is drawn. (A few are kept: two windows
     /// can show Review of two projects; the ones being read always.)
     pub fn changes_come(&mut self, key: String, patch: impl FnOnce() -> String + Send + 'static, cx: &mut Context<Self>) {
+        // (started here: a task of the window's thread would start it only after this frame)
+        let read = cx.background_executor().spawn(async move { std::sync::Arc::new(Changes::read(&patch())) });
         cx.spawn(async move |w, cx| {
-            let c = cx.background_executor().spawn(async move { std::sync::Arc::new(Changes::read(&patch())) }).await;
+            let c = read.await;
             let _ = w.update(cx, |w, cx| {
                 let all = &mut w.remote.patches; if all.values().filter(|v| v.is_some()).count() >= 8 { all.retain(|_, v| v.is_none()); }
                 all.insert(key, Some(c)); w.redraw(VIEW, cx);

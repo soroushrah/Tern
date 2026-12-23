@@ -1184,7 +1184,9 @@ When a new bug is reported and fixed, add it here in the same change.
     files at every frame (a click took 87 ms, opening it 193 ms). Commit's files, databases and their tables, problems,
     the structure popup, calls, variables and the pick popups did the same. All use `kit::long_column` now; it also goes
     to its real last row at once and stays where it was when rows come or go
-    (`a_long_list_builds_only_the_rows_in_view`).
+    (`a_long_list_builds_only_the_rows_in_view`). Review's first opening still took 115 ms: it asked git again for the
+    status the tree has, and began a frame late. It reads from the click on, with that status where it is certain
+    (`review_reads_the_same_changes_with_the_status_the_tree_has`).
 273. **A part that is as high as its content is measured again when that settles late** (0.18.1, review): a panel edge
     dragged, or the window made narrower, with a long draft in the message box: the box stayed cut off or too tall until
     the next letter, because the field wraps its text only while it is laid out. A new width is measured in two frames,
