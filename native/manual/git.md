@@ -5,14 +5,12 @@ Tern shows the project's git state everywhere (branch, changed-file count, color
 ## Where git state shows
 
 - Branch: the file tree header and the status bar (branch icon + name).
-- Status bar: "clean" or "N changed". (0.15.0) A folder whose files are all new (untracked) counts once: git is asked
-  as VS Code and JetBrains do (`git status -unormal`), never file by file, so a `.venv` or data folder of 25,000 files
+- Status bar: "clean" or "N changed". (0.15.0) A folder whose files are all new (untracked) counts once: git is asked for folders (`git status -unormal`), never file by file, so a `.venv` or data folder of 25,000 files
   that no .gitignore lists is one change, and Tern is as fast with it as without it. Nothing depends on .gitignore.
 - Rail Review button badge: the number of changed files ("99+" above 99).
 - File tree: M amber, A green, U green (untracked), D red, R blue; collapsed folders with changes get an amber dot (topic files).
   Every file inside a new (untracked) folder shows U when the folder is opened, without asking git again.
-- (0.15.0) Settings → Editor → "Git status limit": 1,000 / 10,000 / 50,000 / 200,000 (default 10,000, VS Code's
-  git.statusLimit). Past it Tern keeps that many changes and the tree says once, at its bottom, "10,000 of 25,668
+- (0.15.0) Settings → Editor → "Git status limit": 1,000 / 10,000 / 50,000 / 200,000 (default 10,000). Past it Tern keeps that many changes and the tree says once, at its bottom, "10,000 of 25,668
   changes shown" (✕ hides it for the project; its tooltip names the setting). It only limits what Tern keeps in memory.
 - (0.15.0) "Add .venv to .gitignore?" (Add / Not now) at the bottom of the tree, once per folder, when git sees a
   dependency folder (`.venv`, `venv`, `node_modules`, `vendor`, `Pods`, build and cache folders) as new. Add writes
@@ -30,7 +28,7 @@ Tern shows the project's git state everywhere (branch, changed-file count, color
 
 ## Change bars in the editor (0.9.1)
 
-As in VS Code and JetBrains, the gutter of every file in a git repository shows what changed against HEAD, between the line numbers and the text (breakpoints stay left of the numbers): a green bar for added lines, a blue bar for changed lines, a short red mark where lines were deleted. The same marks show on the left of the scrollbar. Tern compares with HEAD (VS Code compares with the staged version when the file is staged: Tern keeps it simple, always HEAD, like JetBrains' default).
+The gutter of every file in a git repository shows what changed against HEAD, between the line numbers and the text (breakpoints stay left of the numbers): a green bar for added lines, a blue bar for changed lines, a short red mark where lines were deleted. The same marks show on the left of the scrollbar. Tern always compares with HEAD, also when the file is staged.
 - They follow the text as you type (compared again 300 ms after the last key, in the background) and after a save, a commit, a checkout or a Review action (git's state is read again).
 - Files that git does not track (new, ignored) and files outside a repository have no bars; a new file that is only staged shows all its lines as added. Files above 2 MB get no bars.
 - A tap or click on a bar opens a popup at that place: "N added lines", "Changed lines: before" or "N deleted lines" with the lines as they are in HEAD (14 at most, "… N more"), "Revert", "Stage this change", "↑" / "↓" (the previous / next change), "✕", and "i of n". Clicking outside closes it.
@@ -42,15 +40,15 @@ As in VS Code and JetBrains, the gutter of every file in a git repository shows 
 
 ## Annotate with Git Blame (0.9.1)
 
-"Annotate with Git Blame" (Git menu, Find Action; no default key, as in IntelliJ) toggles, for the file shown:
+"Annotate with Git Blame" (Git menu, Find Action; no default key) toggles, for the file shown:
 - a column left of the editor with each line's commit date and author ("2026-12-01  Ann Smith"; a run of lines from one commit shows it once, then "·"); lines not committed yet say "Not committed yet" (amber); commits of the last 7 days are brighter;
-- the current line's blame, faint, after the end of the line ("Ann Smith, 2 days ago · its summary"), as GitLens and JetBrains' inline blame do;
+- the current line's blame, faint, after the end of the line ("Ann Smith, 2 days ago · its summary");
 - the status bar's chip with the current line's author and age.
 A tap on a line of the column (or on the status bar chip) shows its commit: summary, message, author <mail>, date, short hash, the files it changed (12, "and N more"), "Copy hash" (toast "Commit hash copied") and "Close". Blame is `git blame --porcelain` of the editor's text, run on the machine that has the project and kept for the same text and HEAD; it is read again 300 ms after you stop typing. A file not in a repository says "This file is not in a git repository" and Annotate stays off.
 
 ## Local History (0.9.1)
 
-As in JetBrains, Tern keeps versions of every file of a project, git or not, on the machine that has the project:
+Tern keeps versions of every file of a project, git or not, on the machine that has the project:
 - every save (from the editor, from any device for a remote project), and every change Tern notices on disk (Claude, git, another app; while the project is shown or watched), each source named: "Saved", "Changed on disk". A file changed on disk again and again is kept at most once per 30 seconds (its state at the end of that time). A change on disk of a file listed in `.gitignore` (the project's `.gitignore` files and `.git/info/exclude`) is kept only when the file was saved in Tern before;
 - labels for big moments: "Before Replace in Files" (each file Replace in Files changes, before it is written), "Before Claude's edit" (the file as it was when Claude's Edit / Write tool call arrived; best effort, the copy is made a moment later), "Before revert" (the editor's text before a version was put back).
 - One copy per content (deduplicated by hash), compressed, in Tern's own folder (`~/.tern/native/history/` on that machine, per project), kept 30 days and at most 100 MB per project (the oldest go as soon as a new version passes 100 MB). Never kept: files over 2 MB, binary files, secrets and logs (`.env*`, `*.key`, `*.pem`, `id_rsa`-style keys, `credentials`, `auth.json`, `*.log`), and folders such as .git, node_modules, vendor, target, dist, build, cache, storage, logs and tmp.
@@ -81,7 +79,7 @@ As in JetBrains, Tern keeps versions of every file of a project, git or not, on 
 
 ## Commit
 
-- (0.11.0, as JetBrains, GitHub Desktop and Fork) The dialog "Commit" lists every changed file with a tick, its path
+- (0.11.0) The dialog "Commit" lists every changed file with a tick, its path
   and "new" / "added" / "deleted" / "renamed". Tracked changes start ticked; **new (untracked) files start unticked**
   (a stray file or a secret is never committed by accident); when something is staged ("Stage file", "Stage this
   change"), the staged files are what is ticked. Tap a row to tick or untick it. On a Tern Server shared by a team, a

@@ -53,9 +53,10 @@ When a new bug is reported and fixed, add it here in the same change.
 28. **Standard keys work inside native views.** In a web page, ⌘A / ⌘C / ⌘V / ⌘X / ⌘Z select, copy, paste, cut and
     undo, and Tern's keys (⌘T, ⌘L, ⌘W, ⌘R, ⌘F, ⌘D, ⌘[ / ⌘]) still work; the menu bar (File, Edit, View, History,
     Bookmarks) has them (⌘A and ⌘F did nothing in a page, 0.3.1).
-29. **Pages load as in Safari.** A dev server's self-signed certificate loads on this device's own addresses
+29. **A page of your own machines loads.** A dev server's self-signed certificate loads on this device's own addresses
     (localhost, *.localhost, loopback; 0.11.1, as browsers do: the local network's .local and private addresses ask,
-    once per run); another site's bad certificate asks, never a white page. The page sees Safari's browser name, so sites do not fall
+    once per run); another site's bad certificate asks, never a white page. The page sees the browser name of the Mac's
+    own web engine, so sites do not fall
     back to an old layout or an empty page (localhost:8543 login page, 0.3.1).
 30. **Browser tabs are standard.** A + right after the tabs opens an empty tab with the address bar ready (words
     search); tabs shrink and scroll when many, never hide the +; a star bookmarks the page (0.3.1).
@@ -280,7 +281,7 @@ When a new bug is reported and fixed, add it here in the same change.
     place only once complete, a cancelled or broken one leaves the old one working, and a folder without its
     completion mark is not an install (Install repairs it). Test: `a_download_is_found_where_it_unpacks_and_installed_whole`.
 87. **A terminal of Tern keeps the user's shell history and shell** (review 0.9.0): with a runtime chosen, macOS'
-    /etc/zshrc put the history into Tern's startup folder (`HISTFILE` is set back, as VS Code does), and ZDOTDIR is
+    /etc/zshrc put the history into Tern's startup folder (`HISTFILE` is set back), and ZDOTDIR is
     the user's (none again when they had none). The folder is the user's own (`~/.tern/zsh-shim`, mode 0700, checked:
     it was `/tmp/tern-zsh-$USER`, which another user could make first). A terminal needs no startup folder at all when
     nothing is chosen or the shell finds the chosen one first anyway, and a JDK moved from an older Tern leaves plain
@@ -441,7 +442,7 @@ When a new bug is reported and fixed, add it here in the same change.
     "Changes moved, try again" and the bars are made again; the project's machine checks the change is one of the text
     it got. Tests: `revert_and_stage_refuse_outdated_change_bars`, `outdated_changes_are_refused_never_past_the_end`.
 117. **No snippet body can hang or crash the editor** (review 0.9.1): a project's `${1:x$1}` recursed forever. A
-    placeholder inside itself is left out (VS Code), nesting deeper than 32 is text, an expansion stops at 256 KB;
+    placeholder inside itself is left out, nesting deeper than 32 is text, an expansion stops at 256 KB;
     malformed bodies stay text. "!" and other prefixes that start with a sign expand only at the start of a word; HTML's
     set is not offered in plain PHP files; the clipboard is read only for a snippet that uses `$CLIPBOARD`. Tests:
     `no_snippet_body_can_hang_or_crash`, `a_prefix_before_the_cursor_is_found_as_a_word`.
@@ -611,7 +612,7 @@ When a new bug is reported and fixed, add it here in the same change.
 
 ## Windows of their own (0.12.0, plans/0.12.0-windows.md)
 
-160. **Tearing a tab off never fights reordering** (the owner's key test, Chrome's rules): inside its tab bar, and
+160. **Tearing a tab off never fights reordering** (the owner's key test): inside its tab bar, and
     wobbling within a margin around it, a drag only reorders; out of the bar the tab becomes a window at once and
     that window follows the pointer; over any Tern tab bar that can hold it (its own, the main window's, another
     window's) a line shows the place, and let go there it joins it and the window made during the drag goes (0.14.1: a
@@ -695,9 +696,10 @@ When a new bug is reported and fixed, add it here in the same change.
     with drag-to-reorder): `tabs_tear_off_and_join_on_a_display_right_of_the_main_one`, `…_left_of_the_main_one`,
     `…_above_the_main_one`, `windows_open_on_the_display_of_their_point`; live: two displays, one left of or above the
     main one.
-176. **A tab torn off in full screen stays over it** (owner, 0.12.0: it opened full screen in a new Space). As Chrome
-    (FullScreenAuxiliary, above the others while it follows the drag) and Firefox 155 (no full screen on its first
-    show): a window opened from a full-screen Tern window (a drag, Move Tab to New Window) is shown only after it is told
+176. **A tab torn off in full screen stays over it** (owner, 0.12.0: it opened full screen in a new Space). It is an
+    auxiliary window (FullScreenAuxiliary, above the others while it follows the drag) and is not asked to be full
+    screen at its first show: a window opened from a full-screen Tern window (a drag, Move Tab to New Window) is shown
+    only after it is told
     to stay in that Space; an ordinary window again once no Tern window is full screen (0.14.1: a project window, File →
     New Window and a project moved to a new window, gets a full-screen Space of its own instead: #219). Test:
     `full_screen_windows`; live: full screen.
@@ -818,7 +820,7 @@ When a new bug is reported and fixed, add it here in the same change.
 
 ## More databases (0.14.0)
 
-202. **A new type is picked, then only its fields show** (DBeaver, DataGrip, TablePlus): Add opens on the searchable,
+202. **A new type is picked, then only its fields show**: Add opens on the searchable,
     grouped type picker (Enter picks the first match); a server asks host and port, a file its path (no Connect: it
     opens where it is), an address its URL and key. A wire-compatible database is its own tile with its own port and
     name, through the driver of its protocol. Test: `the_type_picker_shows_only_each_types_fields`.
@@ -878,8 +880,8 @@ When a new bug is reported and fixed, add it here in the same change.
     `a_session_starts_with_its_choice_else_the_apps_default`.
 219. **This Window replaces, New Window is separate** (0.14.2: the question is now This Tab / New Tab, #226; This
     Tab keeps everything said here about This Window; New Window's separate window is File → New Window now) (the owner, 0.14.0: This Window added a tab; New Window's window
-    looked "added as a tab, attached"). Opening a project in a window that shows one asks This Window / New Window, as
-    JetBrains: This Window closes the shown project as closing it does (files saved; work going on, such as Claude
+    looked "added as a tab, attached"). Opening a project in a window that shows one asks This Window / New Window: This
+    Window closes the shown project as closing it does (files saved; work going on, such as Claude
     working, a console with changes not committed or a running task, is asked about first: Close Project goes on,
     Cancel leaves everything as it was; a file of another machine with an open question keeps it) and opens the new
     one in its place; New Window is a separate project window, cascaded at the size
@@ -931,7 +933,7 @@ When a new bug is reported and fixed, add it here in the same change.
     `tern` command and a dropped folder always make a New Tab. Tests: `this_tab_replaces_and_new_tab_adds`,
     `a_remembered_window_choice_becomes_a_tab_choice`, `an_old_open_projects_in_choice_migrates`.
 227. **A tab being sorted is seen moving** (the owner, 0.14.1: "nothing shows it is dragged; it seems stuck until I
-    release"). As Chrome and Safari: once the drag starts the grabbed tab is lifted and follows the pointer along its
+    release"): once the drag starts the grabbed tab is lifted and follows the pointer along its
     bar, kept inside it, above its neighbours; the others slide aside live; let go, it settles into its place. One
     drawing path for every bar (`Workspace::bar_tab`, `ui/tablift.rs`): project, file, session, terminal, database and
     page tabs, the rail, a window of its own; the drag state holds the pointer (`InBar { p }`), and every move that
@@ -1033,15 +1035,15 @@ When a new bug is reported and fixed, add it here in the same change.
     again when shown), and the / commands are read in the background.
 244. **A bar's end buttons are never pushed out** (the owner, 0.14.2: with many tabs the "+" went out of the window).
     Every tab bar is one container (`Workspace::tab_bar`): its tabs in a strip that takes the room the bar has, its
-    end buttons ("+", ⎇, the globe) after it, pinned. As Chrome's scrolling tab strip and VS Code's "shrink" tabs: a
-    tab is its title's width up to 240, shrinks to 80 when the bar is full (title cut with "…"), then the strip scrolls
+    end buttons ("+", ⎇, the globe) after it, pinned. A tab is its title's width up to 240, shrinks to 80 when the bar
+    is full (title cut with "…"), then the strip scrolls
     sideways; the tab shown is scrolled into view when it changes (never while a tab of that bar is sorted). One size
     rule for every row of tabs, in `Workspace::bar_tab`. Tests: `the_plus_stays_with_40_project_tabs`, `…_session_tabs`,
     `…_terminal_tabs`, `…_database_tabs`, `…_page_tabs`, `the_bar_scrolls_with_40_file_tabs`,
     `the_bar_scrolls_with_40_tabs_in_a_window_of_its_own` (900 points wide).
 245. **A cut-off title is seen whole, also by touch**: every tab's tooltip says its full title (a file: its path in the
-    project; a project: its name and where it is; a page: title and address), as VS Code and Chrome show it on every
-    tab; a press held half a second without moving shows the same tooltip under the tab (a finger has no hover), gone
+    project; a project: its name and where it is; a page: title and address), on every tab; a press held half a second
+    without moving shows the same tooltip under the tab (a finger has no hover), gone
     1.5 s after the press ends; a short press shows nothing. Tests: `a_project_tabs_full_title_shows`,
     `a_file_tabs_full_title_shows`, `a_session_tabs_full_title_shows`, `a_terminal_tabs_full_title_shows`,
     `a_database_tabs_full_title_shows`, `a_page_tabs_full_title_shows`, `a_window_tabs_full_title_shows`.
@@ -1090,11 +1092,11 @@ When a new bug is reported and fixed, add it here in the same change.
     (`layers`), never a list of flags; a form goes with its popup; Esc closes every menu and card, wherever the keyboard
     is. Test: `a_page_is_hidden_only_while_something_is_drawn_over_it`.
 255. **The chat starts as the person's settings say, like the standard clients** (0.17.0): `defaultMode` never applied, as
-    Tern always sent its own mode. The order is VS Code's (Tern's setting, the last picked, the person's Claude Code
-    settings on the machine that runs it, Claude Code's default); never a project's; model and effort only when chosen; a
+    Tern always sent its own mode. The order: Tern's setting, the last picked, the person's Claude Code settings on the
+    machine that runs it, Claude Code's default; never a project's; model and effort only when chosen; a
     member of a server never gets Skip permissions from the owner's settings. The rule for every engine: a flag only for a
     person's choice. Tests: `a_new_session_starts_in_the_persons_mode`, `the_start_mode_of_the_persons_settings`,
-    `the_start_mode_follows_vs_codes_order`.
+    `the_start_mode_has_an_order`.
 256. **A machine's old Claude Code is seen and updated from Tern** (the owner: a remote project had no new models): the
     button shows only when it is behind, runs the machine's own update, never by itself; no network or an older Tern there
     shows nothing. Test: `claude_code_is_updated_from_the_chat_and_settings`.
@@ -1125,7 +1127,7 @@ When a new bug is reported and fixed, add it here in the same change.
 262. **A spinner, a cursor or a terminal's line never draws the window again** (0.18.1, the owner: with one running task
     Tern used 167% CPU and typing lagged). Every step of a spinner built the whole window: files, editor, terminal, chat,
     and copied the project's conversations. Now a spinner turns on the graphics card (`kit::spin`), and the window is in
-    parts (`ui/parts.rs`, as Zed's panels) that keep their drawing until their own data changes: what happens often
+    parts (`ui/parts.rs`) that keep their drawing until their own data changes: what happens often
     says which part changed (`redraw(PARTS, cx)`), never `cx.notify()` on the Workspace. Tests: `uitests_parts` (they count
     builds, not time).
 263. **A part of the window is never left behind** (0.18.1): what keeps its drawing must hear of every change (theme, zoom,

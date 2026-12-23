@@ -58,7 +58,7 @@ The Web panel shows web pages inside Tern (native macOS WebKit, Safari's engine)
 - It searches when you press Enter (next) or ⇧Enter (previous), or click ‹ / ›; the page selects and scrolls to the match, wrapping around. Before the first search the bar shows "Enter: next · ⇧Enter: previous"; then "No matches", "1 match" or "N matches" (matches in the page's visible text, upper / lower case ignored).
 - "Done" or Escape closes it.
 
-## Keys and menus (as in Safari)
+## Keys and menus
 
 - Tern's menu bar has, besides the Tern menu: File ("New Tab", "Open Location…", "Close Tab"), Edit ("Undo", "Redo", "Cut", "Copy", "Paste", "Select All", "Find…"), View ("Reload Page"), History ("Back", "Forward"), Bookmarks ("Add Bookmark…").
 - Keys: ⌘T New Tab, ⌘L Open Location, ⌘W Close Tab, ⌘R Reload Page, ⌘[ Back, ⌘] Forward, ⌘D Add Bookmark, ⌘F Find. Except ⌘T (which opens the Web panel from any view) they act only while the Web panel is shown. In the code editor its own keys come first (⌘L Go to Line, ⌘R Replace, ⌘D Duplicate Line, ⌘F Find in File, ⌘W closes the file tab); in the file tree ⌘D duplicates files.

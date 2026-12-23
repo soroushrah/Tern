@@ -228,7 +228,7 @@ their saved data is left unread. Ask Claude to build one again from its words.
   (Agents → Connectors → THIS MACHINE) are settings, never walls.
 - **Variables** in configs: `${NAME}`, `${NAME:-default}` (as `.mcp.json`) or `{{NAME}}`.
 - **Project checks as a Claude Code hook** (`tern_project_checks` with `as_hooks: true`, only when the user wants it):
-  also written as a Stop hook in the project's `.claude/settings.json`, so the CLI and VS Code run them too for
+  also written as a Stop hook in the project's `.claude/settings.json`, so the CLI runs them too for
   everyone in the repository; a failing check makes Claude go on once with what failed. `as_hooks: false` takes it out.
 - What it never does: take a card twice (each card id and version is noted once, kept across restarts); start a card
   that fails its rules; start anything from a look that ended after it was turned Off or deleted; run more than the
@@ -441,8 +441,7 @@ automation's list waits for a person).
 - **Agents → Connectors (N)** of a machine: **Add**: one box, "Paste its URL, its command (npx -y …), a claude mcp add
   line, or its JSON", and **Add** (↩). It takes what a README gives, for any app: a URL (`https://mcp.notion.com/mcp`),
   a command (`npx -y @modelcontextprotocol/server-github`, `KEY=value` words before it become its env), Claude Code's
-  or Claude Desktop's or Cursor's `{"mcpServers": {…}}`, VS Code's `{"servers": {…}}` (comments allowed), Zed's
-  `{"context_servers": {…}}`, one entry `{"command": …}` or `"name": {…}`, a `claude mcp add …` / `claude mcp add-json`
+  `{"mcpServers": {…}}`, `{"servers": {…}}` (comments allowed), `{"context_servers": {…}}`, one entry `{"command": …}` or `"name": {…}`, a `claude mcp add …` / `claude mcp add-json`
   / `codex mcp add …` line, or Codex's TOML `[mcp_servers.<name>]`. The name comes from it (github, notion), else the
   machine names it. A token typed into it (an env value under a name like TOKEN / KEY / SECRET / PASSWORD, an
   Authorization header, an argument that looks like a token) is taken out: it becomes a secret variable of the machine

@@ -33,7 +33,7 @@ Order of checks for each incoming connection:
 
 ## Connecting to a Mac (guest side)
 
-- Globe button in the project tab bar (tooltip "Machines"). With no known machine it opens the dialog "Connect to a machine". Otherwise (0.13.0) it opens the one list of machines, "MACHINES" (as VS Code's Remote Explorer and Finder's Locations):
+- Globe button in the project tab bar (tooltip "Machines"). With no known machine it opens the dialog "Connect to a machine". Otherwise (0.13.0) it opens the one list of machines, "MACHINES":
   - each machine with a dot (green connected, amber connecting / waiting, red not let in, grey not connected), its name, and "short ID (or "server", "codespace · …") · connected · direct, same network, 12 ms", "connecting…", "waiting to be let in", "not let in: tap to connect" (with the reason) or "not connected · tap to connect";
   - next to a connected (or connecting) machine an eject-style "⏏ Disconnect"; next to one not connected "✕" (Forget this machine);
   - under a connected machine: "Open Folder…" (the Open Folder dialog on it), "Terminal" (a shell in its home folder: with the active project's terminals, or below the welcome screen when no project is open), "Docker" (the Docker view on that machine's place, also with no project open), and a server's "Browser on/off", a codespace's "Start again" and "Stop";
@@ -225,20 +225,20 @@ databases panel work there. Nothing to install on the device (no `gh`): the same
   yourself (Stop) stays stopped until you connect to it again. The stop notice then says
   "… · Tern starts it again". There is no "keep it running": GitHub counts use only through its own editor's
   connections, and Tern does not invent activity; a codespace stops at its idle time, and after 12 hours always.
-- (0.11.0) Quitting Tern never stops a codespace (as VS Code): it keeps running until GitHub's idle stop. The first
+- (0.11.0) Quitting Tern never stops a codespace: it keeps running until GitHub's idle stop. The first
   time Tern quits with a codespace running, "Quit Tern?" says "<name> keeps running on GitHub (billed by the hour) until
   its idle stop."; after that ⌘Q asks nothing for it (the red button's "Quit Tern?" still lists it).
 - Later: the codespace stays in the globe's menu ("codespace · GitHub stops it at 14:05" while connected, else
   "codespace · stops 4 h after it starts"); tapping it connects at once if it runs, else starts it again through
   GitHub and connects.
 - **The stop notice** (0.7.4): ten minutes before GitHub stops a connected codespace, Tern shows "GitHub stops <name>
-  at 14:05" (unless it sees use in its own editor: VS Code, the codespace's page on GitHub) with **Start it again
+  at 14:05" (unless it sees use in an editor of GitHub's or on the codespace's page there) with **Start it again
   now** (a fresh idle time; what runs there stops now instead) and **OK**, and a desktop notification. The time is
   GitHub's `last_used_at` plus the idle time, read from GitHub when a device connects (also one another device
   started) and asked again first. Once per stop; the card goes by itself after that time and never covers a question
   Claude waits on.
 - When GitHub stops it: GitHub stops a codespace when it sees no use for its idle time, and it only sees use through
-  its own connections (VS Code, the codespace's web page, `gh codespace ssh`), not work through Tern (tested: a Tern
+  its own connections (GitHub's editors, the codespace's web page, `gh codespace ssh`), not work through Tern (tested: a Tern
   terminal printing every minute did not keep it running). So with only Tern connected a codespace stops its idle
   time after it starts: Tern asks for 4 hours, GitHub's longest (an organization may allow less); the list says
   "GitHub stops it 4 hours after it starts". Tern does not fake activity to keep it running. Stopping keeps

@@ -84,7 +84,7 @@ is the Tern app started as `Tern --server`.
 
 A Tern Server is for one person or a small team that trusts each other: everything runs as the server's one Linux
 user, so anyone with a terminal can reach every file ("Everyone here can reach everything on this server."). People who
-must not see each other's work get a server each (one Tern Server per Linux user or container, as VS Code Remote,
+must not see each other's work get a server each (one Tern Server per Linux user or container,
 Codespaces and Coder do). Tern keeps a team safe from accidents and gives the owner a view and a few limits.
 
 - **People:** each device belongs to a person (a person with a laptop and a tablet is one person). A device paired

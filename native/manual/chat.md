@@ -1,6 +1,6 @@
 # Claude in Tern
 
-Tern's Claude panel runs Claude Code itself: each chat session is its own long-lived Claude Code process in the project's folder (or on the other Mac for a remote project). Tern draws the conversation (Markdown, tool cards with diffs, sub-agents, todo lists), answers Claude Code's permission, question and plan requests with cards, and adds its own tools (tern_help, tern_view, databases, Docker, web panel, Run tasks, terminals). Sessions belong to a project, keep running in the background, and can run in git worktrees. Two engines exist: Stream (the default, `claude -p` with stream-json, like the VS Code extension) and CLI (the real interactive `claude` in a hidden terminal). Tern sends only what the user typed plus pasted images; Claude learns what the user has open by calling tern_view.
+Tern's Claude panel runs Claude Code itself: each chat session is its own long-lived Claude Code process in the project's folder (or on the other Mac for a remote project). Tern draws the conversation (Markdown, tool cards with diffs, sub-agents, todo lists), answers Claude Code's permission, question and plan requests with cards, and adds its own tools (tern_help, tern_view, databases, Docker, web panel, Run tasks, terminals). Sessions belong to a project, keep running in the background, and can run in git worktrees. Two engines exist: Stream (the default, `claude -p` with stream-json) and CLI (the real interactive `claude` in a hidden terminal). Tern sends only what the user typed plus pasted images; Claude learns what the user has open by calling tern_view.
 
 ## Shortcuts for Claude
 
@@ -36,7 +36,7 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 - Color: `/color` alone cycles six colors; `/color <name>` sets red, orange, yellow, green, blue, purple (or violet), pink, cyan (or teal) or gray (or grey); `/color #hex` sets any color.
 - Close: ends that Claude process. Chat sessions are otherwise never ended for being idle (a background shell or agent would die with them).
 - Warm start: focusing an idle session's message box starts Claude early, so MCP servers are connected by the first send.
-- (0.11.0) After an app restart, each session on this device shows its whole conversation again from Claude Code's own transcript (the same one `claude --resume` and VS Code read; taken only when it ends with the same message, else the kept copy stays). Before that, or without a transcript: the last 200 messages of each session come back, slimmed (tool inputs dropped, results cut to 1,500 characters, thinking to 4,000, pasted images dropped); busy sessions come back idle; the Claude conversation itself resumes on the next message. Drafts are kept per session.
+- (0.11.0) After an app restart, each session on this device shows its whole conversation again from Claude Code's own transcript (the same one `claude --resume` reads; taken only when it ends with the same message, else the kept copy stays). Before that, or without a transcript: the last 200 messages of each session come back, slimmed (tool inputs dropped, results cut to 1,500 characters, thinking to 4,000, pasted images dropped); busy sessions come back idle; the Claude conversation itself resumes on the next message. Drafts are kept per session.
 - "Claude stopped unexpectedly. Send another message to resume the conversation.": the process died mid-turn. Queued messages it had not read are re-sent.
 
 ## History, resume, fork, rewind, edit
@@ -114,7 +114,7 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 - Mode chip (click, or ⇧Tab in the box) cycles: "Ask every time" (no color) → "Auto-edit" (clay; accepts file edits) → "Auto" ("Auto (Claude decides)", green) → "Plan" (blue; Claude plans, changes nothing) → "Skip permissions" (red).
 - "Skip permissions" asks first, once per app run: "Skip permissions starts Claude with --dangerously-skip-permissions: it runs any command and edits any file without asking. Continue?" ("Cancel" / "Continue"). After "Continue", switching any session to it again does not ask until Tern restarts.
 - The mode changes live: Claude is told, nothing restarts.
-- (0.17.0) The mode a new session starts in, the first that applies (as the VS Code extension): 1. Settings → Claude "Default permission mode for new sessions" when it is not Default; 2. the mode last picked with the chip and used for a message (Ask, Auto-edit or Auto; Plan and Skip permissions are for that session only); 3. `permissions.defaultMode` in the managed settings or `~/.claude/settings.json` of the machine that runs the session; 4. Claude Code's default for programs (Ask every time). A project's own `.claude/settings*.json` is not read for it. The chip shows the mode; once Claude Code started, the one it says it runs in stays the conversation's.
+- (0.17.0) The mode a new session starts in, the first that applies: 1. Settings → Claude "Default permission mode for new sessions" when it is not Default; 2. the mode last picked with the chip and used for a message (Ask, Auto-edit or Auto; Plan and Skip permissions are for that session only); 3. `permissions.defaultMode` in the managed settings or `~/.claude/settings.json` of the machine that runs the session; 4. Claude Code's default for programs (Ask every time). A project's own `.claude/settings*.json` is not read for it. The chip shows the mode; once Claude Code started, the one it says it runs in stays the conversation's.
 
 ## Model and effort
 
@@ -174,7 +174,7 @@ One rule wherever a path is clicked (the chat, a terminal, a file, a Markdown pr
 
 ## One engine
 
-- (0.15.0) Every session runs one engine, here and on any machine: `claude -p` with stream-json, with CLAUDE_CODE_ARTIFACT=1 so Claude Code's own Artifact tools load, as in the VS Code extension. Live mode and model switches, Tern's tools, prompt suggestions, `--chrome`.
+- (0.15.0) Every session runs one engine, here and on any machine: `claude -p` with stream-json, with CLAUDE_CODE_ARTIFACT=1 so Claude Code's own Artifact tools load. Live mode and model switches, Tern's tools, prompt suggestions, `--chrome`.
 - The CLI engine (the interactive `claude` behind the chat), its "Stream" / "CLI" chip, its screen ("Answer in CLI", `/terminal`, `/cli`), Settings → Claude "Engine", "Live streaming" and "Keep Claude warm", and "Continue in a terminal" are gone. Tern builds nothing in their place: whoever wants Claude Code's own CLI opens a terminal tab and runs `claude` (`claude --resume` lists this project's conversations, Tern's included). A session that ran the CLI engine in an older Tern opens on the one engine, its conversation kept.
 - A command only the interactive CLI has (kind "cli" in the topic "commands": `/design`, `/import`, `/heapdump`, `/reload-skills`, `/extra-usage`…) is not in the / menu; typed anyway, the chat answers in one line: "Run `claude` in a terminal for this one."
 

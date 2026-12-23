@@ -65,8 +65,7 @@ Found per Mac, without opening the IDEs:
 
 ## Go, Rust and Python (0.9.1)
 
-Found where the project is, as GoLand, RustRover and PyCharm (or VS Code's Go, rust-analyzer and Python extensions) find
-them; every command runs in a terminal tab with the project's runtimes (Settings → Runtimes: its Go, its Rust
+Found where the project is; every command runs in a terminal tab with the project's runtimes (Settings → Runtimes: its Go, its Rust
 toolchain, its Python virtualenv).
 - Go (a go.mod at the root, or each module of a go.work): "Run the main package" `go run .`, "Run cmd/api" `go run
   ./cmd/api` for each main package (a folder whose files are `package main` with `func main()`, up to 4 levels down,
@@ -100,7 +99,7 @@ toolchain, its Python virtualenv).
   - The Python of these commands: `python` with a virtualenv (the chosen one, or the project's own found by itself),
     `uv run python` / `poetry run python` / `pdm run python` for a project of theirs without one, else `python3`.
 - A project's own virtualenv (.venv, venv, env, Poetry's) is its terminals' and Run tasks' Python even when nothing is
-  chosen in Settings → Runtimes (VIRTUAL_ENV and its bin/ first on PATH), as VS Code activates it; a choice there wins.
+  chosen in Settings → Runtimes (VIRTUAL_ENV and its bin/ first on PATH); a choice there wins.
   (0.9.1) Not when it cannot run (its `bin/python` links to a Python that is gone: Settings → Runtimes says so under
   Python and offers "Make the virtual environment again", `python3 -m venv --clear .venv`), and never over your own
   environment: conda's (CONDA_PREFIX), a virtualenv already activated where Tern started (VIRTUAL_ENV), or pyenv's
@@ -112,7 +111,7 @@ toolchain, its Python virtualenv).
 ## How a task runs
 
 - Each task gets a new terminal tab named after it, in the project folder, run by the login shell (`$SHELL -l -i -c <command>`). Heavy tasks, tasks that need a tool, and commands Claude runs with tern_run get `JAVA_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `DEVELOPER_DIR` and a PATH starting with the JDK's bin and the SDK's platform-tools.
-- Every terminal tab of the project (tasks, package commands, a plain Terminal, "Open Terminal Here") also gets the project's chosen runtimes (below): their folders first on PATH, and JAVA_HOME, VIRTUAL_ENV (a Python virtualenv), DOTNET_ROOT, RUSTUP_TOOLCHAIN, ANDROID_HOME, DEVELOPER_DIR as they apply. The user's own startup files (Homebrew's shellenv, nvm) cannot put another one first again: zsh reads them through a startup folder of Tern's (ZDOTDIR, as VS Code does; `~/.tern/zsh-shim`, private to the user: mode 0700, checked before each use) that puts the project's first at the end; the shell history stays the user's own (`~/.zsh_history`, or their ZDOTDIR's), and a user without a ZDOTDIR of their own has none again afterwards. Another shell gets it in front of the command. Nothing chosen, or a choice the user's own shell finds first anyway (the same node, PHP, Go or Ruby): a terminal starts exactly as without Tern, with no startup folder of Tern's. A JDK / Android SDK path moved from an older Tern (below) is used by builds and Run tasks as before, not by plain terminals.
+- Every terminal tab of the project (tasks, package commands, a plain Terminal, "Open Terminal Here") also gets the project's chosen runtimes (below): their folders first on PATH, and JAVA_HOME, VIRTUAL_ENV (a Python virtualenv), DOTNET_ROOT, RUSTUP_TOOLCHAIN, ANDROID_HOME, DEVELOPER_DIR as they apply. The user's own startup files (Homebrew's shellenv, nvm) cannot put another one first again: zsh reads them through a startup folder of Tern's (ZDOTDIR; `~/.tern/zsh-shim`, private to the user: mode 0700, checked before each use) that puts the project's first at the end; the shell history stays the user's own (`~/.zsh_history`, or their ZDOTDIR's), and a user without a ZDOTDIR of their own has none again afterwards. Another shell gets it in front of the command. Nothing chosen, or a choice the user's own shell finds first anyway (the same node, PHP, Go or Ruby): a terminal starts exactly as without Tern, with no startup folder of Tern's. A JDK / Android SDK path moved from an older Tern (below) is used by builds and Run tasks as before, not by plain terminals.
 - (0.10.0) Claude's sessions of the project get the same chosen runtimes (and the project's own virtualenv): JAVA_HOME, VIRTUAL_ENV, DEVELOPER_DIR… and PATH with their folders first (here and on a Tern Server). So Claude's `./gradlew build` or `pytest` uses the JDK / venv a Run task uses. A worktree (a worker's, ⌥⌘W) has its project's runtimes in its terminals, Run tasks and Claude, and its project's virtualenv when it has none of its own. The debugger's program and build get the project's network as its terminals do.
 - The terminal panel opens on the new tab. Its header has "Stop" while running or waiting, and when it ends "Run again" (and "Ask Claude to fix" when it failed). Topic terminal.
 - "Run again" starts the tab's command again in a new tab with the same title, the same JDK / Android SDK environment and, for a heavy build, its turn in the heavy-build queue. A multi-step task re-runs only that tab's step; run the task from the Run list to do every step again.

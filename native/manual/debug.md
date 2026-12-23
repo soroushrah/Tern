@@ -1,17 +1,17 @@
 # Debugging
 
-Tern debugs programs the way VS Code and JetBrains IDEs do, with the same Debug Adapter Protocol debuggers: breakpoints in the editor's gutter, a Debug panel with the call stack, variables, watches, breakpoints and a Debug Console, and the usual keys.
+Tern debugs programs with the debuggers people already use (the Debug Adapter Protocol): breakpoints in the editor's gutter, a Debug panel with the call stack, variables, watches, breakpoints and a Debug Console, and the usual keys.
 
 ## Languages and their debuggers
 
 | Language | Debugger | Set up |
 |---|---|---|
-| Node / JavaScript / TypeScript | js-debug (Microsoft's debugger of VS Code, its standalone release) | downloaded on first use (about 1.3 MB, checked against its SHA-256); needs Node |
+| Node / JavaScript / TypeScript | js-debug (Microsoft's JavaScript debugger, its standalone release) | downloaded on first use (about 1.3 MB, checked against its SHA-256); needs Node |
 | Python | debugpy | installed with pip on first use into a virtualenv of Tern's, made with the project's Python (Settings → Runtimes) |
-| PHP | PHP Debug (Xdebug's adapter of VS Code) | downloaded on first use (about 2 MB); needs Node, and Xdebug in the project's PHP |
+| PHP | PHP Debug (Xdebug's own adapter) | downloaded on first use (about 2 MB); needs Node, and Xdebug in the project's PHP |
 | Go | Delve (`dlv dap`) | your own `dlv` if it is on PATH; else Tern asks first, then runs `go install github.com/go-delve/delve/cmd/dlv@latest` into its own folder |
 | Rust / C / C++ / Objective-C / Swift | LLDB (`lldb-dap`) | on a Mac it comes with Apple's developer tools (Xcode or the Command Line Tools; Tern never opens their install dialog: it says to run `xcode-select --install`). On a Linux server `lldb-dap` or `lldb-vscode` from PATH, else Tern asks first and downloads CodeLLDB (about 50 MB) |
-| Java | Microsoft's java-debug (the debugger of VS Code's Java extension), inside the Java helper (Eclipse JDT LS) | downloaded on first use (about 3 MB, from Maven Central, checked against its SHA-256); the Java helper loads it. A Java helper started before it was there restarts once ("The Java helper restarts with the debugger (java-debug): start debugging again when it is ready") |
+| Java | Microsoft's java-debug, inside the Java helper (Eclipse JDT LS) | downloaded on first use (about 3 MB, from Maven Central, checked against its SHA-256); the Java helper loads it. A Java helper started before it was there restarts once ("The Java helper restarts with the debugger (java-debug): start debugging again when it is ready") |
 
 Debuggers live in `~/.tern/debuggers` on the machine that has the project (never system-wide, never with sudo). A download is checked against its SHA-256 and only counts once it is unpacked completely. A big set-up (Delve, CodeLLDB) asks first in the Debug panel: **Set Up** or **Not Now**.
 

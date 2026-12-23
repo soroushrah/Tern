@@ -114,8 +114,9 @@ bug is reported and fixed, add it to the list in the same change.
     automation logic) belongs on the destination, behind the protocol, not in the Mac window;
   - every release's review checks new and changed features against this rule; gaps go into `plans/`.
 - **Standard UI first (rule for every feature).** Do what people already know from the apps they use: macOS (menus,
-  ⌘ keys, Edit menu, Trash, Finder), browsers (tabs with a +, address bar that searches, star, ⌘T / ⌘L / ⌘F),
-  PhpStorm / VS Code (file tree, editor), Safari, DBeaver. Never invent a new way for something that already has a
+  ⌘ keys, Edit menu, Trash, Finder), browsers (tabs with a +, address bar that searches, star, ⌘T / ⌘L / ⌘F), code
+  editors (file tree, editor, breakpoints) and database apps (tables, grids). Never invent a new way for something that
+  already has a
   standard one; add features on top of it, so it stays easy.
 - **No fixed "Mac" in on-screen text (UX rule).** Tern runs on Linux servers and will run on other devices: labels,
   menus and messages never say "Mac" as a fixed word ("Share this Mac", "This Mac's ID"). Use the generic word for the
@@ -133,8 +134,8 @@ bug is reported and fixed, add it to the list in the same change.
   tokens, people, connectors, projects) is a dropdown: `Workspace::dropdown` (`src/ui/dropdown.rs`), never a row of
   buttons that grows with their setup. Choosing several (on/off chips) stays as chips.
 - **Tern must stay fast and use at most 200 MB of memory in total (less for light projects). No feature may break
-  this; if one would, it isn't built that way (hard rule, owner 2026-12-21).** The light standard (Zed, VS Code), not
-  JetBrains' content indexes: a path-only index for file names, text search on demand and streamed with nothing kept,
+  this; if one would, it isn't built that way (hard rule, owner 2026-12-21).** The light standard, no index of
+  every file's content: a path-only index for file names, text search on demand and streamed with nothing kept,
   symbols from the language servers on request, and every collection that can grow bounded. The caps are about Tern's
   own memory only: Tern never limits the person's parallel work (sessions, terminals, builds, installs, helpers), never
   refuses or queues it because of load, and every cap a person may care about is a setting with a standard default.
@@ -149,13 +150,13 @@ bug is reported and fixed, add it to the list in the same change.
   pattern and fix every place in the same change, with one shared solution, not piece by piece as each is reported.
 - **Fix the cause and keep the feature (rule, owner 2026-12-23).** Something slow or broken is fixed where it is wrong,
   found by measuring: never by doing it less often, hiding it, or taking a feature or an ability away. And the fix leaves
-  every feature as it was. Something slow is a bug also when it is just as slow in VS Code: the measure is a fixed
+  every feature as it was. Something slow is a bug also when it is just as slow in other editors: the measure is a fixed
   standard (a key on screen within 16 ms, a click's new content within 100 ms, every frame under 16.7 ms), not another app.
 - **A redesign is allowed when it is the real fix; no temporary or home-made ones (rule, owner 2026-12-24).** The goal is a
   standard structure that is easy to maintain. A big redesign or refactor needs no one's OK, but goes through this gate, and
   its notes go into the pull request. Only taking away or reducing a feature needs the owner's OK: stop and ask.
   1. **Evidence:** measurements that the present structure is the cause, and where it differs from the standard.
-  2. **The standard:** how two or three mature products solve it (Zed, VS Code, JetBrains, the toolkit's own examples),
+  2. **The standard:** how two or three mature products solve it (other editors, the toolkit's own examples),
      with sources.
   3. **Consequences:** what it touches and can break, data and older versions, the way back.
   4. **Old against new by numbers,** on the same tests (speed, memory, processor, behaviour), on a small working piece
@@ -173,6 +174,14 @@ bug is reported and fixed, add it to the list in the same change.
   `native/scripts/measure-redraw.sh` (typing and streaming; with `TERN_MEASURE_MOVES` switching, opening and scrolling).
 - **A list that can grow builds only the rows in view** (0.18.1): rows of one height are a `uniform_list`, others a
   `kit::long_column`. Never a row per item in a scrolling `div`, unless their number has a small limit.
+- **Tern's own files and its own words (rule, owner 2026-12-24).** Nobody may think Tern is a copy of something else.
+  - In a project Tern writes only into `.tern/` (tasks, debug configurations, snippets, queries), in a simple documented
+    form. Files another editor left there (`.vscode/tasks.json`, `launch.json`, `*.code-snippets`) are read, never
+    written. (`.claude/`, `.devcontainer/` and `.git/` are Claude Code's, Codespaces' and git's own, for what they do.)
+  - No other product's name describes Tern: not on screen, in the manual, the site, the release notes, comments, names in
+    the code or tests. Say what it does. A name stays only where it is the real thing a person has or a license asks for:
+    the shortcut presets and import, connections found in another app, a font, a license, a type a file must have. The
+    test `no_other_products_name_describes_tern` has the short list of files where they may be.
 - No feature may get worse than it was.
 - Stability over features: test with real data before calling something done.
 - **Never rely on the maintainer's Mac (rule for code and tests).** People's Macs differ (shell files, PATH, Homebrew or

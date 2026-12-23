@@ -6,7 +6,7 @@ body:
     id: what
     attributes:
       label: What would you like
-      description: What you want to do, and how you do it today (for example, in PhpStorm or the Claude Code CLI).
+      description: What you want to do, and how you do it today (for example, in another editor or the Claude Code CLI).
     validations:
       required: true
   - type: textarea
