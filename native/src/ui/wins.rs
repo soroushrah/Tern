@@ -943,6 +943,7 @@ impl Workspace {
         self.wins.min_with.retain(|(a, b)| *a != id && *b != id);
         if let Some(h) = w.h.gpui { if !self.wins.closing.remove(&id) { cx.defer(move |cx| { let _ = h.update(cx, |_, window, _| window.remove_window()); }); } }
         self.wins_changed(cx);
+        cx.notify(); // (its tabs show where they live again)
     }
     /// The red button of a window of its own: its tabs close as closing them would (an unsaved file is saved, a file
     /// with an open question or a console with changes not committed stays and says why). True: the window closes.
@@ -1261,7 +1262,7 @@ impl Workspace {
                 self.gx_frame(window, cx); self.run_frame(window, cx);
                 self.part(id, Part::Center, cx)
             }
-            "session" if self.project().is_some() => self.part(id, Part::Claude, cx),
+            "session" if self.project().is_some() => self.claude_frame(id, window, cx),
             "db" | "web" => self.part(id, Part::Center, cx),
             "term" => self.part(id, Part::Term, cx),
             "view" if self.project().is_some() || piece.id != "review" => match piece.id.as_str() {

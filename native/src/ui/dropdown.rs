@@ -15,13 +15,15 @@ use std::rc::Rc;
 pub struct Item { pub value: String, pub label: String, pub note: String }
 pub fn item(value: impl Into<String>, label: impl Into<String>) -> Item { Item { value: value.into(), label: label.into(), note: String::new() } }
 
+/// A window, a part of it (ui/parts.rs; 0: around them), and that part's view (a session's message box: one of several).
+type Place = (u64, u8, Option<gpui_kit::EntityId>);
 thread_local! {
-    /// The parts of the windows (ui/parts.rs; 0: around them) whose last drawing has the open list's button in it.
-    static OPENER_IN: std::cell::RefCell<std::collections::HashSet<(u64, u8)>> = Default::default();
-    static DRAWING_IN: std::cell::Cell<(u64, u8)> = const { std::cell::Cell::new((0, 0)) };
+    /// The parts of the windows whose last drawing has the open list's button in it.
+    static OPENER_IN: std::cell::RefCell<std::collections::HashSet<Place>> = Default::default();
+    static DRAWING_IN: std::cell::Cell<Place> = const { std::cell::Cell::new((0, 0, None)) };
 }
 /// Part `part` of window `win` is built from here on: what its last drawing had is said again.
-pub fn drawing_in(win: u64, part: u8) { DRAWING_IN.with(|c| c.set((win, part))); OPENER_IN.with(|o| { o.borrow_mut().remove(&(win, part)); }); }
+pub fn drawing_in(win: u64, part: u8, view: Option<gpui_kit::EntityId>) { DRAWING_IN.with(|c| c.set((win, part, view))); OPENER_IN.with(|o| { o.borrow_mut().remove(&(win, part, view)); }); }
 fn opener_drawn() { OPENER_IN.with(|o| { o.borrow_mut().insert(DRAWING_IN.with(|c| c.get())); }); }
 type OnPick = Rc<dyn Fn(&mut Workspace, String, &mut Context<Workspace>)>;
 /// The open dropdown (one at a time): where its list opens, its items, what is chosen, and what a pick does.
@@ -71,7 +73,7 @@ impl Workspace {
         let gone = gpui_kit::canvas(move |_, _, cx| {
             let _ = ws.update(cx, |w, cx| {
                 let shown = w.parts_shown();
-                let there = OPENER_IN.with(|o| o.borrow().iter().any(|(x, p)| *x == win && (*p == 0 || shown & (1 << *p) != 0)));
+                let there = OPENER_IN.with(|o| o.borrow().iter().any(|(x, p, _)| *x == win && (*p == 0 || shown & (1 << *p) != 0)));
                 if !there { let i3 = i2.clone(); cx.spawn(async move |w, cx| { let _ = w.update(cx, |w, cx| { if w.dd.as_ref().is_some_and(|d| d.id == i3) { w.dd = None; cx.notify(); } }); }).detach(); }
             });
         }, |_, _, _, _| {}).absolute().size_0();

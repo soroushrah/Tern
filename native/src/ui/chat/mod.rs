@@ -13,6 +13,7 @@ use crate::core::session::Status;
 use crate::core::store::Session;
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
+use crate::ui::parts::{BOX, OVER, TALK};
 use crate::ui::shell::{hex, Workspace};
 use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 use scroller::{chat_scroller, ChatScrollerState};
@@ -64,7 +65,6 @@ pub enum Row { Msg(usize), Activity, BgAgents }
 pub struct PaneUi {
     pub input: Entity<TextareaState>,
     pub scroller: Entity<ChatScrollerState>,
-    pub list: Entity<ChatList>,
     pub rows: Rc<Vec<Row>>,
     pub fps: Vec<u64>,
     pub ui_ver: u64, pub seen_ver: u64,
@@ -78,7 +78,8 @@ pub struct PaneUi {
     pub pending_text: RefCell<Option<String>>,
     pub open: HashMap<String, bool>,
     pub expand_all: bool, pub focus_mode: bool,
-    pub find: Option<Entity<InputState>>, pub find_only: bool, pub find_cur: usize,
+    pub find: Option<Entity<InputState>>, pub find_only: bool, pub find_cur: usize, /// what is searched, and how often it is in each message (`find_hits`)
+    hits: RefCell<(String, HashMap<usize, (std::sync::Arc<Msg>, usize)>)>,
     pub agent: Option<String>, pub task: Option<String>,
     pub sel: usize, pub dismissed: bool, pub menu_key: String,
     pub hist_idx: isize, pub hist_draft: String,
@@ -142,30 +143,18 @@ fn merged_think_ms(l: &Msgs, k: usize) -> u64 {
     while i > 0 && merges_into_next(l, i - 1) { if let Some(Msg::Thinking { ms: Some(m), .. }) = l.get(i - 1) { ms += m; } i -= 1; }
     ms
 }
-/// What a session's conversation view shows; rebuilt only when one of these changes (`key`).
-pub struct ListSnap {
-    pub key: u64, sid: String, ws: gpui_kit::WeakEntity<Workspace>, scroller: Entity<ChatScrollerState>, rows: Rc<Vec<Row>>, sess: Rc<Session>, t: Theme, cfont: &'static str, multi: bool,
+/// What one drawing of a session's conversation shows (its rows are built as they come into view).
+struct ListSnap {
+    sid: String, ws: gpui_kit::WeakEntity<Workspace>, scroller: Entity<ChatScrollerState>, rows: Rc<Vec<Row>>, sess: Rc<Session>, t: Theme, cfont: &'static str, multi: bool,
     expand: bool, open: HashMap<String, bool>, show_thinking: bool, one_line: bool, chat_size: f32, ask: HashMap<String, AskUi>, tapped: Option<usize>,
     plan_fb: HashMap<String, Entity<gpui_component::input::InputState>>, ask_inputs: HashMap<String, (Vec<Entity<gpui_component::input::InputState>>, gpui_kit::FocusHandle)>, find_q: String,
 }
-#[cfg(test)] thread_local! { pub static LIST_RENDERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
-/// (tests) What a conversation shows is put together again although nothing says it changed (`checked_frame`: a change
-/// that `key` misses shows as a difference).
-#[cfg(test)] thread_local! { pub static ANEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-/// A session's conversation, as a cached view (see `pane`).
-#[derive(Default)]
-pub struct ChatList { pub snap: Option<Rc<ListSnap>>, /// turns with each new `snap`
-    turn: bool, settle: Rc<std::cell::Cell<bool>>, /// something of the panel (a screen, a menu) is over it where the pointer is
-    covered: Rc<std::cell::Cell<bool>> }
-impl Render for ChatList {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(test)] LIST_RENDERS.with(|c| c.set(c.get() + 1));
-        crate::ui::kit::drawing(cx.entity_id()); // (the times that run in it: only this conversation is drawn again)
-        let hover = crate::ui::parts::pointer_leaves(cx.entity_id(), self.settle.clone());
-        let Some(sn) = self.snap.clone() else { return div().size_full().into_any_element() };
+#[cfg(test)] thread_local! { pub static LIST_RENDERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; pub static FIND_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+/// The rows of a conversation, in its scrolling list.
+fn talk_rows(sn: Rc<ListSnap>, window: &mut Window, cx: &mut App) -> AnyElement {
         let scroller = sn.scroller.clone();
         { let (rows, sid) = (sn.rows.clone(), sn.sid.clone()); scroller.read(cx).set_ready(move |ix, cx| match rows.get(ix) { Some(Row::Msg(k)) => rows::row_ready(&sid, *k, cx), _ => true }); }
-        div().size_full().relative().flex().flex_col().pt(px(12.)).child(hover).child(div().flex_1().min_h_0().child(chat_scroller(SharedString::from(format!("stream-{}", sn.sid)), &scroller, "↓ Latest", move |i: usize, _window: &mut Window, cx: &mut App| {
+        div().size_full().relative().flex().flex_col().pt(px(12.)).child(div().flex_1().min_h_0().child(chat_scroller(SharedString::from(format!("stream-{}", sn.sid)), &scroller, "↓ Latest", move |i: usize, _window: &mut Window, cx: &mut App| {
             rows::FIND_Q.with(|f| *f.borrow_mut() = sn.find_q.clone());
             let Some(row) = sn.rows.get(i).cloned() else { return div().into_any_element() };
             let s = &sn.sess; let tt = sn.t;
@@ -187,7 +176,6 @@ impl Render for ChatList {
             };
             div().w_full().flex().justify_center().pb(px(12.)).font_family(sn.cfont).child(div().w_full().max_w(px(920.)).px(px(if sn.multi { 12. } else { 14. })).min_w_0().child(el)).into_any_element()
         }, window, cx))).into_any_element()
-    }
 }
 
 fn fp(m: &Msg) -> u64 {
@@ -226,16 +214,14 @@ impl Workspace {
                 // conversation again
                 if !v.is_empty() && w.sess(&s1).is_some_and(|s| s.convo.suggestion.is_some()) { if let Some(s) = w.sess_mut(&s1) { s.convo.suggestion = None; } }
                 if let Some(ui) = w.panes_ui.get_mut(&s1) { let key = menu_key(&v); if key != ui.menu_key { ui.menu_key = key; ui.sel = 0; ui.dismissed = false; } }
-                w.redraw(w.chat_parts(), cx);
+                // (its menus over the conversation come and go with what is typed)
+                w.redraw_in(&s1, BOX.and(TALK), cx);
             }
             InputEvent::Focus => { if w.sess(&s2).is_some_and(|s| !is_busy(s)) { w.warm(&s2); } }
             _ => {}
         });
-        // (its cursor blinks: the box tells GPUI by itself)
-        cx.observe(&input, |w, _, cx| w.parts_told(crate::ui::parts::CLAUDE, cx)).detach();
-        let list = cx.new(|cx| { cx.subscribe(&scroller, |_: &mut ChatList, _, _: &scroller::Moved, cx| cx.notify()).detach(); ChatList::default() });
-        self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, list, rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, tapped: None, press: None, hover_msg: None, press_hover: None, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
-            find: None, find_only: false, find_cur: 0, agent: None, task: None, sel: 0, dismissed: false, menu_key: String::new(), hist_idx: -1, hist_draft: String::new(), imgs: vec![], improving: false, undo_text: None,
+        self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, tapped: None, press: None, hover_msg: None, press_hover: None, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
+            find: None, find_only: false, find_cur: 0, hits: Default::default(), agent: None, task: None, sel: 0, dismissed: false, menu_key: String::new(), hist_idx: -1, hist_draft: String::new(), imgs: vec![], improving: false, undo_text: None,
             hide_changed: 0, show_done: false, screen: None, picker: None, ask: HashMap::new(), ask_inputs: HashMap::new(), plan_fb: HashMap::new(), chord_x: 0, vim_normal: false, vim_pending: false, mention: None, mention_ask: None, fm_scroll: Default::default(), status_line: String::new(), status_key: (u64::MAX, Status::Idle),
             screen_input: None, admin: Default::default(), screen_data: None, placeholder: "Ask Claude…", _subs: vec![sub], comp_w: Rc::new(std::cell::Cell::new(0.)), more_menu: false, sel_scope: gpui_base::TextSelectionScopeId::new() });
     }
@@ -583,7 +569,8 @@ impl Workspace {
     }
 
     // ---------------------------------------------------------------- drawing
-    pub fn claude_panel(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The session tabs, the account and the layout buttons over the chats (a part of its own: `parts::Part::Claude`).
+    pub fn claude_head(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let gw = self.wins.cur_id();
         // (0.15.0) without the sessions' messages (each pane reads its own): every message was copied at every frame
         let Some(p) = self.project_chat_copy() else { return div().into_any_element() };
@@ -630,7 +617,7 @@ impl Workspace {
             .when(on, |d| d.bg(t.clay)).when(!on, |d| d.hover(|x| x.bg(t.hover))).child(gpui_kit::svg().path(SharedString::from(format!("tern/sp{s}.svg"))).w(px(18.)).h(px(14.)).text_color(if on { t.on_clay } else { t.mu }))
             .on_click(cx.listener(move |w, _, _, cx| w.set_split(s, cx))) });
         let can_max = self.saved.layout.claude_dock == "side" && !p.tabs.is_empty(); let max = self.saved.layout.claude_max; let side = self.saved.layout.claude_dock == "side";
-        let head = div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd)
+        div().size_full().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd)
             // (0.15.0) the one tab bar: "+" and "⎇" stay at its end however many sessions are open
             .child(self.tab_bar(gw, "session", "stabs", shown_at, tabs, vec![
                 iconbtn(t).id("new-session").relative().child(probe("new-session")).hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("New session").build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.new_session_ui(cx); })).into_any_element(),
@@ -650,38 +637,114 @@ impl Workspace {
                     .on_click(cx.listener(|w, _, _, cx| w.open_db(cx))) }) })
             .child(div().flex().gap(px(2.)).p(px(3.)).rounded(px(10.)).bg(t.chip).mr(px(6.)).children(splits))
             .when(can_max, |d| d.child(iconbtn(t).id("cmax").hover(|s| s.bg(t.hover)).child(icon(if max { "shrink" } else { "expand" }, 16., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.saved.layout.claude_max = !w.saved.layout.claude_max; w.chat.dirty = true; cx.notify(); }))))
-            .child(iconbtn(t).id("cdock").hover(|s| s.bg(t.hover)).child(icon(if side { "dockbottom" } else { "dockside" }, 16., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.saved.layout.claude_dock = if w.saved.layout.claude_dock == "side" { "bottom".into() } else { "side".into() }; w.chat.dirty = true; cx.notify(); })));
-        let ids2: Vec<Option<String>> = if ids.is_empty() { vec![None] } else { ids.iter().cloned().map(Some).collect() };
-        let multi = ids.len() > 1;
+            .child(iconbtn(t).id("cdock").hover(|s| s.bg(t.hover)).child(icon(if side { "dockbottom" } else { "dockside" }, 16., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.saved.layout.claude_dock = if w.saved.layout.claude_dock == "side" { "bottom".into() } else { "side".into() }; w.chat.dirty = true; cx.notify(); }))).into_any_element()
+    }
+    /// The sessions side by side in the window drawing now (none: a window of its own with one session, or no project).
+    fn panes_shown(&self) -> Vec<String> { self.project().map(|p| pane_ids(p).into_iter().filter(|x| !self.wins.elsewhere("session", x)).collect()).unwrap_or_default() }
+    /// Claude's panel in window `win`: the boxes its parts are in, built with the window's root at every frame of it, so it
+    /// copies and computes nothing. What it holds are parts side by side, each kept until its own data changes
+    /// (ui/parts.rs).
+    pub fn claude_frame(&mut self, win: u64, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.theme();
+        // what a message box's width comes from: it is measured again when this changes
+        let room = { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); let l = &self.saved.layout; let v = window.viewport_size();
+            for x in [f32::from(v.width), f32::from(v.height), l.tree, l.db, l.claude, l.claude_h, crate::ui::kit::zoom()] { x.to_bits().hash(&mut h); }
+            (&l.claude_dock, l.claude_max, self.saved.show_tree, self.term_auto_full, self.center as u8, self.editx.zen.is_some(), self.project().map(|p| (&p.split, p.tabs.is_empty()))).hash(&mut h); h.finish() };
+        // (0.12.0) a window of its own with one session
+        if let Some(sid) = self.wins.cur_piece().filter(|p| p.kind == "session").map(|p| p.id.clone()) {
+            return div().flex_1().min_w_0().min_h_0().flex().child(island(t).size_full().child(self.pane(t, win, Some(sid), 0, false, room, window, cx))).into_any_element()
+        }
+        let Some(split) = self.project().map(|p| p.split.clone()) else { return div().flex_1().into_any_element() };
+        let ids = self.panes_shown(); let multi = ids.len() > 1;
+        let ids: Vec<Option<String>> = if ids.is_empty() { vec![None] } else { ids.into_iter().map(Some).collect() };
         let mut cells: Vec<AnyElement> = vec![];
-        for (i, id) in ids2.iter().enumerate() { cells.push(self.pane(t, &p, id.clone(), i, multi, window, cx)); }
-        let grid: AnyElement = match (p.split.as_str(), cells.len()) {
+        for (i, id) in ids.into_iter().enumerate() { cells.push(self.pane(t, win, id, i, multi, room, window, cx)); }
+        let grid: AnyElement = match (split.as_str(), cells.len()) {
             (_, 1) => div().flex_1().min_h_0().flex().children(cells).into_any_element(),
             ("2r", _) => div().flex_1().min_h_0().flex().flex_col().gap(px(8.)).p(px(8.)).children(cells).into_any_element(),
             ("3", 3) => { let mut it = cells.into_iter(); let (a, b, c) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap()); div().flex_1().min_h_0().flex().flex_col().gap(px(8.)).p(px(8.)).child(div().flex_1().min_h_0().flex().gap(px(8.)).child(a).child(b)).child(div().flex_1().min_h_0().flex().child(c)).into_any_element() }
             ("4", 4) => { let mut it = cells.into_iter(); let v: Vec<AnyElement> = it.by_ref().collect(); let mut v = v.into_iter(); div().flex_1().min_h_0().flex().flex_col().gap(px(8.)).p(px(8.)).child(div().flex_1().min_h_0().flex().gap(px(8.)).child(v.next().unwrap()).child(v.next().unwrap())).child(div().flex_1().min_h_0().flex().gap(px(8.)).child(v.next().unwrap()).child(v.next().unwrap())).into_any_element() }
             _ => div().flex_1().min_h_0().flex().gap(px(8.)).p(px(8.)).children(cells).into_any_element(),
         };
-        island(t).size_full().child(head).child(grid).into_any_element()
+        let head = self.part(win, crate::ui::parts::Part::Claude, cx);
+        div().flex_1().min_w_0().min_h_0().flex().child(island(t).size_full().child(div().h(px(44.)).flex_none().w_full().flex().child(head)).child(grid)).into_any_element()
     }
-
-    /// (0.12.0) One session's pane by itself (a window of its own).
+    /// A session's version: another one when its conversation shows something else. (What an answer, a card, a tap or a
+    /// setting changes is counted: `sess_mut`, `ui_ver`; the messages are compared by pointer, `core/msgs.rs`.)
+    pub fn talk_ver(&self, sid: &str) -> u64 {
+        use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new();
+        let Some(u) = self.panes_ui.get(sid) else { return 0 };
+        if let Some(s) = self.sess(sid) { for m in s.convo.msgs.shared() { (std::sync::Arc::as_ptr(m) as usize).hash(&mut h); } }
+        (self.chat.sess_ver.get(sid), u.ui_ver, u.expand_all, u.find.is_some(), u.find_only, u.focus_mode).hash(&mut h);
+        let st = &self.saved.settings;
+        (st.show_thinking, st.tool_one_line, st.chat_size.to_bits(), &st.chat_font, &st.theme, self.light()).hash(&mut h);
+        // what lies over it: what is lit under the pointer goes dark under it, and is lit again when it closes
+        (u.agent.is_some(), u.screen.is_some(), u.picker, self.confirm_bypass_for.as_deref() == Some(sid), u.dismissed || u.menu_key.is_empty(), u.more_menu, self.layers_cover).hash(&mut h);
+        h.finish()
+    }
+    /// One session's box: its border, its drag and drop, and its parts inside it.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn pane_pub(&mut self, t: &Theme, p: &crate::core::store::Project, sid: Option<String>, index: usize, multi: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement { self.pane(t, p, sid, index, multi, window, cx) }
-    fn pane(&mut self, t: &Theme, p: &crate::core::store::Project, sid: Option<String>, index: usize, multi: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn pane(&mut self, t: &Theme, win: u64, sid: Option<String>, index: usize, multi: bool, room: u64, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use crate::ui::parts::Part;
         let Some(sid) = sid else {
+            let name = self.project().map(|p| p.name.clone()).unwrap_or_default();
             return div().flex_1().flex().items_center().justify_center().text_color(t.fa).child(div().flex().flex_col().items_center().gap(px(6.)).child(div().mb(px(8.)).child(claude_mark(44., None))).child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child("Claude"))
-                .child(div().child(format!("Start a session. Each session is its own Claude Code process in {}.", p.name))).child(primary(t).id("new-sess-big").mt(px(14.)).child("New session").on_click(cx.listener(|w, _, _, cx| { w.new_session_ui(cx); })))).into_any_element();
+                .child(div().child(format!("Start a session. Each session is its own Claude Code process in {name}."))).child(primary(t).id("new-sess-big").mt(px(14.)).child("New session").on_click(cx.listener(|w, _, _, cx| { w.new_session_ui(cx); })))).into_any_element();
         };
+        if self.sess(&sid).is_none() { return div().into_any_element() }
         self.ensure_pane(&sid, window, cx);
         // (0.12.0) its box works in whichever window shows it
         { let inp = self.panes_ui[&sid].input.clone(); self.adopt_textarea(&inp, window, cx); }
+        let Some(s) = self.sess(&sid) else { return div().into_any_element() };
+        let (empty, still, wt) = (s.convo.msgs.is_empty(), s.convo.msgs.is_empty() && !is_busy(s), s.wt.is_some());
+        let active = self.project().and_then(|p| p.active_session.clone());
+        let focused = active.as_deref() == Some(sid.as_str());
+        // Chats side by side: only the one the pointer is over takes part in a text selection, so a drag in one never
+        // selects text in another. The window keeps its own (default) selection scope active, so the others get a
+        // scope of their own, where nothing can be selected.
+        let scope = self.panes_ui.get(&sid).map(|u| u.sel_scope).unwrap_or_default();
+        let inert = multi && self.chat.sel_pane.clone().or(active).as_deref() != Some(sid.as_str());
+        let header = (multi || wt).then(|| self.pane_header(t, &sid, index, multi, cx));
+        let find = self.panes_ui[&sid].find.is_some().then(|| self.part_high(win, Part::Find, &sid, room, cx));
+        let stream = if still { div().flex_1().min_h_0().into_any_element() } else { self.part_talk(win, &sid, u64::from(multi) | u64::from(inert) << 1, cx) };
+        let jump = (!empty).then(|| self.jump_buttons(t, &sid, cx));
+        let dock = self.part_high(win, Part::Box, &sid, room, cx);
+        let cover = { let u = &self.panes_ui[&sid]; u.agent.is_some() || u.screen.is_some() || u.picker.is_some() || self.confirm_bypass_for.as_deref() == Some(sid.as_str()) }.then(|| self.part_cover(win, &sid, cx));
+        let sid3 = sid.clone(); let sid4 = sid.clone();
+        let pane_ix = index; let tdrop = *t;
+        let sid5 = sid.clone(); let sid6 = sid.clone(); let sid7 = sid.clone();
+        use gpui_base::ElementExt as _;
+        let el = div().id(SharedString::from(format!("pane-{sid}"))).key_context("Pane")
+            // a press anywhere in the chat puts away an older message's buttons (a press on a message shows its own:
+            // its own handler comes after this one)
+            .capture_any_mouse_down(cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, _| { if let Some(u) = w.ui(&sid6) { u.press = Some(e.position); u.press_hover = u.hover_msg; } }))
+            .capture_any_mouse_up(cx.listener(move |w, e: &gpui_kit::MouseUpEvent, _, cx| { if let Some(u) = w.ui(&sid7) { let tap = u.press.take().is_some_and(|p| (p.x - e.position.x).abs() < gpui_kit::px(5.) && (p.y - e.position.y).abs() < gpui_kit::px(5.)); u.press = tap.then_some(e.position); if tap && u.tapped.take().is_some() { u.ui_ver += 1; w.redraw(w.chat_parts(), cx); } } }))
+            .on_mouse_move(cx.listener(move |w, e: &gpui_kit::MouseMoveEvent, _, cx| { if e.pressed_button.is_none() && w.chat.sel_pane.as_deref() != Some(sid5.as_str()) { w.select_in_pane(&sid5, cx); } }))
+            .when(multi, |d| d.drag_over::<PaneDrag>(move |st, dr: &PaneDrag, _, _| if dr.from != pane_ix { st.border_color(tdrop.clay).bg(tdrop.clay.opacity(0.06)) } else { st })
+                .on_drop(cx.listener(move |w, dr: &PaneDrag, _, cx| { if dr.from != pane_ix { w.swap_panes(dr.from, pane_ix, cx); } }))).relative().flex_1().min_w_0().min_h_0().flex().flex_col().rounded(px(14.))
+            .when(multi, |d| d.bg(t.island2).border_1().border_color(if focused { t.clay.opacity(0.55) } else { t.bd }).overflow_hidden().when(!focused, |d| d.opacity(0.93)))
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, _, _, cx| { if w.project().and_then(|p| p.active_session.clone()).as_deref() != Some(sid3.as_str()) { w.set_session(&sid3, cx); } }))
+            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|w, _, window, cx| { // copy on select, like the CLI
+                if !w.saved.settings.copy_on_select { return }
+                cx.defer_in(window, |w, window, cx| { if gpui_base::TextSelection::has_selection(window, cx) { let t = gpui_base::TextSelection::selected_text(window, cx); if !t.trim().is_empty() { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); w.flash("Copied", cx); } } });
+            }))
+            .on_action(cx.listener(move |w, _: &CStop, _, cx| { if w.sess(&sid4).is_some_and(is_busy) { w.stop(&sid4, cx); } else { cx.propagate(); } }))
+            .children(header)
+            .children(find)
+            .child(stream)
+            .children(jump)
+            .child(dock)
+            .children(cover);
+        if inert { el.text_selection_scope(scope).into_any_element() } else { el.into_any_element() }
+    }
+    /// A session's conversation (`parts::Part::Talk`).
+    pub fn talk(&mut self, t: &Theme, sid: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        #[cfg(test)] LIST_RENDERS.with(|c| c.set(c.get() + 1));
+        rows::md_new_frame();
+        let sid = sid.to_string();
         // (its messages are shared, not copied: core/msgs.rs)
-        let Some(s) = self.sess(&sid).cloned().map(Rc::new) else { return div().into_any_element() };
-        let focused = p.active_session.as_deref() == Some(sid.as_str());
-        // apply a text set from outside (Edit on a message, rewind) where the window is at hand
-        if let Some(txt) = self.panes_ui[&sid].pending_text.borrow_mut().take() { let inp = self.panes_ui[&sid].input.clone(); inp.update(cx, |st, cx| { st.set_value(txt, window, cx); let end = st.value().len(); st.set_selected_range(end..end, cx); st.focus(window, cx); }); }
-        self.refresh_status_line(&sid, &s, cx);
+        let Some(s) = self.sess(&sid).cloned().map(Rc::new).filter(|_| self.panes_ui.contains_key(&sid)) else { return div().into_any_element() };
+        let multi = self.wins.cur_piece().is_none_or(|p| p.kind != "session") && self.panes_shown().len() > 1;
         // a question waiting for you: its "something else" fields, and the keyboard goes to the card (like today)
         for m in &s.convo.msgs { if let Msg::Ask { id, questions, state: crate::core::claude::AskState::Pending, .. } = m {
             if self.panes_ui[&sid].ask_inputs.contains_key(id) { continue }
@@ -706,6 +769,7 @@ impl Workspace {
         // rows of the conversation, and which of them changed since the last frame
         let (find_q, find_only, focus_mode) = { let u = &self.panes_ui[&sid]; (u.find.as_ref().map(|f| f.read(cx).value().to_lowercase()), u.find_only, u.focus_mode) };
         rows::FIND_Q.with(|f| *f.borrow_mut() = find_q.clone().unwrap_or_default());
+        let hits = match &find_q { Some(q) if find_only => self.find_hits(&sid, q), _ => vec![] };
         let mut rows: Vec<Row> = vec![]; let mut fps: Vec<u64> = vec![];
         let card_ids: std::collections::HashSet<String> = s.convo.msgs.iter().filter_map(|m| match m { Msg::Ask { tool_use_id: Some(x), .. } | Msg::Plan { tool_use_id: Some(x), .. } => Some(x.clone()), _ => None }).collect();
         for (i, m) in s.convo.msgs.iter().enumerate() {
@@ -713,7 +777,7 @@ impl Workspace {
             if let Msg::Tool(x) = m { if (x.name == "AskUserQuestion" || x.name == "ExitPlanMode") && card_ids.contains(&x.id) { continue } }
             // thinking without text right before more thinking: one line for both ("Thought for 17s")
             if merges_into_next(&s.convo.msgs, i) { continue }
-            if let (Some(q), true) = (&find_q, find_only) { if !q.is_empty() && (matches!(m, Msg::Turn { .. } | Msg::Checkpoint { .. }) || !serde_json::to_string(m).unwrap_or_default().to_lowercase().contains(q.as_str())) { continue } }
+            if let (Some(q), true) = (&find_q, find_only) { if !q.is_empty() && (matches!(m, Msg::Turn { .. } | Msg::Checkpoint { .. }) || hits.get(i).is_none_or(|n| *n == 0)) { continue } }
             rows.push(Row::Msg(i)); fps.push(fp(m));
         }
         let busy = is_busy(&s);
@@ -745,86 +809,39 @@ impl Workspace {
         }
         rows::MD_OPEN.with(|m| *m.borrow_mut() = Some(cx.weak_entity()));
         let cfont = chat_font(&self.saved.settings.chat_font);
-        let stream: AnyElement = if s.convo.msgs.is_empty() && !busy {
-            div().flex_1().min_h_0().into_any_element()
-        } else {
-            // The conversation is its own cached view: GPUI reuses its last drawing until it is told something it shows
-            // changed. Without this, every redraw anywhere in the window (a spinner step, a word from Claude in another
-            // session, a keystroke) rebuilt, measured and painted every visible chat, tables and all.
-            let key = {
-                use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new();
-                let u = &self.panes_ui[&sid];
-                u.fps.hash(&mut h); u.ui_ver.hash(&mut h); u.expand_all.hash(&mut h); u.find.is_some().hash(&mut h);
-                self.chat.sess_ver.get(&sid).hash(&mut h); busy.hash(&mut h); multi.hash(&mut h);
-                self.saved.settings.show_thinking.hash(&mut h); self.saved.settings.tool_one_line.hash(&mut h); self.saved.settings.chat_size.to_bits().hash(&mut h); cfont.hash(&mut h);
-                self.saved.settings.theme.hash(&mut h); find_q.hash(&mut h); format!("{:?}", t.tx).hash(&mut h); self.parts.chat_epoch.hash(&mut h);
-                h.finish()
-            };
-            let list = self.panes_ui[&sid].list.clone();
-            #[cfg(test)] let anew = ANEW.with(|a| a.get()); #[cfg(not(test))] let anew = false;
-            if anew || list.read(cx).snap.as_ref().map(|x| x.key) != Some(key) {
-                let u = &self.panes_ui[&sid];
-                let snap = ListSnap { key, sid: sid.clone(), ws: cx.weak_entity(), scroller: u.scroller.clone(), rows: u.rows.clone(), sess: s.clone(), t: *t, cfont, multi,
-                    expand: u.expand_all || u.find.is_some(), open: u.open.clone(), show_thinking: self.saved.settings.show_thinking, one_line: self.saved.settings.tool_one_line, chat_size: self.saved.settings.chat_size,
-                    ask: u.ask.clone(), plan_fb: u.plan_fb.clone(), ask_inputs: u.ask_inputs.clone(), find_q: find_q.clone().unwrap_or_default(), tapped: u.tapped };
-                list.update(cx, |l, _| { if l.snap.as_ref().map(|x| x.key) != Some(key) { l.turn = !l.turn; } l.snap = Some(Rc::new(snap)); });
-            }
-            // A view told of a change while the window draws hears it a frame late. GPUI also builds a view again when the
-            // opacity around it differs: by the last bits, which no eye or screen can tell, with each change.
-            let same = if list.read(cx).turn { 1. - f32::EPSILON * 2. } else { 1. };
-            // what lights up under the pointer goes dark under a screen or a menu, and is lit again when that closes: the pointer
-            // did not move, so nothing else would say it
-            let (covered, id) = (list.read(cx).covered.clone(), list.entity_id());
-            let cover = gpui_kit::canvas(|b, window, _| window.insert_hitbox(b, gpui_kit::HitboxBehavior::Normal), move |b, hit, window, _| {
-                let now = b.contains(&window.mouse_position()) && !hit.is_hovered(window);
-                if covered.replace(now) != now { window.on_next_frame(move |_, cx| cx.notify(id)); }
-            }).absolute().inset_0();
-            div().relative().flex_1().min_h_0().w_full().flex().flex_col().opacity(same).child(cover).child(list.cached(gpui_kit::StyleRefinement::default().flex_1().min_h_0().w_full())).into_any_element()
-        };
-        let dock = self.dock(t, p, &s, multi, focused, window, cx);
-        let ov = self.overlays(t, p, &s, window, cx);
-        let sid3 = sid.clone(); let sid4 = sid.clone();
-        let pane_ix = index; let tdrop = *t;
-        // Chats side by side: only the one the pointer is over takes part in a text selection, so a drag in one never
-        // selects text in another. The window keeps its own (default) selection scope active, so the others get a
-        // scope of their own, where nothing can be selected.
-        let scope = self.panes_ui.get(&sid).map(|u| u.sel_scope).unwrap_or_default();
-        let owner = self.chat.sel_pane.clone().or_else(|| p.active_session.clone());
-        let inert = multi && owner.as_deref() != Some(sid.as_str());
-        let sid5 = sid.clone(); let sid6 = sid.clone(); let sid7 = sid.clone();
-        use gpui_base::ElementExt as _;
-        let el = div().id(SharedString::from(format!("pane-{sid}"))).key_context("Pane")
-            // a press anywhere in the chat puts away an older message's buttons (a press on a message shows its own:
-            // its own handler comes after this one)
-            .capture_any_mouse_down(cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, _| { if let Some(u) = w.ui(&sid6) { u.press = Some(e.position); u.press_hover = u.hover_msg; } }))
-            .capture_any_mouse_up(cx.listener(move |w, e: &gpui_kit::MouseUpEvent, _, cx| { if let Some(u) = w.ui(&sid7) { let tap = u.press.take().is_some_and(|p| (p.x - e.position.x).abs() < gpui_kit::px(5.) && (p.y - e.position.y).abs() < gpui_kit::px(5.)); u.press = tap.then_some(e.position); if tap && u.tapped.take().is_some() { u.ui_ver += 1; w.redraw(w.chat_parts(), cx); } } }))
-            .on_mouse_move(cx.listener(move |w, e: &gpui_kit::MouseMoveEvent, _, cx| { if e.pressed_button.is_none() && w.chat.sel_pane.as_deref() != Some(sid5.as_str()) { w.select_in_pane(&sid5, cx); } }))
-            .when(multi, |d| d.drag_over::<PaneDrag>(move |st, dr: &PaneDrag, _, _| if dr.from != pane_ix { st.border_color(tdrop.clay).bg(tdrop.clay.opacity(0.06)) } else { st })
-                .on_drop(cx.listener(move |w, dr: &PaneDrag, _, cx| { if dr.from != pane_ix { w.swap_panes(dr.from, pane_ix, cx); } }))).relative().flex_1().min_w_0().min_h_0().flex().flex_col().rounded(px(14.))
-            .when(multi, |d| d.bg(t.island2).border_1().border_color(if focused { t.clay.opacity(0.55) } else { t.bd }).overflow_hidden().when(!focused, |d| d.opacity(0.93)))
-            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, _, _, cx| { if w.project().and_then(|p| p.active_session.clone()).as_deref() != Some(sid3.as_str()) { w.set_session(&sid3, cx); } }))
-            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|w, _, window, cx| { // copy on select, like the CLI
-                if !w.saved.settings.copy_on_select { return }
-                cx.defer_in(window, |w, window, cx| { if gpui_base::TextSelection::has_selection(window, cx) { let t = gpui_base::TextSelection::selected_text(window, cx); if !t.trim().is_empty() { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); w.flash("Copied", cx); } } });
-            }))
-            .on_action(cx.listener(move |w, _: &CStop, _, cx| { if w.sess(&sid4).is_some_and(is_busy) { w.stop(&sid4, cx); } else { cx.propagate(); } }))
-            .when(multi || s.wt.is_some(), |d| d.child(self.pane_header(t, &s, index, multi, cx)))
-            .when_some(self.find_bar(t, &sid, cx), |d, f| d.child(f))
-            .child(stream)
-            .when(!s.convo.msgs.is_empty(), |d| d.child(self.jump_buttons(t, &sid, cx)))
-            .child(dock)
-            .children(ov);
-        if inert { el.text_selection_scope(scope).into_any_element() } else { el.into_any_element() }
+        if s.convo.msgs.is_empty() && !busy { return div().into_any_element() }
+        let u = &self.panes_ui[&sid];
+        let snap = ListSnap { sid: sid.clone(), ws: cx.weak_entity(), scroller: u.scroller.clone(), rows: u.rows.clone(), sess: s.clone(), t: *t, cfont, multi,
+            expand: u.expand_all || u.find.is_some(), open: u.open.clone(), show_thinking: self.saved.settings.show_thinking, one_line: self.saved.settings.tool_one_line, chat_size: self.saved.settings.chat_size,
+            ask: u.ask.clone(), plan_fb: u.plan_fb.clone(), ask_inputs: u.ask_inputs.clone(), find_q: find_q.clone().unwrap_or_default(), tapped: u.tapped };
+        talk_rows(Rc::new(snap), window, cx)
+    }
+    /// A session's message box and what stands above it: agents, todos, cards, what is queued (`parts::Part::Box`).
+    pub fn message_box(&mut self, t: &Theme, sid: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let sid = sid.to_string();
+        if !self.panes_ui.contains_key(&sid) { return div().into_any_element() }
+        // apply a text set from outside (Edit on a message, rewind) where the window is at hand
+        if let Some(txt) = self.panes_ui[&sid].pending_text.borrow_mut().take() { let inp = self.panes_ui[&sid].input.clone(); inp.update(cx, |st, cx| { st.set_value(txt, window, cx); let end = st.value().len(); st.set_selected_range(end..end, cx); st.focus(window, cx); }); }
+        let (Some(p), Some(s)) = (self.project_chat_copy(), self.sess(&sid).cloned()) else { return div().into_any_element() };
+        self.refresh_status_line(&sid, &s, cx);
+        let multi = self.wins.cur_piece().is_none_or(|p| p.kind != "session") && self.panes_shown().len() > 1;
+        self.dock(t, &p, &s, multi, p.active_session.as_deref() == Some(sid.as_str()), window, cx)
+    }
+    /// What covers a session's chat: a screen, a subagent, a list to choose from, a question (`parts::Part::Cover`).
+    pub fn covers(&mut self, t: &Theme, sid: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (Some(p), Some(s)) = (self.project_chat_copy(), self.sess(sid).cloned()) else { return div().into_any_element() };
+        if !self.panes_ui.contains_key(sid) { return div().into_any_element() }
+        div().size_full().children(self.overlays(t, &p, &s, window, cx)).into_any_element()
     }
     /// Text in this chat can be selected now (and no longer in the others): their conversations register again.
     pub fn select_in_pane(&mut self, sid: &str, cx: &mut Context<Self>) {
         self.chat.sel_pane = Some(sid.to_string());
-        for u in self.panes_ui.values() { u.list.update(cx, |_, cx| cx.notify()); }
-        self.redraw(crate::ui::parts::CLAUDE, cx);
+        self.redraw(OVER, cx); // (the frames give each its scope, and see which conversations changed theirs)
     }
 
-    fn pane_header(&self, t: &Theme, s: &Session, index: usize, multi: bool, cx: &mut Context<Self>) -> AnyElement {
-        let busy = is_busy(s); let (sid, sid2, sid3) = (s.id.clone(), s.id.clone(), s.id.clone()); let n = index;
+    fn pane_header(&self, t: &Theme, sid: &str, index: usize, multi: bool, cx: &mut Context<Self>) -> AnyElement {
+        let Some(s) = self.sess(sid) else { return div().into_any_element() };
+        let busy = is_busy(s); let (sid, sid2) = (s.id.clone(), s.id.clone()); let n = index;
         div().h(px(34.)).flex_none().flex().items_center().gap(px(8.)).pl(px(10.)).pr(px(8.)).border_b_1().border_color(t.bd)
             .when(multi, |d| { let (title, tt) = (s.title.clone(), *t); d.child(div().id(SharedString::from(format!("grip-{}", s.id))).relative().child(probe(format!("grip-{}", s.id))).cursor_grab().text_color(t.fa).text_size(px(15.)).px(px(3.)).rounded(px(5.)).hover(|s| s.bg(t.hover).text_color(t.tx)).child("⠿")
                 .on_drag(PaneDrag { from: n, title }, move |d, _, _, cx| cx.new(|_| DragGhost { title: d.title.clone(), t: tt }))) })
@@ -834,7 +851,6 @@ impl Workspace {
             .child(div().flex_1())
             .when(s.wt.is_some(), |d| d.child(chip(t).id(SharedString::from(format!("rvm-{}", s.id))).h(px(22.)).text_size(px(12.)).child("Review & merge").on_click(cx.listener(move |w, _, _, cx| w.review_worktree(&sid, cx)))))
             .when(multi, |d| d.child(div().id(SharedString::from(format!("pcl-{}", s.id))).size(px(20.)).flex().items_center().justify_center().rounded(px(5.)).hover(|s| s.bg(t.hover)).child(icon("x", 12., t.mu)).on_click(cx.listener(move |w, _, _, cx| w.close_session(&sid2, cx)))))
-            .when(false, |d| d.child(sid3))
             .into_any_element()
     }
     /// ↑ ↓ at the top right: jump between your messages.
@@ -855,7 +871,6 @@ impl Workspace {
             if d < 0 { match users.iter().rev().find(|&&k| k < cur || (k == cur && top.offset_in_item > gpui_kit::px(4.))) { Some(&k) => { st.scroll_to_item(k, cx); } None => { st.scroll_to_item(0, cx); } } }
             else { match users.iter().find(|&&k| k > cur) { Some(&k) => { st.scroll_to_item(k, cx); } None => { if n > 0 { st.scroll_to_end(cx); } } } }
         });
-        cx.notify();
     }
     pub fn review_worktree(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some(s) = self.sess(sid).cloned() else { return }; let Some(wt) = s.wt.clone() else { return };
@@ -863,10 +878,10 @@ impl Workspace {
         self.center = crate::ui::shell::Center::Review; cx.notify();
     }
 
-    fn find_bar(&mut self, t: &Theme, sid: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn find_bar(&mut self, t: &Theme, sid: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
         let u = self.panes_ui.get(sid)?; let f = u.find.clone()?; let only = u.find_only;
         let q = f.read(cx).value().to_lowercase();
-        let n = if q.is_empty() { 0 } else { self.sess(sid).map(|s| s.convo.msgs.iter().map(|m| serde_json::to_string(m).unwrap_or_default().to_lowercase().matches(q.as_str()).count()).sum::<usize>()).unwrap_or(0) };
+        let n = self.find_hits(sid, &q).iter().sum::<usize>();
         let (s1, s2, s3, s4) = (sid.to_string(), sid.to_string(), sid.to_string(), sid.to_string());
         let cur = u.find_cur.min(n.saturating_sub(1));
         Some(div().flex_none().flex().items_center().gap(px(6.)).px(px(8.)).py(px(4.)).border_b_1().border_color(t.bd).text_size(px(13.))
@@ -876,16 +891,28 @@ impl Workspace {
             .child(iconbtn(t).id("fprev").size(px(26.)).hover(|s| s.bg(t.hover)).child("↑").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { u.find_cur = u.find_cur.saturating_sub(1); } w.find_scroll(&s1, cx); })))
             .child(iconbtn(t).id("fnext").size(px(26.)).hover(|s| s.bg(t.hover)).child("↓").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s2) { u.find_cur += 1; } w.find_scroll(&s2, cx); })))
             .child(chip(t).id("fonly").when(only, |d| d.bg(t.sel_soft).text_color(t.tx)).child("Only matches").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s3) { u.find_only = !u.find_only; } w.redraw(w.chat_parts(), cx); })))
-            .child(iconbtn(t).id("fclose").size(px(26.)).hover(|s| s.bg(t.hover)).child(icon("x", 13., t.mu)).on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s4) { u.find = None; u.ui_ver += 1; } w.redraw(w.chat_parts(), cx); })))
+            .child(iconbtn(t).id("fclose").size(px(26.)).hover(|s| s.bg(t.hover)).child(icon("x", 13., t.mu)).on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s4) { u.find = None; u.hits.take(); u.ui_ver += 1; } w.redraw(w.chat_parts(), cx); })))
             .into_any_element())
+    }
+    /// How often `q` is in each message. Counted once for each: while Claude writes, only what it writes is read again.
+    fn find_hits(&self, sid: &str, q: &str) -> Vec<usize> {
+        let (Some(u), Some(s)) = (self.panes_ui.get(sid), self.sess(sid)) else { return vec![] };
+        let mut kept = u.hits.borrow_mut();
+        if q.is_empty() { *kept = Default::default(); return vec![] }
+        if kept.0 != q { *kept = (q.to_string(), HashMap::new()); }
+        let mut old = std::mem::take(&mut kept.1);
+        s.convo.msgs.shared().iter().map(|m| {
+            let at = std::sync::Arc::as_ptr(m) as usize;
+            let n = old.remove(&at).map(|x| x.1).unwrap_or_else(|| { #[cfg(test)] FIND_READS.with(|c| c.set(c.get() + 1)); serde_json::to_string(&**m).unwrap_or_default().to_lowercase().matches(q).count() });
+            kept.1.insert(at, (m.clone(), n)); n
+        }).collect()
     }
     /// Scroll to the message holding the current match.
     fn find_scroll(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some(u) = self.panes_ui.get(sid) else { return }; let Some(f) = u.find.clone() else { return };
         let q = f.read(cx).value().to_lowercase(); if q.is_empty() { return }
-        let Some(s) = self.sess(sid) else { return };
         let mut k = u.find_cur; let mut target = None;
-        for (i, m) in s.convo.msgs.iter().enumerate() { let c = serde_json::to_string(m).unwrap_or_default().to_lowercase().matches(q.as_str()).count(); if k < c { target = Some(i); break } k -= c; }
+        for (i, c) in self.find_hits(sid, &q).into_iter().enumerate() { if k < c { target = Some(i); break } k -= c; }
         if let Some(i) = target { let row = u.rows.iter().position(|r| matches!(r, Row::Msg(x) if *x == i)); if let Some(r) = row { let sc = u.scroller.clone(); sc.update(cx, |s, cx| { s.scroll_to_item(r, cx); }); } }
         self.redraw(self.chat_parts(), cx);
     }
@@ -900,7 +927,7 @@ impl Workspace {
     fn find_last(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some(u) = self.panes_ui.get(sid) else { return }; let Some(f) = u.find.clone() else { return };
         let q = f.read(cx).value().to_lowercase();
-        let n = if q.is_empty() { 0 } else { self.sess(sid).map(|s| s.convo.msgs.iter().map(|m| serde_json::to_string(m).unwrap_or_default().to_lowercase().matches(q.as_str()).count()).sum::<usize>()).unwrap_or(0) };
+        let n = self.find_hits(sid, &q).iter().sum::<usize>();
         if let Some(u) = self.ui(sid) { u.find_cur = n.saturating_sub(1); } // start at the most recent match
         self.find_scroll(sid, cx);
     }
@@ -1103,7 +1130,7 @@ impl Workspace {
                 .on_click(on!(|w, s, _, cx| w.improve(s, cx)))))
             .when(undo.is_some() && !improving, |d| d.child(chipb("undo").child("↶ Original").on_click(on!(|w, s, window, cx| { let u = w.ui(s).and_then(|u| u.undo_text.take()); if let Some(u) = u { w.set_text(s, &u, window, cx); } }))))
             .when(!s.convo.msgs.is_empty() && fit != Fit::Tiny, |d| d.child(ghostb("expand", "Expand or collapse all tool calls (⌃O)").when(expand, |d| d.bg(t.sel_soft).text_color(t.tx)).child("⇱").on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.expand_all = !u.expand_all; u.ui_ver += 1; } w.redraw(w.chat_parts(), cx); })))
-                .child(ghostb("find", "Search in this chat (⌘F)").child(icon("search", 13., t.mu)).on_click(on!(|w, s, window, cx| { if w.panes_ui.get(s).is_some_and(|u| u.find.is_some()) { if let Some(u) = w.ui(s) { u.find = None; u.ui_ver += 1; } w.redraw(w.chat_parts(), cx); } else { w.open_find(s, window, cx); } }))))
+                .child(ghostb("find", "Search in this chat (⌘F)").child(icon("search", 13., t.mu)).on_click(on!(|w, s, window, cx| { if w.panes_ui.get(s).is_some_and(|u| u.find.is_some()) { if let Some(u) = w.ui(s) { u.find = None; u.hits.take(); u.ui_ver += 1; } w.redraw(w.chat_parts(), cx); } else { w.open_find(s, window, cx); } }))))
             .child(chipb("mode").flex_shrink(1.).min_w(px(40.)).when_some(mode_col, |d, c| d.text_color(c).bg(c.opacity(0.12))).child(icon("pencil", 13., mode_col.unwrap_or(t.mu))).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(mode))
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(format!("{mode_full} · click to change (⇧Tab)")).build(window, cx)).on_click(on!(|w, s, _, cx| w.toggle_mode(s, cx))))
             ;

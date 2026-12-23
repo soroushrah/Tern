@@ -6,6 +6,7 @@ use crate::core::engine::{EngineEv, StartOpts};
 use crate::core::files;
 use crate::core::session::{self, Convo, Status};
 use crate::core::store::{self, Project, Session};
+use crate::ui::parts::{Part, Parts, BOX, OVER, TALK};
 use crate::ui::shell::Workspace;
 use futures::channel::oneshot;
 use gpui_kit::{Context, Window};
@@ -234,7 +235,7 @@ impl Workspace {
             cx.spawn(async move |w, cx| { let ok = cx.background_executor().spawn({ let s3 = s2.clone(); async move { crate::core::remote::call(&cwd, "sess_forget", json!({ "sid": s3, "wt": open_wt })).is_ok() } }).await; if ok { let _ = w.update(cx, |w, _| { w.chat.remote_closed.remove(&s2); }); } }).detach();
         }
         self.kill(sid);
-        self.panes_ui.remove(sid);
+        self.panes_ui.remove(sid); self.parts_forget(sid);
         if let Some(q) = self.project_mut() {
             // its rows in Agents keep the way back to work that is not merged
             if let Some(w) = &left { crate::core::team::keep_worktree(&mut q.inbox, sid, w); }
@@ -897,9 +898,15 @@ impl Workspace {
         // (0.18.1) what Claude writes, many times a second, changes its conversation only; the rest of the window is drawn
         // again when more than that happens (it starts, ends, asks, edits files)
         let only = evs.iter().all(|e| matches!(e, Ev::Delta { .. } | Ev::Start { .. } | Ev::Stop | Ev::ToolInput { .. } | Ev::ThinkingTokens { .. } | Ev::Agent { .. } | Ev::Rate { .. }));
+        // (and its words touch nothing of the message box: its agents, its counters)
+        let words = evs.iter().all(|e| matches!(e, Ev::Delta { .. } | Ev::Stop | Ev::ToolInput { .. } | Ev::ThinkingTokens { .. }));
         let was = self.sess(&id).map(|s| s.convo.status);
+        let text = evs.iter().all(|e| matches!(e, Ev::Delta { block: claude::Block::Text, .. })) && self.talk_is_shown_as_is(&id, cx);
         for ev in evs { self.apply_ev(&id, ev, window, cx); }
-        if only && self.sess(&id).map(|s| s.convo.status) == was { let p = self.chat_parts(); self.redraw(p, cx); } else { cx.notify(); }
+        // more text for the message at the end of the screen: its text view tells the conversation by itself, once it read it
+        let said = text && self.sess(&id).is_some_and(|s| { let l = &s.convo.msgs; let n = l.len(); matches!(l.last(), Some(Msg::Text { text, .. }) if super::rows::md_said(&id, n - 1, text, cx)) });
+        if said { self.talk_told(&id, cx); }
+        if only && self.sess(&id).map(|s| s.convo.status) == was { let p = if words { self.chat_parts().but(BOX).but(Parts::of(Part::Claude)).but(if said { TALK } else { OVER }) } else { self.chat_parts() }; self.redraw_in(&id, p, cx); } else { cx.notify(); }
     }
     /// One event into the session, and what follows from it: files touched, notifications, end of turn.
     pub fn apply_ev(&mut self, id: &str, ev: Ev, _window: &mut Window, cx: &mut Context<Self>) {

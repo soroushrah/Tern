@@ -242,7 +242,7 @@ impl Workspace {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
                 let (due, next) = crate::ui::kit::clocks_due(crate::core::claude::now_ms()); wait = next;
-                if w.update(cx, |w, cx| { if !due.is_empty() { w.parts_told(crate::ui::parts::CLAUDE, cx); } for v in due { App::notify(cx, v); } }).is_err() { break }
+                if w.update(cx, |_, cx| for v in due { App::notify(cx, v); }).is_err() { break }
             }
         }).detach();
         // save the state when it changed (once a second at most); end idle Claude processes
@@ -1208,7 +1208,7 @@ impl Workspace {
                 let term_full = show_term && (self.center == Center::Editor || db_empty) && (self.term_max || empty_mid);
                 self.term_auto_full = term_full && !self.term_max;
                 let max = !term_full && self.show_claude && side && ((self.center == Center::Editor && (tabs_empty || self.saved.layout.claude_max)) || db_empty);
-                let claude = if self.show_claude { Some(self.part(win, Part::Claude, cx)) } else { None };
+                let claude = if self.show_claude { Some(self.claude_frame(win, window, cx)) } else { None };
                 let mut term = if show_term { Some(self.part(win, Part::Term, cx)) } else { None };
                 let center_el = if term_full { term.take().unwrap() } else if max { div().into_any_element() } else { self.part(win, Part::Center, cx) };
                 let claude_w = self.saved.layout.claude; let claude_h = self.saved.layout.claude_h; let term_h = self.saved.layout.term;

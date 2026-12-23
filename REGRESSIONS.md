@@ -1132,7 +1132,8 @@ When a new bug is reported and fixed, add it here in the same change.
     git, problems, files, another project, a machine, windows of their own). Every UI test draws each frame twice, from
     what is kept and afresh, and fails when they differ (`checked_frame`). Something that is not a view (`DiffState`, a
     list's state) needs an observer that redraws its part. What the pointer lit goes dark when it leaves, also a row that
-    scrolled under a still pointer. Test: `a_row_goes_dark_when_the_pointer_leaves`.
+    scrolled under a still pointer, and when only the wheel says that the pointer is elsewhere. Tests:
+    `a_row_goes_dark_when_the_pointer_leaves`, `a_popup_keeps_clicks_and_scrolling_away_from_what_is_behind`.
 264. **A loop that watches something runs once** (0.18.1): the memory reader started another of itself at every reading,
     hundreds of `vm_stat` a second after a minute of any task, and Tern stayed slow for many seconds after the task was
     closed, until they had all ended. A repeating reader is one loop with a flag. Test: `the_memory_is_read_by_one_reader`.
@@ -1160,12 +1161,16 @@ When a new bug is reported and fixed, add it here in the same change.
     numbered (`save_at`). One that is quitting says so in `state.lock`, and one started then waits for it (before, after
     3 seconds it opened as window 2, without the projects). State files are mode 600. Tests: `core::instance`, `core::chatstore`.
 270. **A long conversation is drawn only when it changes** (0.18.1, review): GPUI builds what is inside a cached view again
-    with it, caches in there included. With Claude's panel a cached part, the conversation's own cache did nothing, was
-    taken out, and each letter to Claude, a cursor's blink, a word in the chat beside and a running time built every row
-    on screen. The panel is drawn without a cache of its own while it changes, so that each conversation keeps its
-    drawing (`parts::chat_open`). A test that guards speed is never dropped with the code it guards. When a screen
-    or a menu over it closes, what is under the still pointer lights up again. Tests:
-    `only_the_conversation_that_changed_is_drawn`, `a_conversation_is_not_redrawn_when_something_else_changes`,
+    with it, caches in there included. With Claude's panel a cached part, the conversation's own cache did nothing, and
+    each letter to Claude, a cursor's blink, a word in the chat beside and a running time built every row on screen. A
+    first fix opened and closed the panel's cache by a timer and nudged its opacity to have it drawn: home-made, and it
+    built the panel twice for each word. Now the session tabs, each conversation, its search, its message box and what
+    covers it lie side by side, each kept until its own data changes, no cache inside another (CLAUDE.md, `ui/parts.rs`).
+    A word goes to the text's own view outside drawing and is drawn once. The pointer that goes to the chat beside, a
+    conversation in a window of its own that comes back: never behind. A test that guards speed is never dropped with
+    the code it guards. Tests: `only_the_conversation_that_changed_is_drawn`, `typing_builds_where_it_is_typed`,
+    `the_pointer_in_another_chat_draws_the_two_conversations`, `a_conversation_is_never_behind_in_any_window`,
+    `a_search_reads_each_message_once`, `a_conversation_is_not_redrawn_when_something_else_changes`,
     `a_chat_screen_keeps_scrolling_away_from_the_conversation`.
 271. **Who changes something tells the part that draws it** (0.18.1, review): "Later" on the bar over the editor, a click
     that closes the debugger's list, a picture of a preview that changed on disk, a file made after its tab, told another

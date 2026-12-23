@@ -41,7 +41,7 @@ impl Hands for Window {
     fn checked_frame(&mut self, cx: &mut App) {
         self.app_frame(cx);
         let kept = shown(self);
-        crate::ui::chat::ANEW.with(|a| a.set(true)); self.refresh(); self.draw(cx).clear(cx); crate::ui::chat::ANEW.with(|a| a.set(false));
+        self.refresh(); self.draw(cx).clear(cx);
         let fresh = shown(self);
         // (a time that runs on screen, a terminal's own thread may have gone on between the two)
         if kept == fresh || crate::ui::kit::clock_shown() || !crate::ui::termsurface::caught_up() { return }

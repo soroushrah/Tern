@@ -8,10 +8,14 @@
 //!   typing, the memory shown in the status line) and for what is done inside one part.
 //! - A text box, a hover, a scroll tell the view they are in by themselves: the part they are drawn in.
 //!
-//! The conversations keep drawings of their own inside Claude's part (`chat::ChatList`). GPUI builds everything inside a
-//! cached view again together with it, caches in there included, so that part has two ways: while it changes (a letter to
-//! Claude, a word in the chat beside) it is drawn without a cache of its own and each conversation keeps its drawing;
-//! a second after the last change it is kept whole again, and the rest of the window costs it nothing (`chat_open`).
+//! **No kept view is inside another one.** GPUI builds everything inside a cached view again together with it, caches in
+//! there included, and what tells an inner view tells the ones around it. So the window's root only places its parts, and
+//! Claude's panel is no part itself (`Workspace::claude_frame`, built with the root: boxes and borders). Its pieces lie
+//! side by side and are parts like the others: the session tabs (`Claude`) and, for each session on screen, its
+//! conversation (`Talk`), the search in it (`Find`), its message box (`Box`) and a screen over them (`Cover`).
+//!
+//! A kept view is given its size. The message box and the search are as high as what is in them: such a part is laid out
+//! by its content in the frame it changed in, and kept at that height from then on (`part_high`).
 //!
 //! What a part draws may also change from outside it: a card over the pointer (`layers`), the pointer leaving a row that
 //! came under it by itself (`pointer_leaves`). Those are told here and in `ui/shell.rs`, once for all parts.
@@ -36,7 +40,11 @@ pub enum Part {
     /// the list on the left of Databases, Docker, Web, Agents
     Side,
     /// the editor, Review, or the view that is on
-    Center, Claude, Term, Debug, Status,
+    Center,
+    /// the tabs of the sessions, over the chats
+    Claude, Term, Debug, Status,
+    /// of each session on screen: its conversation, the search in it, its message box, a screen or a menu over them
+    Talk, Find, Box, Cover,
 }
 /// Some parts together.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,6 +52,7 @@ pub struct Parts(u16);
 impl Parts {
     pub const fn of(p: Part) -> Parts { Parts(1 << p as u8) }
     pub const fn and(self, o: Parts) -> Parts { Parts(self.0 | o.0) }
+    pub const fn but(self, o: Parts) -> Parts { Parts(self.0 & !o.0) }
     pub const fn has(self, p: Part) -> bool { self.0 & (1 << p as u8) != 0 }
 }
 /// Only what is drawn around the parts: the popups, cards and menus, the resizers.
@@ -51,7 +60,12 @@ pub const OVER: Parts = Parts(1);
 pub const STATUS: Parts = Parts::of(Part::Status);
 pub const TREE: Parts = Parts::of(Part::Tree);
 pub const TERM: Parts = Parts::of(Part::Term);
-pub const CLAUDE: Parts = Parts::of(Part::Claude);
+/// Claude's panel, all of it.
+pub const CLAUDE: Parts = Parts::of(Part::Claude).and(TALK).and(FIND).and(BOX).and(COVER);
+pub const TALK: Parts = Parts::of(Part::Talk);
+pub const FIND: Parts = Parts::of(Part::Find);
+pub const BOX: Parts = Parts::of(Part::Box);
+pub const COVER: Parts = Parts::of(Part::Cover);
 pub const CENTER: Parts = Parts::of(Part::Center);
 pub const DEBUG: Parts = Parts::of(Part::Debug);
 /// What sums up the rest: the project tabs, the rail's badges, the status line.
@@ -60,23 +74,24 @@ pub const ALL: Parts = Parts(u16::MAX);
 /// Databases, Docker, Web, Agents, Review: the list and the view.
 pub const VIEW: Parts = Parts::of(Part::Side).and(CENTER).and(BARS);
 
-/// One part of one window.
-pub struct PartView { ws: WeakEntity<Workspace>, win: u64, part: Part, /// the next drawing is only for the pointer (`pointer_leaves`)
+/// One part of one window (`sid`: of which session, for those a session has).
+pub struct PartView { ws: WeakEntity<Workspace>, win: u64, part: Part, sid: String, /// the next drawing is only for the pointer (`pointer_leaves`)
     settle: Rc<Cell<bool>>,
-    /// (Claude's part) when it was last told of a change; whether it is drawn without a cache now, or is just kept again
-    told: Cell<Option<std::time::Instant>>, open: Cell<bool>, closing: Cell<bool>, _all: Subscription }
-/// How long after its last change Claude's part is kept whole again.
-const CHAT_REST: std::time::Duration = std::time::Duration::from_secs(1);
+    /// (a conversation) the version it shows (`Workspace::talk_ver`): one that did not change is not built again
+    ver: Cell<u64>,
+    /// (`part_high`) how high its content was, and in how much room; told of a change since: it is measured again
+    high: Rc<Cell<Option<Pixels>>>, room: Cell<u64>, changed: Cell<bool>, _subs: Vec<Subscription> }
 impl Render for PartView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::ui::kit::drawing(cx.entity_id());
-        let (win, part) = (self.win, self.part);
-        // (built although it was kept: something inside told GPUI, a text box say; more will follow)
-        #[cfg(test)] let anew = crate::ui::chat::ANEW.with(|a| a.get()); #[cfg(not(test))] let anew = false; // (a test's second drawing is no change)
-        if !self.open.get() && !self.closing.replace(false) && !anew { self.told.set(Some(cx.background_executor().now())); }
+        let (win, part, sid, id) = (self.win, self.part, self.sid.clone(), cx.entity_id());
         let hover = pointer_leaves(cx.entity_id(), self.settle.clone());
-        match self.ws.upgrade() { Some(ws) => ws.update(cx, |w, cx| w.part_draw(win, part, hover, window, cx)), None => div().into_any_element() }
+        match self.ws.upgrade() { Some(ws) => ws.update(cx, |w, cx| { let el = w.part_draw(win, part, &sid, id, hover, window, cx); if part == Part::Talk { self.ver.set(w.talk_ver(&sid)); } el }), None => div().into_any_element() }
     }
+}
+impl PartView {
+    /// What it shows is not what `w` has now (only a conversation can say so; the others are always built when told).
+    fn behind(&self, w: &Workspace) -> bool { self.part != Part::Talk || w.talk_ver(&self.sid) != self.ver.get() }
 }
 /// What lights up under the pointer goes dark when it leaves, also when it came under a pointer that did not move (a
 /// list scrolled, another project's tree): GPUI draws such a row lit but only remembers the ones the pointer moved
@@ -86,48 +101,40 @@ pub(crate) fn pointer_leaves(view: EntityId, settle: Rc<Cell<bool>>) -> AnyEleme
     let settled = settle.replace(false);
     canvas(|_, _, _| {}, move |b, _, window, _| {
         if settled || !b.contains(&window.mouse_position()) { return }
-        let moved = Cell::new(false);
+        let moved = Rc::new(Cell::new(false)); let (m2, s2) = (moved.clone(), settle.clone());
         window.on_mouse_event(move |_: &gpui_kit::MouseMoveEvent, phase, _, cx| { if phase == gpui_kit::DispatchPhase::Capture && !moved.replace(true) { settle.set(true); cx.notify(view); } });
+        // (the wheel says where the pointer is too: it may be elsewhere without a move, after a click into the window)
+        window.on_mouse_event(move |e: &gpui_kit::ScrollEvent, phase, _, cx| { if phase == gpui_kit::DispatchPhase::Capture && !b.contains(&e.position) && !m2.replace(true) { s2.set(true); cx.notify(view); } });
     }).absolute().inset_0().into_any_element()
 }
 
 #[derive(Default)]
 pub struct PartsUi {
-    views: HashMap<(u64, Part), Entity<PartView>>,
+    views: HashMap<(u64, Part, String), Entity<PartView>>,
     /// each window's own view (what is around the parts)
     roots: HashMap<u64, EntityId>,
     /// what the status line says of the open file at its last drawing (the cursor's place): it moves without telling
     status: HashMap<u64, (usize, usize)>,
-    /// goes up when a window's conversations start to keep their own drawings (what GPUI kept of them before is not used)
-    pub chat_epoch: u64,
     /// parts of this frame that are drawn afresh whatever they were told (a change found while the window draws)
     fresh: u16,
     /// the parts in the window drawing now
     shown: u16,
 }
 #[cfg(test)]
-thread_local! { /// How often each part was built.
-    pub static BUILT: std::cell::RefCell<HashMap<(u64, Part), u64>> = Default::default(); }
+thread_local! { /// How often each part was built (of which session, for those a session has).
+    pub static BUILT: std::cell::RefCell<HashMap<(u64, Part, String), u64>> = Default::default(); }
 
 impl Workspace {
     /// These parts changed (in every window that shows them); the rest keeps its drawing.
     pub fn redraw(&mut self, parts: Parts, cx: &mut Context<Self>) {
-        self.parts_told(parts, cx);
-        let mut ids: Vec<EntityId> = self.parts.views.iter().filter(|((_, p), _)| parts.has(*p)).map(|(_, v)| v.entity_id()).collect();
+        self.redraw_of(None, parts, cx);
+    }
+    /// These parts changed for the session `sid` (what is not one session's is told too).
+    pub fn redraw_in(&mut self, sid: &str, parts: Parts, cx: &mut Context<Self>) { self.redraw_of(Some(sid), parts, cx); }
+    fn redraw_of(&mut self, sid: Option<&str>, parts: Parts, cx: &mut Context<Self>) {
+        let mut ids: Vec<EntityId> = self.parts.views.iter().filter(|((_, p, s), v)| parts.has(*p) && (s.is_empty() || sid.is_none_or(|x| x == s)) && v.read(cx).behind(self)).map(|(_, v)| v.entity_id()).collect();
         if parts.0 & OVER.0 != 0 { ids.extend(self.parts.roots.values()); }
         for id in ids { App::notify(cx, id); }
-    }
-    /// These parts are changing (see `chat_open`): what tells GPUI by itself says it here too.
-    pub fn parts_told(&self, parts: Parts, cx: &App) {
-        if parts.has(Part::Claude) { let now = cx.background_executor().now(); for (_, v) in self.parts.views.iter().filter(|((_, p), _)| *p == Part::Claude) { v.read(cx).told.set(Some(now)); } }
-    }
-    /// Claude's part `v` is drawn without a cache of its own in this frame, so that its conversations keep theirs.
-    fn chat_open(&mut self, v: &Entity<PartView>, cx: &App) -> bool {
-        let now = cx.background_executor().now(); let v = v.read(cx);
-        if self.parts.fresh & CLAUDE.0 != 0 { v.told.set(Some(now)); }
-        let open = v.told.get().is_some_and(|t| now.saturating_duration_since(t) < CHAT_REST);
-        if v.open.replace(open) != open { if open { self.parts.chat_epoch += 1; } else { v.closing.set(true); } }
-        open
     }
     /// Where a session's conversation is on screen: its chat, and the Agents view when some window shows it.
     pub fn chat_parts(&self) -> Parts {
@@ -135,7 +142,7 @@ impl Workspace {
         if agents { CLAUDE.and(VIEW) } else { CLAUDE }
     }
     /// A window's own view is drawn (its root): what is around the parts is told through it.
-    pub fn parts_begin(&mut self, win: u64, root: EntityId) { self.parts.roots.insert(win, root); self.parts.fresh = 0; self.parts.shown = 0; crate::ui::dropdown::drawing_in(win, 0); }
+    pub fn parts_begin(&mut self, win: u64, root: EntityId) { self.parts.roots.insert(win, root); self.parts.fresh = 0; self.parts.shown = 0; crate::ui::dropdown::drawing_in(win, 0, None); }
     /// A change found while the window draws (before its parts do): these parts are built in this frame.
     pub fn parts_fresh(&mut self, parts: Parts) { self.parts.fresh |= parts.0; }
     /// What the checks at the start of a frame can change (`full_root`): what is shown, which file, session or tab is on.
@@ -147,52 +154,96 @@ impl Workspace {
          (self.editors.docs.len(), self.editors.views.len(), self.editors.failed.len(), self.wins.list.len(), self.gx.docs.len(), self.runx.results.len(), self.runx.colls.len(), self.dbg.colls.len()))
     }
     /// Window `win` is gone.
-    pub fn parts_closed(&mut self, win: u64) { self.parts.views.retain(|(w, _), _| *w != win); self.parts.roots.remove(&win); self.parts.status.remove(&win); self.term_drawn.remove(&win); }
+    pub fn parts_closed(&mut self, win: u64) { self.parts.views.retain(|(w, ..), _| *w != win); self.parts.roots.remove(&win); self.parts.status.remove(&win); self.term_drawn.remove(&win); }
 
+    /// The session `sid` is closed: its parts go.
+    pub fn parts_forget(&mut self, sid: &str) { self.parts.views.retain(|(.., s), _| s != sid); }
+    /// The view of part `part` in window `win` (of the session `sid`).
+    fn part_of(&mut self, win: u64, part: Part, sid: &str, cx: &mut Context<Self>) -> Entity<PartView> {
+        self.parts.shown |= Parts::of(part).0;
+        let key = (win, part, sid.to_string());
+        if let Some(v) = self.parts.views.get(&key) { return v.clone() }
+        let ws = cx.entity(); let scroller = (part == Part::Talk).then(|| self.panes_ui.get(sid).map(|u| u.scroller.clone())).flatten();
+        let v = cx.new(|cx| {
+            let mut subs = vec![cx.observe(&ws, |v: &mut PartView, ws, cx| if v.behind(ws.read(cx)) { cx.notify() }), cx.observe_self(|v: &mut PartView, _| v.changed.set(true))];
+            if let Some(s) = scroller { subs.push(cx.subscribe(&s, |_, _, _: &crate::ui::chat::scroller::Moved, cx| cx.notify())); }
+            PartView { ws: ws.downgrade(), win, part, sid: sid.to_string(), settle: Default::default(), ver: Cell::new(0), high: Default::default(), room: Cell::new(0), changed: Cell::new(true), _subs: subs }
+        });
+        self.parts.views.insert(key, v.clone()); v
+    }
+    /// The conversation of `sid`, filling the box it is put in. `look`: how it is shown changed with this frame.
+    pub fn part_talk(&mut self, win: u64, sid: &str, look: u64, cx: &mut Context<Self>) -> AnyElement {
+        let v = self.part_of(win, Part::Talk, sid, cx); let v2 = v.read(cx);
+        // (told before the frame: GPUI builds it anyway; only what this frame itself found is drawn afresh by hand)
+        let told = v2.changed.replace(false);
+        let fresh = self.parts.fresh & TALK.0 != 0 || v2.room.replace(look) != look || (!told && v2.behind(self));
+        let el = AnyView::from(v);
+        if fresh { return div().flex_1().w_full().min_h_0().flex().flex_col().child(el).into_any_element() }
+        el.cached(StyleRefinement::default().flex_1().w_full().min_h_0()).into_any_element()
+    }
+    /// Every window's drawing of `sid`'s conversation has all of it, down to its end.
+    pub fn talk_is_shown_as_is(&self, sid: &str, cx: &App) -> bool {
+        self.panes_ui.get(sid).is_some_and(|u| !u.scroller.read(cx).is_scrolled_up()) && self.parts.views.iter().all(|((_, p, s), v)| *p != Part::Talk || s != sid || !v.read(cx).behind(self))
+    }
+    /// What changed in `sid`'s conversation since is told by the text view that shows it.
+    pub fn talk_told(&self, sid: &str, cx: &App) { let ver = self.talk_ver(sid); for ((_, p, s), v) in &self.parts.views { if *p == Part::Talk && s == sid { v.read(cx).ver.set(ver); } } }
+    /// A part of `sid` that is as high as what is in it. `room`: what its width comes from (another one: measured again).
+    pub fn part_high(&mut self, win: u64, part: Part, sid: &str, room: u64, cx: &mut Context<Self>) -> AnyElement {
+        let v = self.part_of(win, part, sid, cx); let v2 = v.read(cx);
+        let fresh = v2.changed.replace(false) | (v2.room.replace(room) != room) | (self.parts.fresh & Parts::of(part).0 != 0);
+        let (high, el) = (v2.high.clone(), AnyView::from(v));
+        match high.get().filter(|_| !fresh) {
+            Some(h) => el.cached(StyleRefinement::default().flex_none().w_full().h(h)).into_any_element(),
+            None => div().relative().flex_none().w_full().child(el).child(canvas(move |b, _, _| high.set(Some(b.size.height)), |_, _, _, _| {}).absolute().inset_0()).into_any_element(),
+        }
+    }
+    /// What covers the chat of `sid` (a screen, a list to choose from).
+    pub fn part_cover(&mut self, win: u64, sid: &str, cx: &mut Context<Self>) -> AnyElement {
+        let el = AnyView::from(self.part_of(win, Part::Cover, sid, cx));
+        if self.parts.fresh & COVER.0 != 0 { return div().absolute().inset_0().child(el).into_any_element() }
+        el.cached(StyleRefinement::default().absolute().inset_0()).into_any_element()
+    }
     /// Part `part` of window `win`, as a view that keeps its drawing. It fills the box it is put in.
     pub fn part(&mut self, win: u64, part: Part, cx: &mut Context<Self>) -> AnyElement {
-        self.parts.shown |= Parts::of(part).0;
-        let v = match self.parts.views.get(&(win, part)) { Some(v) => v.clone(), None => {
-            let ws = cx.entity();
-            let v = cx.new(|cx| PartView { ws: ws.downgrade(), win, part, settle: Default::default(), told: Cell::new(Some(cx.background_executor().now())), open: Cell::new(false), closing: Cell::new(false),
-                _all: cx.observe(&ws, |v: &mut PartView, _, cx| { v.told.set(Some(cx.background_executor().now())); cx.notify() }) });
-            self.parts.views.insert((win, part), v.clone()); v
-        } };
+        let v = self.part_of(win, part, "", cx);
         if part == Part::Status {
             let now = self.cursor_place(cx);
             if self.parts.status.insert(win, now) != Some(now) { self.parts.fresh |= STATUS.0; }
         }
-        let open = part == Part::Claude && self.chat_open(&v, cx);
         let el = AnyView::from(v);
         let fill = StyleRefinement::default().flex_1().min_w_0().min_h_0();
-        if open || self.parts.fresh & Parts::of(part).0 != 0 { return div().flex_1().min_w_0().min_h_0().flex().child(el).into_any_element() }
+        if self.parts.fresh & Parts::of(part).0 != 0 { return div().flex_1().min_w_0().min_h_0().flex().child(el).into_any_element() }
         el.cached(fill).into_any_element()
     }
-    #[cfg(test)] pub fn part_view(&self, win: u64, part: Part) -> Option<Entity<PartView>> { self.parts.views.get(&(win, part)).cloned() }
+    #[cfg(test)] pub fn part_view(&self, win: u64, part: Part) -> Option<Entity<PartView>> { self.parts.views.get(&(win, part, String::new())).cloned() }
+    #[cfg(test)] pub fn part_view_in(&self, win: u64, part: Part, sid: &str) -> Option<Entity<PartView>> { self.parts.views.get(&(win, part, sid.to_string())).cloned() }
+    #[cfg(test)] pub fn parts_talks(&self, win: u64) -> Vec<String> { self.parts.views.keys().filter(|(w, p, _)| *w == win && *p == Part::Talk).map(|k| k.2.clone()).collect() }
     /// The parts not in this frame (a panel just hidden): where their tabs were is forgotten.
     pub fn parts_shown(&self) -> u16 { self.parts.shown }
 
     /// Build part `part` of window `win`, with that window's context in.
-    fn part_draw(&mut self, win: u64, part: Part, hover: AnyElement, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        #[cfg(test)] BUILT.with(|b| *b.borrow_mut().entry((win, part)).or_default() += 1);
+    #[allow(clippy::too_many_arguments)]
+    fn part_draw(&mut self, win: u64, part: Part, sid: &str, view: EntityId, hover: AnyElement, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        #[cfg(test)] BUILT.with(|b| *b.borrow_mut().entry((win, part, sid.to_string())).or_default() += 1);
         #[cfg(feature = "measure")] let t0 = std::time::Instant::now();
         let entered = if win == MAIN { self.ctx_leave(false); true } else { self.ctx_enter(win) };
         crate::ui::kit::set_view_width(window.viewport_size().width);
         crate::ui::chat::rows::DARK.with(|d| d.set(!self.light()));
-        crate::ui::dropdown::drawing_in(win, part as u8);
-        let el = if entered { self.part_content(part, window, cx) } else { div().into_any_element() };
+        crate::ui::dropdown::drawing_in(win, part as u8, Some(view));
+        let el = if entered { self.part_content(part, sid, window, cx) } else { div().into_any_element() };
         if win != MAIN { self.ctx_leave(false); }
         // where its bars and tabs are is said again from the start (`GeoMap`)
         let (g1, g2, slides) = (self.wins.geo.clone(), self.wins.geo.clone(), self.wins.slides.clone());
         let begin = canvas(move |_, _, _| { let mut g = g1.borrow_mut(); slides.borrow_mut().retain(|k, _| k.0 != win || g.has(k)); g.begin(win, part as u8); }, |_, _, _, _| {}).absolute().size_0();
         let end = canvas(move |_, _, _| g2.borrow_mut().end(), |_, _, _, _| {}).absolute().size_0();
         #[cfg(feature = "measure")] crate::ui::measure::built(part, t0.elapsed());
-        let d = div().size_full().relative().flex();
+        // (as high as its content, `part_high`)
+        let d = if matches!(part, Part::Find | Part::Box) { div().w_full().relative().flex().flex_col() } else { div().size_full().relative().flex() };
         // (the lines at the top and the bottom fill the width, the panels the height)
         let d = if matches!(part, Part::Title | Part::Status) { d.flex_col() } else { d };
         d.child(begin).child(hover).child(el).child(end).into_any_element()
     }
-    fn part_content(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn part_content(&mut self, part: Part, sid: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme();
         match part {
             Part::Title => self.title_bar(&t, cx),
@@ -214,15 +265,11 @@ impl Workspace {
                     Center::Editor => match self.project_frame_copy() { Some(p) => self.editx_groups(&t, &p, window, cx), None => div().into_any_element() },
                 }
             }
-            Part::Claude => {
-                crate::ui::chat::rows::md_new_frame();
-                // a window of its own with one session
-                let one = self.wins.cur_piece().filter(|p| p.kind == "session").map(|p| p.id.clone());
-                match one {
-                    Some(sid) => match self.project_chat_copy() { Some(p) => crate::ui::kit::island(&t).size_full().child(self.pane_pub(&t, &p, Some(sid), 0, false, window, cx)).into_any_element(), None => div().into_any_element() },
-                    None => self.claude_panel(&t, window, cx),
-                }
-            }
+            Part::Claude => self.claude_head(&t, cx),
+            Part::Talk => self.talk(&t, sid, window, cx),
+            Part::Find => self.find_bar(&t, sid, cx).unwrap_or_else(|| div().into_any_element()),
+            Part::Box => self.message_box(&t, sid, window, cx),
+            Part::Cover => self.covers(&t, sid, window, cx),
             Part::Term => self.terminal_panel(&t, window, cx),
             Part::Debug => self.debug_panel(&t, window, cx).unwrap_or_else(|| div().flex_1().flex().items_center().justify_center().text_color(t.fa).child("Open a project to debug").into_any_element()),
         }

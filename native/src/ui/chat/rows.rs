@@ -187,6 +187,15 @@ pub fn md_new_frame() {
 pub fn row_ready(sid: &str, idx: usize, cx: &App) -> bool {
     MD_STATES.with(|m| { let m = m.borrow(); ["md", "u"].iter().all(|k| m.get(&format!("{sid}:{idx}:{k}")).is_none_or(|(st, src, _, _)| src.trim().is_empty() || !st.read(cx).rendered_text().as_str().is_empty())) })
 }
+/// What Claude just said in message `idx`: its text view on screen gets it now, outside a drawing. The view reads it in
+/// the background and has the conversation drawn when it is there: nothing else needs to. False: it has no view yet.
+pub fn md_said(sid: &str, idx: usize, text: &str, cx: &mut App) -> bool {
+    let Some((st, old)) = MD_STATES.with(|m| m.borrow().get(&format!("{sid}:{idx}:md")).map(|x| (x.0.clone(), x.1.clone()))) else { return false };
+    let new = link_files(text); if old == new { return true }
+    st.update(cx, |s, cx| s.set_text(&new, cx));
+    MD_STATES.with(|m| if let Some(x) = m.borrow_mut().get_mut(&format!("{sid}:{idx}:md")) { x.1 = new; if !x.3.is_empty() { x.3 = " ".into(); } /* (what is searched is marked again) */ });
+    true
+}
 fn md_state(id: &str, md: &str, q: &str, t: &Theme, cx: &mut App) -> gpui_kit::Entity<gpui_component::text::TextViewState> {
     let frame = MD_FRAME.with(|f| f.get());
     let have = MD_STATES.with(|m| m.borrow().get(id).cloned());

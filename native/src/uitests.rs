@@ -25,10 +25,18 @@ pub fn own_folder(st: &mut serde_json::Value, tag: &str) -> String {
     st["projects"][0]["root"] = serde_json::json!(root.to_string_lossy());
     root.to_string_lossy().to_string()
 }
+/// This test's own state file. Its name has the process's number, which the system gives out again: what an earlier test
+/// with the same number left beside it (its chats, its lock) is taken away the first time it is asked for.
+pub(crate) fn state_file() -> std::path::PathBuf {
+    thread_local! { static CLEAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    let (dir, stem) = (std::env::temp_dir(), format!("tern-uitest-{}-{:?}", std::process::id(), std::thread::current().id()));
+    if !CLEAN.with(|c| c.replace(true)) { for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() { if e.file_name().to_string_lossy().starts_with(&format!("{stem}.")) { let _ = std::fs::remove_file(e.path()); } } }
+    dir.join(format!("{stem}.json"))
+}
 pub fn open(cx: &mut TestAppContext, st: serde_json::Value) -> (AnyWindowHandle, Entity<Workspace>) { open_sized(cx, st, 1440., 900.) }
 pub fn open_sized(cx: &mut TestAppContext, st: serde_json::Value, w: f32, hgt: f32) -> (AnyWindowHandle, Entity<Workspace>) {
     let _guard = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // the state file is read while the window opens
-    let f = std::env::temp_dir().join(format!("tern-uitest-{}-{:?}.json", std::process::id(), std::thread::current().id()));
+    let f = state_file();
     // database connections in a fixture go to this test's own connection store (Tern keeps them there, not in projects)
     let mut st = st;
     let mut store = crate::core::db::store::DbStore::default();
@@ -1034,7 +1042,7 @@ fn without_claude_code_the_chat_says_what_to_do(cx: &mut TestAppContext) {
     assert!(drawn("hc-install") && drawn("hc-again") && !drawn("hc-hide"), "install card, no Not now");
     focus_box(cx, h, &ws); input(cx, h, "hello"); press(cx, h, "enter");
     assert_eq!(draft(cx, &ws), "hello", "the message stays in the box");
-    assert!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.is_empty()), "nothing was sent to a missing Claude Code");
+    assert!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.is_empty()), "nothing was sent to a missing Claude Code: {:?}", cx.read(|cx| serde_json::to_string(&*ws.read(cx).sess("s").unwrap().convo.msgs.iter().cloned().collect::<Vec<_>>()).unwrap()));
     // Tern's own screens still open
     press(cx, h, "cmd-a"); press(cx, h, "backspace"); input(cx, h, "/cost"); press(cx, h, "enter");
     assert_eq!(cx.read(|cx| ws.read(cx).panes_ui["s"].screen.clone()), Some("cost".into()));
@@ -3387,7 +3395,7 @@ fn a_connection_saved_in_another_window_shows_here(cx: &mut TestAppContext) {
     std::thread::sleep(std::time::Duration::from_millis(20));
     crate::core::db::store::update_at(&sp, |s| s.put(Some(&root), serde_json::from_value(db_conn("from-w2", "local")).unwrap())).unwrap();
     crate::core::db::store::update_at(&sp, |s| s.put(None, serde_json::from_value(db_conn("global-w2", "dev")).unwrap())).unwrap();
-    cx.update(|cx| ws.update(cx, |w, _| { w.db_refresh_store(); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { assert!(w.db_refresh_store()); cx.notify(); })); // (as Tern's clock does)
     frame(cx, h);
     let ids: Vec<String> = cx.read(|cx| ws.read(cx).db_conns().iter().map(|c| c.id.clone()).collect());
     assert_eq!(ids, vec!["from-w2".to_string(), "global-w2".to_string()], "this folder's and the global one, from the other window");
