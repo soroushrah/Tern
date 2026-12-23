@@ -80,7 +80,7 @@ fn focus_box(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>
     frame(cx, h);
     let _ = ws;
 }
-fn input(cx: &mut TestAppContext, h: AnyWindowHandle, t: &str) { cx.update_window(h, |_, window, cx| window.hand_input(t, cx)).unwrap(); cx.run_until_parked(); }
+pub(crate) fn input(cx: &mut TestAppContext, h: AnyWindowHandle, t: &str) { cx.update_window(h, |_, window, cx| window.hand_input(t, cx)).unwrap(); cx.run_until_parked(); }
 pub(crate) fn press(cx: &mut TestAppContext, h: AnyWindowHandle, k: &str) { cx.update_window(h, |_, window, cx| window.hand_press(k, cx)).unwrap(); cx.run_until_parked(); frame(cx, h); }
 
 #[gpui_kit::test]
@@ -1115,7 +1115,7 @@ esac
 fn a_screen_whose_data_fails_offers_claude_codes_own(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, state(json!([]), json!({})));
     frame(cx, h);
-    cx.update(|cx| ws.update(cx, |w, cx| { w.open_screen("s", "usage", cx); if let Some(u) = w.panes_ui.get_mut("s") { u.screen_data = Some(Err("unknown request get_usage".into())); } cx.notify(); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.open_screen("s", "usage", cx); if let Some(u) = w.panes_ui.get_mut("s") { u.screen_data = Some(std::rc::Rc::new(Err("unknown request get_usage".into()))); } cx.notify(); }));
     clear_probes(); frame(cx, h);
     assert!(drawn("scr-own"), "Use Claude Code's own /usage");
 }
@@ -1182,7 +1182,7 @@ fn show_screen(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspac
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(s) = w.sess_mut("s") { s.convo.status = crate::core::session::Status::Done; } }));
     cx.update(|cx| ws.update(cx, |w, cx| w.open_screen("s", sc, cx)));
     cx.run_until_parked(); // its request to Claude Code ends first (there is none in tests), then the sample answer
-    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(u) = w.panes_ui.get_mut("s") { u.screen_data = Some(Ok(data)); } cx.notify(); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(u) = w.panes_ui.get_mut("s") { u.screen_data = Some(std::rc::Rc::new(Ok(data))); } cx.notify(); }));
     crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
 }
 
@@ -9709,6 +9709,11 @@ fn call_hierarchy_shows_callers_and_callees_and_goes_there(cx: &mut TestAppConte
     // main's own callers: none (a leaf), the tree stays
     click(cx, h, "ch-x-1");
     wait_for(cx, h, "main has no callers", |cx| cx.read(|cx| ws.read(cx).lang.calls.as_ref().is_some_and(|c| c.rows.get(1).is_some_and(|r| r.leaf))));
+    // many callers: only the rows in view, and the arrow keys keep the chosen one in view (then as it was)
+    let few = cx.read(|cx| ws.read(cx).lang.calls.as_ref().unwrap().rows.clone());
+    cx.update(|cx| ws.update(cx, |w, cx| { let c = w.lang.calls.as_mut().unwrap(); let r = c.rows[1].clone(); c.rows.extend((0..200).map(|i| { let mut r = r.clone(); r.id = 9_000 + i; r })); w.overlay.as_mut().unwrap().sel = 0; cx.notify(); })); frame(cx, h);
+    crate::uitests_lists::long(cx, h, "ch-list", "ch-row-", 202); crate::uitests_lists::keys(cx, h, "ch-list", "ch-row-", &|cx| cx.read(|cx| ws.read(cx).overlay.as_ref().unwrap().sel));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.lang.calls.as_mut().unwrap().rows = few; cx.notify(); })); clear_probes(); frame(cx, h);
     // a tap on the caller: at its call of helper
     click(cx, h, "ch-row-1");
     let (line, over) = (caret_line(cx, &ws, &a), cx.read(|cx| ws.read(cx).overlay.is_some()));
@@ -9980,7 +9985,7 @@ fn settings_files_choose_where_downloads_go(cx: &mut TestAppContext) {
 
 // ---------------------------------------------------------------------------------------------------- 0.9.1 editor actions (ui/editx.rs)
 /// A project of its own with these files, the first one open, the keys of `preset`.
-fn ex_open(cx: &mut TestAppContext, name: &str, files: &[(&str, &str)], preset: &str) -> (AnyWindowHandle, Entity<Workspace>, String) {
+pub(crate) fn ex_open(cx: &mut TestAppContext, name: &str, files: &[(&str, &str)], preset: &str) -> (AnyWindowHandle, Entity<Workspace>, String) {
     let root = std::env::temp_dir().join(format!("tern-uitest-ex-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&root); std::fs::create_dir_all(&root).unwrap();
     for (f, t) in files { let p = root.join(f); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, t).unwrap(); }
     let r = root.to_string_lossy().to_string(); let first = format!("{r}/{}", files[0].0);

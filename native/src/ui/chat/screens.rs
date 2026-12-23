@@ -13,6 +13,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{div, AnyElement, Context, FontWeight, SharedString, Window};
 use crate::ui::kit::px;
 use serde_json::{json, Value};
+use std::rc::Rc;
 
 /// The Tern screen a `/` command opens: from native/claude-commands.toml.
 pub fn screen_for(cmd: &str) -> Option<&'static str> { crate::core::commands::screen_for(cmd) }
@@ -24,6 +25,17 @@ fn title(s: &str) -> &'static str {
         "goal" => "Goal", "insights" => "Insights", "recap" => "Recap", _ => "Claude" }
 }
 
+/// A name and its value on one line; a long value goes under the name, across the row, so it wraps instead of being cut
+/// off or running into the next row (text beside a sibling is measured too wide to wrap safely).
+fn info_row(t: &Theme, k: String, v: String) -> gpui_kit::Div {
+    let long = k.chars().count() + v.chars().count() > 56;
+    let d = div().relative().child(probe(format!("scr-row:{k}"))).min_h(px(40.)).border_b_1().border_color(t.bd).py(px(6.));
+    if long { d.flex().flex_col().gap(px(2.)).child(div().child(k.clone())).child(div().relative().child(probe(format!("scr-val:{k}"))).text_color(t.mu).child(v)) }
+    else { d.flex().items_center().gap(px(14.)).child(div().flex_1().min_w_0().child(k)).child(div().flex_none().text_color(t.mu).child(v)) }
+}
+/// A row of a screen's long list, with the room under it.
+pub fn screen_row(e: impl IntoElement) -> AnyElement { div().w_full().pb(px(8.)).child(e).into_any_element() }
+
 impl Workspace {
     /// Fetch what a screen shows from the live process.
     pub fn load_screen(&mut self, sid: &str, cx: &mut Context<Self>) {
@@ -31,16 +43,16 @@ impl Workspace {
         let (sub, extra) = match sc.as_str() { "usage" => ("get_usage", json!({})), "context" => ("get_context_usage", json!({})), "status" => ("get_status", json!({})), "mcp" => ("mcp_status", json!({})),
             "workspace" => ("get_workspace_diff", json!({})), "chrome" => ("get_chrome_browsers", json!({})), "skills" => ("get_skills_dialog", json!({})),
             "task" => { let id = self.panes_ui.get(sid).and_then(|u| u.task.clone()).unwrap_or_default(); ("get_task_output", json!({ "task_id": id })) }
-            "resume" => { let h = crate::core::files::history(&self.cwd_for(sid)); if let Some(u) = self.panes_ui.get_mut(sid) { u.screen_data = Some(Ok(serde_json::to_value(&h).unwrap_or_default())); } return }
+            "resume" => { let h = crate::core::files::history(&self.cwd_for(sid)); if let Some(u) = self.panes_ui.get_mut(sid) { u.screen_data = Some(Rc::new(Ok(serde_json::to_value(&h).unwrap_or_default()))); } return }
             // the command screens (claude-commands.toml): what Claude Code reports about them
             "fast" | "listagents" => ("initialize", json!({})),
             "advisor" => ("get_settings", json!({})),
             "autocompact" | "skilldoctor" => ("get_context_usage", json!({})),
-            "goal" | "insights" | "recap" => { if let Some(u) = self.panes_ui.get_mut(sid) { u.screen_data = Some(Ok(Value::Null)); } return }
+            "goal" | "insights" | "recap" => { if let Some(u) = self.panes_ui.get_mut(sid) { u.screen_data = Some(Rc::new(Ok(Value::Null))); } return }
             _ => return };
         if sc == "usage" { self.fetch_plan_limits(sid, cx); }
         let rx = self.ctl(sid, sub, extra); let sid = sid.to_string();
-        cx.spawn(async move |w, cx| { let r = rx.await.unwrap_or(Err("cancelled".into())); let _ = w.update(cx, |w, cx| { if let Some(u) = w.panes_ui.get_mut(&sid) { u.screen_data = Some(r); } w.redraw(w.chat_parts(), cx); }); }).detach();
+        cx.spawn(async move |w, cx| { let r = rx.await.unwrap_or(Err("cancelled".into())); let _ = w.update(cx, |w, cx| { if let Some(u) = w.panes_ui.get_mut(&sid) { u.screen_data = Some(Rc::new(r)); } w.redraw(w.chat_parts(), cx); }); }).detach();
     }
     /// Fast mode: the session sets it for itself (Claude Code refuses a typed `/fast` in `-p`, "not available in the
     /// Agent SDK", but takes the session setting).
@@ -59,22 +71,16 @@ impl Workspace {
 
     pub fn screen_view(&mut self, t: &Theme, p: &Project, s: &Session, sc: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let sid = s.id.clone();
-        let data = self.panes_ui.get(&sid).and_then(|u| u.screen_data.clone());
-        // name and value on one line; a long value goes under the name, across the row, so it wraps instead of
-        // being cut off or running into the next row (text beside a sibling is measured too wide to wrap safely)
-        let row = |k: String, v: String| {
-            let long = k.chars().count() + v.chars().count() > 56;
-            let d = div().relative().child(probe(format!("scr-row:{k}"))).min_h(px(40.)).border_b_1().border_color(t.bd).py(px(6.));
-            if long { d.flex().flex_col().gap(px(2.)).child(div().child(k.clone())).child(div().relative().child(probe(format!("scr-val:{k}"))).text_color(t.mu).child(v)) }
-            else { d.flex().items_center().gap(px(14.)).child(div().flex_1().min_w_0().child(k)).child(div().flex_none().text_color(t.mu).child(v)) }
-        };
+        let kept = self.panes_ui.get(&sid).and_then(|u| u.screen_data.clone()); let data = kept.as_deref();
+        let row = |k: String, v: String| info_row(t, k, v);
         let bar = |f: f64, label: String, sub: String| div().flex().flex_col().gap(px(4.)).child(div().flex().justify_between().text_size(px(13.)).child(label).child(div().text_color(t.mu).child(format!("{}%{}", (f * 100.).round(), if sub.is_empty() { String::new() } else { format!(" · {sub}") }))))
             .child(div().h(px(8.)).rounded(px(4.)).bg(t.chip).child(div().h_full().rounded(px(4.)).w(gpui_kit::relative(f.min(1.) as f32)).bg(if f > 0.85 { t.red } else if f > 0.6 { t.amber } else { t.green })));
         let small = |x: String| div().text_size(px(12.5)).text_color(t.mu).child(x);
-        let loading = |d: &Option<Result<Value, String>>| match d { Some(Err(e)) => Some(div().text_color(t.red).child(e.clone()).into_any_element()), None => Some(small("Asking Claude Code…".into()).into_any_element()), _ => None };
+        let loading = |d: &Option<&Result<Value, String>>| match d { Some(Err(e)) => Some(div().text_color(t.red).child(e.clone()).into_any_element()), None => Some(small("Asking Claude Code…".into()).into_any_element()), _ => None };
         let none = |what: &str| small(if s.convo.info.is_some() { format!("No {what} reported by Claude Code.") } else { "Send a message first. Claude Code reports these when the session starts.".into() });
-        let mut body: Vec<AnyElement> = vec![];
-        if let Some(b) = self.admin_body(t, p, s, sc, window, cx) { body = b; } else {
+        // what stands over the screen's list, the list (one that grows builds only its rows in view), what stands under it
+        let mut body: Vec<AnyElement> = vec![]; let (mut long, mut foot): (Option<LongColumn>, Vec<AnyElement>) = (None, vec![]); let tt = *t;
+        if let Some(b) = self.admin_body(t, p, s, sc, &mut long, &mut foot, window, cx) { body = b; } else {
         // (0.9.10) /usage and /status say whose account they are about (this project's Claude account)
         if matches!(sc, "usage" | "status") { let pr = self.proj_of(&s.id).cloned(); if let Some(pr) = pr { body.push(div().id("scr-acct").relative().child(probe("scr-acct")).pb(px(6.)).text_size(px(12.5)).text_color(t.mu).child(format!("Account: {}", self.acct_of(&pr))).into_any_element()); } }
         match sc {
@@ -127,17 +133,20 @@ impl Workspace {
                 }
             }, d => body.extend(loading(d)) },
             "mcp" => match &data { Some(Ok(d)) => {
-                let list = d["mcpServers"].as_array().cloned().unwrap_or_default();
-                if list.is_empty() { body.push(small("No MCP servers configured. Add one with `claude mcp add` or in settings.".into()).into_any_element()); }
-                for m in list { let name = m["name"].as_str().unwrap_or("").to_string(); let st = m["status"].as_str().unwrap_or("").to_string(); let (s1, s2, n1, n2, dis) = (sid.clone(), sid.clone(), name.clone(), name.clone(), st == "disabled");
-                    body.push(div().flex().items_center().gap(px(10.)).py(px(6.)).border_b_1().border_color(t.bd)
+                let n = d["mcpServers"].as_array().map(|a| a.len()).unwrap_or(0);
+                if n == 0 { body.push(small("No MCP servers configured. Add one with `claude mcp add` or in settings.".into()).into_any_element()); }
+                let (sid, kept) = (sid.clone(), kept.clone());
+                long = Some(long_column(SharedString::from(format!("scr-mcp:{sid}")), n, 48., cx.processor(move |_: &mut Workspace, i: usize, _window, cx| { let t = &tt; let Some(Ok(d)) = kept.as_deref() else { return div().into_any_element() }; let m = &d["mcpServers"][i]; let name = m["name"].as_str().unwrap_or("").to_string(); let st = m["status"].as_str().unwrap_or("").to_string(); let (s1, s2, n1, n2, dis) = (sid.clone(), sid.clone(), name.clone(), name.clone(), st == "disabled");
+                    screen_row(div().flex().items_center().gap(px(10.)).py(px(6.)).border_b_1().border_color(t.bd)
                         .child(div().size(px(8.)).rounded(px(4.)).bg(match st.as_str() { "connected" => t.green, "pending" => t.clay, _ => t.red })).child(div().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
                         .child(div().flex_1().text_size(px(12.5)).text_color(t.mu).child(format!("{st}{}{}{}", m["tools"].as_array().map(|a| format!(" · {} tool{}", a.len(), if a.len() == 1 { "" } else { "s" })).unwrap_or_default(), m["scope"].as_str().map(|x| format!(" · {x}")).unwrap_or_default(), m["error"].as_str().map(|x| format!(" · {x}")).unwrap_or_default())))
                         .child(chip(t).id(SharedString::from(format!("mr-{name}"))).child("Reconnect").on_click(cx.listener(move |w, _, _, cx| w.mcp_act(&s1, "mcp_reconnect", json!({ "serverName": n1 }), cx))))
-                        .child(chip(t).id(SharedString::from(format!("mt-{name}"))).child(if dis { "Enable" } else { "Disable" }).on_click(cx.listener(move |w, _, _, cx| w.mcp_act(&s2, "mcp_toggle", json!({ "serverName": n2, "enabled": dis }), cx)))).into_any_element()); }
+                        .child(chip(t).id(SharedString::from(format!("mt-{name}"))).child(if dis { "Enable" } else { "Disable" }).on_click(cx.listener(move |w, _, _, cx| w.mcp_act(&s2, "mcp_toggle", json!({ "serverName": n2, "enabled": dis }), cx))))) }), window, cx));
             } d => body.extend(loading(d)) },
-            "agents" | "skills" | "plugins" => { let i = s.convo.info.clone().unwrap_or_default(); let l = match sc { "agents" => i.agents, "skills" => i.skills, _ => i.plugins };
-                if l.is_empty() { body.push(none(sc).into_any_element()); } for a in l { body.push(row(a, if sc == "plugins" { "enabled".into() } else { String::new() }).into_any_element()); } }
+            "agents" | "skills" | "plugins" => { let l: Vec<String> = s.convo.info.as_ref().map(|i| match sc { "agents" => &i.agents, "skills" => &i.skills, _ => &i.plugins }.clone()).unwrap_or_default();
+                if l.is_empty() { body.push(none(sc).into_any_element()); }
+                let state = if sc == "plugins" { "enabled" } else { "" };
+                long = Some(long_rows(SharedString::from(format!("scr-{sc}:{sid}")), l, 48., move |_, _, a, _, _| screen_row(info_row(&tt, a.clone(), state.into())), window, cx)); }
             "help" => for x in ["/resume — open an earlier conversation", "/clear — start a fresh session", "/compact — summarize to free context", "/model — model & effort", "/mcp /agents /skills /plugins — what is available", "/usage /context /cost /status — meters", "/memory — edit CLAUDE.md", "@file — attach a file by name", "Paste an image to attach it", "Esc / ⌃C — interrupt"] { body.push(small(x.into()).py(px(2.)).into_any_element()); },
             "ide" => body.push(small("Tern is your IDE, nothing to connect. Claude asks Tern what you have open (the file, cursor line, selected text, terminals, pages) with its tern_view tool, opens files and views, runs tasks in terminal tabs you watch, and its edits appear in the editor with a diff. ⌘⌥K sends the selection with its file and lines; @ mentions files.".into()).into_any_element()),
             "memory" => {
@@ -164,25 +173,29 @@ impl Workspace {
                 body.push(small("Instructions Claude reads at the start of every session. Saved files take effect on the next message.".into()).into_any_element());
             }
             "rewind" => {
-                let users: Vec<(usize, String)> = s.convo.msgs.iter().enumerate().filter_map(|(i, m)| if let Msg::User { text, .. } = m { (!text.starts_with('!')).then(|| (i, text.clone())) } else { None }).collect();
+                let users: Vec<usize> = s.convo.msgs.iter().enumerate().rev().filter(|(_, m)| matches!(m, Msg::User { text, .. } if !text.starts_with('!'))).map(|x| x.0).collect();
                 if users.is_empty() { body.push(small("Nothing to rewind yet.".into()).into_any_element()); }
                 body.push(small("Go back to just before one of your messages. The conversation continues from there; the message goes back in the box.".into()).into_any_element());
-                for (i, text) in users.into_iter().rev() { let (s1, s2) = (sid.clone(), sid.clone());
-                    body.push(div().flex().items_center().gap(px(8.)).py(px(6.)).border_b_1().border_color(t.bd).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(text.replace('\n', " ")))
-                        .child(chip(t).id(SharedString::from(format!("rw-{i}"))).child("Conversation").on_click(cx.listener(move |w, _, _, cx| { w.close_screen(&s1, cx); w.rewind_session(&s1, i, false, cx); })))
-                        .child(primary(t).id(SharedString::from(format!("rwf-{i}"))).child("Conversation + files").on_click(cx.listener(move |w, _, _, cx| { w.close_screen(&s2, cx); w.rewind_session(&s2, i, true, cx); }))).into_any_element()); }
+                let sid = sid.clone();
+                long = Some(long_rows(SharedString::from(format!("scr-rewind:{sid}")), users, 48., move |w, _, &i, _, cx| { let t = &tt; let (s1, s2) = (sid.clone(), sid.clone());
+                    let text = w.sess(&sid).and_then(|s| s.convo.msgs.get(i)).map(|m| if let Msg::User { text, .. } = m { text.lines().map(str::trim).collect::<Vec<_>>().join(" ").chars().take(400).collect() } else { String::new() }).unwrap_or_default();
+                    screen_row(div().flex().items_center().gap(px(8.)).py(px(6.)).border_b_1().border_color(t.bd).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(text))
+                        .child(chip(t).id(SharedString::from(format!("rw-{i}"))).relative().child(probe(format!("rw-{i}"))).child("Conversation").on_click(cx.listener(move |w, _, _, cx| { w.close_screen(&s1, cx); w.rewind_session(&s1, i, false, cx); })))
+                        .child(primary(t).id(SharedString::from(format!("rwf-{i}"))).relative().child(probe(format!("rwf-{i}"))).child("Conversation + files").on_click(cx.listener(move |w, _, _, cx| { w.close_screen(&s2, cx); w.rewind_session(&s2, i, true, cx); })))) }, window, cx));
             }
             "resume" => match &data { Some(Ok(d)) => {
-                let list = d.as_array().cloned().unwrap_or_default();
-                if list.is_empty() { body.push(small("No earlier conversations in this folder.".into()).into_any_element()); }
-                for h in list { let (id, ttl) = (h["id"].as_str().unwrap_or("").to_string(), h["title"].as_str().unwrap_or("").to_string()); let s1 = sid.clone(); let (id2, t2) = (id.clone(), ttl.clone());
+                let n = d.as_array().map(|a| a.len()).unwrap_or(0);
+                if n == 0 { body.push(small("No earlier conversations in this folder.".into()).into_any_element()); }
+                let (sid, kept) = (sid.clone(), kept.clone());
+                long = Some(long_column(SharedString::from(format!("scr-resume:{sid}")), n, 66., cx.processor(move |_: &mut Workspace, i: usize, _window, cx| { let t = &tt; let Some(Ok(d)) = kept.as_deref() else { return div().into_any_element() }; let h = &d[i];
+                    let (id, ttl) = (h["id"].as_str().unwrap_or("").to_string(), h["title"].as_str().unwrap_or("").to_string()); let s1 = sid.clone(); let (id2, t2) = (id.clone(), ttl.clone());
                     let ago = ago(h["mtime"].as_u64().unwrap_or(0));
-                    body.push(div().id(SharedString::from(format!("res-{id}"))).flex().items_center().gap(px(12.)).h(px(58.)).px(px(8.)).rounded(px(10.)).hover(|s| s.bg(t.hover))
+                    screen_row(div().id(SharedString::from(format!("res-{id}"))).relative().child(probe(format!("res-{id}"))).flex().items_center().gap(px(12.)).h(px(58.)).px(px(8.)).rounded(px(10.)).hover(|s| s.bg(t.hover))
                         .child(div().size(px(32.)).rounded(px(10.)).flex().items_center().justify_center().bg(t.clay.opacity(0.15)).child(icon("chat", 16., t.clay)))
                         .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ttl.clone()))
                             .child(div().flex().gap(px(6.)).text_size(px(13.)).text_color(t.mu).child(format!("{} message{}", h["turns"].as_u64().unwrap_or(0), if h["turns"].as_u64() == Some(1) { "" } else { "s" })).when(h["branch"].as_str().is_some_and(|b| !b.is_empty()), |d| d.child(format!("· {}", h["branch"].as_str().unwrap_or(""))))))
                         .child(div().flex_none().text_size(px(13.)).text_color(t.fa).child(ago))
-                        .on_click(cx.listener(move |w, _, _, cx| { let cwd = w.cwd_for(&s1); let lines = crate::core::files::transcript(&cwd, &id2); let msgs = crate::core::claude::msgs_from_transcript(&lines, &cwd); w.close_screen(&s1, cx); w.resume_session(&id2, &t2, msgs, &cwd, cx); })).into_any_element()); }
+                        .on_click(cx.listener(move |w, _, _, cx| { let cwd = w.cwd_for(&s1); let lines = crate::core::files::transcript(&cwd, &id2); let msgs = crate::core::claude::msgs_from_transcript(&lines, &cwd); w.close_screen(&s1, cx); w.resume_session(&id2, &t2, msgs, &cwd, cx); }))) }), window, cx));
             } d => body.extend(loading(d)) },
             "rename" | "adddir" | "goal" => {
                 if self.panes_ui.get(&sid).is_some_and(|u| u.screen_input.is_none()) {
@@ -307,7 +320,13 @@ impl Workspace {
                 .child(iconbtn(t).id("scr-x").hover(|s| s.bg(t.hover)).child(icon("x", 14., t.mu)).on_click(cx.listener(move |w, _, _, cx| w.close_screen(&s9, cx)))))
             // the rows sit in a box that never shrinks: in a scrolling column, rows with a minimum height were squeezed
             // to it when the screen was full, and a two-line row ran into the next one
-            .child(div().id("scr-body").flex_1().min_h_0().overflow_y_scroll().px(px(12.)).py(px(10.)).flex().flex_col().text_size(px(13.5)).child(div().flex_none().flex().flex_col().gap(px(8.)).children(body)))
+            .child(match long {
+                None => div().id("scr-body").flex_1().min_h_0().overflow_y_scroll().px(px(12.)).py(px(10.)).flex().flex_col().text_size(px(13.5)).child(div().flex_none().flex().flex_col().gap(px(8.)).children(body)).into_any_element(),
+                Some(list) => div().relative().child(probe("scr-list")).flex_1().min_h_0().flex().flex_col().text_size(px(13.5))
+                    .when(!body.is_empty(), |d| d.child(div().flex_none().px(px(12.)).pt(px(10.)).flex().flex_col().gap(px(8.)).children(body)))
+                    .child(list.flex_1().min_h_0().w_full().px(px(12.)).pt(px(10.)).pb(px(2.)))
+                    .when(!foot.is_empty(), |d| d.child(div().flex_none().px(px(12.)).pt(px(8.)).pb(px(10.)).border_t_1().border_color(t.bd).flex().flex_col().gap(px(8.)).children(foot))).into_any_element(),
+            })
             .into_any_element()
     }
     fn mcp_act(&mut self, sid: &str, sub: &str, extra: Value, cx: &mut Context<Self>) {
@@ -323,7 +342,7 @@ impl Workspace {
         let cur_effort = s.effort.clone().unwrap_or(self.saved.settings.effort.clone());
         let mut body: Vec<AnyElement> = vec![];
         if which == "model" {
-            let data = self.panes_ui.get(&sid).and_then(|u| u.screen_data.clone());
+            let kept = self.panes_ui.get(&sid).and_then(|u| u.screen_data.clone()); let data = kept.as_deref();
             // (0.14.0) each row with the model it runs (resolvedModel), so the current one is found whatever its spelling
             let rows: Vec<crate::core::models::Row> = match &data { Some(Ok(d)) => d["models"].as_array().cloned().unwrap_or_default().iter().map(crate::core::models::Row::of).collect(), _ => vec![] };
             let list: Vec<(String, String, String)> = match &data { Some(Ok(d)) => d["models"].as_array().cloned().unwrap_or_default().iter().map(|m| (if m["value"] == "default" { String::new() } else { m["value"].as_str().unwrap_or("").to_string() }, m["displayName"].as_str().unwrap_or("").to_string(), m["description"].as_str().unwrap_or("").to_string())).collect(),

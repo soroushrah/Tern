@@ -19,7 +19,7 @@ fn chat_with(cx: &mut TestAppContext, tag: &str, md: &str, more: &[&str]) -> (An
     (h, ws, root)
 }
 /// A real press and release at a point of the window.
-fn click_abs(cx: &mut TestAppContext, h: AnyWindowHandle, at: Point<Pixels>, button: MouseButton, modifiers: Modifiers) {
+pub(crate) fn click_abs(cx: &mut TestAppContext, h: AnyWindowHandle, at: Point<Pixels>, button: MouseButton, modifiers: Modifiers) {
     cx.update_window(h, |_, window, cx| {
         window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers }), cx);
         window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button, position: at, modifiers, click_count: 1, first_mouse: false }), cx);

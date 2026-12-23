@@ -1,4 +1,4 @@
-//! (0.14.0) Redis and Valkey, as RedisInsight's Browser shows them: databases db0…dbN, keys grouped by the prefix before
+//! (0.14.0) Redis and Valkey: databases db0…dbN, keys grouped by the prefix before
 //! their first ':' (a group is a MATCH pattern such as "user:*"), each key with its type, TTL, size and value (shown and
 //! edited by type), and Redis commands in redis-cli syntax in the console. Keys are walked with SCAN (never KEYS), a
 //! page reads its values in two pipelined round trips, and every call has a 15 s limit.
@@ -398,7 +398,7 @@ impl Kv {
         n.sort(); n.dedup();
         Ok(n.into_iter().map(|i| format!("db{i}")).collect())
     }
-    /// Key groups, as RedisInsight's namespaces: "*" (every key) first, then one per prefix before the first ':' (from
+    /// Key groups: "*" (every key) first, then one per prefix before the first ':' (from
     /// up to 20,000 keys: "sampled" when there were more).
     pub async fn tables(&mut self, db: &str) -> Result<Vec<TableInfo>, String> {
         let i = db_index(db)?;

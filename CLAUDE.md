@@ -173,7 +173,10 @@ bug is reported and fixed, add it to the list in the same change.
   Something that turns or pulses is `kit::spin` / `kit::pulse`, never an animation that draws again. Measure with
   `native/scripts/measure-redraw.sh` (typing and streaming; with `TERN_MEASURE_MOVES` switching, opening and scrolling).
 - **A list that can grow builds only the rows in view** (0.18.1): rows of one height are a `uniform_list`, others a
-  `kit::long_column`. Never a row per item in a scrolling `div`, unless their number has a small limit.
+  `kit::long_rows` (its items) or `kit::long_column` (a count). Never a row per item in a scrolling `div`, unless their
+  number has a small limit. `.selected(row)` when the arrow keys choose a row, `.typed_in(..)` when rows have a text
+  field, `.at_end()` for a log. A row that would draw nothing is left out before counting (it makes the list build on),
+  and `max_h` goes on a flex column around the list. Test it with `uitests_lists::long` and `keys`.
 - **Tern's own files and its own words (rule, owner 2026-12-24).** Nobody may think Tern is a copy of something else.
   - In a project Tern writes only into `.tern/` (tasks, debug configurations, snippets, queries), in a simple documented
     form. Files another editor left there (`.vscode/tasks.json`, `launch.json`, `*.code-snippets`) are read, never

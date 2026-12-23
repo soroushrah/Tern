@@ -114,7 +114,7 @@ pub struct DbTab {
     pub msg: Option<(String, bool)>,
     /// (0.14.0) the statement running now (a schema change that worked makes the names be read again)
     pub running: Option<String>,
-    /// (0.14.0) the records as JSON (Studio 3T's JSON view); a vector database's "find similar" box and whether the
+    /// (0.14.0) the records as JSON; a vector database's "find similar" box and whether the
     /// rows shown are its answer; the time range and chart
     pub json: bool, pub search: Option<Entity<InputState>>, pub searched: bool, pub time: crate::ui::dbkinds::TimeView,
     /// the "find similar" box's Enter (goes with the tab)
@@ -604,28 +604,32 @@ impl Workspace {
             .into_any_element()
     }
     pub fn db_confirm_cancel(&mut self) { if let Some(c) = self.db.confirm.take() { if c.act == Act::RunAll { self.db.queue.remove(&c.tab); } } }
+    fn db_pop_item(t: &Theme, id: String, label: String, on: bool) -> gpui_kit::Stateful<gpui_kit::Div> { let t = *t; div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex().items_center().gap(px(8.)).px(px(10.)).min_h(px(30.)).rounded(px(7.)).text_size(px(13.)).hover(move |s| s.bg(t.hover)).when(on, |d| d.text_color(t.clay)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label)) }
     /// What floats over everything: the questions, a console's connection / database list, a cell's menu.
-    pub fn db_overlays(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub fn db_overlays(&self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut v: Vec<AnyElement> = self.db_confirm_card(t, cx).into_iter().collect();
         v.extend(self.db_rec_card(t, cx));
-        let item = |id: String, label: String, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex().items_center().gap(px(8.)).px(px(10.)).min_h(px(30.)).rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover)).when(on, |d| d.text_color(t.clay)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label));
         let pop = |_at: gpui_kit::Point<gpui_kit::Pixels>| div().occlude().w(px(300.)).max_h(px(360.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation());
         if let Some((tab, kind, at)) = self.db.picker.clone() {
             let cur = self.db.tabs.iter().find(|t| t.id == tab);
-            let mut list = div().id("dbpick-list").flex().flex_col().overflow_y_scroll();
+            // (its label, whether it is the one shown, the connection and database it means)
+            let mut rows: Vec<(String, bool, Option<String>, String)> = vec![]; let mut said = None;
             if kind == "conn" {
-                for (i, c) in self.db_conns().into_iter().enumerate() { let (tb, id, d) = (tab.clone(), c.id.clone(), c.default_db()); let on = cur.is_some_and(|x| x.conn == c.id);
-                    list = list.child(item(format!("dbpick-c-{i}"), format!("{} · {}", c.name, c.env.label()), on).on_click(cx.listener(move |w, _, _, cx| w.db_retarget(&tb, Some(id.clone()), Some(d.clone()), None, cx)))); }
+                for c in self.db_conns() { rows.push((format!("{} · {}", c.name, c.env.label()), cur.is_some_and(|x| x.conn == c.id), Some(c.id.clone()), c.default_db())); }
             } else if let Some(x) = cur {
                 match self.db.databases.get(&x.conn) {
                     Some(Ok(dbs)) => { let curdb = match &x.kind { TabKind::Console { db } => db.clone(), _ => String::new() };
-                        for (i, d) in dbs.iter().enumerate() { let (tb, d2) = (tab.clone(), d.clone()); list = list.child(item(format!("dbpick-d-{i}"), d.clone(), *d == curdb).on_click(cx.listener(move |w, _, _, cx| w.db_retarget(&tb, None, Some(d2.clone()), None, cx)))); } }
-                    Some(Err(e)) => { list = list.child(div().p(px(8.)).text_size(px(12.5)).text_color(t.red).child(e.clone())); }
-                    None => { list = list.child(div().p(px(8.)).flex().gap(px(6.)).text_size(px(12.5)).text_color(t.mu).child(spin(12., t.mu)).child("Loading databases…")); }
+                        rows.extend(dbs.iter().map(|d| (d.clone(), *d == curdb, None, d.clone()))); }
+                    Some(Err(e)) => { said = Some(div().p(px(8.)).text_size(px(12.5)).text_color(t.red).child(e.clone())); }
+                    None => { said = Some(div().p(px(8.)).flex().gap(px(6.)).text_size(px(12.5)).text_color(t.mu).child(spin(12., t.mu)).child("Loading databases…")); }
                 }
             }
-            v.push(popup_at(gpui_kit::point((at.x - px(12.)).max(px(8.)), at.y + px(14.)), pop(at).child(list)));
+            // (it opens at the one shown)
+            let (tt, n, at_row) = (*t, rows.len(), rows.iter().position(|r| r.1).unwrap_or(0));
+            let list = long_rows("dbpick-list", rows, 30., move |_, i, (label, on, conn, db), _, cx| { let (tb, id, d) = (tab.clone(), conn.clone(), db.clone());
+                Self::db_pop_item(&tt, format!("dbpick-{}-{i}", if conn.is_some() { "c" } else { "d" }), label.clone(), *on).w_full().on_click(cx.listener(move |w, _, _, cx| w.db_retarget(&tb, id.clone(), Some(d.clone()), None, cx))).into_any_element() }, window, cx).selected(at_row, window).w_full();
+            v.push(popup_at(gpui_kit::point((at.x - px(12.)).max(px(8.)), at.y + px(14.)), pop(at).children(said).when(n > 0, |d| d.child(list))));
         }
         if let Some((tab, r, c, at)) = self.db.menu.clone() {
             let it = |id: &str, label: &str| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).cursor_pointer().px(px(10.)).min_h(px(30.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover)).child(label.to_string());
@@ -814,10 +818,10 @@ impl Workspace {
             .child(div().flex_1().min_h_0().child(list))
             .children({ let saved = self.db_saved_queries(); (!saved.is_empty()).then(|| div().flex_none().max_h(px(220.)).flex().flex_col().border_t_1().border_color(t.bd)
                 .child(div().px(px(12.)).pt(px(8.)).pb(px(4.)).text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("SAVED QUERIES"))
-                .child(div().id("db-saved").flex_1().min_h_0().overflow_y_scroll().px(px(6.)).pb(px(6.)).children(saved.into_iter().enumerate().map(|(i, (name, path))| { let n2 = name.clone();
-                    div().id(SharedString::from(format!("dbsq-{i}"))).relative().child(probe(format!("dbsq-{i}"))).cursor_pointer().h(px(26.)).px(px(8.)).flex().items_center().gap(px(6.)).rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover))
-                        .child(icon("file", 12., t.mu)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
-                        .on_click(cx.listener(move |w, _, window, cx| w.db_open_saved(&n2, &path, window, cx))) })))) })
+                .child({ let tt = *t; long_rows("db-saved", saved, 26., move |_, i, (name, path), _, cx| { let t = &tt; let (n2, path) = (name.clone(), path.clone());
+                    div().id(SharedString::from(format!("dbsq-{i}"))).relative().child(probe(format!("dbsq-{i}"))).cursor_pointer().w_full().h(px(26.)).px(px(8.)).flex().items_center().gap(px(6.)).rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover))
+                        .child(icon("file", 12., t.mu)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone()))
+                        .on_click(cx.listener(move |w, _, window, cx| w.db_open_saved(&n2, &path, window, cx))).into_any_element() }, window, cx).w_full().px(px(6.)).pb(px(6.)) })) })
             .into_any_element()
     }
 
@@ -921,7 +925,7 @@ impl Workspace {
                         .child(b("db-discard".into(), "Discard").on_click(cx.listener(move |w, _, _, cx| { if let Some(t) = w.db.tabs.iter_mut().find(|t| t.id == i1) { t.edits.clear(); } w.redraw(VIEW, cx); })))
                         .child(div().id("db-submit").relative().child(probe("db-submit")).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).bg(t.blue).text_color(gpui_kit::white()).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child("Submit").on_click(cx.listener(move |w, _, _, cx| w.db_submit_edits(&i2, cx)))) });
                 let body: AnyElement = match view {
-                    "structure" => self.db_structure(t, &conn, db, table, cx),
+                    "structure" => self.db_structure(t, &conn, db, table, window, cx),
                     "ddl" => div().id("db-ddl").flex_1().min_h_0().overflow_scroll().p(px(14.)).font_family(MONO).text_size(px(12.5)).child(tab.describe.as_ref().map(|d| d.ddl.clone()).unwrap_or_else(|| "Loading…".into())).into_any_element(),
                     _ => self.db_result_view(t, &id, true, window, cx),
                 };
@@ -978,19 +982,20 @@ impl Workspace {
                             else if e.keystroke.key == "s" && m.platform && !m.shift { cx.stop_propagation(); let inp = cx.new(|cx| InputState::new(window, cx).placeholder("Name, then Enter")); inp.update(cx, |s, cx| s.focus(window, cx)); w.db.saving = Some((ide.clone(), inp)); w.redraw(VIEW, cx); } }))
                         .child(Editor::new(&ed).bordered(false).h_full()))
                     .children(msg)
-                    .child(if self.db.show_history.contains(&id) { self.db_history(t, &id, &conn, cx) } else if loading { div().flex_1().flex().items_center().justify_center().gap(px(8.)).text_color(t.mu).child(spin(14., t.clay)).child("Running…").into_any_element() } else { self.db_result_view(t, &id, false, window, cx) })
+                    .child(if self.db.show_history.contains(&id) { self.db_history(t, &id, &conn, window, cx) } else if loading { div().flex_1().flex().items_center().justify_center().gap(px(8.)).text_color(t.mu).child(spin(14., t.clay)).child("Running…").into_any_element() } else { self.db_result_view(t, &id, false, window, cx) })
                     .into_any_element()
             }
         }
     }
     /// What you ran on this connection: click one to put it back in the console.
-    fn db_history(&self, t: &Theme, tab: &str, conn: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn db_history(&self, t: &Theme, tab: &str, conn: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let items: Vec<(String, bool)> = self.db.history.iter().filter(|h| h.0 == conn).map(|h| (h.1.clone(), h.2)).collect();
         if items.is_empty() { return div().flex_1().flex().items_center().justify_center().text_color(t.mu).text_size(px(13.)).child("Nothing run on this connection yet").into_any_element() }
-        div().id("db-hist").flex_1().min_h_0().overflow_y_scroll().p(px(6.)).children(items.into_iter().enumerate().map(|(i, (sql, ok))| { let (tb, s2) = (tab.to_string(), sql.clone());
-            div().id(SharedString::from(format!("dbhi-{i}"))).relative().child(probe(format!("dbhi-{i}"))).cursor_pointer().px(px(10.)).py(px(6.)).flex().gap(px(8.)).rounded(px(7.)).font_family(MONO).text_size(px(12.5)).hover(|s| s.bg(t.hover))
-                .child(div().size(px(6.)).mt(px(6.)).flex_none().rounded(px(3.)).bg(if ok { t.green } else { t.red })).child(div().min_w_0().overflow_hidden().max_h(px(54.)).child(sql))
-                .on_click(cx.listener(move |w, _, window, cx| { if let Some(ed) = w.db.tabs.iter().find(|t| t.id == tb).and_then(|t| t.editor.clone()) { ed.update(cx, |s, cx| s.set_value(s2.clone(), window, cx)); } w.db.show_history.remove(&tb); w.redraw(VIEW, cx); })) }))
+        let (tt, tab) = (*t, tab.to_string());
+        div().flex_1().min_h_0().child(long_rows(SharedString::from(format!("db-hist-{tab}")), items, 32., move |_, i, (sql, ok), _, cx| { let (t, ok) = (&tt, *ok); let (tb, s2) = (tab.clone(), sql.clone());
+            div().w_full().id(SharedString::from(format!("dbhi-{i}"))).relative().child(probe(format!("dbhi-{i}"))).cursor_pointer().px(px(10.)).py(px(6.)).flex().gap(px(8.)).rounded(px(7.)).font_family(MONO).text_size(px(12.5)).hover(|s| s.bg(t.hover))
+                .child(div().size(px(6.)).mt(px(6.)).flex_none().rounded(px(3.)).bg(if ok { t.green } else { t.red })).child(div().min_w_0().overflow_hidden().max_h(px(54.)).child(sql.clone()))
+                .on_click(cx.listener(move |w, _, window, cx| { if let Some(ed) = w.db.tabs.iter().find(|t| t.id == tb).and_then(|t| t.editor.clone()) { ed.update(cx, |s, cx| s.set_value(s2.clone(), window, cx)); } w.db.show_history.remove(&tb); w.redraw(VIEW, cx); })).into_any_element() }, window, cx).size_full().p(px(6.)))
             .into_any_element()
     }
     fn db_explain(&mut self, tab: &str, sql: &str, cx: &mut Context<Self>) {
@@ -1001,18 +1006,28 @@ impl Workspace {
         self.redraw(VIEW, cx);
     }
 
-    fn db_structure(&self, t: &Theme, conn: &str, db: &str, table: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn db_structure(&self, t: &Theme, conn: &str, db: &str, table: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(d) = self.db.tabs.iter().find(|x| matches!(&x.kind, TabKind::Table { db: a, table: b } if a == db && b == table) && x.conn == conn).and_then(|x| x.describe.clone()) else { return div().p(px(14.)).text_color(t.mu).child("Loading…").into_any_element() };
         let cell = |s: String, w: f32| div().w(px(w)).flex_none().overflow_hidden().whitespace_nowrap().text_ellipsis().child(s);
-        let mut col = div().flex().flex_col().gap(px(2.)).p(px(12.)).text_size(px(13.))
-            .child(div().flex().gap(px(8.)).text_color(t.fa).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(cell("COLUMN".into(), 200.)).child(cell("TYPE".into(), 220.)).child(cell("NULL".into(), 60.)).child(cell("KEY".into(), 60.)).child(cell("DEFAULT".into(), 140.)).child(cell("NOTES".into(), 260.)));
-        for c in &d.columns { col = col.child(div().flex().gap(px(8.)).py(px(3.)).border_b_1().border_color(t.bd).child(cell(c.name.clone(), 200.).font_weight(FontWeight::MEDIUM)).child(cell(c.ty.clone(), 220.).font_family(MONO).text_size(px(12.))).child(cell(if c.nullable { "yes".into() } else { "no".into() }, 60.)).child(cell(c.key.clone(), 60.)).child(cell(c.default.clone().unwrap_or_default(), 140.)).child(cell(format!("{} {}", c.extra, c.comment).trim().to_string(), 260.).text_color(t.mu))); }
-        col = col.child(div().mt(px(14.)).text_color(t.fa).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child("INDEXES"));
-        for i in &d.indexes { col = col.child(div().flex().gap(px(8.)).py(px(2.)).child(cell(i.name.clone(), 200.)).child(cell(i.columns.join(", "), 300.).font_family(MONO).text_size(px(12.))).child(div().text_color(t.mu).child(if i.unique { "unique" } else { "" }))); }
-        if !d.fks.is_empty() { col = col.child(div().mt(px(14.)).text_color(t.fa).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child("FOREIGN KEYS")); }
-        for (fi, f) in d.fks.iter().enumerate() { let (c1, d1, t1) = (conn.to_string(), db.to_string(), f.table.clone());
-            col = col.child(div().flex().gap(px(8.)).py(px(2.)).child(cell(f.columns.join(", "), 200.)).child(div().id(SharedString::from(format!("dbfk-{fi}"))).cursor_pointer().text_color(t.blue).hover(|s| s.underline()).child(format!("→ {}.{}", f.table, f.ref_columns.join(", "))).on_click(cx.listener(move |w, _, window, cx| w.db_open_table(&c1, &d1, &t1, None, window, cx))))); }
-        div().id("db-structure").flex_1().min_h_0().overflow_scroll().child(col).into_any_element()
+        #[derive(Clone, Copy)] enum Row { Cols, Col(usize), Indexes, Index(usize), Keys, Key(usize) }
+        let mut rows = vec![Row::Cols]; rows.extend((0..d.columns.len()).map(Row::Col)); rows.push(Row::Indexes); rows.extend((0..d.indexes.len()).map(Row::Index));
+        if !d.fks.is_empty() { rows.push(Row::Keys); rows.extend((0..d.fks.len()).map(Row::Key)); }
+        let (tt, place) = (*t, (conn.to_string(), db.to_string()));
+        let list = long_rows(SharedString::from(format!("db-structure:{conn}:{db}:{table}")), rows, 27., move |_, _, r, _, cx| {
+            let t = &tt; let title = |s: &'static str| div().mt(px(14.)).text_color(t.fa).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(s);
+            let row = match *r {
+                Row::Cols => div().flex().gap(px(8.)).text_color(t.fa).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(cell("COLUMN".into(), 200.)).child(cell("TYPE".into(), 220.)).child(cell("NULL".into(), 60.)).child(cell("KEY".into(), 60.)).child(cell("DEFAULT".into(), 140.)).child(cell("NOTES".into(), 260.)),
+                Row::Col(i) => { let c = &d.columns[i]; div().relative().child(probe(format!("dbcol-{i}"))).flex().gap(px(8.)).py(px(3.)).border_b_1().border_color(t.bd).child(cell(c.name.clone(), 200.).font_weight(FontWeight::MEDIUM)).child(cell(c.ty.clone(), 220.).font_family(MONO).text_size(px(12.))).child(cell(if c.nullable { "yes".into() } else { "no".into() }, 60.)).child(cell(c.key.clone(), 60.)).child(cell(c.default.clone().unwrap_or_default(), 140.)).child(cell(format!("{} {}", c.extra, c.comment).trim().to_string(), 260.).text_color(t.mu)) }
+                Row::Indexes => title("INDEXES"),
+                Row::Index(i) => { let i = &d.indexes[i]; div().flex().gap(px(8.)).py(px(2.)).child(cell(i.name.clone(), 200.)).child(cell(i.columns.join(", "), 300.).font_family(MONO).text_size(px(12.))).child(div().text_color(t.mu).child(if i.unique { "unique" } else { "" })) }
+                Row::Keys => title("FOREIGN KEYS"),
+                Row::Key(fi) => { let f = &d.fks[fi]; let ((c1, d1), t1) = (place.clone(), f.table.clone());
+                    div().flex().gap(px(8.)).py(px(2.)).child(cell(f.columns.join(", "), 200.)).child(div().id(SharedString::from(format!("dbfk-{fi}"))).relative().child(probe(format!("dbfk-{fi}"))).cursor_pointer().text_color(t.blue).hover(|s| s.underline()).child(format!("→ {}.{}", f.table, f.ref_columns.join(", "))).on_click(cx.listener(move |w, _, window, cx| w.db_open_table(&c1, &d1, &t1, None, window, cx)))) }
+            };
+            div().w_full().pb(px(2.)).child(row).into_any_element()
+        }, window, cx);
+        // (as wide as its columns: a narrow window scrolls it sideways)
+        crate::ui::kit::wide_box("db-structure", 1004., list.size_full().p(px(12.)).text_size(px(13.)))
     }
 
     /// The results grid: only the rows on screen are drawn; click a cell to select it, double-click to edit (tables).

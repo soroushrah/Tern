@@ -374,7 +374,7 @@ impl Workspace {
 
     /// The editor with its git parts: the blame column, the current line's blame, the popups, Local History, and the
     /// snippet lists.
-    pub fn gx_wrap(&self, t: &Theme, path: &str, st: &Entity<EditorState>, editor: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+    pub fn gx_wrap(&self, t: &Theme, path: &str, st: &Entity<EditorState>, editor: AnyElement, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let fs = self.saved.settings.font_size;
         let blame = if self.gx.blame_on.contains(path) { Some(self.gx.docs.get(path).and_then(|d| d.blame.clone())) } else { None };
         let hunks: Rc<Vec<Hunk>> = Rc::new(self.gx_hunks(path));
@@ -446,8 +446,8 @@ impl Workspace {
         // the change popup
         if let Some(pop) = self.gx.pop.as_ref().filter(|p| p.path == path) { if let Some(h) = hunks.get(pop.idx) { w = w.child(self.gx_change_card(t, pop, h, hunks.len(), cx)); } }
         if let Some(c) = self.gx.commit.as_ref().filter(|c| c.path == path) { w = w.child(self.gx_commit_card(t, c, cx)); }
-        if let Some(h) = self.gx.history.as_ref().filter(|h| h.path == path) { w = w.child(self.gx_history_view(t, h, cx)); }
-        if let Some(x) = self.snip_overlay(t, path, st, cx) { w = w.child(x); }
+        if let Some(h) = self.gx.history.as_ref().filter(|h| h.path == path) { w = w.child(self.gx_history_view(t, h, window, cx)); }
+        if let Some(x) = self.snip_overlay(t, path, st, window, cx) { w = w.child(x); }
         w.into_any_element()
     }
 
@@ -501,21 +501,22 @@ impl Workspace {
         gpui_kit::deferred(gpui_kit::anchored().position(c.at).child(card)).with_priority(2).into_any_element()
     }
 
-    fn gx_history_view(&self, t: &Theme, h: &HistoryUi, cx: &mut Context<Self>) -> AnyElement {
+    fn gx_history_view(&self, t: &Theme, h: &HistoryUi, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let name = h.path.rsplit('/').next().unwrap_or("").to_string();
         let list: AnyElement = match &h.list {
             None => div().p(px(14.)).text_color(t.mu).child("Reading the versions…").into_any_element(),
             Some(Err(e)) => div().p(px(14.)).text_color(t.mu).child(e.clone()).into_any_element(),
             Some(Ok(l)) if l.is_empty() => div().p(px(14.)).text_color(t.mu).child("No versions yet. Tern keeps one each time the file is saved or changes on disk.").into_any_element(),
-            Some(Ok(l)) => div().id("lh-list").flex().flex_col().overflow_y_scroll().py(px(4.)).children(l.iter().enumerate().map(|(i, e)| {
-                let id = e.id(); let on = h.sel.as_deref() == Some(id.as_str());
+            Some(Ok(l)) => { let tt = *t; let l: Vec<(Entry, bool)> = l.iter().map(|e| (e.clone(), h.sel.as_deref() == Some(e.id().as_str()))).collect();
+              long_rows(SharedString::from(format!("lh-list:{}", h.path)), l, 46., move |_, i, (e, on), _, cx| {
+                let (t, id, on) = (&tt, e.id(), *on);
                 let what = if e.label.is_empty() { e.source.clone() } else { e.label.clone() };
-                div().id(SharedString::from(format!("lh-row-{i}"))).relative().child(probe(format!("lh-row-{i}"))).cursor_pointer().px(px(12.)).py(px(6.)).flex().flex_col().gap(px(1.))
+                div().w_full().id(SharedString::from(format!("lh-row-{i}"))).relative().child(probe(format!("lh-row-{i}"))).cursor_pointer().px(px(12.)).py(px(6.)).flex().flex_col().gap(px(1.))
                     .when(on, |d| d.bg(t.sel)).when(!on, |d| d.hover(|s| s.bg(t.hover)))
                     .child(div().text_size(px(13.)).text_color(t.tx).child(when_label(e.time)))
                     .child(div().text_size(px(12.)).text_color(if e.label.is_empty() { t.mu } else { t.clay }).when(!e.label.is_empty(), |d| d.font_weight(FontWeight::MEDIUM)).child(what))
-                    .on_click(cx.listener(move |w, _, _, cx| w.gx_history_pick(&id, cx)))
-            })).into_any_element(),
+                    .on_click(cx.listener(move |w, _, _, cx| w.gx_history_pick(&id, cx))).into_any_element()
+              }, window, cx).size_full().py(px(4.)).into_any_element() }
         };
         let right: AnyElement = match (&h.text, &h.diff) {
             (None, _) if h.sel.is_some() => div().flex_1().flex().items_center().justify_center().text_color(t.mu).child("Reading this version…").into_any_element(),

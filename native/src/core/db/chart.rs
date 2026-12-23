@@ -1,4 +1,4 @@
-//! (0.14.0) A result with a time column, as a line chart (Grafana and InfluxDB's Data Explorer are the precedents):
+//! (0.14.0) A result with a time column, as a line chart:
 //! which column is time, which columns are numbers, the points in time order, a time range, and downsampling so a
 //! chart never draws more points than it has pixels for. No window here: ui/dbchart.rs draws what this gives.
 use super::driver::Rows;

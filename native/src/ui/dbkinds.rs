@@ -1,7 +1,7 @@
-//! (0.14.0) What the Database view adds for the new types and for time: a record's JSON (Studio 3T's JSON view, an
+//! (0.14.0) What the Database view adds for the new types and for time: a record's JSON (a view of whole records, an
 //! editor for a document, a Redis value, a vector's metadata), adding and deleting records of databases without SQL,
 //! a vector database's similarity search (with scores), a time range (Last hour / 24 h / 7 days / custom) for a table
-//! with a time column, and the line chart of any result with a time column (Grafana, InfluxDB's Data Explorer).
+//! with a time column, and the line chart of any result with a time column.
 #[allow(unused_imports)] use crate::ui::parts::{OVER, VIEW};
 use crate::core::db::chart::{self, Range};
 use crate::core::db::config::{Engine, Group};
@@ -134,8 +134,8 @@ impl Workspace {
     /// The result of a tab: its chart above its grid (a time column), or its records as JSON.
     pub fn db_result_view(&mut self, t: &Theme, tab: &str, editable: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(x) = self.db.tabs.iter().find(|x| x.id == tab) else { return div().into_any_element() };
-        // (review 0.14.0) nothing copied whole per frame: the first 100 documents for the JSON view, the chart kept
-        if x.json { if let Some(r) = x.rows.as_ref().and_then(|r| r.as_ref().ok()).filter(|r| !r.docs.is_empty()) { let (docs, n) = (r.docs.iter().take(100).cloned().collect::<Vec<_>>(), r.docs.len()); return self.db_json_list(t, tab, docs, n, editable, cx) } }
+        // (review 0.14.0) nothing copied whole per frame: the JSON view takes the records in view, the chart is kept
+        if x.json { if let Some(r) = x.rows.as_ref().and_then(|r| r.as_ref().ok()).filter(|r| !r.docs.is_empty()) { let n = r.docs.len(); return self.db_json_list(t, tab, n, editable, window, cx) } }
         let chart_el = self.db_chart(t, tab, cx);
         let grid = self.db_grid_pub(t, tab, editable, window, cx);
         let Some(chart_el) = chart_el else { return grid };
@@ -181,22 +181,22 @@ impl Workspace {
             .into_any_element())
     }
 
-    /// Studio 3T's JSON view: each record whole, selectable; a tap edits it.
-    /// Studio 3T's JSON view: each record whole, with Edit, Copy and Delete on it (taps; a double-click edits too). At most
-    /// the first 100 of the page are drawn (said), the table view has them all.
-    fn db_json_list(&self, t: &Theme, tab: &str, docs: Vec<String>, total: usize, editable: bool, cx: &mut Context<Self>) -> AnyElement {
-        let mut list = div().id(SharedString::from(format!("db-json-{tab}"))).flex_1().min_h_0().overflow_y_scroll().p(px(10.)).flex().flex_col().gap(px(8.));
-        let small = |id: String, label: &str| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().h(px(22.)).px(px(8.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).text_color(t.mu).hover(|s| s.bg(t.hover).text_color(t.tx)).child(label.to_string());
-        for (i, d) in docs.into_iter().enumerate() { let (t1, t2, t3) = (tab.to_string(), tab.to_string(), tab.to_string()); let copy = d.clone();
-            list = list.child(div().id(SharedString::from(format!("db-doc-{i}"))).relative().child(probe(format!("db-doc-{i}"))).p(px(10.)).rounded(px(8.)).bg(t.island2).border_1().border_color(t.bd).font_family(MONO).text_size(px(12.5)).whitespace_normal().flex().flex_col().gap(px(6.))
+    /// The records of a page as JSON: each one whole, with Edit, Copy and Delete on it (taps; a double-click edits too).
+    /// Only the ones in view are built.
+    fn db_json_list(&self, t: &Theme, tab: &str, n: usize, editable: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (tt, tab2) = (*t, tab.to_string());
+        long_column(SharedString::from(format!("db-json-{tab}")), n, 160., cx.processor(move |w: &mut Workspace, i: usize, _window, cx| { let (t, tab) = (&tt, &tab2);
+            let Some(d) = w.db.tabs.iter().find(|x| x.id == *tab).and_then(|x| x.rows.as_ref()?.as_ref().ok()?.docs.get(i).cloned()) else { return div().into_any_element() };
+            let small = |id: String, label: &str| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().h(px(22.)).px(px(8.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).text_color(t.mu).hover(|s| s.bg(t.hover).text_color(t.tx)).child(label.to_string());
+            let (t1, t2, t3) = (tab.to_string(), tab.to_string(), tab.to_string()); let copy = d.clone();
+            div().w_full().pb(px(8.)).child(div().id(SharedString::from(format!("db-doc-{i}"))).relative().child(probe(format!("db-doc-{i}"))).p(px(10.)).rounded(px(8.)).bg(t.island2).border_1().border_color(t.bd).font_family(MONO).text_size(px(12.5)).whitespace_normal().flex().flex_col().gap(px(6.))
                 .when(editable, |d| d.hover(|s| s.border_color(t.bd2)).on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if e.click_count() >= 2 { w.db_rec_open(&t1, Some(i), window, cx); } })))
                 .child(div().flex().gap(px(6.)).justify_end()
                     .when(editable, |d| d.child(small(format!("db-doc-edit-{i}"), "Edit").on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.db_rec_open(&t2, Some(i), window, cx); }))))
                     .child(small(format!("db-doc-copy-{i}"), "Copy").on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy.clone())); w.flash("Copied", cx); })))
                     .when(editable, |d| d.child(small(format!("db-doc-del-{i}"), "Delete").on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.db_ask_delete(&t3, i, cx); })))))
-                .child(d)); }
-        if total > 100 { list = list.child(div().text_size(px(12.)).text_color(t.fa).child(format!("The first 100 of {total} records here; Table shows them all."))); }
-        list.into_any_element()
+                .child(d)).into_any_element()
+        }), window, cx).flex_1().min_h_0().w_full().p(px(10.)).into_any_element()
     }
 
     /// The JSON editor for a record: a new one (a template of the database's shape) or row `row`.

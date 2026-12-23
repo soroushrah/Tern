@@ -143,20 +143,78 @@ pub fn popup_at(at: gpui_kit::Point<gpui_kit::Pixels>, body: impl gpui_kit::Into
     gpui_kit::deferred(gpui_kit::anchored().position(at).snap_to_window_with_margin(gpui_kit::Edges::all(px(8.))).child(body)).with_priority(2).into_any_element()
 }
 /// A column that scrolls and can be long (changed files, problems, tables, variables): only the rows in view are built,
-/// however many there are. `n` rows of about `row_h`; the place it is scrolled to stays when rows come or go. It is as
-/// high as its rows, up to the box it is in (`max_h` on it or around it).
+/// however many there are. `n` rows of about `row_h`. It is as high as its rows, up to the box it is in (`max_h` on
+/// a flex column around it; on the list itself that column would be laid out as high as all the rows). The row you were at stays when rows come or go; when it is gone itself, the nearest one shows.
+/// `.selected(row)`: a list with a selection scrolls to it when the keys move it, when typing
+/// changes the list, and when the list opens.
 pub fn long_column(id: impl Into<gpui_kit::ElementId>, n: usize, row_h: f32, row: impl FnMut(usize, &mut gpui_kit::Window, &mut gpui_kit::App) -> AnyElement + 'static, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> LongColumn {
-    let st = window.use_keyed_state(id, cx, |_, _| gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(200.)));
-    let st = st.read(cx).clone();
-    if st.item_count() != n { let at = st.logical_scroll_top(); st.reset_with_uniform_height(n, px(row_h)); if at.item_ix < n { st.scroll_to(at); } }
+    let id = id.into(); #[cfg(test)] let name = format!("list:{id}");
+    let st = window.use_keyed_state(id, cx, |_, _| Long { list: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(200.)), sel: Default::default(), typed: Default::default(), follows: Default::default() });
+    let Long { list: st, sel, typed, follows } = st.read(cx).clone();
+    let had = st.item_count();
+    if had != n {
+        if n > had {
+            // (rows that come at the end leave the place where it is; the toolkit moves an empty list's to its end)
+            let at = st.logical_scroll_top(); st.splice(had..had, n - had);
+            if at.item_ix >= had && !st.is_following_tail() { st.scroll_to(gpui_kit::ListOffset { item_ix: had, offset_in_item: px(0.) }); }
+        } else { st.splice(n..had, 0); }
+        // (rows seen before keep their height, new ones are about `row_h` until seen)
+        let _ = st.clone().with_uniform_item_height(px(row_h));
+    }
     #[cfg(test)] let row = { let mut row = row; move |i: usize, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| { LONG_ROWS.with(|c| c.set(c.get() + 1)); row(i, window, cx) } };
-    LongColumn { list: gpui_kit::list(st.clone(), row).with_sizing_behavior(gpui_kit::ListSizingBehavior::Infer), st, row_h: px(row_h) }
+    LongColumn { list: gpui_kit::list(st.clone(), row).with_sizing_behavior(gpui_kit::ListSizingBehavior::Infer), st, row_h: px(row_h), sel, typed, follows, changed: had != n, show: None, #[cfg(test)] name }
 }
+/// A long column told as its items: `row` draws one of them when it comes into view.
+pub fn long_rows<T: 'static>(id: impl Into<gpui_kit::ElementId>, items: Vec<T>, row_h: f32, row: impl Fn(&mut crate::ui::shell::Workspace, usize, &T, &mut gpui_kit::Window, &mut gpui_kit::Context<crate::ui::shell::Workspace>) -> AnyElement + 'static, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<crate::ui::shell::Workspace>) -> LongColumn {
+    let n = items.len();
+    long_column(id, n, row_h, cx.processor(move |w: &mut crate::ui::shell::Workspace, i: usize, window, cx| match items.get(i) { Some(x) => row(w, i, x, window, cx), None => div().into_any_element() }), window, cx)
+}
+/// Rows wider than a narrow window (a table's columns, containers): the box scrolls them sideways, the list up and down.
+pub fn wide_box(id: &'static str, width: f32, rows: impl gpui_kit::IntoElement) -> AnyElement {
+    use gpui_kit::prelude::*;
+    div().id(id).flex_1().min_h_0().w_full().overflow_x_scroll().restrict_scroll_to_axis().child(div().h_full().min_w_full().w(px(width)).child(rows)).into_any_element()
+}
+/// What a long column keeps between drawings: the toolkit's list, the selected row it last showed, and the rows with a
+/// text field.
+#[derive(Clone)]
+struct Long { list: gpui_kit::ListState, sel: std::rc::Rc<std::cell::Cell<Option<usize>>>, typed: std::rc::Rc<std::cell::RefCell<Vec<(usize, gpui_kit::FocusHandle)>>>, follows: std::rc::Rc<std::cell::Cell<bool>> }
 #[cfg(test)] thread_local! { /// How many rows of long columns were built.
     pub static LONG_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 /// The toolkit's list, which forgets the height of the rows not in view when its width changes (also the first time it
 /// is laid out), and then ends where its last drawn row does. They are told again at once.
-pub struct LongColumn { list: gpui_kit::List, st: gpui_kit::ListState, row_h: gpui_kit::Pixels }
+pub struct LongColumn { list: gpui_kit::List, st: gpui_kit::ListState, row_h: gpui_kit::Pixels, sel: std::rc::Rc<std::cell::Cell<Option<usize>>>, typed: std::rc::Rc<std::cell::RefCell<Vec<(usize, gpui_kit::FocusHandle)>>>, follows: std::rc::Rc<std::cell::Cell<bool>>, changed: bool, show: Option<usize>, #[cfg(test)] name: String }
+impl LongColumn {
+    /// The selected row. The pointer over a row selects it too, and that never scrolls the list under the pointer.
+    pub fn selected(mut self, i: usize, window: &gpui_kit::Window) -> Self {
+        let was = self.sel.replace(Some(i));
+        let (moved, keys) = (was != Some(i), window.last_input_was_keyboard());
+        // (typing in its field changes the list and starts at the first row again, from a keyboard on the screen too)
+        if i < self.st.item_count() && (was.is_none() || moved && self.changed || (moved || self.changed) && keys) { self.show = Some(i); }
+        self
+    }
+    /// The rows with a text field: one with the keyboard keeps it while it is scrolled out of view.
+    pub fn typed_in(self, rows: &[(usize, gpui_kit::FocusHandle)]) -> Self {
+        if self.changed || *self.typed.borrow() != rows {
+            self.typed.replace(rows.to_vec());
+            let (n, at) = (self.st.item_count(), self.st.logical_scroll_top());
+            self.st.splice_focusable(0..n, (0..n).map(|i| rows.iter().find(|r| r.0 == i).map(|r| r.1.clone())));
+            let _ = self.st.clone().with_uniform_item_height(self.row_h);
+            self.st.scroll_to(at);
+        }
+        self
+    }
+    /// Stays at its end as rows come, until the person scrolls up.
+    pub fn at_end(self) -> Self { if !self.follows.replace(true) { self.st.set_follow_mode(gpui_kit::FollowMode::Tail); } self }
+}
+impl LongColumn {
+    fn lay(&mut self, id: Option<&gpui_kit::GlobalElementId>, ins: Option<&gpui_kit::InspectorElementId>, at: gpui_kit::Bounds<gpui_kit::Pixels>, rl: &mut <gpui_kit::List as gpui_kit::Element>::RequestLayoutState, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> <gpui_kit::List as gpui_kit::Element>::PrepaintState {
+        use gpui_kit::Element as _;
+        let was = self.st.viewport_bounds().size.width;
+        let r = self.list.prepaint(id, ins, at, rl, window, cx);
+        if was != at.size.width { let _ = self.st.clone().with_uniform_item_height(self.row_h); }
+        r
+    }
+}
 impl gpui_kit::Styled for LongColumn { fn style(&mut self) -> &mut gpui_kit::StyleRefinement { self.list.style() } }
 impl gpui_kit::Element for LongColumn {
     type RequestLayoutState = <gpui_kit::List as gpui_kit::Element>::RequestLayoutState;
@@ -165,10 +223,21 @@ impl gpui_kit::Element for LongColumn {
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
     fn request_layout(&mut self, id: Option<&gpui_kit::GlobalElementId>, ins: Option<&gpui_kit::InspectorElementId>, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> (gpui_kit::LayoutId, Self::RequestLayoutState) { self.list.request_layout(id, ins, window, cx) }
     fn prepaint(&mut self, id: Option<&gpui_kit::GlobalElementId>, ins: Option<&gpui_kit::InspectorElementId>, at: gpui_kit::Bounds<gpui_kit::Pixels>, rl: &mut Self::RequestLayoutState, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> Self::PrepaintState {
-        let was = self.st.viewport_bounds().size.width;
-        let r = self.list.prepaint(id, ins, at, rl, window, cx);
-        if was != at.size.width { let _ = self.st.clone().with_uniform_item_height(self.row_h); }
-        r
+        #[cfg(test)] PROBES.with(|p| p.borrow_mut().insert(self.name.clone(), at));
+        // the row to show may be far from the rows built, whose heights are known: closer with each try, there at once
+        // when all are alike (a try leaves nothing behind in the window)
+        if let Some(i) = self.show.take() { for _ in 0..4 {
+            #[cfg(test)] let was = PROBES.with(|p| p.borrow().clone());
+            let _ = window.transact(|window| { self.lay(id, ins, at, rl, window, cx); Err::<(), ()>(()) });
+            #[cfg(test)] PROBES.with(|p| *p.borrow_mut() = was);
+            // (16: the room a list has at its ends, which the list leaves out of a row's place)
+            if self.st.bounds_for_item(i).is_some_and(|b| b.top() >= at.top() && b.bottom() + px(16.) <= at.bottom()) { break }
+            let from = self.st.logical_scroll_top();
+            self.st.scroll_to_reveal_item(i);
+            let to = self.st.logical_scroll_top();
+            if (from.item_ix, from.offset_in_item) == (to.item_ix, to.offset_in_item) { break }
+        } }
+        self.lay(id, ins, at, rl, window, cx)
     }
     fn paint(&mut self, id: Option<&gpui_kit::GlobalElementId>, ins: Option<&gpui_kit::InspectorElementId>, at: gpui_kit::Bounds<gpui_kit::Pixels>, rl: &mut Self::RequestLayoutState, pp: &mut Self::PrepaintState, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) { self.list.paint(id, ins, at, rl, pp, window, cx) }
 }

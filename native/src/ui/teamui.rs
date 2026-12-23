@@ -163,12 +163,12 @@ impl Workspace {
         }
         // the activity: who did what, when (never what was written)
         if let Some((who, lines)) = activity {
-            let mut a = div().id("tm-activity-list").relative().child(probe("tm-activity")).mt(px(8.)).p(px(10.)).rounded(px(10.)).bg(t.island2).flex().flex_col().gap(px(3.)).max_h(px(260.)).overflow_y_scroll()
-                .child(div().flex().items_center().child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child(if who.is_empty() { "Activity".to_string() } else { format!("Activity · {who}") }))
+            let mut a = div().relative().child(probe("tm-activity")).mt(px(8.)).p(px(10.)).rounded(px(10.)).bg(t.island2).flex().flex_col().gap(px(3.)).max_h(px(260.))
+                .child(div().flex_none().flex().items_center().child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child(if who.is_empty() { "Activity".to_string() } else { format!("Activity · {who}") }))
                     .child(b("tm-act-close".into(), "Close").on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.team_dlg.as_mut() { d.activity = None; } w.redraw(OVER, cx); }))));
             if lines.is_empty() { a = a.child(div().text_size(px(12.5)).text_color(t.fa).child("Nothing yet")); }
-            for l in lines.iter().take(200) { a = a.child(div().text_size(px(12.)).font_family(MONO).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis()
-                .child(format!("{}  {}  {}  {}", when(l["at"].as_u64().unwrap_or(0)), l["person"].as_str().unwrap_or(""), l["action"].as_str().unwrap_or(""), l["target"].as_str().unwrap_or("")))); }
+            else { let tt = *t; a = a.child(long_rows("tm-activity-list", lines.clone(), 21., move |_, i, l, _, _| div().w_full().pb(px(3.)).child(div().relative().child(probe(format!("tm-line-{i}"))).text_size(px(12.)).font_family(MONO).text_color(tt.mu).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                .child(format!("{}  {}  {}  {}", when(l["at"].as_u64().unwrap_or(0)), l["person"].as_str().unwrap_or(""), l["action"].as_str().unwrap_or(""), l["target"].as_str().unwrap_or("")))).into_any_element(), window, cx).w_full()); }
             body = body.child(a);
         }
         Some(div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().key_context("Overlay")

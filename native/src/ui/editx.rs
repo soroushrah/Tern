@@ -157,7 +157,7 @@ impl Workspace {
     }
 
     // -------------------------------------------------------------------------------------------- the list popup
-    fn open_pick(&mut self, kind: &'static str, title: String, rows: Vec<PickRow>, sel: usize, held: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_pick(&mut self, kind: &'static str, title: String, rows: Vec<PickRow>, sel: usize, held: bool, window: &mut Window, cx: &mut Context<Self>) {
         let focus = cx.focus_handle(); window.focus(&focus, cx);
         let sel = sel.min(rows.len().saturating_sub(1));
         self.editx.pick = Some(Pick { kind, title, rows, sel, held, focus }); self.redraw(OVER, cx);
@@ -411,12 +411,12 @@ impl Workspace {
     }
     /// The editor area: one group, or the groups of a split side by side (Split Right) or one above the other.
     pub fn editx_groups(&mut self, t: &Theme, p: &crate::core::store::Project, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(sp) = p.editor_split.clone().filter(|s| s.groups.len() > 1 && self.wins.cur_piece().is_none()) else { return self.editor_area(t, p, cx) };
+        let Some(sp) = p.editor_split.clone().filter(|s| s.groups.len() > 1 && self.wins.cur_piece().is_none()) else { return self.editor_area(t, p, window, cx) };
         let mut shown: Vec<String> = p.active.iter().cloned().collect();
         let mut row = div().flex_1().flex().min_w_0().min_h_0().gap(px(6.)).when(sp.down, |d| d.flex_col());
         for (i, g) in sp.groups.iter().enumerate() {
             let focused = i == sp.focus;
-            let inner = if focused { self.editor_area(t, p, cx) } else { self.group_view(t, p, i, g, &mut shown, window, cx) };
+            let inner = if focused { self.editor_area(t, p, window, cx) } else { self.group_view(t, p, i, g, &mut shown, window, cx) };
             row = row.child(div().id(SharedString::from(format!("egroup-{i}"))).relative().child(probe(format!("egroup-{i}"))).flex_1().flex_basis(gpui_kit::relative(0.)).min_w_0().min_h_0().flex().rounded(px(15.)).border_1()
                 .border_color(if focused { t.clay.opacity(0.55) } else { gpui_kit::transparent_black() }).child(inner));
         }
@@ -441,7 +441,7 @@ impl Workspace {
             Some(path) => {
                 shown.push(path.clone());
                 if !self.editors.docs.contains_key(&path) && !self.editors.views.contains_key(&path) && !self.editors.failed.contains(&path) { if self.tab_content(&path, window, cx).is_err() { self.editors.failed.insert(path.clone()); } }
-                let el = if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.file_body(t, &path, &st, |w, _| crate::ui::editor::editor_view(&st, w.saved.settings.font_size, &path), cx) }
+                let el = if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.file_body(t, &path, &st, |w, _, _| crate::ui::editor::editor_view(&st, w.saved.settings.font_size, &path), window, cx) }
                     else if let Some(v) = self.editors.views.get(&path).cloned() { self.file_view(t, &path, &v, cx) }
                     else { div().flex_1().flex().items_center().justify_center().text_color(t.fa).child(if self.editors.failed.contains(&path) { "This file cannot be shown" } else { "Opening…" }).into_any_element() };
                 div().flex_1().min_h_0().flex().flex_col().capture_any_mouse_down(cx.listener(move |w, _, window, cx| w.editx_focus_group(i, window, cx))).child(el).into_any_element()
@@ -485,7 +485,7 @@ impl Workspace {
                     .when(kind == "bookmarks", |d| d.child(div().id(SharedString::from(format!("pick-x-{i}"))).relative().child(probe(format!("pick-x-{i}"))).p(px(4.)).rounded(px(5.)).hover(|s| s.bg(t.bd2)).child(icon("x", 13., t.fa))
                         .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.bm_remove(i, cx); }))))
                     .on_click(cx.listener(move |w, _, window, cx| w.pick_open(i, window, cx)))).into_any_element()
-            }), window, cx).w_full().p(px(6.));
+            }), window, cx).selected(p.sel, window).w_full().p(px(6.));
             let hint = match kind { "switcher" => "Hold ⌃ and press Tab to move, let go to open · ↑↓ ⏎ · Esc", "bookmarks" => "⏎ or a tap goes there · ✕ removes · Esc", _ => "↑↓ ⏎ or a tap · Esc" };
             out.push(div().absolute().occlude().inset_0().bg(t.scrim).flex().justify_center().pt(px(90.)).key_context("Overlay").track_focus(&p.focus)
                 .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, window, cx| w.pick_close(window, cx)))

@@ -967,7 +967,7 @@ impl Workspace {
     }
 
     /// The Connect to a Mac popup.
-    pub fn remote_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub fn remote_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(d) = self.remote.dlg.as_ref() else { return div().into_any_element() };
         let st = d.target.as_ref().and_then(|id| self.remote.states.get(id).cloned());
         let head = |title: &str| div().h(px(52.)).flex_none().flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("globe", 16., t.blue)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(title.to_string())).child(kbd(t, "esc"));
@@ -978,12 +978,13 @@ impl Workspace {
             let (id, host_path) = remote::split(&path).map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_else(|| (String::new(), path.clone()));
             let local = id.is_empty();
             let up = std::path::Path::new(&host_path).parent().map(|p| if local { p.to_string_lossy().to_string() } else { remote::join(&id, &p.to_string_lossy()) });
-            let rows: Vec<AnyElement> = match &list {
-                None => vec![div().p(px(14.)).text_color(t.mu).child("Reading folders…").into_any_element()],
-                Some(Err(e)) => vec![div().p(px(14.)).text_color(t.red).child(e.clone()).into_any_element()],
-                Some(Ok(v)) => v.iter().filter(|e| e.is_dir && !e.name.starts_with('.')).enumerate().map(|(i, e)| { let p = e.path.clone();
-                    btn(&format!("rb-{i}"), "").h(px(34.)).flex().items_center().gap(px(10.)).px(px(12.)).rounded(px(8.)).hover(|s| s.bg(t.hover)).child(icon("folder", 15., t.blue)).child(e.name.clone())
-                        .on_click(cx.listener(move |w, _, _, cx| { if crate::core::remote::is_remote(&p) { w.remote_browse(&p, cx) } else { w.local_browse(&p, cx) } })).into_any_element() }).collect(),
+            let folders: AnyElement = match list {
+                None => div().flex_1().p(px(22.)).text_color(t.mu).child("Reading folders…").into_any_element(),
+                Some(Err(e)) => div().flex_1().p(px(22.)).text_color(t.red).child(e).into_any_element(),
+                Some(Ok(v)) => { let tt = *t; let v: Vec<(String, String)> = v.into_iter().filter(|e| e.is_dir && !e.name.starts_with('.')).map(|e| (e.name, e.path)).collect();
+                    long_rows(SharedString::from(format!("rb-list:{path}")), v, 36., move |_, i, (name, p), _, cx| { let (t, p, id) = (&tt, p.clone(), format!("rb-{i}"));
+                        div().w_full().pb(px(2.)).child(div().id(SharedString::from(id.clone())).cursor_pointer().relative().child(probe(id)).h(px(34.)).flex().items_center().gap(px(10.)).px(px(12.)).rounded(px(8.)).hover(|s| s.bg(t.hover)).child(icon("folder", 15., t.blue)).child(name.clone())
+                            .on_click(cx.listener(move |w, _, _, cx| { if crate::core::remote::is_remote(&p) { w.remote_browse(&p, cx) } else { w.local_browse(&p, cx) } }))).into_any_element() }, window, cx).w_full().p(px(8.)).into_any_element() }
             };
             let host = if local { "this device".to_string() } else { match &st { Some(LinkState::Online { host, .. }) => host.clone(), _ => self.machine_label(&id) } };
             let pick = d.pick;
@@ -1000,7 +1001,7 @@ impl Workspace {
                     .when_some(up, |d, u| d.child(btn("rb-up", "").child(chip(t).child("↑ Up")).on_click(cx.listener(move |w, _, _, cx| { if crate::core::remote::is_remote(&u) { w.remote_browse(&u, cx) } else { w.local_browse(&u, cx) } }))))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(host_path.clone())))
                 // the folders scroll; the bar with Open stays whole below them
-                .child(div().id("rb-list").flex_1().min_h_0().overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(2.)).child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows)))
+                .child(folders)
                 .child(div().flex_none().flex().flex_wrap().items_center().gap(px(8.)).px(px(16.)).py(px(10.)).border_t_1().border_color(t.bd)
                     .child(div().flex_1().min_w(px(180.)).text_size(px(12.5)).text_color(t.fa).child(if local { "Open a folder of this device as a project." } else { "It stays connected: open a folder now or later (Machines)." }))
                     .when(!local, |d| d.child(btn("rb-setup", "").flex_none().child(ghost(t).child("Copy my Claude setup")).on_click(cx.listener(move |w, _, _, cx| {

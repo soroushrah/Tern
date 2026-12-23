@@ -381,7 +381,7 @@ impl Workspace {
     }
 
     // ---------------------------------------------------------------- what floats over the tree
-    pub fn files_overlays(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub fn files_overlays(&self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut v = vec![];
         let root = self.root();
         let rel = |p: &str| p.strip_prefix(&format!("{root}/")).map(str::to_string).unwrap_or_else(|| if p == root { "the project".into() } else { p.to_string() });
@@ -488,12 +488,14 @@ impl Workspace {
         }
         if let Some((paths, input, dirs)) = self.files.mover.clone() {
             let q = input.read(cx).value().to_lowercase();
-            let list: Vec<String> = dirs.iter().filter(|d| q.is_empty() || rel(d).to_lowercase().contains(&q)).take(200).cloned().collect();
+            let list: Vec<(String, String)> = dirs.iter().map(|d| (d.clone(), rel(d))).filter(|(_, r)| q.is_empty() || r.to_lowercase().contains(&q)).collect();
+            let (tt, p0) = (*t, paths.clone());
+            let list = long_rows("fmv-list", list, 28., move |_, i, (d, r), _, cx| { let (t, p, d2) = (&tt, p0.clone(), d.clone());
+                div().w_full().id(SharedString::from(format!("fmv-{i}"))).relative().child(probe(format!("fmv-{i}"))).cursor_pointer().px(px(8.)).min_h(px(28.)).flex().items_center().gap(px(8.)).rounded(px(6.)).text_size(px(13.)).hover(|s| s.bg(t.hover)).child(icon("folder", 13., t.mu)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(r.clone()))
+                    .on_click(cx.listener(move |w, _, _, cx| { w.files.mover = None; w.files_drag_move(p.clone(), &d2, cx); })).into_any_element() }, window, cx).w_full();
             v.push(scrim().child(card(520., false).child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(format!("Move {} item{} to…", paths.len(), if paths.len() == 1 { "" } else { "s" })))
                 .child(Input::new(&input).small())
-                .child(div().id("fmv-list").max_h(px(320.)).overflow_y_scroll().flex().flex_col().children(list.into_iter().enumerate().map(|(i, d)| { let (p, d2) = (paths.clone(), d.clone());
-                    div().id(SharedString::from(format!("fmv-{i}"))).relative().child(probe(format!("fmv-{i}"))).cursor_pointer().px(px(8.)).min_h(px(28.)).flex().items_center().gap(px(8.)).rounded(px(6.)).text_size(px(13.)).hover(|s| s.bg(t.hover)).child(icon("folder", 13., t.mu)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(rel(&d)))
-                        .on_click(cx.listener(move |w, _, _, cx| { w.files.mover = None; w.files_drag_move(p.clone(), &d2, cx); })) })))
+                .child(div().w_full().max_h(px(320.)).flex().flex_col().child(list))
                 .child(div().flex().justify_end().child(btn("fmv-cancel", "Cancel", false, t.chip).on_click(cx.listener(|w, _, _, cx| { w.files.mover = None; w.redraw(OVER, cx); })))))
                 .into_any_element());
         }

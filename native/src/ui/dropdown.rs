@@ -65,7 +65,7 @@ impl Workspace {
             .into_any_element()
     }
     /// The open dropdown's list, over everything (dialogs and Settings too): drawn last by the window.
-    pub fn dropdown_view(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn dropdown_view(&self, t: &Theme, window: &mut gpui_kit::Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let d = self.dd.as_ref()?;
         // the screen that opened it is gone (Settings or a dialog closed some other way): the list goes too, never a
         // pick for a screen no longer there. Looked at once the whole window is drawn (the parts are built after this)
@@ -77,22 +77,23 @@ impl Workspace {
                 if !there { let i3 = i2.clone(); cx.spawn(async move |w, cx| { let _ = w.update(cx, |w, cx| { if w.dd.as_ref().is_some_and(|d| d.id == i3) { w.dd = None; cx.notify(); } }); }).detach(); }
             });
         }, |_, _, _, _| {}).absolute().size_0();
-        let mut list = div().occlude().w(d.w).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
-            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        for (i, it) in d.items.iter().enumerate() {
-            let (v, on, chosen) = (it.value.clone(), d.on.clone(), it.value == d.sel);
-            let _ = i;
-            list = list.child(div().id(SharedString::from(format!("{id}:{}", it.value))).relative().child(probe(format!("{id}:{}", it.value))).cursor_pointer().min_h(px(30.)).px(px(10.)).flex().items_center().gap(px(8.)).rounded(px(7.)).text_size(px(13.))
+        let (tt, on, sel) = (*t, d.on.clone(), d.sel.clone()); let at = d.items.iter().position(|i| i.value == d.sel).unwrap_or(0); let list_id = SharedString::from(format!("dd-list:{id}"));
+        // (it opens at the one chosen)
+        let list = long_rows(list_id, d.items.clone(), 30., move |_, _, it, _, cx| {
+            let (t, v, on, chosen) = (&tt, it.value.clone(), on.clone(), it.value == sel);
+            div().id(SharedString::from(format!("{id}:{}", it.value))).relative().child(probe(format!("{id}:{}", it.value))).cursor_pointer().w_full().min_h(px(30.)).px(px(10.)).flex().items_center().gap(px(8.)).rounded(px(7.)).text_size(px(13.))
                 .when(chosen, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
                 .child(div().w(px(12.)).flex_none().child(if chosen { icon("check", 11., t.clay).into_any_element() } else { div().into_any_element() }))
                 .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).when(chosen, |d| d.font_weight(FontWeight::MEDIUM)).child(it.label.clone()))
                 .when(!it.note.is_empty(), |d| d.child(div().flex_none().text_size(px(11.5)).text_color(t.fa).child(it.note.clone())))
-                .on_click(cx.listener(move |w, _, _, cx| { w.dd = None; on(w, v.clone(), cx); cx.notify(); })));
-        }
+                .on_click(cx.listener(move |w, _, _, cx| { w.dd = None; on(w, v.clone(), cx); cx.notify(); })).into_any_element()
+        }, window, cx).selected(at, window).w_full().p(px(4.));
+        let list = div().occlude().w(d.w).max_h(popup_max_h()).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(list);
         // a tap anywhere else closes it (as a Mac pop-up menu)
         Some(div().absolute().inset_0().occlude().on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { w.dd = None; cx.notify(); }))
             .child(gone)
-            .child(popup_at(d.at, div().id("dd-list").max_h(popup_max_h()).overflow_y_scroll().rounded(px(10.)).child(list).into_any_element()))
+            .child(popup_at(d.at, list))
             .into_any_element())
     }
 }

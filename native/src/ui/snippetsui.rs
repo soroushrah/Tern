@@ -305,7 +305,7 @@ impl Workspace {
         if items.is_empty() { self.flash("No snippets for this file", cx); return }
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(if kind == "surround" { "Surround with…" } else { "Insert live template…" }));
         input.update(cx, |s, cx| s.focus(window, cx));
-        let sub = cx.subscribe(&input, |w: &mut Workspace, _, ev: &InputEvent, cx| { if matches!(ev, InputEvent::Change) { if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = 0; } w.redraw(OVER, cx); } });
+        let sub = cx.subscribe(&input, |w: &mut Workspace, _, ev: &InputEvent, cx| { if matches!(ev, InputEvent::Change) { if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = 0; } w.redraw(CENTER, cx); } });
         self.gx.snip.pick = Some(Pick { kind, path, items, input, sel: 0, range, _sub: sub });
         cx.notify();
     }
@@ -354,28 +354,30 @@ impl Workspace {
     }
 
     /// The list (Insert Live Template / Surround With) and the current place's choices, over the editor.
-    pub fn snip_overlay(&self, t: &Theme, path: &str, st: &Entity<EditorState>, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn snip_overlay(&self, t: &Theme, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let at = { let s = st.read(cx); let c = s.cursor(); s.range_to_bounds(&(c..c)).map(|b| gpui_kit::point(b.origin.x, b.origin.y + b.size.height + gpui_kit::px(4.))) };
         if let Some(p) = self.gx.snip.pick.as_ref().filter(|p| p.path == path) {
             let list = self.snip_pick_list(cx);
             let sel = p.sel.min(list.len().saturating_sub(1));
             let title = if p.kind == "surround" { "Surround With" } else { "Insert Live Template" };
+            let tt = *t; let none = list.is_empty();
+            let list = long_rows("sn-list", list, 44., move |_, i, s, _, cx| { let t = &tt;
+                div().w_full().id(SharedString::from(format!("sn-item-{i}"))).relative().child(probe(format!("sn-item-{i}"))).cursor_pointer().px(px(12.)).py(px(5.)).flex().items_center().gap(px(10.))
+                    .when(i == sel, |d| d.bg(t.sel)).when(i != sel, |d| d.hover(|x| x.bg(t.hover)))
+                    .child(div().w(px(90.)).flex_none().font_family(MONO).text_size(px(12.5)).text_color(t.clay).overflow_hidden().whitespace_nowrap().child(s.prefix.first().cloned().unwrap_or_default()))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(13.)).text_color(t.tx).child(s.name.clone()))
+                        .child(div().text_size(px(11.5)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{}{}", s.source, if s.description.is_empty() { String::new() } else { format!(" · {}", s.description) }))))
+                    .on_click(cx.listener(move |w, _, window, cx| w.snip_pick_choose(i, window, cx))).into_any_element()
+            }, window, cx).selected(sel, window).w_full().py(px(4.));
             let card = div().id("sn-pick").relative().child(probe("sn-pick")).occlude().key_context("SnipPick").w(px(440.)).max_w(gpui_kit::relative(0.94)).max_h(px(380.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().flex().flex_col().overflow_hidden()
-                .on_action(cx.listener(|w, _: &PkUp, _, cx| { if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = p.sel.saturating_sub(1); } w.redraw(OVER, cx); }))
-                .on_action(cx.listener(|w, _: &PkDown, _, cx| { let n = w.snip_pick_list(cx).len(); if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = (p.sel + 1).min(n.saturating_sub(1)); } w.redraw(OVER, cx); }))
+                .on_action(cx.listener(|w, _: &PkUp, _, cx| { if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = p.sel.saturating_sub(1); } w.redraw(CENTER, cx); }))
+                .on_action(cx.listener(|w, _: &PkDown, _, cx| { let n = w.snip_pick_list(cx).len(); if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = (p.sel + 1).min(n.saturating_sub(1)); } w.redraw(CENTER, cx); }))
                 .on_action(cx.listener(move |w, _: &PkEnter, window, cx| { let i = w.gx.snip.pick.as_ref().map(|p| p.sel).unwrap_or(0); w.snip_pick_choose(i, window, cx); }))
                 .on_action(cx.listener(|w, _: &PkEsc, window, cx| w.snip_pick_close(window, cx)))
                 .on_mouse_down_out(cx.listener(|w, _, window, cx| w.snip_pick_close(window, cx)))
                 .child(div().px(px(12.)).pt(px(10.)).pb(px(4.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.mu).child(title))
                 .child(div().px(px(10.)).pb(px(8.)).border_b_1().border_color(t.bd).child(Input::new(&p.input).appearance(false)))
-                .child(div().id("sn-list").flex().flex_col().overflow_y_scroll().py(px(4.))
-                    .when(list.is_empty(), |d| d.child(div().px(px(12.)).py(px(8.)).text_color(t.fa).text_size(px(13.)).child("No snippet matches")))
-                    .children(list.iter().enumerate().map(|(i, s)| div().id(SharedString::from(format!("sn-item-{i}"))).relative().child(probe(format!("sn-item-{i}"))).cursor_pointer().px(px(12.)).py(px(5.)).flex().items_center().gap(px(10.))
-                        .when(i == sel, |d| d.bg(t.sel)).when(i != sel, |d| d.hover(|x| x.bg(t.hover)))
-                        .child(div().w(px(90.)).flex_none().font_family(MONO).text_size(px(12.5)).text_color(t.clay).overflow_hidden().whitespace_nowrap().child(s.prefix.first().cloned().unwrap_or_default()))
-                        .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(13.)).text_color(t.tx).child(s.name.clone()))
-                            .child(div().text_size(px(11.5)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{}{}", s.source, if s.description.is_empty() { String::new() } else { format!(" · {}", s.description) }))))
-                        .on_click(cx.listener(move |w, _, window, cx| w.snip_pick_choose(i, window, cx))))));
+                .when(none, |d| d.child(div().px(px(12.)).py(px(12.)).text_color(t.fa).text_size(px(13.)).child("No snippet matches"))).when(!none, |d| d.child(list));
             let pos = at.unwrap_or_else(|| gpui_kit::point(gpui_kit::px(300.), gpui_kit::px(160.)));
             return Some(gpui_kit::deferred(gpui_kit::anchored().position(pos).child(card)).with_priority(2).into_any_element())
         }

@@ -439,9 +439,8 @@ pub fn complete(text: &str, cursor: usize, d: Dialect, default_schema: &str, cat
     (ctx, out, needs)
 }
 
-/// (0.14.0) Completion for the consoles that do not speak SQL: Redis commands and key prefixes (RedisInsight's
-/// Workbench), MongoDB's `db.` collections, their methods, a collection's fields and the query operators (Studio 3T's
-/// IntelliShell), Tern's vector commands and the collections. (where the replaced text starts, the items, what to load)
+/// (0.14.0) Completion for the consoles that do not speak SQL: Redis commands and key prefixes,
+/// MongoDB's `db.` collections, their methods, a collection's fields and the query operators, Tern's vector commands and the collections. (where the replaced text starts, the items, what to load)
 pub fn complete_kind(e: super::config::Engine, text: &str, cursor: usize, db: &str, cat: &dyn Catalog) -> (usize, Vec<Item>, Vec<Need>) {
     use super::config::Engine::*;
     let cursor = (0..=cursor.min(text.len())).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);

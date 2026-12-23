@@ -2,6 +2,7 @@
 //! /login, /output-style, /theme, /add-dir, /agents, /btw, /changes, /ultrareview, /remote-control, /chrome, /skills.
 //! settings.json files are read and written in place; only the edited key changes.
 use super::rows::{fmt_k, markdown};
+use super::screens::screen_row;
 use crate::core::store::{Project, Session};
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
@@ -77,6 +78,21 @@ pub fn write_settings(path: &str, v: &Value) -> Result<(), String> {
 fn unset(o: &mut Value, k: &str, v: Value) { if let Some(m) = o.as_object_mut() { if v.is_null() || v == json!("") || v == json!(false) { m.remove(k); } else { m.insert(k.into(), v); } } }
 
 type Commit = std::rc::Rc<dyn Fn(&mut Workspace, String, &mut Context<Workspace>)>;
+type Press = std::rc::Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
+fn seg_row(t: &Theme, id: &str, opts: Vec<(String, String)>, cur: &str, on: Commit, cx: &mut Context<Workspace>) -> AnyElement {
+    let mut d = div().flex().flex_wrap().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2).gap(px(2.));
+    for (v, l) in opts { let o = v == cur; let (v2, f) = (v.clone(), on.clone()); d = d.child(div().id(SharedString::from(format!("{id}-{v}"))).relative().child(probe(format!("adm-{id}-{v}"))).h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(o, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!o, |d| d.text_color(t.mu)).child(l).on_click(cx.listener(move |w, _, _, cx| { f(w, v2.clone(), cx); cx.notify(); }))); }
+    d.into_any_element()
+}
+fn press(t: &Theme, id: &str, l: &str, primary_: bool, f: Press, cx: &mut Context<Workspace>) -> AnyElement {
+    let b = if primary_ { primary(t) } else { chip(t) }; b.id(SharedString::from(id.to_string())).relative().child(probe(format!("adm-{id}"))).child(l.to_string()).on_click(cx.listener(move |w, _, window, cx| f(w, window, cx))).into_any_element()
+}
+/// A line of an admin screen: a name and what goes with it.
+fn line(t: &Theme, k: AnyElement, v: AnyElement) -> gpui_kit::Div { div().min_h(px(40.)).flex().items_center().gap(px(14.)).border_b_1().border_color(t.bd).py(px(4.)).child(div().flex_1().min_w_0().child(k)).child(v) }
+/// The rows of the screens whose lists grow.
+enum Rule { Head(&'static str), Note(&'static str), Rule(&'static str, String), Add(Entity<InputState>) }
+enum Hook { Note(&'static str), One(String, usize, Option<String>, String), Head, Event, Match(Entity<InputState>), Cmd(Entity<InputState>, Commit) }
+enum Agent { Head(&'static str), Note(&'static str), Run(String, crate::core::claude::AgentInfo), Kind(String) }
 
 impl Workspace {
     fn admin(&mut self, sid: &str) -> &mut AdminUi { &mut self.panes_ui.get_mut(sid).unwrap().admin }
@@ -98,28 +114,26 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The body of an admin screen, or None when `sc` is not one of them.
-    pub fn admin_body(&mut self, t: &Theme, p: &Project, s: &Session, sc: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Vec<AnyElement>> {
+    /// The body of an admin screen, or None when `sc` is not one of them. One whose list grows gives it in `long`, with
+    /// what stands under it in `foot`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admin_body(&mut self, t: &Theme, p: &Project, s: &Session, sc: &str, long: &mut Option<LongColumn>, foot: &mut Vec<AnyElement>, window: &mut Window, cx: &mut Context<Self>) -> Option<Vec<AnyElement>> {
         let sid = s.id.clone(); let root = p.root.clone();
         let small = |x: String| div().text_size(px(12.5)).text_color(t.mu).child(x).into_any_element();
         let err_el = |x: String| div().text_size(px(13.)).text_color(t.red).child(x).into_any_element();
-        let row = |k: AnyElement, v: AnyElement| div().min_h(px(40.)).flex().items_center().gap(px(14.)).border_b_1().border_color(t.bd).py(px(4.)).child(div().flex_1().min_w_0().child(k)).child(v).into_any_element();
+        let row = |k: AnyElement, v: AnyElement| line(t, k, v).into_any_element();
         // a setting: its name and control on one line, its hint under them across the row (a hint beside the control
         // is measured too wide, and when it wrapped it ran into the next row)
         let row_h = |l: &str, h: &str, v: AnyElement| div().flex().flex_col().gap(px(2.)).border_b_1().border_color(t.bd).py(px(6.))
             .child(div().min_h(px(30.)).flex().items_center().gap(px(14.)).child(div().flex_1().min_w_0().child(l.to_string())).child(div().flex_none().child(v)))
             .when(!h.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.fa).child(h.to_string()))).into_any_element();
-        let segs = |id: &str, opts: Vec<(String, String)>, cur: &str, on: std::rc::Rc<dyn Fn(&mut Workspace, String, &mut Context<Workspace>)>, cx: &mut Context<Workspace>| {
-            let mut d = div().flex().flex_wrap().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2).gap(px(2.));
-            for (v, l) in opts { let o = v == cur; let (v2, f) = (v.clone(), on.clone()); d = d.child(div().id(SharedString::from(format!("{id}-{v}"))).relative().child(probe(format!("adm-{id}-{v}"))).h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(o, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!o, |d| d.text_color(t.mu)).child(l).on_click(cx.listener(move |w, _, _, cx| { f(w, v2.clone(), cx); cx.notify(); }))); }
-            d.into_any_element()
-        };
-        let btn = |id: &str, l: &str, primary_: bool, f: std::rc::Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>, cx: &mut Context<Workspace>| { let b = if primary_ { primary(t) } else { chip(t) }; b.id(SharedString::from(id.to_string())).relative().child(probe(format!("adm-{id}"))).child(l.to_string()).on_click(cx.listener(move |w, _, window, cx| f(w, window, cx))).into_any_element() };
+        let segs = |id: &str, opts: Vec<(String, String)>, cur: &str, on: Commit, cx: &mut Context<Workspace>| seg_row(t, id, opts, cur, on, cx);
+        let btn = |id: &str, l: &str, primary_: bool, f: Press, cx: &mut Context<Workspace>| press(t, id, l, primary_, f, cx);
         let scope_default = match sc { "permissions" => "local", "hooks" => "project", _ => "user" };
         if self.admin(&sid).scope.is_empty() { self.admin(&sid).scope = scope_default.into(); self.admin(&sid).tab = "form".into(); self.admin(&sid).hook_ev = "PostToolUse".into(); }
         let scope = self.admin(&sid).scope.clone();
         let scope_tabs = |me: &mut Workspace, cx: &mut Context<Workspace>| { let s2 = sid.clone(); segs("scope", SCOPES.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), &me.panes_ui[&sid].admin.scope.clone(), std::rc::Rc::new(move |w, v, _| { let a = w.admin(&s2); a.scope = v; a.inputs.clear(); }), cx) };
-        let mut b: Vec<AnyElement> = vec![];
+        let mut b: Vec<AnyElement> = vec![]; let tt = *t; let kept = self.panes_ui[&sid].screen_data.clone();
         // a file of the other machine not read yet (or not readable): nothing to edit until it is (a form made now
         // would hold empty values and could write them over the real file)
         let not_ready = if ["config", "permissions", "hooks"].contains(&sc) { let p = settings_path(&scope, &root); if crate::core::remote::is_remote(&p) { read_settings(&p).1.filter(|e| e.starts_with("Reading") || e.starts_with("Could not") || e.starts_with("Not connected")) } else { None } } else { None };
@@ -162,38 +176,53 @@ impl Workspace {
             "permissions" => {
                 let path = settings_path(&scope, &root); let (o, err, _) = read_settings(&path);
                 b.push(scope_tabs(self, cx)); b.push(small(path.clone())); if let Some(e) = err { b.push(err_el(e)); }
+                let mut rows: Vec<Rule> = vec![]; let mut fields = vec![];
                 for (k, title) in [("allow", "Always allow — runs without asking"), ("ask", "Always ask"), ("deny", "Never allow")] {
-                    b.push(div().mt(px(6.)).text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(t.mu).child(title).into_any_element());
-                    let rules: Vec<String> = o["permissions"][k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-                    if rules.is_empty() { b.push(small("None".into())); }
-                    for r in rules { let (p2, r2) = (path.clone(), r.clone());
-                        b.push(row(div().font_family(MONO).text_size(px(13.)).child(r.clone()).into_any_element(), btn(&format!("rm-{k}-{r}"), "✕", false, std::rc::Rc::new(move |w, _, cx| w.update_settings(&p2, |x| { if let Some(a) = x["permissions"][k].as_array_mut() { a.retain(|y| y.as_str() != Some(&r2)); if a.is_empty() { x["permissions"].as_object_mut().unwrap().remove(k); } } }, cx)), cx))); }
+                    rows.push(Rule::Head(title));
+                    let at = rows.len(); rows.extend(o["permissions"][k].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(|r| Rule::Rule(k, r.to_string())));
+                    if rows.len() == at { rows.push(Rule::Note("None")); }
                     let (p2, s2) = (path.clone(), sid.clone());
                     let inp = self.admin_input(&sid, &format!("{scope}-add-{k}"), "e.g. Bash(npm run test:*)  ·  Edit(src/**)  ·  WebFetch(domain:github.com)", "", false, std::rc::Rc::new(move |w, v, cx| { let v = v.trim().to_string(); if v.is_empty() { return } w.update_settings(&p2, |x| { if !x["permissions"].is_object() { x["permissions"] = json!({}); } if !x["permissions"][k].is_array() { x["permissions"][k] = json!([]); } x["permissions"][k].as_array_mut().unwrap().push(json!(v)); }, cx); let sc2 = w.admin(&s2).scope.clone(); w.clear_input(&s2, &format!("{sc2}-add-{k}")); }), window, cx);
-                    b.push(Input::new(&inp).small().into_any_element());
+                    fields.push((rows.len(), gpui_kit::Focusable::focus_handle(inp.read(cx), cx))); rows.push(Rule::Add(inp));
                 }
+                *long = Some(long_rows(SharedString::from(format!("scr-permissions:{sid}:{scope}")), rows, 48., move |_, _, r, _, cx| { let t = &tt; match r {
+                    Rule::Head(x) => screen_row(div().mt(px(6.)).text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(t.mu).child(*x)),
+                    Rule::Note(x) => screen_row(div().text_size(px(12.5)).text_color(t.mu).child(*x)),
+                    Rule::Rule(k, r) => { let (k, p2, r2) = (*k, path.clone(), r.clone());
+                        let x = press(t, &format!("rm-{k}-{r}"), "✕", false, std::rc::Rc::new(move |w, _, cx| w.update_settings(&p2, |x| { if let Some(a) = x["permissions"][k].as_array_mut() { a.retain(|y| y.as_str() != Some(&r2)); if a.is_empty() { x["permissions"].as_object_mut().unwrap().remove(k); } } }, cx)), cx);
+                        screen_row(line(t, div().font_family(MONO).text_size(px(13.)).child(r.clone()).into_any_element(), x)) }
+                    Rule::Add(i) => screen_row(Input::new(i).small()),
+                } }, window, cx).typed_in(&fields));
             }
             "hooks" => {
                 let path = settings_path(&scope, &root); let (o, err, _) = read_settings(&path);
                 b.push(scope_tabs(self, cx)); b.push(small(path.clone())); if let Some(e) = err { b.push(err_el(e)); }
                 b.push(small("Hooks run your commands at points in Claude's loop — format after every edit, block risky commands, notify when done.".into()));
                 let hooks = o["hooks"].as_object().cloned().unwrap_or_default(); let n: usize = hooks.values().map(|l| l.as_array().map(|a| a.len()).unwrap_or(0)).sum();
-                if n == 0 { b.push(small("No hooks at this level.".into())); }
-                for (e, l) in hooks { for (i, h) in l.as_array().cloned().unwrap_or_default().into_iter().enumerate() { let (p2, e2) = (path.clone(), e.clone());
-                    let cmd = h["hooks"].as_array().map(|a| a.iter().filter_map(|x| x["command"].as_str()).collect::<Vec<_>>().join(" && ")).unwrap_or_default();
-                    b.push(div().flex().items_center().gap(px(8.)).py(px(4.)).border_b_1().border_color(t.bd).child(div().px(px(6.)).rounded(px(5.)).bg(t.chip).text_size(px(12.)).child(e.clone())).when_some(h["matcher"].as_str().map(String::from), |d, m| d.child(div().font_family(MONO).text_size(px(12.5)).child(m))).child(div().flex_1().min_w_0().font_family(MONO).text_size(px(12.5)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(cmd))
-                        .child(btn(&format!("rmh-{e}-{i}"), "✕", false, std::rc::Rc::new(move |w, _, cx| w.update_settings(&p2, |x| { if let Some(a) = x["hooks"][&e2].as_array_mut() { if i < a.len() { a.remove(i); } if a.is_empty() { x["hooks"].as_object_mut().unwrap().remove(&e2); } } if x["hooks"].as_object().is_some_and(|m| m.is_empty()) { x.as_object_mut().unwrap().remove("hooks"); } }, cx)), cx)).into_any_element()); } }
-                b.push(div().mt(px(6.)).text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(t.mu).child("Add a hook").into_any_element());
-                let ev = self.admin(&sid).hook_ev.clone(); let s2 = sid.clone();
-                b.push(segs("hookev", EVENTS.iter().map(|e| (e.to_string(), e.to_string())).collect(), &ev, std::rc::Rc::new(move |w, v, _| w.admin(&s2).hook_ev = v), cx));
+                let mut rows: Vec<Hook> = vec![]; if n == 0 { rows.push(Hook::Note("No hooks at this level.")); }
+                for (e, l) in &hooks { for (i, h) in l.as_array().into_iter().flatten().enumerate() {
+                    rows.push(Hook::One(e.clone(), i, h["matcher"].as_str().map(String::from), h["hooks"].as_array().map(|a| a.iter().filter_map(|x| x["command"].as_str()).collect::<Vec<_>>().join(" && ")).unwrap_or_default())); } }
                 let m = self.admin_input(&sid, "hmatch", "Matcher (e.g. Edit|Write) — optional", "", false, std::rc::Rc::new(|_, _, _| {}), window, cx);
                 let (p2, s3) = (path.clone(), sid.clone());
                 let add: Commit = std::rc::Rc::new(move |w, cmd, cx| { let cmd = cmd.trim().to_string(); if cmd.is_empty() { return } let ev = w.admin(&s3).hook_ev.clone(); let m = w.panes_ui[&s3].admin.inputs.get("hmatch").map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                     w.update_settings(&p2, |x| { if !x["hooks"].is_object() { x["hooks"] = json!({}); } if !x["hooks"][&ev].is_array() { x["hooks"][&ev] = json!([]); } let mut e = json!({ "hooks": [{ "type": "command", "command": cmd }] }); if !m.is_empty() { e["matcher"] = json!(m); } x["hooks"][&ev].as_array_mut().unwrap().push(e); }, cx); w.clear_input(&s3, "hcmd"); });
                 let c = self.admin_input(&sid, "hcmd", "Shell command, e.g. npx prettier --write $CLAUDE_FILE_PATHS", "", false, add.clone(), window, cx);
-                let (s4, a2) = (sid.clone(), add.clone());
-                b.push(Input::new(&m).small().into_any_element());
-                b.push(div().flex().gap(px(8.)).child(div().flex_1().min_w_0().child(Input::new(&c).small())).child(btn("hadd", "Add", false, std::rc::Rc::new(move |w, _, cx| { let v = w.panes_ui[&s4].admin.inputs.get("hcmd").map(|i| i.read(cx).value().to_string()).unwrap_or_default(); a2(w, v, cx); }), cx)).into_any_element());
+                let at = rows.len(); let field = |i: &Entity<InputState>, cx: &Context<Self>| gpui_kit::Focusable::focus_handle(i.read(cx), cx);
+                let fields = [(at + 2, field(&m, cx)), (at + 3, field(&c, cx))];
+                rows.extend([Hook::Head, Hook::Event, Hook::Match(m), Hook::Cmd(c, add)]);
+                let sid9 = sid.clone();
+                *long = Some(long_rows(SharedString::from(format!("scr-hooks:{sid}:{scope}")), rows, 40., move |w, _, r, _, cx| { let t = &tt; match r {
+                    Hook::Note(x) => screen_row(div().text_size(px(12.5)).text_color(t.mu).child(*x)),
+                    Hook::One(e, i, matcher, cmd) => { let (p2, e2, i) = (path.clone(), e.clone(), *i);
+                        screen_row(div().flex().items_center().gap(px(8.)).py(px(4.)).border_b_1().border_color(t.bd).child(div().px(px(6.)).rounded(px(5.)).bg(t.chip).text_size(px(12.)).child(e.clone())).when_some(matcher.clone(), |d, m| d.child(div().font_family(MONO).text_size(px(12.5)).child(m))).child(div().flex_1().min_w_0().font_family(MONO).text_size(px(12.5)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(cmd.clone()))
+                            .child(press(t, &format!("rmh-{e}-{i}"), "✕", false, std::rc::Rc::new(move |w, _, cx| w.update_settings(&p2, |x| { if let Some(a) = x["hooks"][&e2].as_array_mut() { if i < a.len() { a.remove(i); } if a.is_empty() { x["hooks"].as_object_mut().unwrap().remove(&e2); } } if x["hooks"].as_object().is_some_and(|m| m.is_empty()) { x.as_object_mut().unwrap().remove("hooks"); } }, cx)), cx))) }
+                    Hook::Head => screen_row(div().mt(px(6.)).text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(t.mu).child("Add a hook")),
+                    Hook::Event => { let s2 = sid9.clone(); let ev = w.admin(&s2).hook_ev.clone();
+                        screen_row(seg_row(t, "hookev", EVENTS.iter().map(|e| (e.to_string(), e.to_string())).collect(), &ev, std::rc::Rc::new(move |w, v, _| w.admin(&s2).hook_ev = v), cx)) }
+                    Hook::Match(i) => screen_row(Input::new(i).small()),
+                    Hook::Cmd(i, add) => { let (i2, add) = (i.clone(), add.clone());
+                        screen_row(div().flex().gap(px(8.)).child(div().flex_1().min_w_0().child(Input::new(i).small())).child(press(t, "hadd", "Add", false, std::rc::Rc::new(move |w, _, cx| { let v = i2.read(cx).value().to_string(); add(w, v, cx); }), cx))) }
+                } }, window, cx).typed_in(&fields));
             }
             "doctor" => {
                 if self.admin(&sid).checks.is_none() && !self.admin(&sid).busy { self.run_doctor(&sid, cx); }
@@ -240,38 +269,50 @@ impl Workspace {
             }
             "agents" => {
                 let runs = super::collect_agents(&s.convo.msgs);
-                b.push(div().text_size(px(12.5)).text_color(t.mu).child("This session — running and finished sub-agents").into_any_element());
-                if runs.is_empty() { b.push(small("None yet. Ask Claude to “use an agent to…” and it shows up here, live.".into())); }
-                for x in runs { let a = x.agent.clone().unwrap(); let (s2, id) = (sid.clone(), x.id.clone());
-                    b.push(div().id(SharedString::from(format!("agrow-{}", x.id))).flex().items_center().gap(px(10.)).px(px(12.)).py(px(8.)).rounded(px(10.)).border_1().bg(t.chip).border_color(t.bd).hover(|s| s.border_color(t.bd2))
-                        .child(div().size(px(8.)).rounded(px(4.)).bg(match a.status { crate::core::claude::AgentStatus::Running => t.clay, crate::core::claude::AgentStatus::Done => t.green, crate::core::claude::AgentStatus::Failed => t.red, _ => t.fa })).child(div().min_w(px(150.)).font_weight(FontWeight::SEMIBOLD).child(if a.description.is_empty() { a.kind.clone() } else { a.description.clone() }))
-                        .child(div().flex_1().text_size(px(13.)).text_color(t.mu).child(format!("{} · {} tokens · {} tools{}", a.kind, fmt_k(a.tokens), a.tools, if a.background { " · background" } else { "" })))
-                        .on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.panes_ui.get_mut(&s2) { u.screen = None; u.agent = Some(id.clone()); } cx.notify(); })).into_any_element()); }
-                b.push(div().mt(px(8.)).text_size(px(12.5)).text_color(t.mu).child("Available types").into_any_element());
-                match s.convo.info.as_ref().filter(|i| !i.agents.is_empty()) { Some(i) => for a in &i.agents { b.push(row(div().child(a.clone()).into_any_element(), div().text_color(t.mu).child("available").into_any_element())); }, None => b.push(small("Send a message first — Claude Code reports them at start.".into())) }
+                let mut rows = vec![Agent::Head("This session — running and finished sub-agents")];
+                if runs.is_empty() { rows.push(Agent::Note("None yet. Ask Claude to “use an agent to…” and it shows up here, live.")); }
+                rows.extend(runs.iter().filter_map(|x| Some(Agent::Run(x.id.clone(), x.agent.clone()?))));
+                rows.push(Agent::Head("Available types"));
+                match s.convo.info.as_ref().filter(|i| !i.agents.is_empty()) { Some(i) => rows.extend(i.agents.iter().cloned().map(Agent::Kind)), None => rows.push(Agent::Note("Send a message first — Claude Code reports them at start.")) }
+                let sid = sid.clone();
+                *long = Some(long_rows(SharedString::from(format!("scr-agents:{sid}")), rows, 48., move |_, i, r, _, cx| { let t = &tt; match r {
+                    Agent::Head(x) => screen_row(div().when(i > 0, |d| d.mt(px(8.))).text_size(px(12.5)).text_color(t.mu).child(*x)),
+                    Agent::Note(x) => screen_row(div().text_size(px(12.5)).text_color(t.mu).child(*x)),
+                    Agent::Kind(a) => screen_row(line(t, div().child(a.clone()).into_any_element(), div().text_color(t.mu).child("available").into_any_element())),
+                    Agent::Run(id, a) => { let (s2, id) = (sid.clone(), id.clone());
+                        screen_row(div().id(SharedString::from(format!("agrow-{id}"))).relative().child(probe(format!("agrow-{id}"))).flex().items_center().gap(px(10.)).px(px(12.)).py(px(8.)).rounded(px(10.)).border_1().bg(t.chip).border_color(t.bd).hover(|s| s.border_color(t.bd2))
+                            .child(div().size(px(8.)).rounded(px(4.)).bg(match a.status { crate::core::claude::AgentStatus::Running => t.clay, crate::core::claude::AgentStatus::Done => t.green, crate::core::claude::AgentStatus::Failed => t.red, _ => t.fa })).child(div().min_w(px(150.)).font_weight(FontWeight::SEMIBOLD).child(if a.description.is_empty() { a.kind.clone() } else { a.description.clone() }))
+                            .child(div().flex_1().text_size(px(13.)).text_color(t.mu).child(format!("{} · {} tokens · {} tools{}", a.kind, fmt_k(a.tokens), a.tools, if a.background { " · background" } else { "" })))
+                            .on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.panes_ui.get_mut(&s2) { u.screen = None; u.agent = Some(id.clone()); } cx.notify(); }))) }
+                } }, window, cx));
             }
             "side" => {
                 b.push(small("A quick question about this conversation. It does not become part of it and does not interrupt Claude.".into()));
-                for (i, (q, a)) in self.admin(&sid).log.clone().into_iter().enumerate() { b.push(div().flex().flex_col().gap(px(4.)).p(px(10.)).rounded(px(10.)).bg(t.island2).child(div().font_weight(FontWeight::SEMIBOLD).child(q)).child(markdown(ElementId::Name(format!("side-{sid}-{i}").into()), &a, t, self.saved.settings.chat_size, cx)).into_any_element()); }
-                if self.admin(&sid).busy { b.push(div().flex().items_center().gap(px(6.)).text_size(px(12.5)).text_color(t.mu).child(spin(12., t.clay)).child("Thinking…").into_any_element()); }
+                let (n, busy, size) = (self.admin(&sid).log.len(), self.admin(&sid).busy, self.saved.settings.chat_size); let sid9 = sid.clone();
+                if n > 0 || busy { *long = Some(long_column(SharedString::from(format!("scr-side:{sid}")), n + busy as usize, 90., cx.processor(move |w: &mut Workspace, i: usize, _window, cx| { let t = &tt;
+                    let Some((q, a)) = w.admin(&sid9).log.get(i).cloned() else { return screen_row(div().flex().items_center().gap(px(6.)).text_size(px(12.5)).text_color(t.mu).child(spin(12., t.clay)).child("Thinking…")) };
+                    screen_row(div().relative().child(probe(format!("side-q-{i}"))).flex().flex_col().gap(px(4.)).p(px(10.)).rounded(px(10.)).bg(t.island2).child(div().font_weight(FontWeight::SEMIBOLD).child(q)).child(markdown(ElementId::Name(format!("side-{sid9}-{i}").into()), &a, t, size, cx)))
+                }), window, cx).at_end()); }
                 let s2 = sid.clone();
                 let ask: Commit = std::rc::Rc::new(move |w, q, cx| { let q = q.trim().to_string(); if q.is_empty() || w.admin(&s2).busy { return } w.clear_input(&s2, "sideq"); w.admin(&s2).busy = true; let rx = w.ctl(&s2, "side_question", json!({ "question": q })); let s3 = s2.clone();
                     cx.spawn(async move |w, cx| { let r = rx.await; let _ = w.update(cx, |w, cx| { let a = match r { Ok(Ok(v)) => v["response"].as_str().unwrap_or("(no answer)").to_string(), Ok(Err(e)) => format!("Error: {e}"), Err(_) => "Error: cancelled".into() }; let ad = w.admin(&s3); ad.busy = false; ad.log.push((q, a)); cx.notify(); }); }).detach(); });
                 let inp = self.admin_input(&sid, "sideq", "Ask on the side…", "", false, ask.clone(), window, cx);
                 if self.panes_ui[&sid].admin.log.is_empty() && !self.admin(&sid).busy { inp.update(cx, |s, cx| s.focus(window, cx)); }
                 let (s4, a2) = (sid.clone(), ask.clone());
-                b.push(div().flex().gap(px(8.)).child(div().flex_1().min_w_0().child(Input::new(&inp).small())).child(btn("sideask", "Ask", false, std::rc::Rc::new(move |w, _, cx| { let v = w.panes_ui[&s4].admin.inputs.get("sideq").map(|i| i.read(cx).value().to_string()).unwrap_or_default(); a2(w, v, cx); }), cx)).into_any_element());
+                (if long.is_some() { foot } else { &mut b }).push(div().flex().gap(px(8.)).child(div().flex_1().min_w_0().child(Input::new(&inp).small())).child(btn("sideask", "Ask", false, std::rc::Rc::new(move |w, _, cx| { let v = w.panes_ui[&s4].admin.inputs.get("sideq").map(|i| i.read(cx).value().to_string()).unwrap_or_default(); a2(w, v, cx); }), cx)).into_any_element());
             }
             "workspace" => {
-                match self.panes_ui[&sid].screen_data.clone() {
+                match kept.as_deref() {
                     Some(Ok(d)) => { let d = &d["diff"]; let st = &d["stats"];
                         b.push(div().flex().gap(px(6.)).text_size(px(13.)).child(div().font_weight(FontWeight::BOLD).child(st["filesCount"].to_string())).child(format!("file{}", if st["filesCount"] == 1 { "" } else { "s" })).child("·").child(div().text_color(t.green).child(format!("+{}", st["linesAdded"]))).child(div().text_color(t.red).child(format!("−{}", st["linesRemoved"]))).into_any_element());
-                        let files = d["perFileStats"].as_array().cloned().unwrap_or_default(); if files.is_empty() { b.push(small("No changes.".into())); }
-                        for f in files { let path = f["path"].as_str().unwrap_or("").to_string(); let full = format!("{}/{}", self.cwd_for(&sid), path);
-                            b.push(div().id(SharedString::from(format!("wsf-{path}"))).flex().items_center().gap(px(10.)).px(px(12.)).py(px(8.)).rounded(px(10.)).border_1().bg(t.chip).border_color(t.bd).child(div().min_w(px(150.)).font_weight(FontWeight::SEMIBOLD).child(path.rsplit('/').next().unwrap_or("").to_string())).child(div().flex_1().text_size(px(13.)).text_color(t.mu).child(format!("{path} · {}{}", f["status"].as_str().unwrap_or(""), if f["isUntracked"] == true { " · new" } else { "" }))).child(div().text_color(t.green).child(format!("+{}", f["added"]))).child(div().text_color(t.red).child(format!("−{}", f["removed"])))
-                                .on_click(cx.listener(move |w, _, window, cx| w.open_file(&full, window, cx))).into_any_element()); }
-                        let s2 = sid.clone(); b.push(btn("wsreview", "Open full review", true, std::rc::Rc::new(move |w, _, cx| { w.center = crate::ui::shell::Center::Review; w.review = None; if let Some(u) = w.panes_ui.get_mut(&s2) { u.screen = None; } cx.notify(); }), cx)); }
-                    Some(Err(e)) => b.push(err_el(e)), None => b.push(small("Asking Claude Code…".into())),
+                        let n = d["perFileStats"].as_array().map(|a| a.len()).unwrap_or(0); if n == 0 { b.push(small("No changes.".into())); }
+                        let (cwd, kept) = (self.cwd_for(&sid), kept.clone());
+                        *long = Some(long_column(SharedString::from(format!("scr-workspace:{sid}")), n, 46., cx.processor(move |_: &mut Workspace, i: usize, _window, cx| { let t = &tt; let Some(Ok(d)) = kept.as_deref() else { return div().into_any_element() }; let f = &d["diff"]["perFileStats"][i];
+                            let path = f["path"].as_str().unwrap_or("").to_string(); let full = format!("{cwd}/{path}");
+                            screen_row(div().id(SharedString::from(format!("wsf-{path}"))).relative().child(probe(format!("wsf-{path}"))).flex().items_center().gap(px(10.)).px(px(12.)).py(px(8.)).rounded(px(10.)).border_1().bg(t.chip).border_color(t.bd).child(div().min_w(px(150.)).font_weight(FontWeight::SEMIBOLD).child(path.rsplit('/').next().unwrap_or("").to_string())).child(div().flex_1().text_size(px(13.)).text_color(t.mu).child(format!("{path} · {}{}", f["status"].as_str().unwrap_or(""), if f["isUntracked"] == true { " · new" } else { "" }))).child(div().text_color(t.green).child(format!("+{}", f["added"]))).child(div().text_color(t.red).child(format!("−{}", f["removed"])))
+                                .on_click(cx.listener(move |w, _, window, cx| w.open_file(&full, window, cx)))) }), window, cx));
+                        let s2 = sid.clone(); foot.push(btn("wsreview", "Open full review", true, std::rc::Rc::new(move |w, _, cx| { w.center = crate::ui::shell::Center::Review; w.review = None; if let Some(u) = w.panes_ui.get_mut(&s2) { u.screen = None; } cx.notify(); }), cx)); }
+                    Some(Err(e)) => b.push(err_el(e.clone())), None => b.push(small("Asking Claude Code…".into())),
                 }
             }
             "ultra" => {
@@ -294,19 +335,21 @@ impl Workspace {
                 b.push(small("Lets Claude see and drive your Chrome (needs the “Claude in Chrome” extension). Takes effect when the session restarts.".into()));
                 let on = self.saved.settings.chrome; let s2 = sid.clone();
                 b.push(row_h("Use Claude in Chrome", "starts Claude with --chrome", segs("chrome", vec![("on".into(), "On".into()), ("off".into(), "Off".into())], if on { "on" } else { "off" }, std::rc::Rc::new(move |w, v, cx| { w.saved.settings.chrome = v == "on"; w.persist(); w.restart_session(&s2, cx); }), cx)));
-                let st = match self.panes_ui[&sid].screen_data.clone() { Some(Ok(v)) => serde_json::to_string_pretty(v.get("browsers").unwrap_or(&v)).unwrap_or_default(), Some(Err(e)) => e, None => "Checking…".into() };
+                let st = match kept.as_deref() { Some(Ok(v)) => serde_json::to_string_pretty(v.get("browsers").unwrap_or(v)).unwrap_or_default(), Some(Err(e)) => e.clone(), None => "Checking…".into() };
                 b.push(div().p(px(10.)).rounded(px(8.)).bg(t.bg).font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(st).into_any_element());
             }
             "skills" => {
-                match self.panes_ui[&sid].screen_data.clone() {
-                    Some(Ok(d)) => { let rows = d["skills"].as_array().cloned().unwrap_or_default();
-                        let f = self.admin_input(&sid, "skillq", &format!("Filter {} skills…", rows.len()), "", false, std::rc::Rc::new(|_, _, _| {}), window, cx);
+                match kept.as_deref() {
+                    Some(Ok(d)) => { let all: &[Value] = d["skills"].as_array().map(|a| &a[..]).unwrap_or(&[]);
+                        let f = self.admin_input(&sid, "skillq", &format!("Filter {} skills…", all.len()), "", false, std::rc::Rc::new(|_, _, _| {}), window, cx);
                         let q = f.read(cx).value().to_lowercase();
                         b.push(Input::new(&f).small().into_any_element());
-                        for x in rows.iter().filter(|x| format!("{}{}", x["name"].as_str().unwrap_or(""), x["description"].as_str().unwrap_or("")).to_lowercase().contains(&q)) {
-                            b.push(row(div().font_family(MONO).child(format!("/{}", x["name"].as_str().unwrap_or(""))).into_any_element(), div().max_w(px(420.)).text_size(px(13.)).text_color(t.mu).child(x["description"].as_str().unwrap_or("").chars().take(160).collect::<String>()).into_any_element()));
-                        } }
-                    Some(Err(e)) => b.push(err_el(e)), None => b.push(small("Asking Claude Code…".into())),
+                        let found: Vec<usize> = (0..all.len()).filter(|&i| format!("{}{}", all[i]["name"].as_str().unwrap_or(""), all[i]["description"].as_str().unwrap_or("")).to_lowercase().contains(&q)).collect();
+                        let kept = kept.clone();
+                        *long = Some(long_rows(SharedString::from(format!("scr-skills:{sid}:{q}")), found, 60., move |_, _, &i, _, _| { let t = &tt; let Some(Ok(d)) = kept.as_deref() else { return div().into_any_element() }; let x = &d["skills"][i]; let name = x["name"].as_str().unwrap_or("");
+                            screen_row(line(t, div().relative().child(probe(format!("skill:{name}"))).font_family(MONO).child(format!("/{name}")).into_any_element(), div().max_w(px(420.)).text_size(px(13.)).text_color(t.mu).child(x["description"].as_str().unwrap_or("").chars().take(160).collect::<String>()).into_any_element()))
+                        }, window, cx)); }
+                    Some(Err(e)) => b.push(err_el(e.clone())), None => b.push(small("Asking Claude Code…".into())),
                 }
             }
             _ => return None,

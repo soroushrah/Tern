@@ -306,7 +306,7 @@ impl Workspace {
                             .child(div().text_size(px(12.)).text_color(t.fa).child(format!(":{}", it.line)))
                             .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; w.redraw(OVER, cx); } } }))
                             .on_click(cx.listener(move |w, _, window, cx| w.structure_go(i, window, cx))).into_any_element()
-                    }), window, cx).w_full().p(px(6.)).into_any_element() }
+                    }), window, cx).selected(sel, window).w_full().p(px(6.)).into_any_element() }
                 };
                 modal(560.).child(head(format!("File Structure — {name}")))
                     .when_some(inp, |d, i| d.child(div().px(px(12.)).py(px(8.)).border_b_1().border_color(t.bd).child(Input::new(&i))))
@@ -341,7 +341,7 @@ impl Workspace {
                         .child(div().text_size(px(12.)).text_color(t.fa).child(format!("{}:{}", d.range.start.line + 1, d.range.start.character + 1)))
                         .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; w.redraw(OVER, cx); } } }))
                         .on_click(cx.listener(move |w, _, window, cx| w.problem_go(i, window, cx))).into_any_element()
-                }), window, cx).w_full().p(px(6.));
+                }), window, cx).selected(list.iter().position(|x| *x == (sel, None)).unwrap_or(0), window).w_full().p(px(6.));
                 let empty = list.is_empty();
                 modal(720.).child(head(if empty { "Problems".to_string() } else { format!("Problems — {e} error{}, {w} warning{}", if e == 1 { "" } else { "s" }, if w == 1 { "" } else { "s" }) }))
                     .child(if empty { div().p(px(16.)).text_size(px(13.)).text_color(t.mu).child("No problems. The list shows what the language helpers found in the project's files (most check the files you open).").into_any_element() }
@@ -704,7 +704,7 @@ impl Workspace {
                 .child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(format!("{rel}:{line}")))
                 .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; w.redraw(OVER, cx); } } }))
                 .on_click(cx.listener(move |w, _, window, cx| w.calls_go(i, window, cx))).into_any_element()
-        }), window, cx).w_full().p(px(6.));
+        }), window, cx).selected(self.overlay.as_ref().map(|o| o.sel).unwrap_or(0), window).w_full().p(px(6.));
         div().w(fit_w(680.)).max_h(crate::ui::overlays::ov_max(620.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().min_h(px(48.)).flex_none().flex().flex_wrap().items_center().gap(px(10.)).px(px(16.)).py(px(6.)).border_b_1().border_color(t.bd)
                 .child(div().flex_1().min_w(px(160.)).font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))

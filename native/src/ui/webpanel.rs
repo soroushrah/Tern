@@ -127,6 +127,9 @@ const HOOK: &str = r#"(function(){ if (window.__tern) return; window.__tern = 1;
   window.addEventListener('popstate', nav); window.addEventListener('hashchange', nav);
 })();"#;
 
+/// The rows of the saved pages.
+enum PageRow { Go(String), Empty, Section(&'static str), Page(usize, Bookmark, bool) }
+
 impl Workspace {
     /// (0.10.0) Whether a tab belongs to a project on another machine.
     fn tab_remote(&self, tab_project: &str) -> bool { self.saved.projects.iter().find(|p| p.id == tab_project).is_some_and(|p| crate::core::remote::is_remote(&p.root)) }
@@ -488,39 +491,50 @@ impl Workspace {
         let ql = q.to_lowercase();
         let bms: Vec<(Bookmark, bool)> = self.web_bookmarks().into_iter().filter(|(b, _)| ql.is_empty() || b.name.to_lowercase().contains(&ql) || b.url.to_lowercase().contains(&ql)).collect();
         let shown_url = self.web_shown().and_then(|id| self.web.tabs.iter().find(|t| t.id == id).map(|t| t.url.clone()));
-        let mut list = div().flex().flex_col().gap(px(1.));
+        // only the rows in view are built
+        let mut rows: Vec<PageRow> = vec![];
         // typed an address: open it
-        if !q.trim().is_empty() && (q.contains('.') || q.contains(':') || q.starts_with("localhost")) { let qq = q.clone();
-            list = list.child(div().id("web-go").relative().child(probe("web-go")).cursor_pointer().min_h(px(30.)).px(px(8.)).flex().items_center().gap(px(6.)).rounded(px(7.)).text_size(px(13.)).bg(t.island2).hover(|s| s.bg(t.hover)).child(icon("ext", 12., t.blue)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("Open {}", normalize(&q))))
-                .on_click(cx.listener(move |w, _, window, cx| { let q = qq.clone(); w.web_open(&q, cx); if let Some(s) = w.web.search.clone() { s.update(cx, |s, cx| s.set_value("", window, cx)); } }))); }
-        if bms.is_empty() && q.is_empty() { list = list.child(div().p(px(10.)).text_size(px(13.)).text_color(t.mu).child("No pages yet. Add one with +, or type an address above (localhost:3000, a staging site, docs…).")); }
+        if !q.trim().is_empty() && (q.contains('.') || q.contains(':') || q.starts_with("localhost")) { rows.push(PageRow::Go(q.clone())); }
+        if bms.is_empty() && q.is_empty() { rows.push(PageRow::Empty); }
         let mut section = None;
-        for (i, (b, global)) in bms.iter().enumerate() {
-            if section != Some(*global) { section = Some(*global); list = list.child(div().px(px(8.)).pt(px(8.)).pb(px(2.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(if *global { "EVERY PROJECT" } else { "THIS PROJECT" })); }
-            let (u1, id2, id3, id4, id5) = (b.url.clone(), b.id.clone(), b.id.clone(), b.id.clone(), b.id.clone());
-            let on = shown_url.as_deref() == Some(b.url.as_str()) && self.center == crate::ui::shell::Center::Web;
-            let renaming = self.web.renaming.clone().filter(|(id, _)| *id == b.id).map(|(_, inp)| inp);
-            let bb = b.clone(); let g = *global;
-            list = list.child(div().id(SharedString::from(format!("webb-{i}"))).relative().child(probe(format!("webb-{i}"))).cursor_pointer().min_h(px(34.)).px(px(8.)).flex().items_center().gap(px(8.)).rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover)).when(on, |d| d.bg(t.island2))
-                .child(icon("web", 13., if on { t.blue } else { t.mu }))
-                .child(match renaming { Some(inp) => div().flex_1().on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "escape" { w.web.renaming = None; w.redraw(VIEW, cx); } if e.keystroke.key == "enter" { let n = w.web.renaming.as_ref().map(|r| r.1.read(cx).value().trim().to_string()).unwrap_or_default(); w.web.renaming = None; if !n.is_empty() { let mut b2 = bb.clone(); b2.name = n; w.web_save_bm(b2, g); } w.redraw(VIEW, cx); } })).child(Input::new(&inp).xsmall()).into_any_element(),
-                    None => div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(b.name.clone())).child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.)).text_color(t.fa).child(host_of(&b.url))).into_any_element() })
-                .child(div().id(SharedString::from(format!("webb-edit-{i}"))).relative().child(probe(format!("webb-edit-{i}"))).flex_none().cursor_pointer().px(px(4.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("⋯").on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.web_open_dialog(Some(id2.clone()), None, window, cx); })))
-                .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| {
-                    // double click: rename right there
-                    if e.click_count() >= 2 { let name = w.web_bookmarks().into_iter().find(|x| x.0.id == id3).map(|x| x.0.name).unwrap_or_default(); let inp = cx.new(|cx| { let mut s = InputState::new(window, cx); s.set_value(name, window, cx); s }); inp.update(cx, |s, cx| s.focus(window, cx)); w.web.renaming = Some((id3.clone(), inp)); w.redraw(VIEW, cx); return }
-                    w.web_open(&u1, cx); }))
-                // drag one onto another to put it there
-                .on_drag(crate::ui::chat::TabDrag { kind: "bookmark", id: id4.clone(), title: b.name.clone(), piece: None, bar: String::new() }, { let tt = *t; move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }) })
-                .drag_over::<crate::ui::chat::TabDrag>({ let tt = *t; move |st, d: &crate::ui::chat::TabDrag, _, _| if d.kind == "bookmark" { st.border_t_2().border_color(tt.clay) } else { st } })
-                .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "bookmark" && d.id != id5 { let remote = w.web_mac().is_some() && !w.db.store.bookmarks.iter().any(|b| b.id == d.id); w.web_bm_edit(remote, json!({"op": "bm_move", "id": d.id, "before": id5})); w.redraw(VIEW, cx); } })));
+        for (i, (b, global)) in bms.into_iter().enumerate() {
+            if section != Some(global) { section = Some(global); rows.push(PageRow::Section(if global { "EVERY PROJECT" } else { "THIS PROJECT" })); }
+            rows.push(PageRow::Page(i, b, global));
         }
+        // (the name typed in place keeps the keyboard when it is scrolled away)
+        let field = self.web.renaming.as_ref().and_then(|(id, inp)| Some((rows.iter().position(|r| matches!(r, PageRow::Page(_, b, _) if b.id == *id))?, gpui_kit::Focusable::focus_handle(inp.read(cx), cx))));
+        let tt = *t;
+        let list = long_rows("web-pages", rows, 35., move |w, _, r, _, cx| { let t = &tt; match r {
+            PageRow::Go(q) => { let qq = q.clone();
+                div().w_full().pb(px(1.)).child(div().id("web-go").relative().child(probe("web-go")).cursor_pointer().min_h(px(30.)).px(px(8.)).flex().items_center().gap(px(6.)).rounded(px(7.)).text_size(px(13.)).bg(t.island2).hover(|s| s.bg(t.hover)).child(icon("ext", 12., t.blue)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("Open {}", normalize(&q))))
+                .on_click(cx.listener(move |w, _, window, cx| { let q = qq.clone(); w.web_open(&q, cx); if let Some(s) = w.web.search.clone() { s.update(cx, |s, cx| s.set_value("", window, cx)); } }))).into_any_element() }
+            PageRow::Empty => div().p(px(10.)).text_size(px(13.)).text_color(t.mu).child("No pages yet. Add one with +, or type an address above (localhost:3000, a staging site, docs…).").into_any_element(),
+            PageRow::Section(s) => div().px(px(8.)).pt(px(8.)).pb(px(3.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(*s).into_any_element(),
+            PageRow::Page(i, b, global) => { let i = *i;
+                let (u1, id2, id3, id4, id5) = (b.url.clone(), b.id.clone(), b.id.clone(), b.id.clone(), b.id.clone());
+                let on = shown_url.as_deref() == Some(b.url.as_str()) && w.center == crate::ui::shell::Center::Web;
+                let renaming = w.web.renaming.clone().filter(|(id, _)| *id == b.id).map(|(_, inp)| inp);
+                let bb = b.clone(); let g = *global;
+                div().w_full().pb(px(1.)).child(div().id(SharedString::from(format!("webb-{i}"))).relative().child(probe(format!("webb-{i}"))).cursor_pointer().min_h(px(34.)).px(px(8.)).flex().items_center().gap(px(8.)).rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover)).when(on, |d| d.bg(t.island2))
+                    .child(icon("web", 13., if on { t.blue } else { t.mu }))
+                    .child(match renaming { Some(inp) => div().flex_1().on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "escape" { w.web.renaming = None; w.redraw(VIEW, cx); } if e.keystroke.key == "enter" { let n = w.web.renaming.as_ref().map(|r| r.1.read(cx).value().trim().to_string()).unwrap_or_default(); w.web.renaming = None; if !n.is_empty() { let mut b2 = bb.clone(); b2.name = n; w.web_save_bm(b2, g); } w.redraw(VIEW, cx); } })).child(Input::new(&inp).xsmall()).into_any_element(),
+                        None => div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(b.name.clone())).child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.)).text_color(t.fa).child(host_of(&b.url))).into_any_element() })
+                    .child(div().id(SharedString::from(format!("webb-edit-{i}"))).relative().child(probe(format!("webb-edit-{i}"))).flex_none().cursor_pointer().px(px(4.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("⋯").on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.web_open_dialog(Some(id2.clone()), None, window, cx); })))
+                    .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| {
+                        // double click: rename right there
+                        if e.click_count() >= 2 { let name = w.web_bookmarks().into_iter().find(|x| x.0.id == id3).map(|x| x.0.name).unwrap_or_default(); let inp = cx.new(|cx| { let mut s = InputState::new(window, cx); s.set_value(name, window, cx); s }); inp.update(cx, |s, cx| s.focus(window, cx)); w.web.renaming = Some((id3.clone(), inp)); w.redraw(VIEW, cx); return }
+                        w.web_open(&u1, cx); }))
+                    // drag one onto another to put it there
+                    .on_drag(crate::ui::chat::TabDrag { kind: "bookmark", id: id4.clone(), title: b.name.clone(), piece: None, bar: String::new() }, { let tt = *t; move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }) })
+                    .drag_over::<crate::ui::chat::TabDrag>({ let tt = *t; move |st, d: &crate::ui::chat::TabDrag, _, _| if d.kind == "bookmark" { st.border_t_2().border_color(tt.clay) } else { st } })
+                    .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "bookmark" && d.id != id5 { let remote = w.web_mac().is_some() && !w.db.store.bookmarks.iter().any(|b| b.id == d.id); w.web_bm_edit(remote, json!({"op": "bm_move", "id": d.id, "before": id5})); w.redraw(VIEW, cx); } }))).into_any_element() }
+        } }, window, cx).typed_in(&field.into_iter().collect::<Vec<_>>());
         div().w(px(self.saved.layout.db)).flex_none().min_h_0().flex().flex_col().rounded(px(14.)).bg(t.island).border_1().border_color(t.bd).overflow_hidden()
             .child(div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(12.)).border_b_1().border_color(t.bd).child(icon("web", 15., t.blue)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::SEMIBOLD).child("Web"))
                 .child(div().id("web-add").relative().child(probe("web-add")).flex_none().cursor_pointer().h(px(26.)).px(px(9.)).flex().items_center().gap(px(4.)).rounded(px(7.)).bg(t.chip).text_size(px(12.5)).hover(|s| s.bg(t.hover)).child(icon("plus", 12., t.mu)).child("Add")
                     .on_click(cx.listener(|w, _, window, cx| { let u = w.web_shown().and_then(|id| w.web.tabs.iter().find(|t| t.id == id).map(|t| t.url.clone())); w.web_open_dialog(None, u, window, cx); }))))
             .when_some(self.web.search.clone(), |d, s| d.child(div().px(px(10.)).py(px(8.)).border_b_1().border_color(t.bd).on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" { let q = w.web.search.as_ref().map(|s| s.read(cx).value().to_string()).unwrap_or_default(); if !q.trim().is_empty() { w.web_open(&q, cx); if let Some(s) = w.web.search.clone() { s.update(cx, |s, cx| s.set_value("", window, cx)); } } } })).child(Input::new(&s).small())))
-            .child(div().id("web-list").flex_1().min_h_0().overflow_y_scroll().p(px(6.)).child(list))
+            .child(list.flex_1().min_h_0().w_full().p(px(6.)))
             .when(self.web_via().is_some(), |d| d.child(div().flex_none().border_t_1().border_color(t.bd).px(px(12.)).py(px(8.)).text_size(px(12.)).text_color(t.fa).child(if self.web_mac().is_some() { "Pages load through the other machine: its localhost and its network. Change it per page in the bar above the page." } else { "Pages load through the other machine; localhost stays this device's (localhost.tern: the machine's)." })))
             .into_any_element()
     }

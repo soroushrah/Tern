@@ -1179,7 +1179,8 @@ When a new bug is reported and fixed, add it here in the same change.
     part or none, and stayed old until something else drew the window. `redraw(PARTS, cx)` names where the state is
     *drawn*, not where the click was. A shared helper (`close_menus`, `debug_close_popups`) tells its parts itself. The
     test asks whether that part was told by the change itself (`uitests_parts::told`): git's next reading or a press
-    draws the window too, and hides the mistake.
+    draws the window too, and hides the mistake. Insert Live Template's arrow keys moved the choice
+    without drawing it (`uitests_lists::the_popups_build_only_the_rows_in_view`).
 272. **A list that can grow builds only the rows in view** (0.18.1, measured): Review built a row for each of 3,000 changed
     files at every frame (a click took 87 ms, opening it 193 ms). Commit's files, databases and their tables, problems,
     the structure popup, calls, variables and the pick popups did the same. All use `kit::long_column` now; it also goes
@@ -1187,6 +1188,11 @@ When a new bug is reported and fixed, add it here in the same change.
     (`a_long_list_builds_only_the_rows_in_view`). Review's first opening still took 115 ms: it asked git again for the
     status the tree has, and began a frame late. It reads from the click on, with that status where it is certain
     (`review_reads_the_same_changes_with_the_status_the_tree_has`).
+    Every other list that grows with what a person has does the same since the second review (a subagent's
+    conversation, Resume, templates, folders, saved pages, Docker, the debugger, a server's activity). The row the arrow
+    keys choose comes into view, a list that shrinks stays at the nearest row, one that was empty opens at its first row
+    when it fills (not its last), a log can be scrolled up while it grows, and a popup with a long list stays inside the
+    window ("Move to…" ran off its top while this was being built). Tests: `uitests_lists`.
 273. **A part that is as high as its content is measured again when that settles late** (0.18.1, review): a panel edge
     dragged, or the window made narrower, with a long draft in the message box: the box stayed cut off or too tall until
     the next letter, because the field wraps its text only while it is laid out. A new width is measured in two frames,

@@ -94,14 +94,14 @@ pub struct PaneUi {
     pub vim_normal: bool, pub vim_pending: bool,
     /// (0.9.1) the @ list: the answer shown (for what followed the @: each file, relative, with its matched letters),
     /// what was asked last (an older answer is dropped), and its scroll (the selected row kept in view)
-    pub mention: Option<(String, Vec<(String, Vec<u32>)>)>, pub mention_ask: Option<String>, pub fm_scroll: gpui_kit::ScrollHandle,
+    pub mention: Option<(String, Vec<(String, Vec<u32>)>)>, pub mention_ask: Option<String>,
     /// this pane's own text selection: a drag in one chat never selects in the one beside it
     pub sel_scope: gpui_base::TextSelectionScopeId,
     pub status_line: String, pub status_key: (u64, Status),
     pub screen_input: Option<Entity<InputState>>,
     pub admin: admin::AdminUi,
     pub placeholder: &'static str,
-    pub screen_data: Option<Result<serde_json::Value, String>>,
+    pub screen_data: Option<Rc<Result<serde_json::Value, String>>>,
     pub _subs: Vec<Subscription>,
     /// the message box's width at the last frame (unzoomed points): the toolbar picks its layout from it
     pub comp_w: Rc<std::cell::Cell<f32>>,
@@ -222,7 +222,7 @@ impl Workspace {
         });
         self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, tapped: None, press: None, hover_msg: None, press_hover: None, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
             find: None, find_only: false, find_cur: 0, hits: Default::default(), agent: None, task: None, sel: 0, dismissed: false, menu_key: String::new(), hist_idx: -1, hist_draft: String::new(), imgs: vec![], improving: false, undo_text: None,
-            hide_changed: 0, show_done: false, screen: None, picker: None, ask: HashMap::new(), ask_inputs: HashMap::new(), plan_fb: HashMap::new(), chord_x: 0, vim_normal: false, vim_pending: false, mention: None, mention_ask: None, fm_scroll: Default::default(), status_line: String::new(), status_key: (u64::MAX, Status::Idle),
+            hide_changed: 0, show_done: false, screen: None, picker: None, ask: HashMap::new(), ask_inputs: HashMap::new(), plan_fb: HashMap::new(), chord_x: 0, vim_normal: false, vim_pending: false, mention: None, mention_ask: None, status_line: String::new(), status_key: (u64::MAX, Status::Idle),
             screen_input: None, admin: Default::default(), screen_data: None, placeholder: "Ask Claude…", _subs: vec![sub], comp_w: Rc::new(std::cell::Cell::new(0.)), more_menu: false, sel_scope: gpui_base::TextSelectionScopeId::new() });
     }
     fn ui(&mut self, sid: &str) -> Option<&mut PaneUi> { self.panes_ui.get_mut(sid) }
@@ -489,7 +489,7 @@ impl Workspace {
             "right" | "tab" if ghost.is_some() => { let g = ghost.unwrap(); self.set_text(sid, &g, window, cx); if let Some(s) = self.sess_mut(sid) { s.convo.suggestion = None; } }
             "down" | "up" | "tab" | "enter" | "esc" if !fitems.is_empty() => {
                 let n = fitems.len();
-                match key { "down" => { if let Some(u) = self.ui(sid) { u.sel = (sel + 1) % n; u.fm_scroll.scroll_to_item(u.sel); } } "up" => { if let Some(u) = self.ui(sid) { u.sel = (sel + n - 1) % n; u.fm_scroll.scroll_to_item(u.sel); } } "esc" => { if let Some(u) = self.ui(sid) { u.dismissed = true; } }
+                match key { "down" => { if let Some(u) = self.ui(sid) { u.sel = (sel + 1) % n; } } "up" => { if let Some(u) = self.ui(sid) { u.sel = (sel + n - 1) % n; } } "esc" => { if let Some(u) = self.ui(sid) { u.dismissed = true; } }
                     _ => { let f = fitems[sel.min(n - 1)].clone(); let t = regex::Regex::new(r"@([^\s@]*)$").unwrap().replace(&self.draft(sid), format!("@{f} ")).to_string(); self.set_text(sid, &t, window, cx); } }
             }
             "esc" if self.saved.settings.vim_input && self.panes_ui.get(sid).is_some_and(|u| !u.vim_normal) => { if let Some(u) = self.ui(sid) { u.vim_normal = true; u.vim_pending = false; } }
@@ -969,34 +969,35 @@ impl Workspace {
         // the "/" menu and the @ file menu float above the box
         if !items.is_empty() {
             let n = items.len();
-            let list = items.iter().enumerate().map(|(i, (name, desc, src))| { let on = i == sel; let (s1, nm, s2) = (sid.clone(), name.clone(), sid.clone());
-                div().id(SharedString::from(format!("smi-{i}"))).flex().items_center().gap(px(12.)).min_h(px(48.)).px(px(10.)).py(px(7.)).rounded(px(10.)).when(on, |d| d.bg(t.clay.opacity(0.16)))
+            let (tt, sd2) = (*t, sid.clone());
+            let list = long_rows(SharedString::from(format!("smlist-{sid}")), items, 52., move |_, i, (name, desc, src), _, cx| { let t = &tt; let on = i == sel; let (s1, nm, s2) = (sd2.clone(), name.clone(), sd2.clone());
+                div().w_full().pb(px(2.)).child(div().id(SharedString::from(format!("smi-{i}"))).relative().child(probe(format!("smi-{i}"))).flex().items_center().gap(px(12.)).min_h(px(48.)).px(px(10.)).py(px(7.)).rounded(px(10.)).when(on, |d| d.bg(t.clay.opacity(0.16)))
                     .child(div().size(px(30.)).rounded(px(9.)).flex().items_center().justify_center().font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).when(on, |d| d.bg(t.clay).text_color(t.on_clay)).when(!on, |d| d.bg(t.clay.opacity(0.14)).text_color(t.clay)).child("/"))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.)).child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone())).child(div().text_size(px(13.)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(if desc.is_empty() { match src.as_str() { "skill" => "Skill".to_string(), "user" => "Your command".into(), "project" => "Project command".into(), _ => "Custom command".into() } } else { desc.clone() })))
                     .child(div().flex_none().max_w(px(110.)).px(px(8.)).py(px(2.)).rounded(px(999.)).bg(t.chip).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(src.to_uppercase()))
                     .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { if u.sel != i { u.sel = i; w.redraw(w.chat_parts(), cx); } } }))
-                    .on_click(cx.listener(move |w, _, window, cx| w.pick_command(&s2, &nm, window, cx)))
-            }).collect::<Vec<_>>();
+                    .on_click(cx.listener(move |w, _, window, cx| w.pick_command(&s2, &nm, window, cx)))).into_any_element()
+            }, window, cx).selected(sel, window).w_full().p(px(6.));
             let sd = sid.clone();
             d = d.child(div().absolute().occlude().on_mouse_down_out(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&sd) { u.dismissed = true; } w.redraw(w.chat_parts(), cx); })).left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).max_h(px(360.)).flex().flex_col().bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().overflow_hidden()
-                .child(div().id("smlist").flex().flex_col().p(px(6.)).overflow_y_scroll().child(div().flex_none().flex().flex_col().gap(px(2.)).children(list)))
+                .child(list)
                 .child(div().flex().items_center().gap(px(12.)).px(px(12.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
                     .child(div().flex().gap(px(3.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(3.)).child(kbd(t, "⏎")).child("select")).child(div().flex().gap(px(3.)).child(kbd(t, "esc")).child("close")).child(div().flex_1()).child(format!("{n} command{}", if n > 1 { "s" } else { "" }))));
         }
         if !fitems.is_empty() {
-            let list = fitems.iter().enumerate().map(|(i, (f, hl))| { let on = i == sel; let (s1, s2, f2) = (sid.clone(), sid.clone(), f.clone());
+            let (tt, sd2) = (*t, sid.clone());
+            let list = long_rows(SharedString::from(format!("fmlist-{sid}")), fitems, 58., move |_, i, (f, hl), _, cx| { let t = &tt; let on = i == sel; let (s1, s2, f2) = (sd2.clone(), sd2.clone(), f.clone());
                 let base = f.rsplit('/').next().unwrap_or("").to_string(); let from = f.chars().count() - base.chars().count();
-                div().id(SharedString::from(format!("fmi-{i}"))).relative().child(probe(format!("fmi-{i}"))).flex_none().flex().items_center().gap(px(12.)).px(px(10.)).py(px(6.)).rounded(px(10.)).when(on, |d| d.bg(t.clay.opacity(0.16)))
+                div().id(SharedString::from(format!("fmi-{i}"))).relative().child(probe(format!("fmi-{i}"))).w_full().flex().items_center().gap(px(12.)).px(px(10.)).py(px(6.)).rounded(px(10.)).when(on, |d| d.bg(t.clay.opacity(0.16)))
                     .child(div().size(px(30.)).rounded(px(9.)).flex().items_center().justify_center().font_family(MONO).text_color(t.clay).bg(t.clay.opacity(0.14)).child("@"))
                     // the typed letters bold, as in Go to File
                     .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::SEMIBOLD).child(crate::ui::search::hl_text(&base, hl, from, t))).child(div().text_size(px(13.)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(crate::ui::search::hl_text(f, hl, 0, t))))
                     .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { if u.sel != i { u.sel = i; w.redraw(w.chat_parts(), cx); } } }))
-                    .on_click(cx.listener(move |w, _, window, cx| { let t = regex::Regex::new(r"@([^\s@]*)$").unwrap().replace(&w.draft(&s2), format!("@{f2} ")).to_string(); w.set_text(&s2, &t, window, cx); }))
-            }).collect::<Vec<_>>();
+                    .on_click(cx.listener(move |w, _, window, cx| { let t = regex::Regex::new(r"@([^\s@]*)$").unwrap().replace(&w.draft(&s2), format!("@{f2} ")).to_string(); w.set_text(&s2, &t, window, cx); })).into_any_element()
+            }, window, cx).selected(sel, window).w_full().p(px(6.));
             let sd = sid.clone();
-            let scroll = self.panes_ui[&sid].fm_scroll.clone();
             d = d.child(div().absolute().occlude().on_mouse_down_out(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&sd) { u.dismissed = true; } w.redraw(w.chat_parts(), cx); })).left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).max_h(px(360.)).flex().flex_col().bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().overflow_hidden()
-                .child(div().id("fmlist").flex().flex_col().p(px(6.)).overflow_y_scroll().track_scroll(&scroll).children(list)));
+                .child(list));
         }
         // background tasks; an agent's own task shows once, as the agent (below)
         let agent_tasks: std::collections::HashSet<String> = collect_agents(&s.convo.msgs).iter().filter_map(|a| a.agent.as_ref().and_then(|x| x.task_id.clone())).collect();
@@ -1187,7 +1188,7 @@ impl Workspace {
     fn overlays(&mut self, t: &Theme, p: &crate::core::store::Project, s: &Session, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let sid = s.id.clone(); let mut out = vec![];
         let (agent, screen, picker) = { let u = &self.panes_ui[&sid]; (u.agent.clone(), u.screen.clone(), u.picker) };
-        if let Some(aid) = agent { if let Some(m) = crate::ui::chat::find_tool(&s.convo.msgs, &aid).cloned() { out.push(self.agent_view(t, s, &m, cx)); } }
+        if let Some(aid) = agent { if let Some(m) = crate::ui::chat::find_tool(&s.convo.msgs, &aid) { out.push(self.agent_view(t, s, m, window, cx)); } }
         if let Some(sc) = screen { out.push(self.screen_view(t, p, s, &sc, window, cx)); }
         if let Some(pk) = picker { out.push(self.picker_view(t, s, pk, cx)); }
         if self.confirm_bypass_for.as_deref() == Some(sid.as_str()) {
@@ -1200,11 +1201,26 @@ impl Workspace {
         out
     }
 
-    fn agent_view(&mut self, t: &Theme, s: &Session, m: &Tool, cx: &mut Context<Self>) -> AnyElement {
-        let a = m.agent.clone().unwrap(); let sid = s.id.clone(); let all = collect_agents(&s.convo.msgs);
+    fn agent_view(&mut self, t: &Theme, s: &Session, m: &Tool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(a) = m.agent.clone() else { return div().into_any_element() }; let sid = s.id.clone(); let all = collect_agents(&s.convo.msgs);
         let s1 = sid.clone(); let s2 = sid.clone();
         let ctx = RowCtx { acts: false, sid: sid.clone(), idx: 99999, ws: cx.weak_entity(), live: is_busy(s), expand: false, open: self.panes_ui[&sid].open.clone(), show_thinking: true, one_line: false, answer_in_thinking: false, chat_size: self.saved.settings.chat_size, ask: None, plan_rev: false, plan_fb: None, think_before: 0, hide_raw_tool: false, ask_inputs: vec![], ask_focus: None };
-        let kids: Vec<AnyElement> = m.kids.iter().enumerate().filter_map(|(i, k)| rows::kid_row(t, k, &ctx, &format!("av{i}"), cx)).collect();
+        // its conversation, only the rows in view: how it stands and its task, each step, and what it handed back
+        // (a row per step that shows something: the messages are shared, not copied)
+        let shown: Vec<usize> = m.kids.iter().enumerate().filter(|(_, k)| rows::kid_shows(k)).map(|x| x.0).collect();
+        let (tt, sid9, aid9, kids, n) = (*t, sid.clone(), m.id.clone(), m.kids.clone(), shown.len());
+        let page = long_column(SharedString::from(format!("av-body:{}", m.id)), n + 2, 40., cx.processor(move |w: &mut Workspace, i: usize, _window, cx| {
+            let t = &tt; let line = |d: gpui_kit::Div| div().w_full().pb(px(8.)).child(d.w_full()).into_any_element();
+            if (1..=n).contains(&i) { return match kids.get(shown[i - 1]).and_then(|k| rows::kid_row(t, k, &ctx, &format!("av{}", shown[i - 1]), cx)) { Some(e) => line(div().relative().child(probe(format!("av-row-{}", i - 1))).child(e)), None => div().into_any_element() } }
+            let size = w.saved.settings.chat_size;
+            let Some((m, a)) = w.sess(&sid9).and_then(|s| find_tool(&s.convo.msgs, &aid9)).and_then(|m| Some((m, m.agent.as_ref()?))) else { return div().into_any_element() };
+            if i == 0 { return line(agent_head(t, m, a)) }
+            match &m.result {
+                Some(r) => { let r = r.clone(); line(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.5)).text_color(t.fa).child("Final result handed back")).child(rows::markdown(ElementId::Name(format!("av-res-{aid9}").into()), &r, t, size, cx))) }
+                None if n == 0 && a.status == AgentStatus::Running => line(div().text_size(px(12.5)).text_color(t.fa).child("Waiting for the agent's first step…")),
+                None => div().into_any_element(),
+            }
+        }), window, cx).flex_1().min_h_0().w_full().px(px(12.)).py(px(10.));
         div().absolute().occlude().top(px(34.)).left(px(8.)).right(px(8.)).bottom(px(8.)).bg(t.island).border_1().border_color(t.bd).rounded(px(12.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().flex().items_center().px(px(12.)).py(px(8.)).border_b_1().border_color(t.bd)
                 .child(chip(t).id("av-back").child("← Main").on_click(cx.listener(move |w, _, _, cx| w.open_agent(&s1, None, cx))))
@@ -1215,18 +1231,19 @@ impl Workspace {
                 div().id(SharedString::from(format!("atab-{}", x.id))).flex().items_center().gap(px(6.)).px(px(10.)).py(px(5.)).border_b_2().border_color(if on { t.clay } else { gpui_kit::transparent_black() }).text_color(if on { t.tx } else { t.mu }).whitespace_nowrap()
                     .child(div().size(px(8.)).rounded(px(4.)).bg(match ag.status { AgentStatus::Running => t.clay, AgentStatus::Done => t.green, AgentStatus::Failed => t.red, _ => t.fa })).child(if ag.description.is_empty() { ag.kind.clone() } else { ag.description.clone() })
                     .on_click(cx.listener(move |w, _, _, cx| w.open_agent(&s3, Some(id.clone()), cx))) }))))
-            .child(div().id("av-body").flex_1().min_h_0().overflow_y_scroll().px(px(12.)).py(px(10.)).flex().flex_col().gap(px(8.)).text_size(px(13.5))
-                .child(div().flex().gap(px(12.)).text_size(px(12.5)).text_color(t.mu).child(div().text_color(match a.status { AgentStatus::Running => t.clay, AgentStatus::Done => t.green, AgentStatus::Failed => t.red, _ => t.fa }).child(match a.status { AgentStatus::Running => "Running…", AgentStatus::Done => "Finished", AgentStatus::Failed => "Failed", AgentStatus::Stopped => "Stopped" }))
-                    .child(format!("{} tokens", fmt_k(a.tokens))).child(format!("{} tool call{}", a.tools, if a.tools == 1 { "" } else { "s" })).when(a.ms > 0, |d| d.child(fmt_ms(a.ms))))
-                .when_some(m.input.as_ref().and_then(|i| i["prompt"].as_str()).map(String::from), |d, pr| d.child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.5)).text_color(t.mu).child("Task given to this agent")).child(div().border_l_2().border_color(t.bd).pl(px(10.)).text_size(px(13.)).text_color(t.mu).italic().child(pr))))
-                .when(a.status == AgentStatus::Running && a.last.is_some(), |d| d.child(div().flex().items_center().gap(px(6.)).text_color(t.mu).child(spin(12., t.clay)).child(a.last.clone().unwrap_or_default())))
-                .child(div().flex_none().flex().flex_col().gap(px(8.)).children(kids))
-                .when(m.kids.is_empty() && a.status == AgentStatus::Running, |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child("Waiting for the agent's first step…")))
-                .when_some(m.result.clone(), |d, r| d.child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.5)).text_color(t.fa).child("Final result handed back")).child(rows::markdown(ElementId::Name(format!("av-res-{}", m.id).into()), &r, t, self.saved.settings.chat_size, cx)))))
+            .child(div().id("av-body").relative().child(probe("av-body")).flex_1().min_h_0().flex().flex_col().text_size(px(13.5)).child(page))
             .into_any_element()
     }
 }
 
+/// How a sub-agent stands and the task it was given: the top of its conversation.
+fn agent_head(t: &Theme, m: &Tool, a: &crate::core::claude::AgentInfo) -> gpui_kit::Div {
+    div().flex().flex_col().gap(px(8.))
+        .child(div().flex().gap(px(12.)).text_size(px(12.5)).text_color(t.mu).child(div().text_color(match a.status { AgentStatus::Running => t.clay, AgentStatus::Done => t.green, AgentStatus::Failed => t.red, _ => t.fa }).child(match a.status { AgentStatus::Running => "Running…", AgentStatus::Done => "Finished", AgentStatus::Failed => "Failed", AgentStatus::Stopped => "Stopped" }))
+            .child(format!("{} tokens", fmt_k(a.tokens))).child(format!("{} tool call{}", a.tools, if a.tools == 1 { "" } else { "s" })).when(a.ms > 0, |d| d.child(fmt_ms(a.ms))))
+        .when_some(m.input.as_ref().and_then(|i| i["prompt"].as_str()).map(String::from), |d, pr| d.child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.5)).text_color(t.mu).child("Task given to this agent")).child(div().border_l_2().border_color(t.bd).pl(px(10.)).text_size(px(13.)).text_color(t.mu).italic().child(pr))))
+        .when(a.status == AgentStatus::Running && a.last.is_some(), |d| d.child(div().flex().items_center().gap(px(6.)).text_color(t.mu).child(spin(12., t.clay)).child(a.last.clone().unwrap_or_default())))
+}
 fn menu_key(v: &str) -> String { if let Some(q) = v.strip_prefix('/') { if !q.contains(char::is_whitespace) { return format!("/{q}") } } regex::Regex::new(r"(?:^|\s)@([^\s@]*)$").unwrap().captures(v).map(|c| format!("@{}", &c[1])).unwrap_or_default() }
 /// A chip's words: one line (a command of many lines shows its first one), cut with "…" where the chip ends.
 fn chip_text(s: &str) -> gpui_kit::Div {

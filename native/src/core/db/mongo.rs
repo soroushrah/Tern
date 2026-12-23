@@ -1,4 +1,4 @@
-//! (0.14.0) MongoDB, as Studio 3T shows it: databases, collections (and views, time series), documents as a table and
+//! (0.14.0) MongoDB: databases, collections (and views, time series), documents as a table and
 //! as JSON, a query bar that takes a filter in mongosh's syntax, documents edited, and mongosh statements in the console
 //! (`db.orders.find({status: 'paid'}).sort({total: -1})`, `show collections`, `use shop`). A statement is turned into
 //! the server command it stands for (find, aggregate, update…) by pure code that tests check without a server; the

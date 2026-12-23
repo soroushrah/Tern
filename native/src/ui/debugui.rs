@@ -675,7 +675,7 @@ impl Workspace {
                 .child(ghost(t).id("dbg-ask-no").child("Not Now").on_click(cx.listener(|w, _, _, cx| w.debug_cmd("install_no", json!({}), cx)))));
         }
         panel = panel.child(body);
-        if self.dbg.picker { panel = panel.child(self.debug_picker(t, &root, cx)); }
+        if self.dbg.picker { panel = panel.child(self.debug_picker(t, &root, window, cx)); }
         Some(panel.into_any_element())
     }
     fn debug_tabs(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -685,19 +685,21 @@ impl Workspace {
             .child(tab("dbg-tab-console", "Console", self.dbg.tab == "console").on_click(cx.listener(|w, _, _, cx| { w.dbg.tab = "console"; w.redraw(DEBUG, cx); })))
             .into_any_element()
     }
-    fn debug_picker(&self, t: &Theme, root: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn debug_picker(&self, t: &Theme, root: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (list, err) = self.dbg.configs.get(root).map(|c| (c.1.clone(), c.2.clone())).unwrap_or_default();
         let cur = self.debug_config_name();
-        div().id("dbg-picker").absolute().occlude().top(px(40.)).left(px(10.)).w(px(380.)).max_w(gpui_kit::relative(0.94)).max_h(px(260.)).overflow_y_scroll().p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+        let (tt, n, cur_at) = (*t, list.len(), list.iter().position(|c| cur.as_deref() == Some(c.name.as_str())).unwrap_or(0));
+        let rows = long_rows("dbg-configs", list, 30., move |_, i, c, _, cx| { let t = &tt; let on = i == cur_at && cur.as_deref() == Some(c.name.as_str()); let n = c.name.clone(); let pid = format!("dbg-cfg-{i}");
+            div().w_full().id(SharedString::from(pid.clone())).relative().child(probe(pid)).cursor_pointer().flex().items_center().gap(px(8.)).px(px(10.)).h(px(30.)).rounded(px(6.)).text_size(px(13.)).when(on, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
+                .child(div().flex_1().truncate().text_color(t.tx).child(c.name.clone())).child(div().text_size(px(11.5)).text_color(t.fa).child(if c.source == "auto" { "Tern".to_string() } else { c.source.clone() }))
+                .on_click(cx.listener(move |w, _, _, cx| { if let Some(r) = w.dbg_root() { w.dbg.chosen.insert(r, n.clone()); } w.dbg.picker = false; w.redraw(DEBUG, cx); })).into_any_element() }, window, cx).selected(cur_at, window).w_full();
+        div().id("dbg-picker").absolute().occlude().top(px(40.)).left(px(10.)).w(px(380.)).max_w(gpui_kit::relative(0.94)).max_h(px(260.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .when(list.is_empty(), |d| d.child(div().px(px(10.)).py(px(8.)).text_size(px(13.)).text_color(t.mu).child("No configurations: open the file to debug, or Add Configuration…")))
-            .children(list.into_iter().enumerate().map(|(i, c)| { let on = cur.as_deref() == Some(c.name.as_str()); let n = c.name.clone(); let pid = format!("dbg-cfg-{i}");
-                div().id(SharedString::from(pid.clone())).relative().child(probe(pid)).cursor_pointer().flex().items_center().gap(px(8.)).px(px(10.)).h(px(30.)).rounded(px(6.)).text_size(px(13.)).when(on, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
-                    .child(div().flex_1().truncate().text_color(t.tx).child(c.name.clone())).child(div().text_size(px(11.5)).text_color(t.fa).child(if c.source == "auto" { "Tern".to_string() } else { c.source.clone() }))
-                    .on_click(cx.listener(move |w, _, _, cx| { if let Some(r) = w.dbg_root() { w.dbg.chosen.insert(r, n.clone()); } w.dbg.picker = false; w.redraw(DEBUG, cx); })) }))
-            .when_some(err, |d, e| d.child(div().px(px(10.)).py(px(6.)).text_size(px(12.)).text_color(t.red).child(e)))
-            .child(div().h(px(1.)).my(px(4.)).bg(t.bd))
-            .child(div().id("dbg-addcfg").relative().child(probe("dbg-addcfg")).cursor_pointer().flex().items_center().px(px(10.)).h(px(30.)).rounded(px(6.)).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child("Add Configuration…")
+            .when(n == 0, |d| d.child(div().px(px(10.)).py(px(8.)).text_size(px(13.)).text_color(t.mu).child("No configurations: open the file to debug, or Add Configuration…")))
+            .when(n > 0, |d| d.child(rows))
+            .when_some(err, |d, e| d.child(div().flex_none().px(px(10.)).py(px(6.)).text_size(px(12.)).text_color(t.red).child(e)))
+            .child(div().flex_none().h(px(1.)).my(px(4.)).bg(t.bd))
+            .child(div().flex_none().id("dbg-addcfg").relative().child(probe("dbg-addcfg")).cursor_pointer().flex().items_center().px(px(10.)).h(px(30.)).rounded(px(6.)).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child("Add Configuration…")
                 .on_click(cx.listener(|w, _, window, cx| { w.dbg.picker = false; w.debug_add_config(window, cx); })))
             .into_any_element()
     }
@@ -705,27 +707,28 @@ impl Workspace {
     fn debug_main_view(&self, t: &Theme, root: &str, st: &State, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let s = st.sess.clone();
         // threads and call stack
-        let mut stack = div().id("dbg-stack").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().pb(px(6.));
-        match &s {
+        let stack: AnyElement = match &s {
             Some(s) if !s.threads.is_empty() => {
-                for th in &s.threads {
-                    let cur = Some(th.id) == s.thread; let tid = th.id; let pid = format!("dbg-thread-{}", th.id);
-                    stack = stack.child(div().id(SharedString::from(pid.clone())).relative().w_full().child(probe(pid)).cursor_pointer().flex().items_center().gap(px(6.)).px(px(10.)).h(px(24.)).text_size(px(12.5)).text_color(if cur { t.tx } else { t.mu }).hover(|s| s.bg(t.hover))
-                        .child(icon(if cur { "chevd" } else { "chev" }, 11., t.fa)).child(format!("{}{}", th.name, if cur && s.status == "stopped" { format!(" · paused ({})", s.reason) } else { String::new() }))
-                        .on_click(cx.listener(move |w, _, _, cx| w.debug_cmd("select", json!({"thread": tid}), cx))));
-                    if cur {
-                        for (i, f) in s.frames.iter().enumerate() {
-                            let on = Some(f.id) == s.frame; let (fid, path, line) = (f.id, f.path.clone(), f.line); let pid = format!("dbg-frame-{i}");
-                            stack = stack.child(div().id(SharedString::from(pid.clone())).relative().w_full().child(probe(pid)).cursor_pointer().flex().items_center().gap(px(8.)).pl(px(28.)).pr(px(10.)).h(px(24.)).text_size(px(12.5)).when(on, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
-                                .child(div().truncate().text_color(if f.hint == "subtle" || f.hint == "deemphasize" { t.fa } else { t.tx }).child(f.name.clone()))
-                                .when(!f.path.is_empty(), |d| d.child(div().text_color(t.fa).flex_none().child(format!("{}:{}", short(&f.path), f.line))))
-                                .on_click(cx.listener(move |w, _, _, cx| { w.debug_cmd("select", json!({"frame": fid}), cx); if !path.is_empty() { w.debug_jump(&path, line, cx); } })));
-                        }
-                    }
-                }
+                // the threads, and under the current one its calls
+                #[derive(Clone)] enum Row { Thread(dap::Thread, bool), Call(usize, dap::Frame, bool) }
+                let mut rows = vec![];
+                for th in &s.threads { let cur = Some(th.id) == s.thread; rows.push(Row::Thread(th.clone(), cur)); if cur { rows.extend(s.frames.iter().enumerate().map(|(i, f)| Row::Call(i, f.clone(), Some(f.id) == s.frame))); } }
+                let (tt, paused) = (*t, if s.status == "stopped" { format!(" · paused ({})", s.reason) } else { String::new() });
+                long_rows("dbg-stack", rows, 24., move |_, _, r, _, cx| { let t = &tt; match r {
+                    Row::Thread(th, cur) => { let (cur, tid) = (*cur, th.id); let pid = format!("dbg-thread-{}", th.id);
+                        div().id(SharedString::from(pid.clone())).relative().w_full().child(probe(pid)).cursor_pointer().flex().items_center().gap(px(6.)).px(px(10.)).h(px(24.)).text_size(px(12.5)).text_color(if cur { t.tx } else { t.mu }).hover(|s| s.bg(t.hover))
+                            .child(icon(if cur { "chevd" } else { "chev" }, 11., t.fa)).child(format!("{}{}", th.name, if cur { paused.as_str() } else { "" }))
+                            .on_click(cx.listener(move |w, _, _, cx| w.debug_cmd("select", json!({"thread": tid}), cx))).into_any_element() }
+                    Row::Call(i, f, on) => { let (fid, path, line) = (f.id, f.path.clone(), f.line); let pid = format!("dbg-frame-{i}");
+                        div().id(SharedString::from(pid.clone())).relative().w_full().child(probe(pid)).cursor_pointer().flex().items_center().gap(px(8.)).pl(px(28.)).pr(px(10.)).h(px(24.)).text_size(px(12.5)).when(*on, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
+                            .child(div().truncate().text_color(if f.hint == "subtle" || f.hint == "deemphasize" { t.fa } else { t.tx }).child(f.name.clone()))
+                            .when(!f.path.is_empty(), |d| d.child(div().text_color(t.fa).flex_none().child(format!("{}:{}", short(&f.path), f.line))))
+                            .on_click(cx.listener(move |w, _, _, cx| { w.debug_cmd("select", json!({"frame": fid}), cx); if !path.is_empty() { w.debug_jump(&path, line, cx); } })).into_any_element() }
+                } }, window, cx).size_full().pb(px(6.)).into_any_element()
             }
-            _ => { stack = stack.child(div().px(px(10.)).py(px(6.)).text_size(px(12.5)).text_color(t.fa).child(if st.active() { "Running…" } else { "Start debugging (▶) to see threads and the call stack" })); }
-        }
+            _ => div().px(px(10.)).py(px(6.)).text_size(px(12.5)).text_color(t.fa).child(if st.active() { "Running…" } else { "Start debugging (▶) to see threads and the call stack" }).into_any_element(),
+        };
+        let stack = div().flex_1().min_h_0().child(stack);
         // variables, with the watches first
         // (a list of ten thousand items open: only the rows in view are built)
         let mut rows: Vec<VarRow> = (0..st.watches.len()).map(VarRow::Watch).collect();
@@ -769,13 +772,11 @@ impl Workspace {
         }), window, cx).size_full().pb(px(6.));
         let vars = div().flex_1().min_h_0().child(vars);
         // breakpoints
-        let mut bps = div().id("dbg-bps").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().pb(px(6.));
-        if st.bps.is_empty() { bps = bps.child(div().px(px(10.)).py(px(6.)).text_size(px(12.5)).text_color(t.fa).child("Click a line number to add one")); }
-        for (i, b) in st.bps.iter().enumerate() {
+        let bps: AnyElement = if st.bps.is_empty() { div().px(px(10.)).py(px(6.)).text_size(px(12.5)).text_color(t.fa).child("Click a line number to add one").into_any_element() } else { long_rows("dbg-bps", st.bps.clone(), 26., move |_, i, b, _, cx| { let t = &tt;
             let (p1, p2, p3, p4, line, on) = (b.path.clone(), b.path.clone(), b.path.clone(), b.path.clone(), b.line, b.enabled);
             let pid = format!("dbg-bp-{i}");
             let note = [(!b.cond.is_empty()).then(|| format!("if {}", b.cond)), (!b.hit.is_empty()).then(|| format!("hit {}", b.hit)), (!b.log.is_empty()).then(|| format!("log \"{}\"", b.log)), (b.verified == Some(false)).then(|| format!("not bound{}", if b.msg.is_empty() { String::new() } else { format!(": {}", b.msg) }))].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-            bps = bps.child(div().id(SharedString::from(pid.clone())).relative().w_full().child(probe(pid)).flex().items_center().gap(px(6.)).px(px(8.)).min_h(px(26.)).text_size(px(12.5)).hover(|s| s.bg(t.hover))
+            div().id(SharedString::from(pid.clone())).relative().w_full().child(probe(pid)).flex().items_center().gap(px(6.)).px(px(8.)).min_h(px(26.)).text_size(px(12.5)).hover(|s| s.bg(t.hover))
                 .child(div().id(SharedString::from(format!("dbg-bp-on-{i}"))).relative().child(probe(format!("dbg-bp-on-{i}"))).cursor_pointer().flex_none().size(px(18.)).rounded(px(4.)).border_1().border_color(t.bd2).flex().items_center().justify_center().when(on, |d| d.bg(t.red.opacity(0.85)))
                     .when(on, |d| d.child(icon("check", 11., t.on_clay))).on_click(cx.listener(move |w, _, _, cx| w.debug_cmd("bp_set", json!({"path": p1, "line": line, "enabled": !on}), cx))))
                 .child(div().id(SharedString::from(format!("dbg-bp-go-{i}"))).cursor_pointer().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(if on { t.tx } else { t.fa }).child(format!("{}:{}", short(&b.path), b.line)))
@@ -784,8 +785,9 @@ impl Workspace {
                 .child(div().id(SharedString::from(format!("dbg-bp-edit-{i}"))).relative().child(probe(format!("dbg-bp-edit-{i}"))).cursor_pointer().flex_none().size(px(22.)).rounded(px(5.)).flex().items_center().justify_center().hover(|s| s.bg(t.hover)).child(icon("pencil", 12., t.mu))
                     .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { let at = e.position(); w.debug_edit_bp(&p3, line, gpui_kit::point(at.x - px(380.), at.y - px(200.)), "cond", window, cx); })))
                 .child(div().id(SharedString::from(format!("dbg-bp-x-{i}"))).relative().child(probe(format!("dbg-bp-x-{i}"))).cursor_pointer().flex_none().size(px(22.)).rounded(px(5.)).flex().items_center().justify_center().hover(|s| s.bg(t.hover)).child(icon("x", 12., t.mu))
-                    .on_click(cx.listener(move |w, _, _, cx| w.debug_cmd("bp_remove", json!({"path": p4, "line": line}), cx)))));
-        }
+                    .on_click(cx.listener(move |w, _, _, cx| w.debug_cmd("bp_remove", json!({"path": p4, "line": line}), cx)))).into_any_element()
+        }, window, cx).size_full().pb(px(6.)).into_any_element() };
+        let bps = div().flex_1().min_h_0().child(bps);
         let _ = root;
         div().flex_1().min_h_0().flex()
             .child(div().flex_1().min_w_0().flex().flex_col().border_r_1().border_color(t.bd).child(Self::col_head(t, "Threads & Call Stack")).child(stack))

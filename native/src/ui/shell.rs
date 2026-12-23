@@ -980,7 +980,7 @@ impl Workspace {
             .child(self.tab_bar(gw, &bar, &format!("ftabs{}", group), shown, items, vec![], true)).into_any_element()
     }
 
-    pub(crate) fn editor_area(&self, t: &Theme, p: &Project, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn editor_area(&self, t: &Theme, p: &Project, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let group = p.editor_split.as_ref().map(|s| s.focus).unwrap_or(0);
         let mut a = island(t).flex_1()
             .when(!self.wins.own_bar_hidden(), |d| d.child(self.file_tabs(t, p, group, cx)))
@@ -991,7 +991,7 @@ impl Workspace {
         }
         match p.active.as_ref().and_then(|x| self.editors.docs.get(x).map(|d| (x.clone(), d.state.clone()))) {
             Some((path, st)) => { let crumbs = self.crumbs_view(t, &p.root, &path, &st, cx);
-                a = a.child(self.file_bar(t, &path, crumbs, cx)).children(self.disk_bar(t, &path, cx)).children(self.helper_card(t, &path, cx)).children(self.restart_card(t, cx)).children(self.scripts_row(t, &path, cx)).child(div().relative().flex_1().min_h_0().flex().flex_col().child(self.file_body(t, &path, &st, |w, cx| w.gx_wrap(t, &path, &st, editor::editor_view(&st, w.saved.settings.font_size, &path), cx), cx))
+                a = a.child(self.file_bar(t, &path, crumbs, cx)).children(self.disk_bar(t, &path, cx)).children(self.helper_card(t, &path, cx)).children(self.restart_card(t, cx)).children(self.scripts_row(t, &path, cx)).child(div().relative().flex_1().min_h_0().flex().flex_col().child(self.file_body(t, &path, &st, |w, window, cx| w.gx_wrap(t, &path, &st, editor::editor_view(&st, w.saved.settings.font_size, &path), window, cx), window, cx))
                 .when_some(self.param_info.clone(), |d, sig| d.child(div().absolute().occlude().top(px(8.)).left(px(60.)).max_w(px(640.)).px(px(12.)).py(px(8.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().font_family(crate::theme::MONO).text_size(px(13.)).text_color(t.tx).child(sig)))); }
             None => { a = a.child(div().flex_1().flex().items_center().justify_center().text_color(t.fa)
                 .child(div().flex().flex_col().items_center().child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).mb(px(8.)).child("No file open")).child("Press ⇧ ⇧ to search, or pick a file in the tree"))); }
@@ -1339,7 +1339,7 @@ impl Workspace {
         if kind != Some("webbm") { self.web.dlg = None; }
         if kind != Some("dkserver") { self.docker.dlg = None; }
         let ov = self.overlay_view(&t, window, cx);
-        let choice = self.choice_view(&t, cx);
+        let choice = self.choice_view(&t, window, cx);
         let popup = self.popup.clone().map(|(title, img, z)| div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().key_context("Overlay")
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { w.popup = None; w.redraw(OVER, cx); }))
             .child(div().on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).w(gpui_kit::relative(0.86)).h(gpui_kit::relative(0.86)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
@@ -1409,12 +1409,12 @@ impl Workspace {
         v.extend(self.cs_stop_ask_card(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.team_view(&t, window, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.copy_ask_card(&t, cx).into_iter().map(|e| e.into_any_element()));
-        v.extend(self.dropdown_view(&t, cx).into_iter().map(|e| e.into_any_element()));
+        v.extend(self.dropdown_view(&t, window, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.cs_claude_card(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.remote_menu(&t, cx).into_iter().map(|e| e.into_any_element()));
-        v.extend(self.db_overlays(&t, cx).into_iter().map(|e| e.into_any_element()));
+        v.extend(self.db_overlays(&t, window, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.docker_overlays(&t, cx).into_iter().map(|e| e.into_any_element()));
-        v.extend(self.files_overlays(&t, cx).into_iter().map(|e| e.into_any_element()));
+        v.extend(self.files_overlays(&t, window, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.web_overlays(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.keys_card(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.editx_popups(&t, window, cx).into_iter().map(|e| e.into_any_element()));

@@ -84,13 +84,13 @@ fn each_line(md: &str, files: bool) -> String {
 }
 thread_local! { pub static MD_OPEN: std::cell::RefCell<Option<WeakEntity<Workspace>>> = Default::default(); }
 pub enum Seg { Md(String), Rich(&'static str, String) }
-/// Closed ```mermaid / ```html / ```svg blocks come out of the Markdown to be drawn as diagrams and previews.
-/// `diagrams`: only mermaid is drawn (a file's preview: its ```html is code to read).
-pub fn segments(text: &str, diagrams: bool) -> Vec<Seg> {
+/// Closed ```mermaid / ```html / ```svg blocks come out of the Markdown to be drawn as diagrams and previews (in a
+/// file's preview only mermaid is, ui/mdview.rs: its ```html is code to read).
+fn segments(text: &str) -> Vec<Seg> {
     let mut out = vec![]; let mut md = String::new(); let mut lines = text.split_inclusive('\n').peekable();
     while let Some(l) = lines.next() {
         let tag = l.trim().strip_prefix("```").map(|x| x.trim().to_lowercase());
-        let kind = match tag.as_deref() { Some("mermaid") => Some("mermaid"), Some("html") if !diagrams => Some("html"), Some("svg") if !diagrams => Some("svg"), _ => None };
+        let kind = match tag.as_deref() { Some("mermaid") => Some("mermaid"), Some("html") => Some("html"), Some("svg") => Some("svg"), _ => None };
         if let Some(k) = kind {
             let mut code = String::new(); let mut closed = false; let mut taken = vec![];
             for b in lines.by_ref() { if b.trim() == "```" { closed = true; break } code.push_str(b); taken.push(b); }
@@ -141,7 +141,7 @@ pub fn rich_block(t: &Theme, kind: &'static str, code: &str, id: &str) -> AnyEle
     let page = |body: String| format!("<!doctype html><meta charset=utf-8><body style=\"margin:0;display:grid;place-items:center;min-height:100vh;background:{}\">{body}</body>", if kind == "html" { "#fff" } else if DARK.with(|d| d.get()) { "#14171c" } else { "#fff" });
     let big_html = match (&st, kind) { (_, "html") => code.to_string(), (RichState::Image(_, svg), _) => page(svg.clone()), _ => String::new() };
     let copy_text = match (&st, kind) { (RichState::Image(_, svg), "mermaid") => svg.clone(), _ => code.to_string() };
-    let btn = |id2: String, l: &str| div().id(SharedString::from(id2)).cursor_pointer().px(px(6.)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(l.to_string());
+    let btn = |id2: String, l: &str| div().id(SharedString::from(id2.clone())).relative().child(probe(format!("d:{id2}"))).cursor_pointer().px(px(6.)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(l.to_string());
     let title = label.to_string();
     let head = div().flex().items_center().gap(px(6.)).px(px(10.)).py(px(4.)).border_b_1().border_color(t.bd).text_size(px(12.)).text_color(t.fa).child(label).child(div().flex_1())
         .when(!big_html.is_empty(), |d| { let img = if let RichState::Image(i, _) = &st { Some(i.clone()) } else { None }; d.child(btn(format!("{id}-big"), "Open larger").on_click(move |_, _, cx| {
@@ -153,12 +153,12 @@ pub fn rich_block(t: &Theme, kind: &'static str, code: &str, id: &str) -> AnyEle
         RichState::Image(img, _) => div().p(px(8.)).flex().justify_center().bg(if kind == "html" { gpui_kit::rgb(0xffffff).into() } else { gpui_kit::transparent_black() }).child(gpui_kit::img(gpui_kit::ImageSource::Image(img)).max_w_full().max_h(px(if kind == "html" { 280. } else { 420. }))).into_any_element(),
         RichState::Err(e) => div().p(px(10.)).text_size(px(12.5)).text_color(t.red).child(format!("Could not draw this {}: {e}", if kind == "mermaid" { "diagram" } else { "preview" })).into_any_element(),
     };
-    div().w_full().rounded(px(10.)).border_1().border_color(t.bd).bg(t.island2).overflow_hidden().flex().flex_col().child(head).child(body)
-        .when(show_code, |d| d.child(div().px(px(10.)).py(px(8.)).border_t_1().border_color(t.bd).font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(code.to_string())))
+    div().relative().child(probe(format!("diagram:{id}"))).w_full().rounded(px(10.)).border_1().border_color(t.bd).bg(t.island2).overflow_hidden().flex().flex_col().child(head).child(body)
+        .when(show_code, |d| d.child(div().relative().child(probe(format!("dtext:{id}"))).px(px(10.)).py(px(8.)).border_t_1().border_color(t.bd).font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(code.to_string())))
         .into_any_element()
 }
 pub fn markdown(id: ElementId, text: &str, t: &Theme, size: f32, cx: &mut App) -> AnyElement {
-    let segs = segments(text, false);
+    let segs = segments(text);
     if segs.iter().any(|s| matches!(s, Seg::Rich(..))) {
         let sid = format!("{id}");
         return div().w_full().flex().flex_col().gap(px(10.)).children(segs.into_iter().enumerate().map(|(i, s)| match s {
@@ -503,6 +503,8 @@ pub fn result_preview(m: &Tool) -> Option<(Vec<String>, usize, bool)> {
     let shown = lines.iter().take(keep).map(|l| l.chars().take(300).collect::<String>()).collect();
     Some((shown, lines.len().saturating_sub(keep), err))
 }
+/// Whether a subagent's step has a row in its own view (`kid_row`).
+pub fn kid_shows(m: &Msg) -> bool { matches!(m, Msg::Text { .. } | Msg::Thinking { .. } | Msg::Tool(_)) }
 /// A message inside a tool (sub-agent thread).
 pub fn kid_row(t: &Theme, m: &Msg, c: &RowCtx, key: &str, cx: &mut App) -> Option<AnyElement> {
     match m {

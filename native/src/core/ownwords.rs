@@ -5,7 +5,7 @@ use regex::Regex;
 use std::path::{Path, PathBuf};
 
 /// Editors and database apps, however written.
-const NAMES: &str = r"(?i)(?:\b|_)(?:php ?storm|web ?storm|py ?charm|intelli ?j|jet ?brains|data ?grip|clion|ruby ?mine|goland|rust ?rover|dbeaver|table ?plus|sequel (?:ace|pro)|navicat|vs[ _]?codes?|visual studio|zed|sublime|text ?mate|iterm2?|postman|gitlens|gitkraken|sourcetree|github desktop|windsurf)";
+const NAMES: &str = r"(?i)(?:\b|_)(?:php ?storm|web ?storm|py ?charm|intelli ?j|jet ?brains|data ?grip|clion|ruby ?mine|goland|rust ?rover|dbeaver|table ?plus|sequel (?:ace|pro)|navicat|studio ?3t|redis ?insight|robo ?3t|(?:mysql|mongodb) (?:workbench|compass)|pg ?admin|heidi ?sql|beekeeper|grafana|vs[ _]?codes?|visual studio|zed|sublime|text ?mate|iterm2?|postman|gitlens|gitkraken|sourcetree|github desktop|windsurf)";
 /// Any product Tern would be compared with, browsers too.
 const LIKE: &str = r"(?i)\b(?:as|like|unlike|than|just like|the way)\s+(?:in\s+|from\s+)?(?:php ?storm|py ?charm|intelli ?j|jet ?brains|data ?grip|goland|rust ?rover|dbeaver|table ?plus|vs ?code|zed\b|sublime|safari|chrome|firefox|xcode|gitlens|notion|figma)";
 /// The keys of the editor a person comes from: their presets and the import; connections found in another app; this file.
@@ -53,6 +53,6 @@ fn no_other_products_name_describes_tern() {
 }
 #[test]
 fn the_check_sees_what_it_should() {
-    for bad in ["/// The tree reloads, as VS Code does", "Tabs come back like in Zed (⌘⇧T)", "Snippets in VS Code's format", "a grid (DBeaver)", "fn like_phpstorm()", "// as Safari does", "let vscode_tasks = 1;"] { assert_eq!(found(bad).len(), 1, "{bad}"); }
+    for bad in ["/// The tree reloads, as VS Code does", "Tabs come back like in Zed (⌘⇧T)", "Snippets in VS Code's format", "a grid (DBeaver)", "fn like_phpstorm()", "whole records (Studio 3T)", "// as Safari does", "let vscode_tasks = 1;"] { assert_eq!(found(bad).len(), 1, "{bad}"); }
     for ok in ["⌘P in the VS Code preset", "the project's `.vscode/tasks.json` is read", "font: \"JetBrains Mono\"", "npm: vscode-langservers-extracted", "Open in Chrome", "Reveal in Finder", "Xcode builds"] { assert!(found(ok).is_empty(), "{ok}"); }
 }

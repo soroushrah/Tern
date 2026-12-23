@@ -42,6 +42,10 @@ pub struct Done { pub key: String, pub title: String, pub failed: bool, pub at: 
 #[derive(Clone, Debug, Default)]
 pub struct Card { pub key: String, pub root: String, pub name: String, pub place: String, pub rows: Vec<Row>, pub done: Vec<Done> }
 
+/// The rows of Now.
+enum Now { Task, Needs, Clear, Find(usize), NoMatch, Card { row: CardRow, key: String, first: bool, last: bool } }
+enum CardRow { Name(String, String), Row(Row), Completed { key: String, name: String, n: usize, one: bool, open: bool, open_wt: usize }, ClearAsk(String, usize), Done(Done, /** its report shows */ bool) }
+
 /// The width of the steps column.
 const BARS_W: f32 = 190.;
 /// The background of what needs the person: a tint over the card colour, so it stays clean on a light page too.
@@ -342,7 +346,8 @@ impl Workspace {
         // the room it has, measured while drawn (the chat beside it, a small window): rows show less when it is narrow
         let cell = self.agents.width.clone();
         let measure = gpui_kit::canvas(move |b, window, _| { let w = b.size.width / px(1.); if (cell.replace(w) - w).abs() > 1. { let v = window.current_view(); window.on_next_frame(move |_, cx| cx.notify(v)); } }, |_, _, _, _| {}).absolute().inset_0();
-        let page = div().id("ag-page").flex_1().min_h_0().overflow_y_scroll().child(div().relative().child(measure).max_w(px(if now { 1100. } else { 920. })).w_full().mx_auto().p(px(if now { 6. } else { 22. })).flex().flex_col().gap(px(18.)).child(body));
+        let page = if now { div().id("ag-page").relative().child(probe("ag-page")).flex_1().min_h_0().flex().flex_col().child(div().flex_none().relative().child(measure).max_w(px(1100.)).w_full().mx_auto().h(px(1.))).child(body) }
+            else { div().id("ag-page").relative().child(probe("ag-page")).flex_1().min_h_0().overflow_y_scroll().child(div().relative().child(measure).max_w(px(920.)).w_full().mx_auto().p(px(22.)).flex().flex_col().gap(px(18.)).child(body)) };
         // Now is cards on the window itself; the other pages are one panel
         if now { div().flex_1().min_w_0().min_h_0().flex().flex_col().children(nav).child(page).into_any_element() } else { island(t).flex_1().min_w_0().min_h_0().children(nav).child(page).into_any_element() }
     }
@@ -433,76 +438,99 @@ impl Workspace {
         v
     }
 
-    fn now_page(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let mut col = div().flex().flex_col().gap(px(18.));
-        // New task: what Claude should do, where, in its own worktree or not
+    /// New task: what Claude should do, where, in its own worktree or not.
+    fn now_task(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Div {
         let task = self.agents.task.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("What should Claude do?"))).clone();
         let pick = self.agents.task_project.clone().filter(|id| self.saved.projects.iter().any(|p| &p.id == id)).or_else(|| self.project().map(|p| p.id.clone())).unwrap_or_default();
         let places: Vec<crate::ui::dropdown::Item> = self.saved.projects.iter().map(|p| crate::ui::dropdown::Item { value: p.id.clone(), label: p.name.clone(), note: if remote::is_remote(&p.root) { self.machine_name(&p.root) } else { String::new() } }).collect();
         // (0.8.x) a server's run gets its own worktree unless switched off (Discard can then take its work away)
         let wt = self.task_wt_on(&pick);
         let drop = self.dropdown(t, "ag-task-where", &pick, places, "No project", cx, |w, v, cx| { w.agents.task_project = Some(v); w.redraw(VIEW, cx); });
-        col = col.child(div().flex().flex_wrap().items_center().gap(px(10.))
+        div().flex().flex_wrap().items_center().gap(px(10.))
             .child(div().flex_1().min_w(px(220.)).on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" && !e.keystroke.modifiers.shift { w.agents_start_task(window, cx); } })).child(Input::new(&task).large()))
             .child(drop)
             .child(div().id("ag-task-wt").relative().child(probe("ag-task-wt")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(8.)).text_size(px(13.)).when(wt, |d| d.bg(t.sel_soft).text_color(t.tx).child(icon("check", 11., t.blue))).when(!wt, |d| d.bg(t.chip).text_color(t.mu)).child("Own worktree")
                 .on_click(cx.listener(|w, _, _, cx| { w.agents.task_wt = !w.agents.task_wt; w.redraw(VIEW, cx); })))
-            .child(primary(t).h(px(36.)).px(px(20.)).id("ag-task-go").relative().child(probe("ag-task-go")).child("Start").on_click(cx.listener(|w, _, window, cx| w.agents_start_task(window, cx)))));
-        let needs = self.now_needs(t, window, cx);
-        let none = needs.is_empty();
-        if !none { col = col.child(div().relative().child(probe("ag-needs")).flex().flex_col().gap(px(8.)).child(self.section(t, "Needs you", Some(needs.len()))).children(needs)); }
-
+            .child(primary(t).h(px(36.)).px(px(20.)).id("ag-task-go").relative().child(probe("ag-task-go")).child("Start").on_click(cx.listener(|w, _, window, cx| w.agents_start_task(window, cx))))
+    }
+    /// The page as one long list (what completed stays until it is cleared, up to 200 of a project): only the rows in
+    /// view are built, a card is the rows between its first and its last one.
+    fn now_page(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let mut l: Vec<Now> = vec![Now::Task];
+        let needs = self.now_needs(t, window, cx).len();
+        if needs > 0 { l.push(Now::Needs); }
         let find = self.agents.find.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("Find agent or project"))).clone();
         let q = find.read(cx).value().trim().to_lowercase();
         let all = self.now_cards(team::now());
-        if all.is_empty() {
-            if none { col = col.child(div().relative().child(probe("ag-clear-all")).py(px(48.)).flex().justify_center().text_size(px(15.)).text_color(t.mu).child("All clear")); }
-            return col.into_any_element()
-        }
-        let running: usize = all.iter().map(|c| c.rows.len()).sum();
-        let mut list = div().flex().flex_col().gap(px(8.)).child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().min_w(px(120.)).child(if running > 0 { self.section(t, "Running", Some(running)) } else { self.section(t, "Nothing running", None) }))
-            .child(div().relative().child(probe("ag-find")).w(px(240.)).max_w_full().child(Input::new(&find))));
-        let hit = |s: &str| s.to_lowercase().contains(&q);
-        let mut shown = 0;
-        for mut c in all {
-            if !q.is_empty() && !hit(&c.name) && !hit(&c.place) {
-                // a match keeps those above it, so the tree still reads
-                let mut keep = vec![false; c.rows.len()];
-                for k in 0..c.rows.len() { if hit(&c.rows[k].title) { keep[k] = true; let mut d = c.rows[k].depth; for j in (0..k).rev() { if c.rows[j].depth < d { d = c.rows[j].depth; keep[j] = true; } } } }
-                let mut k = 0; c.rows.retain(|_| { k += 1; keep[k - 1] });
-                c.done.retain(|d| hit(&d.title));
-                if c.rows.is_empty() && c.done.is_empty() { continue }
+        if all.is_empty() { if needs == 0 { l.push(Now::Clear); } } else {
+            l.push(Now::Find(all.iter().map(|c| c.rows.len()).sum()));
+            let hit = |s: &str| s.to_lowercase().contains(&q);
+            let mut shown = 0;
+            for mut c in all {
+                if !q.is_empty() && !hit(&c.name) && !hit(&c.place) {
+                    // a match keeps those above it, so the tree still reads
+                    let mut keep = vec![false; c.rows.len()];
+                    for k in 0..c.rows.len() { if hit(&c.rows[k].title) { keep[k] = true; let mut d = c.rows[k].depth; for j in (0..k).rev() { if c.rows[j].depth < d { d = c.rows[j].depth; keep[j] = true; } } } }
+                    let mut k = 0; c.rows.retain(|_| { k += 1; keep[k - 1] });
+                    c.done.retain(|d| hit(&d.title));
+                    if c.rows.is_empty() && c.done.is_empty() { continue }
+                }
+                shown += 1;
+                self.now_card(c, !q.is_empty(), &mut l);
             }
-            shown += 1;
-            list = list.child(self.now_card(t, c, !q.is_empty(), cx));
+            if shown == 0 { l.push(Now::NoMatch); }
         }
-        if shown == 0 { list = list.child(div().py(px(20.)).text_size(px(13.)).text_color(t.mu).child("No match")); }
-        col.child(list).into_any_element()
+        let field = |i: &gpui_kit::Entity<InputState>, cx: &Context<Self>| gpui_kit::Focusable::focus_handle(i.read(cx), cx);
+        let mut fields: Vec<(usize, gpui_kit::FocusHandle)> = self.agents.task.iter().map(|i| (0, field(i, cx))).collect();
+        if let Some(at) = l.iter().position(|x| matches!(x, Now::Find(_))) { fields.push((at, field(&find, cx))); }
+        let tt = *t;
+        long_rows("ag-now", l, 48., move |w, _, x, window, cx| { let t = &tt;
+            let e = match x {
+                Now::Task => div().pb(px(18.)).child(w.now_task(t, window, cx)),
+                Now::Needs => { let needs = w.now_needs(t, window, cx); div().pb(px(18.)).child(div().relative().child(probe("ag-needs")).flex().flex_col().gap(px(8.)).child(w.section(t, "Needs you", Some(needs.len()))).children(needs)) }
+                Now::Clear => div().child(div().relative().child(probe("ag-clear-all")).py(px(48.)).flex().justify_center().text_size(px(15.)).text_color(t.mu).child("All clear")),
+                Now::Find(running) => div().pb(px(8.)).child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().min_w(px(120.)).child(if *running > 0 { w.section(t, "Running", Some(*running)) } else { w.section(t, "Nothing running", None) }))
+                    .child(div().relative().child(probe("ag-find")).w(px(240.)).max_w_full().children(w.agents.find.as_ref().map(Input::new)))),
+                Now::NoMatch => div().child(div().py(px(20.)).text_size(px(13.)).text_color(t.mu).child("No match")),
+                Now::Card { row, key, first, last } => div().when(*last, |d| d.pb(px(8.))).child(div().relative().when(*first, |d| d.child(probe(format!("ag-card-{key}"))).border_t_1().rounded_t(px(12.))).when(*last, |d| d.border_b_1().rounded_b(px(12.)))
+                    .bg(t.island).border_l_1().border_r_1().border_color(t.bd).overflow_hidden().child(w.now_card_row(t, row, cx))),
+            };
+            div().w_full().flex().justify_center().child(e.w_full().max_w(px(1100.)).px(px(6.))).into_any_element()
+        }, window, cx).typed_in(&fields).flex_1().min_h_0().w_full().py(px(6.)).into_any_element()
     }
 
-    fn now_card(&mut self, t: &Theme, c: Card, searching: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// A card's rows: its name over who works, what completed (folded), a question about it.
+    fn now_card(&self, c: Card, searching: bool, l: &mut Vec<Now>) {
         let one = c.rows.is_empty();
         let report = match &self.agents.page { Page::Inbox(Some(i)) => Some(i.clone()), _ => None };
         let open = self.agents.done_open.contains(&c.key) || (searching && one) || report.as_ref().is_some_and(|r| c.done.iter().any(|d| &d.key == r));
-        let mut el = div().relative().child(probe(format!("ag-card-{}", c.key))).rounded(px(12.)).bg(t.island).border_1().border_color(t.bd).overflow_hidden().flex().flex_col();
-        if !one {
-            el = el.child(div().px(px(16.)).py(px(9.)).rounded_t(px(11.)).bg(t.island2).flex().justify_between().gap(px(12.)).text_size(px(12.)).text_color(t.mu).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::BOLD).text_color(t.tx).child(c.name.clone())).child(div().flex_none().child(c.place.clone())));
-            for r in c.rows { el = el.child(self.now_row(t, r, cx)); }
+        let mut v: Vec<CardRow> = vec![];
+        if !one { v.push(CardRow::Name(c.name.clone(), c.place)); v.extend(c.rows.into_iter().map(CardRow::Row)); }
+        if !c.done.is_empty() {
+            let open_wt = c.done.iter().filter(|d| d.unmerged).count();
+            v.push(CardRow::Completed { key: c.key.clone(), name: c.name, n: c.done.len(), one, open, open_wt });
+            if self.agents.clear_ask.as_deref() == Some(c.key.as_str()) { v.push(CardRow::ClearAsk(c.key.clone(), open_wt)); }
+            if open { v.extend(c.done.into_iter().map(|d| { let r = report.as_deref() == Some(d.key.as_str()); CardRow::Done(d, r) })); }
         }
-        if c.done.is_empty() { return el.into_any_element() }
-        let n = c.done.len(); let open_wt = c.done.iter().filter(|d| d.unmerged).count();
-        let (k1, k2, k3, k4) = (c.key.clone(), c.key.clone(), c.key.clone(), c.key.clone());
-        el = el.child(div().id(SharedString::from(format!("ag-done-{}", c.key))).relative().child(probe(format!("ag-done-{}", c.key))).cursor_pointer().min_h(px(38.)).pl(px(16.)).pr(px(4.)).flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(t.mu).when(one, |d| d.bg(t.island2).rounded_t(px(11.)).when(!open, |d| d.rounded_b(px(11.)))).when(!one, |d| d.border_t_1().border_color(t.bd)).hover(|s| s.text_color(t.tx))
-            .child(div().flex_none().child(if open { "▾" } else { "▸" }))
-            .child(div().flex_1().min_w_0().flex().overflow_hidden().whitespace_nowrap().map(|d| if one { d.child(div().min_w_0().overflow_hidden().text_ellipsis().font_weight(FontWeight::BOLD).text_color(t.tx).child(c.name.clone())).child(div().flex_none().child(format!("\u{a0}· {n} completed"))) } else { d.child(format!("Completed ({n})")) }))
-            .child(div().id(SharedString::from(format!("ag-clear-{}", c.key))).relative().child(probe(format!("ag-clear-{}", c.key))).cursor_pointer().flex_none().h(px(32.)).px(px(12.)).flex().items_center().rounded(px(8.)).hover(|s| s.bg(t.hover).text_color(t.tx)).child("Clear")
-                .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if open_wt > 0 { w.agents.clear_ask = Some(k1.clone()); w.redraw(VIEW, cx); } else { w.now_clear(&k1, cx); } })))
-            .on_click(cx.listener(move |w, _, _, cx| { let was = open; if was { w.agents.done_open.remove(&k2); if matches!(w.agents.page, Page::Inbox(_)) { w.agents.page = Page::Overview; } } else { w.agents.done_open.insert(k2.clone()); } w.redraw(VIEW, cx); })));
-        if self.agents.clear_ask.as_deref() == Some(c.key.as_str()) {
-            el = el.child(self.now_ask(t, format!("ag-clear-ask-{}", c.key), format!("{open_wt} not merged. Clear keeps the worktree and the chat: merge there later."), "Clear", false, cx.listener(move |w, _: &gpui_kit::ClickEvent, _, cx| w.now_clear(&k3, cx)), cx.listener(move |w, _: &gpui_kit::ClickEvent, _, cx| { let _ = &k4; w.agents.clear_ask = None; w.redraw(VIEW, cx); })));
+        let n = v.len();
+        l.extend(v.into_iter().enumerate().map(|(i, row)| Now::Card { row, key: c.key.clone(), first: i == 0, last: i + 1 == n }));
+    }
+    fn now_card_row(&mut self, t: &Theme, r: &CardRow, cx: &mut Context<Self>) -> AnyElement {
+        match r {
+            CardRow::Name(name, place) => div().px(px(16.)).py(px(9.)).rounded_t(px(11.)).bg(t.island2).flex().justify_between().gap(px(12.)).text_size(px(12.)).text_color(t.mu).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::BOLD).text_color(t.tx).child(name.clone())).child(div().flex_none().child(place.clone())).into_any_element(),
+            CardRow::Row(r) => self.now_row(t, r.clone(), cx),
+            CardRow::Completed { key, name, n, one, open, open_wt } => { let (one, open, open_wt, k1, k2) = (*one, *open, *open_wt, key.clone(), key.clone());
+                div().id(SharedString::from(format!("ag-done-{}", key))).relative().child(probe(format!("ag-done-{}", key))).cursor_pointer().min_h(px(38.)).pl(px(16.)).pr(px(4.)).flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(t.mu).when(one, |d| d.bg(t.island2).rounded_t(px(11.)).when(!open, |d| d.rounded_b(px(11.)))).when(!one, |d| d.border_t_1().border_color(t.bd)).hover(|s| s.text_color(t.tx))
+                    .child(div().flex_none().child(if open { "▾" } else { "▸" }))
+                    .child(div().flex_1().min_w_0().flex().overflow_hidden().whitespace_nowrap().map(|d| if one { d.child(div().min_w_0().overflow_hidden().text_ellipsis().font_weight(FontWeight::BOLD).text_color(t.tx).child(name.clone())).child(div().flex_none().child(format!("\u{a0}· {n} completed"))) } else { d.child(format!("Completed ({n})")) }))
+                    .child(div().id(SharedString::from(format!("ag-clear-{}", key))).relative().child(probe(format!("ag-clear-{}", key))).cursor_pointer().flex_none().h(px(32.)).px(px(12.)).flex().items_center().rounded(px(8.)).hover(|s| s.bg(t.hover).text_color(t.tx)).child("Clear")
+                        .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if open_wt > 0 { w.agents.clear_ask = Some(k1.clone()); w.redraw(VIEW, cx); } else { w.now_clear(&k1, cx); } })))
+                    .on_click(cx.listener(move |w, _, _, cx| { let was = open; if was { w.agents.done_open.remove(&k2); if matches!(w.agents.page, Page::Inbox(_)) { w.agents.page = Page::Overview; } } else { w.agents.done_open.insert(k2.clone()); } w.redraw(VIEW, cx); })).into_any_element()
+            }
+            CardRow::ClearAsk(key, open_wt) => { let k3 = key.clone();
+                self.now_ask(t, format!("ag-clear-ask-{key}"), format!("{open_wt} not merged. Clear keeps the worktree and the chat: merge there later."), "Clear", false, cx.listener(move |w, _: &gpui_kit::ClickEvent, _, cx| w.now_clear(&k3, cx)), cx.listener(|w, _: &gpui_kit::ClickEvent, _, cx| { w.agents.clear_ask = None; w.redraw(VIEW, cx); })) }
+            CardRow::Done(d, report) => self.now_done(t, d.clone(), report.then_some(d.key.as_str()), cx),
         }
-        if open { for d in c.done { el = el.child(self.now_done(t, d, report.as_deref(), cx)); } }
-        el.into_any_element()
     }
     /// A question in the list, answered there.
     #[allow(clippy::too_many_arguments)]

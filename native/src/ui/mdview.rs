@@ -5,12 +5,12 @@
 use crate::core::opener;
 use crate::core::remote;
 use crate::theme::Theme;
-use crate::ui::chat::rows::{self, Seg};
+use crate::ui::chat::rows;
 use crate::ui::kit::*;
 use crate::ui::opener::Source;
 use crate::ui::shell::Workspace;
 use gpui_component::input::{EditorState, Rope};
-use gpui_component::text::{FrontmatterPlugin, TextViewState};
+use gpui_component::text::{markdown_ast, FrontmatterPlugin, MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextViewState};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, AnyElement, App, Context, Entity, ImageSource, SharedString, Window};
 use std::cell::RefCell;
@@ -25,8 +25,24 @@ impl Mode {
     fn of(s: &str) -> Mode { match s { "split" => Mode::Split, "preview" => Mode::Preview, _ => Mode::Code } }
     fn id(self) -> &'static str { match self { Mode::Code => "", Mode::Split => "split", Mode::Preview => "preview" } }
 }
-enum Part { Text(Entity<TextViewState>), Diagram(String) }
-struct Drawn { of: Rope, parts: Vec<Part> }
+struct Drawn { of: Rope, view: Entity<TextViewState> }
+/// A ```mermaid block, drawn as its diagram in the text's own place (the text lays out only what shows of it).
+struct Diagrams { t: Theme, path: String }
+impl MarkdownPlugin for Diagrams {
+    fn is_block(&self) -> bool { true }
+    fn name(&self) -> &str { "diagram" }
+    fn parse(&self, node: &markdown_ast::Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Code(c) = node else { return None };
+        // (one still being typed has no end yet: its text)
+        let source = cx.node_source(node)?;
+        if !c.lang.as_deref().is_some_and(|l| l.eq_ignore_ascii_case("mermaid")) || source.lines().count() < 2 || !source.trim_end().ends_with("```") { return None }
+        Some(MarkdownNode::new("diagram", c.value.clone()).text(c.value.clone()).markdown(source.to_string()))
+    }
+    fn render(&self, node: &MarkdownNode, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let code = node.data::<String>().map(|c| c.as_str()).unwrap_or(""); let at = node.source_range().map(|r| r.start).unwrap_or(0);
+        rows::rich_block(&self.t, "mermaid", code, &format!("mdp:{}-{at}", self.path))
+    }
+}
 #[derive(Default)]
 pub struct MdView { modes: RefCell<HashMap<String, Mode>>, drawn: RefCell<HashMap<String, Drawn>> }
 
@@ -160,10 +176,10 @@ impl Workspace {
             .child(btn("pg-browser", "Open in Browser", false).on_click(cx.listener(move |w, _, _, cx| w.open_page(&p2, false, cx))))).into_any_element()
     }
     /// What shows for an open file: its editor (`editor`), and for Markdown the preview beside it or alone.
-    pub fn file_body(&self, t: &Theme, path: &str, st: &Entity<EditorState>, editor: impl FnOnce(&Self, &mut Context<Self>) -> AnyElement, cx: &mut Context<Self>) -> AnyElement {
+    pub fn file_body(&self, t: &Theme, path: &str, st: &Entity<EditorState>, editor: impl FnOnce(&Self, &mut Window, &mut Context<Self>) -> AnyElement, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.md_mode(path) {
-            Mode::Code => editor(self, cx),
-            Mode::Split => { let e = editor(self, cx); div().flex_1().min_h_0().min_w_0().flex().child(div().flex_1().flex_basis(gpui_kit::relative(0.)).min_w_0().flex().flex_col().child(e)).child(div().w(px(1.)).flex_none().bg(t.bd)).child(div().flex_1().flex_basis(gpui_kit::relative(0.)).min_w_0().flex().flex_col().child(self.md_preview(t, path, st, cx))).into_any_element() }
+            Mode::Code => editor(self, window, cx),
+            Mode::Split => { let e = editor(self, window, cx); div().flex_1().min_h_0().min_w_0().flex().child(div().flex_1().flex_basis(gpui_kit::relative(0.)).min_w_0().flex().flex_col().child(e)).child(div().w(px(1.)).flex_none().bg(t.bd)).child(div().flex_1().flex_basis(gpui_kit::relative(0.)).min_w_0().flex().flex_col().child(self.md_preview(t, path, st, cx))).into_any_element() }
             // the editor is not drawn: its keyboard stays with this, so every shortcut works; Find shows the text
             Mode::Preview => { let (p3, st3) = (path.to_string(), st.clone()); let f = gpui_kit::Focusable::focus_handle(st.read(cx), cx); let (p, st2) = (path.to_string(), st.clone());
                 div().id("md-alone").flex_1().min_h_0().min_w_0().flex().flex_col().track_focus(&f).key_context("Input mode=editor")
@@ -173,7 +189,7 @@ impl Workspace {
         }
     }
     /// What a preview shows now, as plain text (tests).
-    #[cfg(test)] pub fn md_drawn_text(&self, path: &str, cx: &App) -> String { self.mdv.drawn.borrow().get(path).map(|d| d.parts.iter().map(|p| match p { Part::Text(s) => s.read(cx).rendered_text().as_str().to_string(), Part::Diagram(c) => c.clone() }).collect()).unwrap_or_default() }
+    #[cfg(test)] pub fn md_drawn_text(&self, path: &str, cx: &App) -> String { self.mdv.drawn.borrow().get(path).map(|d| d.view.read(cx).rendered_text().as_str().to_string()).unwrap_or_default() }
     /// An editor's shortcut while only the preview shows: Find and Replace run in the text, which comes back; one that
     /// changes text only brings it back (never a change nobody sees). False: not in Preview, or it needs no text shown.
     pub fn md_cmd_in_preview(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -192,23 +208,18 @@ impl Workspace {
         let mut all = self.mdv.drawn.borrow_mut();
         // the same text as last frame (an edit makes a new rope): nothing is read again
         if !all.get(path).is_some_and(|d| ropey::extra::esoterica::ropes_are_instances(&d.of, &text)) {
-            let mut old = all.remove(path).map(|d| d.parts).unwrap_or_default().into_iter().filter_map(|p| if let Part::Text(s) = p { Some(s) } else { None });
-            let parts = rows::segments(&rows::fix_links(&text.to_string()), true).into_iter().map(|s| match s {
-                Seg::Rich(_, code) => Part::Diagram(code),
-                Seg::Md(m) => Part::Text(match old.next() { Some(s) => { s.update(cx, |s, cx| s.set_text(&m, cx)); s } None => cx.new(|cx| TextViewState::markdown(&m, cx)) }),
-            }).collect();
-            all.insert(path.to_string(), Drawn { of: text, parts });
+            let md = rows::fix_links(&text.to_string());
+            let view = match all.remove(path) { Some(d) => { d.view.update(cx, |s, cx| s.set_text(&md, cx)); d.view } None => cx.new(|cx| TextViewState::markdown(&md, cx)) };
+            all.insert(path.to_string(), Drawn { of: text, view });
         }
-        let Some(d) = all.get(path) else { return div().into_any_element() };
-        let ws = cx.weak_entity(); let root = self.root(); let alone = matches!(d.parts.as_slice(), [Part::Text(_)]);
-        let view = |s: &Entity<TextViewState>| { let (at, root) = (path.to_string(), root.clone()); let (w2, s2, p2) = (ws.clone(), s.downgrade(), path.to_string());
-            rows::md_text_view(s, Some(ws.clone()), Source::File(path.to_string())).markdown_extensions(gpui_component::text::MarkdownExtensions::default().frontmatter()).plugin(FrontmatterPlugin::new()).image_source(move |u| picture(u, &at, &root))
-                // `#heading`: scrolled to
-                .on_link_click(move |url, e, window, cx| match url.strip_prefix('#') { Some(h) => md_heading(&s2, h, cx), None => crate::ui::opener::on_text_link(&w2, &Source::File(p2.clone()), url, e, window, cx) }) };
-        let base = div().id(SharedString::from(format!("md-preview:{path}"))).relative().child(probe("md-view")).flex_1().min_h_0().min_w_0().text_size(px(size)).line_height(px(size * 1.6)).text_color(t.ai_tx);
-        // one text: its own scrolling (only what shows is laid out, however long the file); with diagrams: one after another
-        if alone { if let Some(Part::Text(s)) = d.parts.first() { return base.px(px(24.)).py(px(14.)).child(view(s).scrollable(true).size_full()).into_any_element() } }
-        base.overflow_y_scroll().px(px(24.)).py(px(14.)).child(div().w_full().flex().flex_col().gap(px(10.)).children(d.parts.iter().enumerate().map(|(i, p)| match p { Part::Text(s) => view(s).into_any_element(), Part::Diagram(c) => rows::rich_block(t, "mermaid", c, &format!("mdp:{path}-{i}")) }))).into_any_element()
+        let Some(s) = all.get(path).map(|d| d.view.clone()) else { return div().into_any_element() };
+        let ws = cx.weak_entity(); let root = self.root(); let (at, w2, s2, p2) = (path.to_string(), ws.clone(), s.downgrade(), path.to_string());
+        // one text with its own scrolling: only what shows is laid out, however long the file
+        let view = rows::md_text_view(&s, Some(ws), Source::File(path.to_string())).markdown_extensions(gpui_component::text::MarkdownExtensions::default().frontmatter()).plugin(FrontmatterPlugin::new()).plugin(Diagrams { t: *t, path: path.to_string() }).image_source(move |u| picture(u, &at, &root))
+            // `#heading`: scrolled to
+            .on_link_click(move |url, e, window, cx| match url.strip_prefix('#') { Some(h) => md_heading(&s2, h, cx), None => crate::ui::opener::on_text_link(&w2, &Source::File(p2.clone()), url, e, window, cx) });
+        div().id(SharedString::from(format!("md-preview:{path}"))).relative().child(probe("md-view")).flex_1().min_h_0().min_w_0().text_size(px(size)).line_height(px(size * 1.6)).text_color(t.ai_tx)
+            .px(px(24.)).py(px(14.)).child(view.scrollable(true).size_full()).into_any_element()
     }
 }
 fn md_heading(s: &gpui_kit::WeakEntity<TextViewState>, h: &str, cx: &mut App) {

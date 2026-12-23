@@ -274,7 +274,7 @@ impl Workspace {
             },
             Part::Center => {
                 // a window of its own with one file
-                if self.wins.cur_piece().is_some_and(|p| p.kind == "file") { return match self.project_frame_copy() { Some(p) => self.editor_area(&t, &p, cx), None => div().into_any_element() } }
+                if self.wins.cur_piece().is_some_and(|p| p.kind == "file") { return match self.project_frame_copy() { Some(p) => self.editor_area(&t, &p, window, cx), None => div().into_any_element() } }
                 match self.center {
                     Center::Review => self.review_view(&t, window, cx), Center::Database => self.db_view(&t, window, cx),
                     Center::Docker => self.docker_view(&t, window, cx), Center::Agents => self.agents_view(&t, window, cx),
