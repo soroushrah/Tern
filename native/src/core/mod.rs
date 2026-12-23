@@ -47,6 +47,9 @@ pub mod usage;
 #[cfg(feature = "ui")] pub mod pasteboard;
 pub mod fswatch;
 pub mod findex;
+// (0.18.0) opening a path or an address from anywhere, and a project's HTML pages in Tern
+pub mod opener;
+pub mod pages;
 pub mod symscan;
 pub mod outline;
 pub mod resolve;

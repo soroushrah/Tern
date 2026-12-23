@@ -70,7 +70,7 @@ fn focus_box(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>
     let _ = ws;
 }
 fn input(cx: &mut TestAppContext, h: AnyWindowHandle, t: &str) { cx.update_window(h, |_, window, cx| window.input(t, cx)).unwrap(); cx.run_until_parked(); }
-fn press(cx: &mut TestAppContext, h: AnyWindowHandle, k: &str) { cx.update_window(h, |_, window, cx| window.press(k, cx)).unwrap(); cx.run_until_parked(); frame(cx, h); }
+pub(crate) fn press(cx: &mut TestAppContext, h: AnyWindowHandle, k: &str) { cx.update_window(h, |_, window, cx| window.press(k, cx)).unwrap(); cx.run_until_parked(); frame(cx, h); }
 
 #[gpui_kit::test]
 fn selecting_across_messages_copies_the_text(cx: &mut TestAppContext) {
@@ -1935,8 +1935,10 @@ fn the_machines_team_shows_on_the_laptop(cx: &mut TestAppContext) {
     let iid = items[0].id.clone();
     cx.update(|cx| ws.update(cx, |w, cx| w.inbox_state(&iid, "approved", cx)));
     let st = || crate::core::remote::rt().block_on(async { phone.call(Op::Call { f: "team_state".into(), args: json!({ "root": root_h }) }).await.unwrap() });
-    for _ in 0..100 { if st()["inbox"][0]["state"] == "approved" { break } std::thread::sleep(std::time::Duration::from_millis(30)); }
-    assert_eq!(st()["inbox"][0]["state"], "approved");
+    // (by its id: the manager's own finished turn may come in front of it meanwhile)
+    let now = || { let s = st(); s["inbox"].as_array().into_iter().flatten().find(|i| i["id"] == iid.as_str()).map(|i| i["state"].clone()).unwrap_or(s) };
+    for _ in 0..100 { if now() == "approved" { break } std::thread::sleep(std::time::Duration::from_millis(30)); }
+    assert_eq!(now(), "approved", "item {iid}: {}", st());
     crate::core::remote::rt().block_on(async { phone.stop("tm").await; phone.stop("tw").await; });
     phone.close();
     let _ = std::fs::remove_dir_all(&bin);

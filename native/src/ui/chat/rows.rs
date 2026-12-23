@@ -45,42 +45,52 @@ pub fn literal_md(t: &str) -> String {
     }
     o
 }
-const EXT: &str = "php|ts|tsx|js|jsx|mjs|py|rs|json|md|css|scss|html|vue|yml|yaml|toml|sql|sh|lock|blade|txt|env|xml|go|java|rb|c|h|cpp|swift|kt";
-fn file_re() -> &'static (regex::Regex, regex::Regex) {
-    static R: std::sync::OnceLock<(regex::Regex, regex::Regex)> = std::sync::OnceLock::new();
+/// What a line of Markdown holds, read in one pass: a whole link (its text may be `code`), code, an address, a path.
+fn file_re() -> &'static regex::Regex {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     R.get_or_init(|| {
-        let body = format!(r"(?:\.{{0,2}}/)?(?:[\w@.+-]+/)*[\w@.+-]+\.(?:{EXT})(?::\d+(?::\d+)?)?");
-        (regex::Regex::new(&format!(r"^{body}$")).unwrap(), regex::Regex::new(&format!(r"(https?://[^\s<>\x22'`)]+)|(\[[^\]]*\]\([^)]*\))|(?P<f>{body})")).unwrap())
+        let ext = crate::core::opener::EXT;
+        // ("example.com" is no "example.c")
+        regex::Regex::new(&format!(r"(?P<l>\[(?:[^\[\]`]|`[^`]*`|\[[^\]]*\])*\]\((?:<[^>]*>|(?:[^()]|\([^()]*\))*)\))|(``+.*?``+)|`(?P<c>[^`]*)`|(https?://[^\s<>\x22'`)]+)|(?P<f>(?:~/|\.{{0,2}}/)?(?:[\w@.+-]+/)*[\w@.+-]+\.(?:{ext})\b(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)?|~/[\w@.+/-]*\w)")).unwrap()
     })
 }
+/// A link to a path, as Markdown: its text kept as written, its address one word (spaces and brackets encoded).
+fn file_link(p: &str) -> String {
+    let mut label = String::with_capacity(p.len()); for c in p.chars() { if "_*[]\\~<`".contains(c) { label.push('\\'); } label.push(c); }
+    format!("[{label}](tern-file:{})", crate::core::opener::percent_encode(p))
+}
+/// `[x](a path with spaces.md)`: kept a link, as people (and models) write it.
+fn spaced_link(l: &str) -> String {
+    let Some((a, b)) = l.split_once("](") else { return l.to_string() }; let d = b.strip_suffix(')').unwrap_or(b).trim();
+    if d.contains(' ') && !d.starts_with('<') && !d.contains('"') && !d.contains(" '") { format!("{a}](<{d}>)") } else { l.to_string() }
+}
+/// A file's Markdown: `[x](a path with spaces.md)` made a link; nothing else changes.
+pub fn fix_links(md: &str) -> String { each_line(md, false) }
 /// File names in a reply become links that open the file in Tern (Markdown.tsx FileLink): `path` and bare paths.
-pub fn link_files(md: &str) -> String {
-    let (only, any) = file_re();
-    let mut out = String::with_capacity(md.len() + 64); let mut fence = false;
+pub fn link_files(md: &str) -> String { each_line(md, true) }
+fn each_line(md: &str, files: bool) -> String {
+    let re = file_re(); let mut out = String::with_capacity(md.len() + 64); let mut fence = false;
     for line in md.split_inclusive('\n') {
         if line.trim_start().starts_with("```") { fence = !fence; out.push_str(line); continue }
         if fence || line.starts_with("    ") { out.push_str(line); continue }
-        for (i, seg) in line.split('`').enumerate() {
-            if i > 0 { out.push('`'); }
-            if i % 2 == 1 { // inside `code`
-                if only.is_match(seg) && !seg.contains("://") { out.pop(); out.push_str(&format!("[{seg}](tern-file:{seg})")); out.push_str("\u{0}"); } else { out.push_str(seg); }
-                continue
-            }
-            let seg = seg.strip_prefix('\u{0}').unwrap_or(seg);
-            out.push_str(&any.replace_all(seg, |c: &regex::Captures| match c.name("f") { Some(f) if !f.as_str().starts_with('.') || f.as_str().starts_with("./") || f.as_str().starts_with("../") || f.as_str().contains('/') => format!("[{}](tern-file:{})", f.as_str(), f.as_str()), _ => c[0].to_string() }));
-        }
+        out.push_str(&re.replace_all(line, |c: &regex::Captures| {
+            if let Some(l) = c.name("l") { return spaced_link(l.as_str()) }
+            if !files { return c[0].to_string() }
+            if let Some(x) = c.name("c") { return if crate::core::opener::looks_like_path(x.as_str()) { file_link(x.as_str()) } else { c[0].to_string() } }
+            match c.name("f") { Some(f) if !f.as_str().starts_with('.') || f.as_str().contains('/') => file_link(f.as_str()), _ => c[0].to_string() }
+        }));
     }
-    // the code span closed by a link: drop its closing backtick marker
-    out.replace("\u{0}`", "")
+    out
 }
 thread_local! { pub static MD_OPEN: std::cell::RefCell<Option<WeakEntity<Workspace>>> = Default::default(); }
-enum Seg { Md(String), Rich(&'static str, String) }
+pub enum Seg { Md(String), Rich(&'static str, String) }
 /// Closed ```mermaid / ```html / ```svg blocks come out of the Markdown to be drawn as diagrams and previews.
-fn segments(text: &str) -> Vec<Seg> {
+/// `diagrams`: only mermaid is drawn (a file's preview: its ```html is code to read).
+pub fn segments(text: &str, diagrams: bool) -> Vec<Seg> {
     let mut out = vec![]; let mut md = String::new(); let mut lines = text.split_inclusive('\n').peekable();
     while let Some(l) = lines.next() {
         let tag = l.trim().strip_prefix("```").map(|x| x.trim().to_lowercase());
-        let kind = match tag.as_deref() { Some("mermaid") => Some("mermaid"), Some("html") => Some("html"), Some("svg") => Some("svg"), _ => None };
+        let kind = match tag.as_deref() { Some("mermaid") => Some("mermaid"), Some("html") if !diagrams => Some("html"), Some("svg") if !diagrams => Some("svg"), _ => None };
         if let Some(k) = kind {
             let mut code = String::new(); let mut closed = false; let mut taken = vec![];
             for b in lines.by_ref() { if b.trim() == "```" { closed = true; break } code.push_str(b); taken.push(b); }
@@ -124,7 +134,7 @@ fn rich_state(kind: &'static str, code: &str) -> RichState {
     RichState::Pending
 }
 /// A diagram / preview block (Rich.tsx Diagram and Preview): header with Open larger, Copy, Code; the picture.
-fn rich_block(t: &Theme, kind: &'static str, code: &str, id: &str) -> AnyElement {
+pub fn rich_block(t: &Theme, kind: &'static str, code: &str, id: &str) -> AnyElement {
     let st = rich_state(kind, code); let k = h64(&format!("{kind}{code}"));
     let show_code = RICH_CODE.with(|c| c.borrow().contains(&k));
     let label = match kind { "mermaid" => "diagram", "html" => "html preview", _ => "svg preview" };
@@ -148,7 +158,7 @@ fn rich_block(t: &Theme, kind: &'static str, code: &str, id: &str) -> AnyElement
         .into_any_element()
 }
 pub fn markdown(id: ElementId, text: &str, t: &Theme, size: f32, cx: &mut App) -> AnyElement {
-    let segs = segments(text);
+    let segs = segments(text, false);
     if segs.iter().any(|s| matches!(s, Seg::Rich(..))) {
         let sid = format!("{id}");
         return div().w_full().flex().flex_col().gap(px(10.)).children(segs.into_iter().enumerate().map(|(i, s)| match s {
@@ -196,17 +206,23 @@ fn md_state(id: &str, md: &str, q: &str, t: &Theme, cx: &mut App) -> gpui_kit::E
 }
 fn markdown_plain(id: ElementId, text: &str, t: &Theme, size: f32, cx: &mut App) -> AnyElement {
     let ws = MD_OPEN.with(|m| m.borrow().clone());
+    // the session it is in: the ids are "session:message:md…"
+    let from = crate::ui::opener::Source::Chat(format!("{id}").split(':').next().unwrap_or("").to_string());
     let q = FIND_Q.with(|f| f.borrow().clone());
     let st = md_state(&format!("{id}"), &link_files(text), &q, t, cx);
     div().relative().child(probe(format!("{id}"))).w_full().text_size(px(size)).line_height(px(size * 1.6)).text_color(t.ai_tx)
-        .child(TextView::new(&st).selectable(true)
-            .image_source(|uri: &gpui_kit::SharedUri| { let u = uri.to_string(); if u.starts_with("http") || u.starts_with("data:") { gpui_kit::ImageSource::from(u) } else { match image_at(std::path::Path::new(u.trim_start_matches("file://"))) { Some(i) => gpui_kit::ImageSource::Image(i), None => gpui_kit::ImageSource::from(u) } } })
-            .on_link_click(move |url, _, window, cx| {
-                if let Some(f) = url.strip_prefix("tern-file:") { if let Some(w) = ws.as_ref() { let f = f.to_string(); let _ = w.update(cx, |w, cx| w.open_mention(&f, window, cx)); } }
-                else { cx.open_url(url); }
-            })
-            .code_block_actions(|cb, _, _| { let code = cb.code().to_string(); div().id("cbcopy").cursor_pointer().px(px(6.)).text_size(px(12.)).text_color(gpui_kit::rgb(0x98a1b3)).hover(|s| s.text_color(gpui_kit::rgb(0xeceef3))).child("Copy").on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(code.clone()))) }))
+        .child(md_text_view(&st, ws, from))
         .into_any_element()
+}
+/// A Markdown text as the chat shows one: its pictures, links (ui/opener.rs) and code blocks with Copy.
+pub fn md_text_view(st: &gpui_kit::Entity<gpui_component::text::TextViewState>, ws: Option<WeakEntity<Workspace>>, from: crate::ui::opener::Source) -> TextView {
+    let (ws2, from2) = (ws.clone(), from.clone());
+    TextView::new(st).selectable(true)
+            .image_source(|uri: &gpui_kit::SharedUri| { let u = uri.to_string(); if u.starts_with("http") || u.starts_with("data:") { gpui_kit::ImageSource::from(u) } else { match image_at(std::path::Path::new(u.trim_start_matches("file://"))) { Some(i) => gpui_kit::ImageSource::Image(i), None => gpui_kit::ImageSource::from(u) } } })
+            // (0.18.0) every link the same way (ui/opener.rs); the pointer over it says the full path
+            .link_tooltip(move |url, _, cx| crate::ui::opener::link_tip(ws2.as_ref(), &from2, url, cx))
+            .on_link_click(move |url, e, window, cx| if let Some(w) = ws.as_ref() { crate::ui::opener::on_text_link(w, &from, url, e, window, cx) } else { cx.open_url(url) })
+            .code_block_actions(|cb, _, _| { let code = cb.code().to_string(); div().id("cbcopy").cursor_pointer().px(px(6.)).text_size(px(12.)).text_color(gpui_kit::rgb(0x98a1b3)).hover(|s| s.text_color(gpui_kit::rgb(0xeceef3))).child("Copy").on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(code.clone()))) })
 }
 fn code_block(id: ElementId, lang: &str, code: &str, t: &Theme) -> AnyElement {
     let label = SharedString::from(lang.to_string());
@@ -382,7 +398,7 @@ pub fn tool_card(t: &Theme, m: &Tool, c: &RowCtx, key: &str, cx: &mut App) -> Op
         .child(dots)
         .child(div().font_weight(FontWeight::SEMIBOLD).flex_none().child(if a.is_some() { "Agent".to_string() } else { m.name.clone() }))
         .child(if let Some(a) = a { div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.mu).child(if a.description.is_empty() { m.summary.clone() } else { a.description.clone() }).into_any_element() }
-            else if is_file { let s2 = sum.clone(); div().id(eid(&c.sid, c.idx, &format!("tf{key}"))).cursor_pointer().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.blue).hover(|s| s.underline()).child(sum.clone()).on_click(act(&c.ws, move |w, window, cx| w.open_mention(&s2, window, cx))).into_any_element() }
+            else if is_file { let s2 = sum.clone(); div().id(eid(&c.sid, c.idx, &format!("tf{key}"))).cursor_pointer().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.blue).hover(|s| s.underline()).child(sum.clone()).on_click({ let sid = c.sid.to_string(); act(&c.ws, move |w, window, cx| { let at = window.mouse_position(); w.open_target(&s2, crate::ui::opener::Source::Chat(sid.clone()), at, window, cx) }) }).into_any_element() }
             else { div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.mu).child(m.summary.clone()).into_any_element() })
         .when(is_file && a.is_none(), |d| d.child(div().flex_1()))
         .when_some(a, |d, a| d.child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(a.kind.clone())).child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(format!("{} tokens · {} tool{}{}", fmt_k(a.tokens), a.tools, if a.tools == 1 { "" } else { "s" }, if a.ms > 0 { format!(" · {}", fmt_ms(a.ms)) } else { String::new() }))))
@@ -619,6 +635,10 @@ mod tests {
         assert!(out.contains("[.dev/review/FIX.md](tern-file:.dev/review/FIX.md)") && !out.contains("`.dev"), "{out}");
         assert!(out.contains("[src/app/main.ts:12](tern-file:src/app/main.ts:12)"), "{out}");
         assert!(out.contains("https://x.com/a.md") && !out.contains("(tern-file:https"), "{out}");
+        // a link stays one link, also with `code` as its text or brackets in its address
+        for l in ["[`src/a.rs`](src/a.rs)", "[`foo()`](src/a.rs#L3)", "[wiki](https://a.b/c_(d))", "[x](src/a.ts)"] { assert_eq!(super::link_files(l), l); }
+        assert_eq!(super::link_files("[a `b`](my docs/a.md), `x/y z.md`"), "[a `b`](<my docs/a.md>), [x/y z.md](tern-file:x/y%20z.md)");
+        assert_eq!(super::fix_links("`[a](b c.md)` [a](b c.md) src/a.rs"), "`[a](b c.md)` [a](<b c.md>) src/a.rs");
         assert!(out.contains("`npm run build`") && out.contains("keep src/a.ts\n"), "{out}");
     }
 }

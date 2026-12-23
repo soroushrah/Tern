@@ -55,6 +55,7 @@ Right-click a row (it becomes the selection unless it was already selected; with
 - "Paste" (⌘V).
 - On items only: "Move to…", "Move to Trash" (red, shows its key), "Copy Path", "Copy Relative Path".
 - On items of a project on another machine (0.9.1): "Download Here", "Download to…" (see "Download Here and Download to…").
+- (0.18.0) On one file: "Open with Default App"; on an HTML file also "Open in Tern" and "Open in Browser".
 - "Reveal in Finder" (not shown for projects on another Mac), "Open Terminal Here", "Find in This Folder…", "Reload from Disk" (0.9.1, JetBrains' name; VS Code's "Refresh Explorer"; on empty space it shows the Reload All from Disk key).
 - "Ask Claude about this" / "Ask Claude about these" / "Ask Claude about the project" (on empty space).
 
@@ -93,6 +94,11 @@ Copies the first selected item (or the open file) next to itself with a free Fin
   - This Mac's files: Finder copies them (the green +); with ⌘ held Finder moves them (Finder's own rule), and the tree and the tabs of the moved files let go of them.
   - A project on another machine (another Mac, a Tern Server, a codespace): Finder gets a file promise (as from Safari or Mail): it names the place, then the files come from the other machine into it, folders whole, with "Downloading <name>… X%" under the tree and the message "Downloaded to <folder>: <name>" with "Show in Finder" and "Open". A name taken where it is dropped is never replaced ("name (2)"); a folder of the other machine comes only with plain names inside it (a path with `..`, or one that would lead out through a link, is refused and the download stops with an error). Always a copy (⌘ does not move another machine's files).
   - Limits: Tern's window must stay open until such a download is done; dropping another machine's rows back on Tern's own window outside the tree does nothing.
+
+## Open with Default App, Open in Tern, Open in Browser (0.18.0)
+
+- "Open with Default App" in the right-click menu of a file's row and of its tab opens it in the app the device uses for it. A file of another machine is downloaded first (as Download Here), then opened: changes made in that app stay in the downloaded copy.
+- An HTML file also has "Open in Tern" and "Open in Browser" (topic editor, "HTML files").
 
 ## Download Here and Download to…
 

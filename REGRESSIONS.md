@@ -1108,3 +1108,8 @@ When a new bug is reported and fixed, add it here in the same change.
 258. **Ending a session stops only the task it was doing** (0.17.1, found by CI): the task was looked up a moment after
     the session ended, so a Go on (or any message) sent right then was recorded as stopped and its finished work was never
     reviewed. What an action ends is read when it is asked, not later. Test: `going_on_at_once_never_stops_the_new_task`.
+259. **A path opens the same way wherever it is clicked** (0.18.0, the owner: "opening links and files is a mess"): a
+    relative Markdown link went to the browser, `~/x` became `/x`, a path of a repository inside the project was "not
+    found", a path with spaces was no link. The chat, terminals, files and previews all go through `open_target`
+    (`ui/opener.rs`), resolved where the project is (`core/opener.rs`); no place opens a path or a web link by itself
+    (`cx.open_url` is only for Tern's own fixed pages and sign-ins). Tests: `uitests_open`, `core::opener`.

@@ -120,7 +120,32 @@ impl HoverProvider for Provider {
     }
 }
 impl DefinitionProvider for Provider {
+    /// (0.18.0) A web address, or a path that is there, is a link in any file; everything else goes to its declaration.
     fn definitions(&self, text: &Rope, offset: usize, _: &mut Window, cx: &mut App) -> Task<anyhow::Result<Vec<LocationLink>>> {
+        use crate::core::opener;
+        let (line, at) = crate::ui::opener::line_at(text, offset); let code = crate::ui::opener::is_code(&self.path);
+        let found = opener::links_at(&line, at, code);
+        if found.is_empty() { return self.declarations(text, offset, cx) }
+        let start = offset.min(text.len()) - at; let text2 = text.clone();
+        let link = move |r: &std::ops::Range<usize>, target: &str| -> Option<LocationLink> {
+            let pos = |o: usize| text2.offset_to_position(start + o); let z = lsp_types::Range::default();
+            Some(LocationLink { origin_selection_range: Some(lsp_types::Range { start: pos(r.start), end: pos(r.end) }), target_uri: format!("{}{}", crate::ui::opener::EDITOR_LINK, opener::percent_encode(target)).parse().ok()?, target_range: z, target_selection_range: z })
+        };
+        if let Some((r, u)) = found.first().filter(|x| opener::is_web(&x.1)) { self.many.lock().unwrap().clear(); return Task::ready(Ok(link(r, u).into_iter().collect())) }
+        let (root, near) = (self.root.clone(), self.path.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default());
+        let (rest, many) = (self.declarations(text, offset, cx), self.many.clone());
+        cx.background_spawn(async move {
+            for (r, target) in &found {
+                let f = opener::resolve(&opener::Ask { target: target.clone(), root: root.clone(), near: vec![near.clone()], exact: true, ..Default::default() }).unwrap_or_default();
+                // (in code a folder is a module: `import './components'` goes to its declaration)
+                if f.kind == opener::Kind::File || (f.kind == opener::Kind::Dir && !code) { drop(rest); many.lock().unwrap().clear(); return Ok(link(r, target).into_iter().collect()) }
+            }
+            rest.await
+        })
+    }
+}
+impl Provider {
+    fn declarations(&self, text: &Rope, offset: usize, cx: &mut App) -> Task<anyhow::Result<Vec<LocationLink>>> {
         let many = self.many.clone();
         let link = |(p, l, c): &Spot| -> Option<LocationLink> { let uri: lsp_types::Uri = lsp::uri_of(p).parse().ok()?; let at = lsp_types::Position { line: *l, character: *c }; let r = lsp_types::Range { start: at, end: at }; Some(LocationLink { origin_selection_range: None, target_uri: uri, target_range: r, target_selection_range: r }) };
         let word = text.word_range(offset.min(text.len())).or_else(|| text.word_range(offset.saturating_sub(1))).map(|r| text.slice(r).to_string());
@@ -247,12 +272,17 @@ impl Workspace {
         let p = Rc::new(Provider { hub: self.lsp.clone(), tx: self.lsp_tx.clone(), root, path: path.to_string(), lang_id: info.map(|i| i.lang_id), many: Default::default(), ws: cx.weak_entity(),
             hints: self.lang.hints_on.clone(), state: state.downgrade(), hint_rows: Default::default() });
         if info.is_some() { self.lang.hint_rows.insert(path.to_string(), p.hint_rows.clone()); }
-        let (ws, many) = (cx.weak_entity(), p.many.clone());
+        let (ws, many, here) = (cx.weak_entity(), p.many.clone(), path.to_string());
         state.update(cx, |s, _| {
             let l = s.lsp_mut();
             if info.is_some() { l.completion_provider = Some(p.clone()); l.hover_provider = Some(p.clone()); l.inlay_hint_provider = Some(p.clone()); if l.code_action_providers.is_empty() { l.code_action_providers.push(p.clone()); } crate::ui::langextra::add_to(l, p.hub.clone(), p.tx.clone(), p.root.clone(), p.path.clone(), p.lang_id, p.ws.clone()); }
             l.definition_provider = Some(p.clone());
             l.show_document = Some(Rc::new(move |params: &lsp_types::ShowDocumentParams, window: &mut Window, cx: &mut App| {
+                if let Some(l) = params.uri.as_str().strip_prefix(crate::ui::opener::EDITOR_LINK) {
+                    let (l, ws, from, at) = (crate::core::opener::percent_decode(l), ws.clone(), crate::ui::opener::Source::File(here.clone()), window.mouse_position());
+                    window.defer(cx, move |window, cx| { let _ = ws.update(cx, |w, cx| w.open_target(&l, from, at, window, cx)); });
+                    return true
+                }
                 let path = lsp::path_of(params.uri.as_str()); let at = params.selection.map(|r| r.start).unwrap_or_default();
                 let list = many.lock().unwrap().clone();
                 // after the editor's own update (it asks from inside it: the jump reads and moves that editor)
@@ -273,6 +303,8 @@ impl Workspace {
     }
     /// Put the cursor at a place of an open file (still on its way from another machine: when it comes).
     pub fn jump_in(&mut self, path: &str, j: Jump, window: &mut Window, cx: &mut Context<Self>) {
+        // (a tab brought back where its cursor was keeps its view)
+        if matches!(j, Jump::At(..)) { self.md_show_code(path); }
         let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) else {
             if crate::core::remote::is_remote(path) && self.remote.opening.contains(path) { self.remote.goto.insert(path.to_string(), j); }
             return

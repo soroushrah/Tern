@@ -644,6 +644,32 @@ pub fn definitions(root: &str, name: &str, max: usize) -> Vec<(String, u32, &'st
     out
 }
 
+/// (0.18.0) The project's files whose path ends with `end` (whole names: "src/a.rs" is not "xsrc/a.rs"), the shortest
+/// first, at most `max` (relative to the project); none: the first folder whose path ends that way. Waits for the
+/// list to be read: not for the window's thread.
+pub fn ending(root: &str, end: &str, max: usize) -> (Vec<String>, Option<String>) {
+    let ix = get(root, Scope::of(false));
+    let t0 = Instant::now();
+    while !ix.ready() {
+        if ix.gone.load(Acquire) || ix.error.lock().unwrap().is_some() || t0.elapsed() > Duration::from_secs(60) { return (vec![], None) }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (tail, mid) = (format!("/{end}"), format!("/{end}/"));
+    let mut files: Vec<String> = vec![]; let mut dir: Option<String> = None;
+    let mut see = |p: &str| {
+        if p == end || p.ends_with(&tail) { files.push(p.to_string()); }
+        else if dir.is_none() { if p.starts_with(&mid[1..]) { dir = Some(end.to_string()); } else if let Some(i) = p.find(&mid) { dir = Some(p[..i + tail.len()].to_string()); } }
+    };
+    if !ix.files_capped.load(Acquire) { for p in ix.files.read().unwrap().iter() { see(p); } }
+    // past the list's limit, or not in a list no watcher keeps up to date: read from the folder (nothing kept)
+    if ix.files_capped.load(Acquire) || (files.is_empty() && dir.is_none() && super::fswatch::watch_id(&ix.root).is_none()) {
+        let mut see = |p: &str| if p == end || p.ends_with(&tail) { files.push(p.to_string()); };
+        for w in walkers(std::path::Path::new(&ix.root), &ix.root, ix.scope, |_| true) { for e in w.build().flatten() { if e.file_type().is_some_and(|t| t.is_file()) && let Some(r) = e.path().to_str().and_then(|p| rel_of(&ix.root, p)) { see(r); } } }
+    }
+    files.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b))); files.dedup(); files.truncate(max);
+    (files, dir)
+}
+
 /// A short list (Find Action's actions) ranked the same way: the places of the best `n` (all, in order, for no query).
 pub fn rank_names(q: &str, names: &[&str], n: usize) -> Vec<usize> {
     let q = q.trim();

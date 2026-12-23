@@ -274,7 +274,7 @@ impl Workspace {
     /// A match opened: the file at its line, the match selected (a file of another machine on its way: the cursor
     /// goes there when it comes). `end`: a match over several lines ends there.
     pub fn open_hit(&mut self, path: &str, line: u32, col: u32, len: u32, end: Option<[u32; 2]>, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_file(path, window, cx);
+        self.open_file(path, window, cx); self.md_show_code(path);
         let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) else { self.jump_in(path, Jump::At(line as usize, col.saturating_sub(1)), window, cx); return };
         st.update(cx, |s, cx| {
             let text = s.text().clone();

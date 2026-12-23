@@ -63,3 +63,7 @@ pub mod debugui;
 pub mod runui;
 // (0.9.1) the quick fixes of a file's other language helpers (Ruff next to basedpyright)
 pub mod langextra;
+// (0.18.0) opening links and paths, one way for the whole app
+pub mod opener;
+// (0.18.0) a Markdown file's Code / Split / Preview
+pub mod mdview;

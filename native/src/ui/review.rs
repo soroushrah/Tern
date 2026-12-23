@@ -123,7 +123,7 @@ impl Workspace {
                 div().id(SharedString::from(format!("rvf-{f}"))).h(px(30.)).flex().items_center().gap(px(8.)).px(px(12.)).text_size(px(13.)).when(on, |d| d.bg(t.sel)).when(!on, |d| d.hover(|s| s.bg(t.hover)))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name)).child(div().text_size(px(12.)).text_color(t.green).child(format!("+{a}"))).child(div().text_size(px(12.)).text_color(t.red).child(format!("−{dl}")))
                     .on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.review_ui.as_mut() { u.cur = Some(f2.clone()); let st = u.state.clone(); let p = f2.clone(); st.update(cx, |s, cx| { s.set_all_files_collapsed(true, cx); s.set_file_collapsed(&p, false, cx); }); } cx.notify(); })) }));
-            let editor = if edit { cur_abs.as_ref().and_then(|f| self.editors.docs.get(f)).map(|d| d.state.clone()) } else { None };
+            let editor = if edit { cur_abs.as_ref().and_then(|f| self.editors.docs.get(f)).map(|d| (d.state.clone(), cur_abs.clone().unwrap_or_default())) } else { None };
             // each change has ↶ in the gutter: a tap reverts that change (no line selection needed: touch)
             // (only for the working tree against HEAD: what a revert changes; a turn's, an Inbox item's or a worktree's
             // Review shows other changes)
@@ -137,7 +137,7 @@ impl Workspace {
                     .on_click(move |_, _, cx| { if let Some((f, _, a, b)) = h.clone() { let _ = ws.update(cx, |w, cx| w.revert_hunk(&f, a, b, cx)); } })
             });
             div().flex_1().min_h_0().flex().child(files).child(div().flex_1().min_w_0().child(diff))
-                .when_some(editor, |d, st| d.child(div().w(gpui_kit::relative(0.45)).flex_none().border_l_1().border_color(t.bd).flex().flex_col().child(crate::ui::editor::editor_view(&st, self.saved.settings.font_size))))
+                .when_some(editor, |d, (st, path)| d.child(div().w(gpui_kit::relative(0.45)).flex_none().border_l_1().border_color(t.bd).flex().flex_col().child(crate::ui::editor::editor_view(&st, self.saved.settings.font_size, &path))))
                 .into_any_element()
         };
         island(t).flex_1().child(head).child(body).into_any_element()

@@ -57,6 +57,12 @@ The terminal panel (bottom of the middle column) holds the project's terminal ta
 
 When the active tab prints a local address (`http://localhost:<port>`, `http://127.0.0.1:<port>`, `http://0.0.0.0:<port>` shown as localhost, `https://localhost:<port>` or `http://[::1]:<port>`), the header shows a chip "Open localhost:5173" (the last address printed). Clicking it opens the page in Tern's Web panel (topic web); for a project on another Mac the page is reached through that Mac.
 
+## Links in a terminal (0.18.0)
+
+- Hold ⌘ over a web address or a path (`src/a.rs:12:5`, `a.ts(12,5)`, Python's `File "x.py", line 12`): it is underlined; ⌘-click opens it. An address that goes on in the next row is one link.
+- A short path is looked for from the folder the shell is in now, then as everywhere (topic chat, "Links and paths").
+- Right-click it for its menu (Open in Tern / Open in Browser, Open File, Copy Link…).
+
 ## tern_terminal (Claude reads terminals)
 
 - `{}`: the project's terminal tabs, one line each: "tab <id> · <title> · <state>" with the command and "serving <address>" when a dev server printed one. States: running, waiting its turn, finished, failed, stopped, skipped, shell open, ended.

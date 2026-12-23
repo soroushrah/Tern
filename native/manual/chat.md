@@ -141,7 +141,7 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 ## Conversation view
 
 - Your messages: right-aligned bubbles, text shown literally, images as thumbnails; "Rewind" and "Edit" show under a message when you tap it or point at it.
-- Claude's replies: selectable Markdown with tables and code ("Copy" on code blocks). File paths become links that open in the editor (`:line` kept); other links open in the browser. Closed ```mermaid, ```svg and ```html blocks render as pictures ("Open larger", "Copy", "Code"/"Hide code"). (0.11.4) Mermaid diagrams are drawn by Tern itself (Mermaid 12 syntax: flowchart, sequence, class, state, ER, Gantt, pie, mindmap and the others), without a web view; a diagram with a mistake shows what is wrong.
+- Claude's replies: selectable Markdown with tables and code ("Copy" on code blocks). File paths become links (`src/a.rs:12`, `~/notes.md`, a path with spaces in `code`, `[text](docs/a.md)`): see "Links and paths" below. Web links open in the browser or in Tern (Settings → General "Open links in"). Closed ```mermaid, ```svg and ```html blocks render as pictures ("Open larger", "Copy", "Code"/"Hide code"). (0.11.4) Mermaid diagrams are drawn by Tern itself (Mermaid 12 syntax: flowchart, sequence, class, state, ER, Gantt, pie, mindmap and the others), without a web view; a diagram with a mistake shows what is wrong.
 - Thinking: "Thinking…" live (Settings → Claude "Show thinking live"), then "Thought for 4.2s", click to expand.
 - Tool cards: status (spinner, ✓, ✗, ■ stopped), name and summary (a file link for Read/Write/Edit, the description or command for Bash, the pattern, URL or query, "N items" for TodoWrite, "Database · query: …", "Docker · logs of X", "Web · screenshot", "server · tool" for other MCP tools), timer, chevron. Collapsed: a one-line −/+ diff with "+N lines −N lines", "Read N lines", or the first result lines. Expanded: "$ command" or the input, the diff (removed lines, then added), the result (4,000 characters shown). "Preview" on finished file tools for html, svg, images and Markdown. "Background" on a running Bash (same as ⌃B).
 - "⇱", ⌃O or `/expand` opens every card and thought. `/focus` hides tool calls, thinking and checkpoints ("Focus: only answers").
@@ -150,6 +150,17 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 - Activity line while working: the running tool, "Thinking…", "Compacting the conversation…", "Retrying" (overloaded, rate limited, server error, connection problem, attempt X of Y), "⏸ Waiting for your answer above", then elapsed time and estimated tokens.
 - Notices: "Interrupted", "Conversation compacted (was 369k tokens)", "Denied: <tool>", "Opened pull request #N: URL".
 - Scrolling: follows new output; "↓" jumps to the latest; ↑/↓ at the top right jump between your own messages. Settings → General "Copy on select".
+
+### Links and paths (0.18.0)
+
+One rule wherever a path is clicked (the chat, a terminal, a file, a Markdown preview), looked up on the project's own machine:
+- `/…` and `~/…` are exactly that file (`~` is that machine's home), also outside the project. `:12`, `:12:5` and `#L12` go to the line.
+- A short path is looked for from the project's folder, then the session's folder and its extra folders (/add-dir). In a file or preview the file's own folder comes first; in a terminal, the folder its shell is in.
+- Not there: the project is searched for a file whose path ends that way (a repository inside the project). One opens; several are listed to pick from; none says "<path> was not found".
+- The pointer over a link shows its full path. A file outside the project opens in a normal tab and is not added to the tree. A folder of the project is selected in the tree; one outside offers "Open Terminal Here" and "Reveal in Finder".
+- Right-click (or hold) a link: a web link has "Open in Tern", "Open in Browser", "Copy Link"; a file "Open File", "Open with Default App", "Copy Path" (an HTML file also "Open in Tern" / "Open in Browser").
+- A localhost link in a project on another machine is that machine's: it always opens in Tern.
+- Another machine with Tern before 0.18.0 opens the exact path only (no search, no list).
 
 ## Find in chat
 

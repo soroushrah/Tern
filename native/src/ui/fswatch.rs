@@ -77,6 +77,7 @@ impl Workspace {
         let dirs: Vec<String> = fswatch::dirs_of(paths).into_iter().filter(|d| self.tree.dirs.contains_key(d)).collect();
         for d in &dirs { self.tree.load(d); }
         if paths.iter().any(|p| self.editors.docs.contains_key(p)) { self.reload_clean(cx); }
+        self.md_files_changed(paths, cx);
         for p in paths.iter().filter(|p| self.editors.views.contains_key(*p)).cloned().collect::<Vec<_>>() { self.view_changed(&p, cx); }
         // (0.15.0) only a change that can move git's status reads it again (writing 10,000 files into a .venv or into a
         // folder that is already new does not), and for the project that changed, not the one shown

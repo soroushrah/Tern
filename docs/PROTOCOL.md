@@ -112,6 +112,8 @@ Paths are the destination's own (absolute). `text_hash(t)` = `"s1:" + hex(SHA-25
 - **Sessions:** `sessions`, `sess_note` (title, project, mode, effort, role, claude_id), `sess_forget` (sid; `wt`: false when its worktree was discarded, 0.16.0), `history`,
   `transcript`, `rewind`, `slash`.
 - **Files and search:** `files`, `fs` (with `op`: walk, get, put, mkdir, remove, trash, …: copying and moving files), `fs_changes`, `index`, `search_text`, `text_get`, `text_put`,
+  `open_target` {target, root, near, dirs, exact, tid} (0.18.0: what a clicked path means there) → {kind: file, dir, many or none, paths, line, col},
+  `page_address` {path, root} (0.18.0: an HTML file's address on that machine's own localhost),
   `json_patch` (RFC 7386 merge patch, plus `__tern_list` add/remove).
 - **Work with no window:** `srv_tabs`, `srv_tab_close`. Not calls (answered by the destination itself, for Claude):
   Claude's own tools tern_run, tern_terminal, tern_tasks, tern_files, tern_help and tern_sessions.
