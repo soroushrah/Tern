@@ -21,6 +21,8 @@ fn built() -> BTreeMap<String, u64> { let mut m = BTreeMap::new(); BUILT.with(|b
 fn talks(sid: &str) -> u64 { BUILT.with(|b| b.borrow().iter().filter(|((_, p, s), _)| *p == Part::Talk && s == sid).map(|(_, n)| n).sum()) }
 /// The parts built while `f` runs and the frames after it are drawn, as the app draws them.
 fn builds(cx: &mut TestAppContext, h: AnyWindowHandle, f: impl FnOnce(&mut TestAppContext)) -> BTreeMap<String, u64> {
+    // (what `checked_frame` drew from scratch is kept again)
+    for _ in 0..2 { cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.app_frame(cx)).unwrap(); }
     let before = built();
     f(cx);
     for _ in 0..3 { cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.app_frame(cx)).unwrap(); }
@@ -521,4 +523,27 @@ fn a_long_list_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
     change(cx, h, &ws, |w, window, cx| w.open_overlay("commit", window, cx));
     wait_for(cx, h, "the files to commit", |_| drawn("cm-f-0"));
     built(cx, h, "Commit"); let n = rows("cm-f-"); assert!((5..60).contains(&n), "{n} rows of the files to commit");
+}
+
+/// (0.18.1, review) The message box is as high as its message when the panel's edge is dragged or the window made
+/// narrower with a long draft in it: the field wraps its text only while it is laid out, after its height was taken.
+#[gpui_kit::test]
+fn a_long_message_fits_its_box_when_the_panel_gets_narrower(cx: &mut TestAppContext) {
+    let (h, ws) = two_chats(cx, "parts-draft");
+    let text = "The total is worked out from the order's lines, then the discount is taken off. ".repeat(5);
+    change(cx, h, &ws, |w, window, cx| { w.project_mut().unwrap().split = String::new(); w.saved.show_tree = true; w.saved.layout.tree = 300.; let i = w.panes_ui["s"].input.clone(); i.update(cx, |i, cx| i.set_value(&text, window, cx)); cx.notify(); });
+    for _ in 0..3 { frame(cx, h); }
+    let high = |cx: &mut TestAppContext| cx.read(|cx| { let f = ws.read(cx).panes_ui["s"].input.read(cx); (f.input_bounds().size.height, f.line_height().unwrap() * f.display_map().wrap_row_count() as f32) });
+    let (was, _) = high(cx); let foot = || crate::ui::kit::PROBES.with(|p| p.borrow()["comp-s"]).bottom(); let foot0 = foot();
+    for (tree, taller) in [(560., true), (300., false)] {
+        change(cx, h, &ws, |w, _, cx| { w.saved.layout.tree = tree; cx.notify(); });
+        // (only the frames the app asks for: it is not drawn again "just in case")
+        cx.run_until_parked(); while cx.update_window(h, |_, window, cx| window.simulate_next_frame(cx)).unwrap() > 0 { cx.run_until_parked(); }
+        let (box_h, lines) = high(cx);
+        let most = cx.read(|cx| ws.read(cx).panes_ui["s"].input.read(cx).line_height().unwrap()) * 12.; // (it scrolls from there)
+        assert!(box_h >= lines.min(most) - gpui_kit::px(0.5), "{lines:?} of text in a box of {box_h:?}");
+        assert_eq!(foot(), foot0, "it stands at the panel's bottom (tree {tree})");
+        assert!(if taller { box_h > was } else { box_h == was }, "{box_h:?}, it was {was:?}");
+        cx.update_window(h, |_, window, cx| window.checked_frame(cx)).unwrap();
+    }
 }

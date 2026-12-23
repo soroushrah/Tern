@@ -14,13 +14,15 @@ fn shown(window: &Window) -> Shown {
     let s = window.rendered_scene();
     let r = |b: &Bounds<gpui_kit::ScaledPixels>| { let f = |x: gpui_kit::ScaledPixels| (x.as_f32() / k * 4.).round() as i32; [f(b.origin.x), f(b.origin.y), f(b.size.width), f(b.size.height)] };
     let h = |kind: u8, parts: &[String]| { let mut h = std::collections::hash_map::DefaultHasher::new(); kind.hash(&mut h); parts.hash(&mut h); h.finish() };
+    // (what cuts it off, said from the shape itself: the same when both are one device pixel over)
+    let cut = |b: &Bounds<gpui_kit::ScaledPixels>, m: &Bounds<gpui_kit::ScaledPixels>| { let (b, m) = (r(b), r(m)); [m[0] - b[0], m[1] - b[1], m[2], m[3]] };
     let mut v: Shown = vec![];
-    for q in &s.quads { v.push((r(&q.bounds), h(0, &[format!("{:?}{:?}{:?}{:?}", q.background, q.border_color, q.border_widths, r(&q.content_mask.bounds))]))); }
+    for q in &s.quads { v.push((r(&q.bounds), h(0, &[format!("{:?}{:?}{:?}{:?}", q.background, q.border_color, q.border_widths, cut(&q.bounds, &q.content_mask.bounds))]))); }
     for q in &s.shadows { v.push((r(&q.bounds), h(1, &[format!("{:?}", q.color)]))); }
     for q in &s.underlines { v.push((r(&q.bounds), h(2, &[format!("{:?}", q.color)]))); }
     // (a spinner's place is the same whatever its step; its turn is not compared)
-    for q in &s.monochrome_sprites { v.push((r(&q.bounds), h(3, &[format!("{:?}{:?}{:?}", q.tile.tile_id, q.color, r(&q.content_mask.bounds))]))); }
-    for q in &s.subpixel_sprites { v.push((r(&q.bounds), h(4, &[format!("{:?}{:?}{:?}", q.tile.tile_id, q.color, r(&q.content_mask.bounds))]))); }
+    for q in &s.monochrome_sprites { v.push((r(&q.bounds), h(3, &[format!("{:?}{:?}{:?}", q.tile.tile_id, q.color, cut(&q.bounds, &q.content_mask.bounds))]))); }
+    for q in &s.subpixel_sprites { v.push((r(&q.bounds), h(4, &[format!("{:?}{:?}{:?}", q.tile.tile_id, q.color, cut(&q.bounds, &q.content_mask.bounds))]))); }
     for q in &s.polychrome_sprites { v.push((r(&q.bounds), h(5, &[format!("{:?}{:?}", q.tile.tile_id, q.opacity)]))); }
     v.sort_unstable();
     v
@@ -41,7 +43,7 @@ impl Hands for Window {
     fn checked_frame(&mut self, cx: &mut App) {
         self.app_frame(cx);
         let kept = shown(self);
-        self.refresh(); self.draw(cx).clear(cx);
+        crate::ui::parts::MEASURE_ALL.with(|m| m.set(true)); self.refresh(); self.draw(cx).clear(cx); crate::ui::parts::MEASURE_ALL.with(|m| m.set(false));
         let fresh = shown(self);
         // (a time that runs on screen, a terminal's own thread may have gone on between the two)
         if kept == fresh || crate::ui::kit::clock_shown() || !crate::ui::termsurface::caught_up() { return }
@@ -49,6 +51,12 @@ impl Hands for Window {
         let bar = |x: &[i32; 4]| { let thin = |v: i32| (5 * 4..=9 * 4).contains(&v); (thin(x[2]) && x[3] > 80) || (thin(x[3]) && x[2] > 80) };
         let diff = |a: &Shown, b: &Shown| -> Vec<[i32; 4]> { let mut n = std::collections::HashMap::new(); for x in b { *n.entry(x).or_insert(0) += 1; } a.iter().filter(|x| { let c = n.entry(*x).or_insert(0); *c -= 1; *c < 0 }).map(|x| x.0).collect() };
         let (gone, new): (Vec<_>, Vec<_>) = (diff(&kept, &fresh).into_iter().filter(|x| !bar(x)).collect(), diff(&fresh, &kept).into_iter().filter(|x| !bar(x)).collect());
+        // A popup over the message box: GPUI rounds half a device pixel towards zero, and in a kept drawing what is above
+        // it has places below zero. The same shape may be one device pixel (half a point) over.
+        let near = |a: &[i32; 4], b: &[i32; 4]| (a[0] - b[0]).abs() <= 2 && (a[1] - b[1]).abs() <= 2 && a[2..] == b[2..];
+        if gone.len() == new.len() && gone.iter().all(|a| new.iter().any(|b| near(a, b))) && new.iter().all(|a| gone.iter().any(|b| near(a, b))) && {
+            let what = |v: &Shown, at: &Vec<[i32; 4]>| { let mut w: Vec<u64> = v.iter().filter(|x| at.contains(&x.0)).map(|x| x.1).collect(); w.sort_unstable(); w };
+            what(&kept, &gone) == what(&fresh, &new) } { return }
         if gone.is_empty() && new.is_empty() { return }
         let name = |r: &[i32; 4]| { let (x, y) = (px(r[0] as f32 / 4. + 0.5), px(r[1] as f32 / 4. + 0.5));
             crate::ui::kit::PROBES.with(|p| p.borrow().iter().filter(|(_, b)| b.contains(&gpui_kit::point(x, y))).min_by(|a, b| (a.1.size.width * f32::from(a.1.size.height)).partial_cmp(&(b.1.size.width * f32::from(b.1.size.height))).unwrap()).map(|(n, _)| n.clone())).unwrap_or_default() };

@@ -1183,3 +1183,9 @@ When a new bug is reported and fixed, add it here in the same change.
     the structure popup, calls, variables and the pick popups did the same. All use `kit::long_column` now; it also goes
     to its real last row at once and stays where it was when rows come or go
     (`a_long_list_builds_only_the_rows_in_view`).
+273. **A part that is as high as its content is measured again when that settles late** (0.18.1, review): a panel edge
+    dragged, or the window made narrower, with a long draft in the message box: the box stayed cut off or too tall until
+    the next letter, because the field wraps its text only while it is laid out. A new width is measured in two frames,
+    and a kept drawing that is not as high as its box is drawn again (`ui/parts.rs`: `part_high`, `measure`;
+    `a_long_message_fits_its_box_when_the_panel_gets_narrower`). The tests' comparison from scratch measures the heights
+    afresh too: it used the kept one and could never see this.

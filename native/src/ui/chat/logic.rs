@@ -901,12 +901,16 @@ impl Workspace {
         // (and its words touch nothing of the message box: its agents, its counters)
         let words = evs.iter().all(|e| matches!(e, Ev::Delta { .. } | Ev::Stop | Ev::ToolInput { .. } | Ev::ThinkingTokens { .. }));
         let was = self.sess(&id).map(|s| s.convo.status);
-        let text = evs.iter().all(|e| matches!(e, Ev::Delta { block: claude::Block::Text, .. })) && self.talk_is_shown_as_is(&id, cx);
+        let text = evs.iter().all(|e| matches!(e, Ev::Delta { block: claude::Block::Text, .. })) && self.talk_at_its_end(&id, cx);
         for ev in evs { self.apply_ev(&id, ev, window, cx); }
-        // more text for the message at the end of the screen: its text view tells the conversation by itself, once it read it
+        // more text for the message at the end of the screen goes to its text view at once. The view reads it in the
+        // background, then has its conversation drawn: telling it here too would draw every word twice
         let said = text && self.sess(&id).is_some_and(|s| { let l = &s.convo.msgs; let n = l.len(); matches!(l.last(), Some(Msg::Text { text, .. }) if super::rows::md_said(&id, n - 1, text, cx)) });
-        if said { self.talk_told(&id, cx); }
-        if only && self.sess(&id).map(|s| s.convo.status) == was { let p = if words { self.chat_parts().but(BOX).but(Parts::of(Part::Claude)).but(if said { TALK } else { OVER }) } else { self.chat_parts() }; self.redraw_in(&id, p, cx); } else { cx.notify(); }
+        if said { self.talk_is_told(&id, cx); }
+        if only && self.sess(&id).map(|s| s.convo.status) == was {
+            let p = if words { self.chat_parts().but(BOX).but(Parts::of(Part::Claude)).but(OVER) } else { self.chat_parts() };
+            self.redraw_in(&id, if said { p.but(TALK) } else { p }, cx);
+        } else { cx.notify(); }
     }
     /// One event into the session, and what follows from it: files touched, notifications, end of turn.
     pub fn apply_ev(&mut self, id: &str, ev: Ev, _window: &mut Window, cx: &mut Context<Self>) {

@@ -80,18 +80,28 @@ pub struct PartView { ws: WeakEntity<Workspace>, win: u64, part: Part, sid: Stri
     /// (a conversation) the version it shows (`Workspace::talk_ver`): one that did not change is not built again
     ver: Cell<u64>,
     /// (`part_high`) how high its content was, and in how much room; told of a change since: it is measured again
-    high: Rc<Cell<Option<Pixels>>>, room: Cell<u64>, changed: Cell<bool>, _subs: Vec<Subscription> }
+    high: Rc<Cell<Option<Pixels>>>, room: Cell<u64>, changed: Rc<Cell<bool>>, /// its width is new: measured once more
+    again: Cell<bool>, _subs: Vec<Subscription> }
 impl Render for PartView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::ui::kit::drawing(cx.entity_id());
         let (win, part, sid, id) = (self.win, self.part, self.sid.clone(), cx.entity_id());
         let hover = pointer_leaves(cx.entity_id(), self.settle.clone());
+        let hover = if matches!(part, Part::Find | Part::Box) { div().absolute().inset_0().child(hover).child(self.measure(id)).into_any_element() } else { hover };
         match self.ws.upgrade() { Some(ws) => ws.update(cx, |w, cx| { let el = w.part_draw(win, part, &sid, id, hover, window, cx); if part == Part::Talk { self.ver.set(w.talk_ver(&sid)); } el }), None => div().into_any_element() }
     }
 }
 impl PartView {
     /// What it shows is not what `w` has now (only a conversation can say so; the others are always built when told).
     fn behind(&self, w: &Workspace) -> bool { self.part != Part::Talk || w.talk_ver(&self.sid) != self.ver.get() }
+    /// (`part_high`) How high its content came out: kept in a box of another height, it is drawn again.
+    fn measure(&self, id: EntityId) -> AnyElement {
+        let (high, changed, again) = (self.high.clone(), self.changed.clone(), self.again.replace(false));
+        canvas(move |b, window, _| {
+            let was = high.replace(Some(b.size.height));
+            if again || was.is_some_and(|h| (h - b.size.height).abs() > px(1.)) { window.on_next_frame(move |_, cx| { changed.set(true); App::notify(cx, id); }); }
+        }, |_, _, _, _| {}).absolute().inset_0().into_any_element()
+    }
 }
 /// What lights up under the pointer goes dark when it leaves, also when it came under a pointer that did not move (a
 /// list scrolled, another project's tree): GPUI draws such a row lit but only remembers the ones the pointer moved
@@ -122,7 +132,9 @@ pub struct PartsUi {
 }
 #[cfg(test)]
 thread_local! { /// How often each part was built (of which session, for those a session has).
-    pub static BUILT: std::cell::RefCell<HashMap<(u64, Part, String), u64>> = Default::default(); }
+    pub static BUILT: std::cell::RefCell<HashMap<(u64, Part, String), u64>> = Default::default();
+    /// No kept height is used (`checked_frame`'s drawing from scratch).
+    pub static MEASURE_ALL: Cell<bool> = const { Cell::new(false) }; }
 
 impl Workspace {
     /// These parts changed (in every window that shows them); the rest keeps its drawing.
@@ -167,7 +179,7 @@ impl Workspace {
         let v = cx.new(|cx| {
             let mut subs = vec![cx.observe(&ws, |v: &mut PartView, ws, cx| if v.behind(ws.read(cx)) { cx.notify() }), cx.observe_self(|v: &mut PartView, _| v.changed.set(true))];
             if let Some(s) = scroller { subs.push(cx.subscribe(&s, |_, _, _: &crate::ui::chat::scroller::Moved, cx| cx.notify())); }
-            PartView { ws: ws.downgrade(), win, part, sid: sid.to_string(), settle: Default::default(), ver: Cell::new(0), high: Default::default(), room: Cell::new(0), changed: Cell::new(true), _subs: subs }
+            PartView { ws: ws.downgrade(), win, part, sid: sid.to_string(), settle: Default::default(), ver: Cell::new(0), high: Default::default(), room: Cell::new(0), changed: Rc::new(Cell::new(true)), again: Cell::new(false), _subs: subs }
         });
         self.parts.views.insert(key, v.clone()); v
     }
@@ -181,22 +193,27 @@ impl Workspace {
         if fresh { return div().flex_1().w_full().min_h_0().flex().flex_col().child(el).into_any_element() }
         el.cached(StyleRefinement::default().flex_1().w_full().min_h_0()).into_any_element()
     }
-    /// Every window's drawing of `sid`'s conversation has all of it, down to its end.
-    pub fn talk_is_shown_as_is(&self, sid: &str, cx: &App) -> bool {
-        self.panes_ui.get(sid).is_some_and(|u| !u.scroller.read(cx).is_scrolled_up()) && self.parts.views.iter().all(|((_, p, s), v)| *p != Part::Talk || s != sid || !v.read(cx).behind(self))
-    }
-    /// What changed in `sid`'s conversation since is told by the text view that shows it.
-    pub fn talk_told(&self, sid: &str, cx: &App) { let ver = self.talk_ver(sid); for ((_, p, s), v) in &self.parts.views { if *p == Part::Talk && s == sid { v.read(cx).ver.set(ver); } } }
+    /// The end of `sid`'s conversation is on screen (where Claude writes).
+    pub fn talk_at_its_end(&self, sid: &str, cx: &App) -> bool { self.panes_ui.get(sid).is_some_and(|u| !u.scroller.read(cx).is_scrolled_up()) }
     /// A part of `sid` that is as high as what is in it. `room`: what its width comes from (another one: measured again).
+    /// GPUI keeps a drawing only in a box whose size is known before its content is built, so after a change it is built
+    /// once to measure it and once more, in the next frame, to be kept.
+    /// A field wraps its text while it is laid out, after its height was taken from the lines it had: with a new width it
+    /// is measured in the next frame again. Whatever else settles late: `measure` looks at the kept drawing too, and one
+    /// that is not as high as its box is drawn again.
     pub fn part_high(&mut self, win: u64, part: Part, sid: &str, room: u64, cx: &mut Context<Self>) -> AnyElement {
         let v = self.part_of(win, part, sid, cx); let v2 = v.read(cx);
-        let fresh = v2.changed.replace(false) | (v2.room.replace(room) != room) | (self.parts.fresh & Parts::of(part).0 != 0);
-        let (high, el) = (v2.high.clone(), AnyView::from(v));
-        match high.get().filter(|_| !fresh) {
+        if v2.room.replace(room) != room { v2.again.set(true); v2.changed.set(true); }
+        let fresh = v2.changed.replace(false) | (self.parts.fresh & Parts::of(part).0 != 0);
+        #[cfg(test)] let fresh = fresh | MEASURE_ALL.with(|m| m.get());
+        let kept = v2.high.get().filter(|_| !fresh); let el = AnyView::from(v);
+        match kept {
             Some(h) => el.cached(StyleRefinement::default().flex_none().w_full().h(h)).into_any_element(),
-            None => div().relative().flex_none().w_full().child(el).child(canvas(move |b, _, _| high.set(Some(b.size.height)), |_, _, _, _| {}).absolute().inset_0()).into_any_element(),
+            None => div().flex_none().w_full().child(el).into_any_element(),
         }
     }
+    /// The next change of `sid`'s conversation is told by the text view that shows it, not by `redraw`.
+    pub fn talk_is_told(&self, sid: &str, cx: &App) { for ((_, p, s), v) in &self.parts.views { if *p == Part::Talk && s == sid { v.read(cx).changed.set(true); } } }
     /// What covers the chat of `sid` (a screen, a list to choose from).
     pub fn part_cover(&mut self, win: u64, sid: &str, cx: &mut Context<Self>) -> AnyElement {
         let el = AnyView::from(self.part_of(win, Part::Cover, sid, cx));
