@@ -399,7 +399,7 @@ impl Workspace {
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(act!("fm-newfile", "New File…", "", move |w, _, window, cx| w.files_start_new(&d1, false, window, cx)))
                 .child(act!("fm-newdir", "New Folder…", "", move |w, _, window, cx| w.files_start_new(&d2, true, window, cx)))
-                // (0.9.1) New ▸ Go File / Rust File / Python File(a Go file starts with its package)
+                // (0.9.1) New ▸ Go File / Rust File / Python File (a Go file starts with its package)
                 .children(self.new_file_kinds().into_iter().map(|(id, label, ext)| { let d = dir.clone(); it(id, label, "").on_click(cx.listener(move |w, _, window, cx| w.files_start_new_kind(&d, ext, window, cx))) }))
                 .child(it("fm-ainew", "New file with Claude…", "").child(icon("spark", 12., t.clay)).on_click(cx.listener(move |w, _, window, cx| w.files_ai_new(&d3, window, cx))))
                 // several files by taps (as ⌘-click): Done in the tree's header ends it

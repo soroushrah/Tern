@@ -31,7 +31,7 @@ fn files(at: &Path, out: &mut Vec<PathBuf>) {
 /// The names in a text that describe Tern by another product: (line number, the line).
 fn found(text: &str) -> Vec<(usize, String)> {
     let (names, like, keys) = (Regex::new(NAMES).unwrap(), Regex::new(LIKE).unwrap(), Regex::new(KEYS).unwrap());
-    let mut t = text.to_string(); for r in REAL { t = t.replace(r, &"\u{1}".repeat(1).chars().chain(r.chars().filter(|c| *c == '\n')).collect::<String>()); }
+    let mut t = text.to_string(); for r in REAL { t = t.replace(r, &format!("\u{1}{}", "\n".repeat(r.matches('\n').count()))); }
     let lines: Vec<&str> = t.lines().collect();
     (0..lines.len()).filter(|&i| {
         // (a comment's sentence goes over its line's end)

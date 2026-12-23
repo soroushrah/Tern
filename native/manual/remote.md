@@ -232,13 +232,13 @@ databases panel work there. Nothing to install on the device (no `gh`): the same
   "codespace · stops 4 h after it starts"); tapping it connects at once if it runs, else starts it again through
   GitHub and connects.
 - **The stop notice** (0.7.4): ten minutes before GitHub stops a connected codespace, Tern shows "GitHub stops <name>
-  at 14:05" (unless it sees use in an editor of GitHub's or on the codespace's page there) with **Start it again
+  at 14:05" (unless it sees use from another editor connected to it or on its page on GitHub) with **Start it again
   now** (a fresh idle time; what runs there stops now instead) and **OK**, and a desktop notification. The time is
   GitHub's `last_used_at` plus the idle time, read from GitHub when a device connects (also one another device
   started) and asked again first. Once per stop; the card goes by itself after that time and never covers a question
   Claude waits on.
 - When GitHub stops it: GitHub stops a codespace when it sees no use for its idle time, and it only sees use through
-  its own connections (GitHub's editors, the codespace's web page, `gh codespace ssh`), not work through Tern (tested: a Tern
+  its own connections (an editor connected to it, the codespace's web page, `gh codespace ssh`), not work through Tern (tested: a Tern
   terminal printing every minute did not keep it running). So with only Tern connected a codespace stops its idle
   time after it starts: Tern asks for 4 hours, GitHub's longest (an organization may allow less); the list says
   "GitHub stops it 4 hours after it starts". Tern does not fake activity to keep it running. Stopping keeps

@@ -351,7 +351,7 @@ fn find_inner(group: &str, root: &str, java_home: &str, dir: &Path, base_path: &
             s.settings = json!({"python": py.clone(), "basedpyright": {"analysis": py["analysis"].clone()}});
         }
         "php" => { s.init = Some(json!({"storagePath": dir.join("intelephense").to_string_lossy(), "clearCache": false})); s.settings = json!({"intelephense": {"files": {"maxSize": 5_000_000}}}); }
-        // (0.9.1) inlay hints: the parameter names of literal arguments(off in these servers
+        // (0.9.1) inlay hints: the parameter names of literal arguments (off in these servers
         // unless asked for; Settings → Editor "Inlay hints" turns them off in the editor)
         "ts" => {
             let hints = json!({"parameterNames": {"enabled": "literals"}, "enumMemberValues": {"enabled": true}});

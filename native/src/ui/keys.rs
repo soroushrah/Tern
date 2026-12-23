@@ -48,7 +48,7 @@ pub const BY_KEY: &str = "__search_by_key__";
 const WEB_KEYS: [(&str, WebCmd); 6] = [("meta+t", WebCmd::NewTab), ("meta+l", WebCmd::OpenLocation), ("meta+r", WebCmd::Reload), ("meta+[", WebCmd::Back), ("meta+]", WebCmd::Forward), ("meta+d", WebCmd::Bookmark)];
 
 /// (0.9.1) What a key held by one of Tern's shortcuts does while a web page shows: the browser's command for the web
-/// view's own keys (⌘T new tab, ⌘L address bar, ⌘R reload, ⌘[ / ⌘] back / forward, ⌘D bookmark:), in
+/// view's own keys (⌘T new tab, ⌘L address bar, ⌘R reload, ⌘[ / ⌘] back / forward, ⌘D bookmark), in
 /// every preset (VS Code's ⌘T is Go to Symbol, JetBrains' ⌘[ is Back: not while a page shows). The editor's own
 /// commands (Go to Line, Replace) never reach it there: they act only in a code editor, and the web view's binding
 /// (webpanel::bind_keys) takes the key. None: the shortcut runs.
