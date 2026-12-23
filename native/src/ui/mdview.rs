@@ -142,7 +142,7 @@ impl Workspace {
     }
     /// The row over the editor: the breadcrumbs, and a file's own views at its end.
     pub fn file_bar(&self, t: &Theme, path: &str, crumbs: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        let md = is_md(path); let page = crate::ui::opener::is_page(path);
+        let md = is_md(path); let page = crate::ui::opener::is_page(path) && crate::ui::opener::can_bring(path);
         if !md && !page { return crumbs }
         let row = div().flex_none().w_full().flex().items_center().child(div().flex_1().min_w_0().overflow_hidden().child(crumbs));
         let btn = |id: &'static str, label: &'static str, on: bool| div().id(id).relative().child(probe(id)).flex_none().cursor_pointer().h(px(22.)).px(px(9.)).flex().items_center().rounded(px(6.)).text_size(px(12.)).text_color(if on { t.tx } else { t.mu }).when(on, |d| d.bg(t.hover)).hover(|s| s.bg(t.hover)).child(label);
@@ -153,7 +153,7 @@ impl Workspace {
         let (p1, p2) = (path.to_string(), path.to_string());
         row.child(div().flex_none().flex().mr(px(10.)).gap(px(4.))
             .child(btn("pg-tern", "Open in Tern", false).on_click(cx.listener(move |w, _, _, cx| w.open_page(&p1, true, cx))))
-            .when(!remote::is_remote(path), |d| d.child(btn("pg-browser", "Open in Browser", false).on_click(cx.listener(move |w, _, _, cx| w.open_page(&p2, false, cx)))))).into_any_element()
+            .child(btn("pg-browser", "Open in Browser", false).on_click(cx.listener(move |w, _, _, cx| w.open_page(&p2, false, cx))))).into_any_element()
     }
     /// What shows for an open file: its editor (`editor`), and for Markdown the preview beside it or alone.
     pub fn file_body(&self, t: &Theme, path: &str, st: &Entity<EditorState>, editor: impl FnOnce(&Self, &mut Context<Self>) -> AnyElement, cx: &mut Context<Self>) -> AnyElement {

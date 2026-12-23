@@ -1385,7 +1385,7 @@ impl Workspace {
         v.extend(self.recent_menu_view(&t, window, cx));
         v.extend(self.quit_card(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.tab_menu_view(&t, window, cx));
-        v.extend(self.link_pop_view(&t, cx));
+        v.extend(self.link_pop_view(&t, cx)); v.extend(self.link_tip_view());
         // what covers a page (it hides meanwhile); the small signs below do not
         let was = std::mem::replace(&mut self.layers_cover, !v.is_empty());
         // Esc must reach it: when what had the keyboard is gone (a closed form, a page), the window has it (looked at

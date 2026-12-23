@@ -135,6 +135,13 @@ fn as_written(a: &Ask, home: &str) -> Found {
     let p = if let Some(r) = p.strip_prefix("~/") { format!("{home}/{r}") } else if p.starts_with('/') { p } else { tidy(&format!("{}/{p}", a.near.first().unwrap_or(&a.root))) };
     Found { kind: Kind::File, paths: vec![p], line, col }
 }
+/// The folder a program is in now, as the project's own path says it: the system answers with the real path, and a
+/// project opened through a link (`/tmp/x`) would have its files open as if they were outside it.
+pub fn cwd_in(pid: u32, root: &str) -> Option<String> {
+    let d = cwd_of_pid(pid)?;
+    let Some(real) = std::fs::canonicalize(root).ok().map(|p| p.to_string_lossy().to_string()) else { return Some(d) };
+    Some(match d.strip_prefix(&real) { Some(r) if !root.is_empty() && (r.is_empty() || r.starts_with('/')) => format!("{}{r}", root.trim_end_matches('/')), _ => d })
+}
 /// The folder a program is in now (a shell after `cd`).
 pub fn cwd_of_pid(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")] { return std::fs::read_link(format!("/proc/{pid}/cwd")).ok().map(|p| p.to_string_lossy().to_string()) }
@@ -256,6 +263,32 @@ mod tests {
         assert_eq!(ask("only.md", &r), file(&o, "only.md", None, None), "a folder added to the session");
         let h = std::env::var("HOME").unwrap(); assert_eq!(at(&r, "~").paths, vec![tidy(&h)]);
         for d in [r, o] { let _ = std::fs::remove_dir_all(d); }
+    }
+    /// The same rule for a project on another machine, asked over the link: every case, and a terminal's folder there.
+    #[test]
+    fn a_path_of_another_machine_is_found_there_by_the_same_rule() {
+        use crate::core::remote::{self, testkit};
+        let _g = testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let m = testkit::home("opener", "/usr/bin/false"); let (r, o) = (proj("far"), proj("far-out"));
+        std::fs::write(format!("{o}/only.md"), "x").unwrap(); std::fs::write(format!("{o}/both.txt"), "x").unwrap(); std::fs::write(format!("{r}/both.txt"), "x").unwrap(); std::fs::write(format!("{r}/repo/src/both.txt"), "x").unwrap();
+        let far = |p: &str| remote::join(&m.id, p);
+        let ask = |t: &str| Ask { target: t.into(), root: far(&r), dirs: vec![far(&o)], ..Default::default() };
+        let get = |a: Ask| resolve(&a).unwrap();
+        // `~` is that machine's home; a file in it
+        let home = std::env::var("HOME").unwrap(); let name = format!(".tern-opener-{}", std::process::id()); std::fs::write(format!("{home}/{name}"), "x").unwrap();
+        let (h, hf) = (get(ask("~")), get(ask(&format!("~/{name}:3")))); let _ = std::fs::remove_file(format!("{home}/{name}"));
+        assert_eq!((h.kind, h.paths), (Kind::Dir, vec![far(&tidy(&home))])); assert_eq!((hf.kind, hf.paths, hf.line), (Kind::File, vec![far(&tidy(&format!("{home}/{name}")))], Some(3)));
+        // several fit; a folder; the project before the session's folders; a file only in those
+        let many = get(ask("mod.rs:8")); assert_eq!((many.kind, many.line, many.paths), (Kind::Many, Some(8), vec![far(&format!("{r}/a/mod.rs")), far(&format!("{r}/b/mod.rs"))]));
+        let d = get(ask("repo/src/")); assert_eq!((d.kind, d.paths), (Kind::Dir, vec![far(&format!("{r}/repo/src"))]));
+        assert_eq!(get(ask("both.txt")).paths, [far(&format!("{r}/both.txt"))]); assert_eq!(get(ask("only.md")).paths, [far(&format!("{o}/only.md"))]);
+        // a terminal there: the folder it was opened in, then the one its shell went to
+        assert_eq!(get(Ask { near: vec![far(&format!("{r}/repo/src"))], ..ask("both.txt") }).paths, [far(&format!("{r}/repo/src/both.txt"))]);
+        remote::pty_open("op-far", &far(&r), Some("cd repo/src && sleep 60; true".into()), 24, 80, None).unwrap();
+        let t0 = std::time::Instant::now(); let want = [far(&format!("{r}/repo/src/both.txt"))];
+        loop { let f = get(Ask { tid: "op-far".into(), near: vec![far(&r)], ..ask("both.txt") }); if f.paths == want { break } assert!(t0.elapsed().as_secs() < 20, "the shell's folder is not looked in: {f:?}"); std::thread::sleep(std::time::Duration::from_millis(50)); }
+        remote::pty_kill("op-far"); remote::drop_link(&m.id); let _ = remote::take_ui();
+        for d in [r, o, m.dir.to_string_lossy().to_string()] { let _ = std::fs::remove_dir_all(d); }
     }
     #[test]
     fn an_older_machine_opens_the_place_as_written() {

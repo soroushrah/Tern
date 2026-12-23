@@ -21,6 +21,10 @@ pub enum Pop { Web(String), File(Found), Dir(String), Many(Found) }
 pub struct OpenerState { pub pop: Option<(Pop, Point<Pixels>)>, /** the newest click wins */ seq: u64,
     /// the link under the pointer in a terminal while ⌘ is held (ui/terminal.rs), and the one pressed
     pub term: Option<TermLink>, pub term_press: Option<TermLink>,
+    /// what the pointer with ⌘ over a link of a terminal or an editor says: the file's full path, its place, its window
+    pub tip: Option<(AnyView, Point<Pixels>, u64)>,
+    /// a press held on a terminal's link (the newest press counts)
+    hold: u64,
     /// a folder being shown in the tree (its row may come later)
     pub tree_show: Option<String> }
 #[derive(Clone, PartialEq, Debug)]
@@ -34,12 +38,14 @@ pub struct OpenLink { pub target: String, /** the file it is in */ pub path: Str
 /// The scheme of the editor's own link targets (a definition's address must be one URI).
 pub const EDITOR_LINK: &str = "tern-link:";
 pub fn is_page(path: &str) -> bool { let p = path.to_ascii_lowercase(); p.ends_with(".html") || p.ends_with(".htm") }
+/// Whether a file can come to this device (a download, a page): not where it may only watch.
+pub fn can_bring(path: &str) -> bool { !remote::only_watches(path) }
 /// A path as its own machine writes it (never `tern://…`).
 pub fn shown(path: &str) -> String { remote::split(path).map(|x| x.1.to_string()).unwrap_or_else(|| path.to_string()) }
 fn parent(p: &str) -> String { p.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default() }
 /// An address some app opens that is neither a web page nor a path (`mailto:`, `vscode://…`).
 fn other_scheme(s: &str) -> bool { let l = s.to_ascii_lowercase(); !l.starts_with("file:") && (["mailto:", "tel:", "sms:", "facetime:"].iter().any(|p| l.starts_with(p)) || s.split_once("://").is_some_and(|x| !x.0.is_empty() && x.0.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)))) }
-/// Whether "Open in Browser" makes sense: a localhost page of another machine is not on this device.
+/// A localhost page of another machine is not on this device: only Tern shows it, through that machine.
 fn only_tern(w: &Workspace, url: &str) -> bool { opener::is_loopback(url) && remote::is_remote(&w.root()) }
 
 impl Workspace {
@@ -53,7 +59,7 @@ impl Workspace {
             Source::Term(id) => if let Some(x) = self.terms.iter().find(|x| &x.id == id) {
                 a.tid = id.clone();
                 // the folder of what runs in it now (the shell after `cd`); on another machine that one finds it by `tid`
-                if let Some(d) = x.pty.as_ref().and_then(|p| p.master.as_ref()).and_then(|m| m.process_group_leader()).and_then(|p| opener::cwd_of_pid(p as u32)) { a.near.push(d); }
+                if let Some(d) = x.pty.as_ref().and_then(|p| p.master.as_ref()).and_then(|m| m.process_group_leader()).and_then(|p| opener::cwd_in(p as u32, &root)) { a.near.push(d); }
                 a.near.push(x.cwd.clone());
             }
         }
@@ -64,7 +70,7 @@ impl Workspace {
     /// The menu of a link (a right-click, a long press).
     pub fn link_menu(&mut self, target: &str, from: Source, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) { self.open_or_menu(target, from, at, true, window, cx) }
     fn open_or_menu(&mut self, target: &str, from: Source, at: Point<Pixels>, menu: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.opener.seq += 1; let seq = self.opener.seq;
+        self.opener.seq += 1; let seq = self.opener.seq; self.opener.tip = None;
         let target = match target.strip_prefix("tern-file:") { Some(f) => opener::percent_decode(f), None => target.trim().to_string() };
         if target.is_empty() { return }
         let web = if opener::is_web(&target) { Some(target.clone()) } else if target.starts_with("www.") { Some(format!("https://{target}")) } else { None };
@@ -102,8 +108,12 @@ impl Workspace {
     /// A web address: in Tern or the browser (`tern`: chosen now; None: the setting). A localhost page of a project on
     /// another machine is that machine's: always in Tern, through it.
     pub fn open_web(&mut self, url: &str, tern: Option<bool>, cx: &mut Context<Self>) {
-        if only_tern(self, url) || tern.unwrap_or(self.saved.settings.open_links == "tern") { self.web_open(url, cx); } else { cx.open_url(url); }
+        let only = only_tern(self, url);
+        if only || tern.unwrap_or(self.saved.settings.open_links == "tern") { self.web_open(url, cx); } else { cx.open_url(url); }
+        // the browser was asked for: say why it is here
+        if only && tern == Some(false) { let root = self.root(); self.say_in_tern(&root, cx); }
     }
+    fn say_in_tern(&mut self, path: &str, cx: &mut Context<Self>) { let m = remote::split(path).map(|x| self.machine_label(x.0)).unwrap_or_default(); self.flash(&format!("The page is on {m}: opened in Tern"), cx); }
     /// An HTML file as a page: in Tern's web panel (reloaded when a file is saved) or this device's browser.
     pub fn open_page(&mut self, path: &str, tern: bool, cx: &mut Context<Self>) {
         let (path, root, far) = (path.to_string(), self.root(), remote::is_remote(path));
@@ -117,7 +127,7 @@ impl Workspace {
                     Ok(u) if tern || far => {
                         let id = w.web_open(&u, cx);
                         if let Some(t) = w.web.tabs.iter_mut().find(|t| t.id == id) { t.on_save = true; }
-                        if !tern { let m = remote::split(&path).map(|x| w.machine_label(x.0)).unwrap_or_default(); w.flash(&format!("The page is on {m}: opened in Tern"), cx); }
+                        if !tern { w.say_in_tern(&path, cx); }
                     }
                     Ok(u) => cx.open_url(&u),
                     Err(e) if e.contains("does not know") => w.flash("Update Tern on the other machine to open its pages", cx),
@@ -145,6 +155,41 @@ impl Workspace {
         if self.files.sel != [d.clone()] { self.opener.tree_show = None; return }
         if let Some(i) = self.files_rows().iter().position(|r| r.path == d) { self.tree.scroll.scroll_to_item(i, gpui_kit::ScrollStrategy::Center); self.opener.tree_show = None; }
     }
+    /// The link of a terminal under the pointer while ⌘ is held (None: none any more), and its file's full path by it.
+    pub fn term_link_set(&mut self, l: Option<TermLink>, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.opener.term == l { return }
+        self.opener.tip = None;
+        if let Some(l) = l.as_ref().filter(|l| !opener::is_web(&l.target)) {
+            let ask = self.open_ask(&l.target, &Source::Term(l.tid.clone()), false); let theme = self.theme();
+            let v = tip_view(l.target.clone(), Some(ask), theme, cx); self.tip_show(v, at, window);
+        }
+        self.opener.term = l; cx.notify();
+    }
+    fn tip_show(&mut self, v: AnyView, at: Point<Pixels>, window: &Window) { self.opener.tip = Some((v, at, self.wins.id_of(window.window_handle()))); }
+    /// The same for a file's link in an editor, already looked up (`path`; None: the pointer is on something else).
+    pub fn editor_tip(&mut self, path: Option<&str>, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        // ⌘ let go meanwhile: nothing to say any more
+        let v = path.filter(|_| window.modifiers().platform).map(|p| { let t = self.theme(); tip_view(shown(p), None, t, cx) });
+        if v.is_none() && self.opener.tip.is_none() { return }
+        self.opener.tip = None; if let Some(v) = v { self.tip_show(v, at, window); } cx.notify();
+    }
+    /// Drawn over everything, under the pointer.
+    pub fn link_tip_view(&self) -> Option<AnyElement> {
+        let (v, at, win) = self.opener.tip.clone()?;
+        (win == self.wins.layer || self.wins.get(self.wins.layer).is_none()).then(|| popup_at(at + gpui_kit::point(px(6.), px(18.)), div().child(v)))
+    }
+    /// A press on a terminal's link held still (a finger's right-click): its menu.
+    pub fn term_hold(&mut self, l: TermLink, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.opener.hold += 1; let n = self.opener.hold;
+        cx.spawn_in(window, async move |w, cx| {
+            cx.background_executor().timer(crate::ui::tablift::HOLD).await;
+            let _ = w.update_in(cx, |w, window, cx| {
+                // let go, or moved (text being selected): no hold
+                if w.opener.hold != n || !w.term_press_drop(&l.tid) { return }
+                w.link_menu(&l.target, Source::Term(l.tid.clone()), at, window, cx);
+            });
+        }).detach();
+    }
     /// A link's menu.
     pub fn link_pop_view(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (pop, at) = self.opener.pop.clone()?;
@@ -159,18 +204,19 @@ impl Workspace {
         let rows: Vec<AnyElement> = match pop {
             Pop::Web(u) => {
                 let (u1, u2) = (u.clone(), u.clone());
-                let mut v = vec![head(u.clone()), act!("lm-tern", "Open in Tern", move |w: &mut W, _: &mut Window, cx: &mut C| w.open_web(&u1, Some(true), cx))];
-                if !only_tern(self, &u) { v.push(act!("lm-browser", "Open in Browser", move |w: &mut W, _: &mut Window, cx: &mut C| w.open_web(&u2, Some(false), cx))); }
+                let mut v = vec![head(u.clone()), act!("lm-tern", "Open in Tern", move |w: &mut W, _: &mut Window, cx: &mut C| w.open_web(&u1, Some(true), cx)),
+                    act!("lm-browser", "Open in Browser", move |w: &mut W, _: &mut Window, cx: &mut C| w.open_web(&u2, Some(false), cx))];
                 v.push(copy("lm-copy", "Copy Link", u)); v
             }
             Pop::File(f) => {
                 let p = f.paths[0].clone(); let (p1, p2, p3) = (p.clone(), p.clone(), p.clone());
                 let mut v = vec![head_path(&p), act!("lm-open", "Open File", move |w: &mut W, window: &mut Window, cx: &mut C| w.open_found(&f, 0, window, cx))];
-                if is_page(&p) {
+                let can = can_bring(&p);
+                if can && is_page(&p) {
                     v.push(act!("lm-tern", "Open in Tern", move |w: &mut W, _: &mut Window, cx: &mut C| w.open_page(&p1, true, cx)));
-                    if !remote::is_remote(&p) { v.push(act!("lm-browser", "Open in Browser", move |w: &mut W, _: &mut Window, cx: &mut C| w.open_page(&p2, false, cx))); }
+                    v.push(act!("lm-browser", "Open in Browser", move |w: &mut W, _: &mut Window, cx: &mut C| w.open_page(&p2, false, cx)));
                 }
-                v.push(act!("lm-app", "Open with Default App", move |w: &mut W, _: &mut Window, cx: &mut C| w.open_with_app(&p3, cx)));
+                if can { v.push(act!("lm-app", "Open with Default App", move |w: &mut W, _: &mut Window, cx: &mut C| w.open_with_app(&p3, cx))); }
                 v.push(copy("lm-copy", "Copy Path", shown(&p))); v
             }
             Pop::Dir(d) => {
@@ -218,6 +264,10 @@ pub fn link_tip(ws: Option<&WeakEntity<Workspace>>, from: &Source, url: &str, cx
     let target = match url.strip_prefix("tern-file:") { Some(f) => opener::percent_decode(f), None => url.to_string() };
     let path = !opener::is_web(&target) && !other_scheme(&target);
     let (ask, theme) = ws.and_then(|w| w.upgrade()).map(|w| { let w = w.read(cx); (path.then(|| w.open_ask(&target, from, false)), w.theme()) }).unwrap_or((None, Theme::dark()));
+    tip_view(target, ask, theme, cx)
+}
+/// The words themselves: an address at once, a path when it is looked up (in the background, never while drawing).
+fn tip_view(target: String, ask: Option<Ask>, theme: Theme, cx: &mut App) -> AnyView {
     cx.new(|cx| {
         if let Some(ask) = ask {
             cx.spawn(async move |me: WeakEntity<LinkTip>, cx| {
@@ -232,18 +282,17 @@ pub fn link_tip(ws: Option<&WeakEntity<Workspace>>, from: &Source, url: &str, cx
 /// Files where any word may name a file (in code a bare `name.rs` counts only in quotes: `a.b` is code there).
 pub fn is_code(path: &str) -> bool { crate::core::lsp::lang_info(path).is_some() && !["md", "mdx", "markdown", "txt", "log", "csv", "json", "jsonc", "yml", "yaml", "toml", "ini", "conf"].contains(&path.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str()) }
 /// What the editor's right-click menu offers for the link it was opened on.
-pub fn editor_links(state: &gpui_kit::Entity<gpui_component::input::EditorState>, path: &str, far: bool, cx: &App) -> Vec<(&'static str, OpenLink)> {
+pub fn editor_links(state: &gpui_kit::Entity<gpui_component::input::EditorState>, path: &str, cx: &App) -> Vec<(&'static str, OpenLink)> {
     let s = state.read(cx); let Some(o) = s.context_menu_offset() else { return vec![] };
     let (line, at) = line_at(s.text(), o);
     let Some((_, target)) = opener::links_at(&line, at, is_code(path)).into_iter().next() else { return vec![] };
     let act = |tern| OpenLink { target: target.clone(), path: path.to_string(), tern };
     if !opener::is_web(&target) { return vec![("Open Link", act(None))] }
-    if far && opener::is_loopback(&target) { return vec![("Open in Tern", act(Some(true)))] }
     vec![("Open in Tern", act(Some(true))), ("Open in Browser", act(Some(false)))]
 }
 /// The editor's right-click menu: a link's items first, then the usual ones.
-pub fn editor_menu(mut menu: gpui_component::native_menu::NativeMenu, state: &gpui_kit::Entity<gpui_component::input::EditorState>, path: &str, far: bool, cx: &mut App) -> gpui_component::native_menu::NativeMenu {
-    let links = editor_links(state, path, far, cx); let any = !links.is_empty();
+pub fn editor_menu(mut menu: gpui_component::native_menu::NativeMenu, state: &gpui_kit::Entity<gpui_component::input::EditorState>, path: &str, cx: &mut App) -> gpui_component::native_menu::NativeMenu {
+    let links = editor_links(state, path, cx); let any = !links.is_empty();
     for (label, a) in links { menu = menu.menu(label, Box::new(a)); }
     if any { menu = menu.separator(); }
     let s = state.read(cx); let spell = s.context_menu_misspelling(cx); let caps = s.context_menu_capabilities();

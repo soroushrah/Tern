@@ -135,7 +135,8 @@ impl Workspace {
     /// ⌘ pressed or let go with the pointer over a terminal: its link shows, or no longer.
     pub fn term_link_keys(&mut self, cmd: bool, window: &mut Window, cx: &mut Context<Self>) {
         let l = if cmd { let id = self.active_term.clone().filter(|_| self.show_term); id.and_then(|id| self.term_link_at(&id, window.mouse_position(), window)) } else { None };
-        if self.opener.term != l { self.opener.term = l; cx.notify(); }
+        let at = window.mouse_position(); self.term_link_set(l, at, window, cx);
+        if !cmd { self.editor_tip(None, at, window, cx); }
     }
     /// Run a finished task again as it first ran: its folder, its JDK / Android SDK, and its turn behind other heavy builds.
     pub fn run_again(&mut self, id: &str, cx: &mut Context<Self>) {

@@ -96,7 +96,7 @@ impl Workspace {
                 .child(ghost(t).id("fv-open").relative().child(probe("fv-open")).child("Open with Default App").on_click(cx.listener(move |w, _, _, cx| w.open_default_app(&p2, cx))))
                 .child(ghost(t).id("fv-reveal").relative().child(probe("fv-reveal")).child("Reveal in Finder").on_click(cx.listener(move |w, _, _, _| w.reveal_in_finder(&p3)))))
             // (0.9.1) as a browser: to the downloads folder of Settings → Files (never over a file there), or asked where
-            .when(remote, |d| { let p7 = path.to_string(); d.child(primary(t).id("fv-download").relative().child(probe("fv-download")).child("Download Here").on_click(cx.listener(move |w, _, _, cx| w.download_here(vec![p4.clone()], cx))))
+            .when(remote && crate::ui::opener::can_bring(path), |d| { let p7 = path.to_string(); d.child(primary(t).id("fv-download").relative().child(probe("fv-download")).child("Download Here").on_click(cx.listener(move |w, _, _, cx| w.download_here(vec![p4.clone()], cx))))
                 .child(ghost(t).id("fv-downloadto").relative().child(probe("fv-downloadto")).child("Download to…").on_click(cx.listener(move |w, _, _, cx| w.download_to(vec![p7.clone()], cx)))) })
             .when(remote, |d| { let p6 = path.to_string(); d.child(ghost(t).id("fv-rtext").relative().child(probe("fv-rtext")).child("Open as Text Anyway").on_click(cx.listener(move |w, _, _, cx| w.remote_open_text(&p6, cx)))) })
             .when(v.text_ok, |d| d.child(ghost(t).id("fv-text").relative().child(probe("fv-text")).child("Open as Text Anyway").on_click(cx.listener(move |w, _, window, cx| w.open_as_text(&p5, window, cx)))));

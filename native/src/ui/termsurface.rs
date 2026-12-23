@@ -269,13 +269,15 @@ pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInter
             }
             cx.notify(); }))
         // (0.18.0) ⌘ over an address or a path underlines it, ⌘-click opens it, a right-click has its menu
-        .on_mouse_move(cx.listener({ let k = key.clone(); move |w, e: &gpui_kit::MouseMoveEvent, window, cx| { let l = if e.modifiers.platform && e.pressed_button.is_none() { w.term_link_at(&k, e.position, window) } else { None }; if w.opener.term != l { w.opener.term = l; cx.notify(); } } }))
+        .on_mouse_move(cx.listener({ let k = key.clone(); move |w, e: &gpui_kit::MouseMoveEvent, window, cx| { let l = if e.modifiers.platform && e.pressed_button.is_none() { w.term_link_at(&k, e.position, window) } else { None }; w.term_link_set(l, e.position, window, cx); } }))
         .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener({ let k = key.clone(); move |w, e: &gpui_kit::MouseDownEvent, window, cx| if let Some(l) = w.term_link_at(&k, e.position, window) { cx.stop_propagation(); w.link_menu(&l.target, crate::ui::opener::Source::Term(l.tid.clone()), e.position, window, cx); } }))
-        .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener({ let k = key.clone(); move |w, e: &gpui_kit::MouseUpEvent, window, cx| if let Some(l) = w.opener.term_press.take() && w.term_link_at(&k, e.position, window) == Some(l.clone()) { w.opener.term = None; w.open_target(&l.target, crate::ui::opener::Source::Term(l.tid), e.position, window, cx); } }))
+        .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener({ let k = key.clone(); move |w, e: &gpui_kit::MouseUpEvent, window, cx| if let Some(l) = w.opener.term_press.take() && w.term_link_at(&k, e.position, window) == Some(l.clone()) { w.term_link_set(None, e.position, window, cx); w.open_target(&l.target, crate::ui::opener::Source::Term(l.tid), e.position, window, cx); } }))
         // press: a new selection; with shift, the current one grows to here, keeping its far end (like every macOS text view)
         .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, window, cx| {
             w.opener.term_press = if e.modifiers.platform { w.term_link_at(&k2, e.position, window) } else { None };
             if w.opener.term_press.is_some() { return }
+            // held still on a link: its menu, as a right-click (a finger has none)
+            if !e.modifiers.shift && let Some(l) = w.term_link_at(&k2, e.position, window) { w.term_hold(l, e.position, window, cx); }
             let Some(c) = w.term_surface(&k2).and_then(|s| cell_at(s, e.position, window)) else { return };
             let Some(line) = w.term_parser(&k2).map(|mut p| line_of(&mut p, c.0)) else { return };
             if let Some(s) = w.term_surface(&k2) { let at = (line, c.1); s.sel = Some(match s.sel { Some((a, b)) if e.modifiers.shift => { let (lo, hi) = if a <= b { (a, b) } else { (b, a) }; if at >= lo { (lo, at) } else { (hi, at) } } _ => (at, at) }); s.selecting = true; s.drag_out = 0.; }
@@ -343,6 +345,13 @@ impl Workspace {
         self.extend_term_sel(&k, e.position, window);
         if start { self.drag_scroll(k, cx); }
         cx.notify(); true
+    }
+    /// Whether the press on terminal `k` is still down where it began; it then selects nothing any more.
+    pub fn term_press_drop(&mut self, k: &str) -> bool {
+        if self.selecting_term().as_deref() != Some(k) { return false }
+        let Some(s) = self.term_surface(k) else { return false };
+        if s.sel.is_some_and(|(a, b)| a != b) { return false }
+        s.selecting = false; s.sel = None; s.drag_out = 0.; true
     }
     /// The button went up (wherever the pointer is): the selection is done, and copied when copy-on-select is on.
     pub fn term_drag_end(&mut self, cx: &mut Context<Self>) -> bool {

@@ -97,7 +97,7 @@ Copies the first selected item (or the open file) next to itself with a free Fin
 
 ## Open with Default App, Open in Tern, Open in Browser (0.18.0)
 
-- "Open with Default App" in the right-click menu of a file's row and of its tab opens it in the app the device uses for it. A file of another machine is downloaded first (as Download Here), then opened: changes made in that app stay in the downloaded copy.
+- "Open with Default App" in the right-click menu of a file's row and of its tab opens it in the app the device uses for it. A file of another machine is downloaded first (as Download Here), then opened: changes made in that app stay in the downloaded copy. A viewer of a Tern Server, who may only watch there, does not have it, nor the downloads.
 - An HTML file also has "Open in Tern" and "Open in Browser" (topic editor, "HTML files").
 
 ## Download Here and Download to…

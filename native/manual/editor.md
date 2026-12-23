@@ -410,13 +410,13 @@ Markdown files have a preview and HTML files open as pages (below). Mermaid diag
 
 ## Links in files (0.18.0)
 
-- Hold ⌘ over a web address, or a path of a file that is there: it is underlined; ⌘-click opens it. ⌘-click on code still goes to the declaration.
+- Hold ⌘ over a web address, or a path of a file that is there: it is underlined, and a file's full path shows by the pointer; ⌘-click opens it. ⌘-click on code still goes to the declaration.
 - Without a keyboard: right-click it: "Open Link", or for an address "Open in Tern" and "Open in Browser".
 - With "⌘-click adds a cursor" on (topic settings), use the right-click menu.
 
 ## HTML files (0.18.0)
 
-- "Open in Tern" (the Web panel) and "Open in Browser" (the device's default browser) are at the end of the breadcrumbs row, and in the right-click menus of its row and its tab. Styles, scripts and pictures beside it load; in Tern the page reloads when a file is saved.
+- "Open in Tern" (the Web panel) and "Open in Browser" (the device's default browser) are at the end of the breadcrumbs row, and in the right-click menus of its row and its tab. For a project on another machine both open it in Tern (the page is on that machine; a message says so). Where you may only watch (a viewer of a Tern Server) neither is offered. Styles, scripts and pictures beside it load; in Tern the page reloads when a file is saved.
 - The machine with the file serves it on its own localhost address under a random name while Tern runs, only that project's files (or, for a file outside the project, its folder), never hidden ones such as .env.
 - On another machine: "Open in Tern" only (the browser here cannot reach that machine's page).
 

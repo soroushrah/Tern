@@ -121,8 +121,11 @@ impl HoverProvider for Provider {
 }
 impl DefinitionProvider for Provider {
     /// (0.18.0) A web address, or a path that is there, is a link in any file; everything else goes to its declaration.
-    fn definitions(&self, text: &Rope, offset: usize, _: &mut Window, cx: &mut App) -> Task<anyhow::Result<Vec<LocationLink>>> {
+    fn definitions(&self, text: &Rope, offset: usize, window: &mut Window, cx: &mut App) -> Task<anyhow::Result<Vec<LocationLink>>> {
         use crate::core::opener;
+        // what ⌘ over the last link said goes; a file's full path shows once it is found (below)
+        let (ws, at_ptr, handle) = (self.ws.clone(), window.mouse_position(), window.window_handle());
+        window.defer(cx, { let ws = ws.clone(); move |window, cx| { let _ = ws.update(cx, |w, cx| w.editor_tip(None, at_ptr, window, cx)); } });
         let (line, at) = crate::ui::opener::line_at(text, offset); let code = crate::ui::opener::is_code(&self.path);
         let found = opener::links_at(&line, at, code);
         if found.is_empty() { return self.declarations(text, offset, cx) }
@@ -134,13 +137,18 @@ impl DefinitionProvider for Provider {
         if let Some((r, u)) = found.first().filter(|x| opener::is_web(&x.1)) { self.many.lock().unwrap().clear(); return Task::ready(Ok(link(r, u).into_iter().collect())) }
         let (root, near) = (self.root.clone(), self.path.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default());
         let (rest, many) = (self.declarations(text, offset, cx), self.many.clone());
-        cx.background_spawn(async move {
+        let looked = cx.background_spawn(async move {
             for (r, target) in &found {
                 let f = opener::resolve(&opener::Ask { target: target.clone(), root: root.clone(), near: vec![near.clone()], exact: true, ..Default::default() }).unwrap_or_default();
                 // (in code a folder is a module: `import './components'` goes to its declaration)
-                if f.kind == opener::Kind::File || (f.kind == opener::Kind::Dir && !code) { drop(rest); many.lock().unwrap().clear(); return Ok(link(r, target).into_iter().collect()) }
+                if f.kind == opener::Kind::File || (f.kind == opener::Kind::Dir && !code) { drop(rest); many.lock().unwrap().clear(); return Ok((f.paths.into_iter().next(), link(r, target).into_iter().collect::<Vec<_>>())) }
             }
-            rest.await
+            rest.await.map(|l| (None, l))
+        });
+        cx.spawn(async move |cx| {
+            let (path, links) = looked.await?;
+            if let Some(p) = path { let _ = cx.update_window(handle, |_, window, cx| { let _ = ws.update(cx, |w, cx| w.editor_tip(Some(&p), at_ptr, window, cx)); }); }
+            anyhow::Ok(links)
         })
     }
 }

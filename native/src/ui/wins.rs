@@ -1677,10 +1677,10 @@ impl Workspace {
             .when(!alone, |d| d.child(item("tm-new-window", if piece.kind == "view" { "Move to New Window" } else { "Move Tab to New Window" }).on_click(cx.listener(move |w, _, _, cx| { w.wins.tab_menu = None; w.move_to_new_window(p1.clone(), None, cx); cx.notify(); }))))
             .when(holder.is_some(), |d| d.child(item("tm-main-window", "Move to Main Window").on_click(cx.listener(move |w, _, _, cx| { w.wins.tab_menu = None; w.move_to_window(p2.clone(), MAIN, None, cx); w.win_front(MAIN, cx); }))))
             // (0.18.0) a file's: its page, and the app this device opens it with
-            .when(piece.kind == "file", |d| { let (f, f1, f2, f3) = (piece.id.clone(), piece.id.clone(), piece.id.clone(), piece.id.clone()); let page = crate::ui::opener::is_page(&f);
+            .when(piece.kind == "file" && crate::ui::opener::can_bring(&piece.id), |d| { let (f, f1, f2, f3) = (piece.id.clone(), piece.id.clone(), piece.id.clone(), piece.id.clone()); let page = crate::ui::opener::is_page(&f);
                 d.child(div().h(px(1.)).my(px(4.)).bg(t.bd))
                     .when(page, |d| d.child(item("tm-page-tern", "Open in Tern").on_click(cx.listener(move |w, _, _, cx| { w.wins.tab_menu = None; w.open_page(&f1, true, cx); cx.notify(); }))))
-                    .when(page && !crate::core::remote::is_remote(&f), |d| d.child(item("tm-page-browser", "Open in Browser").on_click(cx.listener(move |w, _, _, cx| { w.wins.tab_menu = None; w.open_page(&f2, false, cx); cx.notify(); }))))
+                    .when(page, |d| d.child(item("tm-page-browser", "Open in Browser").on_click(cx.listener(move |w, _, _, cx| { w.wins.tab_menu = None; w.open_page(&f2, false, cx); cx.notify(); }))))
                     .child(item("tm-app", "Open with Default App").on_click(cx.listener(move |w, _, _, cx| { w.wins.tab_menu = None; w.open_with_app(&f3, cx); cx.notify(); }))) })
             .when(piece.kind != "view", |d| d.child(div().h(px(1.)).my(px(4.)).bg(t.bd)).child(item("tm-close", "Close Tab").on_click(cx.listener(move |w, _, _, cx| { w.wins.tab_menu = None; w.piece_close(&p3, cx); cx.notify(); }))))
             .into_any_element())

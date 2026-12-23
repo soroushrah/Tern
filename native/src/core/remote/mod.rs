@@ -618,6 +618,16 @@ fn text_writer() -> Mutex<std::sync::mpsc::Sender<(String, (String, String))>> {
     } });
     Mutex::new(tx)
 }
+/// Said in a machine's welcome to a device that may only watch there.
+pub const ONLY_WATCHES: &str = "viewer";
+/// (0.18.0) Whether this device may only watch on a path's machine (as it was let in; a new role counts from the next
+/// connection, and the machine itself refuses in any case). Never connects: safe while drawing.
+pub fn only_watches(path: &str) -> bool {
+    let Some((id, _)) = split(path) else { return false };
+    // (busy: being started or connected right now: not known yet, never waited for)
+    let s = SVC.try_lock().ok().and_then(|g| g.clone());
+    s.is_some_and(|s| s.links.try_lock().ok().and_then(|m| m.get(id).cloned()).is_some_and(|l| l.has(ONLY_WATCHES)))
+}
 /// The home folder of a connected machine.
 pub fn home_of(id: &str) -> Option<String> { link(id).ok().and_then(|l| match l.state() { client::LinkState::Online { home, .. } => Some(home), _ => None }) }
 /// `call`, read as a type.
@@ -5035,6 +5045,7 @@ done
             let e3 = ev.clone(); let v = Link::open(vep.clone(), local(&p.hep), "Lead".into(), None, move |s, e| e3.lock().unwrap().push((s, e)));
             let a = link(&p, None, ev.clone());
             until(&o, |s| s.online()).await; until(&a, |s| s.online()).await; until(&v, |s| s.online()).await;
+            assert_eq!([&o, &a, &v].map(|l| l.has(super::ONLY_WATCHES)), [false, false, true], "a viewer's device knows it only watches");
             let user = |t: &str| serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":t}]}}).to_string();
             o.start("s-own", vec![], root.clone(), String::new()).await.unwrap();
             let list = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();

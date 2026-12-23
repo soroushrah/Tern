@@ -424,7 +424,8 @@ impl Workspace {
                     .child(act!("fm-relpath", "Copy Relative Path", "", move |w, _, _, cx| { let r = w.root(); let s = f3.strip_prefix(&format!("{r}/")).unwrap_or(&f3).to_string(); cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(s)); w.files.menu = None; w.flash("Relative path copied", cx); }));
             }
             // (0.9.1) another machine's files: to this Mac's downloads folder, or asked where (as a browser's Save As)
-            if remote && !on_root {
+            let can = crate::ui::opener::can_bring(&f4);
+            if remote && !on_root && can {
                 let (q1, q2) = (paths.clone(), paths.clone());
                 col = col.child(sep())
                     .child(act!("fm-download", "Download Here", "", move |w, _, _, cx| w.download_here(q1.clone(), cx)))
@@ -433,11 +434,11 @@ impl Workspace {
             // (0.14.0) a SQLite file opens as a database (TablePlus, DataGrip: a .db dropped or opened)
             if one && !on_root && crate::ui::dbkinds::db_file_engine(&f4).is_some() { let f9 = f4.clone(); col = col.child(act!("fm-opendb", "Open in Databases", "", move |w, _, window, cx| { w.files.menu = None; w.db_open_file(&f9, window, cx); })); }
             // (0.18.0) a page in Tern or the browser; any file in the app this device opens it with
-            if one && !on_root && !self.is_dir(&f4) {
+            if one && !on_root && can && !self.is_dir(&f4) {
                 let (g1, g2, g3) = (f4.clone(), f4.clone(), f4.clone());
                 if crate::ui::opener::is_page(&f4) {
                     col = col.child(act!("fm-page-tern", "Open in Tern", "", move |w, _, _, cx| { w.files.menu = None; w.open_page(&g1, true, cx); cx.notify(); }))
-                        .when(!remote, |c| c.child(act!("fm-page-browser", "Open in Browser", "", move |w, _, _, cx| { w.files.menu = None; w.open_page(&g2, false, cx); cx.notify(); })));
+                        .child(act!("fm-page-browser", "Open in Browser", "", move |w, _, _, cx| { w.files.menu = None; w.open_page(&g2, false, cx); cx.notify(); }));
                 }
                 col = col.child(act!("fm-app", "Open with Default App", "", move |w, _, _, cx| { w.files.menu = None; w.open_with_app(&g3, cx); cx.notify(); }));
             }
