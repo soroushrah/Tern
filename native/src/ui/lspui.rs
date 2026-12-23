@@ -43,7 +43,7 @@ fn defs_spots(d: Vec<lsp_files::Def>) -> Vec<Spot> { d.into_iter().map(|d| (d.pa
 
 /// One open editor's provider: completion, hover and definitions from its language's server (asked for each time:
 /// started again when it stopped), definitions from the symbol reader when there is none.
-pub struct Provider { hub: Arc<Hub>, tx: futures::channel::mpsc::UnboundedSender<Event>, root: String, pub path: String, lang_id: Option<&'static str>,
+pub struct Provider { hub: Arc<Hub>, tx: futures::channel::mpsc::UnboundedSender<Event>, root: String, own: String, pub path: String, lang_id: Option<&'static str>,
     /// the places of the last definitions answer (more than one: Tern lists them instead of opening the first)
     many: Arc<Mutex<Vec<Spot>>>,
     /// the window (a quick fix changes files; "No quick fixes here" is said there)
@@ -135,11 +135,11 @@ impl DefinitionProvider for Provider {
             Some(LocationLink { origin_selection_range: Some(lsp_types::Range { start: pos(r.start), end: pos(r.end) }), target_uri: format!("{}{}", crate::ui::opener::EDITOR_LINK, opener::percent_encode(target)).parse().ok()?, target_range: z, target_selection_range: z })
         };
         if let Some((r, u)) = found.first().filter(|x| opener::is_web(&x.1)) { self.many.lock().unwrap().clear(); return Task::ready(Ok(link(r, u).into_iter().collect())) }
-        let (root, near) = (self.root.clone(), self.path.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default());
+        let (root, own, near) = (self.root.clone(), self.own.clone(), self.path.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default());
         let (rest, many) = (self.declarations(text, offset, cx), self.many.clone());
         let looked = cx.background_spawn(async move {
             for (r, target) in &found {
-                let f = opener::resolve(&opener::Ask { target: target.clone(), root: root.clone(), near: vec![near.clone()], exact: true, ..Default::default() }).unwrap_or_default();
+                let f = opener::resolve(&opener::Ask { target: target.clone(), root: root.clone(), own: own.clone(), near: vec![near.clone()], exact: true, ..Default::default() }).unwrap_or_default();
                 // (in code a folder is a module: `import './components'` goes to its declaration)
                 if f.kind == opener::Kind::File || (f.kind == opener::Kind::Dir && !code) { drop(rest); many.lock().unwrap().clear(); return Ok((f.paths.into_iter().next(), link(r, target).into_iter().collect::<Vec<_>>())) }
             }
@@ -277,7 +277,7 @@ impl Workspace {
         // and the project's other servers for it (Laravel LSP): they hear the file too
         for x in self.lsp.extras(&root, path, &self.lsp_tx) { if let Some(i) = info { x.sync(path, i.lang_id, &state.read(cx).text().to_string()); } }
         self.lang.hints_on.set(self.saved.settings.inlay_hints);
-        let p = Rc::new(Provider { hub: self.lsp.clone(), tx: self.lsp_tx.clone(), root, path: path.to_string(), lang_id: info.map(|i| i.lang_id), many: Default::default(), ws: cx.weak_entity(),
+        let p = Rc::new(Provider { hub: self.lsp.clone(), tx: self.lsp_tx.clone(), root, own: self.worktree_at(path), path: path.to_string(), lang_id: info.map(|i| i.lang_id), many: Default::default(), ws: cx.weak_entity(),
             hints: self.lang.hints_on.clone(), state: state.downgrade(), hint_rows: Default::default() });
         if info.is_some() { self.lang.hint_rows.insert(path.to_string(), p.hint_rows.clone()); }
         let (ws, many, here) = (cx.weak_entity(), p.many.clone(), path.to_string());

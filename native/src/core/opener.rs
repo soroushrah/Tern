@@ -1,7 +1,8 @@
 //! (0.18.0) The one rule for opening what someone points at (a path in the chat, a terminal, a file, a Markdown
 //! preview), run where the project is. An absolute or `~/` path is that very file; a short one is looked for from the
-//! place it was written (`near`: the file's or terminal's folder), the project, then the session's folders (`dirs`);
-//! not there: the project's files whose path ends that way (the search index). `:12`, `:12:5`, `#L12` and `(12,5)`
+//! place it was written (`near`: the session's, file's or terminal's folder), the project's own copy it was written in
+//! (`own`: a session's worktree), the project, then the session's extra folders (`dirs`); not there: the files whose path
+//! ends that way (the search index), of that own copy first. `:12`, `:12:5`, `#L12` and `(12,5)`
 //! after it are the place in the file. Also: which words of a line are an address or a path (terminal, editor).
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -16,6 +17,8 @@ pub struct Ask {
     #[serde(default)] pub root: String,
     /// looked in before the project's folder
     #[serde(default)] pub near: Vec<String>,
+    /// the session's worktree it was written in: a copy of the project that comes before the project itself
+    #[serde(default)] pub own: String,
     /// looked in after it
     #[serde(default)] pub dirs: Vec<String>,
     /// only where it says (the underline under the pointer): no search for a path that ends that way
@@ -91,8 +94,8 @@ pub fn resolve_here(a: &Ask) -> Found {
         if p == "~" || p.starts_with("~/") { let f = tidy(&format!("{home}/{}", p[1..].trim_start_matches('/'))); if let Some(k) = look(&f) { return found(k, f, *l, *c) } continue }
         if p.starts_with('/') { let f = tidy(p); if let Some(k) = look(&f) { return found(k, f, *l, *c) } }
         // (a path from the project's top, `/docs/a.md`, as links in a repository's Markdown are: only when no such file)
-        for base in a.near.iter().chain(std::iter::once(&a.root)).chain(a.dirs.iter()).filter(|b| b.starts_with('/')) {
-            if p.starts_with('/') && *base != a.root { continue }
+        for base in a.near.iter().chain([&a.own, &a.root]).chain(a.dirs.iter()).filter(|b| b.starts_with('/')) {
+            if p.starts_with('/') && *base != a.root && *base != a.own { continue }
             let f = tidy(&format!("{base}/{p}")); if let Some(k) = look(&f) { return found(k, f, *l, *c) }
         }
     }
@@ -101,9 +104,11 @@ pub fn resolve_here(a: &Ask) -> Found {
         if p.starts_with(['/', '~']) { continue }
         let mut end = p.trim_end_matches('/'); while let Some(r) = end.strip_prefix("./").or_else(|| end.strip_prefix("../")) { end = r; }
         if end.is_empty() || end == "." || end == ".." { continue }
-        let (files, dir) = super::findex::ending(&a.root, end, MANY);
-        let full = |r: &String| format!("{}/{r}", a.root.trim_end_matches('/'));
+        for root in [&a.own, &a.root].into_iter().filter(|r| r.starts_with('/')) {
+        let (files, dir) = super::findex::ending(root, end, MANY);
+        let full = |r: &String| format!("{}/{r}", root.trim_end_matches('/'));
         match files.len() { 0 => if let Some(d) = dir { return found(Kind::Dir, full(&d), None, None) }, 1 => return found(Kind::File, full(&files[0]), *l, *c), _ => return Found { kind: Kind::Many, paths: files.iter().map(full).collect(), line: *l, col: *c } }
+        }
     }
     Found::default()
 }
@@ -114,7 +119,7 @@ pub fn host_call(a: &serde_json::Value) -> Result<serde_json::Value, String> { l
 pub fn resolve(a: &Ask) -> Result<Found, String> {
     let Some((id, root)) = super::remote::split(&a.root) else { return Ok(resolve_here(a)) };
     let host = |v: &Vec<String>| -> Vec<String> { v.iter().map(|d| super::remote::host_path(d)).collect() };
-    let ask = Ask { root: root.to_string(), near: host(&a.near), dirs: host(&a.dirs), target: super::remote::host_path(&a.target), ..a.clone() };
+    let ask = Ask { root: root.to_string(), near: host(&a.near), dirs: host(&a.dirs), own: super::remote::host_path(&a.own), target: super::remote::host_path(&a.target), ..a.clone() };
     let mut f = match super::remote::call(&a.root, "open_target", json!(ask)) {
         Ok(v) => serde_json::from_value::<Found>(v).map_err(|e| e.to_string())?,
         // an older Tern there (it answers a viewer "(viewer)" for a call it has not heard of): the place it says, as
@@ -137,10 +142,13 @@ fn as_written(a: &Ask, home: &str) -> Found {
 }
 /// The folder a program is in now, as the project's own path says it: the system answers with the real path, and a
 /// project opened through a link (`/tmp/x`) would have its files open as if they were outside it.
-pub fn cwd_in(pid: u32, root: &str) -> Option<String> {
+pub fn cwd_in(pid: u32, roots: &[&str]) -> Option<String> {
     let d = cwd_of_pid(pid)?;
-    let Some(real) = std::fs::canonicalize(root).ok().map(|p| p.to_string_lossy().to_string()) else { return Some(d) };
-    Some(match d.strip_prefix(&real) { Some(r) if !root.is_empty() && (r.is_empty() || r.starts_with('/')) => format!("{}{r}", root.trim_end_matches('/')), _ => d })
+    for root in roots.iter().filter(|r| r.starts_with('/')) {
+        let Ok(real) = std::fs::canonicalize(root) else { continue };
+        if let Some(r) = d.strip_prefix(&*real.to_string_lossy()) && (r.is_empty() || r.starts_with('/')) { return Some(format!("{}{r}", root.trim_end_matches('/'))) }
+    }
+    Some(d)
 }
 /// The folder a program is in now (a shell after `cd`).
 pub fn cwd_of_pid(pid: u32) -> Option<String> {
@@ -261,6 +269,12 @@ mod tests {
         assert_eq!(ask("docs/x.md", &format!("{r}/repo")), file(&r, "repo/docs/x.md", None, None));
         assert_eq!(ask("docs/x.md", &format!("{r}/src")), file(&r, "docs/x.md", None, None));
         assert_eq!(ask("only.md", &r), file(&o, "only.md", None, None), "a folder added to the session");
+        // written in a worktree (`own`): its copy, from a folder in it too, and by how a path ends; else the project's
+        let w = proj("order-wt"); std::fs::write(format!("{r}/src/main-only.rs"), "x").unwrap();
+        let own = |t: &str| resolve_here(&Ask { target: t.into(), root: r.clone(), own: w.clone(), near: vec![format!("{w}/a")], ..Default::default() });
+        for (t, f) in [("src/main.rs", "src/main.rs"), ("/docs/x.md", "docs/x.md"), ("src/deep.rs", "repo/src/deep.rs")] { assert_eq!(own(t), file(&w, f, None, None), "{t}"); }
+        assert_eq!(own("src/main-only.rs"), file(&r, "src/main-only.rs", None, None)); assert_eq!(own("main-only.rs"), file(&r, "src/main-only.rs", None, None));
+        let _ = std::fs::remove_dir_all(w);
         let h = std::env::var("HOME").unwrap(); assert_eq!(at(&r, "~").paths, vec![tidy(&h)]);
         for d in [r, o] { let _ = std::fs::remove_dir_all(d); }
     }
@@ -282,6 +296,8 @@ mod tests {
         let many = get(ask("mod.rs:8")); assert_eq!((many.kind, many.line, many.paths), (Kind::Many, Some(8), vec![far(&format!("{r}/a/mod.rs")), far(&format!("{r}/b/mod.rs"))]));
         let d = get(ask("repo/src/")); assert_eq!((d.kind, d.paths), (Kind::Dir, vec![far(&format!("{r}/repo/src"))]));
         assert_eq!(get(ask("both.txt")).paths, [far(&format!("{r}/both.txt"))]); assert_eq!(get(ask("only.md")).paths, [far(&format!("{o}/only.md"))]);
+        // a session's worktree there: its own copy first, also when found by how the path ends
+        for t in ["src/main.rs", "src/deep.rs"] { let f = get(Ask { own: far(&o), near: vec![far(&o)], ..ask(t) }); assert!(f.kind == Kind::File && f.paths[0].starts_with(&far(&o)), "{t}: {f:?}"); }
         // a terminal there: the folder it was opened in, then the one its shell went to
         assert_eq!(get(Ask { near: vec![far(&format!("{r}/repo/src"))], ..ask("both.txt") }).paths, [far(&format!("{r}/repo/src/both.txt"))]);
         remote::pty_open("op-far", &far(&r), Some("cd repo/src && sleep 60; true".into()), 24, 80, None).unwrap();

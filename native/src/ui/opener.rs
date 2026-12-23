@@ -49,17 +49,21 @@ fn other_scheme(s: &str) -> bool { let l = s.to_ascii_lowercase(); !l.starts_wit
 fn only_tern(w: &Workspace, url: &str) -> bool { opener::is_loopback(url) && remote::is_remote(&w.root()) }
 
 impl Workspace {
+    /// The worktree of one of the project's sessions that a path is in ("": none): that session's copy of the project.
+    pub fn worktree_at(&self, path: &str) -> String {
+        self.project().into_iter().flat_map(|p| &p.sessions).filter_map(|s| s.wt.as_ref()).map(|w| w.path.trim_end_matches('/')).find(|w| path.strip_prefix(w).is_some_and(|r| !w.is_empty() && (r.is_empty() || r.starts_with('/')))).unwrap_or("").to_string()
+    }
     /// What to ask for a path written at `from`.
     fn open_ask(&self, target: &str, from: &Source, exact: bool) -> Ask {
         let root = self.root();
         let mut a = Ask { target: target.to_string(), root: root.clone(), exact, ..Default::default() };
         match from {
-            Source::Chat(sid) => { let s = self.sess(sid); let cwd = self.cwd_for(sid); if !cwd.is_empty() && cwd != root { a.dirs.push(cwd); } if let Some(s) = s { a.dirs.extend(s.add_dirs.iter().cloned()); } }
-            Source::File(p) => a.near.push(parent(p)),
+            Source::Chat(sid) => { let s = self.sess(sid); let cwd = self.cwd_for(sid); a.own = self.worktree_at(&cwd); if !cwd.is_empty() && cwd != root { a.near.push(cwd); } if let Some(s) = s { a.dirs.extend(s.add_dirs.iter().cloned()); } }
+            Source::File(p) => { a.own = self.worktree_at(p); a.near.push(parent(p)); }
             Source::Term(id) => if let Some(x) = self.terms.iter().find(|x| &x.id == id) {
-                a.tid = id.clone();
+                a.tid = id.clone(); a.own = self.worktree_at(&x.cwd);
                 // the folder of what runs in it now (the shell after `cd`); on another machine that one finds it by `tid`
-                if let Some(d) = x.pty.as_ref().and_then(|p| p.master.as_ref()).and_then(|m| m.process_group_leader()).and_then(|p| opener::cwd_in(p as u32, &root)) { a.near.push(d); }
+                if let Some(d) = x.pty.as_ref().and_then(|p| p.master.as_ref()).and_then(|m| m.process_group_leader()).and_then(|p| opener::cwd_in(p as u32, &[&a.own, &root])) { a.near.push(d); }
                 a.near.push(x.cwd.clone());
             }
         }

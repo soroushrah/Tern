@@ -152,6 +152,24 @@ fn cmd_click_on_code_still_goes_to_the_declaration(cx: &mut TestAppContext) {
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&f, window, cx))).unwrap(); frame(cx, h); frame(cx, h);
     let at = text_at(cx, &ws, &f, "data/x"); cmd_click(cx, h, at); assert_eq!(active(cx, &ws), format!("{root}/data/x.json"));
 }
+/// A session in its own worktree, and a terminal there, open that copy; what only the main folder has still opens.
+#[gpui_kit::test]
+fn a_worktree_sessions_paths_open_its_own_copy(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind": "text", "text": "`src/a.rs:2` is it"}]), json!({})); let root = own_folder(&mut st, "op-wt"); let wt = format!("{}-wt", root.trim_end_matches('/'));
+    for d in [&root, &wt] { std::fs::create_dir_all(format!("{d}/src/deep")).unwrap(); for f in ["src/a.rs", "src/deep/b.rs"] { std::fs::write(format!("{d}/{f}"), "1\n2\n3\n").unwrap(); } }
+    std::fs::write(format!("{root}/src/main-only.rs"), "1\n").unwrap();
+    st["projects"][0]["sessions"][0]["wt"] = json!({"path": wt, "branch": "w", "base": "main", "baseSha": ""});
+    let (h, ws) = open(cx, st); frame(cx, h);
+    click_reply(cx, h); wait_for(cx, h, "its own copy", |cx| active(cx, &ws) == format!("{wt}/src/a.rs"));
+    let go = |cx: &mut TestAppContext, t: &str, s: crate::ui::opener::Source| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_target(t, s, point(px(300.), px(300.)), window, cx))).unwrap(); };
+    let sess = || crate::ui::opener::Source::Chat("s".into());
+    go(cx, "deep/b.rs", sess()); wait_for(cx, h, "found by its end, in its own copy", |cx| active(cx, &ws) == format!("{wt}/src/deep/b.rs"));
+    go(cx, "src/main-only.rs", sess()); wait_for(cx, h, "the project's, as its copy has none", |cx| active(cx, &ws) == format!("{root}/src/main-only.rs"));
+    terminal(cx, h, &ws, &format!("{wt}/src/deep"), "src/a.rs:3\r\n");
+    go(cx, "src/a.rs:3", crate::ui::opener::Source::Term("t1".into())); wait_for(cx, h, "a terminal's own copy", |cx| active(cx, &ws) == format!("{wt}/src/a.rs"));
+    go(cx, "src/deep/b.rs", crate::ui::opener::Source::File(format!("{wt}/src/a.rs"))); wait_for(cx, h, "a file's own copy", |cx| active(cx, &ws) == format!("{wt}/src/deep/b.rs"));
+    for d in [root, wt] { let _ = std::fs::remove_dir_all(d); }
+}
 /// The pointer rests at a point.
 fn rest(cx: &mut TestAppContext, h: AnyWindowHandle, at: Point<Pixels>, modifiers: Modifiers) {
     cx.update_window(h, |_, window, cx| window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers }), cx)).unwrap();

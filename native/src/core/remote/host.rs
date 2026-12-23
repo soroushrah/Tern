@@ -1049,7 +1049,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, mut args } if f == "open_target" => {
             let tid = args["tid"].as_str().unwrap_or("").to_string();
             let pid = (!tid.is_empty()).then(|| { let m = inner.sess.lock().unwrap(); m.get(&format!("{guest}/pty:{tid}")).or_else(|| m.get(&srv_key(&tid))).filter(|s| !s.done).map(|s| s.pid) }).flatten();
-            blocking(move || { let root = args["root"].as_str().unwrap_or("").to_string(); if let (Some(d), Some(n)) = (pid.and_then(|p| crate::core::opener::cwd_in(p, &root)), args["near"].as_array_mut()) { n.insert(0, json!(d)); } call(&f, &args) }).await?
+            blocking(move || { let at = |k: &str| args[k].as_str().unwrap_or("").to_string(); let (own, root) = (at("own"), at("root")); if let (Some(d), Some(n)) = (pid.and_then(|p| crate::core::opener::cwd_in(p, &[&own, &root])), args["near"].as_array_mut()) { n.insert(0, json!(d)); } call(&f, &args) }).await?
         }
         Op::Call { f, args } => { let g = guest.to_string(); let _ = g; blocking(move || call(&f, &args)).await? }
         Op::PtyOpen { tid, cwd, cmd, rows, cols, task_env, java_home, android_home } => {

@@ -1113,7 +1113,8 @@ When a new bug is reported and fixed, add it here in the same change.
     found", a path with spaces was no link. The chat, terminals, files and previews all go through `open_target`
     (`ui/opener.rs`), resolved where the project is (`core/opener.rs`); no place opens a path or a web link by itself
     (`cx.open_url` is only for Tern's own fixed pages and sign-ins). A shell's folder is said as the project's own path
-    does (`cwd_in`: a project opened through a link). Tests: `uitests_open`, `core::opener`.
+    does (`cwd_in`: a project opened through a link). The session's or terminal's own folder comes first: a worktree session
+    opens its own copy, never the main one (also when the file is found by how its path ends). Tests: `uitests_open`, `core::opener`.
 260. **Texts draw with Tern's own colours** (0.18.0, found before the release): links in the chat had become plain text
     colour and a table's header almost black on black, because the UI library copies its colours before Tern sets them.
     After changing a theme colour, `ctheme::apply` ends with `sync_base`. Look at a real picture (dark and light, the
