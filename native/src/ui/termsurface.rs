@@ -268,7 +268,10 @@ pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInter
                 match to_app { Some(b) => w.term_send(&k1, &b), None => if let Some(mut p) = w.term_parser(&k1) { scroll_view(&mut p, whole); } }
             }
             cx.notify(); }))
-        // (0.18.0) ⌘ over an address or a path underlines it, ⌘-click opens it, a right-click has its menu
+        // (0.18.0) ⌘ over an address or a path underlines it, ⌘-click opens it, a right-click (a finger held: `touch_hold`)
+        // has its menu
+        .hover_listener_mode(gpui_kit::HoverListenerMode::InputModalityIndependent)
+        .on_hover(cx.listener(|w, on: &bool, _, cx| if !on { w.link_left(cx); }))
         .on_mouse_move(cx.listener({ let k = key.clone(); move |w, e: &gpui_kit::MouseMoveEvent, window, cx| { let l = if e.modifiers.platform && e.pressed_button.is_none() { w.term_link_at(&k, e.position, window) } else { None }; w.term_link_set(l, e.position, window, cx); } }))
         .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener({ let k = key.clone(); move |w, e: &gpui_kit::MouseDownEvent, window, cx| if let Some(l) = w.term_link_at(&k, e.position, window) { cx.stop_propagation(); w.link_menu(&l.target, crate::ui::opener::Source::Term(l.tid.clone()), e.position, window, cx); } }))
         .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener({ let k = key.clone(); move |w, e: &gpui_kit::MouseUpEvent, window, cx| if let Some(l) = w.opener.term_press.take() && w.term_link_at(&k, e.position, window) == Some(l.clone()) { w.term_link_set(None, e.position, window, cx); w.open_target(&l.target, crate::ui::opener::Source::Term(l.tid), e.position, window, cx); } }))
@@ -276,8 +279,6 @@ pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInter
         .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, window, cx| {
             w.opener.term_press = if e.modifiers.platform { w.term_link_at(&k2, e.position, window) } else { None };
             if w.opener.term_press.is_some() { return }
-            // held still on a link: its menu, as a right-click (a finger has none)
-            if !e.modifiers.shift && let Some(l) = w.term_link_at(&k2, e.position, window) { w.term_hold(l, e.position, window, cx); }
             let Some(c) = w.term_surface(&k2).and_then(|s| cell_at(s, e.position, window)) else { return };
             let Some(line) = w.term_parser(&k2).map(|mut p| line_of(&mut p, c.0)) else { return };
             if let Some(s) = w.term_surface(&k2) { let at = (line, c.1); s.sel = Some(match s.sel { Some((a, b)) if e.modifiers.shift => { let (lo, hi) = if a <= b { (a, b) } else { (b, a) }; if at >= lo { (lo, at) } else { (hi, at) } } _ => (at, at) }); s.selecting = true; s.drag_out = 0.; }
@@ -329,6 +330,17 @@ pub fn drag_follow(ws: gpui_kit::WeakEntity<Workspace>) -> impl IntoElement {
     }).absolute().size_0()
 }
 
+/// A finger held on a link of terminal `id` opens its menu. The system's own long press: a mouse press never is one, so
+/// pressing, waiting and then dragging still selects text.
+pub fn touch_hold(ws: gpui_kit::WeakEntity<Workspace>, id: String) -> impl IntoElement {
+    gpui_kit::canvas(|_, _, _| {}, move |_, _, window, _| {
+        window.on_mouse_event(move |e: &gpui_kit::LongPressEvent, phase, window, cx| {
+            if phase != gpui_kit::DispatchPhase::Bubble || e.phase != gpui_kit::TouchPhase::Started || window.default_prevented() { return }
+            if ws.update(cx, |w, cx| w.term_touch_hold(&id, e.start_position, window, cx)).unwrap_or(false) { window.prevent_default(); cx.stop_propagation(); }
+        });
+    }).absolute().size_0()
+}
+
 impl Workspace {
     /// The terminal surface a drag is selecting in, if any.
     fn selecting_term(&self) -> Option<String> {
@@ -345,13 +357,6 @@ impl Workspace {
         self.extend_term_sel(&k, e.position, window);
         if start { self.drag_scroll(k, cx); }
         cx.notify(); true
-    }
-    /// Whether the press on terminal `k` is still down where it began; it then selects nothing any more.
-    pub fn term_press_drop(&mut self, k: &str) -> bool {
-        if self.selecting_term().as_deref() != Some(k) { return false }
-        let Some(s) = self.term_surface(k) else { return false };
-        if s.sel.is_some_and(|(a, b)| a != b) { return false }
-        s.selecting = false; s.sel = None; s.drag_out = 0.; true
     }
     /// The button went up (wherever the pointer is): the selection is done, and copied when copy-on-select is on.
     pub fn term_drag_end(&mut self, cx: &mut Context<Self>) -> bool {

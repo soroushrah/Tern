@@ -306,6 +306,7 @@ impl Workspace {
     }
     /// Open a file at a place, as a place of Back / Forward (a file of another machine: the place is taken when it comes).
     pub fn jump_to(&mut self, path: &str, j: Jump, window: &mut Window, cx: &mut Context<Self>) {
+        let path = &self.own_path(path);
         self.open_file(path, window, cx);
         self.jump_in(path, j, window, cx);
     }

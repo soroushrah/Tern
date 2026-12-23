@@ -23,8 +23,8 @@ pub struct OpenerState { pub pop: Option<(Pop, Point<Pixels>)>, /** the newest c
     pub term: Option<TermLink>, pub term_press: Option<TermLink>,
     /// what the pointer with ⌘ over a link of a terminal or an editor says: the file's full path, its place, its window
     pub tip: Option<(AnyView, Point<Pixels>, u64)>,
-    /// a press held on a terminal's link (the newest press counts)
-    hold: u64,
+    /// the pointer is still over the editor whose link is being looked up (its answer comes a moment later)
+    tip_ok: bool,
     /// a folder being shown in the tree (its row may come later)
     pub tree_show: Option<String> }
 #[derive(Clone, PartialEq, Debug)]
@@ -173,7 +173,8 @@ impl Workspace {
     /// The same for a file's link in an editor, already looked up (`path`; None: the pointer is on something else).
     pub fn editor_tip(&mut self, path: Option<&str>, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         // ⌘ let go meanwhile: nothing to say any more
-        let v = path.filter(|_| window.modifiers().platform).map(|p| { let t = self.theme(); tip_view(shown(p), None, t, cx) });
+        if path.is_none() { self.opener.tip_ok = true; }
+        let v = path.filter(|_| self.opener.tip_ok && window.modifiers().platform).map(|p| { let t = self.theme(); tip_view(shown(p), None, t, cx) });
         if v.is_none() && self.opener.tip.is_none() { return }
         self.opener.tip = None; if let Some(v) = v { self.tip_show(v, at, window); } cx.notify();
     }
@@ -182,17 +183,24 @@ impl Workspace {
         let (v, at, win) = self.opener.tip.clone()?;
         (win == self.wins.layer || self.wins.get(self.wins.layer).is_none()).then(|| popup_at(at + gpui_kit::point(px(6.), px(18.)), div().child(v)))
     }
-    /// A press on a terminal's link held still (a finger's right-click): its menu.
-    pub fn term_hold(&mut self, l: TermLink, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        self.opener.hold += 1; let n = self.opener.hold;
-        cx.spawn_in(window, async move |w, cx| {
-            cx.background_executor().timer(crate::ui::tablift::HOLD).await;
-            let _ = w.update_in(cx, |w, window, cx| {
-                // let go, or moved (text being selected): no hold
-                if w.opener.hold != n || !w.term_press_drop(&l.tid) { return }
-                w.link_menu(&l.target, Source::Term(l.tid.clone()), at, window, cx);
-            });
-        }).detach();
+    /// The pointer left the terminal, or the window went to the back: no link is under it any more.
+    pub fn link_left(&mut self, cx: &mut Context<Self>) {
+        self.opener.tip_ok = false;
+        if self.opener.tip.take().is_some() | self.opener.term.take().is_some() { cx.notify(); }
+    }
+    /// The pointer left an editor (said a moment later: what a terminal shows by then is its own).
+    pub fn editor_left(&mut self, cx: &mut Context<Self>) { if self.opener.term.is_none() { self.link_left(cx); } }
+    /// A finger held on a terminal's link: its menu (a mouse has its right button). False: no link there.
+    pub fn term_touch_hold(&mut self, id: &str, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.layers_cover { return false }
+        let Some(l) = self.term_link_at(id, at, window) else { return false };
+        self.link_menu(&l.target, Source::Term(l.tid.clone()), at, window, cx); true
+    }
+    /// A path of this computer as the project (or a session's worktree) names it (core/opener.rs `in_roots`).
+    pub fn own_path(&self, path: &str) -> String {
+        if remote::is_remote(path) { return path.to_string() }
+        let root = self.root(); let wts = self.project().into_iter().flat_map(|p| &p.sessions).filter_map(|s| s.wt.as_ref()).map(|w| w.path.as_str());
+        opener::in_roots(path, &wts.chain([root.as_str()]).collect::<Vec<_>>())
     }
     /// A link's menu.
     pub fn link_pop_view(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {

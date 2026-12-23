@@ -89,7 +89,8 @@ pub fn resolve_here(a: &Ask) -> Found {
     if a.target.len() > 4096 || a.target.contains(['\0', '\n']) { return Found::default() }
     let home = std::env::var("HOME").unwrap_or_default();
     let all = readings(&a.target);
-    let found = |k, p: String, l, c| Found { kind: k, paths: vec![p], line: l, col: c };
+    let roots: Vec<&str> = [&a.own, &a.root].into_iter().chain(&a.dirs).map(String::as_str).collect();
+    let found = |k, p: String, l, c| Found { kind: k, paths: vec![in_roots(&p, &roots)], line: l, col: c };
     for (p, l, c) in &all {
         if p == "~" || p.starts_with("~/") { let f = tidy(&format!("{home}/{}", p[1..].trim_start_matches('/'))); if let Some(k) = look(&f) { return found(k, f, *l, *c) } continue }
         if p.starts_with('/') { let f = tidy(p); if let Some(k) = look(&f) { return found(k, f, *l, *c) } }
@@ -140,16 +141,20 @@ fn as_written(a: &Ask, home: &str) -> Found {
     let p = if let Some(r) = p.strip_prefix("~/") { format!("{home}/{r}") } else if p.starts_with('/') { p } else { tidy(&format!("{}/{p}", a.near.first().unwrap_or(&a.root))) };
     Found { kind: Kind::File, paths: vec![p], line, col }
 }
-/// The folder a program is in now, as the project's own path says it: the system answers with the real path, and a
-/// project opened through a link (`/tmp/x`) would have its files open as if they were outside it.
-pub fn cwd_in(pid: u32, roots: &[&str]) -> Option<String> {
-    let d = cwd_of_pid(pid)?;
-    for root in roots.iter().filter(|r| r.starts_with('/')) {
-        let Ok(real) = std::fs::canonicalize(root) else { continue };
-        if let Some(r) = d.strip_prefix(&*real.to_string_lossy()) && (r.is_empty() || r.starts_with('/')) { return Some(format!("{}{r}", root.trim_end_matches('/'))) }
-    }
-    Some(d)
+/// A path here as one of these folders says it: a project opened through a link (`/tmp/x`) has its files under that name,
+/// while programs, language servers and the system say the real one (`/private/tmp/x/a.rs`). Without this the same file
+/// opens a second time, as one outside the project. In none of them (or not there): as it is. Reads the disk only for a
+/// path that is not in one of them as written.
+pub fn in_roots(path: &str, roots: &[&str]) -> String {
+    let under = |p: &str, r: &str| p.strip_prefix(r.trim_end_matches('/')).filter(|x| x.is_empty() || x.starts_with('/')).map(str::to_string);
+    let roots: Vec<&str> = roots.iter().copied().filter(|r| r.len() > 1 && r.starts_with('/')).collect();
+    if !path.starts_with('/') || roots.iter().any(|r| under(path, r).is_some()) { return path.to_string() }
+    let real = |p: &str| std::fs::canonicalize(p).ok().map(|p| p.to_string_lossy().to_string());
+    let Some(p) = (!roots.is_empty()).then(|| real(path)).flatten() else { return path.to_string() };
+    roots.iter().find_map(|r| under(&p, &real(r)?).map(|x| format!("{}{x}", r.trim_end_matches('/')))).unwrap_or_else(|| path.to_string())
 }
+/// The folder a program is in now, as the project's own path says it.
+pub fn cwd_in(pid: u32, roots: &[&str]) -> Option<String> { cwd_of_pid(pid).map(|d| in_roots(&d, roots)) }
 /// The folder a program is in now (a shell after `cd`).
 pub fn cwd_of_pid(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")] { return std::fs::read_link(format!("/proc/{pid}/cwd")).ok().map(|p| p.to_string_lossy().to_string()) }
@@ -310,6 +315,18 @@ mod tests {
     fn an_older_machine_opens_the_place_as_written() {
         let f = |t: &str, near: &[&str]| { let r = as_written(&Ask { target: t.into(), root: "/p".into(), near: near.iter().map(|x| x.to_string()).collect(), ..Default::default() }, "/h"); (r.paths[0].clone(), r.line) };
         assert_eq!(f("src/a.rs:3", &[]), ("/p/src/a.rs".into(), Some(3))); assert_eq!(f("b.md", &["/p/docs"]), ("/p/docs/b.md".into(), None)); assert_eq!(f("~/x.md", &[]), ("/h/x.md".into(), None)); assert_eq!(f("/q/a.rs", &[]), ("/q/a.rs".into(), None));
+    }
+    #[test]
+    fn a_project_opened_through_a_link_keeps_its_own_name() {
+        let r = proj("real"); let real = std::fs::canonicalize(&r).unwrap().to_string_lossy().to_string();
+        let l = format!("{r}-link"); let _ = std::fs::remove_file(&l); std::os::unix::fs::symlink(&r, &l).unwrap();
+        assert_eq!(at(&l, &format!("{real}/src/main.rs:3")), file(&l, "src/main.rs", Some(3), None), "the real path is the project's file");
+        assert_eq!(at(&real, &format!("{l}/src/main.rs")), file(&real, "src/main.rs", None, None), "and the other way");
+        let ask = Ask { target: "main.rs".into(), root: l.clone(), near: vec![format!("{real}/src")], ..Default::default() }; assert_eq!(resolve_here(&ask), file(&l, "src/main.rs", None, None));
+        assert_eq!(in_roots(&real, &[&l]), l); assert_eq!(in_roots(&format!("{l}/gone.rs"), &[&l]), format!("{l}/gone.rs"));
+        // another folder, one that only begins the same, and no project: as they are
+        for (p, roots) in [("/usr/bin/env", vec![l.as_str()]), (l.as_str(), vec![r.as_str(), ""]), (l.as_str(), vec!["/", ""])] { let want = if roots[0] == r { r.clone() } else { p.to_string() }; assert_eq!(in_roots(p, &roots), want); }
+        let _ = std::fs::remove_file(l); let _ = std::fs::remove_dir_all(r);
     }
     #[test]
     fn links_in_a_line() {

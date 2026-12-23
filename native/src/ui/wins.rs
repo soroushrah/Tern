@@ -1024,6 +1024,7 @@ impl Workspace {
     }
     /// A Tern window came to the front or went to the back: Tern is "in front" while any of its windows is.
     pub fn win_activation(&mut self, id: u64, on: bool, cx: &mut Context<Self>) {
+        if !on { self.link_left(cx); }
         let before = !self.wins.active.is_empty();
         if on { self.wins.active.insert(id); self.set_in_use(id); } else { self.wins.active.remove(&id); }
         self.wins_full_check();

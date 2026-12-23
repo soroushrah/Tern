@@ -387,6 +387,8 @@ impl Workspace {
     }
     /// A folder opens as a project; a file opens in the project that holds it (or its folder as a new project).
     pub fn open_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let roots: Vec<&str> = self.saved.projects.iter().map(|x| x.root.as_str()).collect();
+        let path = &crate::core::opener::in_roots(path, &roots);
         let p = std::path::Path::new(path);
         if p.is_dir() { self.open_project_from(path, cx); return }
         if p.is_file() {
@@ -471,7 +473,7 @@ impl Workspace {
         if open { self.tree.load(path); }
         self.persist();
     }
-    pub fn open_file(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) { self.open_file_nav(path, window, cx, true) }
+    pub fn open_file(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) { let p = self.own_path(path); self.open_file_nav(&p, window, cx, true) }
     /// Back / Forward (⌘⌥← →): where you were in which file.
     pub fn nav_back(&mut self, d: i32, window: &mut Window, cx: &mut Context<Self>) {
         self.nav_record(cx);
@@ -1385,7 +1387,7 @@ impl Workspace {
         v.extend(self.recent_menu_view(&t, window, cx));
         v.extend(self.quit_card(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.tab_menu_view(&t, window, cx));
-        v.extend(self.link_pop_view(&t, cx)); v.extend(self.link_tip_view());
+        v.extend(self.link_pop_view(&t, cx));
         // what covers a page (it hides meanwhile); the small signs below do not
         let was = std::mem::replace(&mut self.layers_cover, !v.is_empty());
         // Esc must reach it: when what had the keyboard is gone (a closed form, a page), the window has it (looked at
@@ -1393,6 +1395,7 @@ impl Workspace {
         if self.layers_cover && !was {
             cx.spawn_in(window, async move |w, cx| { let _ = w.update_in(cx, |w, window, cx| if w.layers_cover && let Some(f) = w.wins.root_focus.clone() && !f.contains_focused(window, cx) { window.focus(&f, cx); }); }).detach();
         }
+        v.extend(self.link_tip_view());
         v.extend(self.chord_hint(&t).into_iter().map(|e| e.into_any_element()));
         v.extend(self.zen_button(&t, cx));
         v

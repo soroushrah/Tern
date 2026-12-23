@@ -187,6 +187,11 @@ fn the_pointer_over_a_link_says_the_files_full_path(cx: &mut TestAppContext) {
     // a terminal, with ⌘
     terminal(cx, h, &ws, &format!("{root}/docs"), "at other/b.txt:2 oops\r\n"); let at = cell(cx, h, &ws, 0, 6);
     rest(cx, h, at, CMD); assert!(drawn(cx, h, &tip)); rest(cx, h, at, Default::default()); assert!(!drawn(cx, h, &tip));
+    // it covers nothing (an open web page stays), and goes with the pointer or when the window goes to the back
+    rest(cx, h, at, CMD); assert!(drawn(cx, h, &tip) && !cx.read(|cx| ws.read(cx).layers_cover)); let out = point(px(700.), px(5.));
+    rest(cx, h, out, CMD); assert!(!drawn(cx, h, &tip) && cx.read(|cx| ws.read(cx).opener.term.is_none()), "left the terminal");
+    let on = text_at(cx, &ws, &f, "other/b"); rest(cx, h, on, CMD); assert!(drawn(cx, h, &tip)); rest(cx, h, out, CMD); assert!(!drawn(cx, h, &tip), "left the editor");
+    rest(cx, h, at, CMD); assert!(drawn(cx, h, &tip)); cx.update(|cx| ws.update(cx, |w, cx| w.win_activation(crate::ui::wins::MAIN, false, cx))); assert!(!drawn(cx, h, &tip), "the window in the back");
 }
 #[gpui_kit::test]
 fn the_pointer_over_a_tools_file_says_its_full_path(cx: &mut TestAppContext) {
@@ -196,19 +201,35 @@ fn the_pointer_over_a_tools_file_says_its_full_path(cx: &mut TestAppContext) {
     let b = probe_of("tf:src/deep.rs"); rest(cx, h, b.center(), Default::default()); assert!(drawn(cx, h, &format!("tip:{root}/src/deep.rs")));
 }
 #[gpui_kit::test]
-fn holding_a_terminals_link_opens_its_menu(cx: &mut TestAppContext) {
+fn a_finger_held_on_a_terminals_link_opens_its_menu(cx: &mut TestAppContext) {
     let (h, ws, root) = chat(cx, "op-hold", "hi");
     terminal(cx, h, &ws, &format!("{root}/repo"), "  --> src/deep.rs:2:1 oops\r\n");
     let (at, far) = (cell(cx, h, &ws, 0, 9), cell(cx, h, &ws, 0, 16));
     let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); };
-    let down = |p| PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: p, modifiers: Default::default(), click_count: 1, first_mouse: false });
-    let up = |p| PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: p, modifiers: Default::default(), click_count: 1 });
-    let later = |cx: &mut TestAppContext| { cx.executor().advance_clock(crate::ui::tablift::HOLD * 2); cx.run_until_parked(); frame(cx, h); };
-    // a short press, and a press that selects text: no menu
-    ev(cx, down(at)); ev(cx, up(at)); later(cx); assert!(!drawn(cx, h, "lm-menu"));
-    ev(cx, down(at)); ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: far, pressed_button: Some(MouseButton::Left), modifiers: Default::default() })); later(cx); assert!(!drawn(cx, h, "lm-menu")); ev(cx, up(far));
-    ev(cx, down(at)); later(cx); wait_for(cx, h, "its menu", |cx| cx.read(|cx| ws.read(cx).opener.pop.is_some())); ev(cx, up(at)); assert!(drawn(cx, h, "lm-menu"), "it stays when let go");
+    let press = |cx: &mut TestAppContext, p| ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: p, modifiers: Default::default(), click_count: 1, first_mouse: false }));
+    let later = |cx: &mut TestAppContext| { cx.executor().advance_clock(std::time::Duration::from_secs(2)); cx.run_until_parked(); frame(cx, h); };
+    // a mouse pressed, held, then dragged: it selects, whatever is under it
+    press(cx, at); later(cx); assert!(!drawn(cx, h, "lm-menu"));
+    ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: far, pressed_button: Some(MouseButton::Left), modifiers: Default::default() }));
+    ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: far, modifiers: Default::default(), click_count: 1 })); later(cx);
+    assert_eq!(cx.read(|cx| ws.read(cx).terms[0].surf.sel), Some(((0, 9), (0, 16)))); assert!(!drawn(cx, h, "lm-menu"));
+    // a finger: a tap has no menu, held it has, and it stays when lifted
+    let touch = |cx: &mut TestAppContext, n: u64, phase| ev(cx, PlatformInput::Touch(gpui_kit::TouchEvent { id: gpui_kit::TouchId(n), phase, position: at, ..Default::default() }));
+    touch(cx, 1, gpui_kit::TouchPhase::Started); touch(cx, 1, gpui_kit::TouchPhase::Ended); later(cx); assert!(!drawn(cx, h, "lm-menu"));
+    touch(cx, 2, gpui_kit::TouchPhase::Started); later(cx); wait_for(cx, h, "its menu", |cx| cx.read(|cx| ws.read(cx).opener.pop.is_some())); touch(cx, 2, gpui_kit::TouchPhase::Ended); assert!(drawn(cx, h, "lm-menu"), "it stays");
     click(cx, h, "lm-open"); assert_eq!(active(cx, &ws), format!("{root}/repo/src/deep.rs"));
+}
+/// A project opened through a link: a real path (from a program, a language server, Finder) is its own file, one tab.
+#[gpui_kit::test]
+fn a_real_path_in_a_linked_project_is_its_own_file(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({})); let real = own_folder(&mut st, "op-link"); std::fs::write(format!("{real}/a.rs"), "1\n2\n").unwrap();
+    let real = std::fs::canonicalize(&real).unwrap().to_string_lossy().to_string(); let link = format!("{real}-link"); let _ = std::fs::remove_file(&link); std::os::unix::fs::symlink(&real, &link).unwrap();
+    st["projects"][0]["root"] = json!(link); let (h, ws) = open(cx, st); frame(cx, h); let (r, l) = (format!("{real}/a.rs"), format!("{link}/a.rs"));
+    let run = |cx: &mut TestAppContext, f: &dyn Fn(&mut Workspace, &mut gpui_kit::Window, &mut gpui_kit::Context<Workspace>)| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| f(w, window, cx))).unwrap(); frame(cx, h); };
+    run(cx, &|w, window, cx| w.open_target(&r, crate::ui::opener::Source::Chat("s".into()), point(px(300.), px(300.)), window, cx)); wait_for(cx, h, "the project's file", |cx| active(cx, &ws) == l);
+    run(cx, &|w, window, cx| w.jump_to(&r, crate::ui::lspui::Jump::At(2, 0), window, cx)); run(cx, &|w, window, cx| w.open_hit(&r, 2, 1, 1, None, window, cx)); run(cx, &|w, window, cx| w.open_path(&r, window, cx));
+    assert_eq!(cx.read(|cx| { let w = ws.read(cx); (w.saved.projects.len(), w.project().unwrap().tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>()) }), (1, vec![l]));
+    let _ = std::fs::remove_file(link); let _ = std::fs::remove_dir_all(real);
 }
 /// A terminal of the project showing this output.
 fn terminal(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, cwd: &str, out: &str) {

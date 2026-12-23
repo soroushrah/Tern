@@ -178,7 +178,9 @@ pub fn editor_view(state: &Entity<EditorState>, font_size: f32, path: &str) -> A
     // (⌘-click adds a cursor when Settings → Shortcuts says so: ui/keys.rs)
     // (0.9.1: a click on the line numbers toggles a breakpoint; ui/debugui.rs draws them, in its own gutter column)
     // (0.9.1: a tap on a ▶ of a test or program opens its menu, before the breakpoints see it; ui/runui.rs)
-    crate::ui::debugui::gutter_events(crate::ui::runui::gutter_events(crate::ui::keys::cmd_click(div().id("code-editor").relative().child(crate::ui::kit::probe("code-editor")).flex_1().min_h_0().font_family(MONO).text_size(px(font_size)).child(Editor::new(state).bordered(false).h_full().context_menu(move |m, _, cx| crate::ui::opener::editor_menu(m, &st2, &p2, cx)))), state), state).into_any_element()
+    crate::ui::debugui::gutter_events(crate::ui::runui::gutter_events(crate::ui::keys::cmd_click(div().id("code-editor").hover_listener_mode(gpui_kit::HoverListenerMode::InputModalityIndependent)
+        // the pointer left: its link is no longer pointed at (coming back to it asks again)
+        .on_hover({ let st = state.clone(); move |on, _, cx| if !on { st.update(cx, |s, cx| s.clear_hover_state(cx)); crate::ui::shell::with_ws(cx, |w, _, cx| w.editor_left(cx)); } }).relative().child(crate::ui::kit::probe("code-editor")).flex_1().min_h_0().font_family(MONO).text_size(px(font_size)).child(Editor::new(state).bordered(false).h_full().context_menu(move |m, _, cx| crate::ui::opener::editor_menu(m, &st2, &p2, cx)))), state), state).into_any_element()
 }
 
 #[cfg(test)]
