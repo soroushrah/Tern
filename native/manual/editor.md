@@ -403,6 +403,7 @@ Markdown files have a preview and HTML files open as pages (below). Mermaid diag
 ## Markdown: Code, Split, Preview (0.18.0)
 
 - An open .md, .mdx or .markdown file has "Code", "Split" and "Preview" at the end of the breadcrumbs row, as PhpStorm. Code is the default; the last one chosen is how the next Markdown file opens.
+- Front matter (the `---` block at the top of a file) shows as a small list of its names and values, or as code when it is nested.
 - The preview follows the text as it is typed, with tables, code ("Copy"), Mermaid diagrams and front matter. Pictures show relative to the file (`/x.png`: from the project's folder), also on another machine (each up to 8 MB; not for a viewer of a Tern Server).
 - Links open by the rule of topic chat, "Links and paths"; `#heading` scrolls to that heading (in a file without diagrams).
 - A search hit, a `file.md:12`, Find or Replace in File while only the preview shows brings the code back for that file.

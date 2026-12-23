@@ -1113,3 +1113,7 @@ When a new bug is reported and fixed, add it here in the same change.
     found", a path with spaces was no link. The chat, terminals, files and previews all go through `open_target`
     (`ui/opener.rs`), resolved where the project is (`core/opener.rs`); no place opens a path or a web link by itself
     (`cx.open_url` is only for Tern's own fixed pages and sign-ins). Tests: `uitests_open`, `core::opener`.
+260. **Texts draw with Tern's own colours** (0.18.0, found before the release): links in the chat had become plain text
+    colour and a table's header almost black on black, because the UI library copies its colours before Tern sets them.
+    After changing a theme colour, `ctheme::apply` ends with `sync_base`. Look at a real picture (dark and light, the
+    screen tour) of every new screen. Test: `a_previews_front_matter_and_tables_read_well`.

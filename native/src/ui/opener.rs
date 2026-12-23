@@ -153,6 +153,9 @@ impl Workspace {
         type W = Workspace; type C<'a> = Context<'a, Workspace>;
         let copy = |id: &str, label: &str, s: String| act!(id, label, move |w: &mut W, _: &mut Window, cx: &mut C| { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(s.clone())); w.flash("Copied", cx); });
         let head = |s: String| div().px(px(10.)).py(px(4.)).text_size(px(12.)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(s).into_any_element();
+        // a path: as in the project, and a long one keeps its end (the name)
+        let root = self.root(); let short = move |p: &str| p.strip_prefix(&format!("{}/", root.trim_end_matches('/'))).map(str::to_string).unwrap_or_else(|| shown(p));
+        let head_path = |p: &str| div().px(px(10.)).py(px(4.)).text_size(px(12.)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis_start().child(short(p)).into_any_element();
         let rows: Vec<AnyElement> = match pop {
             Pop::Web(u) => {
                 let (u1, u2) = (u.clone(), u.clone());
@@ -162,7 +165,7 @@ impl Workspace {
             }
             Pop::File(f) => {
                 let p = f.paths[0].clone(); let (p1, p2, p3) = (p.clone(), p.clone(), p.clone());
-                let mut v = vec![head(shown(&p)), act!("lm-open", "Open File", move |w: &mut W, window: &mut Window, cx: &mut C| w.open_found(&f, 0, window, cx))];
+                let mut v = vec![head_path(&p), act!("lm-open", "Open File", move |w: &mut W, window: &mut Window, cx: &mut C| w.open_found(&f, 0, window, cx))];
                 if is_page(&p) {
                     v.push(act!("lm-tern", "Open in Tern", move |w: &mut W, _: &mut Window, cx: &mut C| w.open_page(&p1, true, cx)));
                     if !remote::is_remote(&p) { v.push(act!("lm-browser", "Open in Browser", move |w: &mut W, _: &mut Window, cx: &mut C| w.open_page(&p2, false, cx))); }
@@ -172,16 +175,16 @@ impl Workspace {
             }
             Pop::Dir(d) => {
                 let (d1, d2, d3) = (d.clone(), d.clone(), d.clone());
-                let mut v = vec![head(shown(&d))];
+                let mut v = vec![head_path(&d)];
                 if self.in_project(&d) { v.push(act!("lm-tree", "Show in Tree", move |w: &mut W, _: &mut Window, cx: &mut C| w.tree_show(&d3, cx))); }
                 v.push(act!("lm-term", "Open Terminal Here", move |w: &mut W, _: &mut Window, cx: &mut C| w.open_term_at(&d1, cx)));
                 if !remote::is_remote(&d) { v.push(act!("lm-reveal", "Reveal in Finder", move |w: &mut W, _: &mut Window, _: &mut C| w.reveal_in_finder(&d2))); }
                 v.push(copy("lm-copy", "Copy Path", shown(&d))); v
             }
             Pop::Many(f) => {
-                let root = self.root(); let n = f.paths.len();
+                let n = f.paths.len();
                 std::iter::once(head(if n >= opener::MANY { format!("The first {n} files that fit") } else { format!("{n} files fit") }))
-                    .chain(f.paths.iter().enumerate().map(|(i, p)| { let f = f.clone(); let l = p.strip_prefix(&format!("{}/", root.trim_end_matches('/'))).map(str::to_string).unwrap_or_else(|| shown(p)); act!(format!("lm-pick-{i}"), l, move |w: &mut W, window: &mut Window, cx: &mut C| w.open_found(&f, i, window, cx)) })).collect()
+                    .chain(f.paths.iter().enumerate().map(|(i, p)| { let f = f.clone(); let l = short(p); act!(format!("lm-pick-{i}"), l, move |w: &mut W, window: &mut Window, cx: &mut C| w.open_found(&f, i, window, cx)) })).collect()
             }
         };
         Some(popup_at(at, div().id("lm-menu").relative().child(probe("lm-menu")).occlude().min_w(px(220.)).max_w(px(460.)).max_h(popup_max_h()).overflow_y_scroll().p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()

@@ -250,3 +250,15 @@ fn paths_and_pages_of_another_machine_open_from_there(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&far("proj/r.md"), cx))); assert!(!crate::ui::mdview::has_picture(&far("proj/p.png")), "let go with its tab");
     crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
 }
+/// Front matter at the top of a file is its own list in the preview, never a heading; a table's header is readable.
+#[gpui_kit::test]
+fn a_previews_front_matter_and_tables_read_well(cx: &mut TestAppContext) {
+    let (h, ws, root) = editor(cx, "op-front", "docs/r.md", "---\ntitle: a *b* c\nowner: Sam\n---\n\nText\n", &[]);
+    click(cx, h, "md-preview"); frame(cx, h);
+    // read as YAML, a value is plain text (as Markdown its stars would be gone)
+    let shown = cx.read(|cx| ws.read(cx).md_drawn_text(&format!("{root}/docs/r.md"), cx));
+    assert!(shown.contains("a *b* c") && shown.contains("Text"), "{shown:?}");
+    cx.read(|cx| { let c = &gpui_component::Theme::global(cx).colors; let t = ws.read(cx).theme(); assert_eq!((c.table_head_foreground, c.table), (t.mu, t.island));
+        // texts draw with their own copy of the colours: it has Tern's too (links stay blue, headers readable)
+        let b = gpui_base::Theme::global(cx).tokens.colors; assert_eq!((b.foreground, b.muted_foreground, b.border), (t.tx, t.mu, t.bd)); });
+}

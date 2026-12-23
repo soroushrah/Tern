@@ -198,7 +198,7 @@ impl Workspace {
         let Some(d) = all.get(path) else { return div().into_any_element() };
         let ws = cx.weak_entity(); let root = self.root(); let alone = matches!(d.parts.as_slice(), [Part::Text(_)]);
         let view = |s: &Entity<TextViewState>| { let (at, root) = (path.to_string(), root.clone()); let (w2, s2, p2) = (ws.clone(), s.downgrade(), path.to_string());
-            rows::md_text_view(s, Some(ws.clone()), Source::File(path.to_string())).plugin(FrontmatterPlugin::new()).image_source(move |u| picture(u, &at, &root))
+            rows::md_text_view(s, Some(ws.clone()), Source::File(path.to_string())).markdown_extensions(gpui_component::text::MarkdownExtensions::default().frontmatter()).plugin(FrontmatterPlugin::new()).image_source(move |u| picture(u, &at, &root))
                 // `#heading`: scrolled to
                 .on_link_click(move |url, e, window, cx| match url.strip_prefix('#') { Some(h) => md_heading(&s2, h, cx), None => crate::ui::opener::on_text_link(&w2, &Source::File(p2.clone()), url, e, window, cx) }) };
         let base = div().id(SharedString::from(format!("md-preview:{path}"))).relative().child(probe("md-view")).flex_1().min_h_0().min_w_0().text_size(px(size)).line_height(px(size * 1.6)).text_color(t.ai_tx);
