@@ -149,11 +149,13 @@ impl Workspace {
                 let mut draws: Vec<(Instant, Instant)> = vec![]; let mut shown: Vec<(Instant, Instant)> = vec![];
                 for e in &evs { match e { FrameEvent::Draw(d) => draws.push((d.draw_start, d.draw_end)), FrameEvent::Present(p) => shown.push((p.present_start, p.present_end)) } }
                 let k = std::mem::take(&mut *keys.lock().unwrap());
-                let mut lat: Vec<f64> = vec![]; let mut late: Vec<(f64, f64)> = vec![];
+                let mut lat: Vec<f64> = vec![]; let mut late: Vec<(f64, f64)> = vec![]; let mut worst = [0f64; 5];
                 for (p, h) in k.posted.iter().zip(&k.handled) {
                     let Some(d) = draws.iter().find(|d| d.0 >= *h) else { continue };
                     let Some(s) = shown.iter().find(|s| s.0 >= d.1) else { continue };
                     let ms = s.1.duration_since(*p).as_secs_f64() * 1000.; lat.push(ms); late.push((p.duration_since(t0).as_secs_f64(), ms));
+                    // (the slowest key: when, and how long it waited for the window's thread, for a frame, was drawn, and until it was on screen)
+                    if ms > worst[1..].iter().sum() { let d2 = |a: Instant, b: Instant| (b.duration_since(a).as_secs_f64() * 10_000.).round() / 10.; worst = [(p.duration_since(t0).as_secs_f64() * 10.).round() / 10., d2(*p, *h), d2(*h, d.0), d2(d.0, d.1), d2(d.1, s.1)]; }
                 }
                 // second by second: the median key of each second (the slowness after a task is closed)
                 let by_s: Vec<f64> = (0..secs).map(|s| { let mut v: Vec<f64> = late.iter().filter(|x| x.0 >= s as f64 && x.0 < s as f64 + 1.).map(|x| x.1).collect(); (pct(&mut v, 0.5) * 10.).round() / 10. }).collect();
@@ -161,7 +163,7 @@ impl Workspace {
                 let seen = cx.update(|_, _| visible(win)).unwrap_or(false);
                 let r1 = |x: f64| (x * 10.).round() / 10.;
                 let line = serde_json::json!({ "tern": version, "scenario": name, "visible": seen, "secs": secs, "cpu_pct": r1((c1 - c0) / wall * 100.), "children_cpu_pct": r1((ch1 - ch0) / wall * 100.), "main_thread_pct": r1((m1 - m0) / wall * 100.), "draws_per_s": r1(dms.len() as f64 / wall), "presents_per_s": r1(shown.len() as f64 / wall), "draw_ms_p50": r1(pct(&mut dms, 0.5)), "draw_ms_p95": r1(pct(&mut dms, 0.95)),
-                    "keys": k.posted.len(), "keys_shown": lat.len(), "key_ms_p50": r1(pct(&mut lat, 0.5)), "key_ms_p95": r1(pct(&mut lat, 0.95)), "key_ms_max": r1(pct(&mut lat, 1.0)), "key_ms_each_second": by_s, "written_kb_per_s": ((d1 - d0) as f64 / 1024. / wall).round(), "built": built_take() });
+                    "keys": k.posted.len(), "keys_shown": lat.len(), "key_ms_p50": r1(pct(&mut lat, 0.5)), "key_ms_p95": r1(pct(&mut lat, 0.95)), "key_ms_max": r1(pct(&mut lat, 1.0)), "key_ms_each_second": by_s, "slowest_key": worst, "written_kb_per_s": ((d1 - d0) as f64 / 1024. / wall).round(), "built": built_take() });
                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&out) { let _ = writeln!(f, "{line}"); }
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 if hide { let _ = cx.update(|_, _| order(win, true)); }
