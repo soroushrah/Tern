@@ -354,7 +354,7 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
         }
         // one line inside the chat, cut with "…" (a finished background command's note carries the whole command:
         // many long lines, which ran past both sides of the chat); the full command stays in its tool card
-        Msg::Notice { text } => { let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(400).collect();
+        Msg::Notice { .. } | Msg::Newer(_) => { let text = match m { Msg::Notice { text } => text.as_str(), _ => "A newer Tern shows this message" }; let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(400).collect();
             div().relative().child(crate::ui::kit::probe(format!("{}:{}:note", c.sid, c.idx))).w_full().min_w_0().flex().justify_center().text_size(px(12.5)).text_color(t.fa).py(px(2.))
                 .child(div().min_w_0().max_w_full().overflow_hidden().whitespace_nowrap().text_ellipsis().child(one)).into_any_element() }
         Msg::Error { text } => { let offline = text.contains("this project's network goes through it"); let sid = c.sid.clone();

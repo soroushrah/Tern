@@ -1152,9 +1152,13 @@ When a new bug is reported and fixed, add it here in the same change.
     read whole or not at all; a damaged database is kept aside and the person is told; a locked one stays where it is.
     Data moves only when a copy is on the disk itself (synced) first, and what only the database has is saved in a file
     before it goes. Tests in `core::chatstore`: every page damaged in turn, the first move cut off at each step.
+    Only the start sets a file aside (`store::open`; the rest reads with `load_quiet`). A session that comes back never
+    mixes with the rows it had; a message only a newer Tern knows (`Msg::Newer`) is kept and is no damage; a chat the
+    person closed is copied nowhere (`Saved::closed`). `databases.json` that does not read is kept too, never replaced.
 269. **Two Terns never write the same files, and an older snapshot never replaces a newer one** (0.18.1, review): the lock
     on `state.lock` is held while Tern runs, a second Tern with the same number takes the next free one; saves are
-    numbered (`save_at`). State files are mode 600. Tests: `core::instance`, `core::chatstore`.
+    numbered (`save_at`). One that is quitting says so in `state.lock`, and one started then waits for it (before, after
+    3 seconds it opened as window 2, without the projects). State files are mode 600. Tests: `core::instance`, `core::chatstore`.
 270. **A long conversation is drawn only when it changes** (0.18.1, review): GPUI builds what is inside a cached view again
     with it, caches in there included. With Claude's panel a cached part, the conversation's own cache did nothing, was
     taken out, and each letter to Claude, a cursor's blink, a word in the chat beside and a running time built every row

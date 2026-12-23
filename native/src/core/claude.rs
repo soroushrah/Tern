@@ -78,6 +78,8 @@ pub enum Msg {
     Plan { id: String, #[serde(rename = "toolUseId", skip_serializing_if = "Option::is_none")] tool_use_id: Option<String>, plan: String, state: PlanState, #[serde(skip_serializing_if = "Option::is_none")] feedback: Option<String> },
     Turn { ms: u64, cost: f64, usage: Usage, turns: u64, #[serde(skip_serializing_if = "Option::is_none")] model: Option<String> },
     Checkpoint { before: String, after: String, files: Vec<CheckpointFile>, #[serde(default, skip_serializing_if = "is_false")] restored: bool, #[serde(skip_serializing_if = "Option::is_none")] safety: Option<String> },
+    /// (0.18.1) One this Tern does not know (a newer Tern wrote it): shown as a line, and kept and passed on as it came.
+    #[serde(untagged)] Newer(Value),
 }
 impl Msg {
     /// The card (a question, a plan, a permission) with this id.
@@ -249,7 +251,7 @@ fn agent_for(name: &str, input: &Value) -> Option<AgentInfo> {
 
 /// A served conversation, message by message: one of a kind this Tern does not know (from a newer machine) is left
 /// out and the rest kept.
-pub fn msgs_lenient(v: &Value) -> Vec<Msg> { v.as_array().map(|a| a.iter().filter_map(|x| serde_json::from_value(x.clone()).ok()).collect()).unwrap_or_default() }
+pub fn msgs_lenient(v: &Value) -> Vec<Msg> { v.as_array().map(|a| a.iter().filter_map(|x| serde_json::from_value(x.clone()).ok()).filter(|m| !matches!(m, Msg::Newer(_))).collect()).unwrap_or_default() }
 pub fn parse(line: &str, root: &str) -> Vec<Ev> {
     let Ok(j) = serde_json::from_str::<Value>(line) else { return vec![] };
     parse_value(&j, root)

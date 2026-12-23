@@ -365,7 +365,7 @@ impl Workspace {
         if let Some(t) = store::told() { w.flash_for(&t, 20, cx); }
         cx.set_global(WsHandle(cx.weak_entity()));
         // ⌘Q / Quit Tern: write the sessions and layout before the process ends
-        cx.on_app_quit(|w: &mut Workspace, cx| { crate::core::update::cancel(); crate::ui::viewer::close_quick_look(); // never leave a download or a Quick Look window behind
+        cx.on_app_quit(|w: &mut Workspace, cx| { crate::core::chatstore::quitting(); crate::core::update::cancel(); crate::ui::viewer::close_quick_look(); // never leave a download or a Quick Look window behind
  if w.saved.settings.auto_save { w.flush_saves(cx); } w.db_sync_saved(cx); w.terms_snapshot(); w.save_now(); async {} }).detach();
         // (0.11.1) the shell tabs kept last time
         w.restore_terms(cx);

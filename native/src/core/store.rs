@@ -273,7 +273,9 @@ pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub windows: Vec<SavedWin>,
     /// (0.13.0) the projects opened last, here and on machines (core/recent.rs): File → Open Recent, Switch Project,
     /// the welcome screen and the globe's menu
-    #[serde(rename = "recentProjects", default, skip_serializing_if = "Vec::is_empty")] pub recent: Vec<crate::core::recent::RecentProject> }
+    #[serde(rename = "recentProjects", default, skip_serializing_if = "Vec::is_empty")] pub recent: Vec<crate::core::recent::RecentProject>,
+    /// (0.18.1) sessions closed just now, until their messages are out of the files (core/chatstore.rs)
+    #[serde(rename = "closedChats", default, skip_serializing_if = "Vec::is_empty")] pub closed: Vec<String> }
 
 /// (0.12.0) What a window of its own holds: a tab or a panel. `kind`: "file" (id = its path), "session", "db" (a
 /// database tab), "web" (a page), "term" (a terminal), "view" (a whole panel: id = "database", "web", "docker",
@@ -330,12 +332,11 @@ pub fn told() -> Option<String> {
 }
 
 /// The window's state with its conversations, and what saves it from now on (only what changed: core/chatstore.rs).
+/// Once, at the start: only this sets a file that cannot be read aside. Everything else reads with `load_quiet`.
 pub fn open() -> (Saved, super::chatstore::Saver) { let (mut s, well) = load_well(super::instance::n()); let v = super::chatstore::Saver::open(&state_path(), &mut s, well); (s, v) }
-/// The saved state without its conversations' messages (they are in the database beside it, see `open`); the first
-/// time, what today's Tern (web build) had: projects, sessions, settings, layout.
-pub fn load() -> Saved { load_for(super::instance::n()) }
-pub fn load_for(n: u32) -> Saved { load_well(n).0 }
-/// The state, and whether it is what the file says (false: a new one, there was none or it could not be read).
+#[cfg(test)] pub fn load_for(n: u32) -> Saved { load_well(n).0 }
+/// The saved state without its conversations' messages (they are in the database beside it, see `open`; the first
+/// time, what the web build had: projects, sessions, settings, layout), and whether it is what the file says (false: a new one, there was none or it could not be read).
 fn load_well(n: u32) -> (Saved, bool) {
     let path = if n > 1 && std::env::var("TERN_NATIVE_STATE").is_err() { state_path_for(n) } else { state_path() };
     // another window: its own projects, with the first window's settings (never an import of old data)
@@ -367,7 +368,7 @@ fn keep_aside(path: &std::path::Path) -> bool {
 /// file that is there but cannot be read (broken JSON, not UTF-8, unreadable) is never written over: it is kept next
 /// to the new one, and the person is an existing user (Tern classic keys, no first-run card), never a new install.
 #[cfg(test)] pub fn load_file(path: &std::path::Path, import: impl FnOnce() -> Option<Saved>) -> Saved { load_file_well(path, import).0 }
-pub fn load_file_well(path: &std::path::Path, import: impl FnOnce() -> Option<Saved>) -> (Saved, bool) {
+fn load_file_well(path: &std::path::Path, import: impl FnOnce() -> Option<Saved>) -> (Saved, bool) {
     let existed = match read_state(path) {
         Some(Ok(mut s)) => { s.settings.start_mode_once(); return (s, true) }
         Some(Err(())) => { if !keep_aside(path) && path.exists() { return (existing_user(), false) } true } // (it stays where it is: nothing is written over it)
@@ -453,7 +454,7 @@ pub fn run_dir(p: &Project, cwd: &str) -> String {
 }
 pub fn uid() -> String { let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0); format!("{:08x}", (n as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 32) }
 
-impl Default for Saved { fn default() -> Self { Saved { recent: vec![], projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, ideas: vec![], terms: vec![], main_window: None, windows: vec![] } } }
+impl Default for Saved { fn default() -> Self { Saved { recent: vec![], projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, ideas: vec![], terms: vec![], main_window: None, windows: vec![], closed: vec![] } } }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct SavedTerm { /** (0.12.0) its tab's id, kept (a window of its own holding it opens again with it) */ #[serde(default, skip_serializing_if = "String::is_empty")] pub id: String, pub proj: String, pub title: String, pub cwd: String, #[serde(default)] pub text: String }
 
@@ -596,9 +597,17 @@ mod state_file_tests {
         let f = d.join("state.json"); std::fs::write(&f, "{ this is not json").unwrap();
         let _g = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { std::env::set_var("TERN_NATIVE_STATE", &f); }
-        let _ = super::load();
+        // (0.18.1) only the start sets it aside: what Claude's tools and the rest read while Tern runs leaves it and the
+        // open database where they are
+        let db = crate::core::chatstore::db_path(&f); std::fs::write(&db, "the open database").unwrap();
+        let _ = crate::core::db::mcp::conns_for("/x"); let _ = crate::core::remote::servers_on();
+        assert!(super::load_quiet().is_none() && super::windows_quiet().is_empty() && super::other_windows_quiet().is_empty());
+        assert!(crate::core::db::mcp::auto_answer("/x", &serde_json::json!({ "request": { "subtype": "can_use_tool", "tool_name": "mcp__tern-db__docker_exec", "input": {} } })).is_none());
+        assert_eq!((std::fs::read_to_string(&f).unwrap().as_str(), std::fs::read_to_string(&db).unwrap().as_str()), ("{ this is not json", "the open database"));
+        let _ = super::load_for(1);
         unsafe { std::env::remove_var("TERN_NATIVE_STATE"); }
-        let kept: Vec<_> = std::fs::read_dir(&d).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("state.unreadable-")).collect();
+        assert!(!db.exists(), "the start took both aside");
+        let kept: Vec<_> = std::fs::read_dir(&d).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("state.unreadable-") && !n.ends_with(".chats.db")).collect();
         assert_eq!(kept.len(), 1, "the unreadable file is kept: {kept:?}");
         assert_eq!(std::fs::read_to_string(d.join(&kept[0])).unwrap(), "{ this is not json");
         assert!(super::BROKEN_STATE.lock().unwrap().is_some());

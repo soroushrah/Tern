@@ -195,6 +195,7 @@ fn fp(m: &Msg) -> u64 {
     fn walk(m: &Msg, h: &mut std::collections::hash_map::DefaultHasher) {
         match m {
             Msg::User { text, .. } | Msg::Notice { text } | Msg::Error { text } => { 0u8.hash(h); text.len().hash(h); }
+            Msg::Newer(v) => { 9u8.hash(h); v.to_string().len().hash(h); }
             Msg::Text { text, streaming, .. } => { 1u8.hash(h); text.len().hash(h); streaming.hash(h); }
             Msg::Thinking { text, streaming, .. } => { 2u8.hash(h); text.len().hash(h); streaming.hash(h); }
             Msg::Tool(t) => { 3u8.hash(h); (t.state as u8).hash(h); t.summary.len().hash(h); t.result.as_ref().map(|r| r.len()).hash(h); t.diff.is_some().hash(h); t.kids.len().hash(h);
