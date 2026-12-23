@@ -96,6 +96,9 @@ impl Workspace {
             // (name, where the keys go, what starts in a terminal tab, Claude works, seconds before measuring, seconds measured, the tab stays for the next one)
             let list: Vec<(&str, &str, Option<&str>, bool, u64, u64, bool)> = vec![
                 ("idle", "editor", None, false, 1, secs, false),
+                // (hands off: what Tern costs by itself; in the others someone types about seven keys a second)
+                ("idle, no typing", "none", None, false, 3, secs, false),
+                ("silent running tab, no typing", "none", Some("sleep 600"), false, 3, secs, false),
                 ("silent running tab", "editor", Some("sleep 600"), false, 2, secs, true),
                 ("silent running tab, typing in the chat", "chat", None, false, 0, secs, true),
                 ("silent running tab, after 40 s", "editor", None, false, 38u64.saturating_sub(secs * 2), secs, false),
@@ -121,13 +124,13 @@ impl Workspace {
                 // Claude's answer, 30 pieces a second
                 let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 if claude { if let Ok(tx) = w.read_with(cx, |w, _| w.tx.clone()) { let (s2, sid) = (stop.clone(), sid.clone()); std::thread::spawn(move || { let mut n = 0; while !s2.load(std::sync::atomic::Ordering::Relaxed) { n += 1; let t = if n % 40 == 0 { "\\n\\n".to_string() } else { format!("word{n} of the answer ") }; let _ = tx.unbounded_send((sid.clone(), crate::core::engine::EngineEv::Line(format!(r#"{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"{t}"}}}}}}"#)))); std::thread::sleep(Duration::from_millis(33)); } }); } }
-                let hide = target == "nothing"; if hide { let _ = cx.update(|_, _| order(win, false)); }
+                let hide = target == "nothing"; let types = !hide && target != "none"; if hide { let _ = cx.update(|_, _| order(win, false)); }
                 if before > 0 { wait(cx, before * 1000).await; }
                 *keys.lock().unwrap() = Keys::default();
                 let mut frames = FrameTimingCollector::new();
                 let (c0, d0) = rusage(); let ch0 = children_cpu(); let m0 = cx.update(|_, _| thread_cpu()).unwrap_or(0.); let _ = built_take(); let t0 = Instant::now();
                 let (s2, k) = (stop.clone(), keys.clone());
-                let typist = std::thread::spawn(move || { let mut i = 0u64; while !hide && t0.elapsed() < Duration::from_secs(secs) { k.lock().unwrap().posted.push(Instant::now()); post_key(win, i % 2 == 1); i += 1; std::thread::sleep(Duration::from_millis(110 + (i * 37) % 45)); } let _ = s2; });
+                let typist = std::thread::spawn(move || { let mut i = 0u64; while types && t0.elapsed() < Duration::from_secs(secs) { k.lock().unwrap().posted.push(Instant::now()); post_key(win, i % 2 == 1); i += 1; std::thread::sleep(Duration::from_millis(110 + (i * 37) % 45)); } let _ = s2; });
                 wait(cx, secs * 1000).await;
                 let (c1, d1) = rusage(); let ch1 = children_cpu(); let m1 = cx.update(|_, _| thread_cpu()).unwrap_or(0.); let wall = t0.elapsed().as_secs_f64();
                 let _ = typist.join(); wait(cx, 300).await;
