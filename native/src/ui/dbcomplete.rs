@@ -1,6 +1,6 @@
 //! (0.14.0) The SQL console's autocompletion (core/db/complete.rs decides what fits where the cursor is): the editor's
 //! own popup, opened as you type and by the Basic Completion key (⌃Space); Enter or Tab accepts; by hand, a single
-//! proposal is put in at once (DBeaver's "insert single proposals"). Names come from what the tree knows, columns and
+//! proposal is put in at once. Names come from what the tree knows, columns and
 //! the database's own routines are read once in the background (on the connection's machine, through its SSH or Tern
 //! machine) and kept per connection and database until ↻ or a schema change Tern runs.
 use crate::core::db::complete::{self, Catalog, Dialect, Item, ItemKind, Need, TableCols};
@@ -66,7 +66,7 @@ impl CompletionProvider for SqlCompletion {
         })
     }
     fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
-        // a letter, a digit, _ or a dot (DBeaver's and DataGrip's auto activation), and the quotes that open a name
+        // a letter, a digit, _ or a dot (the list opens by itself), and the quotes that open a name
         new_text.chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '"' || c == '`' || c == '[' || c == '$' || c == ':')
     }
 }

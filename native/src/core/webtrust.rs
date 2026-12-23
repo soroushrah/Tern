@@ -3,7 +3,7 @@
 //! - (0.11.1, as browsers do) this device's own addresses (localhost, *.localhost, 127.0.0.1, ::1, and the other
 //!   machine's localhost through Tern) are loaded even with a self-signed certificate;
 //! - any other address with a certificate that is not trusted, the local network's too (192.168…, *.local, *.test), is
-//!   asked about first, like Safari's "visit this website";
+//!   asked about first;
 //!   what you allow is remembered until Tern quits.
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{msg_send, sel};
@@ -88,8 +88,7 @@ mod tests {
 }
 
 // ---------------------------------------------------------------- ⌘ keys while a web page has the keyboard
-/// WebKit takes the editing ⌘ keys while a page has the keyboard and does nothing with them in an app without
-/// Safari's handling: ⌘A / ⌘C / ⌘V / ⌘X / ⌘Z / ⇧⌘Z do Select All, Copy, Paste, Cut, Undo, Redo in the page here, as
+/// WebKit takes the editing ⌘ keys while a page has the keyboard and does nothing with them in an app that does not handle them: ⌘A / ⌘C / ⌘V / ⌘X / ⌘Z / ⇧⌘Z do Select All, Copy, Paste, Cut, Undo, Redo in the page here, as
 /// in any Mac app. Other ⌘ keys the page does not use reach the menu bar (New Tab, Find, Reload…).
 pub fn watch_page_keys() {
     use objc2::class;
@@ -104,7 +103,7 @@ pub fn watch_page_keys() {
             if win.is_null() { return ev }
             let fr: *mut AnyObject = msg_send![win, firstResponder];
             if fr.is_null() || !in_web_page(fr) { return ev }
-            // (Tern's own ⌘ keys — New Tab, Find, Reload… — reach it through the menu bar, as in Safari)
+            // (Tern's own ⌘ keys — New Tab, Find, Reload… — reach it through the menu bar)
             let chars: *mut objc2_foundation::NSString = msg_send![ev, charactersIgnoringModifiers];
             let c = if chars.is_null() { String::new() } else { (*chars).to_string().to_lowercase() };
             let shift = flags & SHIFT != 0;

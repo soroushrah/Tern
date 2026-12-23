@@ -54,7 +54,7 @@ pub fn app_menu(cx: &mut App) {
     cx.set_menus(menus());
 }
 
-/// The menu bar: Tern, File (Safari's), Edit (with Find), Go and Code (every command findable by mouse, with the keys
+/// The menu bar: Tern, File, Edit (with Find), Go and Code (every command findable by mouse, with the keys
 /// of the preset in use: set again when the keys change), View, History, Bookmarks.
 pub fn menus() -> Vec<gpui_kit::Menu> {
     use gpui_kit::{Menu, MenuItem, SystemMenuType};
@@ -76,7 +76,7 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         MenuItem::separator(),
         MenuItem::action("Quit Tern", Quit),
     ] },
-    // (0.11.1) an IDE's File menu (VS Code, Xcode, JetBrains): files and windows; the web page's own items are in Web
+    // (0.11.1) the File menu: files and windows; the web page's own items are in Web
     Menu { name: "File".into(), disabled: false, items: vec![
         run("New File…", "Tern.NewFile"),
         MenuItem::action("New Window", ui::update::NewWindow),
@@ -117,7 +117,7 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
             run("Select All Occurrences", "SelectAllOccurrences"),
         ] }),
     ] },
-    // Go (as in VS Code; IntelliJ's Navigate): every way to move around the project
+    // Go: every way to move around the project
     Menu { name: "Go".into(), disabled: false, items: vec![
         run("Find Action…", "GotoAction"),
         run("Search Everywhere…", "SearchEverywhere"),
@@ -154,7 +154,7 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         run("Previous Project", "Tern.PreviousProject"),
         run("Next Project", "Tern.NextProject"),
     ] },
-    // Code (IntelliJ's Code and Refactor menus): what changes the code
+    // Code: what changes the code
     Menu { name: "Code".into(), disabled: false, items: vec![
         run("Quick Fix…", "ShowIntentionActions"),
         run("Rename…", "RenameElement"),
@@ -195,7 +195,7 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         run("Fold", "CollapseRegion"),
         run("Unfold", "ExpandRegion"),
     ] },
-    // (0.9.1) Git (IntelliJ's Git menu): the changes of the file, who wrote each line, its own history
+    // (0.9.1) Git: the changes of the file, who wrote each line, its own history
     Menu { name: "Git".into(), disabled: false, items: vec![
         run("Review Changes", "Tern.ReviewChanges"),
         MenuItem::separator(),
@@ -218,7 +218,7 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         MenuItem::separator(),
         run("Runtimes…", "Tern.Runtimes"),
     ] },
-    // (0.9.1) Run: debugging, as VS Code's Run menu and IntelliJ's Run menu have it (ui/debugui.rs)
+    // (0.9.1) Run: debugging (ui/debugui.rs)
     Menu { name: "Run".into(), disabled: false, items: vec![
         run("Start Debugging / Continue", "Debug"),
         run("Stop Debugging", "Stop"),
@@ -236,7 +236,7 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         run("Debug Panel", "ActivateDebugToolWindow"),
         run("Add Configuration…", "Tern.DebugAddConfig"),
     ] },
-    // View: the editor's layout (VS Code's View ▸ Editor Layout, IntelliJ's Window ▸ Editor Tabs), the panels, the page
+    // View: the editor's layout, the panels, the page
     Menu { name: "View".into(), disabled: false, items: vec![
         run("Zoom In", "Tern.ZoomIn"), run("Zoom Out", "Tern.ZoomOut"), run("Actual Size", "Tern.ZoomReset"),
         MenuItem::separator(),
@@ -248,7 +248,7 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         run("Hide All Panels (zen)", "HideAllWindows"),
         run("Toggle Project Panel", "ActivateProjectToolWindow"),
     ] },
-    // (0.11.1) the web panel's page, as Safari has them: one menu
+    // (0.11.1) the web panel's page: one menu
     Menu { name: "Web".into(), disabled: false, items: vec![
         MenuItem::action("New Tab", ui::webpanel::NewTab),
         MenuItem::action("Open Location…", ui::webpanel::OpenLocation),

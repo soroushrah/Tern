@@ -1,4 +1,4 @@
-//! (0.9.1) Debugging: a Debug Adapter Protocol client (as VS Code and Zed have), and each project's debug session,
+//! (0.9.1) Debugging: a Debug Adapter Protocol client, and each project's debug session,
 //! kept where the project is. The debugger (core/dap_adapters.rs), the program being debugged and everything the
 //! session knows (threads, call stack, variables, watches, breakpoints, the Debug Console) live on the machine that has
 //! the project: this Mac for a local project, a Tern Server / codespace / other Mac for a remote one. They keep going
@@ -194,7 +194,7 @@ pub fn touch_known(root: &str) -> bool {
     match p { Some(p) => { p.touch(); true } None => false }
 }
 
-// breakpoints and watches are kept on this machine (as VS Code keeps them in its own storage, not in the project)
+// breakpoints and watches are kept on this machine (not in the project)
 fn store_file() -> PathBuf {
     if let Ok(d) = std::env::var("TERN_DEBUG_DIR") { return PathBuf::from(d).join("debug.json") }
     if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-debug-{}", std::process::id())).join("debug.json") }
@@ -360,7 +360,7 @@ fn launch(p: &Arc<Proj>, id: &str, cfg: Value, ctx: Ctx) -> Result<(), String> {
     // PHP: the program's PHP needs Xdebug (never added to php.ini by Tern)
     if prep.check_xdebug && ad::php_has_xdebug(&path_env) == Some(false) { return Err(ad::XDEBUG_HOWTO.into()) }
     if prep.adapter == "php" && !prep.check_xdebug && ad::php_has_xdebug(&path_env) == Some(false) { p.say("info", "This machine's PHP (on the command line) has no Xdebug: a web server's PHP with Xdebug can still connect. To add it: php --ini names the php.ini; add zend_extension=xdebug and xdebug.mode=debug there (Tern never changes it)."); }
-    // (0.11.1) its preLaunchTask, as VS Code runs it; one Tern does not find is said, never skipped silently
+    // (0.11.1) its preLaunchTask; one Tern does not find is said, never skipped silently
     match prep.pre_task.clone() {
         // one that keeps running (isBackground: a watcher, a dev server): started, and the session goes on after a moment
         Some((l, Some(cmd))) if prep.pre_bg => { p.say("info", &format!("preLaunchTask \"{l}\" keeps running in the background")); spawn_bg(&cmd, &ctx.root, &path_env); std::thread::sleep(Duration::from_secs(3)); }
@@ -1436,7 +1436,7 @@ pub(crate) mod tests {
         assert!(s.frames[0].name.contains("add") && s.frames.iter().any(|f| f.name.contains("main")), "{:?}", s.frames);
         let locals = s.vars.values().flatten().collect::<Vec<_>>();
         assert!(locals.iter().any(|v| v.name == "a" && v.value == "40") && locals.iter().any(|v| v.name == "b" && v.value == "2"), "{locals:?}");
-        // (the Debug Console shows LLDB's own answer, "(int) $0 = 42", as VS Code does; a watch or hover the value)
+        // (the Debug Console shows LLDB's own answer, "(int) $0 = 42"; a watch or hover the value)
         assert!(evaluate(&root, "a + b", "repl").unwrap().value.ends_with("42"));
         assert_eq!(evaluate(&root, "a + b", "watch").unwrap().value, "42");
         command(&root, "stepOut", None).unwrap();

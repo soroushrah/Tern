@@ -304,7 +304,7 @@ impl Workspace {
         }
     }
     /// (0.11.0) After a restart, each session on this device shows its whole conversation again from Claude Code's own
-    /// transcript (the one source, as the CLI and VS Code read it), not only the last messages Tern kept. Taken only when
+    /// transcript (the one source, as the CLI reads it), not only the last messages Tern kept. Taken only when
     /// the transcript ends with the same message the kept copy does (never another conversation), or when nothing was kept
     /// (0.18.1: the kept messages could not be read).
     pub fn restore_from_transcripts(&mut self, cx: &mut Context<Self>) {
@@ -506,7 +506,7 @@ impl Workspace {
             .or_else(|| self.claude_up.info.get(&crate::ui::claudeup::machine_of(&self.cwd_for(sid))).map(|i| i.start_mode.clone())).unwrap_or_default() };
         if m.is_empty() || m == "default" { "manual".into() } else { m }
     }
-    /// The person picked a mode with the chip (or ⇧Tab): the last one picked is where new sessions start, as in VS Code.
+    /// The person picked a mode with the chip (or ⇧Tab): the last one picked is where new sessions start.
     /// It counts once a message is sent in it (passing through Auto on the way to Plan is not picking Auto).
     pub fn mode_used(&mut self, sid: &str) {
         if !self.chat.mode_picked.remove(sid) { return }

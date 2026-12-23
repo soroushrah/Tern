@@ -583,7 +583,7 @@ impl Workspace {
         Some(div().absolute().occlude().top(px(56.)).left_0().right_0().flex().justify_center().px(px(12.))
             .child(div().w_full().max_w(px(460.)).p(px(16.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.amber).shadow_lg().flex().flex_col().gap(px(8.))
                 .child(div().relative().child(probe("cs-stop-note")).font_weight(FontWeight::SEMIBOLD).child(format!("GitHub stops {name} at {clock}{}", if self.saved.settings.remote_macs.iter().any(|m| m.codespace == cs && m.cs_again) { " · Tern starts it again" } else { "" })))
-                .child(div().text_size(px(13.)).text_color(t.mu).child("Unless it sees use in its own editor (VS Code, the codespace's page on GitHub): work through Tern is not counted. Its files are kept; Claude sessions and terminals running there stop. Starting it again now gives it a fresh idle time (what runs there stops now instead)."))
+                .child(div().text_size(px(13.)).text_color(t.mu).child("Unless it sees use in its own editor (GitHub's, or the codespace's page there): work through Tern is not counted. Its files are kept; Claude sessions and terminals running there stop. Starting it again now gives it a fresh idle time (what runs there stops now instead)."))
                 .child(div().flex().flex_wrap().justify_end().gap(px(8.))
                     .child(div().id("cs-stop-again").relative().child(probe("cs-stop-again")).child(ghost(t).child("Start it again now")).on_click(cx.listener(move |w, _, window, cx| { w.cs_stop_note = None; w.open_remote(window, cx); w.cs_open(window, cx); w.cs_connect_r(&cs, true, cx); })))
                     .child(div().id("cs-stop-ok").relative().child(probe("cs-stop-ok")).child(primary(t).child("OK")).on_click(cx.listener(|w, _, _, cx| { w.cs_stop_note = None; w.redraw(OVER, cx); })))))
@@ -697,7 +697,7 @@ impl Workspace {
         let mem = v["mem_free_gb"].as_f64().filter(|m| *m > 0.0).map(|m| format!(" · {} memory free", gb(m))).unwrap_or_default();
         (format!("{busy}{mem}{}{} disk free{}", if busy.is_empty() && mem.is_empty() { "" } else { " · " }, gb(free), if low { " (almost full)" } else { "" }), low)
     }
-    /// The globe's menu, the one list of machines (0.13.0; VS Code's Remote Explorer, Finder's Locations): each machine
+    /// The globe's menu, the one list of machines (0.13.0): each machine
     /// with its status dot and words, its own recent projects under it, and for a connected one Open Folder…,
     /// Terminal, Docker and ⏏ Disconnect (visible buttons: touch); a tap on one not connected connects it (no folder
     /// forced); Connect to a Machine… at the bottom. Status is what the links say (never tested while drawing).

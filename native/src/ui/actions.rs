@@ -81,7 +81,7 @@ impl Workspace {
         if id == "Find" && self.center == Center::Web && self.web_shown().is_some() { self.web_open_find(window, cx); return }
         // ⌘F in the Claude chat (or with no file open) searches the conversation
         if id == "Find" && self.center != Center::Editor || id == "Find" && self.active_editor().is_none() { if let Some(s) = self.project().and_then(|p| p.active_session.clone()) { self.open_find(&s, window, cx); } return }
-        // in the file tree (as in PhpStorm): Duplicate, Delete and Rename act on the selected files
+        // in the file tree: Duplicate, Delete and Rename act on the selected files
         if self.tree_focus.is_focused(window) && self.files.edit.is_none() {
             match id {
                 "EditorDuplicate" => { self.files_duplicate(cx); return }
@@ -176,7 +176,7 @@ impl Workspace {
         }
         cx.notify();
     }
-/// (0.9.3) Next / Previous Tab (⌘⇧] / ⌘⇧[) in the tabs of where you are, as browsers and VS Code do: the terminal's
+/// (0.9.3) Next / Previous Tab (⌘⇧] / ⌘⇧[) in the tabs of where you are: the terminal's
     /// or Claude's when it has the keyboard, else the middle's (Databases, Web, or the files).
     fn cycle_tab(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
         let step = |ids: &[String], cur: Option<&String>| -> Option<String> {

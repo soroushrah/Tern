@@ -1,4 +1,4 @@
-//! (0.9.1) The everyday editor actions VS Code and JetBrains people reach for (core/editx.rs has the logic without
+//! (0.9.1) The everyday editor actions (core/editx.rs has the logic without
 //! the window): Reopen Closed Tab, the ⌃Tab tab switcher (recently used), Recent Locations, the split editor (two or
 //! three groups, each with its tabs), Comment with Block Comment, Select All Occurrences, Add Cursors to Line Ends,
 //! Organize Imports, Peek Definition, change case / sort lines / transpose, Hide All Panels (zen), Go to Test (and
@@ -57,7 +57,7 @@ impl Workspace {
         let Some(p) = self.project() else { return };
         let (pid, active) = (p.id.clone(), p.active.clone());
         if let Some(a) = active { let v = self.editx.mru.entry(pid).or_default(); if v.first() != Some(&a) { v.retain(|x| *x != a); v.insert(0, a); v.truncate(100); } }
-        // (0.15.0) a group a dragged tab left empty stays until the drag is over (VS Code keeps it too): the tab may go back
+        // (0.15.0) a group a dragged tab left empty stays until the drag is over: the tab may go back
         if self.wins.drag.is_idle() && self.project().is_some_and(|p| p.editor_split.is_some()) { if let Some(p) = self.project_mut() { if ex::normalize(p) { self.persist(); } } }
         // a panel shown again while they were hidden: Hide All Panels is over (the rest stays as it is)
         if self.editx.zen.is_some() && (self.saved.show_tree || self.show_claude || self.show_term) { self.editx.zen = None; }
@@ -121,7 +121,7 @@ impl Workspace {
                 let len = new.len(); put(st, r.clone(), new, if sel.is_empty() { sel.clone() } else { r.start..r.start + len }, window, cx);
             }
             "Tern.SortLines" => {
-                // the selected lines; none selected: the whole file (as JetBrains does)
+                // the selected lines; none selected: the whole file
                 let r = if sel.is_empty() { 0..text.len() } else { ex::line_span(&text, sel) };
                 let new = ex::sort_lines(&text[r.clone()]); let len = new.len(); put(st, r.clone(), new, r.start..r.start + len, window, cx);
             }
@@ -163,7 +163,7 @@ impl Workspace {
         self.editx.pick = Some(Pick { kind, title, rows, sel, held, focus }); self.redraw(OVER, cx);
     }
     /// ⌃Tab (⌃⇧Tab backwards): the open tabs, the most recently used first; held ⌃ and Tab again moves, letting ⌃ go
-    /// opens it (VS Code's editor history, JetBrains' Switcher). Opened from a menu: a list to tap.
+    /// opens it. Opened from a menu: a list to tap.
     fn switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let back = window.modifiers().shift;
         if let Some(p) = self.editx.pick.as_mut().filter(|p| p.kind == "switcher") {
@@ -246,7 +246,7 @@ impl Workspace {
         cx.spawn_in(window, async move |w, cx| {
             let found = cx.background_executor().spawn(async move { let files = crate::core::files::search_files(&root, 200_000); ex::related(&p2, &files) }).await;
             let _ = w.update_in(cx, |w, window, cx| match found.len() {
-                // (0.9.1) Rust keeps its unit tests in the file itself: its `mod tests` (RustRover's Go to Test)
+                // (0.9.1) Rust keeps its unit tests in the file itself: its `mod tests`
                 0 if !test && path.ends_with(".rs") && w.editors.docs.get(&path).and_then(|d| crate::core::runnables::scan(&path, &d.state.read(cx).value()).into_iter().find(|r| r.kind == "mod")).is_some() => {
                     let line = w.editors.docs.get(&path).and_then(|d| crate::core::runnables::scan(&path, &d.state.read(cx).value()).into_iter().find(|r| r.kind == "mod")).map(|r| r.line as usize).unwrap_or(1);
                     w.nav_record(cx); w.jump_to(&path, crate::ui::lspui::Jump::At(line, 0), window, cx);

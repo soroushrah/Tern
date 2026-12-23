@@ -1,5 +1,5 @@
 //! Snippets in the editor (core/snippets.rs has the sets and the expansion): offered in completion next to the language
-//! server's items, expanded by Tab after a prefix, listed by Insert Live Template (⌘J, JetBrains), and Surround With
+//! server's items, expanded by Tab after a prefix, listed by Insert Live Template (⌘J), and Surround With
 //! (⌘⌥T) wraps the selection. Inside a snippet Tab / ⇧Tab go from place to place (the places of one number are typed
 //! together), Esc ends it; a place with choices shows them to tap. Settings → Snippets: your own, per language.
 #[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER};

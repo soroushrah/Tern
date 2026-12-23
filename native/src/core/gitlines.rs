@@ -2,8 +2,7 @@
 //! change, and who wrote each line (blame). Everything here runs where the project is: on this Mac, or on the machine of
 //! a remote project (its `host_call`), and only the results go to the window.
 //!
-//! The change bars compare the editor's text with the file in HEAD (VS Code compares with the index when the file is
-//! staged; Tern keeps it simple: always HEAD, like JetBrains' default).
+//! The change bars compare the editor's text with the file in HEAD, also when the file is staged.
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -218,7 +217,7 @@ pub fn repo_of(path: &str) -> Option<(String, String)> {
     Some((top, rel))
 }
 
-/// The file as it is in HEAD: None when it is not in a repository or not tracked (no bars, as in VS Code and JetBrains);
+/// The file as it is in HEAD: None when it is not in a repository or not tracked (no bars);
 /// "" for a new file only staged so far (all its lines are new). Read by its blob (one `git rev-parse` a call; the text
 /// itself once per blob: a commit or checkout is seen at the next call, no watcher needed).
 pub fn head_text(path: &str) -> Option<String> {

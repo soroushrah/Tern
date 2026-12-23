@@ -305,7 +305,7 @@ pub struct Hub { pub servers: Mutex<HashMap<String, Arc<Server>>>, pub status: M
     /// each project's JDK (Settings → Editor; jdtls runs with it)
     pub java_home: Mutex<HashMap<String, String>>,
     /// (0.9.1) Settings → Editor "Rust: check with Clippy": rust-analyzer's `check.command` is `clippy` (its warnings as
-    /// you save), as RustRover's External Linter and VS Code's `rust-analyzer.check.command` do
+    /// you save)
     pub rust_clippy: std::sync::atomic::AtomicBool,
     /// the diagnostics of every file, per server (the Problems list; an editor shows all of a file's)
     pub diags: Mutex<HashMap<String, HashMap<String, Vec<lsp_types::Diagnostic>>>>,

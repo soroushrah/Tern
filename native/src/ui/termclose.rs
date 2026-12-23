@@ -1,5 +1,4 @@
-//! (0.18.1) Closing terminals: one (its ✕, its menu, ⌘W in a window of its own), all but one, or all of the project's,
-//! as VS Code and PhpStorm do. A tab whose program still runs (a task, or something in its shell: a dev server, ssh) is
+//! (0.18.1) Closing terminals: one (its ✕, its menu, ⌘W in a window of its own), all but one, or all of the project's. A tab whose program still runs (a task, or something in its shell: a dev server, ssh) is
 //! asked about first, one question for all of them; Cancel closes none. Idle shells just close. What runs in a shell is
 //! looked at when it is closed, on the machine it is on (`core/termbusy.rs`), off the window's thread.
 #[allow(unused_imports)] use crate::ui::parts::{OVER, TERM};

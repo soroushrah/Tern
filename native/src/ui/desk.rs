@@ -284,8 +284,7 @@ mod mac {
         }
         fn see_through(&self, w: Native, on: bool) { if let Some(x) = win(w.ns) { x.setAlphaValue(if on { 0.45 } else { 1.0 }); } }
         fn is_full(&self, w: Native) -> bool { win(w.ns).is_some_and(|x| x.styleMask().contains(NSWindowStyleMask::FullScreen)) }
-        /// (0.13.0) A window opened from a full-screen window stays over it, in that Space, as Chrome's torn-off tab
-        /// does (macOS would give a new window a full-screen Space of its own); off: an ordinary window again.
+        /// (0.13.0) A window opened from a full-screen window stays over it, in that Space(macOS would give a new window a full-screen Space of its own); off: an ordinary window again.
         fn over_full(&self, w: Native, on: bool) {
             let Some(x) = win(w.ns) else { return };
             let mut b = x.collectionBehavior();

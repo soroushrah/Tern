@@ -1,7 +1,7 @@
 //! Download to This Mac and Download to… (0.9.1): files and folders of another machine (a Mac, a Tern Server, a
 //! codespace) brought to this Mac the way browsers do it. "Download to This Mac" puts them in the folder of Settings →
 //! Files ("Downloads go to", the Downloads folder unless changed), or asks each time when "Ask where to save each
-//! download" is on; a name taken there is never replaced ("name (2).ext", as Safari). "Download to…" always asks: a
+//! download" is on; a name taken there is never replaced ("name (2).ext"). "Download to…" always asks: a
 //! save panel for one file, a folder picker for several or a folder. Progress shows under the tree; when they are
 //! there a message says where, with Show in Finder and Open. The other machine sends the files (core/xfer.rs); the
 //! names and folders are core/downloads.rs.

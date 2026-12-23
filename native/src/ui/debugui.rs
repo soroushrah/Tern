@@ -1,5 +1,4 @@
-//! (0.9.1) Debugging in the window: the Debug panel at the bottom (JetBrains' Debug tool window, VS Code's Run and
-//! Debug: a toolbar with Continue / Pause, Step Over, Step Into, Step Out, Restart, Stop; Threads and Call Stack;
+//! (0.9.1) Debugging in the window: the Debug panel at the bottom (a toolbar with Continue / Pause, Step Over, Step Into, Step Out, Restart, Stop; Threads and Call Stack;
 //! Variables with Watch; Breakpoints; the Debug Console), breakpoints in the editor's gutter (a click toggles one;
 //! right-click or a long press: condition, hit count, logpoint), the line it stopped at highlighted, a variable's value
 //! when the pointer rests on it while stopped, and the debug actions of the keymap.
@@ -343,7 +342,7 @@ impl Workspace {
             let at = st.sess.as_ref().filter(|s| s.status == "stopped").and_then(|s| s.at.clone());
             if g.at.as_ref().is_some_and(|a| a.0.starts_with(&format!("{root}/"))) || at.is_some() { g.at = at; }
         }
-        // a session begins: the panel opens (as in VS Code and JetBrains)
+        // a session begins: the panel opens
         if st.active() && !was_active && self.project().is_some_and(|p| p.root == root) { self.dbg.shown = true; }
         let stop = st.sess.as_ref().filter(|s| s.status == "stopped" && s.read).map(|s| (format!("{}:{}", s.id, s.frames.first().map(|f| f.id).unwrap_or(0)), s.at.clone()));
         self.dbg.st.insert(root.to_string(), st);
@@ -428,7 +427,7 @@ impl Workspace {
         if let Some(cfg) = cfg.filter(|c| c["type"] == "java") { self.debug_start_java(cfg, file, cx); return }
         self.debug_cmd("start", json!({"name": name, "file": file, "line": line, "selection": sel}), cx);
     }
-    /// (0.9.1) Java, as VS Code's Java debugger does it: Microsoft's java-debug is set up on the project's machine
+    /// (0.9.1) Java: Microsoft's java-debug is set up on the project's machine
     /// (the Java helper, Eclipse JDT LS, loads it), the helper starts its debugger and says its port
     /// (`vscode.java.startDebugSession`), and for a launch names the main class, its class path and its Java; the
     /// session then runs where the project is like any other (core/dap.rs, `debugServer`). A helper started before

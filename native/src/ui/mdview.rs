@@ -1,4 +1,4 @@
-//! (0.18.0) A Markdown file as Code, Split or Preview (as PhpStorm): the preview is drawn by the chat's own Markdown
+//! (0.18.0) A Markdown file as Code, Split or Preview: the preview is drawn by the chat's own Markdown
 //! view, from the editor's text as it is typed. Its pictures are the ones next to the file (another machine's are
 //! fetched in the background and kept, a bounded amount), its links open as everywhere (ui/opener.rs).
 #[allow(unused_imports)] use crate::ui::parts::{CENTER};

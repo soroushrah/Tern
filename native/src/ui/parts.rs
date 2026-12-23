@@ -1,4 +1,4 @@
-//! (0.18.1) The window in parts, as Zed's panels: the project tabs, the rail, the file tree, a view's list, the middle
+//! (0.18.1) The window in parts: the project tabs, the rail, the file tree, a view's list, the middle
 //! (the editor, Review, a view), Claude, the terminal, the debugger and the status line are views of their own. GPUI
 //! keeps each one's last drawing (`cached`) and builds it again only when it is told that part changed.
 //!

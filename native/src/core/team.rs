@@ -250,8 +250,7 @@ mod pr_tests {
     }
 }
 
-/// (0.11.0) A project's checks as a Claude Code hook too (the person's choice: it also acts in the CLI and VS Code for
-/// everyone in the repository): a Stop hook in the project's `.claude/settings.json` runs them when Claude finishes; one
+/// (0.11.0) A project's checks as a Claude Code hook too (the person's choice: it also acts in the CLI for everyone in the repository): a Stop hook in the project's `.claude/settings.json` runs them when Claude finishes; one
 /// that fails makes Claude go on once with what failed (exit 2), as Claude Code's own quality gates do. Other settings
 /// and hooks there are kept; Tern's own entry is replaced (none when the list is empty).
 pub fn write_check_hooks(root: &str, checks: &[String]) -> Result<String, String> {
@@ -274,7 +273,7 @@ pub fn write_check_hooks(root: &str, checks: &[String]) -> Result<String, String
     let tmp = p.with_extension(format!("json.tern-{}", std::process::id()));
     std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap_or_default() + "\n").map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &p).map_err(|e| { let _ = std::fs::remove_file(&tmp); e.to_string() })?;
-    Ok(if checks.is_empty() { format!("No checks: Tern's hook taken out of {}", p.display()) } else { format!("Also a Claude Code Stop hook in {} (it acts in the CLI and VS Code too)", p.display()) })
+    Ok(if checks.is_empty() { format!("No checks: Tern's hook taken out of {}", p.display()) } else { format!("Also a Claude Code Stop hook in {} (it acts in the CLI too)", p.display()) })
 }
 
 #[cfg(test)]

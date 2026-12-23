@@ -77,7 +77,7 @@ const CLANGD: &[Asset] = &[
 const JDTLS: &[Asset] = &[
     Asset { os: "", arch: "", url: "https://download.eclipse.org/jdtls/milestones/1.64.0/jdt-language-server-1.64.0-202612071418.tar.gz", sha256: "3621cbc4649c676873676bfde8bcf07bf3ed08da19e04bd98ab8aff5debdf6fd", pack: Pack::TarGz, bin: "plugins" },
 ];
-/// (0.9.1) JetBrains' Kotlin LSP, the standalone archive of its GitHub release (kotlin-lsp/v271.3588.0): the macOS
+/// (0.9.1) Kotlin LSP, the standalone archive of its GitHub release (kotlin-lsp/v271.3588.0): the macOS
 /// `.sit` files are zip archives (as Homebrew's formula unpacks them), Linux's are tar.gz; each SHA-256 is the release's
 /// own (`<file>.sha256` next to it). It brings its own Java (JetBrains Runtime 25, in `jbr/`): no JDK is needed to run
 /// it; the project's JDK (Settings → Runtimes) is given to it as JAVA_HOME, for importing Gradle and Maven projects.
@@ -226,10 +226,9 @@ pub struct Start { pub bin: PathBuf, pub args: Vec<String>, pub init: Option<Val
     /// (0.9.1) the runtime it was started with: (Settings → Runtimes' kind, the project's choice then)
     pub rt: Option<(String, Option<String>)> }
 
-/// (0.9.1) Helpers whose version is checked when one is found outside Tern's folder (the project's own, PATH, Xcode's):
-/// the program, how it tells its version, the oldest that works, and the first that does not work with what Tern
+/// (0.9.1) Helpers whose version is checked when one is found outside Tern's folder (the project's own, PATH, the developer tools'): the program, how it tells its version, the oldest that works, and the first that does not work with what Tern
 /// gives it. Vue's 3.x needs TypeScript's plugin and a client that passes its messages on ("hybrid mode"); Tern runs
-/// 2.2 in its own mode, as Zed's Vue extension did. One whose version cannot be read is used as it is.
+/// 2.2 in its own mode. One whose version cannot be read is used as it is.
 pub const VERSIONS: &[(&str, &[&str], (u32, u32), Option<(u32, u32)>)] = &[
     ("intelephense", &["--version"], (1, 10), None),
     ("vtsls", &["--version"], (0, 2), None),
@@ -352,7 +351,7 @@ fn find_inner(group: &str, root: &str, java_home: &str, dir: &Path, base_path: &
             s.settings = json!({"python": py.clone(), "basedpyright": {"analysis": py["analysis"].clone()}});
         }
         "php" => { s.init = Some(json!({"storagePath": dir.join("intelephense").to_string_lossy(), "clearCache": false})); s.settings = json!({"intelephense": {"files": {"maxSize": 5_000_000}}}); }
-        // (0.9.1) inlay hints: the parameter names of literal arguments, as JetBrains shows them (off in these servers
+        // (0.9.1) inlay hints: the parameter names of literal arguments(off in these servers
         // unless asked for; Settings → Editor "Inlay hints" turns them off in the editor)
         "ts" => {
             let hints = json!({"parameterNames": {"enabled": "literals"}, "enumMemberValues": {"enabled": true}});
@@ -381,8 +380,7 @@ fn jdtls(root: &str, dir: &Path, java_home: &str) -> Result<Start, String> {
     let config = if home_dir.join(config).is_dir() { config } else if cfg!(target_os = "macos") { "config_mac" } else { "config_linux" };
     let args = ["-Declipse.application=org.eclipse.jdt.ls.core.id1", "-Dosgi.bundles.defaultStartLevel=4", "-Declipse.product=org.eclipse.jdt.ls.core.product", "-Xmx1G", "--add-modules=ALL-SYSTEM", "--add-opens", "java.base/java.util=ALL-UNNAMED", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-jar"]
         .iter().map(|s| s.to_string()).chain([launcher.to_string_lossy().to_string(), "-configuration".into(), home_dir.join(config).to_string_lossy().to_string(), "-data".into(), data_dir(dir, root)]).collect();
-    // (0.9.1) Microsoft's java-debug, once Tern set it up on this machine: jdtls loads it (as VS Code's Java extension
-    // does) and starts the debugger of a Java debug session (core/dap_adapters.rs)
+    // (0.9.1) Microsoft's java-debug, once Tern set it up on this machine: jdtls loads it and starts the debugger of a Java debug session (core/dap_adapters.rs)
     let init = crate::core::dap_adapters::java_debug_jar().map(|j| json!({"bundles": [j.to_string_lossy()]}));
     Ok(Start { bin: jdk.join("bin/java"), args, init, env: vec![("JAVA_HOME".into(), jdk.to_string_lossy().to_string()), ("PATH".into(), login_path())], ..Default::default() })
 }
@@ -437,7 +435,7 @@ pub fn runtime_ok(rt: &Runtime, for_label: &str, path_env: &str) -> Result<(), S
 /// A project's Python environment: its interpreter and its folder.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PyEnv { pub interpreter: PathBuf, pub venv: PathBuf }
-/// The project's virtualenv, the way VS Code and Zed find it: `.venv` (uv, poetry in-project, `python -m venv`),
+/// The project's virtualenv, where it usually is: `.venv` (uv, poetry in-project, `python -m venv`),
 /// `venv`, `env`, then Poetry's own folder for the project (pyproject's name).
 pub fn python_env(root: &Path, home: &str) -> Option<PyEnv> {
     // (0.9.1) a link whose interpreter is gone (Python upgraded or removed) is not an environment
@@ -808,7 +806,7 @@ mod tests {
         assert!(e.starts_with("Go 1.21 or newer is needed for gopls — Install Go"), "{e}");
         let _ = std::fs::remove_dir_all(&d);
     }
-    /// The project's virtualenv is found the way VS Code and Zed find it (.venv, venv, Poetry's own folder) and its
+    /// The project's virtualenv is found where it usually is (.venv, venv, Poetry's own folder) and its
     /// interpreter goes to basedpyright.
     #[test]
     fn the_projects_virtualenv_is_found() {
@@ -983,7 +981,7 @@ mod tests {
         assert_eq!((s.state.as_str(), s.error.as_deref()), ("failed", Some("Cancelled")), "stopped once no one waits");
         let _ = std::fs::remove_dir_all(&d);
     }
-    /// 0.9.1: JetBrains' Kotlin LSP is set up by Tern: the standalone archive for this system, pinned with the
+    /// 0.9.1: the Kotlin LSP is set up by Tern: the standalone archive for this system, pinned with the
     /// release's own SHA-256, asked first (a big download), run with `--stdio` from where its archive unpacks, and given
     /// the project's JDK for importing Gradle / Maven projects (it brings its own Java to run).
     #[test]
@@ -1012,8 +1010,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
     /// 0.9.1: the Vue and Laravel recipes match their packages: @vue/language-server 2.2.12 (the last 2.x; 3.x needs
-    /// TypeScript's plugin in "hybrid mode") run in its own mode with the TypeScript library, as Zed's Vue extension did
-    /// for 2.2; Laravel LSP from Packagist (`laravel/lsp`, its program `laravel-lsp`, stdio, PHP 8.2).
+    /// TypeScript's plugin in "hybrid mode") run in its own mode with the TypeScript library; Laravel LSP from Packagist (`laravel/lsp`, its program `laravel-lsp`, stdio, PHP 8.2).
     #[test]
     fn vue_and_laravel_recipes_match_their_packages() {
         let v = recipe("vue").unwrap();

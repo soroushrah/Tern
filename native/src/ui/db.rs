@@ -632,7 +632,7 @@ impl Workspace {
             let (t1, t2, t3, t4) = (tab.clone(), tab.clone(), tab.clone(), tab.clone());
             v.push(popup_at(gpui_kit::point((at.x - px(12.)).max(px(8.)), at.y + px(14.)), pop(at).w(px(220.))
                 .child(it("dbm-cell", "Copy value").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t1, "cell", r, c, cx))))
-                // (0.11.1) a table's cell set to NULL (as DBeaver, DataGrip and TablePlus have it): an edit waiting for Submit
+                // (0.11.1) a table's cell set to NULL: an edit waiting for Submit
                 // (0.14.0) a record of a database without SQL: its JSON, and Delete (asked first)
                 .when(self.db.tabs.iter().any(|x| x.id == tab && matches!(x.kind, TabKind::Table { .. }) && x.rows.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|r| r.key_col.is_some())), |d| { let (t8, t9) = (tab.clone(), tab.clone());
                     d.child(it("dbm-json", "Edit as JSON…").on_click(cx.listener(move |w, _, window, cx| w.db_rec_open(&t8, Some(r), window, cx))))
@@ -932,7 +932,7 @@ impl Workspace {
                 let (i1, i2, c1, c2, c3) = (id.clone(), id.clone(), skey.clone(), conn.clone(), conn.clone());
                 let loading = tab.loading;
                 let manual = cfg.as_ref().is_some_and(|c| !c.auto_commit());
-                // where this console runs: its connection, its database, its commit mode (like DBeaver's editor toolbar)
+                // where this console runs: its connection, its database, its commit mode
                 let curdb = match &tab.kind { TabKind::Console { db } => db.clone(), _ => String::new() };
                 let chip = |idn: &str, label: String, color: gpui_kit::Hsla| div().id(SharedString::from(idn.to_string())).relative().child(probe(idn.to_string())).flex_none().max_w(px(260.)).cursor_pointer().h(px(26.)).px(px(9.)).flex().items_center().gap(px(5.)).rounded(px(7.)).bg(t.chip).text_size(px(12.5)).hover(|s| s.bg(t.hover))
                     .child(div().size(px(7.)).flex_none().rounded(px(4.)).bg(color)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label)).child(icon("chevd", 10., t.fa));
@@ -1284,7 +1284,7 @@ impl Workspace {
         let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose".into()) });
         cx.spawn_in(window, async move |w, cx| { if let Ok(Ok(Some(p))) = rx.await { if let Some(p) = p.first() { let s = p.to_string_lossy().to_string(); let _ = w.update_in(cx, |w, window, cx| { if let Some(f) = w.db.dlg.as_ref().map(|d| d.file.clone()) { f.update(cx, |x, cx| x.set_value(s, window, cx)); } w.redraw(OVER, cx); }); } } }).detach();
     }
-    /// (0.14.0) The type picker (DBeaver's and DataGrip's "new connection" list): a search box, the often used on top,
+    /// (0.14.0) The type picker: a search box, the often used on top,
     /// then every type by group; a tap or Enter (the first match) picks it.
     fn db_picker_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         use crate::core::db::config::{flavors_matching, Group, FLAVORS};

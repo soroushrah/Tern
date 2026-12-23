@@ -4,7 +4,7 @@ use std::fs;
 // ---------------------------------------------------------------- search
 const NEVER_INDEX: [&str; 8] = [".git", "node_modules", "target", "dist", "build", ".next", ".idea", ".DS_Store"];
 
-/// Walks a project. With `include_ignored` it also enters `.gitignore`d folders such as `vendor/` (PhpStorm's "non-project items").
+/// Walks a project. With `include_ignored` it also enters `.gitignore`d folders such as `vendor/`.
 pub fn walk(root: &str, include_ignored: bool) -> impl Iterator<Item = ignore::DirEntry> {
     let mut b = ignore::WalkBuilder::new(root);
     b.hidden(false);

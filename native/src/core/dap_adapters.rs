@@ -1,5 +1,5 @@
-//! (0.9.1) The debuggers Tern runs (Debug Adapter Protocol servers, as VS Code and Zed use them), the launch
-//! configurations it makes for a project by itself, and VS Code's `.vscode/launch.json` read as it is. Everything here
+//! (0.9.1) The debuggers Tern runs (Debug Adapter Protocol servers), the launch
+//! configurations it makes for a project by itself, and the project's saved ones (`.tern/debug.json`; a `.vscode/launch.json` it already has is read). Everything here
 //! runs where the project is (this Mac, a Tern Server, a codespace): looking for a debugger (Tern's own folder
 //! `~/.tern/debuggers` first, then the developer tools or PATH), setting one up there on first use with visible steps
 //! (the big ones only after the user says so), and turning a configuration into the adapter's launch request.
@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 /// Microsoft's js-debug, the standalone DAP server (`js-debug/src/dapDebugServer.js <port>`); the SHA-256 is the one
 /// GitHub keeps for the release file (v1.151.0).
 const JS_DEBUG: &[Asset] = &[Asset { os: "", arch: "", url: "https://github.com/microsoft/vscode-js-debug/releases/download/v1.151.0/js-debug-dap-v1.151.0.tar.gz", sha256: "e106f4b93e28240a6d02587709c9b243b866f0fa4a2db3fc44d6e7f69bef27d4", pack: Pack::TarGz, bin: "js-debug/src/dapDebugServer.js" }];
-/// Xdebug's VS Code adapter (its release's .vsix is a zip: `extension/out/phpDebug.js`), v1.40.2.
+/// Xdebug's adapter (its release's .vsix is a zip: `extension/out/phpDebug.js`), v1.40.2.
 const PHP_DEBUG: &[Asset] = &[Asset { os: "", arch: "", url: "https://github.com/xdebug/vscode-php-debug/releases/download/v1.40.2/php-debug-1.40.2.vsix", sha256: "17631993fe800083a2fc89a6782c8bf58a79603ad201ddff60d9b59ba2345d5f", pack: Pack::Zip, bin: "extension/out/phpDebug.js" }];
 /// CodeLLDB (v1.12.3), for a machine without lldb-dap: its own LLDB inside (`extension/adapter/codelldb --port <p>`).
 const CODELLDB: &[Asset] = &[
@@ -31,7 +31,7 @@ const CODELLDB: &[Asset] = &[
     Asset { os: "linux", arch: "x86_64", url: "https://github.com/vadimcn/codelldb/releases/download/v1.12.3/codelldb-linux-x64.vsix", sha256: "1cd7f386598022b51a5b93b9ffa23e812b23f519cfe1833384ec4bef4bfd1be1", pack: Pack::Zip, bin: "extension/adapter/codelldb" },
 ];
 
-/// (0.9.1) Microsoft's java-debug (the Eclipse JDT LS plugin VS Code's Java debugger is), from Maven Central
+/// (0.9.1) Microsoft's java-debug (an Eclipse JDT LS plugin), from Maven Central
 /// (`com.microsoft.java:com.microsoft.java.debug.plugin:0.53.1`, about 3 MB): its SHA-256 computed from the file whose
 /// SHA-1 Maven Central publishes (dfc433d62cbb5bb71cfe87f1ee5363c549dccc92). The language helper loads it.
 const JAVA_DEBUG: &[Asset] = &[Asset { os: "", arch: "", url: "https://repo1.maven.org/maven2/com/microsoft/java/com.microsoft.java.debug.plugin/0.53.1/com.microsoft.java.debug.plugin-0.53.1.jar", sha256: "4f4778d452a6a0665536f43ce4e32403a24be6593336b80dc85a322912859e24", pack: Pack::File, bin: "com.microsoft.java.debug.plugin-0.53.1.jar" }];
@@ -199,9 +199,8 @@ pub fn php_has_xdebug(path_env: &str) -> Option<bool> {
 pub const XDEBUG_HOWTO: &str = "Xdebug is not in this project's PHP (php -m does not list it). Install it (pecl install xdebug, or your system's php-xdebug package), then add these lines to the php.ini that  php --ini  names:\n    zend_extension=xdebug\n    xdebug.mode=debug\n    xdebug.start_with_request=trigger\nTern never changes php.ini itself. Then start debugging again.";
 
 // ---------------------------------------------------------------------------------------------------- configurations
-/// A launch configuration as the Debug panel lists it: its name, where it comes from ("launch.json" or "auto": made
-/// by Tern for this project, saved nowhere until the user adds it), its language, and the configuration itself in
-/// launch.json's shape (VS Code's keys; Tern's own: `ternBuild` (a command run first), `ternAdapter` (a debugger's
+/// A launch configuration as the Debug panel lists it: its name, where it comes from ("debug.json", "launch.json", or "auto": made
+/// by Tern for this project, saved nowhere until the user adds it), its language, and the configuration itself (the debuggers' own keys; Tern's: `ternBuild` (a command run first), `ternAdapter` (a debugger's
 /// own command)).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 pub struct Config { pub name: String, pub source: String, #[serde(default)] pub lang: String, pub json: Value }
@@ -459,7 +458,7 @@ pub fn java_pick_main(cfg: &Value, mains: &Value, file: Option<&str>) -> Result<
         return Ok((m.to_string(), project))
     }
     let pick = file.and_then(|f| list.iter().find(|m| m["filePath"].as_str() == Some(f))).or(if list.len() == 1 { list.first() } else { None })
-        .ok_or_else(|| if list.is_empty() { "No main class in this project: open the file with main() (and let the Java helper finish importing the project)".to_string() } else { format!("Several main classes ({}): open the file whose main() to debug, or set \"mainClass\" in .vscode/launch.json", list.iter().filter_map(|m| m["mainClass"].as_str()).collect::<Vec<_>>().join(", ")) })?;
+        .ok_or_else(|| if list.is_empty() { "No main class in this project: open the file with main() (and let the Java helper finish importing the project)".to_string() } else { format!("Several main classes ({}): open the file whose main() to debug, or set \"mainClass\" in the configuration", list.iter().filter_map(|m| m["mainClass"].as_str()).collect::<Vec<_>>().join(", ")) })?;
     Ok((pick["mainClass"].as_str().unwrap_or("").to_string(), pick["projectName"].as_str().unwrap_or("").to_string()))
 }
 /// (0.9.1) A Java configuration made ready for java-debug (window side, ui/debugui.rs): the port of the debugger the
@@ -501,7 +500,7 @@ mod tests {
     use super::*;
     fn tmp(name: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("tern-dapad-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
 
-    /// VS Code's launch.json is JSON with comments and trailing commas; its variables are put in as VS Code does.
+    /// A launch.json another editor left is JSON with comments and trailing commas; its variables are put in.
     #[test]
     fn launch_json_with_comments_and_variables_is_read() {
         let d = tmp("lj"); std::fs::create_dir_all(d.join(".vscode")).unwrap();
@@ -537,9 +536,9 @@ mod tests {
         assert_eq!(q.args["cwd"], d.join("src").to_string_lossy().to_string());
         assert_eq!(q.args["args"], json!(["src/app.py", ".py", "7"]));
         assert_eq!(q.args["console"], "internalConsole", "the program's output comes to the Debug Console unless asked otherwise");
-        // VS Code-only variables are said plainly, never guessed
+        // variables Tern cannot answer are said plainly, never guessed
         let e = prepare(&json!({"type": "node", "request": "attach", "processId": "${command:PickProcess}"}), &ctx, "").unwrap_err();
-        assert!(e.contains("only VS Code"), "{e}");
+        assert!(e.contains("cannot answer"), "{e}");
         assert!(prepare(&json!({"type": "java", "request": "launch"}), &ctx, "").unwrap_err().contains("Java"));
         assert!(prepare(&json!({"type": "ruby-x", "request": "launch"}), &ctx, "").unwrap_err().contains("no debugger"));
         // the project's own file comes first, and wins on the same name
@@ -647,7 +646,7 @@ mod tests {
         assert!(w.pre_bg && !p.pre_bg, "a background task (isBackground) is started, not waited for");
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(p.pre_task, Some(("tsc: build".into(), Some("npx tsc -p .".into()))), "from tasks.json");
-        assert_eq!(p.post_task.as_ref().and_then(|x| x.1.clone()).as_deref(), Some("npm run compile"), "a package script as VS Code names it");
+        assert_eq!(p.post_task.as_ref().and_then(|x| x.1.clone()).as_deref(), Some("npm run compile"), "a package script as npm: <script>");
         assert_eq!(q.pre_task, Some(("nope".into(), None)), "not found: said, not dropped");
         assert!(p.args.get("preLaunchTask").is_none(), "not passed on to the debugger");
     }

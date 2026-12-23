@@ -1,4 +1,4 @@
-//! The tree's "Reload from Disk" (0.9.1; JetBrains' name, VS Code's "Refresh Explorer"): on a folder it reads that
+//! The tree's "Reload from Disk" (0.9.1): on a folder it reads that
 //! folder and every folder shown below it again (files made or removed outside Tern show, gone ones leave), open files
 //! in it without unsaved edits take what is on disk, pictures and cards follow, and search's file list is read again.
 //! On the project (right-click on empty space) it is Reload All from Disk (⌥⌘Y). On a file: that file. In a project on

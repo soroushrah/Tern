@@ -1,5 +1,5 @@
 //! Tern's shortcuts: one base table (Tern's own keys, "Tern classic"), a preset of the editor you come from on top of
-//! it (VS Code, JetBrains, Sublime Text, Zed: small override tables, like Zed's `base_keymap`), and the changes you
+//! it (VS Code, JetBrains, Sublime Text, Zed: small override tables), and the changes you
 //! make in Settings → Shortcuts on top of that (saved with your settings).
 use std::collections::{HashMap, HashSet};
 
@@ -42,7 +42,7 @@ pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     ("Tern.OutdatedPackages", "Check for Outdated Packages", &[]), ("Tern.Runtimes", "Runtimes…", &[]),
     // (0.9.1) files of another machine to this Mac (the selected rows, else the open file): as a browser, or asked where
     ("Tern.DownloadToMac", "Download Here", &[]), ("Tern.DownloadTo", "Download to…", &[]),
-    // (0.9.1) the everyday editor actions of VS Code and JetBrains (ui/editx.rs); Tern classic gets IntelliJ's key where
+    // (0.9.1) the everyday editor actions (ui/editx.rs); Tern classic gets IntelliJ's key where
     // IntelliJ has one and Tern had none (new actions only: no old key changes)
     ("ReopenClosedTab", "Reopen Closed Tab", &[]), ("Switcher", "Switcher (recently used tabs)", &["ctrl+tab", "ctrl+shift+tab"]), ("RecentLocations", "Recent Locations", &["meta+shift+e"]),
     ("SplitVertically", "Split Right", &[]), ("SplitHorizontally", "Split Down", &[]), ("MoveEditorToOppositeTabGroup", "Move Tab to Other Group", &[]), ("Unsplit", "Close Group", &[]),
@@ -110,7 +110,7 @@ const VSCODE: &[(&str, &[&str])] = &[
     ("CallHierarchy", &["alt+shift+h"]),
     // (0.9.1) VS Code's ⌥F5 / ⇧⌥F5 between changes; no key for Insert Snippet (⌘J is VS Code's panel)
     ("VcsShowNextChangeMarker", &["alt+f5", "ctrl+alt+shift+down"]), ("VcsShowPrevChangeMarker", &["alt+shift+f5", "ctrl+alt+shift+up"]), ("InsertLiveTemplate", &[]),
-    // (0.9.1) ⌃Tab is the tab switcher (recently used) as in VS Code; ⌘⇧T reopens a closed tab; ⌘⇧E is VS Code's Explorer
+    // (0.9.1) ⌃Tab is the tab switcher (recently used); ⌘⇧T reopens a closed tab; ⌘⇧E is VS Code's Explorer
     ("Switcher", &["ctrl+tab", "ctrl+shift+tab"]), ("ReopenClosedTab", &["meta+shift+t"]), ("GotoTest", &[]), ("RecentLocations", &[]),
     ("SplitVertically", &["meta+\\"]), ("SplitHorizontally", &["meta+k meta+\\"]), ("MoveEditorToOppositeTabGroup", &["ctrl+meta+right"]),
     // (0.9.3) VS Code's ⌃⌘→ moves the editor to the other group: the projects go on ⌃⌘[ / ⌃⌘] here
@@ -119,7 +119,7 @@ const VSCODE: &[(&str, &[&str])] = &[
     ("QuickImplementations", &["alt+f12", "ctrl+alt+p"]), ("EditorToggleCase", &[]), ("Tern.Transpose", &["ctrl+t"]), ("HideAllWindows", &["meta+k z"]), ("ToggleBookmark", &[]), ("ShowBookmarks", &[]),
 ];
 const JETBRAINS: &[(&str, &[&str])] = &[
-    // (File Structure is ⌘F12, as in IntelliJ: its own action since 0.8.4)
+    // (File Structure is ⌘F12: its own action since 0.8.4)
     ("GotoSymbol", &["meta+alt+o"]),
     // ⌘[ / ⌘] as in IntelliJ (the web view keeps them for its own pages)
     ("Back", &["meta+[", "meta+alt+left"]), ("Forward", &["meta+]", "meta+alt+right"]),
@@ -128,7 +128,7 @@ const JETBRAINS: &[(&str, &[&str])] = &[
     ("ActivateTerminalToolWindow", &["alt+f12", "ctrl+`"]), ("Tern.ToggleClaude", &["meta+escape", "meta+2"]),
     // (0.9.1) IntelliJ's macOS keymap: Debug is ⌃D (Run ⌃R)
     ("Debug", &["ctrl+d", "ctrl+alt+d"]),
-    // (add a cursor: also double-tap ⌥ and hold it, then ↑ / ↓, as in IntelliJ)
+    // (add a cursor: also double-tap ⌥ and hold it, then ↑ / ↓)
 ];
 const SUBLIME: &[(&str, &[&str])] = &[
     ("GotoFile", &["meta+p", "meta+t"]), ("GotoAction", &["meta+shift+p"]), ("GotoClass", &[]), ("GotoSymbol", &["meta+shift+r"]), ("FileStructurePopup", &["meta+r", "ctrl+alt+f"]), ("Tern.OpenFolder", &["meta+o"]),

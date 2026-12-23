@@ -1,5 +1,4 @@
-//! (0.9.1) Go, Rust and Python the way GoLand, RustRover, PyCharm and VS Code's Go / rust-analyzer / Python extensions
-//! run them: the Run tasks of a project (`go run` per main package, `go test ./...`, `cargo run` per binary, cargo's
+//! (0.9.1) Go, Rust and Python, run as people run them: the Run tasks of a project (`go run` per main package, `go test ./...`, `cargo run` per binary, cargo's
 //! test / check / clippy / bench, workspace members, pytest or unittest, Django's manage.py, Flask, FastAPI with
 //! uvicorn, the scripts of pyproject.toml, "Create virtualenv (.venv)"), the ▶ beside runnable code in the editor's
 //! gutter (`func main`, `func TestXxx`, `fn main`, `#[test]`, `mod tests`, `if __name__ == "__main__":`, pytest and

@@ -12,6 +12,7 @@ pub mod keymap;
 pub mod keyimport;
 pub mod tasks;
 pub mod projtasks;
+#[cfg(test)] mod ownwords;
 pub mod jsonlist;
 pub mod packages;
 pub mod pkgsearch;

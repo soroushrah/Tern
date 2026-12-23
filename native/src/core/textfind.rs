@@ -51,7 +51,7 @@ pub struct Opts {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub scope: Option<super::findex::Scope>,
     /// Replace in Files: what each match becomes (`$1` for a group with Regex)
     #[serde(default)] pub replace: Option<String>,
-    /// (0.9.1) Replace in Files' Preserve case (VS Code's AB, JetBrains' "Preserve case"): `user` → `account` becomes
+    /// (0.9.1) Replace in Files' Preserve case: `user` → `account` becomes
     /// `Account` where the match was `User`, `ACCOUNT` where it was `USER`
     #[serde(default)] pub preserve: bool,
     /// (0.9.1) across lines (ripgrep's -U); also on by itself for a query with a line break (`\n` in a Regex)
@@ -97,7 +97,7 @@ pub fn is_multiline(o: &Opts) -> bool {
     false
 }
 
-/// What a replacement becomes for a match with Preserve case on (VS Code's buildReplaceStringWithCasePreserved): all
+/// What a replacement becomes for a match with Preserve case on: all
 /// capitals, all small letters, a capital first letter, or each part of `snake_case` / `kebab-case` on its own when the
 /// match and the replacement have as many parts.
 pub fn preserve_case(matched: &str, with: &str) -> String {
@@ -883,7 +883,7 @@ mod tests {
         assert_eq!(u.iter().map(|x| x.token).collect::<Vec<_>>(), vec![3], "too old, then too large together");
     }
 
-    /// (0.9.1) Replace in Files' Preserve case, as VS Code's buildReplaceStringWithCasePreserved: the replacement takes the
+    /// (0.9.1) Replace in Files' Preserve case: the replacement takes the
     /// case of each match (all capitals, all small, a capital first), and `snake_case` / `kebab-case` part by part.
     #[test]
     fn preserve_case_follows_each_match() {

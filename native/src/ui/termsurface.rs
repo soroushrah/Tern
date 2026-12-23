@@ -17,13 +17,12 @@ pub fn set_font_size(n: u32) { TERM_FONT.store(n.clamp(9, 24), std::sync::atomic
 /// A point in a terminal's text: (line, column). Lines count from the oldest line kept in the scrollback, so a selection
 /// stays on its text while the view scrolls (by the wheel, by a drag past an edge, or by new output).
 pub type TextPos = (i64, u16);
-/// (0.15.0) A terminal's screen, shared with the thread that parses its output (as Zed's terminal: alacritty's parser on
-/// its own thread). The window only locks it to draw or read it; it never parses output itself.
+/// (0.15.0) A terminal's screen, shared with the thread that parses its output (alacritty's parser on its own thread). The window only locks it to draw or read it; it never parses output itself.
 pub type Screen = std::sync::Arc<std::sync::Mutex<vt100::Parser>>;
 /// What a terminal's parser thread takes, in order: its program's output, then its end (with the exit code).
 pub enum Chunk { Out(Vec<u8>), End(Option<u32>) }
 /// How output reaches a terminal's parser thread. Bytes not parsed yet are counted: a local terminal's reader waits
-/// while there are many (flow control, as VS Code's terminal: the program waits, never the window).
+/// while there are many (flow control: the program waits, never the window).
 #[derive(Clone)]
 pub struct Feed { tx: std::sync::mpsc::Sender<Chunk>, pending: std::sync::Arc<std::sync::atomic::AtomicUsize>, /** its parser thread still runs (a reader never waits on one that ended) */ alive: std::sync::Arc<std::sync::atomic::AtomicBool> }
 /// Tests: what a terminal's thread tells the window waits here until the test's thread draws (`uitests::frame`), as the
@@ -271,7 +270,7 @@ pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInter
             let lines = match e.delta { gpui_kit::ScrollDelta::Lines(p) => p.y * 3., gpui_kit::ScrollDelta::Pixels(p) => f32::from(p.y) / (LINE_H() * crate::ui::kit::zoom()) };
             let whole = w.term_surface(&k1).map(|s| scroll_steps(&mut s.scroll_acc, lines)).unwrap_or(lines as i64);
             if whole != 0 {
-                // a program that asked for the mouse (Claude Code's full-screen view) scrolls itself, like in iTerm
+                // a program that asked for the mouse (Claude Code's full-screen view) scrolls itself
                 let at = w.term_surface(&k1).and_then(|s| cell_at(s, e.position, window)).unwrap_or((0, 0));
                 let to_app = w.term_parser(&k1).and_then(|p| wheel_bytes(p.screen(), whole, at));
                 match to_app { Some(b) => w.term_send(&k1, &b), None => if let Some(mut p) = w.term_parser(&k1) { scroll_view(&mut p, whole); } }

@@ -1,4 +1,4 @@
-//! (0.8.5) A project's runtimes, like JetBrains' Project SDK and VS Code's interpreter picker: JDK, Node, PHP,
+//! (0.8.5) A project's runtimes: JDK, Node, PHP,
 //! Python (its virtualenv), Go, Rust, Ruby, .NET, the Android SDK and Xcode. Each is found where the project is (this
 //! Mac, a Tern Server, a codespace) with its version, read cheaply (a JDK's `release` file, a version manager's
 //! folder name, a virtualenv's pyvenv.cfg; a `--version` only when nothing else says it, remembered), never on the
@@ -225,7 +225,7 @@ pub fn term_env_with(ch: &Choices, root: &str, build: Option<(&str, &str)>) -> V
     // (a JDK / SDK moved from an older Tern feeds the build above, as it did; plain terminals stay as they were)
     let mut real = real_choices(ch);
     // (0.9.1) a Python project's own virtualenv (.venv, venv, Poetry's) when none is chosen and it can run: its
-    // terminals, Run tasks and tests run with it, as VS Code activates it; never over the user's own (auto_venv)
+    // terminals, Run tasks and tests run with it; never over the user's own (auto_venv)
     if !real.contains_key("python") { if let Ok(v) = auto_venv_wt(root) { real.insert("python".into(), v); } }
     for (k, v) in env_of(&real, &base) { if let Some(e) = env.iter_mut().find(|x| x.0 == k) { e.1 = v; } else { env.push((k, v)); } }
     // the user's own shell finds the chosen ones first anyway: no startup folder of Tern's is needed for them
@@ -264,7 +264,7 @@ pub fn auto_venv_in(root: &str, var: &dyn Fn(&str) -> Option<String>, home: &str
 /// The program a runtime's folder is for (what the shell would look for).
 fn prog_of(kind: &str) -> Option<&'static str> { Some(match kind { "jdk" => "java", "node" => "node", "php" => "php", "python" => "python3", "go" => "go", "rust" => "rustc", "ruby" => "ruby", "dotnet" => "dotnet", "android" => "adb", _ => return None }) }
 /// Takes out of TERN_PATH_FIRST each chosen runtime the user's login PATH already finds first (the same program):
-/// with none left, the shell starts exactly as without Tern (no startup folder of Tern's, VS Code's way).
+/// with none left, the shell starts exactly as without Tern (no startup folder of Tern's).
 fn already_first(ch: &Choices, login: &str, env: &mut Vec<(String, String)>) {
     let Some(i) = env.iter().position(|x| x.0 == "TERN_PATH_FIRST") else { return };
     let same = |a: &Path, b: &Path| a.is_file() && std::fs::canonicalize(a).ok().is_some_and(|x| std::fs::canonicalize(b).ok() == Some(x));
@@ -278,7 +278,7 @@ fn already_first(ch: &Choices, login: &str, env: &mut Vec<(String, String)>) {
 
 /// The arguments of a terminal's shell (`-l`, and `-i -c <command>` for a command). When chosen runtimes go first on
 /// PATH, the user's startup files (brew shellenv, nvm) would put theirs in front again: zsh gets a startup folder of
-/// Tern's (ZDOTDIR, as VS Code's shell integration does) that reads the user's own files, then puts the project's
+/// Tern's (ZDOTDIR) that reads the user's own files, then puts the project's
 /// first; another shell gets the same in front of its command. Without TERN_PATH_FIRST (nothing chosen, or what the
 /// shell finds anyway) the shell starts exactly as it would without Tern.
 pub fn shell_args(shell: &str, cmd: Option<&str>, env: &mut Vec<(String, String)>) -> Vec<String> {
@@ -304,8 +304,7 @@ pub fn shell_args(shell: &str, cmd: Option<&str>, env: &mut Vec<(String, String)
 /// Tern's zsh startup folder (in Tern's own folder of the user's home, `~/.tern/zsh-shim`, only theirs: mode 0700,
 /// checked to be owned by them and writable by no one else before each use; never a shared temporary folder). Each file
 /// reads the user's own (in their ZDOTDIR); the history stays the user's (macOS' /etc/zshrc sets
-/// HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history while ZDOTDIR is this folder: put back as VS Code's shell integration
-/// does); the last file puts the project's runtimes first and gives zsh back the user's folder.
+/// HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history while ZDOTDIR is this folder: put back); the last file puts the project's runtimes first and gives zsh back the user's folder.
 fn zsh_shim(home: Option<&str>) -> Option<PathBuf> {
     let d = if cfg!(test) { std::env::temp_dir().join(format!("tern-zsh-shim-test-{}", std::process::id())) } else { PathBuf::from(home.filter(|h| !h.is_empty())?).join(".tern/zsh-shim") };
     let hist = "if [[ \"${HISTFILE:-}\" == \"$TERN_ZDOT/.zsh_history\" ]]; then HISTFILE=\"$TERN_USER_ZDOTDIR/.zsh_history\"; fi\n";

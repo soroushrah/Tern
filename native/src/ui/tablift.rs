@@ -1,7 +1,7 @@
 //! (0.14.2) How a tab looks while tabs are sorted by dragging: the one drawing path every bar's tabs take (the project
 //! bar, file tabs, sessions, terminals, databases, web pages, the rail and the tabs of a window of their own).
 //!
-//! The standard (Chrome, Safari, VS Code): once a drag starts, the grabbed tab is lifted (a shadow, drawn above the
+//! The standard: once a drag starts, the grabbed tab is lifted (a shadow, drawn above the
 //! others) and follows the pointer along its bar, kept inside the bar; the other tabs slide aside, smoothly, to show
 //! where it lands; let go, it settles into its place. Tern's drag (`ui::drag`, `InBar { p }`) says where the tab is
 //! wanted; `Lift` wraps each tab and, at the moment GPUI knows where layout put it, draws it shifted: the lifted one to
@@ -15,13 +15,12 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// How long a tab takes to slide to its new place (Chrome's tab animations are about this). Tests draw no slides
+/// How long a tab takes to slide to its new place. Tests draw no slides
 /// (`slide_time`): what they check never depends on the clock of the machine running them.
 pub const SLIDE: Duration = Duration::from_millis(150);
 pub fn slide_time() -> Duration { if cfg!(test) { Duration::ZERO } else { SLIDE } }
 
-/// (0.15.0) The size of a tab in a row (every bar, `Workspace::bar_tab`): its own width up to `TAB_MAX` (Chrome's
-/// standard tab is 240 wide); a full bar shrinks its tabs down to `TAB_MIN` (VS Code's "shrink" tabs stop at 80), their
+/// (0.15.0) The size of a tab in a row (every bar, `Workspace::bar_tab`): its own width up to `TAB_MAX`; a full bar shrinks its tabs down to `TAB_MIN` (80), their
 /// titles cut with "…"; then the bar scrolls (`Workspace::tab_bar`).
 pub const TAB_MAX: f32 = 240.;
 pub const TAB_MIN: f32 = 80.;

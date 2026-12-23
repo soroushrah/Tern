@@ -1,8 +1,8 @@
-//! Git inside the editor (VS Code's and JetBrains' change bars, Annotate, Local History): the window's side. The
+//! Git inside the editor (change bars, Annotate, Local History): the window's side. The
 //! changes, blame and versions are made where the project is (core/gitlines.rs, core/localhistory.rs); here they are
 //! drawn and acted on.
 //!
-//! - Change bars in the gutter, between the line numbers and the text (VS Code's place: breakpoints stay left of the
+//! - Change bars in the gutter, between the line numbers and the text (breakpoints stay left of the
 //!   numbers): green added, blue modified, a red mark where lines were deleted; also on the scrollbar. They follow the
 //!   text as you type (compared again 300 ms after the last key) and after commits and checkouts. A tap on a bar: the
 //!   old lines, "Revert" and "Stage this change". Next / Previous Change move between them.
@@ -96,7 +96,7 @@ impl Workspace {
             // on after choosing, so it was also typed as a new line (a quick fix then applied to the wrong text, or,
             // now, was refused as made for an older text; a completion got a new line after it). The key is taken
             // here and only the list's Enter action is sent.
-            // (0.14.0) Enter or Tab in a database console's completion list: its choice (DBeaver, DataGrip)
+            // (0.14.0) Enter or Tab in a database console's completion list: its choice
             if (k.key == "enter" || k.key == "tab") && !(m.platform || m.control || m.alt || m.shift) {
                 if let Some(ws) = weak.upgrade() { if ws.read(cx).db_list_open(window, cx) { cx.stop_propagation(); window.dispatch_action(Box::new(gpui_component::input::Enter { secondary: false, shift: false }), cx); return } }
             }
@@ -132,8 +132,7 @@ impl Workspace {
 
     fn gx_attach(&mut self, path: &str, st: &Entity<EditorState>, cx: &mut Context<Self>) {
         let (gutter, ruler) = st.update(cx, |s, cx| {
-            // from the text outward: fold marks, change bars, line numbers, then the icons (breakpoints) at the edge,
-            // as in VS Code
+            // from the text outward: fold marks, change bars, line numbers, then the icons (breakpoints) at the edge
             s.set_gutter_order([GutterColumn::FoldIcons, GutterColumn::Decorations, GutterColumn::LineNumbers, GutterColumn::Icons], cx);
             s.set_gutter_decorations_width(gpui_kit::px(4.), cx);
             (s.create_gutter_decorations_collection(vec![], cx), s.create_overview_ruler_decorations_collection(vec![], cx))
@@ -426,7 +425,7 @@ impl Workspace {
                 })));
         }
         let mut ed = div().relative().flex_1().min_w_0().min_h_0().flex().flex_col().child(editor);
-        // the current line's blame, faint, after its end (GitLens' and JetBrains' inline blame)
+        // the current line's blame, faint, after its end
         if let Some(Some(b)) = blame {
             let (st4, tt) = (st.clone(), *t);
             let now = (crate::core::claude::now_ms() / 1000) as i64;

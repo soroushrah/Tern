@@ -104,7 +104,7 @@ pub fn checkpoint_files(cwd: String, before: String, after: Option<String>) -> R
     agents::checkpoint_files(cwd, before, after)
 }
 /// (0.11.0) A name given in Tern is Claude Code's name too: the line Claude Code's own /rename writes in the
-/// conversation's transcript ({"type":"custom-title"…}), so `claude --resume`, VS Code and Tern show the same name.
+/// conversation's transcript ({"type":"custom-title"…}), so `claude --resume` and Tern show the same name.
 /// Only into a transcript that is there (this machine's).
 pub fn claude_title(cwd: &str, id: &str, title: &str) {
     if super::remote::is_remote(cwd) || id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return }
@@ -119,7 +119,7 @@ pub fn claude_title(cwd: &str, id: &str, title: &str) {
 pub struct CommitFile { pub path: String, pub code: String, pub ticked: bool, #[serde(default)] pub by: String,
     /// a rename's old path (committed with it, so the rename is whole)
     #[serde(default, skip_serializing_if = "String::is_empty")] pub orig: String }
-/// (0.11.0) What Commit offers, as JetBrains, GitHub Desktop and Fork do: every changed file with a tick. New
+/// (0.11.0) What Commit offers: every changed file with a tick. New
 /// (untracked) files start unticked; when something is staged, the staged files are what is ticked.
 pub fn commit_plan(root: &str) -> Result<Vec<CommitFile>, String> {
     if super::remote::is_remote(root) {

@@ -43,7 +43,7 @@ pub fn can_bring(path: &str) -> bool { !remote::only_watches(path) }
 /// A path as its own machine writes it (never `tern://…`).
 pub fn shown(path: &str) -> String { remote::split(path).map(|x| x.1.to_string()).unwrap_or_else(|| path.to_string()) }
 fn parent(p: &str) -> String { p.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default() }
-/// An address some app opens that is neither a web page nor a path (`mailto:`, `vscode://…`).
+/// An address some app opens that is neither a web page nor a path (`mailto:`, `slack://…`).
 fn other_scheme(s: &str) -> bool { let l = s.to_ascii_lowercase(); !l.starts_with("file:") && (["mailto:", "tel:", "sms:", "facetime:"].iter().any(|p| l.starts_with(p)) || s.split_once("://").is_some_and(|x| !x.0.is_empty() && x.0.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)))) }
 /// A localhost page of another machine is not on this device: only Tern shows it, through that machine.
 fn only_tern(w: &Workspace, url: &str) -> bool { opener::is_loopback(url) && remote::is_remote(&w.root()) }

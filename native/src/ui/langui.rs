@@ -613,7 +613,7 @@ impl Workspace {
                     tree.reset(true);
                     w.lang.calls = Some(tree);
                     w.open_overlay("callhier", window, cx);
-                    // the first level at once, as VS Code and JetBrains show it
+                    // the first level at once
                     let n = w.lang.calls.as_ref().map(|c| c.rows.len()).unwrap_or(0);
                     for i in (0..n).rev() { w.calls_toggle(i, cx); }
                 }

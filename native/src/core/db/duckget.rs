@@ -1,8 +1,7 @@
 //! (0.15.0) DuckDB's engine, downloaded the first time a DuckDB connection is used on this machine (bundling it would
 //! add about 60 MB per architecture to the app, and building it a C++ compile): DuckDB's official shared library for
 //! this OS and architecture, from DuckDB's GitHub release, checked against the SHA-256 written below, kept in
-//! `~/.tern/duckdb/<version>/` and loaded at run time through DuckDB's C API (as DBeaver downloads its drivers, and as
-//! Tern downloads Oracle's Instant Client). Once there it works offline. A Tern Server downloads its own (Linux).
+//! `~/.tern/duckdb/<version>/` and loaded at run time through DuckDB's C API (as Tern downloads Oracle's Instant Client). Once there it works offline. A Tern Server downloads its own (Linux).
 //! The download is unpacked beside its folder and put in place only when complete; a wrong checksum is never kept.
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};

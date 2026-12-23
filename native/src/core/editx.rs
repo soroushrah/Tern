@@ -1,4 +1,4 @@
-//! (0.9.1) The everyday editor actions of VS Code and JetBrains, without the window: block comments per language, Go
+//! (0.9.1) The everyday editor actions, without the window: block comments per language, Go
 //! to Test's file conventions (and back), change case, sort lines, transpose, all occurrences, cursors at line ends;
 //! and the saved shapes of the split editor and of bookmarks (kept with the project).
 use serde::{Deserialize, Serialize};
@@ -122,7 +122,7 @@ fn set_groups(p: &mut Project, gs: Vec<EditorGroup>, focus: usize) {
         sp.groups[focus] = EditorGroup::default();
     }
 }
-/// (0.15.0) A tab dragged into group `to`, before the tab `before` (None: at the end), as VS Code and JetBrains do: it
+/// (0.15.0) A tab dragged into group `to`, before the tab `before` (None: at the end): it
 /// leaves group `from` (None: it comes back from a window of its own, so it leaves whichever group still lists it), it
 /// is shown in `to` and `to` takes the keyboard. A group it leaves empty stays until the drag is over (`normalize`
 /// then closes it, as Close Group would).
@@ -333,7 +333,7 @@ pub fn line_ends(text: &str, sel: Range<usize>) -> Vec<usize> {
     loop { let le = text[o..].find('\n').map(|i| o + i).unwrap_or(text.len()); out.push(le); if le >= e || le >= text.len() { break } o = le + 1; }
     out
 }
-/// Toggle Case (JetBrains ⌘⇧U): uppercase when there is a lowercase letter, else lowercase.
+/// Toggle Case (⌘⇧U): uppercase when there is a lowercase letter, else lowercase.
 pub fn toggle_case(s: &str) -> String { if s.chars().any(|c| c.is_lowercase()) { s.to_uppercase() } else { s.to_lowercase() } }
 /// Transform to Title Case: each word's first letter uppercase, the rest lowercase.
 pub fn title_case(s: &str) -> String {
@@ -348,7 +348,7 @@ pub fn sort_lines(s: &str) -> String {
     lines.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then(a.cmp(b)));
     let mut out = lines.join("\n"); if nl { out.push('\n'); } out
 }
-/// Transpose (VS Code, ⌃T in macOS text): the characters on either side of the cursor change places and the cursor
+/// Transpose (⌃T in macOS text): the characters on either side of the cursor change places and the cursor
 /// moves after them; at the end of a line the two before it. Returns (range, its new text, the cursor after).
 pub fn transpose(text: &str, caret: usize) -> Option<(Range<usize>, String, usize)> {
     let c = caret.min(text.len()); if !text.is_char_boundary(c) { return None }

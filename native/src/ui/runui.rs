@@ -1,12 +1,11 @@
-//! (0.9.1) The ▶ beside runnable code in the editor's gutter, as GoLand, RustRover, PyCharm show it (and VS Code's
-//! "Run | Debug" code lenses): `func main`, Go tests and benchmarks, Rust's `fn main`, `#[test]` functions and test
+//! (0.9.1) The ▶ beside runnable code in the editor's gutter: `func main`, Go tests and benchmarks, Rust's `fn main`, `#[test]` functions and test
 //! modules, Python's `if __name__ == "__main__":`, pytest and unittest tests. A tap opens its menu: Run, Debug (the
 //! debugger, ui/debugui.rs), Run with Coverage (Go). Run opens a terminal tab like Run tasks; when it ends, each
 //! test's ▶ shows whether it passed (read from the output: core/runnables.rs parse_results).
 //!
 //! The ▶ lines come from the file's text (what the editor shows); what one runs is worked out where the project is
 //! (core/runnables.rs `spec`, host op `runnable_spec`) and runs there. The ▶ shares the gutter's icon column with the
-//! breakpoints, as Zed does (a line with a breakpoint shows the breakpoint); a tap on the line number still toggles a
+//! breakpoints(a line with a breakpoint shows the breakpoint); a tap on the line number still toggles a
 //! breakpoint. Also here: "Organize imports on save" and "Rust: check with Clippy" (Settings → Editor), and the file
 //! tree's New ▸ Go File / Rust File / Python File.
 #[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER};
@@ -194,7 +193,7 @@ impl Workspace {
             .when(cover, |d| d.child(item("runm-cover", "check", t.mu, format!("Run '{name}' with Coverage")).on_click(cx.listener(move |w, _, _, cx| { w.runx.menu = None; w.redraw(OVER, cx); w.run_runnable(&p3, line, "cover", cx); }))));
         vec![popup_at(at, m)]
     }
-    /// Run (or debug, or run with coverage) the ▶ of a line: the file is saved first (as JetBrains and VS Code do),
+    /// Run (or debug, or run with coverage) the ▶ of a line: the file is saved first,
     /// the machine that has the project says what runs, a terminal tab runs it there (the debugger debugs it there).
     pub fn run_runnable(&mut self, path: &str, line: u32, mode: &str, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };

@@ -3,7 +3,7 @@
 //! Before, one changed word in one conversation wrote the whole state again (every message of every session of every
 //! project, 8 MB for a few weeks of work), each second Claude worked: 2 GB in four minutes. Now `state.json` has the
 //! projects, settings and sessions without their messages, and is written only when it reads differently; the messages
-//! are rows of a small SQLite database beside it (`state.chats.db`, as Zed and VS Code keep theirs), one row a message,
+//! are rows of a small SQLite database beside it (`state.chats.db`), one row a message,
 //! and a save writes the rows of the messages that changed (`core/msgs.rs`: the same pointer is the same message).
 //!
 //! Nothing is lost at a quit or a crash: each save is one transaction, written before the `state.json` that names its

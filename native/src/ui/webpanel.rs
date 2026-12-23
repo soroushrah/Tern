@@ -61,7 +61,7 @@ pub struct BmDlg { pub editing: Option<String>, pub name: Entity<InputState>, pu
 #[derive(Clone, PartialEq, Debug)]
 pub enum WebCmd { NewTab, OpenLocation, Reload, Back, Forward, Bookmark }
 gpui_kit::actions!(web, [NewTab, OpenLocation, ReloadPage, Back, Forward, AddBookmark]);
-/// The browser keys (as in Safari). Bound before Tern's shortcuts, so the editor's and the tree's own ⌘D / ⌘L / ⌘R
+/// The browser keys. Bound before Tern's shortcuts, so the editor's and the tree's own ⌘D / ⌘L / ⌘R
 /// (Duplicate, Go to Line, Replace) still win there; elsewhere they act in the web view only.
 pub fn bind_keys(cx: &mut gpui_kit::App) {
     use gpui_kit::KeyBinding;
@@ -416,7 +416,7 @@ impl Workspace {
             match crate::core::remote::socks::port_for(&mac) {
                 Ok(p) => { let prof = format!("{}/.tern/chrome-through-{}", std::env::var("HOME").unwrap_or_default(), crate::core::remote::short(&mac));
                     let mut args = vec![format!("--user-data-dir={prof}"), format!("--proxy-server=socks5://127.0.0.1:{p}")];
-                    // a remote project: localhost is the machine's; a local one: this computer's (Chrome's default)
+                    // a remote project: localhost is the machine's; a local one: this computer's (the browser's default)
                     if remote { args.push("--proxy-bypass-list=<-loopback>".into()); }
                     args.push(url.clone());
                     let _ = std::process::Command::new("/usr/bin/open").args(["-na"]).arg(&app).arg("--args").args(&args).status();
@@ -741,7 +741,7 @@ impl Workspace {
     }
 }
 
-/// The page's browser name: Safari's, for the Safari on this Mac (the same WebKit). WebKit's own name has no
+/// The page's browser name: that of the Mac's own browser, for the Safari on this Mac (the same WebKit). WebKit's own name has no
 /// "Version/… Safari/…", and many sites give such an unknown browser an old layout or no page at all.
 pub fn user_agent() -> String {
     static UA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -753,7 +753,7 @@ pub fn user_agent() -> String {
 }
 
 impl Workspace {
-    /// The question about a site whose certificate is not trusted (Safari's "visit this website").
+    /// The question about a site whose certificate is not trusted.
     pub fn web_overlays(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(host) = self.web.cert.clone() else { return vec![] };
         let h2 = host.clone();

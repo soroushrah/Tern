@@ -55,7 +55,7 @@ pub fn island(t: &Theme) -> gpui_kit::Div { div().bg(t.island).border_1().border
 // screen turns, and nothing of Tern is built again for it. (Before, a clock of Tern's redrew the whole window 60 times a
 // second while one was on screen: a running tab alone took more than one core.) They do not move with Reduce Motion, and
 // a hidden or minimized window draws no frames at all.
-/// Steps a second of a spinner while nothing else changes (as VS Code's progress ring).
+/// Steps a second of a spinner while nothing else changes.
 const SPIN_FPS: f32 = 20.;
 fn moving(x: gpui_kit::TimedTransformation) -> gpui_kit::TimedTransformation {
     // (measuring: with no limit, so the numbers never depend on this)

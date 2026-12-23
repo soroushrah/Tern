@@ -17,7 +17,7 @@ pub enum Engine { #[default] Mariadb, Mysql, Postgres, Oracle,
     /// (0.14.0) vector databases (their HTTP APIs)
     Qdrant, Chroma, Weaviate, Milvus, Pinecone }
 
-/// The groups of the type picker (DBeaver's tabs, DataGrip's sections).
+/// The groups of the type picker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group { Sql, KeyValue, Documents, TimeSeries, Analytics, Vector }
 impl Group {
@@ -67,8 +67,7 @@ impl Engine {
     }
 }
 
-/// (0.14.0) A type in the picker: a database Tern speaks to with one of its drivers (wire-compatible ones included,
-/// as DBeaver and DataGrip list them), with its default port.
+/// (0.14.0) A type in the picker: a database Tern speaks to with one of its drivers (wire-compatible ones included), with its default port.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Flavor { pub id: &'static str, pub label: &'static str, pub engine: Engine, pub port: u16, pub group: Group, /** often used: on top */ pub top: bool, pub note: &'static str }
 pub const FLAVORS: &[Flavor] = &[

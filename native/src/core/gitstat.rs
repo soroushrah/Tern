@@ -1,12 +1,12 @@
 //! (0.15.0) Git's status of a project, light whatever the project holds. Tern asked `git status -uall` everywhere: a
 //! folder git does not track (a `.venv` of 25,665 files that no .gitignore lists, a data dump) came back as one line per
-//! file, was read on the window's thread and copied at every frame. Now, as VS Code and JetBrains:
+//! file, was read on the window's thread and copied at every frame. Now:
 //! - git is asked with `-unormal`: a folder whose files are all new is one entry (`dir/`), and the tree shows every
 //!   file under it as new without asking git again (`GitMap::code`);
 //! - the lists that need the new files one by one (Commit, Review, a task's changed files) expand those folders,
 //!   bounded: dependency folders (by name, as search knows them: `.venv`, `node_modules`, `vendor`…) and folders past the
 //!   limit stay one entry;
-//! - at most `limit()` changes are kept (Settings → Editor → "Git status limit", 10,000 as VS Code's git.statusLimit);
+//! - at most `limit()` changes are kept (Settings → Editor → "Git status limit", 10,000);
 //!   the window says once that the rest is not shown.
 //! Nothing here relies on the project's .gitignore.
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// VS Code's git.statusLimit.
+/// How many changes are kept when the setting says nothing else.
 pub const DEFAULT_LIMIT: usize = 10_000;
 static LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_LIMIT);
 /// Settings → Editor → "Git status limit" (0: the default).
@@ -41,7 +41,7 @@ impl Raw {
 
 fn git(dir: &str) -> Command {
     let mut c = Command::new("git");
-    // (VS Code's GIT_OPTIONAL_LOCKS=0: a status never writes the index, so it never fights the user's own git commands
+    // (GIT_OPTIONAL_LOCKS=0: a status never writes the index, so it never fights the user's own git commands
     // and never wakes the file watcher by itself)
     c.arg("--no-optional-locks").arg("-C").arg(dir).env("LC_ALL", "C").env("PATH", crate::backend::extras::full_path()).env("GIT_OPTIONAL_LOCKS", "0").stdin(Stdio::null());
     c

@@ -1,4 +1,4 @@
-//! Local History (JetBrains): every save of a file, and every change Tern notices on disk (Claude, git, another app),
+//! Local History: every save of a file, and every change Tern notices on disk (Claude, git, another app),
 //! keeps a copy of the file in Tern's own folder, on the machine that has the project: per project, one copy per
 //! content (deduplicated by hash), compressed, kept 30 days and at most 100 MB per project (the oldest go first).
 //! Big moments get a label ("Before Replace in Files", "Before Claude's edit"). Works for files without git too.

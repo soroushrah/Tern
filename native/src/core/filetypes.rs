@@ -1,7 +1,7 @@
 //! What kind of file a name is (the tree's badge and colour, and how Tern opens it): code and text open in the
 //! editor, pictures in Tern's image view, everything else (audio, video, archives, fonts, documents, programs) on a
 //! card with Quick Look, Open with Default App and Reveal in Finder. A name Tern does not know is told by its first
-//! bytes (a zero byte or bytes that are not UTF-8 text: not text), as VS Code does. A lookup only: no memory to speak of.
+//! bytes (a zero byte or bytes that are not UTF-8 text: not text). A lookup only: no memory to speak of.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Kind { Code, Markup, Data, Text, Image, Audio, Video, Archive, Font, Document, #[default] Binary }
@@ -143,7 +143,7 @@ mod tests {
         assert_eq!(of("/a/font.woff2").unwrap(), ("WF2".into(), Kind::Font));
         for e in [CODE, MARKUP, DATA, TEXT, IMAGE, AUDIO, VIDEO, ARCHIVE, FONT, DOCUMENT, BINARY].concat() { assert!(label(e).chars().count() <= 3, "{e}: {}", label(e)); }
         assert_eq!(of("/a/report.PDF").unwrap().1, Kind::Document);
-        assert_eq!(of("/a/logo.svg").unwrap().1, Kind::Markup, "SVG is text first, as in VS Code");
+        assert_eq!(of("/a/logo.svg").unwrap().1, Kind::Markup, "SVG is text first");
         assert_eq!(of("/a/bun.lockb").unwrap().1, Kind::Binary);
         assert_eq!(of("/a/build"), None, "a program called build: by content");
         assert_eq!(of("/a/BUILD").unwrap().0, "BZL");

@@ -17,8 +17,7 @@ use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, SharedString, Windo
 use std::collections::{HashMap, HashSet};
 
 gpui_kit::actions!(tern, [FindCase, FindWords, FindRegex, FindPreserveCase]);
-/// Find in Files' options from the keyboard (PhpStorm's: ⌥C Match Case, ⌥W Words, ⌥X Regex; ⌥P Preserve case, as VS
-/// Code's), while its tab is shown.
+/// Find in Files' options from the keyboard (⌥C Match Case, ⌥W Words, ⌥X Regex; ⌥P Preserve case), while its tab is shown.
 pub fn bind_keys(cx: &mut gpui_kit::App) {
     use gpui_kit::KeyBinding as K;
     cx.bind_keys([K::new("alt-c", FindCase, Some("FindInFiles")), K::new("alt-w", FindWords, Some("FindInFiles")), K::new("alt-x", FindRegex, Some("FindInFiles")), K::new("alt-p", FindPreserveCase, Some("FindInFiles"))]);
@@ -109,7 +108,7 @@ impl Workspace {
     fn sr(&mut self) -> Option<&mut Sr> { self.overlay.as_mut().map(|o| &mut o.sr) }
     fn query_text(&self, cx: &gpui_kit::App) -> String { self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| textfind::clean_query(&i.read(cx).value())).unwrap_or_default() }
 
-    /// ⇧⇧ = Search Everywhere: only a lone Shift pressed twice, with no other key in between (like PhpStorm), so two
+    /// ⇧⇧ = Search Everywhere: only a lone Shift pressed twice, with no other key in between, so two
     /// capitals typed with separate Shift presses (`IO`, `PDO`) never open it. Again inside it: with ignored files too.
     /// A double Shift (Search Everywhere): "shift shift" alone, or (0.10.2, the default) "meta shift shift" with ⌘ held
     /// through both taps. Only the one the keymap names counts; any key pressed between cancels it.
@@ -228,7 +227,7 @@ impl Workspace {
         let names: Vec<&str> = self.keymap.iter().map(|a| a.title).collect();
         findex::rank_names(q, &names, n).into_iter().filter_map(|i| self.keymap.get(i)).map(|a| Row { kind: "action", title: a.title.into(), sub: String::new(), action: Some(a.id), keys: a.keys.first().map(|k| crate::core::keymap::label(k)).unwrap_or_default(), ..Default::default() }).collect()
     }
-    /// The actions, then (0.11.1) the settings found (as JetBrains' Find Action lists options): each opens its section.
+    /// The actions, then (0.11.1) the settings found: each opens its section.
     #[cfg(test)] pub fn action_rows_pub(&self, q: &str) -> Vec<Row> { self.action_rows(q, 1000) }
     fn action_rows(&self, q: &str, n: usize) -> Vec<Row> {
         let mut v = self.action_rows_only(q, n);

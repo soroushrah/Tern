@@ -44,11 +44,11 @@ pub struct KeysUi {
 
 /// The id that records "search by pressing a key" instead of an action's new keys.
 pub const BY_KEY: &str = "__search_by_key__";
-/// The web view's own keys (as in Safari): while a page shows, they act on it even when a preset gives them to an action.
+/// The web view's own keys: while a page shows, they act on it even when a preset gives them to an action.
 const WEB_KEYS: [(&str, WebCmd); 6] = [("meta+t", WebCmd::NewTab), ("meta+l", WebCmd::OpenLocation), ("meta+r", WebCmd::Reload), ("meta+[", WebCmd::Back), ("meta+]", WebCmd::Forward), ("meta+d", WebCmd::Bookmark)];
 
 /// (0.9.1) What a key held by one of Tern's shortcuts does while a web page shows: the browser's command for the web
-/// view's own keys (⌘T new tab, ⌘L address bar, ⌘R reload, ⌘[ / ⌘] back / forward, ⌘D bookmark: as in Safari), in
+/// view's own keys (⌘T new tab, ⌘L address bar, ⌘R reload, ⌘[ / ⌘] back / forward, ⌘D bookmark:), in
 /// every preset (VS Code's ⌘T is Go to Symbol, JetBrains' ⌘[ is Back: not while a page shows). The editor's own
 /// commands (Go to Line, Replace) never reach it there: they act only in a code editor, and the web view's binding
 /// (webpanel::bind_keys) takes the key. None: the shortcut runs.
@@ -66,7 +66,7 @@ thread_local! {
     static ALT: Cell<(u64, bool, bool)> = const { Cell::new((0, false, false)) };
     /// Settings → Shortcuts → ⌘-click adds a cursor (the editor's view reads it while drawing).
     static CMD_CLICK_CURSOR: Cell<bool> = const { Cell::new(false) };
-    /// (0.9.1) the JetBrains preset: ⌥⇧-click adds a cursor (IntelliJ's way; ⌥-click and ⌥-drag stay the editor's)
+    /// (0.9.1) the JetBrains preset: ⌥⇧-click adds a cursor (⌥-click and ⌥-drag stay the editor's)
     static ALT_SHIFT_CURSOR: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -103,7 +103,7 @@ impl Workspace {
             TYPES.with(|t| t.set(ours)); WEB.with(|w| w.set(web));
             // (only for this key: cleared once it is handled)
             if ours || web.is_some() { window.defer(cx, |_, _| { TYPES.with(|t| t.set(false)); WEB.with(|w| w.set(None)); }); }
-            // double ⌥ held, then ↑ / ↓: a cursor above / below (IntelliJ's way, in the JetBrains preset)
+            // double ⌥ held, then ↑ / ↓: a cursor above / below (in the JetBrains preset)
             let (tap, clean, armed) = ALT.with(|a| a.get());
             let arrow = m.alt && !m.control && !m.platform && !m.shift && (k.key == "up" || k.key == "down");
             if armed && arrow && ws.read(cx).saved.settings.preset() == "jetbrains" && ev.context_stack.iter().any(|x| x.contains("Input")) {
@@ -185,7 +185,7 @@ impl Workspace {
         match keymap::from_keystroke(m.control, m.platform, m.alt, m.shift, &k.key) {
             None => false,
             Some(Ok(c)) if id == BY_KEY => { self.key_rec = None; self.keys.by_key = Some(match self.keys.rec_first.take() { Some(f) => format!("{f} {c}"), None => c }); cx.notify(); true }
-            // ⌘K starts a chord (as in VS Code): the next key finishes it
+            // ⌘K starts a chord: the next key finishes it
             Some(Ok(c)) if c == "meta+k" && self.keys.rec_first.is_none() => { self.keys.rec_first = Some(c); cx.notify(); true }
             Some(Ok(c)) => { let c = match self.keys.rec_first.take() { Some(f) => format!("{f} {c}"), None => c }; self.set_shortcut(&id, Some(c), cx);
                 // ⌥ + a key that types a character on this keyboard: in text it keeps typing it
@@ -215,7 +215,7 @@ impl Workspace {
                     let f = found.iter().find(|f| f.preset == *id);
                     let map = keymap::build_for(id, &Default::default());
                     let k = |a: &str| map.iter().find(|x| x.id == a).and_then(|x| x.keys.first()).map(|x| keymap::label(x)).unwrap_or("—".into());
-                    let sample = if *id == "classic" { format!("Tern's keys before 0.8.2 (much like IntelliJ): {} files · {} declaration", k("GotoFile"), k("GotoDeclaration")) } else { format!("{} files · {} find in files · {} definition", k("GotoFile"), k("FindInPath"), k("GotoDeclaration")) };
+                    let sample = if *id == "classic" { format!("Tern's keys before 0.8.2: {} files · {} declaration", k("GotoFile"), k("GotoDeclaration")) } else { format!("{} files · {} find in files · {} definition", k("GotoFile"), k("FindInPath"), k("GotoDeclaration")) };
                     let pid: &'static str = id;
                     body = body.child(div().id(SharedString::from(format!("kw-pick-{id}"))).relative().child(probe(format!("kw-pick-{id}"))).cursor_pointer().p(px(10.)).rounded(px(10.)).border_1().border_color(if cur == *id { t.clay } else { t.bd2 }).hover(|s| s.bg(t.hover)).flex().flex_col().gap(px(2.))
                         .child(div().flex().items_center().gap(px(8.)).child(div().font_weight(FontWeight::SEMIBOLD).child(name.to_string()))
@@ -345,7 +345,7 @@ impl Workspace {
     }
 }
 
-/// The editor's view: ⌘-click adds a cursor when Settings → Shortcuts says so (Sublime Text's way); otherwise the
+/// The editor's view: ⌘-click adds a cursor when Settings → Shortcuts says so; otherwise the
 /// editor's own ⌘-click (go to the definition) stays.
 pub fn cmd_click<E: InteractiveElement>(el: E) -> E {
     el.capture_any_mouse_down(|e, window, cx| {

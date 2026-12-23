@@ -240,7 +240,7 @@ fn away(k: &Piece, from: DPt) -> DPt { if k.kind == "view" { dpt(from.x + 300., 
 
 // ---------------------------------------------------------------------------------------------- the drag rules, every kind
 
-/// Every drag rule for one kind of tab, as rows of one script (the owner's key test, Chrome's rules):
+/// Every drag rule for one kind of tab, as rows of one script (the owner's key test):
 /// 1. inside its bar (also wobbling within the margin) a drag reorders, live, and never makes a window;
 /// 2. reorder and tear-off in one drag: out of the bar it becomes a window following the pointer; let go: it stays;
 /// 3. torn off and back over its own bar in the same drag: a line shows the place; let go: it is there, its window gone;
@@ -343,7 +343,7 @@ fn drag_rules(cx: &mut TestAppContext, k: Kind) {
 // ---------------------------------------------------------------------------------------------- sorting: what is seen
 
 /// (0.14.2, the owner: "when I grab a tab to sort it, nothing shows it is dragged; it seems stuck until I release")
-/// The standard (Chrome, Safari, VS Code), for every bar through the one drawing path (`ui::tablift`): once the drag
+/// The standard, for every bar through the one drawing path (`ui::tablift`): once the drag
 /// starts the grabbed tab is lifted and drawn under the pointer at every move, along its bar (never across it) and
 /// kept inside it; the others make room live (the order changes during the drag, not at the release); let go, it
 /// settles into its place. Rows: file tabs, sessions, terminals (rows) and the rail (a column, its order fixed).
@@ -1060,7 +1060,7 @@ fn a_window_with_a_terminal_and_a_console_comes_back(cx: &mut TestAppContext) {
 
 // ---------------------------------------------------------------------------------------------- project windows
 
-/// (0.13.0) A project tab follows Chrome's tab rules: inside its bar it reorders; out of it the project becomes a
+/// (0.13.0) A project tab follows the tab rules: inside its bar it reorders; out of it the project becomes a
 /// project window that follows the pointer; a project window's own tabs tear off and come back to its own bars; its
 /// red button closes its projects; a project dragged onto another window's project tabs joins them.
 #[gpui_kit::test]
@@ -1309,8 +1309,7 @@ fn tip_now(cx: &mut TestAppContext, ws: &Entity<Workspace>, win: u64) -> Option<
     frame_win(cx, ws, win);
     crate::ui::kit::PROBES.with(|p| p.borrow().keys().find_map(|k| k.strip_prefix("tabtip:").map(str::to_string)))
 }
-/// (0.15.0) A cut-off title is seen whole: on hover the tab's tooltip says its full title (VS Code and Chrome show it
-/// on every tab), and a long press (a finger has no hover) shows the same tooltip under the tab until a moment after
+/// (0.15.0) A cut-off title is seen whole: on hover the tab's tooltip says its full title (on every tab), and a long press (a finger has no hover) shows the same tooltip under the tab until a moment after
 /// the press ends; a short press shows nothing. Every bar, through the one path (`Workspace::bar_tab`).
 fn titles_are_seen(cx: &mut TestAppContext, b: Bar) {
     let m = many(cx, b, 6, 900.);
@@ -1407,9 +1406,8 @@ fn sorting_in_a_scrolled_bar(cx: &mut TestAppContext, b: Bar) {
 #[gpui_kit::test] fn sorting_in_a_scrolled_window_bar_stays_in_view(cx: &mut TestAppContext) { sorting_in_a_scrolled_bar(cx, Bar::Own) }
 
 /// (0.15.0, the owner: "the second group's tabs were never draggable") The tabs of a split editor (View → Split) are
-/// bars like every other, through the same drag: sorted inside either group (the lifted tab), moved to the other group
-/// (as VS Code and JetBrains), torn off into a window of their own from the second group, joined back onto the first
-/// group's bar; a group a drag empties closes when the drag ends (VS Code).
+/// bars like every other, through the same drag: sorted inside either group (the lifted tab), moved to the other group, torn off into a window of their own from the second group, joined back onto the first
+/// group's bar; a group a drag empties closes when the drag ends.
 #[gpui_kit::test]
 fn split_editor_tabs_follow_the_drag_rules(cx: &mut TestAppContext) {
     let Setup { h, ws, a, b, c } = setup(cx, Kind::File);

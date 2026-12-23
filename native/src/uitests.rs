@@ -460,7 +460,7 @@ fn jetbrains_editor_shortcuts_edit_the_code(cx: &mut TestAppContext) {
     let k = keys(cx, "EditorDeleteLine"); press(cx, h, &k);
     assert_eq!(ed(cx, &ws, &path), "let a = 1;\nlet b = 2;\nlet c = 3;\n", "delete line");
     let k = keys(cx, "MoveLineDown"); press(cx, h, &k);
-    assert_eq!(ed(cx, &ws, &path), "let a = 1;\nlet c = 3;\nlet b = 2;\n", "move line down (the caret is on line 2 after delete, like JetBrains)");
+    assert_eq!(ed(cx, &ws, &path), "let a = 1;\nlet c = 3;\nlet b = 2;\n", "move line down (the caret is on line 2 after delete)");
     let k = keys(cx, "MoveLineUp"); press(cx, h, &k);
     assert_eq!(ed(cx, &ws, &path), "let a = 1;\nlet b = 2;\nlet c = 3;\n", "move line up");
     let k = keys(cx, "EditorJoinLines"); press(cx, h, &k);
@@ -3078,7 +3078,7 @@ fn a_console_chooses_where_it_runs_and_how_it_commits(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| ws.read(cx).db_tab_cfg(&tab).unwrap().auto_commit()), "refused: commit or roll back first");
 }
 
-/// (0.14.0) SQL autocompletion in the console (DBeaver's SQL Assist, DataGrip): tables after FROM, an alias's columns
+/// (0.14.0) SQL autocompletion in the console: tables after FROM, an alias's columns
 /// after "u.", Tab and Enter accept, ⌃Space with one proposal puts it in; columns are read once per table.
 #[gpui_kit::test]
 fn the_sql_console_completes_tables_and_columns(cx: &mut TestAppContext) {
@@ -3261,7 +3261,7 @@ fn a_folders_connections_come_back_when_it_is_opened_again(cx: &mut TestAppConte
     assert_eq!(crate::core::db::store::load_at(&sp).folder(&root).consoles.len(), 1, "and its console");
 }
 
-/// (0.14.0) The type picker (DBeaver, DataGrip, TablePlus): searchable, grouped, the often used on top; after a type,
+/// (0.14.0) The type picker: searchable, grouped, the often used on top; after a type,
 /// only its fields (a server, a file, an address and its key); a vector database's embedding key in the Keychain.
 #[gpui_kit::test]
 fn the_type_picker_shows_only_each_types_fields(cx: &mut TestAppContext) {
@@ -3554,7 +3554,7 @@ fn a_page_is_hidden_only_while_something_is_drawn_over_it(cx: &mut TestAppContex
     assert!(drawn("zen-off") && !cx.read(|cx| ws.read(cx).layers_cover));
 }
 
-/// (0.17.0) A new session starts as VS Code's does: Tern's own setting, else the mode last picked and used, else what
+/// (0.17.0) A new session starts so: Tern's own setting, else the mode last picked and used, else what
 /// Claude Code's settings say; the model and effort are sent only when chosen.
 #[gpui_kit::test]
 fn a_new_session_starts_in_the_persons_mode(cx: &mut TestAppContext) {
@@ -3811,7 +3811,7 @@ fn files_copy_paste_cut_drop_and_drag_in_the_tree(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(&outside);
 }
 
-/// In the tree, the shortcuts act on files (as in PhpStorm) and never on the open file's text; they follow Settings.
+/// In the tree, the shortcuts act on files and never on the open file's text; they follow Settings.
 #[gpui_kit::test]
 fn tree_shortcuts_act_on_files_not_the_open_file(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -6882,7 +6882,7 @@ fn a_rename_in_tern_is_claude_codes_name_too(cx: &mut TestAppContext) {
     assert_eq!(last, json!({"type": "custom-title", "customTitle": "Login bug", "sessionId": "c-name"}));
 }
 
-/// (0.11.0) Commit ticks each file, as JetBrains and GitHub Desktop do: a changed tracked file is ticked, a new file is
+/// (0.11.0) Commit ticks each file: a changed tracked file is ticked, a new file is
 /// not (a stray file is never committed by accident); only the ticked files are committed; Amend changes the last
 /// commit.
 #[gpui_kit::test]
@@ -7806,7 +7806,7 @@ fn rail_is(cx: &mut TestAppContext, h: AnyWindowHandle, bad: &mut Vec<String>, w
 /// Start with none of them on, by real clicks only.
 fn rail_off(cx: &mut TestAppContext, h: AnyWindowHandle) { for _ in 0..8 { let (lit, _) = rail_now(cx, h); match lit.last() { Some(b) => click(cx, h, b), None => return } } panic!("the rail cannot be switched off"); }
 
-/// (0.17.1) The rail's views are one group, as VS Code's Activity Bar: at most one is on, another one takes its place,
+/// (0.17.1) The rail's views are one group: at most one is on, another one takes its place,
 /// a second click hides it and nothing earlier comes back (reported: the previous one stayed lit and came back).
 #[gpui_kit::test]
 fn the_rails_views_are_one_group(cx: &mut TestAppContext) {
@@ -8734,7 +8734,7 @@ fn sx_search_everywhere_opens_only_on_a_lone_double_shift(cx: &mut TestAppContex
     assert_eq!(with_cmd.as_deref(), Some("search"), "⌘ held + Shift twice opens it");
 }
 
-/// Audit 2026-12 bug 11: Find in Files was ⌃⇧F; ⌘⇧F (PhpStorm's and VS Code's key) in the editor opened the file's own
+/// Audit 2026-12 bug 11: Find in Files was ⌃⇧F; ⌘⇧F in the editor opened the file's own
 /// Replace bar ("search in the project does not work"). ⌘⇧R is Replace in Files.
 #[gpui_kit::test]
 fn sx_cmd_shift_f_opens_find_in_files_and_cmd_shift_r_replace_in_files(cx: &mut TestAppContext) {
@@ -9015,7 +9015,7 @@ fn tern_classic_keeps_todays_keys(cx: &mut TestAppContext) {
 }
 
 /// F12 (and its key without an F-key) goes to the definition in the VS Code preset; ⌘-click keeps the editor's own
-/// go-to-definition there, and adds a cursor when Settings → Shortcuts says so (Sublime Text's way).
+/// go-to-definition there, and adds a cursor when Settings → Shortcuts says so.
 #[gpui_kit::test]
 fn f12_and_cmd_click_follow_the_preset(cx: &mut TestAppContext) {
     // the window queue is shared: tests that read it (wait_for pumps it) take turns
@@ -9036,7 +9036,7 @@ fn f12_and_cmd_click_follow_the_preset(cx: &mut TestAppContext) {
     let cmd = gpui_kit::Modifiers { platform: true, ..Default::default() };
     cmd_click_at_editor(cx, h, cmd);
     assert_eq!(cursors(cx, &ws, &m), 1);
-    // Sublime Text's way: ⌘-click adds a cursor
+    // the other choice: ⌘-click adds a cursor
     cx.update(|cx| ws.update(cx, |w, cx| w.set_cmd_click_cursor(true, cx)));
     caret_to(cx, h, &ws, &m, 0);
     cmd_click_at_editor(cx, h, cmd);
@@ -9142,7 +9142,7 @@ fn option_keys_that_type_a_character_keep_typing_it(cx: &mut TestAppContext) {
     assert_eq!(ov_tab(cx, &ws).map(|x| x.0), Some("gotoline".into()), "no plain character: the shortcut runs");
 }
 
-/// JetBrains: double-tap ⌥ and hold it, then ↓ adds a cursor below (IntelliJ's clone caret).
+/// JetBrains: double-tap ⌥ and hold it, then ↓ adds a cursor below.
 #[gpui_kit::test]
 fn double_option_and_arrows_add_cursors_in_jetbrains(cx: &mut TestAppContext) {
     let (h, ws, path) = open_editor_preset(cx, "a\nb\nc\n", Some("jetbrains"), json!({}));
@@ -10204,7 +10204,7 @@ fn the_new_editor_actions_are_in_the_menus(_cx: &mut TestAppContext) {
     }
 }
 
-/// ⌥-click adds a cursor in every preset; in the JetBrains preset ⌥⇧-click does too (IntelliJ's way).
+/// ⌥-click adds a cursor in every preset; in the JetBrains preset ⌥⇧-click does too.
 #[gpui_kit::test]
 fn alt_shift_click_adds_a_cursor_in_the_jetbrains_preset(cx: &mut TestAppContext) {
     let text: String = (1..=12).map(|i| format!("line number {i}\n")).collect();
@@ -10283,7 +10283,7 @@ fn gx_cursor_to(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspa
     frame(cx, h);
 }
 
-/// The change bars (VS Code / JetBrains): typing changes a line, its bar shows after the pause; a tap on the bar opens
+/// The change bars: typing changes a line, its bar shows after the pause; a tap on the bar opens
 /// the popup and "Revert" puts HEAD's line back (⌘Z-able edit); "Stage this change" stages it alone; Next Change goes
 /// to it from elsewhere.
 #[gpui_kit::test]
@@ -10381,7 +10381,7 @@ fn blame_annotates_the_file_and_shows_a_commit(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Local History (JetBrains): every save is kept (no git needed); Show Local History lists them, a tap shows one against
+/// Local History: every save is kept (no git needed); Show Local History lists them, a tap shows one against
 /// the editor, "Revert to this version" puts it back in the editor.
 #[gpui_kit::test]
 fn local_history_lists_saves_and_reverts_to_one(cx: &mut TestAppContext) {
@@ -10749,7 +10749,7 @@ fn a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used(cx: &mu
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.project_mut() { p.claude_key = None; } let _ = crate::core::claude_keys::remove(&mut w.saved.settings, "Work UI 99", &[]); }));
 }
 
-/// (0.11.1) Shell tabs come back after a restart (as VS Code's terminals do): in their folder, with their name and what
+/// (0.11.1) Shell tabs come back after a restart: in their folder, with their name and what
 /// their screen showed; a project on another machine keeps its own there. The terminal's font size is a setting.
 #[gpui_kit::test]
 fn terminal_tabs_come_back_after_a_restart(cx: &mut TestAppContext) {
@@ -10800,7 +10800,7 @@ fn databases_are_imported_and_follow_a_moved_folder(cx: &mut TestAppContext) {
     assert_eq!(s2.conns("/new/place/proj-x").len(), 1, "its connections follow it (when the person says Bring them here)");
 }
 
-/// (0.11.1) A table's cell can be set to NULL from its right-click menu (as DBeaver, DataGrip and TablePlus): an edit
+/// (0.11.1) A table's cell can be set to NULL from its right-click menu: an edit
 /// that waits for Submit, written as NULL.
 #[gpui_kit::test]
 fn a_cell_can_be_set_to_null(cx: &mut TestAppContext) {

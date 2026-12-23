@@ -28,8 +28,7 @@ use std::rc::Rc;
 
 /// The main window's id (windows of their own count from 1).
 pub const MAIN: u64 = 0;
-/// How far a tab may wobble outside its bar while reordering before it tears off (Sublime Text's one pixel is a known
-/// complaint; Chrome keeps a margin too).
+/// How far a tab may wobble outside its bar while reordering before it tears off (one pixel would be too little).
 pub const MARGIN: f32 = 28.;
 /// Where a window of its own has its first tab (after the traffic lights) and how tall its bar is.
 pub const BAR_X: f32 = 84.;
@@ -64,7 +63,7 @@ pub enum Opening { TearOff, MoveTab, NewWindow, Restore }
 pub enum Placement { Normal, OverFullScreen, OwnFullScreen }
 impl Opening {
     /// A tab torn off or moved opens over the full-screen window, in its Space (Chrome, 0.13.0); New Window opens full
-    /// screen in a Space of its own (Safari, JetBrains: a window of its own, never glued to another); a restored window
+    /// screen in a Space of its own (a window of its own, never glued to another); a restored window
     /// at its saved place.
     pub fn placement(self, from_full: bool) -> Placement {
         match (self, from_full) { (Opening::TearOff | Opening::MoveTab, true) => Placement::OverFullScreen, (Opening::NewWindow, true) => Placement::OwnFullScreen, _ => Placement::Normal }
@@ -1362,8 +1361,7 @@ impl Workspace {
     }
     /// (0.15.0) **Every tab bar's container** (project tabs, file tabs of each editor group, sessions, terminals,
     /// databases, web pages, a window of its own): its tabs in a strip that takes the room the bar has, and its end
-    /// buttons (`end`: the "+" and the like) after the strip, pinned: many tabs never push them out. The standard of
-    /// Chrome's scrolling tab strip and VS Code's "shrink" tabs: each tab shrinks to `TAB_MIN` (its title cut, its full
+    /// buttons (`end`: the "+" and the like) after the strip, pinned: many tabs never push them out. The standard: each tab shrinks to `TAB_MIN` (its title cut, its full
     /// title in a tooltip), then the strip scrolls sideways (wheel, trackpad, finger); the tab shown is scrolled into
     /// view when it changes (never while a tab of this bar is sorted: the bar stays still under the pointer). `id`: the
     /// strip's element id; `active`: the place of the tab shown; `grow`: the strip takes the whole row (a bar with

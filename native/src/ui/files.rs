@@ -131,12 +131,12 @@ impl Workspace {
         if let Some(p) = self.project_mut() { p.sel_dir = is_dir.then(|| path.to_string()); }
         if is_dir { self.toggle_dir(path); self.redraw(TREE, cx); } else {
             self.open_file(path, window, cx);
-            // the keyboard stays in the tree (arrows, Enter to rename, ⌘C …), as in PhpStorm and VS Code; click the editor to type
+            // the keyboard stays in the tree (arrows, Enter to rename, ⌘C …); click the editor to type
             let f = self.tree_focus.clone(); window.focus(&f, cx);
         }
     }
     /// Keys in the tree: arrows, Enter (rename), ⌘C / ⌘X / ⌘V / ⌘Z, Escape. Duplicate (⌘D), Delete (⌘⌫) and Rename (⇧F6)
-    /// come from the shortcuts (Settings → Shortcuts), as in PhpStorm.
+    /// come from the shortcuts (Settings → Shortcuts).
     pub fn files_key(&mut self, e: &gpui_kit::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let m = &e.keystroke.modifiers; let k = e.keystroke.key.as_str();
         if self.files.edit.is_some() { return false }
@@ -399,7 +399,7 @@ impl Workspace {
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(act!("fm-newfile", "New File…", "", move |w, _, window, cx| w.files_start_new(&d1, false, window, cx)))
                 .child(act!("fm-newdir", "New Folder…", "", move |w, _, window, cx| w.files_start_new(&d2, true, window, cx)))
-                // (0.9.1) New ▸ Go File / Rust File / Python File, as JetBrains has them (a Go file starts with its package)
+                // (0.9.1) New ▸ Go File / Rust File / Python File(a Go file starts with its package)
                 .children(self.new_file_kinds().into_iter().map(|(id, label, ext)| { let d = dir.clone(); it(id, label, "").on_click(cx.listener(move |w, _, window, cx| w.files_start_new_kind(&d, ext, window, cx))) }))
                 .child(it("fm-ainew", "New file with Claude…", "").child(icon("spark", 12., t.clay)).on_click(cx.listener(move |w, _, window, cx| w.files_ai_new(&d3, window, cx))))
                 // several files by taps (as ⌘-click): Done in the tree's header ends it
@@ -432,7 +432,7 @@ impl Workspace {
                     .child(act!("fm-download", "Download Here", "", move |w, _, _, cx| w.download_here(q1.clone(), cx)))
                     .child(act!("fm-downloadto", "Download to…", "", move |w, _, _, cx| w.download_to(q2.clone(), cx)));
             }
-            // (0.14.0) a SQLite file opens as a database (TablePlus, DataGrip: a .db dropped or opened)
+            // (0.14.0) a SQLite file opens as a database (a .db dropped or opened)
             if one && !on_root && crate::ui::dbkinds::db_file_engine(&f4).is_some() { let f9 = f4.clone(); col = col.child(act!("fm-opendb", "Open in Databases", "", move |w, _, window, cx| { w.files.menu = None; w.db_open_file(&f9, window, cx); })); }
             // (0.18.0) a page in Tern or the browser; any file in the app this device opens it with
             if one && !on_root && can && !self.is_dir(&f4) {

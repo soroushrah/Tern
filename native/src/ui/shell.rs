@@ -383,7 +383,7 @@ impl Workspace {
     }
     /// (0.12.0) Tern came to the front (from the back: not from one of its own windows to another).
     pub fn became_active(&mut self, cx: &mut Context<Self>) {
-        // back in front: what changed meanwhile (as JetBrains does; the watcher covers the rest)
+        // back in front: what changed meanwhile (the watcher covers the rest)
         self.fs_resync(cx);
         // back from installing or signing in elsewhere: look again
         if self.chat.health.as_ref().is_some_and(|h| !h.ok()) { self.check_claude_health(cx); }
@@ -513,8 +513,7 @@ impl Workspace {
         else if self.remote.opening.contains(&p) { self.remote.goto.insert(p, crate::ui::lspui::Jump::Offset(off)); }
     }
     /// Where you are now becomes a place of Back / Forward (before a jump): the same line of the same file only moves
-    /// the place you came back to; any other line, even in the same file, is a place of its own (like VS Code and
-    /// JetBrains: a go to definition, a usage, a search hit or Go to Line lower in the same file comes back with ⌘⌥←).
+    /// the place you came back to; any other line, even in the same file, is a place of its own (a go to definition, a usage, a search hit or Go to Line lower in the same file comes back with ⌘⌥←).
     pub(crate) fn nav_record(&mut self, cx: &mut Context<Self>) {
         use gpui_component::input::RopeExt;
         let Some(cur) = self.project().and_then(|p| p.active.clone()) else { return };
@@ -680,7 +679,7 @@ impl Workspace {
         if pending > 0 { lines.push(format!("{pending} database change{} not committed: rolled back.", if pending == 1 { " is" } else { "s are" })); }
         let remote = self.remote_unsaved(cx);
         if remote > 0 { lines.push(format!("{remote} file{} not saved on the other machine yet: {} lost if you quit now.", if remote == 1 { " is" } else { "s are" }, if remote == 1 { "it is" } else { "they are" })); }
-        // (0.11.0) codespaces keep running after Tern quits (as VS Code does), until GitHub's idle stop
+        // (0.11.0) codespaces keep running after Tern quits, until GitHub's idle stop
         let cs = self.running_codespaces();
         if !cs.is_empty() { lines.push(format!("{} keep{} running on GitHub (billed by the hour) until {} idle stop.", cs.join(", "), if cs.len() == 1 { "s" } else { "" }, if cs.len() == 1 { "its" } else { "their" })); }
         if lines.is_empty() { lines.push("Your sessions, files and layout are kept for next time.".into()); }
@@ -758,8 +757,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// (0.17.1) The rail's views (Project files, Review, Agents, Docker, Web, Databases) are one group, as VS Code's
-    /// Activity Bar: at most one is on. The tree is on only while the middle is the editor: whatever way another view
+    /// (0.17.1) The rail's views (Project files, Review, Agents, Docker, Web, Databases) are one group: at most one is on. The tree is on only while the middle is the editor: whatever way another view
     /// came (a click, a key, Claude, a tab brought back), each frame switches the tree off for good (`wins_full_frame`),
     /// so its button is never lit behind another view and it comes back only when asked for.
     pub fn rail_one_view(&mut self) { if self.center != Center::Editor && self.saved.show_tree && self.project().is_some() { self.saved.show_tree = false; self.persist(); } }
@@ -916,7 +914,7 @@ impl Workspace {
                 .on_click(cx.listener(|w, _, _, cx| { w.files.multi = false; w.redraw(TREE, cx); }))))
             .child(div().id("tree-more").relative().child(probe("tree-more")).flex_none().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(6.)).cursor_pointer().text_color(t.mu).hover(|s| s.bg(t.hover)).child("⋯")
                 .on_click(cx.listener(|w, e: &gpui_kit::ClickEvent, _, cx| { w.files.menu = Some((vec![], e.position())); w.redraw(OVER, cx); })))
-            // (0.9.3) PhpStorm's target: the open file in the tree (also when Always select opened file is off)
+            // (0.9.3) the target: the open file in the tree (also when Always select opened file is off)
             .when(p.active.is_some(), |d| d.child(div().id("tree-locate").relative().child(probe("tree-locate")).flex_none().p(px(4.)).rounded(px(6.)).cursor_pointer().hover(|s| s.bg(t.hover)).child(icon("locate", 12., t.fa))
                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Select Opened File").build(window, cx))
                 .on_click(cx.listener(|w, _, _, cx| { w.tree_reveal(true); w.redraw(TREE, cx); }))))
@@ -971,7 +969,7 @@ impl Workspace {
                 // drag a file tab onto another to put it there; (0.12.0) out of the bar, into a window of its own;
                 // (0.15.0) onto another group's bar, into that group
                 .on_drag(crate::ui::chat::TabDrag::tab(crate::core::store::Piece { kind: "file".into(), id: p2, pid: pid2 }, &bar, title), |d, grab, window, cx| crate::ui::wins::ghost(d, grab, window, cx));
-            // its full title: the path in the project (VS Code's tab tooltip)
+            // its full title: the path in the project
             let tip = SharedString::from(path.strip_prefix(&format!("{}/", p.root)).map(str::to_string).unwrap_or_else(|| crate::ui::opener::shown(&path)));
             self.bar_tab(d, gw, &bar, key, ("file", &path), Some(tip), cx)
         };

@@ -102,10 +102,9 @@ pub struct Settings {
     // (0.15.0) "claudeEngine", "cliLive" and "keepWarmMin" (the CLI engine and its helper) are gone: left unread
     #[serde(rename = "copyOnSelect", default = "yes")] pub copy_on_select: bool, #[serde(rename = "autoSave", default = "yes")] pub auto_save: bool,
     #[serde(rename = "formatOnSave", default)] pub format_on_save: bool,
-    /// (0.9.3) the file tree follows the open file: its folders open, it is selected and scrolled to (PhpStorm's
-    /// "Always Select Opened File", VS Code's explorer.autoReveal; on, as Tern's web-view app always did)
+    /// (0.9.3) the file tree follows the open file: its folders open, it is selected and scrolled to ("Always select opened file"; on, as Tern's web-view app always did)
     #[serde(rename = "treeFollow", default = "yes")] pub tree_follow: bool,
-    /// (0.9.1) search leaves out what .gitignore lists (VS Code's way; off: as JetBrains, everything but build folders)
+    /// (0.9.1) search leaves out what .gitignore lists (off: everything but build folders)
     #[serde(rename = "searchSkipGitignored", default)] pub search_skip_gitignored: bool, #[serde(default)] pub model: String, #[serde(default)] pub effort: String, /** (0.10.0) tool calls in the chat shown as one line each (name and what it did), no preview under them */ #[serde(rename = "toolOneLine", default)] pub tool_one_line: bool,
     #[serde(rename = "suggestPrompts", default = "yes")] pub suggest_prompts: bool,
     #[serde(rename = "showThinking", default = "yes")] pub show_thinking: bool, #[serde(rename = "chatSize", default = "chat14")] pub chat_size: f32,
@@ -121,8 +120,7 @@ pub struct Settings {
     /// (0.15.0) lines a terminal keeps above its screen (Settings → General "Terminal scrollback"; 0: the default, VS
     /// Code's 1,000)
     #[serde(rename = "termScrollback", default, skip_serializing_if = "is_zero_u")] pub term_scrollback: u32,
-    /// (0.15.0) the most changes git's status keeps (Settings → Editor "Git status limit"; 0: the default, VS Code's
-    /// git.statusLimit 10,000); past it the tree shows folders and says so once
+    /// (0.15.0) the most changes git's status keeps (Settings → Editor "Git status limit"; 0: the default, 10,000); past it the tree shows folders and says so once
     #[serde(rename = "gitStatusLimit", default, skip_serializing_if = "is_zero_u")] pub git_status_limit: u32,
     #[serde(rename = "buildMode", default = "auto")] pub build_mode: String,
     #[serde(rename = "parallelBuilds", default = "auto")] pub parallel_builds: String,
@@ -169,12 +167,12 @@ pub struct Settings {
     /// (0.9.1) Settings → Editor "Inlay hints": parameter names and types from the language helper, drawn in the text
     #[serde(rename = "inlayHints", default = "yes")] pub inlay_hints: bool,
     /// (0.9.1) Settings → Editor "Organize imports on save": an explicit ⌘S first asks the language helper to organize
-    /// the file's imports (gopls, Ruff…: VS Code's `source.organizeImports` on save, GoLand's goimports), then
+    /// the file's imports (gopls, Ruff…: `source.organizeImports`), then
     /// reformats when "Reformat on save" is on
     #[serde(rename = "organizeImportsOnSave", default, skip_serializing_if = "std::ops::Not::not")] pub organize_imports_on_save: bool,
     /// (0.9.1) Settings → Editor "Rust: check with Clippy": rust-analyzer runs `cargo clippy` instead of `cargo check`
     #[serde(rename = "rustClippy", default, skip_serializing_if = "std::ops::Not::not")] pub rust_clippy: bool,
-    /// (0.9.1) your snippets (Settings → Snippets), in VS Code's body format, per language (core/snippets.rs)
+    /// (0.9.1) your snippets (Settings → Snippets), per language (core/snippets.rs)
     #[serde(rename = "userSnippets", default, skip_serializing_if = "Vec::is_empty")] pub user_snippets: Vec<crate::core::snippets::UserSnippet>,
     /// (0.9.1) Settings → Files: where "Download to This Mac" puts files ("" = the Mac's Downloads folder), and whether
     /// it asks where for each download instead (core/downloads.rs)
@@ -185,8 +183,7 @@ pub struct Settings {
     #[serde(rename = "remoteMacs", default)] pub remote_macs: Vec<RemoteMac>,
     /// (0.11.0) quitting with a codespace running was said once (codespaces keep running after Tern quits)
     #[serde(rename = "csQuitTold", default, skip_serializing_if = "std::ops::Not::not")] pub cs_quit_told: bool,
-    /// (0.12.0) Settings → General "Drag tabs out to new windows" (on by default, as VS Code's
-    /// workbench.editor.dragToOpenWindow): off, a tab dragged out of its tab bar stays in it
+    /// (0.12.0) Settings → General "Drag tabs out to new windows" (on by default): off, a tab dragged out of its tab bar stays in it
     #[serde(rename = "dragOut", default = "yes")] pub drag_out: bool,
     /// (0.13.0, 0.14.2) where a project opens when the window already shows one: "" asks (This Tab / New Tab),
     /// "this-tab" (it takes the place of the project shown), "new-tab" (a project tab added to the window). A value an
@@ -245,7 +242,7 @@ impl Default for Settings {
     fn default() -> Self { serde_json::from_str(r#"{"theme":"dark","fontSize":14,"claudeMode":"","startModeAsk":true}"#).unwrap() }
 }
 impl Settings {
-    /// (0.17.0) The mode a new session starts in, in VS Code's order: Tern's own setting, the mode last picked in a chat;
+    /// (0.17.0) The mode a new session starts in, in this order: Tern's own setting, the mode last picked in a chat;
     /// "": Claude Code's settings on its machine, else Claude Code's default (`claude_update::start_mode`, there).
     pub fn start_mode(&self) -> &str { if self.claude_mode.is_empty() { &self.last_mode } else { &self.claude_mode } }
     /// Settings of before 0.17.0: "acceptEdits" was Tern's own default (nobody can tell it was chosen), so it becomes
@@ -264,7 +261,7 @@ pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub
     // machine (this device's engine, a server). An old state file's fields are left unread (never a parse error).
     /// the user's own automation ideas (Agents → New automation → My ideas)
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub ideas: Vec<crate::core::automation::Idea>,
-    /// (0.11.1) the shell tabs of projects on this device, opened again at the next start (as VS Code does): where,
+    /// (0.11.1) the shell tabs of projects on this device, opened again at the next start: where,
     /// named what, and what their screen showed
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub terms: Vec<SavedTerm>,
     /// (0.12.0) where the main window was (display, place, size), opened there again at the next start
@@ -464,7 +461,7 @@ mod state_file_tests {
     /// This Tab, its New window ("new") New Tab, 0.13's "this" New Tab; Ask stays Ask; the next save writes the new one.
     /// (0.17.0) "acceptEdits" was written for everyone before: it becomes Default, once; a chosen mode stays.
     #[test]
-    fn the_start_mode_follows_vs_codes_order() {
+    fn the_start_mode_has_an_order() {
         let get = |m: &str| { let mut s: super::Settings = serde_json::from_str(&format!(r#"{{"theme":"dark","fontSize":14,"claudeMode":"{m}"}}"#)).unwrap(); s.start_mode_once(); s };
         let mut s = get("acceptEdits"); assert_eq!(s.start_mode(), "");
         assert_eq!(get("plan").start_mode(), "plan");
