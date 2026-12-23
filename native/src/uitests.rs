@@ -1560,6 +1560,32 @@ fn the_tiny_toolbar_keeps_its_tools_in_a_menu(cx: &mut TestAppContext) {
     assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("more-restart-s") && p.borrow().contains_key("more-find-s")), "the menu lists them");
 }
 
+/// A conversation is drawn again only when it changes: a redraw elsewhere in the window (a spinner, typing, Claude
+/// working in another session) reuses its last drawing. Rebuilding every visible chat on every frame made scrolling lag.
+#[gpui_kit::test]
+fn a_conversation_is_not_redrawn_when_something_else_changes(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, long_chat());
+    frame(cx, h); frame(cx, h);
+    // the way the app draws a frame (the test helper's render_frame refreshes, which ignores every cache)
+    let draw = |cx: &mut TestAppContext| { cx.run_until_parked(); cx.update_window(h, |_, window, cx| { window.draw(cx).clear(cx); }).unwrap(); cx.run_until_parked(); };
+    draw(cx); draw(cx);
+    let n = || crate::ui::chat::LIST_RENDERS.with(|c| c.get());
+    let before = n();
+    // the window redraws for something else, several times
+    for _ in 0..5 { cx.update(|cx| ws.update(cx, |w, cx| { w.flash("hello", cx); cx.notify(); })); draw(cx); }
+    assert_eq!(n(), before, "the conversation kept its drawing");
+    // the conversation itself changes: it is drawn again, with the new message
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s") { s.convo.msgs.push(crate::core::claude::Msg::User { text: "new question".into(), images: vec![] }); } cx.notify(); }));
+    draw(cx);
+    assert!(n() > before, "a change in the conversation draws it again");
+    // (0.18.1) a working session's spinners turn by themselves: neither they nor the rest of the window draws it again
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s") { s.convo.status = crate::core::session::Status::Working; } cx.notify(); }));
+    draw(cx);
+    let b2 = n();
+    for _ in 0..5 { cx.update(|cx| ws.update(cx, |_, cx| cx.notify())); draw(cx); }
+    assert_eq!(n(), b2, "a working conversation keeps its drawing too");
+}
+
 /// Keys typed in a terminal reach the program, not the IDE: Tab completes (it used to move the focus), ⌃R searches
 /// the history (it used to open Run), Escape and the arrows work in full-screen programs; ⌘ shortcuts stay with the IDE.
 #[gpui_kit::test]

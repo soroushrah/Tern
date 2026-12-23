@@ -8,6 +8,11 @@
 //!   typing, the memory shown in the status line) and for what is done inside one part.
 //! - A text box, a hover, a scroll tell the view they are in by themselves: the part they are drawn in.
 //!
+//! The conversations keep drawings of their own inside Claude's part (`chat::ChatList`). GPUI builds everything inside a
+//! cached view again together with it, caches in there included, so that part has two ways: while it changes (a letter to
+//! Claude, a word in the chat beside) it is drawn without a cache of its own and each conversation keeps its drawing;
+//! a second after the last change it is kept whole again, and the rest of the window costs it nothing (`chat_open`).
+//!
 //! What a part draws may also change from outside it: a card over the pointer (`layers`), the pointer leaving a row that
 //! came under it by itself (`pointer_leaves`). Those are told here and in `ui/shell.rs`, once for all parts.
 //!
@@ -57,11 +62,18 @@ pub const VIEW: Parts = Parts::of(Part::Side).and(CENTER).and(BARS);
 
 /// One part of one window.
 pub struct PartView { ws: WeakEntity<Workspace>, win: u64, part: Part, /// the next drawing is only for the pointer (`pointer_leaves`)
-    settle: Rc<Cell<bool>>, _all: Subscription }
+    settle: Rc<Cell<bool>>,
+    /// (Claude's part) when it was last told of a change; whether it is drawn without a cache now, or is just kept again
+    told: Cell<Option<std::time::Instant>>, open: Cell<bool>, closing: Cell<bool>, _all: Subscription }
+/// How long after its last change Claude's part is kept whole again.
+const CHAT_REST: std::time::Duration = std::time::Duration::from_secs(1);
 impl Render for PartView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::ui::kit::drawing(cx.entity_id());
         let (win, part) = (self.win, self.part);
+        // (built although it was kept: something inside told GPUI, a text box say; more will follow)
+        #[cfg(test)] let anew = crate::ui::chat::ANEW.with(|a| a.get()); #[cfg(not(test))] let anew = false; // (a test's second drawing is no change)
+        if !self.open.get() && !self.closing.replace(false) && !anew { self.told.set(Some(cx.background_executor().now())); }
         let hover = pointer_leaves(cx.entity_id(), self.settle.clone());
         match self.ws.upgrade() { Some(ws) => ws.update(cx, |w, cx| w.part_draw(win, part, hover, window, cx)), None => div().into_any_element() }
     }
@@ -70,7 +82,7 @@ impl Render for PartView {
 /// list scrolled, another project's tree): GPUI draws such a row lit but only remembers the ones the pointer moved
 /// onto, so nothing told the part that the pointer left. The first move after a drawing with the pointer in it draws the
 /// part once more.
-fn pointer_leaves(view: EntityId, settle: Rc<Cell<bool>>) -> AnyElement {
+pub(crate) fn pointer_leaves(view: EntityId, settle: Rc<Cell<bool>>) -> AnyElement {
     let settled = settle.replace(false);
     canvas(|_, _, _| {}, move |b, _, window, _| {
         if settled || !b.contains(&window.mouse_position()) { return }
@@ -86,6 +98,8 @@ pub struct PartsUi {
     roots: HashMap<u64, EntityId>,
     /// what the status line says of the open file at its last drawing (the cursor's place): it moves without telling
     status: HashMap<u64, (usize, usize)>,
+    /// goes up when a window's conversations start to keep their own drawings (what GPUI kept of them before is not used)
+    pub chat_epoch: u64,
     /// parts of this frame that are drawn afresh whatever they were told (a change found while the window draws)
     fresh: u16,
     /// the parts in the window drawing now
@@ -98,9 +112,22 @@ thread_local! { /// How often each part was built.
 impl Workspace {
     /// These parts changed (in every window that shows them); the rest keeps its drawing.
     pub fn redraw(&mut self, parts: Parts, cx: &mut Context<Self>) {
+        self.parts_told(parts, cx);
         let mut ids: Vec<EntityId> = self.parts.views.iter().filter(|((_, p), _)| parts.has(*p)).map(|(_, v)| v.entity_id()).collect();
         if parts.0 & OVER.0 != 0 { ids.extend(self.parts.roots.values()); }
         for id in ids { App::notify(cx, id); }
+    }
+    /// These parts are changing (see `chat_open`): what tells GPUI by itself says it here too.
+    pub fn parts_told(&self, parts: Parts, cx: &App) {
+        if parts.has(Part::Claude) { let now = cx.background_executor().now(); for (_, v) in self.parts.views.iter().filter(|((_, p), _)| *p == Part::Claude) { v.read(cx).told.set(Some(now)); } }
+    }
+    /// Claude's part `v` is drawn without a cache of its own in this frame, so that its conversations keep theirs.
+    fn chat_open(&mut self, v: &Entity<PartView>, cx: &App) -> bool {
+        let now = cx.background_executor().now(); let v = v.read(cx);
+        if self.parts.fresh & CLAUDE.0 != 0 { v.told.set(Some(now)); }
+        let open = v.told.get().is_some_and(|t| now.saturating_duration_since(t) < CHAT_REST);
+        if v.open.replace(open) != open { if open { self.parts.chat_epoch += 1; } else { v.closing.set(true); } }
+        open
     }
     /// Where a session's conversation is on screen: its chat, and the Agents view when some window shows it.
     pub fn chat_parts(&self) -> Parts {
@@ -127,18 +154,21 @@ impl Workspace {
         self.parts.shown |= Parts::of(part).0;
         let v = match self.parts.views.get(&(win, part)) { Some(v) => v.clone(), None => {
             let ws = cx.entity();
-            let v = cx.new(|cx| PartView { ws: ws.downgrade(), win, part, settle: Default::default(), _all: cx.observe(&ws, |_, _, cx| cx.notify()) });
+            let v = cx.new(|cx| PartView { ws: ws.downgrade(), win, part, settle: Default::default(), told: Cell::new(Some(cx.background_executor().now())), open: Cell::new(false), closing: Cell::new(false),
+                _all: cx.observe(&ws, |v: &mut PartView, _, cx| { v.told.set(Some(cx.background_executor().now())); cx.notify() }) });
             self.parts.views.insert((win, part), v.clone()); v
         } };
         if part == Part::Status {
             let now = self.cursor_place(cx);
             if self.parts.status.insert(win, now) != Some(now) { self.parts.fresh |= STATUS.0; }
         }
+        let open = part == Part::Claude && self.chat_open(&v, cx);
         let el = AnyView::from(v);
         let fill = StyleRefinement::default().flex_1().min_w_0().min_h_0();
-        if self.parts.fresh & Parts::of(part).0 != 0 { return div().flex_1().min_w_0().min_h_0().flex().child(el).into_any_element() }
+        if open || self.parts.fresh & Parts::of(part).0 != 0 { return div().flex_1().min_w_0().min_h_0().flex().child(el).into_any_element() }
         el.cached(fill).into_any_element()
     }
+    #[cfg(test)] pub fn part_view(&self, win: u64, part: Part) -> Option<Entity<PartView>> { self.parts.views.get(&(win, part)).cloned() }
     /// The parts not in this frame (a panel just hidden): where their tabs were is forgotten.
     pub fn parts_shown(&self) -> u16 { self.parts.shown }
 

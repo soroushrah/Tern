@@ -544,6 +544,7 @@ impl Workspace {
     }
     fn debug_edit_save(&mut self, cx: &mut Context<Self>) {
         let Some(e) = self.dbg.edit.take() else { return };
+        self.redraw(OVER, cx);
         let v = |i: &Entity<InputState>| i.read(cx).value().to_string();
         self.debug_cmd("bp_set", json!({"path": e.path, "line": e.line, "cond": v(&e.cond), "hit": v(&e.hit), "log": v(&e.log), "enabled": true}), cx);
         self.dbg.subs.clear(); self.debug_inputs_subs(cx);
@@ -558,12 +559,12 @@ impl Workspace {
             let mut m = div().occlude().w(px(230.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(div().px(px(10.)).py(px(4.)).text_size(px(12.)).text_color(t.fa).child(format!("{}:{line}", short(&path))))
-                .child(item("dbgm-toggle", if b.is_some() { "Remove Breakpoint".into() } else { "Add Breakpoint".into() }).on_click(cx.listener(move |w, _, _, cx| { w.dbg.menu = None; w.debug_cmd("bp_toggle", json!({"path": p1, "line": line}), cx); })))
+                .child(item("dbgm-toggle", if b.is_some() { "Remove Breakpoint".into() } else { "Add Breakpoint".into() }).on_click(cx.listener(move |w, _, _, cx| { w.dbg.menu = None; w.redraw(OVER, cx); w.debug_cmd("bp_toggle", json!({"path": p1, "line": line}), cx); })))
                 .child(item("dbgm-cond", if b.as_ref().is_some_and(|b| !b.cond.is_empty() || !b.hit.is_empty()) { "Edit Condition…".into() } else { "Add Conditional Breakpoint…".into() }).on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { let _ = e; w.debug_edit_bp(&p2, line, at, "cond", window, cx); })))
                 .child(item("dbgm-log", if b.as_ref().is_some_and(|b| !b.log.is_empty()) { "Edit Logpoint…".into() } else { "Add Logpoint…".into() }).on_click(cx.listener(move |w, _, window, cx| w.debug_edit_bp(&p3, line, at, "log", window, cx))));
             if let Some(b) = &b {
                 let on = b.enabled;
-                m = m.child(item("dbgm-enable", if on { "Disable Breakpoint".into() } else { "Enable Breakpoint".into() }).on_click(cx.listener(move |w, _, _, cx| { w.dbg.menu = None; w.debug_cmd("bp_set", json!({"path": p4, "line": line, "enabled": !on}), cx); })));
+                m = m.child(item("dbgm-enable", if on { "Disable Breakpoint".into() } else { "Enable Breakpoint".into() }).on_click(cx.listener(move |w, _, _, cx| { w.dbg.menu = None; w.redraw(OVER, cx); w.debug_cmd("bp_set", json!({"path": p4, "line": line, "enabled": !on}), cx); })));
             }
             let _ = p5;
             out.push(popup_at(at, m));
@@ -581,8 +582,12 @@ impl Workspace {
         }
         out
     }
-    /// A click elsewhere closes the gutter's menu.
-    pub fn debug_close_popups(&mut self) -> bool { self.dbg.menu.take().is_some() | self.dbg.picker.then(|| { self.dbg.picker = false; }).is_some() }
+    /// A click elsewhere closes the gutter's menu and the list of configurations (drawn in the debugger's own part).
+    pub fn debug_close_popups(&mut self, cx: &mut Context<Self>) -> bool {
+        let list = std::mem::take(&mut self.dbg.picker);
+        if list { self.redraw(DEBUG, cx); }
+        self.dbg.menu.take().is_some() | list
+    }
 
     // ------------------------------------------------------------------------------------------------ the rail, status bar
     pub fn debug_rail_btn(&self, t: &Theme, cx: &mut Context<Self>) -> gpui_kit::Stateful<gpui_kit::Div> {

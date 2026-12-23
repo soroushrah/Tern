@@ -513,7 +513,7 @@ impl Workspace {
                 // drag one onto another to put it there
                 .on_drag(crate::ui::chat::TabDrag { kind: "bookmark", id: id4.clone(), title: b.name.clone(), piece: None, bar: String::new() }, { let tt = *t; move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }) })
                 .drag_over::<crate::ui::chat::TabDrag>({ let tt = *t; move |st, d: &crate::ui::chat::TabDrag, _, _| if d.kind == "bookmark" { st.border_t_2().border_color(tt.clay) } else { st } })
-                .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, _| { if d.kind == "bookmark" && d.id != id5 { let remote = w.web_mac().is_some() && !w.db.store.bookmarks.iter().any(|b| b.id == d.id); w.web_bm_edit(remote, json!({"op": "bm_move", "id": d.id, "before": id5})); } })));
+                .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "bookmark" && d.id != id5 { let remote = w.web_mac().is_some() && !w.db.store.bookmarks.iter().any(|b| b.id == d.id); w.web_bm_edit(remote, json!({"op": "bm_move", "id": d.id, "before": id5})); w.redraw(VIEW, cx); } })));
         }
         div().w(px(self.saved.layout.db)).flex_none().min_h_0().flex().flex_col().rounded(px(14.)).bg(t.island).border_1().border_color(t.bd).overflow_hidden()
             .child(div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(12.)).border_b_1().border_color(t.bd).child(icon("web", 15., t.blue)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::SEMIBOLD).child("Web"))

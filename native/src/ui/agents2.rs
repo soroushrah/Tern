@@ -115,7 +115,7 @@ impl Workspace {
         let was = serde_json::to_value(self.agents.limits.get(machine).cloned().unwrap_or_default()).unwrap_or_default();
         let now = serde_json::to_value(&l).unwrap_or_default();
         let changed: serde_json::Map<String, serde_json::Value> = now.as_object().into_iter().flatten().filter(|(k, v)| was.get(k.as_str()) != Some(v)).map(|(k, v)| (k.clone(), v.clone())).collect();
-        self.agents.limits.insert(machine.to_string(), l);
+        self.agents.limits.insert(machine.to_string(), l); self.redraw(VIEW, cx);
         if changed.is_empty() { return }
         self.agents2_call(machine, "agents_limits", json!({ "limits": changed }), "Saved", cx);
     }
@@ -411,7 +411,7 @@ impl Workspace {
             let (m, id) = (machine.to_string(), a.id.clone());
             col = col.child(div().flex().flex_wrap().items_center().gap(px(8.)).pt(px(4.))
                 .child(div().flex_1().min_w(px(160.)).text_size(px(12.5)).text_color(t.amber).child("Its programs run only after you approve them (read them above)."))
-                .child(primary(t).id("ag2-approve").relative().child(probe("ag2-approve")).flex().items_center().child("Approve").on_click(cx.listener(move |w, _, _, cx| { w.agents.folder = None; w.agents2_call(&m, "auto2_folder", json!({ "op": "approve", "id": id, "by_person": true }), "Approved: its programs run as they are now", cx); }))));
+                .child(primary(t).id("ag2-approve").relative().child(probe("ag2-approve")).flex().items_center().child("Approve").on_click(cx.listener(move |w, _, _, cx| { w.agents.folder = None; w.redraw(VIEW, cx); w.agents2_call(&m, "auto2_folder", json!({ "op": "approve", "id": id, "by_person": true }), "Approved: its programs run as they are now", cx); }))));
         }
         if !last.is_empty() {
             col = col.child(div().pt(px(4.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("LAST LINES"));

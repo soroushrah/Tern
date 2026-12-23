@@ -149,16 +149,23 @@ pub struct ListSnap {
     plan_fb: HashMap<String, Entity<gpui_component::input::InputState>>, ask_inputs: HashMap<String, (Vec<Entity<gpui_component::input::InputState>>, gpui_kit::FocusHandle)>, find_q: String,
 }
 #[cfg(test)] thread_local! { pub static LIST_RENDERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+/// (tests) What a conversation shows is put together again although nothing says it changed (`checked_frame`: a change
+/// that `key` misses shows as a difference).
+#[cfg(test)] thread_local! { pub static ANEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 /// A session's conversation, as a cached view (see `pane`).
 #[derive(Default)]
-pub struct ChatList { pub snap: Option<Rc<ListSnap>> }
+pub struct ChatList { pub snap: Option<Rc<ListSnap>>, /// turns with each new `snap`
+    turn: bool, settle: Rc<std::cell::Cell<bool>>, /// something of the panel (a screen, a menu) is over it where the pointer is
+    covered: Rc<std::cell::Cell<bool>> }
 impl Render for ChatList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)] LIST_RENDERS.with(|c| c.set(c.get() + 1));
+        crate::ui::kit::drawing(cx.entity_id()); // (the times that run in it: only this conversation is drawn again)
+        let hover = crate::ui::parts::pointer_leaves(cx.entity_id(), self.settle.clone());
         let Some(sn) = self.snap.clone() else { return div().size_full().into_any_element() };
         let scroller = sn.scroller.clone();
         { let (rows, sid) = (sn.rows.clone(), sn.sid.clone()); scroller.read(cx).set_ready(move |ix, cx| match rows.get(ix) { Some(Row::Msg(k)) => rows::row_ready(&sid, *k, cx), _ => true }); }
-        div().size_full().flex().flex_col().pt(px(12.)).child(div().flex_1().min_h_0().child(chat_scroller(SharedString::from(format!("stream-{}", sn.sid)), &scroller, "↓ Latest", move |i: usize, _window: &mut Window, cx: &mut App| {
+        div().size_full().relative().flex().flex_col().pt(px(12.)).child(hover).child(div().flex_1().min_h_0().child(chat_scroller(SharedString::from(format!("stream-{}", sn.sid)), &scroller, "↓ Latest", move |i: usize, _window: &mut Window, cx: &mut App| {
             rows::FIND_Q.with(|f| *f.borrow_mut() = sn.find_q.clone());
             let Some(row) = sn.rows.get(i).cloned() else { return div().into_any_element() };
             let s = &sn.sess; let tt = sn.t;
@@ -223,6 +230,8 @@ impl Workspace {
             InputEvent::Focus => { if w.sess(&s2).is_some_and(|s| !is_busy(s)) { w.warm(&s2); } }
             _ => {}
         });
+        // (its cursor blinks: the box tells GPUI by itself)
+        cx.observe(&input, |w, _, cx| w.parts_told(crate::ui::parts::CLAUDE, cx)).detach();
         let list = cx.new(|cx| { cx.subscribe(&scroller, |_: &mut ChatList, _, _: &scroller::Moved, cx| cx.notify()).detach(); ChatList::default() });
         self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, list, rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, tapped: None, press: None, hover_msg: None, press_hover: None, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
             find: None, find_only: false, find_cur: 0, agent: None, task: None, sel: 0, dismissed: false, menu_key: String::new(), hist_idx: -1, hist_draft: String::new(), imgs: vec![], improving: false, undo_text: None,
@@ -747,18 +756,29 @@ impl Workspace {
                 u.fps.hash(&mut h); u.ui_ver.hash(&mut h); u.expand_all.hash(&mut h); u.find.is_some().hash(&mut h);
                 self.chat.sess_ver.get(&sid).hash(&mut h); busy.hash(&mut h); multi.hash(&mut h);
                 self.saved.settings.show_thinking.hash(&mut h); self.saved.settings.tool_one_line.hash(&mut h); self.saved.settings.chat_size.to_bits().hash(&mut h); cfont.hash(&mut h);
-                self.saved.settings.theme.hash(&mut h); find_q.hash(&mut h); format!("{:?}", t.tx).hash(&mut h);
+                self.saved.settings.theme.hash(&mut h); find_q.hash(&mut h); format!("{:?}", t.tx).hash(&mut h); self.parts.chat_epoch.hash(&mut h);
                 h.finish()
             };
             let list = self.panes_ui[&sid].list.clone();
-            if list.read(cx).snap.as_ref().map(|x| x.key) != Some(key) {
+            #[cfg(test)] let anew = ANEW.with(|a| a.get()); #[cfg(not(test))] let anew = false;
+            if anew || list.read(cx).snap.as_ref().map(|x| x.key) != Some(key) {
                 let u = &self.panes_ui[&sid];
                 let snap = ListSnap { key, sid: sid.clone(), ws: cx.weak_entity(), scroller: u.scroller.clone(), rows: u.rows.clone(), sess: s.clone(), t: *t, cfont, multi,
                     expand: u.expand_all || u.find.is_some(), open: u.open.clone(), show_thinking: self.saved.settings.show_thinking, one_line: self.saved.settings.tool_one_line, chat_size: self.saved.settings.chat_size,
                     ask: u.ask.clone(), plan_fb: u.plan_fb.clone(), ask_inputs: u.ask_inputs.clone(), find_q: find_q.clone().unwrap_or_default(), tapped: u.tapped };
-                list.update(cx, |l, cx| { l.snap = Some(Rc::new(snap)); cx.notify(); });
+                list.update(cx, |l, _| { if l.snap.as_ref().map(|x| x.key) != Some(key) { l.turn = !l.turn; } l.snap = Some(Rc::new(snap)); });
             }
-            div().flex_1().min_h_0().w_full().flex().flex_col().child(list).into_any_element()
+            // A view told of a change while the window draws hears it a frame late. GPUI also builds a view again when the
+            // opacity around it differs: by the last bits, which no eye or screen can tell, with each change.
+            let same = if list.read(cx).turn { 1. - f32::EPSILON * 2. } else { 1. };
+            // what lights up under the pointer goes dark under a screen or a menu, and is lit again when that closes: the pointer
+            // did not move, so nothing else would say it
+            let (covered, id) = (list.read(cx).covered.clone(), list.entity_id());
+            let cover = gpui_kit::canvas(|b, window, _| window.insert_hitbox(b, gpui_kit::HitboxBehavior::Normal), move |b, hit, window, _| {
+                let now = b.contains(&window.mouse_position()) && !hit.is_hovered(window);
+                if covered.replace(now) != now { window.on_next_frame(move |_, cx| cx.notify(id)); }
+            }).absolute().inset_0();
+            div().relative().flex_1().min_h_0().w_full().flex().flex_col().opacity(same).child(cover).child(list.cached(gpui_kit::StyleRefinement::default().flex_1().min_h_0().w_full())).into_any_element()
         };
         let dock = self.dock(t, p, &s, multi, focused, window, cx);
         let ov = self.overlays(t, p, &s, window, cx);
@@ -799,7 +819,7 @@ impl Workspace {
     pub fn select_in_pane(&mut self, sid: &str, cx: &mut Context<Self>) {
         self.chat.sel_pane = Some(sid.to_string());
         for u in self.panes_ui.values() { u.list.update(cx, |_, cx| cx.notify()); }
-        cx.notify();
+        self.redraw(crate::ui::parts::CLAUDE, cx);
     }
 
     fn pane_header(&self, t: &Theme, s: &Session, index: usize, multi: bool, cx: &mut Context<Self>) -> AnyElement {

@@ -386,7 +386,7 @@ impl Workspace {
         if n == 0 || self.db.quit_ok { cx.quit(); return }
         self.center = crate::ui::shell::Center::Database;
         self.db.confirm = Some(Confirm { title: format!("{n} change{} not committed", if n == 1 { "" } else { "s" }), body: "Quitting rolls them back. Commit them first to keep them.".into(), tab: String::new(), sql: String::new(), danger: true, act: Act::Quit });
-        self.redraw(OVER, cx);
+        cx.notify();
     }
     fn db_ask_disconnect(&mut self, conn: &str, cx: &mut Context<Self>) {
         let n: u32 = self.db.tx.iter().filter(|(k, _)| *k == conn || k.starts_with(&format!("{conn}#"))).map(|(_, v)| v.1).sum();

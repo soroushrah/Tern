@@ -139,7 +139,10 @@ impl Workspace {
     /// Files changed on disk: their pictures are read again.
     pub fn md_files_changed(&mut self, paths: &[String], cx: &mut Context<Self>) {
         if self.mdv.drawn.borrow().is_empty() { return }
-        for p in paths.iter().filter(|p| pic_format(p).is_some()) { let old = PICS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(p)); let_go(old, cx); }
+        let mut gone = false;
+        for p in paths.iter().filter(|p| pic_format(p).is_some()) { let old = PICS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(p)); gone |= old.is_some(); let_go(old, cx); }
+        // (the preview reads it again when it is drawn)
+        if gone { self.redraw(crate::ui::parts::CENTER, cx); }
     }
     /// The row over the editor: the breadcrumbs, and a file's own views at its end.
     pub fn file_bar(&self, t: &Theme, path: &str, crumbs: AnyElement, cx: &mut Context<Self>) -> AnyElement {

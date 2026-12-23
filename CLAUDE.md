@@ -152,7 +152,8 @@ bug is reported and fixed, add it to the list in the same change.
   every feature as it was.
 - **A window is drawn in parts (0.18.1, `ui/parts.rs`).** Each keeps its drawing until its own data changes. What happens
   often (output, typing, streaming, a tick) and what is done inside one part calls `redraw(PARTS, cx)`; `cx.notify()` on the
-  Workspace draws everything, for what changes the whole window. Something that turns or pulses is `kit::spin` / `kit::pulse`,
+  Workspace draws everything, for what changes the whole window. `PARTS` are where the changed state is drawn, not where
+  the click was. Something that turns or pulses is `kit::spin` / `kit::pulse`,
   never an animation that draws again. Measure with `native/scripts/measure-redraw.sh`.
 - No feature may get worse than it was.
 - Stability over features: test with real data before calling something done.

@@ -747,7 +747,7 @@ impl Workspace {
         Some(div().id("lh-restart").relative().child(probe("lh-restart")).flex_none().flex().flex_wrap().items_center().gap(px(10.)).px(px(16.)).py(px(6.)).text_size(px(12.5)).border_b_1().border_color(t.bd).bg(t.blue.opacity(0.08))
             .child(div().flex_1().min_w(px(160.)).text_color(t.tx).child(format!("Restart {} to use {}?", c.label, c.runtime)))
             .child(primary(t).id("lh-restart-go").relative().child(probe("lh-restart-go")).flex().items_center().child("Restart").on_click(cx.listener(move |w, _, window, cx| w.restart_helper(&k1, window, cx))))
-            .child(ghost(t).id("lh-restart-later").relative().child(probe("lh-restart-later")).flex().items_center().child("Later").on_click(cx.listener(move |w, _, _, cx| { w.lang.rt_later.insert(k2.clone(), v2.clone()); w.lang.rt_ask.retain(|x| x.key != k2); w.redraw(OVER, cx); })))
+            .child(ghost(t).id("lh-restart-later").relative().child(probe("lh-restart-later")).flex().items_center().child("Later").on_click(cx.listener(move |w, _, _, cx| { w.lang.rt_later.insert(k2.clone(), v2.clone()); w.lang.rt_ask.retain(|x| x.key != k2); w.redraw(CENTER, cx); })))
             .into_any_element())
     }
     /// Restart a helper (the card's Restart): stopped, then started again for the open files of its language, with

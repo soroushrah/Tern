@@ -125,7 +125,7 @@ pub fn tab_hold(ws: gpui_kit::WeakEntity<Workspace>, piece: Piece) -> impl IntoE
     gpui_kit::canvas(|b, window, _| window.insert_hitbox(b, gpui_kit::HitboxBehavior::Normal), move |_, hit, window, _| {
         window.on_mouse_event(move |e: &gpui_kit::LongPressEvent, phase, window, cx| {
             if phase != gpui_kit::DispatchPhase::Capture || e.phase != gpui_kit::TouchPhase::Started || !hit.is_hovered(window) { return }
-            let _ = ws.update(cx, |w, cx| { w.wins.held = None; w.wins.tab_menu = Some((piece.clone(), e.start_position)); w.redraw(OVER, cx); });
+            let _ = ws.update(cx, |w, cx| { if w.wins.held.take().is_some_and(|h| h.view.is_some()) { cx.notify(); } w.wins.tab_menu = Some((piece.clone(), e.start_position)); w.redraw(OVER, cx); });
             window.prevent_default(); cx.stop_propagation();
         });
     }).absolute().inset_0()

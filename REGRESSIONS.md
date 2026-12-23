@@ -1155,3 +1155,17 @@ When a new bug is reported and fixed, add it here in the same change.
 269. **Two Terns never write the same files, and an older snapshot never replaces a newer one** (0.18.1, review): the lock
     on `state.lock` is held while Tern runs, a second Tern with the same number takes the next free one; saves are
     numbered (`save_at`). State files are mode 600. Tests: `core::instance`, `core::chatstore`.
+270. **A long conversation is drawn only when it changes** (0.18.1, review): GPUI builds what is inside a cached view again
+    with it, caches in there included. With Claude's panel a cached part, the conversation's own cache did nothing, was
+    taken out, and each letter to Claude, a cursor's blink, a word in the chat beside and a running time built every row
+    on screen. The panel is drawn without a cache of its own while it changes, so that each conversation keeps its
+    drawing (`parts::chat_open`). A test that guards speed is never dropped with the code it guards. When a screen
+    or a menu over it closes, what is under the still pointer lights up again. Tests:
+    `only_the_conversation_that_changed_is_drawn`, `a_conversation_is_not_redrawn_when_something_else_changes`,
+    `a_chat_screen_keeps_scrolling_away_from_the_conversation`.
+271. **Who changes something tells the part that draws it** (0.18.1, review): "Later" on the bar over the editor, a click
+    that closes the debugger's list, a picture of a preview that changed on disk, a file made after its tab, told another
+    part or none, and stayed old until something else drew the window. `redraw(PARTS, cx)` names where the state is
+    *drawn*, not where the click was. A shared helper (`close_menus`, `debug_close_popups`) tells its parts itself. The
+    test asks whether that part was told by the change itself (`uitests_parts::told`): git's next reading or a press
+    draws the window too, and hides the mistake.

@@ -197,7 +197,8 @@ impl Workspace {
             Ok(l) => { if fresh && !l.state().online() { l.retry(None); } let st = l.state(); self.remote.states.insert(id.clone(), st.clone()); if let LinkState::Online { home, .. } = st { self.remote_browse(&remote::join(&id, &home), cx); } }
             Err(e) => { if let Some(d) = self.remote.dlg.as_mut() { d.err = Some(e); d.target = None; } }
         }
-        self.redraw(OVER, cx);
+        // (its state shows beside its name too: at the top, in the lists of machines)
+        cx.notify();
     }
     /// Install on a server over SSH: Tern Server is installed (or updated) there with your own ssh, then Tern connects
     /// to it with the pairing string it shows, all by itself.
@@ -564,7 +565,7 @@ impl Workspace {
                 .child(div().flex().justify_end().gap(px(8.)).pt(px(4.))
                     .child(div().id("cs-stopask-cancel").relative().child(probe("cs-stopask-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.cs_stop_ask = None; w.redraw(OVER, cx); })))
                     .child(div().id("cs-stopask-yes").relative().child(probe("cs-stopask-yes")).child(div().h(px(28.)).px(px(14.)).flex().items_center().rounded(px(8.)).cursor_pointer().bg(t.red).text_color(gpui_kit::white()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Stop"))
-                        .on_click(cx.listener(move |w, _, _, cx| { w.cs_stop_ask = None; w.cs_stop_now(&cs, cx); })))))
+                        .on_click(cx.listener(move |w, _, _, cx| { w.cs_stop_ask = None; w.redraw(OVER, cx); w.cs_stop_now(&cs, cx); })))))
             .into_any_element())
     }
     /// Stop a codespace on GitHub; this device disconnects from it first.
@@ -996,7 +997,7 @@ impl Workspace {
             let where_dd = pick.then(|| self.dropdown(t, "rb-where", &if local { "here".to_string() } else { format!("m:{id}") }, places, "This device", cx, |w, v, cx| { let m = v.strip_prefix("m:").map(str::to_string); w.folder_where(m.as_deref(), cx); }));
             return modal.child(head(&title))
                 .when_some(where_dd, |d, dd| d.child(div().flex_none().flex().items_center().gap(px(10.)).px(px(16.)).pt(px(10.)).child(div().text_size(px(13.)).text_color(t.mu).child("Where")).child(dd)
-                    .when(local, |d| d.child(div().flex_1()).child(btn("rb-finder", "").flex_none().child(ghost(t).child("Choose in Finder…")).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; w.pick_folder(cx); }))))))
+                    .when(local, |d| d.child(div().flex_1()).child(btn("rb-finder", "").flex_none().child(ghost(t).child("Choose in Finder…")).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; w.redraw(OVER, cx); w.pick_folder(cx); }))))))
                 .child(div().flex_none().flex().items_center().gap(px(8.)).px(px(16.)).py(px(8.)).border_b_1().border_color(t.bd)
                     .when_some(up, |d, u| d.child(btn("rb-up", "").child(chip(t).child("↑ Up")).on_click(cx.listener(move |w, _, _, cx| { if crate::core::remote::is_remote(&u) { w.remote_browse(&u, cx) } else { w.local_browse(&u, cx) } }))))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(host_path.clone())))

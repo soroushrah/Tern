@@ -74,7 +74,7 @@ impl Workspace {
         if all { self.fs_resync(cx); return }
         if paths.is_empty() && !git { return }
         // a tab whose file could not be shown is tried again once its file changed (it may be there now)
-        for p in paths { self.editors.failed.remove(p); }
+        let mut again = false; for p in paths { again |= self.editors.failed.remove(p); }
         let dirs: Vec<String> = fswatch::dirs_of(paths).into_iter().filter(|d| self.tree.dirs.contains_key(d)).collect();
         for d in &dirs { self.tree.load(d); }
         if paths.iter().any(|p| self.editors.docs.contains_key(p)) { self.reload_clean(cx); }
@@ -87,7 +87,7 @@ impl Workspace {
         // (0.18.1) the files' own places: the tree when a folder it shows changed, the editor when an open file did (a
         // build writing thousands of files drew the whole window four times a second)
         if !dirs.is_empty() { self.redraw(TREE, cx); }
-        if paths.iter().any(|p| self.editors.docs.contains_key(p) || self.editors.views.contains_key(p) || self.project().is_some_and(|x| x.active.as_ref() == Some(p))) { self.redraw(CENTER.and(TREE).and(BARS), cx); }
+        if again || paths.iter().any(|p| self.editors.docs.contains_key(p) || self.editors.views.contains_key(p) || self.project().is_some_and(|x| x.active.as_ref() == Some(p))) { self.redraw(CENTER.and(TREE).and(BARS), cx); }
     }
     /// git's status of a project again, at most once a second (the last change of a burst is always read).
     fn fs_git(&mut self, root: &str, cx: &mut Context<Self>) {

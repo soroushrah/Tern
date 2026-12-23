@@ -107,7 +107,7 @@ impl Workspace {
         match f.line { Some(l) => self.jump_to(&p, Jump::At(l.max(1) as usize, f.col.unwrap_or(1).saturating_sub(1)), window, cx), None => self.open_file(&p, window, cx) }
     }
     fn link_pop(&mut self, p: Pop, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_menus(); self.wins.layer = self.wins.id_of(window.window_handle()); self.opener.pop = Some((p, at)); cx.notify();
+        self.close_menus(cx); self.wins.layer = self.wins.id_of(window.window_handle()); self.opener.pop = Some((p, at)); cx.notify();
     }
     /// A web address: in Tern or the browser (`tern`: chosen now; None: the setting). A localhost page of a project on
     /// another machine is that machine's: always in Tern, through it.

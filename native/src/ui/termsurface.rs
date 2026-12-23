@@ -266,7 +266,7 @@ pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInter
         .on_action(cx.listener(move |w, a: &TermKey, _, cx| {
             let Ok(ks) = Keystroke::parse(a.0) else { return };
             if let Some(b) = w.term_key(&k3, &ks, cx) { w.term_send(&k3, &b); }
-            cx.notify(); }))
+            w.redraw(crate::ui::parts::TERM, cx); }))
         .on_scroll_wheel(cx.listener(move |w, e: &gpui_kit::ScrollWheelEvent, window, cx| {
             let lines = match e.delta { gpui_kit::ScrollDelta::Lines(p) => p.y * 3., gpui_kit::ScrollDelta::Pixels(p) => f32::from(p.y) / (LINE_H() * crate::ui::kit::zoom()) };
             let whole = w.term_surface(&k1).map(|s| scroll_steps(&mut s.scroll_acc, lines)).unwrap_or(lines as i64);
@@ -276,7 +276,7 @@ pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInter
                 let to_app = w.term_parser(&k1).and_then(|p| wheel_bytes(p.screen(), whole, at));
                 match to_app { Some(b) => w.term_send(&k1, &b), None => if let Some(mut p) = w.term_parser(&k1) { scroll_view(&mut p, whole); } }
             }
-            cx.notify(); }))
+            w.redraw(crate::ui::parts::TERM, cx); }))
         // (0.18.0) ⌘ over an address or a path underlines it, ⌘-click opens it, a right-click (a finger held: `touch_hold`)
         // has its menu
         .hover_listener_mode(gpui_kit::HoverListenerMode::InputModalityIndependent)
@@ -291,7 +291,7 @@ pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInter
             let Some(c) = w.term_surface(&k2).and_then(|s| cell_at(s, e.position, window)) else { return };
             let Some(line) = w.term_parser(&k2).map(|mut p| line_of(&mut p, c.0)) else { return };
             if let Some(s) = w.term_surface(&k2) { let at = (line, c.1); s.sel = Some(match s.sel { Some((a, b)) if e.modifiers.shift => { let (lo, hi) = if a <= b { (a, b) } else { (b, a) }; if at >= lo { (lo, at) } else { (hi, at) } } _ => (at, at) }); s.selecting = true; s.drag_out = 0.; }
-            cx.notify(); }))
+            w.redraw(crate::ui::parts::TERM, cx); }))
         // the drag and the release are followed by the window (term_drag_move, term_drag_end): the pointer leaves the
         // surface when it goes past an edge to scroll
 }
@@ -366,7 +366,7 @@ impl Workspace {
         if let Some(s) = self.term_surface(&k) { s.drag_out = out; }
         self.extend_term_sel(&k, e.position, window);
         if start { self.drag_scroll(k, cx); }
-        cx.notify(); true
+        self.redraw(crate::ui::parts::TERM, cx); true
     }
     /// The button went up (wherever the pointer is): the selection is done, and copied when copy-on-select is on.
     pub fn term_drag_end(&mut self, cx: &mut Context<Self>) -> bool {
@@ -375,7 +375,7 @@ impl Workspace {
         let sel = { let Some(s) = self.term_surface(&k) else { return false }; s.selecting = false; s.drag_out = 0.; match s.sel { Some((a, b)) if a != b => Some((a, b)), _ => { s.sel = None; None } } };
         if sel.is_some() { self.term_just_selected = Some(k.clone()); }
         if let (Some(sel), true) = (sel, copy) { let t = self.term_parser(&k).map(|mut p| selected_text(&mut p, sel)); if let Some(t) = t { if !t.trim().is_empty() { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); self.flash("Copied", cx); } } }
-        cx.notify(); true
+        self.redraw(crate::ui::parts::TERM, cx); true
     }
     /// The selection's moving end goes to the text under `pos` (the first or last visible line when past an edge).
     fn extend_term_sel(&mut self, key: &str, pos: gpui_kit::Point<Pixels>, window: &mut Window) {
@@ -395,7 +395,7 @@ impl Workspace {
                 if let Some(mut p) = w.term_parser(&key) { scroll_view(&mut p, lines); }
                 let Some((top, last, cols)) = w.term_parser(&key).map(|mut p| { let (r, c) = p.screen().size(); (line_of(&mut p, 0), line_of(&mut p, r - 1), c) }) else { return false };
                 if let Some(sel) = w.term_surface(&key).and_then(|s| s.sel.as_mut()) { sel.1 = if out < 0. { (top, 0) } else { (last, cols.saturating_sub(1)) }; }
-                cx.notify(); true
+                w.redraw(crate::ui::parts::TERM, cx); true
             }).unwrap_or(false);
             if !go { break }
         }).detach();
@@ -420,8 +420,8 @@ impl Workspace {
             .child(b("tk-paste".into(), "Paste").on_click(cx.listener(move |w, _, _, cx| { let t = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default(); if t.is_empty() { return } let br = w.term_parser(&k1).is_some_and(|p| p.screen().bracketed_paste()); w.term_send(&k1, &if br { format!("\x1b[200~{t}\x1b[201~") } else { t }); })))
             .child(b("tk-copy".into(), "Copy").on_click(cx.listener(move |w, _, _, cx| { let sel = w.term_surface(&k2).and_then(|s| s.sel); let t = sel.and_then(|sel| w.term_parser(&k2).map(|mut p| selected_text(&mut p, sel))); match t { Some(t) => { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); w.flash("Copied", cx); } _ => w.flash("Select text in the terminal first (drag over it)", cx) } })))
             // a full-screen program (less, vim, man) gets Page Up / Page Down; the shell's own scrollback moves otherwise
-            .child(b("tk-pgup".into(), "⇞").on_click(cx.listener(move |w, _, _, cx| { let alt = w.term_parser(&k3).is_some_and(|p| p.screen().alternate_screen()); if alt { w.term_send(&k3, "\x1b[5~"); } else if let Some(mut p) = w.term_parser(&k3) { let rows = p.screen().size().0 as i64; scroll_view(&mut p, rows - 2); } cx.notify(); })))
-            .child(b("tk-pgdn".into(), "⇟").on_click(cx.listener(move |w, _, _, cx| { let alt = w.term_parser(&k4).is_some_and(|p| p.screen().alternate_screen()); if alt { w.term_send(&k4, "\x1b[6~"); } else if let Some(mut p) = w.term_parser(&k4) { let rows = p.screen().size().0 as i64; scroll_view(&mut p, -(rows - 2)); } cx.notify(); })))
+            .child(b("tk-pgup".into(), "⇞").on_click(cx.listener(move |w, _, _, cx| { let alt = w.term_parser(&k3).is_some_and(|p| p.screen().alternate_screen()); if alt { w.term_send(&k3, "\x1b[5~"); } else if let Some(mut p) = w.term_parser(&k3) { let rows = p.screen().size().0 as i64; scroll_view(&mut p, rows - 2); } w.redraw(crate::ui::parts::TERM, cx); })))
+            .child(b("tk-pgdn".into(), "⇟").on_click(cx.listener(move |w, _, _, cx| { let alt = w.term_parser(&k4).is_some_and(|p| p.screen().alternate_screen()); if alt { w.term_send(&k4, "\x1b[6~"); } else if let Some(mut p) = w.term_parser(&k4) { let rows = p.screen().size().0 as i64; scroll_view(&mut p, -(rows - 2)); } w.redraw(crate::ui::parts::TERM, cx); })))
             .into_any_element()
     }
     pub fn term_send(&mut self, key: &str, b: &str) {

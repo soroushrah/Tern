@@ -242,7 +242,7 @@ impl Workspace {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
                 let (due, next) = crate::ui::kit::clocks_due(crate::core::claude::now_ms()); wait = next;
-                if w.update(cx, |_, cx| for v in due { App::notify(cx, v); }).is_err() { break }
+                if w.update(cx, |w, cx| { if !due.is_empty() { w.parts_told(crate::ui::parts::CLAUDE, cx); } for v in due { App::notify(cx, v); } }).is_err() { break }
             }
         }).detach();
         // save the state when it changed (once a second at most); end idle Claude processes
@@ -299,7 +299,7 @@ impl Workspace {
                 // settings:<section> opens Settings on that section
                 if let Some(sec) = sc.strip_prefix("settings:") { let sec = sec.to_string(); let _ = w.update_in(cx, move |w, window, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = sec; } }); return }
                 if ["settings", "search", "run", "switcher", "commit"].contains(&sc.as_str()) { let _ = w.update_in(cx, move |w, window, cx| w.open_overlay(&sc, window, cx)); return }
-                let _ = w.update(cx, |w, cx| { if let Some(sid) = w.project().and_then(|p| p.active_session.clone()) { w.show_claude = true; w.open_screen(&sid, &sc, cx); } });
+                let _ = w.update(cx, |w, cx| { if let Some(sid) = w.project().and_then(|p| p.active_session.clone()) { w.show_claude = true; w.open_screen(&sid, &sc, cx); cx.notify(); } });
             }).detach();
         }
         // test hook: TERN_AUTOSEND="first message;;second message" sends each into the active session after the previous turn ended
@@ -1256,8 +1256,8 @@ impl Workspace {
     /// This window draws the popups, cards and menus now (the one in use; the main window when that one is gone).
     fn draws_layers(&self, win: u64) -> bool { self.wins.layer == win || (win == crate::ui::wins::MAIN && self.wins.get(self.wins.layer).is_none()) }
     /// The menus and small popups a click elsewhere (or Esc) closes; true when one was open.
-    pub fn close_menus(&mut self) -> bool {
-        self.ask_pop.take().is_some() | self.opener.pop.take().is_some() | self.wins.tab_menu.take().is_some() | self.chat.sess_menu.take().is_some() | self.proj_menu.take().is_some() | self.remote.recent.menu.take().is_some() | std::mem::take(&mut self.remote.menu) | self.db.picker.take().is_some() | self.db.menu.take().is_some() | self.files.menu.take().is_some() | self.debug_close_popups() | self.run_close_popups()
+    pub fn close_menus(&mut self, cx: &mut Context<Self>) -> bool {
+        self.ask_pop.take().is_some() | self.opener.pop.take().is_some() | self.wins.tab_menu.take().is_some() | self.chat.sess_menu.take().is_some() | self.proj_menu.take().is_some() | self.remote.recent.menu.take().is_some() | std::mem::take(&mut self.remote.menu) | self.db.picker.take().is_some() | self.db.menu.take().is_some() | self.files.menu.take().is_some() | self.debug_close_popups(cx) | self.run_close_popups()
     }
     /// (0.17.0) Esc closes what is drawn over the window, wherever the keyboard is: the open menus, else the card (its
     /// Cancel / Later / OK). A question someone waits on (Allow / Deny) is answered with its buttons only; the popups
@@ -1268,7 +1268,7 @@ impl Workspace {
         if !self.draws_layers(self.wins.id_of(window.window_handle())) || self.editx.peek.is_some() || self.editx.pick.is_some() { return false }
         let idle = window.focused(cx).is_none() || self.wins.root_focus.as_ref().is_some_and(|f| f.is_focused(window));
         if !self.layers_cover || self.dd.is_some() || self.overlay.is_some() || self.choice.is_some() || self.popup.is_some() { return false }
-        let done = if self.close_menus() { true }
+        let done = if self.close_menus(cx) { true }
             else if self.quit_ask { self.quit_ask = false; true }
             else if self.db.confirm.is_some() { self.db_confirm_cancel(); true }
             else if self.remote.net_dlg.is_some() && self.remote.acct_dlg.is_some() { self.proj_close(); true }
@@ -1292,7 +1292,7 @@ impl Workspace {
                 if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() && w.escape_over(window, cx) { cx.stop_propagation(); return }
                 if w.web_key(e, window, cx) { cx.stop_propagation(); } }))
             .capture_any_mouse_down(cx.listener(|w, _, _, _| w.web_take_keyboard()))
-            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.close_menus() { w.redraw(OVER, cx); } }))
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.close_menus(cx) { w.redraw(OVER, cx); } }))
             .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(|w, _, _, cx| { if w.chat.sess_menu.take().is_some() | w.proj_menu.take().is_some() | w.wins.tab_menu.take().is_some() | w.opener.pop.take().is_some() { w.redraw(OVER, cx); } }))
             .on_scroll_wheel(cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() { w.redraw(OVER, cx); } }))
             .on_action(cx.listener(|w, _: &Save, window, cx| { w.act_in(window, cx); w.save_active(cx); }))

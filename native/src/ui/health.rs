@@ -17,7 +17,7 @@ impl Workspace {
         if std::env::var("TERN_NO_ENGINE").is_ok() { return } // tests set the state themselves
         // each check is numbered: an answer that comes after a newer check started (another project) is dropped
         self.chat.health_gen += 1; let nth = self.chat.health_gen;
-        self.chat.health_checking = true;
+        self.chat.health_checking = true; self.redraw(crate::ui::parts::CLAUDE, cx); // ("Checking…")
         // the machine the shown project is on: this Mac, or a server / another Mac (its Claude Code runs the sessions)
         let root = self.project().map(|p| p.root.clone()).filter(|r| crate::core::remote::is_remote(r));
         self.chat.health_on = root.as_ref().map(|r| self.machine_name(r));

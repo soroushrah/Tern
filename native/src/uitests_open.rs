@@ -300,7 +300,8 @@ fn an_html_file_opens_in_tern_and_in_the_browser(cx: &mut TestAppContext) {
     wait_for(cx, h, "the default app", |_| crate::ui::viewer::RAN.lock().unwrap().iter().any(|r| *r == format!("open {root}/site/a.html")));
     let b = crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(n, _)| n.contains("a.html") && n.contains("tab")).map(|(_, b)| *b)).unwrap_or_else(|| panic!("{:?}", crate::ui::kit::PROBES.with(|p| p.borrow().keys().cloned().collect::<Vec<_>>())));
     click_abs(cx, h, b.center(), MouseButton::Right, Default::default()); assert!(drawn(cx, h, "tm-page-tern") && drawn(cx, h, "tm-page-browser") && drawn(cx, h, "tm-app") && drawn(cx, h, "tm-close"));
-    set(cx, h, &ws, |w| { w.close_menus(); w.files.menu = Some((vec![format!("{root}/css/a.css")], point(px(200.), px(200.)))); }); assert!(drawn(cx, h, "fm-app") && !drawn(cx, h, "fm-page-tern"));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.close_menus(cx); }));
+    set(cx, h, &ws, |w| { w.files.menu = Some((vec![format!("{root}/css/a.css")], point(px(200.), px(200.)))); }); assert!(drawn(cx, h, "fm-app") && !drawn(cx, h, "fm-page-tern"));
 }
 /// A web server on this computer's own address with one page, answering a few requests.
 fn one_page(text: &'static str) -> String {

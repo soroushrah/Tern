@@ -96,6 +96,8 @@ impl Workspace {
             // (name, where the keys go, what starts in a terminal tab, Claude works, seconds before measuring, seconds measured, the tab stays for the next one)
             let list: Vec<(&str, &str, Option<&str>, bool, u64, u64, bool)> = vec![
                 ("idle", "editor", None, false, 1, secs, false),
+                // (a chat of 66 long turns is at the side in all of them; here the letters go to it)
+                ("idle, typing in the chat", "chat", None, false, 1, secs, false),
                 // (hands off: what Tern costs by itself; in the others someone types about seven keys a second)
                 ("idle, no typing", "none", None, false, 3, secs, false),
                 ("silent running tab, no typing", "none", Some("sleep 600"), false, 3, secs, false),

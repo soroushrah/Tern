@@ -24,6 +24,16 @@ fn builds(cx: &mut TestAppContext, h: AnyWindowHandle, f: impl FnOnce(&mut TestA
     for _ in 0..3 { cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.app_frame(cx)).unwrap(); }
     built().into_iter().filter_map(|(k, n)| { let d = n - before.get(&k).copied().unwrap_or(0); (d > 0).then_some((k, d)) }).collect()
 }
+/// A scroll bar fades by real time, which a test's clock does not move: it would ask to be drawn again each time this
+/// clock goes on. Here they stay.
+fn still_bars(cx: &mut TestAppContext) {
+    cx.update(|cx| { let g = gpui_base::Theme::global_mut(cx); g.scrollbar = g.scrollbar.clone().with_mode(gpui_base::ScrollbarMode::Always).with_motion(gpui_base::ScrollbarMotion::default().with_idle(std::time::Duration::ZERO)); });
+}
+/// Nothing changes for a moment: Claude's part is kept whole again (`parts::CHAT_REST`), as the rest of the window is.
+fn rest(cx: &mut TestAppContext, h: AnyWindowHandle) {
+    cx.executor().advance_clock(std::time::Duration::from_secs(2));
+    for _ in 0..3 { cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.app_frame(cx)).unwrap(); }
+}
 fn names(m: &BTreeMap<String, u64>) -> Vec<&str> { m.keys().map(|k| k.as_str()).collect() }
 fn change<R>(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) -> R) -> R {
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| f(w, window, cx))).unwrap()
@@ -42,8 +52,7 @@ fn whole_of(cx: &mut TestAppContext, tag: &str, turns: usize) -> (AnyWindowHandl
     let file = format!("{root}/a.py");
     st["projects"][0]["tabs"] = json!([{"path": file}]); st["projects"][0]["active"] = json!(file);
     let (h, ws) = open(cx, st);
-    // (a scroll bar fades by real time, which a test's clock does not move: here they stay)
-    cx.update(|cx| { let g = gpui_base::Theme::global_mut(cx); g.scrollbar = g.scrollbar.clone().with_mode(gpui_base::ScrollbarMode::Always); });
+    still_bars(cx);
     change(cx, h, &ws, |w, _, cx| { w.show_claude = true; let (a, b) = (tab(cx, "t1", RunState::Running), tab(cx, "t2", RunState::Running)); w.terms.push(a); w.terms.push(b); w.active_term = Some("t1".into()); w.show_term = true; cx.notify(); });
     for _ in 0..3 { frame(cx, h); }
     // (what a new window looks at once, in its first seconds, is done)
@@ -61,7 +70,7 @@ fn a_spinner_builds_nothing(cx: &mut TestAppContext) {
     // (a short chat: a scrollbar fades by real time, which a test's clock does not move)
     let (h, _ws, _) = whole_of(cx, "parts-spin", 1);
     // (nothing has the keyboard: a cursor's blink builds the part it is in, twice a second)
-    cx.update_window(h, |_, window, cx| window.blur(cx)).unwrap(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| window.blur(cx)).unwrap(); frame(cx, h); rest(cx, h);
     assert!(crate::ui::kit::MOVING.with(|m| m.get()) > 0, "the tab's spinner is there");
     let b = builds(cx, h, |cx| for _ in 0..60 {
         cx.executor().advance_clock(std::time::Duration::from_millis(50)); cx.run_until_parked();
@@ -110,7 +119,7 @@ fn typing_builds_where_it_is_typed(cx: &mut TestAppContext) {
     let st = cx.read(|cx| ws.read(cx).editors.docs[&file].state.clone());
     cx.update_window(h, |_, window, cx| st.update(cx, |s, cx| s.focus(window, cx))).unwrap(); frame(cx, h); frame(cx, h);
     // (the first letter marks the file as changed)
-    cx.update_window(h, |_, window, cx| window.hand_input("x", cx)).unwrap(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| window.hand_input("x", cx)).unwrap(); frame(cx, h); rest(cx, h);
     let b = builds(cx, h, |cx| cx.update_window(h, |_, window, cx| window.hand_input("x", cx)).unwrap());
     for p in ["Tree", "Claude", "Term", "Title", "Rail"] { assert!(!b.contains_key(p), "a letter in the editor built {p}: {b:?}"); }
     assert!(b.contains_key("Center"), "{b:?}");
@@ -181,6 +190,7 @@ fn a_window_of_its_own_is_built_for_its_own_changes(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let own = cx.read(|cx| ws.read(cx).wins.handle_of(id)).expect("its window");
     for _ in 0..3 { cx.update_window(own, |_, window, cx| window.checked_frame(cx)).unwrap(); frame(cx, h); }
+    rest(cx, h);
     let both = |cx: &mut TestAppContext, f: &dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)| { let own_drawn = |cx: &mut TestAppContext| for _ in 0..2 { cx.run_until_parked(); cx.update_window(own, |_, window, cx| window.app_frame(cx)).unwrap(); };
         own_drawn(cx); builds(cx, h, |cx| { change(cx, h, &ws, |w, window, cx| f(w, window, cx)); own_drawn(cx); }) };
     let b = both(cx, &|w, _, cx| { w.terms.iter().find(|t| t.id == "t2").unwrap().surf.screen().process(b"a line\r\n"); w.on_term(TermEv::Changed("t2".into(), None), cx); });
@@ -245,4 +255,159 @@ fn a_damaged_chat_file_is_told(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, _| { w.saved.projects[0].sessions[0].convo.msgs.push(Msg::Text { text: "said later".into(), streaming: false, open: false }); w.save_now(); }));
     let mut s = crate::core::store::load_file(&f, || None); assert!(s.projects[0].sessions[0].convo.msgs.is_empty(), "the state file goes without them");
     let _ = crate::core::chatstore::Saver::open(&f, &mut s, true); assert_eq!(s.projects[0].sessions[0].convo.msgs.len(), 2);
+}
+
+/// (0.18.1, review) Two conversations side by side: a letter to Claude, its cursor's blink, the session's timers and a
+/// word in the other chat draw only the conversation that changed; a word is drawn in the frame it came. Once the chat
+/// rests, the whole panel keeps its drawing while the rest of the window changes.
+#[gpui_kit::test]
+fn only_the_conversation_that_changed_is_drawn(cx: &mut TestAppContext) {
+    let long = |k: &str| (0..40).flat_map(|i| [json!({"kind": "user", "text": format!("question {i} {k}")}), json!({"kind": "text", "text": format!("answer {i} {k}\n\n- one\n- two")})]).collect::<Vec<_>>();
+    let mut st = state(json!(long("a")), json!({}));
+    let root = own_folder(&mut st, "parts-two"); let file = format!("{root}/a.py");
+    st["projects"][0]["tabs"] = json!([{"path": file}]); st["projects"][0]["active"] = json!(file);
+    let mut two = st["projects"][0]["sessions"][0].clone(); two["id"] = json!("s2"); two["title"] = json!("Two"); two["msgs"] = json!(long("b"));
+    st["projects"][0]["sessions"].as_array_mut().unwrap().push(two); st["projects"][0]["split"] = json!("2c"); st["projects"][0]["panes"] = json!(["s", "s2"]);
+    let (h, ws) = open(cx, st);
+    still_bars(cx);
+    // (only a window in use hears that a text box lost the keyboard: its cursor stops blinking)
+    cx.update_window(h, |_, window, _| window.activate_window()).unwrap();
+    change(cx, h, &ws, |w, _, cx| { w.show_claude = true; cx.notify(); });
+    let app = |cx: &mut TestAppContext| for _ in 0..2 { cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.app_frame(cx)).unwrap(); };
+    for _ in 0..4 { frame(cx, h); }
+    // (what a new window looks at once, in its first seconds, is done)
+    for _ in 0..5 { cx.executor().advance_clock(std::time::Duration::from_secs(1)); frame(cx, h); }
+    assert_eq!(cx.read(|cx| ws.read(cx).panes_ui.len()), 2, "both are on screen");
+    let lists = |cx: &mut TestAppContext, f: &dyn Fn(&mut TestAppContext)| { let n = || crate::ui::chat::LIST_RENDERS.with(|c| c.get()); let b = n(); f(cx); app(cx); n() - b };
+    let inp = cx.read(|cx| ws.read(cx).panes_ui["s"].input.clone());
+    cx.update_window(h, |_, window, cx| inp.update(cx, |s, cx| s.focus(window, cx))).unwrap(); app(cx); app(cx);
+    // (GPUI itself draws the window again when the keyboard takes over from the pointer: the first letter)
+    cx.update_window(h, |_, window, cx| window.hand_input("x", cx)).unwrap(); app(cx);
+    assert_eq!(lists(cx, &|cx| for _ in 0..5 { cx.update_window(h, |_, window, cx| window.hand_input("x", cx)).unwrap(); }), 0, "five letters to Claude");
+    assert_eq!(lists(cx, &|cx| for _ in 0..20 { cx.executor().advance_clock(std::time::Duration::from_millis(250)); app(cx); }), 0, "five seconds of a blinking cursor");
+    // Claude works in the second one: each word draws it once, in the same frame, and never the first one
+    change(cx, h, &ws, |w, window, cx| { w.sess_mut("s2").unwrap().convo.status = Status::Working; cx.notify();
+        w.on_engine("s2".into(), line(json!({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}})), window, cx); w.on_engine("s2".into(), delta("One "), window, cx); });
+    app(cx); app(cx); app(cx);
+    let snap = |cx: &mut TestAppContext, sid: &str| cx.read(|cx| std::rc::Rc::as_ptr(ws.read(cx).panes_ui[sid].list.read(cx).snap.as_ref().unwrap()) as usize);
+    for word in ["two ", "three ", "four "] {
+        let first = snap(cx, "s");
+        let n = lists(cx, &|cx| { change(cx, h, &ws, |w, window, cx| w.on_engine("s2".into(), delta(word), window, cx)); let n = crate::ui::chat::LIST_RENDERS.with(|c| c.get()); cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.app_frame(cx)).unwrap(); assert!(crate::ui::chat::LIST_RENDERS.with(|c| c.get()) > n, "in the first frame"); });
+        assert!((1..=3).contains(&n), "a word in the other chat: {n}"); assert_eq!(snap(cx, "s"), first, "the first one is as it was");
+    }
+    frame(cx, h);
+    change(cx, h, &ws, |w, window, cx| { w.sess_mut("s2").unwrap().convo.status = Status::Done; let d = w.editors.docs[&file].state.clone(); d.update(cx, |s, cx| s.focus(window, cx)); cx.notify(); });
+    // at rest: the panel is kept whole, and the conversations are right when it changes again
+    cx.executor().advance_clock(std::time::Duration::from_secs(2)); app(cx); app(cx);
+    // (the first letter marks the file as changed)
+    cx.update_window(h, |_, window, cx| window.hand_input("x", cx)).unwrap(); rest(cx, h);
+    let b = builds(cx, h, |cx| for _ in 0..5 { cx.update_window(h, |_, window, cx| window.hand_input("x", cx)).unwrap(); });
+    assert!(!b.contains_key("Claude") && b.contains_key("Center"), "letters in the editor: {b:?}");
+    frame(cx, h);
+    for _ in 0..3 { change(cx, h, &ws, |w, _, cx| w.redraw(crate::ui::parts::CLAUDE, cx)); cx.update_window(h, |_, window, cx| window.app_frame(cx)).unwrap(); cx.update_window(h, |_, window, cx| window.checked_frame(cx)).unwrap(); cx.executor().advance_clock(std::time::Duration::from_secs(2)); app(cx); change(cx, h, &ws, |w, _, cx| w.redraw(crate::ui::parts::TREE, cx)); app(cx); }
+}
+
+/// Part `p` of window `win` is told that it changed by `f` itself: not by what happens to come after it (git's status read
+/// again, GPUI's own drawing at each press), which would hide a part that is forgotten.
+fn told(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, win: u64, p: Part, f: impl FnOnce(&mut TestAppContext)) -> bool {
+    rest(cx, h);
+    let v = cx.read(|cx| ws.read(cx).part_view(win, p)).expect("the part is on screen");
+    let n = std::rc::Rc::new(std::cell::Cell::new(0)); let n2 = n.clone(); let sub = cx.update(|cx| cx.observe(&v, move |_, _| n2.set(n2.get() + 1)));
+    f(cx); let told = n.get() > 0; drop(sub); told
+}
+fn press_at(cx: &mut TestAppContext, h: AnyWindowHandle, position: gpui_kit::Point<gpui_kit::Pixels>) {
+    cx.update_window(h, |_, window, cx| { window.dispatch_event(gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent { button: gpui_kit::MouseButton::Left, position, modifiers: Default::default(), click_count: 1, first_mouse: false }), cx); }).unwrap();
+}
+
+/// (0.18.1, review) A picture of a Markdown preview that changes on disk is read and drawn again by itself.
+#[gpui_kit::test]
+fn a_previewed_picture_that_changes_is_drawn_again(cx: &mut TestAppContext) {
+    let svg = |c: &str| format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\"><rect width=\"20\" height=\"20\" fill=\"{c}\"/></svg>");
+    let mut st = state(json!([]), json!({}));
+    let root = own_folder(&mut st, "parts-pic"); let (md, pic) = (format!("{root}/r.md"), format!("{root}/p.svg"));
+    std::fs::write(&md, "# Title\n\n![pic](p.svg)\n").unwrap(); std::fs::write(&pic, svg("red")).unwrap();
+    st["projects"][0]["tabs"] = json!([{"path": md}]); st["projects"][0]["active"] = json!(md); 
+    let (h, ws) = open(cx, st);
+    change(cx, h, &ws, |w, _, cx| w.set_md_mode(&md, crate::ui::mdview::Mode::Preview, cx));
+    wait_for(cx, h, "the picture", |_| crate::ui::mdview::has_picture(&pic));
+    rest(cx, h);
+    std::fs::write(&pic, svg("blue")).unwrap();
+    assert!(told(cx, h, &ws, MAIN, Part::Center, |cx| change(cx, h, &ws, |w, _, cx| { w.fs_apply(&root, &[pic.clone()], false, false, cx); assert!(!crate::ui::mdview::has_picture(&pic), "the old one is let go"); })), "the preview is drawn again");
+    // (as the app draws: nothing else asks for it)
+    for _ in 0..100 { if crate::ui::mdview::has_picture(&pic) { break } std::thread::sleep(std::time::Duration::from_millis(20)); cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.app_frame(cx)).unwrap(); }
+    assert!(crate::ui::mdview::has_picture(&pic), "the new one is read");
+}
+
+/// (0.18.1, review) "Restart … to use …?" over the editor goes with Later, and the debugger's list of configurations
+/// with a click elsewhere (the next test): each is drawn in a part of its own, not over the window.
+#[gpui_kit::test]
+fn later_takes_the_restart_bar_away(cx: &mut TestAppContext) {
+    let (h, ws, file) = whole(cx, "parts-close");
+    let root = file.rsplit_once('/').unwrap().0.to_string();
+    change(cx, h, &ws, |w, _, cx| { w.lang.rt_ask = vec![crate::core::lsp::RtChange { key: format!("{root}::py"), label: "Pyright".into(), runtime: "Python 3.13".into(), value: Some("x".into()) }]; cx.notify(); });
+    clear_probes(); frame(cx, h); assert!(drawn("lh-restart"));
+    let at = crate::ui::kit::PROBES.with(|p| p.borrow()["lh-restart-later"]).center();
+    press_at(cx, h, at); cx.update_window(h, |_, window, cx| window.app_frame(cx)).unwrap();
+    assert!(told(cx, h, &ws, MAIN, Part::Center, |cx| { cx.update_window(h, |_, window, cx| { window.dispatch_event(gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent { button: gpui_kit::MouseButton::Left, position: at, modifiers: Default::default(), click_count: 1 }), cx); }).unwrap(); }), "Later tells the editor's part");
+    assert!(cx.read(|cx| ws.read(cx).lang.rt_ask.is_empty()));
+    clear_probes(); frame(cx, h); assert!(!drawn("lh-restart"), "Later: the bar is gone");
+    frame(cx, h);
+}
+#[gpui_kit::test]
+fn a_click_elsewhere_closes_the_debuggers_list(cx: &mut TestAppContext) {
+    let (h, ws, _) = whole(cx, "parts-dbg");
+    change(cx, h, &ws, |w, _, cx| { w.dbg.shown = true; w.dbg.picker = true; cx.notify(); });
+    frame(cx, h); assert!(drawn("dbg-config"));
+    let tree = crate::ui::kit::PROBES.with(|p| p.borrow()["treebody"]);
+    assert!(told(cx, h, &ws, MAIN, Part::Debug, |cx| press_at(cx, h, gpui_kit::point(tree.center().x, tree.bottom() - gpui_kit::px(6.)))), "a press in the tree closes the list");
+    assert!(!cx.read(|cx| ws.read(cx).dbg.picker));
+    frame(cx, h);
+}
+
+/// (0.18.1, review) A file that could not be opened and is made later appears by itself, in the second group of a split
+/// editor and in a window of its own too.
+#[gpui_kit::test]
+fn a_file_made_later_appears_in_every_group_and_window(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({}));
+    let root = own_folder(&mut st, "parts-later"); let (a, b, c) = (format!("{root}/a.py"), format!("{root}/later.py"), format!("{root}/own.py"));
+    st["projects"][0]["tabs"] = json!([{"path": a}, {"path": c}]); st["projects"][0]["active"] = json!(a);
+    st["projects"][0]["editorSplit"] = json!({"down": false, "focus": 0, "groups": [{"tabs": []}, {"tabs": [b], "active": b}]});
+    let (h, ws) = open(cx, st);
+    for _ in 0..3 { frame(cx, h); }
+    let id = change(cx, h, &ws, |w, _, cx| w.move_to_new_window(Piece { kind: "file".into(), id: c.clone(), pid: "p".into() }, None, cx));
+    cx.run_until_parked();
+    let own = cx.read(|cx| ws.read(cx).wins.handle_of(id)).expect("its window");
+    let both = |cx: &mut TestAppContext| for _ in 0..3 { for w in [own, h] { cx.run_until_parked(); cx.update_window(w, |_, window, cx| window.app_frame(cx)).unwrap(); } };
+    both(cx);
+    for f in [&b, &c] { assert!(cx.read(|cx| ws.read(cx).editors.failed.contains(f)), "{f} is not there yet"); }
+    for (f, win) in [(&b, MAIN), (&c, id)] {
+        both(cx); std::fs::write(f, "x = 1\n").unwrap();
+        assert!(told(cx, h, &ws, win, Part::Center, |cx| change(cx, h, &ws, |w, _, cx| w.fs_apply(&root, &[f.clone()], false, false, cx))), "{f}: where it shows is drawn again");
+        both(cx);
+        assert!(cx.read(|cx| ws.read(cx).editors.docs.contains_key(f)), "{f} is opened by itself");
+    }
+}
+
+/// (0.18.1, review) Keys, the wheel, a press and a selection in a terminal draw the terminal, never the whole window.
+#[gpui_kit::test]
+fn a_hand_in_the_terminal_draws_the_terminal_only(cx: &mut TestAppContext) {
+    let (h, ws, _) = whole(cx, "parts-hand");
+    change(cx, h, &ws, |w, _, _| { w.saved.settings.copy_on_select = false; let lines: String = (0..200).map(|i| format!("line {i}\r\n")).collect(); w.terms[0].surf.screen().process(lines.as_bytes()); }); frame(cx, h);
+    let at = cx.read(|cx| ws.read(cx).terms[0].surf.bounds.get()).expect("the terminal is on screen").center();
+    let ev = |cx: &mut TestAppContext, e: gpui_kit::PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); };
+    let mv = |x: f32, b| gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent { position: at + gpui_kit::point(gpui_kit::px(x), gpui_kit::px(0.)), pressed_button: b, modifiers: Default::default() });
+    // (the pointer and the keyboard are there before)
+    ev(cx, mv(0., None)); press_at(cx, h, at); ev(cx, gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent { button: gpui_kit::MouseButton::Left, position: at, modifiers: Default::default(), click_count: 1 })); frame(cx, h);
+    rest(cx, h);
+    let all = std::rc::Rc::new(std::cell::Cell::new(0)); { let all = all.clone(); cx.update(|cx| cx.observe(&ws, move |_, _| all.set(all.get() + 1)).detach()); }
+    let only = |cx: &mut TestAppContext, what: &str, strict: bool, f: &dyn Fn(&mut TestAppContext)| { all.set(0); let b = builds(cx, h, |cx| f(cx)); assert_eq!(all.get(), 0, "{what}: everything was told to be drawn"); assert!(b.contains_key("Term"), "{what}: {b:?}");
+        // (GPUI draws the window once by itself at each press and release, for its own text selection)
+        if strict { assert_eq!(names(&b), ["Term"], "{what}: {b:?}"); } rest(cx, h); };
+    only(cx, "the wheel", true, &|cx| ev(cx, gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent { position: at, delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., 3.)), ..Default::default() })));
+    only(cx, "a press", false, &|cx| press_at(cx, h, at));
+    only(cx, "a drag", true, &|cx| ev(cx, mv(60., Some(gpui_kit::MouseButton::Left))));
+    assert!(cx.read(|cx| ws.read(cx).terms[0].surf.sel.is_some()), "text is selected");
+    only(cx, "its end", false, &|cx| ev(cx, gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent { button: gpui_kit::MouseButton::Left, position: at, modifiers: Default::default(), click_count: 1 })));
+    only(cx, "a key", false, &|cx| cx.update_window(h, |_, window, cx| window.hand_press("ctrl-a", cx)).unwrap());
+    frame(cx, h);
 }
