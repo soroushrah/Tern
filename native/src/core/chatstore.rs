@@ -13,7 +13,8 @@
 //! - Messages found in `state.json` win (an older Tern wrote them last). What only the database has then (or the rows
 //!   of sessions the state does not name, or of one that comes back when the state file was lost) is written to
 //!   `state.older-chats-<time>.json` before it is taken out.
-//! - A chat the person closed is not kept anywhere: `state.json` names it as closed (`Saved::closed`) until its rows are
+//! - A chat the person closed is copied nowhere, and goes out of what Tern reads and writes (what was kept once before
+//!   the update, `state.before-0.18.1.json`, and a damaged database put aside stay as they are): `state.json` names it as closed (`Saved::closed`) until its rows are
 //!   out, so a crash in between copies nothing, and it goes out of the older-chats files too (an empty one is removed).
 //! - A message only a newer Tern knows is no damage: its place shows a line, and it is kept as that Tern wrote it.
 //! - A damaged database is kept aside whole; a conversation is read complete or not at all (Claude Code's transcripts
@@ -167,7 +168,7 @@ fn older_without(path: &Path, closed: &[String]) -> bool {
         let Some(mut v) = std::fs::read(&f).ok().and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok()) else { return true };
         let n = v.len(); v.retain(|x| !x["id"].as_str().is_some_and(|i| closed.iter().any(|c| c == i)));
         if v.len() == n { return true }
-        if v.is_empty() { std::fs::remove_file(&f).is_ok() } else { super::store::write_private(&f, serde_json::Value::from(v).to_string().as_bytes(), false).is_ok() }
+        if v.is_empty() { std::fs::remove_file(&f).is_ok() } else { super::store::write_private(&f, serde_json::Value::from(v).to_string().as_bytes(), true).is_ok() }
     })
 }
 
@@ -600,7 +601,7 @@ mod tests {
     /// (review) A chat the person closed is copied nowhere, also when Tern ends right then or cannot use the database,
     /// and closing one takes it out of the older-chats files.
     #[test]
-    fn a_closed_chat_is_not_kept_anywhere() {
+    fn a_closed_chat_is_copied_nowhere() {
         let said = |d: &Path| files(d).into_iter().filter(|n| !n.ends_with("lock") && std::fs::read(d.join(n)).unwrap().windows(6).any(|w| w == b"secret")).collect::<Vec<_>>();
         for how in ["ended", "locked"] {
             let d = dir("closed"); let p = d.join("state.json"); let mut s = state(3, 0);

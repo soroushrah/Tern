@@ -9,10 +9,28 @@ pub const FLAG: &str = "--instance";
 /// This Tern's number (1 unless started with --instance N).
 pub fn n() -> u32 { *N.get().unwrap_or(&1) }
 pub fn is_main() -> bool { n() == 1 }
-/// Read --instance N from the command line (once, at start).
-pub fn init(args: &[String]) {
+/// Read --instance N from the command line (once, at start). Some(number): the Tern that has its projects is quitting
+/// and not gone yet: show that Tern waits (app.rs), and call `settle` with it, off the window's thread.
+pub fn init(args: &[String]) -> Option<u32> {
     let v = args.iter().position(|a| a == FLAG).and_then(|i| args.get(i + 1)).and_then(|x| x.parse::<u32>().ok()).filter(|x| *x >= 2).unwrap_or(1);
-    let n = take(v, std::time::Duration::from_secs(3), std::time::Duration::from_secs(60));
+    let ms = std::time::Duration::from_millis;
+    match first(v, ms(3000), ms(500)) { Some(n) => { got(v, n); None } None => Some(v) }
+}
+/// The rest of `init`: waits for the quitting Tern (a minute at most), then this Tern has its number.
+pub fn settle(v: u32) { got(v, take(v, std::time::Duration::from_secs(3), std::time::Duration::from_secs(60))); }
+/// The number this Tern gets, when that is known soon. None: the Tern that has `want`'s files has said it is quitting
+/// for `soon` now, and is not gone.
+fn first(want: u32, wait: std::time::Duration, soon: std::time::Duration) -> Option<u32> {
+    if std::env::var("TERN_NATIVE_STATE").is_ok() { return Some(want) }
+    let (p, t0, mut quits) = (super::store::state_path_for(want), std::time::Instant::now(), None);
+    loop {
+        if super::chatstore::hold(&p) { return Some(want) }
+        if super::chatstore::is_quitting(&p) { if quits.get_or_insert_with(std::time::Instant::now).elapsed() >= soon { return None } } else { quits = None; if t0.elapsed() >= wait { break } }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Some(take(want, std::time::Duration::ZERO, std::time::Duration::ZERO))
+}
+fn got(v: u32, n: u32) {
     if n != v { super::store::tell(if super::chatstore::is_quitting(&super::store::state_path_for(v)) { "The Tern before this one has not ended yet. Quit and open Tern again for your projects" } else { "Tern is already running: this window has its own projects" }.into()); }
     let _ = N.set(n);
     if n > 1 { hold(n); }
@@ -82,9 +100,11 @@ mod tests {
         let (one, two) = (theirs("state.lock"), theirs("state-2.lock")); let ms = std::time::Duration::from_millis;
         assert_eq!(super::take(1, ms(150), ms(5000)), 3, "1 and 2 are taken");
         assert_eq!(super::take(4, ms(0), ms(0)), 4);
+        assert_eq!((super::first(1, ms(60), ms(0)), super::first(5, ms(0), ms(0))), (Some(3), Some(5)));
         drop(two); assert_eq!(super::take(2, ms(0), ms(0)), 2, "free again: the one that had it ended");
         // one that says it is quitting is waited for past the 3 seconds others get, but not without end
         std::fs::write(d.join("state.lock"), "quitting").unwrap();
+        assert_eq!(super::first(1, ms(0), ms(60)), None, "it takes a while: said on screen, not a Tern that looks dead");
         assert_eq!(super::take(1, ms(0), ms(150)), 2, "it hangs: the next one");
         let t = std::thread::spawn(move || { std::thread::sleep(ms(400)); drop(one); });
         assert_eq!(super::take(1, ms(0), ms(20000)), 1, "it ended: its projects are here"); t.join().unwrap();

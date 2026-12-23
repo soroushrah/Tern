@@ -316,7 +316,7 @@ impl Workspace {
             let got = cx.background_executor().spawn(async move {
                 list.into_iter().filter_map(|(sid, cwd, cid, last, kept)| { let lines = crate::core::files::transcript(&cwd, &cid); if lines.is_empty() { return None } let m = claude::msgs_from_transcript(&lines, &cwd); (last_user(&m) == last || (last.is_none() && !kept)).then_some((sid, m)) }).collect::<Vec<_>>()
             }).await;
-            let _ = w.update(cx, |w, cx| { for (sid, m) in got { if let Some(s) = w.sess_mut(&sid) { if m.len() >= s.convo.msgs.len() && !matches!(s.convo.status, Status::Working | Status::Waiting) { s.convo.msgs = m; } } } cx.notify(); });
+            let _ = w.update(cx, |w, cx| { for (sid, m) in got { if let Some(s) = w.sess_mut(&sid) { let m = with_newer(&s.convo.msgs, m); if m.len() >= s.convo.msgs.len() && !matches!(s.convo.status, Status::Working | Status::Waiting) { s.convo.msgs = m; } } } cx.notify(); });
         }).detach();
     }
     /// Some of a remote session's output was dropped while this window was away (the machine keeps only so much): its
@@ -331,7 +331,7 @@ impl Workspace {
             if let Some(m) = msgs { let _ = w.update(cx, |w, cx| { if let Some(s) = w.sess_mut(&sid) {
                 // what the transcript cannot have: questions still waiting, and the message being written
                 let keep: Vec<Msg> = s.convo.msgs.iter().filter(|x| matches!(x, Msg::Perm { state: claude::PermState::Pending, .. } | Msg::Ask { state: claude::AskState::Pending, .. } | Msg::Plan { state: claude::PlanState::Pending, .. } | Msg::Text { open: true, .. } | Msg::Thinking { open: true, .. })).cloned().collect();
-                s.convo.msgs = m;
+                s.convo.msgs = with_newer(&s.convo.msgs, m);
                 s.convo.msgs.extend(keep);
             } cx.notify(); }); }
         }).detach();
@@ -1033,6 +1033,40 @@ impl Workspace {
 
 /// (0.11.0) The last message the person wrote in a conversation (to tell that a transcript is the same conversation).
 fn last_user(msgs: &Msgs) -> Option<String> { msgs.iter().rev().find_map(|m| if let Msg::User { text, .. } = m { Some(text.trim().to_string()) } else { None }) }
+
+/// (0.18.1) A conversation read again from Claude's transcript, with the messages of `old` only a newer Tern knows (the
+/// transcript has none of them for this one): each stays at the end of the turn it was in, counted from the last.
+fn with_newer(old: &Msgs, new: Msgs) -> Msgs {
+    if !old.iter().any(|m| matches!(m, Msg::Newer(_))) { return new }
+    let is_user = |m: &std::sync::Arc<Msg>| matches!(**m, Msg::User { .. });
+    let (mut out, mut turn): (Vec<std::sync::Arc<Msg>>, usize) = (new.shared().to_vec(), 0);
+    for m in old.shared().iter().rev() {
+        if is_user(m) { turn += 1; continue }
+        if !matches!(**m, Msg::Newer(_)) { continue }
+        // before what is already kept of that turn (they come last first), else at its end
+        let end = if turn == 0 { out.len() } else { out.iter().enumerate().rev().filter(|(_, m)| is_user(m)).nth(turn - 1).map_or(0, |x| x.0) };
+        let kept = out[..end].iter().rev().take_while(|m| matches!(***m, Msg::Newer(_))).count();
+        out.insert(end - kept, m.clone());
+    }
+    out.into()
+}
+#[cfg(test)]
+mod newer_tests {
+    use super::*;
+    /// (0.18.1, review) The conversation read again from the transcript keeps what only a newer Tern knows, in its turn.
+    #[test]
+    fn a_transcript_read_again_keeps_what_a_newer_tern_wrote() {
+        let user = |t: &str| Msg::User { text: t.into(), images: vec![] };
+        let text = |t: &str| Msg::Text { text: t.into(), streaming: false, open: false };
+        let newer = |n: u32| Msg::Newer(json!({"kind": "canvas", "n": n}));
+        let old: Msgs = vec![newer(0), user("one"), text("a"), newer(1), newer(2), user("two"), newer(3), text("b")].into();
+        let new = || -> Msgs { vec![user("zero"), text("z"), user("one"), text("a"), text("a2"), user("two"), text("b")].into() };
+        let words = |m: &Msgs| m.iter().map(|m| match m { Msg::User { text, .. } | Msg::Text { text, .. } => text.clone(), Msg::Newer(v) => v["n"].to_string(), _ => "?".into() }).collect::<Vec<_>>().join(" ");
+        assert_eq!(words(&with_newer(&old, new())), "zero z 0 one a a2 1 2 two b 3");
+        assert_eq!(words(&with_newer(&new(), new())), words(&new()));
+        assert_eq!(words(&with_newer(&old, Msgs::new())), "0 1 2 3", "nothing lost when the transcript has no such turn");
+    }
+}
 
 /// (0.14.1) A control request's answer: true when Claude Code confirmed it; false when it refused, is gone, or did not
 /// answer within 8 seconds (the UI never waits silently).

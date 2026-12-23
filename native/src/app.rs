@@ -281,7 +281,7 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
 
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
-    core::instance::init(&args);
+    let waits = core::instance::init(&args);
     let open = args.iter().skip(1).find(|a| !a.starts_with('-') && !a.chars().all(|c| c.is_ascii_digit())).cloned();
     // folders and files sent by macOS (`tern .`, Finder "Open With", drag onto the Dock icon)
     let (open_tx, open_rx) = futures::channel::mpsc::unbounded::<String>();
@@ -298,32 +298,62 @@ pub fn run() {
     app.run(move |cx: &mut App| {
         gpui_kit::init(cx);
         gpui_component::init(cx);
-        ui::chat::bind_keys(cx); ui::overlays::bind_keys(cx); ui::choice::bind_keys(cx); ui::webpanel::bind_keys(cx); ui::actions::bind(cx, &core::keymap::load().0);
-        let _ = cx.text_system().add_fonts(assets::FONTS.iter().map(|b| Cow::Borrowed(*b)).collect());
-        app_menu(cx);
-        // (0.12.0) where it was last time, on its display (else 1440×900 in the middle)
-        let (bounds, display) = ui::wins::main_bounds(cx);
-        let opts = WindowOptions {
-            window_bounds: Some(bounds), display_id: display,
-            titlebar: Some(TitlebarOptions { title: Some(if core::instance::is_main() { "Tern".into() } else { format!("Tern {}", core::instance::n()).into() }), appears_transparent: true, traffic_light_position: Some(point(px(18.), px(10.))) }),
-            window_min_size: Some(size(px(800.), px(500.))),
-            // (0.14.1) Tern moves its windows from its own bars (`Workspace::drag_area`): macOS no longer drags the strip
-            // where the project tabs are too
-            app_owns_titlebar_drag: true,
-            // (measuring only: src/ui/measure.rs types without taking the keyboard, so the window is not the active one)
-            #[cfg(feature = "measure")] inactive_frame_interval: None,
-            ..Default::default()
-        };
-        let task = gpui_kit::open_window(opts, cx, move |window, cx| {
-            // the red close button hides Tern instead of ending its window: the Dock icon brings it back as it was,
-            // with Claude still working (⌘Q quits)
-            // the red X quits Tern after asking (also in full screen); the window stays until you answer
-            window.on_window_should_close(cx, |_, cx| { ui::shell::with_ws(cx, |w, _, cx| w.ask_quit(cx)); false });
-            let ws = cx.new(|cx| ui::shell::Workspace::new(open, window, cx));
-            let root = ui::wins::PanelWin::main(ws, cx);
-            cx.new(|cx| gpui_component::Root::new(root, window, cx))
-        });
-        task.detach();
-        if cfg!(not(feature = "measure")) { cx.activate(true); }
+        let Some(number) = waits else { return start(open, cx) };
+        // (0.18.1) the Tern before this one is still saving: said in a small window until it is gone
+        let shown = waiting_window(cx);
+        let gone = cx.background_executor().spawn(async move { core::instance::settle(number) });
+        cx.spawn(async move |cx| {
+            gone.await; let shown = shown.await;
+            cx.update(|cx| { start(open, cx); if let Ok(w) = shown { let _ = w.update(cx, |_, window, _| window.remove_window()); } });
+        }).detach();
     });
+}
+/// "Waiting for Tern to close…": its close button gives up (this Tern ends; nothing was opened).
+fn waiting_window(cx: &mut App) -> gpui_kit::Task<anyhow::Result<gpui_kit::AnyWindowHandle>> {
+    let opts = WindowOptions {
+        window_bounds: Some(gpui_kit::WindowBounds::centered(None, size(px(340.), px(120.)), cx)), is_resizable: false, is_minimizable: false,
+        titlebar: Some(TitlebarOptions { title: Some("Tern".into()), ..Default::default() }), ..Default::default()
+    };
+    let w = gpui_kit::open_window(opts, cx, |window, cx| { window.on_window_should_close(cx, |_, cx| { cx.quit(); true }); cx.new(|_| Waiting) });
+    cx.activate(true);
+    cx.spawn(async move |_| Ok(w.await?.0.into()))
+}
+struct Waiting;
+impl gpui_kit::Render for Waiting {
+    fn render(&mut self, window: &mut gpui_kit::Window, _: &mut gpui_kit::Context<Self>) -> impl gpui_kit::IntoElement {
+        use gpui_kit::prelude::*;
+        let dark = matches!(window.appearance(), gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark);
+        let t = if dark { crate::theme::Theme::dark() } else { crate::theme::Theme::light() };
+        gpui_kit::div().size_full().bg(t.modal).text_color(t.tx).text_size(px(14.)).flex().items_center().justify_center().gap(px(10.)).child(ui::kit::spin(16., t.mu)).child("Waiting for Tern to close…")
+    }
+}
+/// The app itself, once this Tern has its number.
+fn start(open: Option<String>, cx: &mut App) {
+    ui::chat::bind_keys(cx); ui::overlays::bind_keys(cx); ui::choice::bind_keys(cx); ui::webpanel::bind_keys(cx); ui::actions::bind(cx, &core::keymap::load().0);
+    let _ = cx.text_system().add_fonts(assets::FONTS.iter().map(|b| Cow::Borrowed(*b)).collect());
+    app_menu(cx);
+    // (0.12.0) where it was last time, on its display (else 1440×900 in the middle)
+    let (bounds, display) = ui::wins::main_bounds(cx);
+    let opts = WindowOptions {
+        window_bounds: Some(bounds), display_id: display,
+        titlebar: Some(TitlebarOptions { title: Some(if core::instance::is_main() { "Tern".into() } else { format!("Tern {}", core::instance::n()).into() }), appears_transparent: true, traffic_light_position: Some(point(px(18.), px(10.))) }),
+        window_min_size: Some(size(px(800.), px(500.))),
+        // (0.14.1) Tern moves its windows from its own bars (`Workspace::drag_area`): macOS no longer drags the strip
+        // where the project tabs are too
+        app_owns_titlebar_drag: true,
+        // (measuring only: src/ui/measure.rs types without taking the keyboard, so the window is not the active one)
+        #[cfg(feature = "measure")] inactive_frame_interval: None,
+        ..Default::default()
+    };
+    let task = gpui_kit::open_window(opts, cx, move |window, cx| {
+        // the red close button hides Tern instead of ending its window: the Dock icon brings it back as it was,
+        // with Claude still working (⌘Q quits)
+        // the red X quits Tern after asking (also in full screen); the window stays until you answer
+        window.on_window_should_close(cx, |_, cx| { ui::shell::with_ws(cx, |w, _, cx| w.ask_quit(cx)); false });
+        let ws = cx.new(|cx| ui::shell::Workspace::new(open, window, cx));
+        let root = ui::wins::PanelWin::main(ws, cx);
+        cx.new(|cx| gpui_component::Root::new(root, window, cx))
+    });
+    task.detach();
+    if cfg!(not(feature = "measure")) { cx.activate(true); }
 }
