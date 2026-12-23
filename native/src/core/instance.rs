@@ -12,17 +12,32 @@ pub fn is_main() -> bool { n() == 1 }
 /// Read --instance N from the command line (once, at start).
 pub fn init(args: &[String]) {
     let v = args.iter().position(|a| a == FLAG).and_then(|i| args.get(i + 1)).and_then(|x| x.parse::<u32>().ok()).filter(|x| *x >= 2).unwrap_or(1);
-    let _ = N.set(v);
-    if v > 1 { hold(v); }
+    let n = take(v, std::time::Duration::from_secs(3));
+    if n != v { super::store::tell("Tern is already running: this window has its own projects".into()); }
+    let _ = N.set(n);
+    if n > 1 { hold(n); }
+}
+/// (0.18.1) The number this Tern gets: `want`, or the lowest free one when another Tern has that number's projects and
+/// conversations (started twice at the same moment, or by hand): two never write the same files. One that is just
+/// quitting gets `wait` to end.
+fn take(want: u32, wait: std::time::Duration) -> u32 {
+    if std::env::var("TERN_NATIVE_STATE").is_ok() { return want } // (a file of its own: core/chatstore.rs sees to it)
+    let mine = |n: u32| super::chatstore::hold(&super::store::state_path_for(n));
+    let t0 = std::time::Instant::now();
+    loop {
+        if mine(want) { return want }
+        if t0.elapsed() >= wait { break }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    (2..100).find(|n| *n != want && free(*n) && mine(*n)).unwrap_or(want)
 }
 fn dir() -> std::path::PathBuf { std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(".tern/native") }
 fn alive(pid: u32) -> bool { std::process::Command::new("kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) }
 /// Mark this number as taken while this Tern runs.
 fn hold(n: u32) { let _ = std::fs::create_dir_all(dir()); let _ = std::fs::write(dir().join(format!("instance-{n}.pid")), std::process::id().to_string()); }
 /// The lowest free number from 2.
-pub fn next_free() -> u32 {
-    (2..100).find(|n| std::fs::read_to_string(dir().join(format!("instance-{n}.pid"))).ok().and_then(|t| t.trim().parse::<u32>().ok()).is_none_or(|pid| !alive(pid))).unwrap_or(2)
-}
+pub fn next_free() -> u32 { (2..100).find(|n| free(*n)).unwrap_or(2) }
+fn free(n: u32) -> bool { std::fs::read_to_string(dir().join(format!("instance-{n}.pid"))).ok().and_then(|t| t.trim().parse::<u32>().ok()).is_none_or(|pid| !alive(pid)) }
 /// Start another Tern (its own window and projects).
 pub fn open_new_window() -> Result<u32, String> {
     let n = next_free();
@@ -49,6 +64,27 @@ mod tests {
         let s = crate::core::store::load_for(2);
         assert!(s.projects.is_empty(), "its own projects (none yet)");
         assert_eq!((s.settings.theme.as_str(), s.settings.font_size), ("light", 16.0), "the first window's settings");
+        unsafe { match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") } if let Some(v) = old_state { std::env::set_var("TERN_NATIVE_STATE", v); } }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+    /// (0.18.1) Two Terns with the same number would write the same conversations: the second gets the next free number,
+    /// and a number asked for is given when nobody has it.
+    #[test]
+    fn a_second_tern_never_gets_the_same_files() {
+        use std::os::unix::io::AsRawFd;
+        let _g = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("tern-inst-two-{}", std::process::id())); let _ = std::fs::remove_dir_all(&home);
+        let d = home.join(".tern/native"); std::fs::create_dir_all(&d).unwrap();
+        let (old_home, old_state) = (std::env::var("HOME").ok(), std::env::var("TERN_NATIVE_STATE").ok());
+        unsafe { std::env::set_var("HOME", &home); std::env::remove_var("TERN_NATIVE_STATE"); }
+        // (a lock taken on another open file is another process to flock)
+        let theirs = |n: &str| { let f = std::fs::File::create(d.join(n)).unwrap(); assert_eq!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0); f };
+        let (one, two) = (theirs("state.lock"), theirs("state-2.lock")); let ms = std::time::Duration::from_millis;
+        assert_eq!(super::take(1, ms(150)), 3, "1 and 2 are taken");
+        assert_eq!(super::take(4, ms(0)), 4);
+        drop(two); assert_eq!(super::take(2, ms(0)), 2, "free again: the one that had it ended");
+        let t = std::thread::spawn(move || { std::thread::sleep(ms(200)); drop(one); });
+        assert_eq!(super::take(1, ms(5000)), 1, "one that is quitting is waited for"); t.join().unwrap();
         unsafe { match old_home { Some(h) => std::env::set_var("HOME", h), None => std::env::remove_var("HOME") } if let Some(v) = old_state { std::env::set_var("TERN_NATIVE_STATE", v); } }
         let _ = std::fs::remove_dir_all(&home);
     }

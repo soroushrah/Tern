@@ -53,6 +53,8 @@ pub struct Workspace {
     pub toast_undo: Option<Undo>,
     /// which message is shown (its own timer hides it, never a later one with the same words)
     pub toast_gen: u64,
+    /// states taken to be saved so far
+    pub snaps: u64,
     /// what had the keyboard when Find Action opened (its Edit commands go there)
     pub focus_before: Option<gpui_kit::FocusHandle>,
     /// the terminal's row of keys (Esc, Tab, ^C, arrows, Paste…) is shown
@@ -249,8 +251,11 @@ impl Workspace {
             let mut n = 0u64;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await; n += 1;
-                let Ok(snapshot) = w.update(cx, |w, cx| { if n % 20 == 0 { w.auto_tick(cx); } if n % 5 == 0 { w.remote_sessions_tick(cx); } if n % 4 == 0 { w.agents_runs_tick(cx); } if n % 30 == 7 { w.agents2_bg_tick(cx); } if n % 60 == 1 { w.engine_tick(cx); } if n % 3 == 1 { w.vars_tick(cx); } if n % 5 == 2 { w.engine_sessions_tick(cx); } if n % 30 == 0 { w.cs_stop_tick(cx); } if n % 15 == 4 && w.terms_snapshot() { w.persist(); } if n % 30 == 0 { w.reap_idle(); } if n % 2 == 0 && w.db_refresh_store() { cx.notify(); } if n % 3 == 0 { w.db_sync_saved(cx); } if n % 15 == 0 && matches!(w.center, Center::Database | Center::Web) { w.db_ask_remote_store(false); } if w.center == Center::Docker { w.dk_refresh(false); } if w.chat.dirty { w.chat.dirty = false; Some(crate::ui::chat::logic::slim_saved(&w.saved)) } else { None } }) else { break };
-                if let Some(s) = snapshot { let f = file.clone(); cx.background_executor().spawn(async move { f.lock().unwrap_or_else(|e| e.into_inner()).save(s) }).await; }
+                let Ok(snapshot) = w.update(cx, |w, cx| { if n % 20 == 0 { w.auto_tick(cx); } if n % 5 == 0 { w.remote_sessions_tick(cx); } if n % 4 == 0 { w.agents_runs_tick(cx); } if n % 30 == 7 { w.agents2_bg_tick(cx); } if n % 60 == 1 { w.engine_tick(cx); } if n % 3 == 1 { w.vars_tick(cx); } if n % 5 == 2 { w.engine_sessions_tick(cx); } if n % 30 == 0 { w.cs_stop_tick(cx); } if n % 15 == 4 && w.terms_snapshot() { w.persist(); } if n % 30 == 0 { w.reap_idle(); } if n % 2 == 0 && w.db_refresh_store() { cx.notify(); } if n % 3 == 0 { w.db_sync_saved(cx); } if n % 15 == 0 && matches!(w.center, Center::Database | Center::Web) { w.db_ask_remote_store(false); } if w.center == Center::Docker { w.dk_refresh(false); } if w.chat.dirty { w.chat.dirty = false; Some(w.snapshot()) } else { None } }) else { break };
+                if let Some((n, s)) = snapshot {
+                    let f = file.clone(); cx.background_executor().spawn(async move { f.lock().unwrap_or_else(|e| e.into_inner()).save_at(n, s) }).await;
+                    if let Some(t) = store::told() { let _ = w.update(cx, |w, cx| w.flash_for(&t, 20, cx)); }
+                }
             }
         }).detach();
         // remote projects: answers from other Macs, and Macs asking to come in; serve again if access was on
@@ -327,7 +332,7 @@ impl Workspace {
         let mut saved = saved; let migrated = crate::core::runtimes::migrate_local(&mut saved);
         // (0.13.0) the projects open now are known to Recent (an older Tern kept no list)
         for (r, n, m) in saved.projects.iter().map(|p| (p.root.clone(), p.name.clone(), crate::core::remote::split(&p.root).and_then(|(id, _)| saved.settings.remote_macs.iter().find(|m| m.id == id).map(|m| m.name.clone())).unwrap_or_default())).collect::<Vec<_>>() { crate::core::recent::known(&mut saved.recent, &r, &n, &m, 0); }
-        let mut w = Workspace { parts: Default::default(), term_drawn: Default::default(), wins: Default::default(), opener: Default::default(), mdv: Default::default(), saver, pkg: Default::default(), dbg: Default::default(), editx: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
+        let mut w = Workspace { snaps: 0, parts: Default::default(), term_drawn: Default::default(), wins: Default::default(), opener: Default::default(), mdv: Default::default(), saver, pkg: Default::default(), dbg: Default::default(), editx: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: crate::ui::chat::logic::Live { plan_book, ..Default::default() }, claude_up: Default::default(), panes_ui: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, focus_later: None,
             term_ask: None, terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, layers_cover: false, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, cs_stop_ask: None, team_dlg: None, dd: None, copy_ask: None, commit_files: None, commit_amend: false, set_search: None, retheme: false, taking_back: Default::default(), sys_light, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
@@ -357,7 +362,7 @@ impl Workspace {
         // updates are left to the first window (one app to replace)
         if crate::core::instance::is_main() { w.start_update_checks(cx); }
         w.check_claude_health(cx);
-        if let Some(kept) = store::BROKEN_STATE.lock().unwrap().take() { w.flash(&format!("Your saved sessions could not be read. The file was kept: {kept}"), cx); }
+        if let Some(t) = store::told() { w.flash_for(&t, 20, cx); }
         cx.set_global(WsHandle(cx.weak_entity()));
         // ⌘Q / Quit Tern: write the sessions and layout before the process ends
         cx.on_app_quit(|w: &mut Workspace, cx| { crate::core::update::cancel(); crate::ui::viewer::close_quick_look(); // never leave a download or a Quick Look window behind
@@ -478,11 +483,14 @@ impl Workspace {
         Some(copy)
     }
     pub fn project_mut(&mut self) -> Option<&mut Project> { let id = self.saved.active_id.clone()?; self.saved.projects.iter_mut().find(|p| p.id == id) }
-    pub fn flash(&mut self, text: &str, cx: &mut Context<Self>) {
+    pub fn flash(&mut self, text: &str, cx: &mut Context<Self>) { self.flash_ms(text, 2400, cx) }
+    /// What must be read (a file kept aside): it stays `secs` seconds.
+    pub fn flash_for(&mut self, text: &str, secs: u64, cx: &mut Context<Self>) { self.flash_ms(text, secs * 1000, cx) }
+    fn flash_ms(&mut self, text: &str, ms: u64, cx: &mut Context<Self>) {
         self.toast_undo = None;
         self.toast = Some(text.to_string().into()); self.toast_gen += 1; cx.notify();
         let shown_gen = self.toast_gen;
-        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(2400)).await; let _ = w.update(cx, |w, cx| { if w.toast_gen == shown_gen { w.toast = None; w.toast_undo = None; w.redraw(STATUS.and(OVER), cx); } }); }).detach();
+        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(ms)).await; let _ = w.update(cx, |w, cx| { if w.toast_gen == shown_gen { w.toast = None; w.toast_undo = None; w.redraw(STATUS.and(OVER), cx); } }); }).detach();
     }
     pub fn toggle_dir(&mut self, path: &str) {
         let Some(p) = self.project_mut() else { return };
@@ -654,7 +662,9 @@ impl Workspace {
     pub fn project(&self) -> Option<&Project> { let id = self.saved.active_id.as_ref()?; self.saved.projects.iter().find(|p| &p.id == id) }
     pub fn persist(&mut self) { self.chat.dirty = true; }
     /// Everything to disk now (Tern quits, or is replaced by a new version).
-    pub fn save_now(&mut self) { self.chat.dirty = false; self.saver.lock().unwrap_or_else(|e| e.into_inner()).save(crate::ui::chat::logic::slim_saved(&self.saved)); }
+    pub fn save_now(&mut self) { self.chat.dirty = false; let (n, s) = self.snapshot(); self.saver.lock().unwrap_or_else(|e| e.into_inner()).save_at(n, s); }
+    /// The state to save, numbered: one still waiting in the background is never written over a newer one (at quit).
+    pub fn snapshot(&mut self) -> (u64, store::Saved) { self.snaps += 1; (self.snaps, crate::ui::chat::logic::slim_saved(&self.saved)) }
     /// The red X: quit Tern, after asking (what is still going on is said: Claude working, database changes not committed).
     /// (0.12.0) asked in the main window (in front), whichever Tern window had the keyboard
     pub fn ask_quit(&mut self, cx: &mut Context<Self>) { self.quit_ask = true; self.ctx_leave(false); self.wins.layer = crate::ui::wins::MAIN; self.win_front(crate::ui::wins::MAIN, cx); self.wins.layer = crate::ui::wins::MAIN; cx.notify(); }

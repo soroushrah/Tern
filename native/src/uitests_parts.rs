@@ -232,3 +232,17 @@ fn a_row_goes_dark_when_the_pointer_leaves(cx: &mut TestAppContext) {
     }
     mv(cx, gpui_kit::point(tree.right() + gpui_kit::px(200.), at.y));
 }
+
+/// (0.18.1, review) A damaged database of conversations is told to the person, and what the window saves next is there.
+#[gpui_kit::test]
+fn a_damaged_chat_file_is_told(cx: &mut TestAppContext) {
+    let f = std::env::temp_dir().join(format!("tern-uitest-{}-{:?}.json", std::process::id(), std::thread::current().id()));
+    std::fs::write(crate::core::chatstore::db_path(&f), [0xA5u8; 8192]).unwrap();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"kept in the state file"}]), json!({})));
+    frame(cx, h);
+    let t = cx.read(|cx| ws.read(cx).toast.clone()).expect("a toast").to_string();
+    assert!(t.starts_with("Some chats could not be read") && t.contains("state.unreadable-"), "{t}");
+    cx.update(|cx| ws.update(cx, |w, _| { w.saved.projects[0].sessions[0].convo.msgs.push(Msg::Text { text: "said later".into(), streaming: false, open: false }); w.save_now(); }));
+    let mut s = crate::core::store::load_file(&f, || None); assert!(s.projects[0].sessions[0].convo.msgs.is_empty(), "the state file goes without them");
+    let _ = crate::core::chatstore::Saver::open(&f, &mut s, true); assert_eq!(s.projects[0].sessions[0].convo.msgs.len(), 2);
+}

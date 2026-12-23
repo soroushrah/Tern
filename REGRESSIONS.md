@@ -1147,3 +1147,11 @@ When a new bug is reported and fixed, add it here in the same change.
     on ✕, the tab's menu, the actions, ⌘W and the red button of a window of its own) goes through `close_terms`: one
     question that names each tab and its program; Cancel closes none. The terminal's own machine says what runs, off the
     window's thread; no answer is asked about too. Tests: `uitests_termclose`, `core::termbusy`.
+268. **Saved conversations are never cut, overwritten or dropped without a word** (0.18.1, review): a read error was
+    ignored, so a damaged page cut a conversation short and new messages were written over the rest. A conversation is
+    read whole or not at all; a damaged database is kept aside and the person is told; a locked one stays where it is.
+    Data moves only when a copy is on the disk itself (synced) first, and what only the database has is saved in a file
+    before it goes. Tests in `core::chatstore`: every page damaged in turn, the first move cut off at each step.
+269. **Two Terns never write the same files, and an older snapshot never replaces a newer one** (0.18.1, review): the lock
+    on `state.lock` is held while Tern runs, a second Tern with the same number takes the next free one; saves are
+    numbered (`save_at`). State files are mode 600. Tests: `core::instance`, `core::chatstore`.

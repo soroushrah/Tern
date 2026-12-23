@@ -128,11 +128,19 @@ line. Menus and keys act on the window in front.
 ## First start: importing the earlier Tern
 
 When Tern starts for the first time (no state file), it imports the data of the earlier web-view version of Tern if present: projects with their tabs, active file, expanded folders and Claude sessions (messages included; sessions that were working come back idle), settings, layout and tree visibility. Only window 1 imports. A new install with nothing to import gets the VS Code keymap preset and the card "Where do you come from?" (topic settings, Shortcuts); one that imported the earlier Tern keeps Tern classic.
-If the state file ever cannot be read, it is kept as `state.unreadable-<time>.json` and a toast says "Your saved sessions could not be read. The file was kept: <path>".
+If the state file ever cannot be read, it is kept as `state.unreadable-<time>.json` and a toast says "Your saved sessions could not be read. The file was kept: <path>" (every window's own file, (0.18.1) for 20 seconds).
+
+## Saved conversations: when something is wrong (0.18.1)
+
+- A damaged `state.chats.db` is kept as `state.unreadable-<time>.chats.db` and a new one is made. A conversation is shown whole or not at all, never cut: one that could not be read comes back from Claude Code's own transcript (on the machine where it ran). Toast: "Some chats could not be read; Claude's history brings them back. The file was kept: <path>".
+- The database cannot be opened just now (another program has it locked for more than 5 seconds, a disk error): it stays as it is, the messages go into `state.json` meanwhile, and the next start puts them together. Toast: "The saved chats cannot be opened now (…). They are safe: start Tern again to retry".
+- Tern started twice with the same number: the second takes the next free one, with its own projects ("Tern is already running: this window has its own projects").
+- **Back to Tern 0.18.0 or older:** those keep conversations inside `state.json`, so chats look empty there. Quit Tern, rename `~/.tern/native/state.json` to something else and `state.before-0.18.1.json` (the state as it was at the update, kept once) to `state.json`, then open the older Tern. What was said since is in Claude Code's transcripts: `/resume` shows it.
+- Updating again after that: what the older Tern wrote is shown. Messages that were only in the database (and conversations of sessions the older Tern closed) are kept in `state.older-chats-<time>.json`.
 
 ## Files Tern keeps
 
-- `~/.tern/native/state.json`: projects, sessions, settings, layout (`state-N.json` for other windows; `instance-N.pid`). (0.18.1) The conversations are beside it in `state.chats.db` (only what changed is written).
+- `~/.tern/native/state.json`: projects, sessions, settings, layout (`state-N.json` for other windows; `instance-N.pid`). (0.18.1) The conversations are beside it in `state.chats.db` (only what changed is written; `-wal` and `-shm` belong to it), `state.lock` is held by the Tern that uses them. Only this person can read these files (mode 600).
 - `~/.tern/native/history/`: Local History (0.9.1): compressed versions of the projects' files, per project, 30 days and 100 MB per project at most (topic git). On a Tern Server or another Mac the history of its projects is kept there.
 - `~/.tern/servers`: language servers Tern installed.
 - `~/.tern/updates/<version>/`: downloaded updates.

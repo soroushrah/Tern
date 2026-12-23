@@ -319,44 +319,61 @@ pub fn state_path_for(n: u32) -> std::path::PathBuf {
 #[cfg(test)] pub static STATE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Set when the saved state could not be read: where the unreadable file was kept (Tern says so at start-up).
 pub static BROKEN_STATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// (0.18.1) What the person must know about their saved sessions (kept aside, not saved…): the window shows it.
+static TELL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+pub fn tell(t: String) { let mut l = TELL.lock().unwrap_or_else(|e| e.into_inner()); if !l.contains(&t) { l.push(t); } }
+/// What there is to tell, once.
+pub fn told() -> Option<String> {
+    let mut l = std::mem::take(&mut *TELL.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(kept) = BROKEN_STATE.lock().unwrap_or_else(|e| e.into_inner()).take() { l.insert(0, format!("Your saved sessions could not be read. The file was kept: {kept}")); }
+    (!l.is_empty()).then(|| l.join(" · "))
+}
 
 /// The window's state with its conversations, and what saves it from now on (only what changed: core/chatstore.rs).
-pub fn open() -> (Saved, super::chatstore::Saver) { let mut s = load(); let v = super::chatstore::Saver::open(&state_path(), &mut s); (s, v) }
+pub fn open() -> (Saved, super::chatstore::Saver) { let (mut s, well) = load_well(super::instance::n()); let v = super::chatstore::Saver::open(&state_path(), &mut s, well); (s, v) }
 /// The saved state without its conversations' messages (they are in the database beside it, see `open`); the first
 /// time, what today's Tern (web build) had: projects, sessions, settings, layout.
 pub fn load() -> Saved { load_for(super::instance::n()) }
-pub fn load_for(n: u32) -> Saved {
+pub fn load_for(n: u32) -> Saved { load_well(n).0 }
+/// The state, and whether it is what the file says (false: a new one, there was none or it could not be read).
+fn load_well(n: u32) -> (Saved, bool) {
     let path = if n > 1 && std::env::var("TERN_NATIVE_STATE").is_err() { state_path_for(n) } else { state_path() };
     // another window: its own projects, with the first window's settings (never an import of old data)
     if n > 1 {
         let main = path.with_file_name("state.json");
         let settings = std::fs::read_to_string(&main).ok().and_then(|t| serde_json::from_str::<Saved>(&t).ok()).map(|s| (s.settings, s.layout));
-        let mut s: Saved = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let (mut s, well) = match read_state(&path) { Some(Ok(s)) => (s, true), Some(Err(())) => { keep_aside(&path); (Saved::default(), false) } None => (Saved::default(), false) };
         if let Some((st, lay)) = settings { s.settings = st; s.settings.start_mode_once(); if s.projects.is_empty() { s.layout = lay; } }
-        return s
+        return (s, well)
     }
-    load_file(&path, super::import::from_web)
+    load_file_well(&path, super::import::from_web)
+}
+/// The state file at `path`: none, or what it says, or it is there and cannot be read.
+fn read_state(path: &std::path::Path) -> Option<Result<Saved, ()>> {
+    match std::fs::read(path) {
+        Ok(b) => Some(serde_json::from_slice::<Saved>(&b).map_err(|_| ())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(Err(())),
+    }
+}
+/// Never write over a file we cannot read: it is kept next to the new one with its conversations, so nothing is lost.
+fn keep_aside(path: &std::path::Path) -> bool {
+    let keep = path.with_file_name(format!("state.unreadable-{}.json", super::claude::now_ms()));
+    let ok = std::fs::rename(path, &keep).is_ok();
+    if ok { super::chatstore::move_aside(path, &keep); super::chatstore::private(&keep); *BROKEN_STATE.lock().unwrap() = Some(keep.to_string_lossy().to_string()); }
+    ok
 }
 /// The state file at `path`; when there is none, what `import` finds (the web build's data), else a new install. A
 /// file that is there but cannot be read (broken JSON, not UTF-8, unreadable) is never written over: it is kept next
 /// to the new one, and the person is an existing user (Tern classic keys, no first-run card), never a new install.
-pub fn load_file(path: &std::path::Path, import: impl FnOnce() -> Option<Saved>) -> Saved {
-    let mut existed = false;
-    match std::fs::read(path) {
-        Ok(b) => {
-            existed = true;
-            if let Ok(mut s) = serde_json::from_slice::<Saved>(&b) { s.settings.start_mode_once(); return s }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => existed = true,
-    }
-    if existed {
-        // never overwrite a file we cannot read: keep it next to the new one, so nothing is lost
-        let keep = path.with_file_name(format!("state.unreadable-{}.json", super::claude::now_ms()));
-        if std::fs::rename(path, &keep).is_ok() { super::chatstore::move_aside(path, &keep); *BROKEN_STATE.lock().unwrap() = Some(keep.to_string_lossy().to_string()); }
-        else if path.exists() { return existing_user() } // (it stays where it is: nothing is written over it)
-    }
-    let s = import().unwrap_or_else(|| if existed { existing_user() } else { new_install() }); save_to(path, &s); s
+#[cfg(test)] pub fn load_file(path: &std::path::Path, import: impl FnOnce() -> Option<Saved>) -> Saved { load_file_well(path, import).0 }
+pub fn load_file_well(path: &std::path::Path, import: impl FnOnce() -> Option<Saved>) -> (Saved, bool) {
+    let existed = match read_state(path) {
+        Some(Ok(mut s)) => { s.settings.start_mode_once(); return (s, true) }
+        Some(Err(())) => { if !keep_aside(path) && path.exists() { return (existing_user(), false) } true } // (it stays where it is: nothing is written over it)
+        None => false,
+    };
+    let s = import().unwrap_or_else(|| if existed { existing_user() } else { new_install() }); save_to(path, &s); (s, false)
 }
 /// Someone who used Tern before (their state could not be read): Tern classic keys, no "Where do you come from?".
 pub fn existing_user() -> Saved { Saved::default() }
@@ -389,13 +406,25 @@ pub fn other_windows_quiet() -> Vec<Saved> {
 }
 /// Save to the file the app opened (a test's file stays its own even when another test points TERN_NATIVE_STATE elsewhere).
 pub fn save_to(p: &std::path::Path, s: &Saved) {
-    if let Ok(t) = serde_json::to_string(s) { write_state(p, &t); }
+    if let Ok(t) = serde_json::to_string(s) { let _ = write_private(p, t.as_bytes(), false); }
 }
-/// The state file replaced in one step (a crash in the middle leaves the one before).
-pub fn write_state(p: &std::path::Path, text: &str) -> bool {
-    let _ = std::fs::create_dir_all(p.parent().unwrap());
-    let tmp = p.with_extension("tmp"); std::fs::write(&tmp, text).is_ok() && std::fs::rename(tmp, p).is_ok()
+/// A file replaced in one step (a crash in the middle leaves the one before), that only this person can read (0600:
+/// conversations and settings are theirs). `sync`: on the disk itself before this returns (a power loss keeps it).
+pub fn write_private(p: &std::path::Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = p.parent().unwrap_or(std::path::Path::new(".")); let _ = std::fs::create_dir_all(dir);
+    let tmp = p.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    super::chatstore::private(&tmp); // (one left by an older Tern)
+    f.write_all(bytes)?;
+    if sync { f.sync_all()?; }
+    drop(f); std::fs::rename(&tmp, p)?;
+    if sync { sync_dir(dir)?; }
+    Ok(())
 }
+/// The names in a folder (a new or replaced file) on the disk itself.
+pub fn sync_dir(d: &std::path::Path) -> std::io::Result<()> { std::fs::File::open(d)?.sync_all() }
 /// (0.10.0) The project a session's folder belongs to: the longest project root that holds it, else a project whose
 /// session works in that worktree (a remote one too), else the main checkout of a git worktree on this computer (Tern's
 /// worktrees live in ~/.tern/worktrees, outside every project). None: no project of these (never "the one in view").
