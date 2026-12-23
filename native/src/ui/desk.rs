@@ -259,12 +259,16 @@ mod mac {
             }).collect()
         }
         fn pointer(&self) -> Option<DPt> {
+            #[cfg(feature = "measure")] if let Some(p) = super::HAND.with(|h| h.get()) { return Some(p) }
             let mtm = MainThreadMarker::new()?;
             let h = main_h(mtm)?;
             let p = NSEvent::mouseLocation();
             Some(dpt(p.x as f32, (h - p.y) as f32))
         }
-        fn button_down(&self) -> bool { NSEvent::pressedMouseButtons() & 1 == 1 }
+        fn button_down(&self) -> bool {
+            #[cfg(feature = "measure")] if super::HAND.with(|h| h.get()).is_some() { return true }
+            NSEvent::pressedMouseButtons() & 1 == 1
+        }
         fn frame(&self, w: Native) -> Option<DRect> { let mtm = MainThreadMarker::new()?; let h = main_h(mtm)?; Some(flip(win(w.ns)?.frame(), h)) }
         fn z_order(&self, all: &[Native]) -> Vec<u64> {
             let Some(mtm) = MainThreadMarker::new() else { return vec![] };
@@ -341,3 +345,6 @@ pub fn measure_place(win: usize) {
         let _: () = msg_send![win as *mut AnyObject, setFrameOrigin: objc2_foundation::NSPoint { x: f.origin.x + f.size.width - 4., y: f.origin.y + 40. }];
     }
 }
+/// The pointer of a measured drag, with its button down (never the person's own).
+#[cfg(all(target_os = "macos", feature = "measure"))]
+thread_local! { pub static HAND: std::cell::Cell<Option<DPt>> = const { std::cell::Cell::new(None) }; }

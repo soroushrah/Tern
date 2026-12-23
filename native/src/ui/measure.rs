@@ -91,6 +91,14 @@ impl Workspace {
                 if let Some(u) = w.panes_ui.values().next() { let k = k2.clone(); cx.subscribe(&u.input.clone(), move |_, _, ev: &InputEvent, _| if matches!(ev, InputEvent::Change) { k.lock().unwrap().handled.push(Instant::now()); }).detach(); }
             });
             let sid = w.read_with(cx, |w, _| w.project().and_then(|p| p.active_session.clone())).ok().flatten().unwrap_or_default();
+            if let Ok(loads) = std::env::var("TERN_MEASURE_MOVES") {
+                for l in loads.split(';') { let busy = l == "busy"; let (stop, tab) = if busy { Self::measure_busy(&w, cx, "s0") } else { Default::default() };
+                    if busy { wait(cx, 2000).await; }
+                    Self::measure_moves(w.clone(), cx, busy, out.clone(), version.clone()).await;
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = w.update_in(cx, |w, _, cx| for t in &tab { w.close_term(t, cx); }); }
+                let _ = cx.update(|_, cx| cx.quit()); return
+            }
             // (scenario, where the keys go, what runs in a terminal tab, Claude works)
             let server = "i=0; while :; do i=$((i+1)); echo \"[$(date +%T)] GET /api/items/$i 200 in 12ms\"; sleep 0.05; done";
             // (name, where the keys go, what starts in a terminal tab, Claude works, seconds before measuring, seconds measured, the tab stays for the next one)
@@ -173,3 +181,152 @@ thread_local! { /// Each part's builds and their time (µs), since the last scen
 pub fn built(part: crate::ui::parts::Part, d: std::time::Duration) { BUILT.with(|b| { let mut b = b.borrow_mut(); let e = b.entry(format!("{part:?}")).or_default(); e.0 += 1; e.1 += d.as_micros() as u64; }); }
 /// "Term 512× 0.4 ms" of each part built, and start again.
 pub fn built_take() -> Vec<String> { BUILT.with(|b| std::mem::take(&mut *b.borrow_mut()).into_iter().map(|(k, (n, us))| format!("{k} {n}x {:.2}ms", us as f64 / n as f64 / 1000.)).collect()) }
+
+// ---- Part C: a click to the new content on screen, and frames while something scrolls (`TERN_MEASURE_MOVES`)
+
+type Act = Box<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
+type Is = Box<dyn Fn(&Workspace, &gpui_kit::App) -> bool>;
+/// One thing a person does, as its click does it, and how to tell that what it shows is there.
+struct Move { name: String, act: Act, ready: Is }
+fn mv(name: &str, act: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static, ready: impl Fn(&Workspace, &gpui_kit::App) -> bool + 'static) -> Move { Move { name: name.into(), act: Box::new(act), ready: Box::new(ready) } }
+/// The last message of `sid` is laid out.
+fn chat_shown(w: &Workspace, sid: &str, cx: &gpui_kit::App) -> bool {
+    let n = w.sess(sid).map(|s| s.convo.msgs.len()).unwrap_or(0);
+    w.project().and_then(|p| p.active_session.as_deref()) == Some(sid) && n > 0 && crate::ui::chat::rows::row_is_laid_out(sid, n - 1, cx)
+}
+fn project(name: &str, id: &'static str) -> Move { mv(name, move |w, _, cx| { w.switch_project(id); cx.notify(); }, move |w, cx| w.saved.active_id.as_deref() == Some(id) && w.project().and_then(|p| p.active.as_ref()).is_none_or(|a| w.editors.docs.contains_key(a)) && w.project().and_then(|p| p.active_session.clone()).is_none_or(|s| chat_shown(w, &s, cx))) }
+fn file(name: &str, path: String) -> Move { let p = path.clone(); mv(name, move |w, window, cx| w.open_file(&path, window, cx), move |w, _| w.project().and_then(|x| x.active.as_ref()) == Some(&p) && w.editors.docs.contains_key(&p)) }
+fn chat(name: &str, sid: &'static str) -> Move { mv(name, move |w, _, cx| w.set_session(sid, cx), move |w, cx| chat_shown(w, sid, cx)) }
+fn view(name: &str, c: crate::ui::shell::Center) -> Move { use crate::ui::shell::Center; mv(name, move |w, _, cx| if c == Center::Editor { w.toggle_view(w.center, cx) } else { w.toggle_view(c, cx) }, move |w, _| w.center == c && (c != Center::Review || w.review_ui.is_some())) }
+
+/// What frames took from `t0` to `end`: each one's drawing, and the ones the screen did not get in time.
+#[allow(clippy::too_many_arguments)]
+fn smooth(version: &str, load: &str, name: &str, hit: bool, evs: &[FrameEvent], t0: Instant, end: Instant, cpu: f64) -> serde_json::Value {
+    let (mut draws, mut shown) = (vec![], vec![]); let r1 = |x: f64| (x * 10.).round() / 10.;
+    for e in evs { match e { FrameEvent::Draw(d) if d.draw_start < end => draws.push(d.draw_end.duration_since(d.draw_start).as_secs_f64() * 1000.), FrameEvent::Present(p) if p.present_start < end => shown.push(p.present_end), _ => {} } }
+    let mut gaps: Vec<f64> = shown.windows(2).map(|g| g[1].duration_since(g[0]).as_secs_f64() * 1000.).collect();
+    let dropped: f64 = gaps.iter().map(|g| (g / 16.667 - 1.).round().max(0.)).sum();
+    serde_json::json!({ "tern": version, "load": load, "move": name, "hit": hit, "n": draws.len(), "p50": r1(pct(&mut draws, 0.5)), "p95": r1(pct(&mut draws, 0.95)), "max": r1(pct(&mut draws, 1.0)), "over": draws.iter().filter(|d| **d > 16.7).count(), "dropped": dropped, "gap_max": r1(pct(&mut gaps, 1.0)), "fps": r1(shown.len() as f64 / end.duration_since(t0).as_secs_f64()), "cpu_pct": r1(cpu), "built": built_take() })
+}
+
+impl Workspace {
+    /// What the person has running: a silent tab, a server that prints 20 lines a second, Claude writing in `sid`.
+    fn measure_busy(w: &gpui_kit::WeakEntity<Workspace>, cx: &mut gpui_kit::AsyncWindowContext, sid: &'static str) -> (Arc<std::sync::atomic::AtomicBool>, Vec<String>) {
+        let stop: Arc<std::sync::atomic::AtomicBool> = Default::default();
+        let r = w.update_in(cx, |w, _, cx| {
+            let root = w.project().map(|p| p.root.clone()).unwrap_or_default();
+            let a = w.run_in_terminal_at("Silent", "sleep 600", &root, cx);
+            let b = w.run_in_terminal_at("Server", "i=0; while :; do i=$((i+1)); echo \"[$(date +%T)] GET /api/items/$i 200 in 12ms\"; sleep 0.05; done", &root, cx);
+            if let Some(s) = w.sess_mut(sid) { s.convo.status = crate::core::session::Status::Working; s.convo.turn_t0 = Some(crate::core::claude::now_ms()); }
+            let _ = w.tx.unbounded_send((sid.to_string(), crate::core::engine::EngineEv::Line(r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}"#.into())));
+            cx.notify(); (w.tx.clone(), vec![a, b])
+        });
+        let Ok((tx, tabs)) = r else { return Default::default() };
+        let s2 = stop.clone();
+        std::thread::spawn(move || { let mut n = 0; while !s2.load(std::sync::atomic::Ordering::Relaxed) { n += 1; let t = if n % 40 == 0 { "\\n\\n".to_string() } else { format!("word{n} of the answer ") }; let _ = tx.unbounded_send((sid.to_string(), crate::core::engine::EngineEv::Line(format!(r#"{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"{t}"}}}}}}"#)))); std::thread::sleep(Duration::from_millis(33)); } });
+        (stop, tabs)
+    }
+    /// Each pair (there and back) again and again; one line of JSON for each side. Then what scrolls.
+    pub async fn measure_moves(w: gpui_kit::WeakEntity<Workspace>, cx: &mut gpui_kit::AsyncWindowContext, busy: bool, out: std::ffi::OsString, version: String) {
+        use crate::ui::shell::Center;
+        let load = if busy { "busy" } else { "idle" };
+        let wait = |ms: u64| { let (tx, rx) = futures::channel::oneshot::channel::<()>(); std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(ms)); let _ = tx.send(()); }); async move { let _ = rx.await; } };
+        let only = std::env::var("TERN_MEASURE_ONLY").unwrap_or_default();
+        let on = |n: &str| only.is_empty() || only.split(';').any(|o| n.contains(o));
+        let root = w.read_with(cx, |w, _| w.project().map(|p| p.root.clone())).ok().flatten().unwrap_or_default();
+        let say = |v: serde_json::Value| if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&out) { let _ = writeln!(f, "{v}"); };
+        let r1 = |x: f64| (x * 10.).round() / 10.;
+        // terminals: one with a full scrollback, one short (both ended: nothing runs in them, no spinner turns)
+        let ids = w.update_in(cx, |w, _, cx| { let a = w.run_in_terminal_at("Full", "i=0; while [ $i -lt 12000 ]; do i=$((i+1)); echo \"line $i of a long build with some words in it\"; done", &root, cx); let b = w.run_in_terminal_at("Short", "echo ready", &root, cx); (a, b) }).unwrap_or_default();
+        wait(2500).await;
+        let many = format!("{root}/many"); let (big, small) = (format!("{root}/src/big.rs"), format!("{root}/src/area0/part0.rs"));
+        let (t1, t2, t3, t4) = (ids.0.clone(), ids.0.clone(), ids.1.clone(), ids.1.clone());
+        let (m1, m2, m3, m4) = (many.clone(), many.clone(), many.clone(), many.clone());
+        let mut pairs: Vec<(usize, Vec<Move>)> = vec![
+            (10, vec![project("project: to the small one", "p1"), project("project: to the large one", "p0")]),
+            (10, vec![file("file: a small one", small.clone()), file("file: 1 MB", big.clone())]),
+            (10, vec![chat("chat: a short one", "s1"), chat("chat: a very long one", "s2")]),
+            (10, vec![mv("terminal: full scrollback", move |w, _, cx| w.pick_term(&t1, cx), move |w, _| w.active_term_id().as_ref() == Some(&t2)), mv("terminal: a short one", move |w, _, cx| w.pick_term(&t3, cx), move |w, _| w.active_term_id().as_ref() == Some(&t4))]),
+        ];
+        for (n, c) in [("Review", Center::Review), ("Databases", Center::Database), ("Agents", Center::Agents), ("Docker", Center::Docker), ("Web", Center::Web)] { pairs.push((6, vec![view(&format!("view: {n}"), c), view(&format!("view: files, from {n}"), Center::Editor)])); }
+        pairs.push((8, vec![mv("open: Search Everywhere", |w, window, cx| w.open_overlay("search", window, cx), |w, _| w.overlay.is_some()), mv("close: Search Everywhere", |w, _, cx| { w.overlay = None; cx.notify(); }, |w, _| w.overlay.is_none())]));
+        pairs.push((8, vec![mv("open: a session's menu", |w, _, cx| { w.chat.sess_menu = Some(("s0".into(), gpui_kit::point(gpui_kit::px(1000.), gpui_kit::px(80.)))); w.redraw(w.chat_parts(), cx); }, |w, _| w.chat.sess_menu.is_some()), mv("close: a session's menu", |w, _, cx| { w.close_menus(cx); cx.notify(); }, |w, _| w.chat.sess_menu.is_none())]));
+        pairs.push((8, vec![mv("folder: open 3,000 files", move |w, _, cx| { w.toggle_dir(&m1); cx.notify(); }, move |w, _| w.files_rows().iter().filter(|r| r.path.starts_with(&m2)).count() > 3000), mv("folder: close it", move |w, _, cx| { w.toggle_dir(&m3); cx.notify(); }, move |w, _| w.files_rows().iter().filter(|r| r.path.starts_with(&m4)).count() == 1)]));
+        for (n, moves) in pairs {
+            if !moves.iter().any(|m| on(&m.name)) { continue }
+            let mut lat: Vec<Vec<f64>> = moves.iter().map(|_| vec![]).collect(); let mut lost = 0;
+            for _ in 0..n { for (k, m) in moves.iter().enumerate() {
+                let mut frames = FrameTimingCollector::new();
+                // (posted from another thread: it waits behind what the main thread is doing, as a click does)
+                let (tx, rx) = futures::channel::oneshot::channel::<Instant>(); std::thread::spawn(move || { let _ = tx.send(Instant::now()); });
+                let Ok(posted) = rx.await else { return };
+                let _ = w.update_in(cx, |w, window, cx| (m.act)(w, window, cx));
+                let mut before = posted; let mut there = None;
+                while posted.elapsed() < Duration::from_secs(4) {
+                    if w.read_with(cx, |w, cx| (m.ready)(w, cx)).unwrap_or(true) { there = Some(before); break }
+                    before = Instant::now(); wait(1).await;
+                }
+                // (settle: what else it starts is not in the next one)
+                wait(if busy { 180 } else { 220 }).await;
+                let evs = frames.collect_unseen(); let Some(there) = there else { lost += 1; continue };
+                let draw = evs.iter().find_map(|e| match e { FrameEvent::Draw(d) if d.draw_end >= there && d.draw_start >= posted => Some(d.draw_end), _ => None });
+                let shown = draw.and_then(|d| evs.iter().find_map(|e| match e { FrameEvent::Present(p) if p.present_start >= d => Some(p.present_end), _ => None }));
+                match shown { Some(s) => lat[k].push(s.duration_since(posted).as_secs_f64() * 1000.), None => lost += 1 }
+            } }
+            for (m, mut l) in moves.iter().zip(lat) { let first = l.first().copied().unwrap_or(-1.); say(serde_json::json!({ "tern": version, "load": load, "move": m.name, "n": l.len(), "lost": lost, "first": r1(first), "p50": r1(pct(&mut l, 0.5)), "p95": r1(pct(&mut l, 0.95)), "max": r1(pct(&mut l, 1.0)) })); }
+        }
+        // ---- scrolling: the wheel turns 120 times a second for 3 seconds, there and back
+        let _ = w.update_in(cx, |w, window, cx| { w.open_file(&big, window, cx); w.set_session("s2", cx); w.pick_term(&ids.0, cx); if w.files_rows().iter().filter(|r| r.path.starts_with(&many)).count() < 3000 { w.toggle_dir(&many); } cx.notify(); });
+        wait(1500).await;
+        let size = cx.update(|window, _| window.viewport_size()).unwrap_or_default(); let (vw, vh) = (f32::from(size.width), f32::from(size.height));
+        for (name, x, y, step) in [("scroll: the editor", 60. + 264. + 200., 300., -40.), ("scroll: a very long chat", vw - 260., vh * 0.4, 60.), ("scroll: a full terminal", 60. + 264. + 200., vh - 130., 40.), ("scroll: a tree of 3,000 files", 60. + 130., vh * 0.5, -60.)] {
+            if !on(name) { continue }
+            let at = gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
+            let _ = cx.update(|window, cx| window.dispatch_event(gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent { position: at, pressed_button: None, modifiers: Default::default() }), cx)); wait(200).await;
+            let _ = built_take(); let mut frames = FrameTimingCollector::new(); let (tx, mut rx) = futures::channel::mpsc::unbounded::<i32>();
+            let (c0, _) = rusage(); let t0 = Instant::now();
+            std::thread::spawn(move || { let t = Instant::now(); let mut i = 0; while t.elapsed() < Duration::from_secs(3) { if tx.unbounded_send(i).is_err() { break } i += 1; let next = Duration::from_micros(8333 * i as u64); std::thread::sleep(next.saturating_sub(t.elapsed())); } });
+            while let Some(mut i) = futures::StreamExt::next(&mut rx).await { let mut n = 1; while let Ok(j) = rx.try_recv() { i = j; n += 1; } // (AppKit joins wheel events that wait)
+                let d = if i < 180 { step } else { -step } * n as f32;
+                let _ = cx.update(|window, cx| window.dispatch_event(gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent { position: at, delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(d))), ..Default::default() }), cx)); }
+            let end = Instant::now(); let (c1, _) = rusage(); wait(100).await;
+            say(smooth(&version, load, name, true, &frames.collect_unseen(), t0, end, (c1 - c0) / end.duration_since(t0).as_secs_f64() * 100.));
+        }
+        // ---- dragging: a panel's edge and a file's tab, 120 moves a second for 3 seconds
+        // (where its handle is: tried every 4 points from (x, y), left or up)
+        for (name, x, y, dx, dy) in [("drag: the edge of Claude's panel", vw - 300., vh * 0.4, 180., 0.), ("drag: the edge of the terminal", 560., vh - 266., 0., 180.), ("drag: a file's tab", 0., 0., -120., 0.)] {
+            if !on(name) { continue }
+            let left = gpui_kit::MouseButton::Left; let tab = name.ends_with("tab");
+            // (a tab goes with the desktop's pointer: here a made-up one; where the tab is, is known)
+            let at_tab = w.read_with(cx, |w, _| { let g = w.wins.geo.borrow(); let k = g.keys().find(|(win, k)| *win == crate::ui::wins::MAIN && k.starts_with("tab:") && k.contains("main.rs")).cloned()?; let b = *g.get(&k)?; drop(g); Some((b, w.wins.geo_on_desk(k.0, &k.1)?)) }).ok().flatten().filter(|_| tab);
+            let (x, y) = at_tab.as_ref().map_or((x, y), |(b, _)| (f32::from(b.center().x) - 16., f32::from(b.center().y)));
+            let o = at_tab.map_or((0., 0.), |(b, d)| (d.origin().x - f32::from(b.origin.x), d.origin().y - f32::from(b.origin.y)));
+            let send = |cx: &mut gpui_kit::AsyncWindowContext, e: gpui_kit::PlatformInput| { let _ = cx.update(|window, cx| {
+                if tab { let p = match &e { gpui_kit::PlatformInput::MouseMove(e) => Some(e.position), gpui_kit::PlatformInput::MouseDown(e) => Some(e.position), _ => None };
+                    crate::ui::desk::HAND.with(|h| h.set(p.map(|p| crate::ui::desk::dpt(o.0 + f32::from(p.x), o.1 + f32::from(p.y))))); }
+                window.dispatch_event(e, cx) }); };
+            let point = |x: f32, y: f32| gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
+            let moved = |p, b| gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent { position: p, pressed_button: b, modifiers: Default::default() });
+            let up = |p| gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent { button: left, position: p, modifiers: Default::default(), click_count: 1 });
+            let (mut x, mut y, mut hit) = (x, y, false);
+            for _ in 0..if tab { 1 } else if dy > 0. { 12 } else { 150 } {
+                send(cx, moved(point(x, y), None)); wait(20).await;
+                send(cx, gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent { button: left, position: point(x, y), modifiers: Default::default(), click_count: 1, first_mouse: false }));
+                if tab { send(cx, moved(point(x + 12., y), Some(left))); wait(30).await; }
+                hit = w.read_with(cx, |w, _| if tab { !w.wins.drag.is_idle() } else { w.resizing.is_some() }).unwrap_or(false);
+                if hit { break }
+                send(cx, up(point(x, y))); if tab || dy > 0. { y -= 4.; } else { x -= 4.; }
+            }
+            let at = |k: f32| point(x - dx * k, y - dy * k); let mv = |k: f32, b| moved(at(k), b);
+            let _ = built_take(); let mut frames = FrameTimingCollector::new(); let (tx, mut rx) = futures::channel::mpsc::unbounded::<i32>();
+            let (c0, _) = rusage(); let t0 = Instant::now();
+            std::thread::spawn(move || { let t = Instant::now(); let mut i = 0; while t.elapsed() < Duration::from_secs(3) { if tx.unbounded_send(i).is_err() { break } i += 1; let next = Duration::from_micros(8333 * i as u64); std::thread::sleep(next.saturating_sub(t.elapsed())); } });
+            while let Some(mut i) = futures::StreamExt::next(&mut rx).await { while let Ok(j) = rx.try_recv() { i = j; } send(cx, mv(0.5 - 0.45 * (i as f32 / 30.).cos(), Some(left))); }
+            let end = Instant::now(); let (c1, _) = rusage(); wait(100).await;
+            send(cx, mv(0., Some(left))); send(cx, up(at(0.))); wait(400).await;
+            say(smooth(&version, load, name, hit, &frames.collect_unseen(), t0, end, (c1 - c0) / end.duration_since(t0).as_secs_f64() * 100.));
+        }
+        let _ = w.update_in(cx, |w, _, cx| { w.close_term(&ids.0, cx); w.close_term(&ids.1, cx); if w.files_rows().iter().filter(|r| r.path.starts_with(&many)).count() > 1 { w.toggle_dir(&many); } cx.notify(); });
+        wait(500).await;
+    }
+}

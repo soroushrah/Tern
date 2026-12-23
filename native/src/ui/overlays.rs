@@ -180,30 +180,31 @@ impl Workspace {
             }
             "commit" => {
                 let inp = o.input.clone().unwrap();
-                let files = self.commit_files.clone();
+                let files = &self.commit_files;
                 let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
                 let n = files.as_ref().map(|v| v.iter().filter(|f| f.ticked).count()).unwrap_or(0);
                 let amend = self.commit_amend;
-                let tick = |on: bool| div().size(px(15.)).flex_none().rounded(px(4.)).border_1().border_color(if on { t.clay } else { t.bd2 }).when(on, |d| d.bg(t.clay).child(icon("check", 11., t.on_clay)));
-                let mut list = div().id("cm-list").max_h(px(260.)).overflow_y_scroll().flex().flex_col();
-                match &files {
+                let tick = |t: &Theme, on: bool| div().size(px(15.)).flex_none().rounded(px(4.)).border_1().border_color(if on { t.clay } else { t.bd2 }).when(on, |d| d.bg(t.clay).child(icon("check", 11., t.on_clay)));
+                let mut list = div().max_h(px(260.)).flex().flex_col();
+                match files {
                     None => list = list.child(div().py(px(6.)).text_color(t.mu).child("Reading the changes…")),
                     Some(v) if v.is_empty() => list = list.child(div().py(px(6.)).text_color(t.mu).child("Nothing changed")),
-                    Some(v) => for (i, f) in v.iter().enumerate() {
+                    Some(v) => { let (n, tt) = (v.len(), *t); list = list.child(long_column("cm-list", n, 28., cx.processor(move |w: &mut Workspace, i: usize, _window, cx| {
+                        let t = &tt; let Some(f) = w.commit_files.as_ref().and_then(|v| v.get(i)) else { return div().into_any_element() };
                         let rel = f.path.strip_prefix(&format!("{}/", root.trim_end_matches('/'))).unwrap_or(&f.path).to_string();
                         // (0.15.0) a folder of new files Tern lists as one row (a dependency folder, or past the limit): ticked, it all goes
                         let word = match f.code.as_str() { "?" if f.path.ends_with('/') => "new folder", "?" => "new", "A" => "added", "D" => "deleted", "R" => "renamed", _ => "" };
-                        list = list.child(div().id(SharedString::from(format!("cm-f-{i}"))).relative().child(probe(format!("cm-f-{i}"))).cursor_pointer().h(px(28.)).flex().items_center().gap(px(8.)).px(px(4.)).rounded(px(6.)).hover(|s| s.bg(t.hover))
-                            .child(tick(f.ticked)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).child(rel))
+                        div().id(SharedString::from(format!("cm-f-{i}"))).relative().child(probe(format!("cm-f-{i}"))).cursor_pointer().w_full().h(px(28.)).flex().items_center().gap(px(8.)).px(px(4.)).rounded(px(6.)).hover(|s| s.bg(t.hover))
+                            .child(tick(t, f.ticked)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).child(rel))
                             .when(!word.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(t.fa).child(word)))
                             .when(!f.by.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(t.amber).child(f.by.clone())))
-                            .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.commit_files.as_mut().and_then(|v| v.get_mut(i)) { x.ticked = !x.ticked; } w.redraw(OVER, cx); })));
-                    }
+                            .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.commit_files.as_mut().and_then(|v| v.get_mut(i)) { x.ticked = !x.ticked; } w.redraw(OVER, cx); })).into_any_element()
+                    }), window, cx).w_full()); }
                 }
                 modal(560.).child(div().h(px(52.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child("Commit"))
                     .child(div().p(px(16.)).flex().flex_col().gap(px(12.)).child(list).child(Input::new(&inp))
                         .child(div().flex().items_center().gap(px(8.))
-                            .child(div().id("cm-amend").relative().child(probe("cm-amend")).cursor_pointer().flex().items_center().gap(px(6.)).text_size(px(13.)).child(tick(amend)).child("Amend")
+                            .child(div().id("cm-amend").relative().child(probe("cm-amend")).cursor_pointer().flex().items_center().gap(px(6.)).text_size(px(13.)).child(tick(t, amend)).child("Amend")
                                 .on_click(cx.listener(|w, _, _, cx| { w.commit_amend = !w.commit_amend; w.redraw(OVER, cx); })))
                             .child(div().flex_1())
                             .child(ghost(t).id("cm-cancel").child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.overlay = None; cx.notify(); })))

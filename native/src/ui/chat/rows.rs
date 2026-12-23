@@ -193,9 +193,12 @@ pub fn md_said(sid: &str, idx: usize, text: &str, cx: &mut App) -> bool {
     let Some((st, old)) = MD_STATES.with(|m| m.borrow().get(&format!("{sid}:{idx}:md")).map(|x| (x.0.clone(), x.1.clone()))) else { return false };
     let new = link_files(text); if old == new { return true }
     st.update(cx, |s, cx| s.set_text(&new, cx));
-    MD_STATES.with(|m| if let Some(x) = m.borrow_mut().get_mut(&format!("{sid}:{idx}:md")) { x.1 = new; if !x.3.is_empty() { x.3 = " ".into(); } /* (what is searched is marked again) */ });
+    MD_STATES.with(|m| if let Some(x) = m.borrow_mut().get_mut(&format!("{sid}:{idx}:md")) { x.1 = new; if !x.3.is_empty() { x.3 = "\0".into(); } /* (what is searched is marked again) */ });
     true
 }
+/// (`ui/measure.rs`) The text of message `idx` is on screen.
+#[cfg(feature = "measure")]
+pub fn row_is_laid_out(sid: &str, idx: usize, cx: &App) -> bool { MD_STATES.with(|m| m.borrow().get(&format!("{sid}:{idx}:md")).is_some_and(|x| !x.0.read(cx).rendered_text().as_str().is_empty())) }
 fn md_state(id: &str, md: &str, q: &str, t: &Theme, cx: &mut App) -> gpui_kit::Entity<gpui_component::text::TextViewState> {
     let frame = MD_FRAME.with(|f| f.get());
     let have = MD_STATES.with(|m| m.borrow().get(id).cloned());

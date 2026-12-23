@@ -210,6 +210,10 @@ fn status_text(st: &State) -> String {
     }
 }
 
+/// A row of the debugger's variables: a watch (by its place), the box for a new one, or a variable with its depth, its
+/// path, whether it is open and whether it is a scope.
+enum VarRow { Watch(usize), NewWatch, NotPaused, Var((usize, String, Option<Var>, bool, bool)) }
+
 impl Workspace {
     pub fn dbg_root(&self) -> Option<String> { self.project().map(|p| p.root.clone()) }
     fn dbg_state(&self) -> Option<&State> { self.dbg.st.get(&self.dbg_root()?) }
@@ -662,7 +666,7 @@ impl Workspace {
             .child(div().id("dbg-status").relative().child(probe("dbg-status")).flex_1().min_w_0().truncate().text_size(px(13.)).text_color(if stopped { t.amber } else if s.as_ref().is_some_and(|s| s.status == "failed") { t.red } else { t.mu }).child(status_text(&st)))
             .child(self.debug_tabs(t, cx))
             .child(iconbtn(t).id("dbg-close").size(px(28.)).hover(|s| s.bg(t.hover)).child(icon("x", 14., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.dbg.shown = false; cx.notify(); })));
-        let body: AnyElement = if self.dbg.tab == "console" { self.debug_console_view(t, &root, &st, cx) } else { self.debug_main_view(t, &root, &st, cx) };
+        let body: AnyElement = if self.dbg.tab == "console" { self.debug_console_view(t, &root, &st, cx) } else { self.debug_main_view(t, &root, &st, window, cx) };
         let mut panel = island(t).flex_1().relative().child(toolbar);
         if let Some(a) = &st.ask {
             let ad = a.adapter.clone();
@@ -699,7 +703,7 @@ impl Workspace {
             .into_any_element()
     }
     fn col_head(t: &Theme, label: &str) -> gpui_kit::Div { div().h(px(28.)).flex_none().flex().items_center().gap(px(6.)).px(px(10.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.mu).child(label.to_string()) }
-    fn debug_main_view(&self, t: &Theme, root: &str, st: &State, cx: &mut Context<Self>) -> AnyElement {
+    fn debug_main_view(&self, t: &Theme, root: &str, st: &State, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let s = st.sess.clone();
         // threads and call stack
         let mut stack = div().id("dbg-stack").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().pb(px(6.));
@@ -724,38 +728,47 @@ impl Workspace {
             _ => { stack = stack.child(div().px(px(10.)).py(px(6.)).text_size(px(12.5)).text_color(t.fa).child(if st.active() { "Running…" } else { "Start debugging (▶) to see threads and the call stack" })); }
         }
         // variables, with the watches first
-        let mut vars = div().id("dbg-vars").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().pb(px(6.));
-        for (i, w) in st.watches.iter().enumerate() {
-            let pid = format!("dbg-watch-{i}");
-            vars = vars.child(div().id(SharedString::from(pid.clone())).relative().w_full().child(probe(pid)).flex().items_center().gap(px(6.)).px(px(10.)).h(px(24.)).text_size(px(12.5)).font_family(MONO).group("dbgw")
-                .child(div().text_color(t.syn_fn).child(w.expr.clone())).child(div().text_color(t.fa).child("=")).child(div().flex_1().truncate().text_color(if w.error { t.red } else { t.tx }).child(if w.value.is_empty() { "—".to_string() } else { w.value.clone() }))
-                .child(div().id(SharedString::from(format!("dbg-watch-x-{i}"))).relative().child(probe(format!("dbg-watch-x-{i}"))).cursor_pointer().flex_none().size(px(20.)).rounded(px(5.)).flex().items_center().justify_center().hover(|s| s.bg(t.hover)).child(icon("x", 11., t.mu))
-                    .on_click(cx.listener(move |w, _, _, cx| w.debug_cmd("watch_remove", json!({"i": i}), cx)))));
-        }
-        if let Some(i) = &self.dbg.watch_in { vars = vars.child(div().w_full().px(px(8.)).py(px(4.)).child(Input::new(i).xsmall())); }
+        // (a list of ten thousand items open: only the rows in view are built)
+        let mut rows: Vec<VarRow> = (0..st.watches.len()).map(VarRow::Watch).collect();
+        if self.dbg.watch_in.is_some() { rows.push(VarRow::NewWatch); }
         if let Some(s) = s.as_ref().filter(|s| s.status == "stopped") {
-            let mut rows: Vec<(usize, String, Option<Var>, bool, bool)> = vec![];
+            let mut vars: Vec<(usize, String, Option<Var>, bool, bool)> = vec![];
             for sc in &s.scopes {
                 let k = sc.name.clone();
                 let open = !self.dbg.closed.contains(&k) && (!sc.expensive || self.dbg.open.contains(&k));
-                rows.push((0, k.clone(), None, open, true));
-                if open { if let Some(v) = s.vars.get(&sc.var_ref.to_string()) { self.dbg_var_rows(s, v, &k, 1, &mut rows); } }
+                vars.push((0, k.clone(), None, open, true));
+                if open { if let Some(v) = s.vars.get(&sc.var_ref.to_string()) { self.dbg_var_rows(s, v, &k, 1, &mut vars); } }
             }
-            for (n, (depth, key, v, open, scope)) in rows.into_iter().enumerate() {
-                let pid = format!("dbg-var-{n}"); let k2 = key.clone();
-                let row = div().id(SharedString::from(pid.clone())).relative().w_full().child(probe(format!("dbg-var:{key}"))).cursor_pointer().flex().items_center().gap(px(6.)).pl(px(10. + depth as f32 * 14.)).pr(px(10.)).h(px(24.)).text_size(px(12.5)).hover(|s| s.bg(t.hover));
-                let row = match &v {
-                    None => row.child(icon(if open { "chevd" } else { "chev" }, 11., t.fa)).child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.mu).child(key.rsplit('/').next().unwrap_or("").to_string())),
-                    Some(v) => row.font_family(MONO).child(div().w(px(11.)).flex_none().when(v.var_ref > 0, |d| d.child(icon(if open { "chevd" } else { "chev" }, 11., t.fa))))
-                        .child(div().text_color(t.syn_prop).flex_none().child(v.name.clone())).child(div().text_color(t.fa).flex_none().child("="))
-                        .child(div().flex_1().truncate().text_color(t.tx).child(v.value.clone())).when(!v.ty.is_empty(), |d| d.child(div().flex_none().text_color(t.fa).child(v.ty.clone()))),
-                };
-                let has_kids = scope || v.as_ref().is_some_and(|v| v.var_ref > 0);
-                vars = vars.child(row.when(has_kids, |d| d.on_click(cx.listener(move |w, _, _, cx| w.debug_toggle_var(&k2, scope, open, cx)))));
+            rows.extend(vars.into_iter().map(VarRow::Var));
+        } else if !st.watches.is_empty() || s.is_none() { rows.push(VarRow::NotPaused); }
+        let (tt, watches) = (*t, st.watches.clone());
+        let vars = long_column("dbg-vars", rows.len(), 24., cx.processor(move |w: &mut Workspace, n: usize, _window, cx| {
+            let t = &tt;
+            match rows.get(n) {
+                None => div().into_any_element(),
+                Some(VarRow::Watch(i)) => { let i = *i; let w = &watches[i];
+                let pid = format!("dbg-watch-{i}");
+                div().id(SharedString::from(pid.clone())).relative().w_full().child(probe(pid)).flex().items_center().gap(px(6.)).px(px(10.)).h(px(24.)).text_size(px(12.5)).font_family(MONO).group("dbgw")
+                    .child(div().text_color(t.syn_fn).child(w.expr.clone())).child(div().text_color(t.fa).child("=")).child(div().flex_1().truncate().text_color(if w.error { t.red } else { t.tx }).child(if w.value.is_empty() { "—".to_string() } else { w.value.clone() }))
+                    .child(div().id(SharedString::from(format!("dbg-watch-x-{i}"))).relative().child(probe(format!("dbg-watch-x-{i}"))).cursor_pointer().flex_none().size(px(20.)).rounded(px(5.)).flex().items_center().justify_center().hover(|s| s.bg(t.hover)).child(icon("x", 11., t.mu))
+                        .on_click(cx.listener(move |w, _, _, cx| w.debug_cmd("watch_remove", json!({"i": i}), cx)))).into_any_element() }
+                Some(VarRow::NewWatch) => div().w_full().px(px(8.)).py(px(4.)).children(w.dbg.watch_in.as_ref().map(|i| Input::new(i).xsmall())).into_any_element(),
+                Some(VarRow::NotPaused) => div().px(px(10.)).py(px(6.)).text_size(px(12.5)).text_color(t.fa).child("Variables show while the program is paused").into_any_element(),
+                Some(VarRow::Var((depth, key, v, open, scope))) => {
+                    let pid = format!("dbg-var-{n}"); let (k2, scope, open) = (key.clone(), *scope, *open);
+                    let row = div().id(SharedString::from(pid.clone())).relative().w_full().child(probe(format!("dbg-var:{key}"))).cursor_pointer().flex().items_center().gap(px(6.)).pl(px(10. + *depth as f32 * 14.)).pr(px(10.)).h(px(24.)).text_size(px(12.5)).hover(|s| s.bg(t.hover));
+                    let row = match v {
+                        None => row.child(icon(if open { "chevd" } else { "chev" }, 11., t.fa)).child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.mu).child(key.rsplit('/').next().unwrap_or("").to_string())),
+                        Some(v) => row.font_family(MONO).child(div().w(px(11.)).flex_none().when(v.var_ref > 0, |d| d.child(icon(if open { "chevd" } else { "chev" }, 11., t.fa))))
+                            .child(div().text_color(t.syn_prop).flex_none().child(v.name.clone())).child(div().text_color(t.fa).flex_none().child("="))
+                            .child(div().flex_1().truncate().text_color(t.tx).child(v.value.clone())).when(!v.ty.is_empty(), |d| d.child(div().flex_none().text_color(t.fa).child(v.ty.clone()))),
+                    };
+                    let has_kids = scope || v.as_ref().is_some_and(|v| v.var_ref > 0);
+                    row.when(has_kids, |d| d.on_click(cx.listener(move |w, _, _, cx| w.debug_toggle_var(&k2, scope, open, cx)))).into_any_element()
+                }
             }
-        } else if !st.watches.is_empty() || s.is_none() {
-            vars = vars.child(div().px(px(10.)).py(px(6.)).text_size(px(12.5)).text_color(t.fa).child("Variables show while the program is paused"));
-        }
+        }), window, cx).size_full().pb(px(6.));
+        let vars = div().flex_1().min_h_0().child(vars);
         // breakpoints
         let mut bps = div().id("dbg-bps").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().pb(px(6.));
         if st.bps.is_empty() { bps = bps.child(div().px(px(10.)).py(px(6.)).text_size(px(12.5)).text_color(t.fa).child("Click a line number to add one")); }

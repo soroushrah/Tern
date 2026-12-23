@@ -148,6 +148,10 @@ fn env_color(t: &Theme, e: Env) -> gpui_kit::Hsla { match e { Env::Prod => t.red
 
 /// (0.11.3) the saved queries of each project, kept while their folder stays the same (core::memo)
 static QUERIES_KEPT: crate::core::memo::Memo<Vec<(String, String)>> = crate::core::memo::Memo::new();
+/// A row of the connections' list: which connection, database and table.
+#[derive(Clone, Copy)]
+enum DbRow { Empty, Conn(usize), /** changes waiting for Commit or Roll back */ Changes(usize), Failed(usize), Database(usize, usize), Table(usize, usize, usize) }
+
 impl Workspace {
     /// A project's connections, then the ones shown in every project: kept on this Mac, or for a remote project on the
     /// other Mac (its own, and its global ones), plus this Mac's global ones (they connect from this Mac).
@@ -712,61 +716,83 @@ impl Workspace {
         false
     }
 
-    pub fn db_panel(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.db.search.is_none() { self.db.search = Some(cx.new(|cx| InputState::new(window, cx).placeholder("Search tables"))); }
-        self.db_ask_remote_store(false);
-        self.db_restore(window, cx);
-        let conns = self.db_conns();
-        let q = self.db.search.as_ref().map(|s| s.read(cx).value().to_lowercase()).unwrap_or_default();
+    /// One row of the connections' list (`db_panel`).
+    fn db_row(&self, t: &Theme, conns: &[DbConn], r: DbRow, cx: &mut Context<Self>) -> Option<AnyElement> {
         let row = |id: String| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().min_h(px(28.)).px(px(8.)).flex().items_center().gap(px(6.)).rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover));
-        let mut list = div().flex().flex_col().gap(px(1.));
-        if conns.is_empty() {
-            list = list.child(div().p(px(10.)).text_size(px(13.)).text_color(t.mu).child("No databases yet. Add a connection: SQL, Redis, MongoDB, InfluxDB, vector databases, or a SQLite or DuckDB file; directly or through SSH. Passwords and keys stay in the system keychain."));
-        }
-        for (ci, c) in conns.iter().enumerate() {
+        let c = match r { DbRow::Empty => None, DbRow::Conn(ci) | DbRow::Changes(ci) | DbRow::Failed(ci) | DbRow::Database(ci, _) | DbRow::Table(ci, ..) => Some(conns.get(ci)?) };
+        let Some(c) = c else { return Some(div().p(px(10.)).text_size(px(13.)).text_color(t.mu).child("No databases yet. Add a connection: SQL, Redis, MongoDB, InfluxDB, vector databases, or a SQLite or DuckDB file; directly or through SSH. Passwords and keys stay in the system keychain.").into_any_element()) };
+        let dbs = self.db.databases.get(&c.id);
+        Some(match r {
+            DbRow::Empty => return None,
+            DbRow::Conn(ci) => {
             let open = self.db.expanded.contains(&c.id);
             let (id1, id2) = (c.id.clone(), c.id.clone());
             let busy = self.db.busy.contains(&c.id);
             // (0.15.0) its type being set up where it opens: the step instead of its address
             let step = self.db.setup.get(&c.id).filter(|_| busy).cloned();
             let tx = self.db.tx.get(&c.id).copied().unwrap_or_default();
-            list = list.child(row(format!("dbc-{ci}")).child(icon(if open { "chevd" } else { "chev" }, 12., t.fa)).child(div().size(px(8.)).flex_none().rounded(px(4.)).bg(env_color(t, c.env)))
+            row(format!("dbc-{ci}")).child(icon(if open { "chevd" } else { "chev" }, 12., t.fa)).child(div().size(px(8.)).flex_none().rounded(px(4.)).bg(env_color(t, c.env)))
                 .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::MEDIUM).child(c.name.clone())).child(div().relative().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.5)).text_color(t.fa).child(step.clone().unwrap_or_else(|| c.subtitle())).when(step.is_some(), |d| d.child(probe(format!("dbc-setup-{ci}"))))))
                 .when(busy, |d| d.child(spin(12., t.mu))).when(tx.1 > 0, |d| d.child(div().flex_none().px(px(5.)).rounded(px(5.)).bg(t.amber.opacity(0.2)).text_color(t.amber).text_size(px(11.)).child(tx.1.to_string())))
                 .when(matches!(self.db.databases.get(&c.id), Some(Ok(_))), |d| { let id4 = c.id.clone(); d.child(div().id(SharedString::from(format!("dbc-ref-{ci}"))).relative().child(probe(format!("dbc-ref-{ci}"))).flex_none().cursor_pointer().px(px(3.)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Refresh databases and tables").build(window, cx)).child("↻").on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.db_refresh(&id4, cx); }))) })
                 .when(matches!(self.db.databases.get(&c.id), Some(Ok(_))), |d| { let id3 = c.id.clone(); d.child(div().id(SharedString::from(format!("dbc-disc-{ci}"))).relative().child(probe(format!("dbc-disc-{ci}"))).flex_none().cursor_pointer().px(px(3.)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.red)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Disconnect").build(window, cx)).child("⏏").on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.db_ask_disconnect(&id3, cx); }))) })
                 .child(div().id(SharedString::from(format!("dbc-edit-{ci}"))).relative().child(probe(format!("dbc-edit-{ci}"))).flex_none().cursor_pointer().px(px(4.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("⋯").on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.db_open_dialog(Some(id2.clone()), window, cx); })))
-                .on_click(cx.listener(move |w, _, _, cx| w.db_toggle_conn(&id1, cx))));
-            // changes waiting on the connection's own session (Claude's, or a table's edits): Commit / Roll back right here
-            if tx.1 > 0 {
+                .on_click(cx.listener(move |w, _, _, cx| w.db_toggle_conn(&id1, cx))).into_any_element()
+            }
+            DbRow::Changes(ci) => {
+                let tx = self.db.tx.get(&c.id).copied().unwrap_or_default();
                 let (k1, k2) = (c.id.clone(), c.id.clone());
                 let mini = |idn: String, label: &str, strong: bool| div().id(SharedString::from(idn.clone())).relative().child(probe(idn)).flex_none().cursor_pointer().h(px(22.)).px(px(8.)).flex().items_center().rounded(px(6.)).text_size(px(12.)).when(strong, |d| d.bg(t.clay).text_color(t.on_clay).font_weight(FontWeight::SEMIBOLD)).when(!strong, |d| d.bg(t.chip).hover(|s| s.bg(t.hover))).child(label.to_string());
-                list = list.child(div().ml(px(22.)).mr(px(4.)).my(px(2.)).px(px(8.)).py(px(5.)).rounded(px(7.)).bg(t.amber.opacity(0.12)).flex().flex_wrap().items_center().gap(px(6.)).text_size(px(12.))
+                div().ml(px(22.)).mr(px(4.)).my(px(2.)).px(px(8.)).py(px(5.)).rounded(px(7.)).bg(t.amber.opacity(0.12)).flex().flex_wrap().items_center().gap(px(6.)).text_size(px(12.))
                     .child(div().flex_1().min_w(px(90.)).text_color(t.amber).child(format!("{} change{} waiting{}", tx.1, if tx.1 == 1 { "" } else { "s" }, self.db.tx_by.get(&c.id).map(|b| format!(" · {b}'s")).unwrap_or_default())))
                     .child(mini(format!("dbc-rb-{ci}"), "Roll back", false).on_click(cx.listener(move |w, _, _, cx| w.db_commit(&k1, false, cx))))
-                    .child(mini(format!("dbc-commit-{ci}"), "Commit", true).on_click(cx.listener(move |w, _, _, cx| w.db_commit(&k2, true, cx)))));
+                    .child(mini(format!("dbc-commit-{ci}"), "Commit", true).on_click(cx.listener(move |w, _, _, cx| w.db_commit(&k2, true, cx)))).into_any_element()
             }
-            if !open { continue }
-            match self.db.databases.get(&c.id) {
-                None => {}
-                Some(Err(e)) => { list = list.child(div().pl(px(26.)).pr(px(8.)).py(px(4.)).text_size(px(12.)).text_color(t.red).child(e.clone())); }
-                Some(Ok(dbs)) => for (di, d) in dbs.iter().enumerate() {
+            DbRow::Failed(_) => { let e = dbs?.as_ref().err()?; div().pl(px(26.)).pr(px(8.)).py(px(4.)).text_size(px(12.)).text_color(t.red).child(e.clone()).into_any_element() }
+            DbRow::Database(ci, di) => {
+                let d = dbs?.as_ref().ok()?.get(di)?;
                     let k = key(&c.id, d); let dopen = self.db.expanded.contains(&k);
                     let (c1, d1, c2, d2) = (c.id.clone(), d.clone(), c.id.clone(), d.clone());
-                    list = list.child(row(format!("dbd-{ci}-{di}")).pl(px(22.)).child(icon(if dopen { "chevd" } else { "chev" }, 11., t.fa)).child(icon("database", 13., t.blue)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(d.clone()))
+                    row(format!("dbd-{ci}-{di}")).pl(px(22.)).child(icon(if dopen { "chevd" } else { "chev" }, 11., t.fa)).child(icon("database", 13., t.blue)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(d.clone()))
                         .child(div().id(SharedString::from(format!("dbq-{ci}-{di}"))).relative().child(probe(format!("dbq-{ci}-{di}"))).flex_none().cursor_pointer().px(px(6.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(11.)).text_color(t.mu).hover(|s| s.text_color(t.tx)).child(if c.engine.sql() { "SQL" } else { "Console" })
                             .on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.db_open_console(&c2, &d2, None, window, cx); })))
-                        .on_click(cx.listener(move |w, _, _, cx| w.db_toggle_db(&c1, &d1, cx))));
-                    if !dopen { continue }
-                    for (ti, tb) in self.db.tables.get(&k).cloned().unwrap_or_default().iter().enumerate().filter(|(_, x)| q.is_empty() || x.name.to_lowercase().contains(&q)) {
+                        .on_click(cx.listener(move |w, _, _, cx| w.db_toggle_db(&c1, &d1, cx))).into_any_element()
+            }
+            DbRow::Table(ci, di, ti) => {
+                let d = dbs?.as_ref().ok()?.get(di)?; let tb = self.db.tables.get(&key(&c.id, d))?.get(ti)?;
                         let (c3, d3, n3) = (c.id.clone(), d.clone(), tb.name.clone());
-                        list = list.child(row(format!("dbt-{ci}-{di}-{ti}")).pl(px(44.)).child(icon("table", 12., if tb.kind == "view" { t.clay } else { t.mu })).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(table_label(&tb.name)))
+                        row(format!("dbt-{ci}-{di}-{ti}")).pl(px(44.)).child(icon("table", 12., if tb.kind == "view" { t.clay } else { t.mu })).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(table_label(&tb.name)))
                             .when_some(tb.rows, |d, n| d.child(div().flex_none().text_size(px(11.)).text_color(t.fa).child(short_n(n))))
-                            .on_click(cx.listener(move |w, _, window, cx| w.db_open_table(&c3, &d3, &n3, None, window, cx))));
-                    }
+                            .on_click(cx.listener(move |w, _, window, cx| w.db_open_table(&c3, &d3, &n3, None, window, cx))).into_any_element()
+            }
+        })
+    }
+
+    pub fn db_panel(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.db.search.is_none() { self.db.search = Some(cx.new(|cx| InputState::new(window, cx).placeholder("Search tables"))); }
+        self.db_ask_remote_store(false);
+        self.db_restore(window, cx);
+        let conns = self.db_conns();
+        let q = self.db.search.as_ref().map(|s| s.read(cx).value().to_lowercase()).unwrap_or_default();
+        // what the list shows, row by row: a database can have thousands of tables, only the rows in view are built
+        let mut rows: Vec<DbRow> = vec![];
+        if conns.is_empty() { rows.push(DbRow::Empty); }
+        for (ci, c) in conns.iter().enumerate() {
+            rows.push(DbRow::Conn(ci));
+            if self.db.tx.get(&c.id).is_some_and(|x| x.1 > 0) { rows.push(DbRow::Changes(ci)); }
+            if !self.db.expanded.contains(&c.id) { continue }
+            match self.db.databases.get(&c.id) {
+                None => {}
+                Some(Err(_)) => rows.push(DbRow::Failed(ci)),
+                Some(Ok(dbs)) => for (di, d) in dbs.iter().enumerate() {
+                    rows.push(DbRow::Database(ci, di)); let k = key(&c.id, d);
+                    if !self.db.expanded.contains(&k) { continue }
+                    rows.extend(self.db.tables.get(&k).into_iter().flatten().enumerate().filter(|(_, x)| q.is_empty() || x.name.to_lowercase().contains(&q)).map(|(ti, _)| DbRow::Table(ci, di, ti)));
                 },
             }
         }
+        let (tt, conns2) = (*t, std::rc::Rc::new(conns.clone()));
+        let list = long_column("db-list", rows.len(), 29., cx.processor(move |w: &mut Workspace, i: usize, _window, cx| div().w_full().pb(px(1.)).children(rows.get(i).and_then(|r| w.db_row(&tt, &conns2, *r, cx))).into_any_element()), window, cx).size_full().p(px(6.));
         div().w(px(self.saved.layout.db)).flex_none().min_h_0().flex().flex_col().rounded(px(14.)).bg(t.island).border_1().border_color(t.bd).overflow_hidden()
             .child(div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(12.)).border_b_1().border_color(t.bd).child(icon("database", 15., t.blue)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::SEMIBOLD).child("Databases"))
                 .when(!conns.is_empty(), |d| d.child(div().id("db-new-sql").relative().child(probe("db-new-sql")).flex_none().cursor_pointer().h(px(26.)).px(px(9.)).flex().items_center().gap(px(4.)).rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(icon("term", 12., t.on_clay)).child("SQL")
@@ -785,7 +811,7 @@ impl Workspace {
                 .child(div().flex().child(div().id("db-moved-yes").relative().child(probe("db-moved-yes")).cursor_pointer().h(px(24.)).px(px(9.)).flex().items_center().rounded(px(6.)).bg(t.chip).hover(|s| s.bg(t.hover)).child("Bring them here")
                     .on_click(cx.listener(move |w, _, _, cx| { let (o2, r2) = (old.clone(), root.clone()); let _ = crate::core::db::store::update_at(&w.db.store_path, |st| st.rekey(&o2, &r2)); w.db_refresh_store(); w.flash("Its connections, consoles and bookmarks are here now", cx); cx.notify(); }))))))
             .when_some(self.db.search.clone(), |d, s| d.child(div().px(px(10.)).py(px(8.)).border_b_1().border_color(t.bd).child(Input::new(&s).small())))
-            .child(div().id("db-list").flex_1().min_h_0().overflow_y_scroll().p(px(6.)).child(list))
+            .child(div().flex_1().min_h_0().child(list))
             .children({ let saved = self.db_saved_queries(); (!saved.is_empty()).then(|| div().flex_none().max_h(px(220.)).flex().flex_col().border_t_1().border_color(t.bd)
                 .child(div().px(px(12.)).pt(px(8.)).pb(px(4.)).text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("SAVED QUERIES"))
                 .child(div().id("db-saved").flex_1().min_h_0().overflow_y_scroll().px(px(6.)).pb(px(6.)).children(saved.into_iter().enumerate().map(|(i, (name, path))| { let n2 = name.clone();

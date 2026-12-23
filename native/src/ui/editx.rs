@@ -470,21 +470,22 @@ impl Workspace {
 
     // -------------------------------------------------------------------------------------------- drawing
     /// The popups of this module.
-    pub fn editx_popups(&mut self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub fn editx_popups(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out = vec![];
         if let Some(p) = &self.editx.pick {
-            let (kind, sel) = (p.kind, p.sel);
-            let rows = p.rows.iter().enumerate().map(|(i, r)| {
+            let (kind, tt) = (p.kind, *t);
+            let list = long_column("pick-list", p.rows.len(), 42., cx.processor(move |w: &mut Workspace, i: usize, _window, cx| {
+                let t = &tt; let Some((r, sel)) = w.editx.pick.as_ref().and_then(|p| Some((p.rows.get(i)?, p.sel))) else { return div().into_any_element() };
                 let title = name_of(&r.path);
-                div().id(SharedString::from(format!("pick-{i}"))).relative().child(probe(format!("pick-{i}"))).min_h(px(40.)).flex().items_center().gap(px(10.)).px(px(12.)).py(px(4.)).rounded(px(9.)).cursor_pointer().when(i == sel, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
+                div().w_full().pb(px(2.)).child(div().id(SharedString::from(format!("pick-{i}"))).relative().child(probe(format!("pick-{i}"))).min_h(px(40.)).flex().items_center().gap(px(10.)).px(px(12.)).py(px(4.)).rounded(px(9.)).cursor_pointer().when(i == sel, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
                     .child(crate::ui::tree::file_badge(&r.path, 20.))
                     .child(div().flex_1().min_w_0().flex().flex_col()
                         .child(div().flex().gap(px(6.)).child(div().font_weight(FontWeight::MEDIUM).child(title)).when_some(r.line, |d, l| d.child(div().text_color(t.fa).child(format!(":{l}")))))
                         .when(!r.text.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().when(r.line.is_some(), |d| d.font_family(MONO)).child(r.text.clone()))))
                     .when(kind == "bookmarks", |d| d.child(div().id(SharedString::from(format!("pick-x-{i}"))).relative().child(probe(format!("pick-x-{i}"))).p(px(4.)).rounded(px(5.)).hover(|s| s.bg(t.bd2)).child(icon("x", 13., t.fa))
                         .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.bm_remove(i, cx); }))))
-                    .on_click(cx.listener(move |w, _, window, cx| w.pick_open(i, window, cx)))
-            }).collect::<Vec<_>>();
+                    .on_click(cx.listener(move |w, _, window, cx| w.pick_open(i, window, cx)))).into_any_element()
+            }), window, cx).w_full().p(px(6.));
             let hint = match kind { "switcher" => "Hold ⌃ and press Tab to move, let go to open · ↑↓ ⏎ · Esc", "bookmarks" => "⏎ or a tap goes there · ✕ removes · Esc", _ => "↑↓ ⏎ or a tap · Esc" };
             out.push(div().absolute().occlude().inset_0().bg(t.scrim).flex().justify_center().pt(px(90.)).key_context("Overlay").track_focus(&p.focus)
                 .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, window, cx| w.pick_close(window, cx)))
@@ -496,7 +497,7 @@ impl Workspace {
                 .on_modifiers_changed(cx.listener(|w, e: &gpui_kit::ModifiersChangedEvent, window, cx| { if w.editx.pick.as_ref().is_some_and(|p| p.kind == "switcher" && p.held) && !e.modifiers.control { let i = w.editx.pick.as_ref().map(|p| p.sel).unwrap_or(0); w.pick_open(i, window, cx); } }))
                 .child(div().id("pick").relative().child(probe(format!("pick:{kind}"))).on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).w(fit_w(560.)).max_h(crate::ui::overlays::ov_max(560.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
                     .child(div().h(px(46.)).flex_none().flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child(div().flex_1().min_w_0().child(p.title.clone())).child(kbd(t, "esc")))
-                    .child(div().id("pick-list").p(px(6.)).flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.)).children(rows))
+                    .child(list)
                     .child(div().flex_none().px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu).child(hint)))
                 .into_any_element());
         }

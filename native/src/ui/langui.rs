@@ -298,14 +298,15 @@ impl Workspace {
                 let body: AnyElement = match rows {
                     None => div().p(px(16.)).text_color(t.mu).child("Reading the file's structure…").into_any_element(),
                     Some(r) if r.is_empty() => div().p(px(16.)).text_size(px(13.)).text_color(t.mu).child(if self.overlay.as_ref().and_then(|o| o.input.as_ref()).is_some_and(|i| !i.read(cx).value().trim().is_empty()) { "Nothing matches".to_string() } else { "No structure found in this file. File Structure lists classes, functions, methods and constants (PHP, JS / TS, Python, Go, Rust, Java, Kotlin, C / C++, C#, Ruby, Swift) and Markdown headings.".to_string() }).into_any_element(),
-                    Some(r) => div().id("structure-list").p(px(6.)).overflow_y_scroll().flex().flex_col().children(r.into_iter().enumerate().map(|(i, it)| {
-                        div().id(SharedString::from(format!("structure-{i}"))).relative().child(probe(format!("structure-{i}"))).h(px(30.)).flex_none().flex().items_center().gap(px(8.)).pr(px(10.)).pl(px(10. + 16. * it.depth as f32)).rounded(px(8.)).cursor_pointer()
+                    Some(r) => { let tt = *t; long_column("structure-list", r.len(), 30., cx.processor(move |w: &mut Workspace, i: usize, _window, cx| {
+                        let t = &tt; let Some(it) = r.get(i) else { return div().into_any_element() }; let sel = w.overlay.as_ref().map(|o| o.sel).unwrap_or(0);
+                        div().id(SharedString::from(format!("structure-{i}"))).relative().child(probe(format!("structure-{i}"))).w_full().h(px(30.)).flex_none().flex().items_center().gap(px(8.)).pr(px(10.)).pl(px(10. + 16. * it.depth as f32)).rounded(px(8.)).cursor_pointer()
                             .when(i == sel, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
                             .child(letter(&it.kind, t)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.5)).child(it.name.clone()))
                             .child(div().text_size(px(12.)).text_color(t.fa).child(format!(":{}", it.line)))
                             .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; w.redraw(OVER, cx); } } }))
-                            .on_click(cx.listener(move |w, _, window, cx| w.structure_go(i, window, cx)))
-                    })).into_any_element(),
+                            .on_click(cx.listener(move |w, _, window, cx| w.structure_go(i, window, cx))).into_any_element()
+                    }), window, cx).w_full().p(px(6.)).into_any_element() }
                 };
                 modal(560.).child(head(format!("File Structure — {name}")))
                     .when_some(inp, |d, i| d.child(div().px(px(12.)).py(px(8.)).border_b_1().border_color(t.bd).child(Input::new(&i))))
@@ -315,32 +316,39 @@ impl Workspace {
                 let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
                 let rows = self.problem_rows();
                 let (e, w) = rows.iter().fold((0, 0), |(e, w), (_, d)| match sev_of(d) { 0 => (e + 1, w), 1 => (e, w + 1), _ => (e, w) });
-                let mut list: Vec<AnyElement> = vec![]; let mut last = String::new();
-                for (i, (p, d)) in rows.iter().enumerate() {
-                    if *p != last {
-                        last = p.clone();
-                        let n = rows.iter().filter(|x| x.0 == *p).count();
-                        list.push(div().h(px(28.)).flex_none().flex().items_center().gap(px(8.)).px(px(10.)).mt(px(if i == 0 { 0. } else { 6. })).child(crate::ui::tree::file_badge(p, 22.))
-                            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(p.strip_prefix(&format!("{root}/")).unwrap_or(p).to_string())).child(div().text_size(px(12.)).text_color(t.fa).child(n.to_string())).into_any_element());
+                // a file's name over its problems: (its place in `rows`, how many) or the problem's own place
+                let mut list: Vec<(usize, Option<usize>)> = vec![]; let mut head_at = 0;
+                for (i, (p, _)) in rows.iter().enumerate() {
+                    if i == 0 || rows[i - 1].0 != *p { head_at = list.len(); list.push((i, Some(0))); }
+                    if let Some(n) = list[head_at].1.as_mut() { *n += 1; }
+                    list.push((i, None));
+                }
+                let n = list.len(); let (tt, list2) = (*t, list.clone());
+                let column = long_column("problems-list", n, 30., cx.processor(move |w: &mut Workspace, k: usize, _window, cx| {
+                    let t = &tt; let Some(&(i, head)) = list2.get(k) else { return div().into_any_element() }; let (p, d) = &rows[i];
+                    if let Some(n) = head {
+                        return div().w_full().h(px(if i == 0 { 28. } else { 34. })).flex_none().flex().items_center().gap(px(8.)).px(px(10.)).pt(px(if i == 0 { 0. } else { 6. })).child(crate::ui::tree::file_badge(p, 22.))
+                            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(p.strip_prefix(&format!("{root}/")).unwrap_or(p).to_string())).child(div().text_size(px(12.)).text_color(t.fa).child(n.to_string())).into_any_element()
                     }
+                    let sel = w.overlay.as_ref().map(|o| o.sel).unwrap_or(0);
                     let (g, c) = match sev_of(d) { 0 => ("✕", t.red), 1 => ("⚠", t.amber), _ => ("ⓘ", t.blue) };
                     let msg = d.message.lines().next().unwrap_or("").to_string();
                     let src = d.source.clone().unwrap_or_default();
-                    list.push(div().id(SharedString::from(format!("problem-{i}"))).relative().child(probe(format!("problem-{i}"))).min_h(px(30.)).flex_none().flex().items_center().gap(px(8.)).pl(px(30.)).pr(px(10.)).rounded(px(8.)).cursor_pointer()
+                    div().id(SharedString::from(format!("problem-{i}"))).relative().child(probe(format!("problem-{i}"))).w_full().min_h(px(30.)).flex_none().flex().items_center().gap(px(8.)).pl(px(30.)).pr(px(10.)).rounded(px(8.)).cursor_pointer()
                         .when(i == sel, |x| x.bg(t.sel)).hover(|s| s.bg(t.hover))
                         .child(div().w(px(14.)).text_color(c).child(g)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).child(msg))
                         .when(!src.is_empty(), |x| x.child(div().text_size(px(12.)).text_color(t.fa).child(src)))
                         .child(div().text_size(px(12.)).text_color(t.fa).child(format!("{}:{}", d.range.start.line + 1, d.range.start.character + 1)))
                         .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; w.redraw(OVER, cx); } } }))
-                        .on_click(cx.listener(move |w, _, window, cx| w.problem_go(i, window, cx))).into_any_element());
-                }
+                        .on_click(cx.listener(move |w, _, window, cx| w.problem_go(i, window, cx))).into_any_element()
+                }), window, cx).w_full().p(px(6.));
                 let empty = list.is_empty();
                 modal(720.).child(head(if empty { "Problems".to_string() } else { format!("Problems — {e} error{}, {w} warning{}", if e == 1 { "" } else { "s" }, if w == 1 { "" } else { "s" }) }))
                     .child(if empty { div().p(px(16.)).text_size(px(13.)).text_color(t.mu).child("No problems. The list shows what the language helpers found in the project's files (most check the files you open).").into_any_element() }
-                        else { div().id("problems-list").p(px(6.)).overflow_y_scroll().flex().flex_col().children(list).into_any_element() })
+                        else { column.into_any_element() })
                     .into_any_element()
             }
-            "callhier" => self.calls_view(t, sel, cx),
+            "callhier" => self.calls_view(t, window, cx),
             _ => self.helpers_view(t, cx),
         }
     }
@@ -666,13 +674,18 @@ impl Workspace {
         self.jump_to(&p, Jump::At(l as usize + 1, ch), window, cx);
         cx.notify();
     }
-    fn calls_view(&mut self, t: &Theme, sel: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn calls_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         let Some(c) = self.lang.calls.as_ref() else { return div().into_any_element() };
         let incoming = c.incoming;
         let seg = |id: &'static str, label: &'static str, on: bool, inc: bool| div().id(id).relative().child(probe(id)).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM)
             .when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(label).on_click(cx.listener(move |w, _, _, cx| w.calls_direction(inc, cx)));
-        let rows: Vec<AnyElement> = c.rows.iter().enumerate().map(|(i, r)| {
+        let ways = div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2).child(seg("ch-incoming", "Incoming Calls", incoming, true)).child(seg("ch-outgoing", "Outgoing Calls", !incoming, false));
+        let (title, empty) = (format!("Call Hierarchy — {}", c.name), c.rows.iter().all(|r| r.leaf) && c.rows.len() == c.roots.len());
+        let tt = *t;
+        let rows = long_column("ch-list", c.rows.len(), 30., cx.processor(move |w: &mut Workspace, i: usize, _window, cx| {
+            let t = &tt; let sel = w.overlay.as_ref().map(|o| o.sel).unwrap_or(0);
+            let Some((c, r)) = w.lang.calls.as_ref().and_then(|c| Some((c, c.rows.get(i)?))) else { return div().into_any_element() };
             let name = r.item["name"].as_str().unwrap_or("").to_string();
             let detail = r.item["detail"].as_str().unwrap_or("").to_string();
             let file = r.item["uri"].as_str().map(lsp::path_of).unwrap_or_default();
@@ -680,7 +693,7 @@ impl Workspace {
             let line = Self::calls_place(c, r).map(|s| s.1 + 1).unwrap_or(1);
             let tri = if r.loading { "…" } else if r.leaf { " " } else if r.open { "▾" } else { "▸" };
             let calls = if r.from.len() > 1 { format!(" · {} calls", r.from.len()) } else { String::new() };
-            div().id(SharedString::from(format!("ch-row-{i}"))).relative().child(probe(format!("ch-row-{i}"))).h(px(30.)).flex_none().flex().items_center().gap(px(6.)).pr(px(10.)).pl(px(6. + 16. * r.depth as f32)).rounded(px(8.)).cursor_pointer()
+            div().id(SharedString::from(format!("ch-row-{i}"))).relative().child(probe(format!("ch-row-{i}"))).w_full().h(px(30.)).flex_none().flex().items_center().gap(px(6.)).pr(px(10.)).pl(px(6. + 16. * r.depth as f32)).rounded(px(8.)).cursor_pointer()
                 .when(i == sel, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
                 // the triangle opens a level (a tap: no keys needed)
                 .child(div().id(SharedString::from(format!("ch-x-{i}"))).relative().child(probe(format!("ch-x-{i}"))).w(px(20.)).h(px(24.)).flex().items_center().justify_center().text_color(t.mu)
@@ -691,14 +704,13 @@ impl Workspace {
                 .child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(format!("{rel}:{line}")))
                 .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; w.redraw(OVER, cx); } } }))
                 .on_click(cx.listener(move |w, _, window, cx| w.calls_go(i, window, cx))).into_any_element()
-        }).collect();
-        let empty = c.rows.iter().all(|r| r.leaf) && c.rows.len() == c.roots.len();
+        }), window, cx).w_full().p(px(6.));
         div().w(fit_w(680.)).max_h(crate::ui::overlays::ov_max(620.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().min_h(px(48.)).flex_none().flex().flex_wrap().items_center().gap(px(10.)).px(px(16.)).py(px(6.)).border_b_1().border_color(t.bd)
-                .child(div().flex_1().min_w(px(160.)).font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("Call Hierarchy — {}", c.name)))
-                .child(div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2).child(seg("ch-incoming", "Incoming Calls", incoming, true)).child(seg("ch-outgoing", "Outgoing Calls", !incoming, false)))
+                .child(div().flex_1().min_w(px(160.)).font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
+                .child(ways)
                 .child(kbd(t, "esc")))
-            .child(div().id("ch-list").p(px(6.)).overflow_y_scroll().flex().flex_col().children(rows))
+            .child(rows)
             .when(empty, |d| d.child(div().px(px(16.)).pb(px(12.)).text_size(px(13.)).text_color(t.mu).child(if incoming { "Nothing calls it (that the language helper knows of)." } else { "It calls nothing (that the language helper knows of)." })))
             .child(div().px(px(16.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.)).text_color(t.fa).child(if incoming { "▸ opens who calls that one · a tap on a row goes to the call" } else { "▸ opens what that one calls · a tap on a row goes to the function" }))
             .into_any_element()

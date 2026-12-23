@@ -1417,7 +1417,7 @@ impl Workspace {
         v.extend(self.files_overlays(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.web_overlays(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.keys_card(&t, cx).into_iter().map(|e| e.into_any_element()));
-        v.extend(self.editx_popups(&t, cx).into_iter().map(|e| e.into_any_element()));
+        v.extend(self.editx_popups(&t, window, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.debug_popups(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.run_popups(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.recent_menu_view(&t, window, cx));

@@ -142,5 +142,35 @@ pub fn popup_at(at: gpui_kit::Point<gpui_kit::Pixels>, body: impl gpui_kit::Into
     use gpui_kit::{IntoElement, ParentElement};
     gpui_kit::deferred(gpui_kit::anchored().position(at).snap_to_window_with_margin(gpui_kit::Edges::all(px(8.))).child(body)).with_priority(2).into_any_element()
 }
+/// A column that scrolls and can be long (changed files, problems, tables, variables): only the rows in view are built,
+/// however many there are. `n` rows of about `row_h`; the place it is scrolled to stays when rows come or go. It is as
+/// high as its rows, up to the box it is in (`max_h` on it or around it).
+pub fn long_column(id: impl Into<gpui_kit::ElementId>, n: usize, row_h: f32, row: impl FnMut(usize, &mut gpui_kit::Window, &mut gpui_kit::App) -> AnyElement + 'static, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> LongColumn {
+    let st = window.use_keyed_state(id, cx, |_, _| gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(200.)));
+    let st = st.read(cx).clone();
+    if st.item_count() != n { let at = st.logical_scroll_top(); st.reset_with_uniform_height(n, px(row_h)); if at.item_ix < n { st.scroll_to(at); } }
+    #[cfg(test)] let row = { let mut row = row; move |i: usize, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| { LONG_ROWS.with(|c| c.set(c.get() + 1)); row(i, window, cx) } };
+    LongColumn { list: gpui_kit::list(st.clone(), row).with_sizing_behavior(gpui_kit::ListSizingBehavior::Infer), st, row_h: px(row_h) }
+}
+#[cfg(test)] thread_local! { /// How many rows of long columns were built.
+    pub static LONG_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// The toolkit's list, which forgets the height of the rows not in view when its width changes (also the first time it
+/// is laid out), and then ends where its last drawn row does. They are told again at once.
+pub struct LongColumn { list: gpui_kit::List, st: gpui_kit::ListState, row_h: gpui_kit::Pixels }
+impl gpui_kit::Styled for LongColumn { fn style(&mut self) -> &mut gpui_kit::StyleRefinement { self.list.style() } }
+impl gpui_kit::Element for LongColumn {
+    type RequestLayoutState = <gpui_kit::List as gpui_kit::Element>::RequestLayoutState;
+    type PrepaintState = <gpui_kit::List as gpui_kit::Element>::PrepaintState;
+    fn id(&self) -> Option<gpui_kit::ElementId> { None }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+    fn request_layout(&mut self, id: Option<&gpui_kit::GlobalElementId>, ins: Option<&gpui_kit::InspectorElementId>, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> (gpui_kit::LayoutId, Self::RequestLayoutState) { self.list.request_layout(id, ins, window, cx) }
+    fn prepaint(&mut self, id: Option<&gpui_kit::GlobalElementId>, ins: Option<&gpui_kit::InspectorElementId>, at: gpui_kit::Bounds<gpui_kit::Pixels>, rl: &mut Self::RequestLayoutState, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> Self::PrepaintState {
+        let was = self.st.viewport_bounds().size.width;
+        let r = self.list.prepaint(id, ins, at, rl, window, cx);
+        if was != at.size.width { let _ = self.st.clone().with_uniform_item_height(self.row_h); }
+        r
+    }
+    fn paint(&mut self, id: Option<&gpui_kit::GlobalElementId>, ins: Option<&gpui_kit::InspectorElementId>, at: gpui_kit::Bounds<gpui_kit::Pixels>, rl: &mut Self::RequestLayoutState, pp: &mut Self::PrepaintState, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) { self.list.paint(id, ins, at, rl, pp, window, cx) }
+}
 /// The most height a popup opened at a point may take: the window's, less a margin.
 pub fn popup_max_h() -> gpui_kit::Pixels { crate::ui::overlays::ov_max(4000.) }

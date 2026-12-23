@@ -1178,3 +1178,8 @@ When a new bug is reported and fixed, add it here in the same change.
     *drawn*, not where the click was. A shared helper (`close_menus`, `debug_close_popups`) tells its parts itself. The
     test asks whether that part was told by the change itself (`uitests_parts::told`): git's next reading or a press
     draws the window too, and hides the mistake.
+272. **A list that can grow builds only the rows in view** (0.18.1, measured): Review built a row for each of 3,000 changed
+    files at every frame (a click took 87 ms, opening it 193 ms). Commit's files, databases and their tables, problems,
+    the structure popup, calls, variables and the pick popups did the same. All use `kit::long_column` now; it also goes
+    to its real last row at once and stays where it was when rows come or go
+    (`a_long_list_builds_only_the_rows_in_view`).

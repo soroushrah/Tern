@@ -171,6 +171,8 @@ bug is reported and fixed, add it to the list in the same change.
   everything, for what changes the whole window. `PARTS` are where the changed state is drawn, not where the click was.
   Something that turns or pulses is `kit::spin` / `kit::pulse`, never an animation that draws again. Measure with
   `native/scripts/measure-redraw.sh` (typing and streaming; with `TERN_MEASURE_MOVES` switching, opening and scrolling).
+- **A list that can grow builds only the rows in view** (0.18.1): rows of one height are a `uniform_list`, others a
+  `kit::long_column`. Never a row per item in a scrolling `div`, unless their number has a small limit.
 - No feature may get worse than it was.
 - Stability over features: test with real data before calling something done.
 - **Never rely on the maintainer's Mac (rule for code and tests).** People's Macs differ (shell files, PATH, Homebrew or

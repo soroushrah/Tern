@@ -97,8 +97,8 @@ pub struct RemoteState {
     pub cs_watch_gen: u64,
     /// tasks found in the folders of remote projects (Run…), by project root
     pub tasks: HashMap<String, Vec<(String, String, String)>>,
-    /// Review's diffs of remote projects, by review key (asked: None until it comes)
-    pub patches: HashMap<String, Option<String>>,
+    /// Review's changes, by review key (asked: None until they are read)
+    pub patches: HashMap<String, Option<std::sync::Arc<crate::ui::review::Changes>>>,
     /// (0.13.0) recent projects: waiting for a machine, errors, folders gone, a row's menu (ui/recentui.rs)
     pub recent: crate::ui::recentui::RecentUi,
 }
@@ -927,9 +927,7 @@ impl Workspace {
                 self.recent_on_state(&id, &state, cx);
                 if back { self.recent_menu_sync(cx); }
             }
-            // (0.13.0) every window's patch is kept (two windows on Review of two remote projects asked again and again);
-            // a few at most, the waiting ones always
-            RemoteUi::Patch { key, text } => { if self.remote.patches.values().filter(|v| v.is_some()).count() >= 8 { self.remote.patches.retain(|_, v| v.is_none()); } self.remote.patches.insert(key, Some(text)); }
+            RemoteUi::Patch { key, text } => self.changes_come(key, move || text, cx),
             RemoteUi::ReviewDone(r) => self.review_done(r, cx),
             RemoteUi::Db { tag, r } => self.on_db(tag, r, window, cx),
             RemoteUi::Lsp { root, status } => { self.remote.lsp.insert(root, Some(status)); }

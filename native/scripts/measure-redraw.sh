@@ -10,6 +10,9 @@
 # language servers (TERN_NO_ENGINE=1); a made-up HOME. The window is drawn at its full size with only a strip of it on
 # the screen's edge, and never takes the keyboard: the computer can be used meanwhile, but not too busily (it counts).
 # TERN_MEASURE_ONLY="silent running tab;idle" picks some.
+# TERN_MEASURE_MOVES="idle;busy": instead, how long a click takes to show the new content (projects, files, chats,
+# terminals, views, menus, a big folder) and what frames take while something scrolls or is dragged; "busy" with a silent tab, a server
+# that prints and Claude writing.
 set -euo pipefail
 BIN="${1:-$(cd "$(dirname "$0")/.." && pwd)/target/release/tern-native}"
 SECS="${2:-10}"; NAME="${3:-}"
@@ -28,6 +31,10 @@ with open(big, "w") as f:
     for i in range(400): f.write(f"/// Order number {i}: its lines are added up here.\npub fn total_{i}(lines: &[(u32, f64)], discount: f64) -> f64 {{\n    let sum: f64 = lines.iter().map(|(n, price)| *n as f64 * price).sum();\n    if discount > 0.0 {{ sum * (1.0 - discount) }} else {{ sum }}\n}}\n\n")
 env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
 for c in (["git", "init", "-q"], ["git", "add", "-A"], ["git", "-c", "commit.gpgsign=false", "commit", "-qm", "init"]): subprocess.run(c, cwd=root, env=env, check=True)
+if os.environ.get("TERN_MEASURE_MOVES"):
+    text = open(big).read(); open(os.path.join(root, "src", "big.rs"), "w").write((text * 20)[:1_000_000])
+    os.makedirs(os.path.join(root, "many"))
+    for i in range(3000): open(os.path.join(root, "many", f"file{i:04}.txt"), "w").write("x\n")
 open(os.path.join(root, "src", "area0", "part0.rs"), "a").write("// changed\n")
 para = "The total is worked out from the order's lines, then the discount is taken off, and the result is rounded once at the end so that no cent is lost on the way. "
 code = "```rust\nlet total = total_1(&lines, 0.1);\nassert!((total - 90.0).abs() < 1e-9);\n```\n"
@@ -39,7 +46,8 @@ def msgs(n):
         v.append({"kind": "text", "text": f"## Answer {i}\n\n" + para * 18 + "\n\n" + code + "\n- first point\n- second point\n\n" + para * 15})
     return v
 u = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "thinking": 0}
-def sess(i): return {"id": f"s{i}", "title": f"Session {i}", "mode": "acceptEdits", "msgs": msgs(66), "status": "done", "usage": u, "cost": 0.0, "turns": 66}
+turns = lambda i: {1: 1, 2: 600}.get(i, 66) if os.environ.get("TERN_MEASURE_MOVES") else 66
+def sess(i): return {"id": f"s{i}", "title": f"Session {i}", "mode": "acceptEdits", "msgs": msgs(turns(i)), "status": "done", "usage": u, "cost": 0.0, "turns": 66}
 def proj(i, r, ss, tabs): return {"id": f"p{i}", "name": os.path.basename(r), "root": r, "color": "#7aa2ff", "tabs": [{"path": t} for t in tabs], "active": tabs[0] if tabs else None, "expanded": {os.path.join(r, "src"): True, os.path.join(r, "src", "area0"): True, os.path.join(r, "src", "area1"): True}, "sessions": ss, "activeSession": ss[0]["id"], "split": "1", "panes": [ss[0]["id"]]}
 other = os.path.join(tmp, "docs"); os.makedirs(other); open(os.path.join(other, "a.md"), "w").write("# docs\n")
 st = {"projects": [proj(0, root, [sess(i) for i in range(6)], [big]), proj(1, other, [sess(i) for i in range(6, 12)], [])], "activeId": "p0",
@@ -54,6 +62,11 @@ wait $PID || true
 [ -n "${TERN_MEASURE_OUT:-}" ] && cat "$TMP/out.jsonl" >> "$TERN_MEASURE_OUT"
 python3 - "$TMP/out.jsonl" <<'PY'
 import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+if "move" in rows[0]:
+    print(f"{'load':5} {'':34} {'p50 ms':>7} {'p95 ms':>7} {'max':>7} {'first':>7}  frames over 16.7 ms / dropped, frames a second, CPU %")
+    for d in rows: print(f"{d['load']:5} {d['move']:34} {d['p50']:7} {d['p95']:7} {d['max']:7} {d.get('first', ''):>7}  " + (f"{d['over']} / {d['dropped']:.0f}, {d['fps']}, {d['cpu_pct']}" + ("" if d["hit"] else "  (NOTHING WAS DRAGGED)") if "fps" in d else f"{d['n']} times" + (f", {d['lost']} not seen" if d["lost"] else "")))
+    sys.exit()
 print(f"{'scenario':40} {'CPU %':>6} {'progs %':>7} {'main %':>6} {'draws/s':>7} {'draw ms':>8} {'key p50':>8} {'key p95':>8} {'max':>7} {'KB/s':>7}  keys")
 for l in open(sys.argv[1]):
     d = json.loads(l)

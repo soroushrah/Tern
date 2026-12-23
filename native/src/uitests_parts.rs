@@ -484,3 +484,41 @@ fn a_search_reads_each_message_once(cx: &mut TestAppContext) {
     change(cx, h, &ws, |w, _, cx| { w.sess_mut("s").unwrap().convo.msgs.push(Msg::Text { text: "a banana".into(), streaming: false, open: false }); cx.notify(); }); frame(cx, h);
     assert_eq!(reads(), n + 1, "the new one");
 }
+
+/// (0.18.1, Part C) A long column builds only the rows in view, however many there are: a database with 3,000 tables, 700
+/// changed files in Review and in Commit. (Each row of 3,000 was built at every frame: 80 ms, and 190 ms to open Review.)
+#[gpui_kit::test]
+fn a_long_list_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
+    let built = |cx: &mut TestAppContext, h, what: &str| { crate::ui::kit::LONG_ROWS.with(|c| c.set(0)); clear_probes(); frame(cx, h); let n = crate::ui::kit::LONG_ROWS.with(|c| c.get()); assert!((10..600).contains(&n), "{what}: {n} rows built"); };
+    let rows = |start: &str| crate::ui::kit::PROBES.with(|p| p.borrow().keys().filter(|k| k.starts_with(start)).count());
+    let mut st = db_state(json!([db_conn("big", "local")]));
+    let root = own_folder(&mut st, "parts-long");
+    let git = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&root).args(["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false"]).args(a).output().unwrap().status.success());
+    let _ = std::fs::remove_dir_all(format!("{root}/.git")); git(&["init", "-q"]); git(&["add", "a.py"]); git(&["commit", "-qm", "one"]);
+    for i in 0..700 { std::fs::write(format!("{root}/new{i:03}.txt"), "x\n").unwrap(); }
+    let (h, ws) = open(cx, st); frame(cx, h);
+    // the tables
+    change(cx, h, &ws, |w, _, cx| {
+        w.center = crate::ui::shell::Center::Database; w.db.databases.insert("big".into(), Ok(vec!["shop".into()]));
+        w.db.tables.insert("big\u{1}shop".into(), (0..3000).map(|i| crate::core::db::driver::TableInfo { name: format!("t{i:04}"), kind: "table".into(), ..Default::default() }).collect());
+        w.db.expanded.insert("big".into()); w.db.expanded.insert("big\u{1}shop".into()); cx.notify();
+    });
+    built(cx, h, "3,000 tables");
+    let n = rows("dbt-"); assert!((10..80).contains(&n), "{n} rows of 3,000 tables");
+    let at = crate::ui::kit::PROBES.with(|p| p.borrow()["dbt-0-0-3"]).center();
+    let wheel = |cx: &mut TestAppContext, at, dy: f32| { cx.update_window(h, |_, window, cx| { window.dispatch_event(gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent { position: at, delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(dy))), ..Default::default() }), cx); }).unwrap(); clear_probes(); frame(cx, h); };
+    wheel(cx, at, -200_000.); assert!(drawn("dbt-0-0-2999") && !drawn("dbt-0-0-3"), "the wheel goes to the last one");
+    // the place stays when something else is drawn, and a new table comes
+    change(cx, h, &ws, |w, _, cx| { w.db.tables.get_mut("big\u{1}shop").unwrap().push(Default::default()); cx.notify(); }); clear_probes(); frame(cx, h);
+    assert!(drawn("dbt-0-0-2990") && !drawn("dbt-0-0-3"), "it stays where it was");
+    // Review
+    change(cx, h, &ws, |w, _, cx| { w.refresh_git(); w.toggle_view(crate::ui::shell::Center::Review, cx); });
+    wait_for(cx, h, "the changed files", |cx| cx.read(|cx| ws.read(cx).review_ui.as_ref().is_some_and(|u| u.files.len() >= 700)));
+    built(cx, h, "Review"); let n = rows("rvf-"); assert!((10..80).contains(&n), "{n} rows of 700 changed files");
+    let first = crate::ui::kit::PROBES.with(|p| p.borrow().iter().filter(|(k, _)| k.starts_with("rvf-")).map(|(_, b)| b.center()).min_by(|a, b| a.y.partial_cmp(&b.y).unwrap())).unwrap();
+    wheel(cx, first, -200_000.); assert!(drawn("rvf-new699.txt"), "the wheel goes to the last one");
+    // Commit
+    change(cx, h, &ws, |w, window, cx| w.open_overlay("commit", window, cx));
+    wait_for(cx, h, "the files to commit", |_| drawn("cm-f-0"));
+    built(cx, h, "Commit"); let n = rows("cm-f-"); assert!((5..60).contains(&n), "{n} rows of the files to commit");
+}
