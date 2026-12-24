@@ -177,7 +177,7 @@ pub struct Workspace {
     /// (0.9.1) closed tabs, the tab switcher, Peek Definition, the split editor, zen, bookmarks (ui/editx.rs)
     pub editx: crate::ui::editx::EditX,
     /// (0.18.2) edits that are one act (ui/edits.rs), and the suggestion list (ui/suggestui.rs)
-    pub acts: crate::ui::edits::Acts, pub sug: crate::ui::suggestui::SugUi, pub par: crate::ui::paramsui::ParUi, pub sem: crate::ui::semui::SemUi, pub go: crate::ui::gotoui::GoUi,
+    pub acts: crate::ui::edits::Acts, pub sug: crate::ui::suggestui::SugUi, pub par: crate::ui::paramsui::ParUi, pub sem: crate::ui::semui::SemUi, pub go: crate::ui::gotoui::GoUi, pub inst: crate::ui::installui::InstUi,
     /// (0.9.1) git in the editor (change bars, blame), Local History, snippets (ui/gitgutter.rs, ui/snippetsui.rs)
     pub gx: crate::ui::gitgutter::GitxUi,
     /// (0.9.1) the ▶ of tests and programs in the gutter, their results, organize imports on save (ui/runui.rs)
@@ -341,7 +341,7 @@ impl Workspace {
         let mut saved = saved; let migrated = crate::core::runtimes::migrate_local(&mut saved);
         // (0.13.0) the projects open now are known to Recent (an older Tern kept no list)
         for (r, n, m) in saved.projects.iter().map(|p| (p.root.clone(), p.name.clone(), crate::core::remote::split(&p.root).and_then(|(id, _)| saved.settings.remote_macs.iter().find(|m| m.id == id).map(|m| m.name.clone())).unwrap_or_default())).collect::<Vec<_>>() { crate::core::recent::known(&mut saved.recent, &r, &n, &m, 0); }
-        let mut w = Workspace { snaps: 0, parts: Default::default(), term_drawn: Default::default(), wins: Default::default(), opener: Default::default(), mdv: Default::default(), saver, pkg: Default::default(), dbg: Default::default(), editx: Default::default(), acts: Default::default(), sug: Default::default(), par: Default::default(), sem: Default::default(), go: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
+        let mut w = Workspace { snaps: 0, parts: Default::default(), term_drawn: Default::default(), wins: Default::default(), opener: Default::default(), mdv: Default::default(), saver, pkg: Default::default(), dbg: Default::default(), editx: Default::default(), acts: Default::default(), sug: Default::default(), par: Default::default(), sem: Default::default(), go: Default::default(), inst: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: crate::ui::chat::logic::Live { plan_book, drafts, ..Default::default() }, claude_up: Default::default(), panes_ui: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, focus_later: None,
             term_ask: None, terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, layers_cover: false, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, cs_stop_ask: None, team_dlg: None, dd: None, copy_ask: None, commit_files: None, commit_amend: false, task_form: None, task_trouble: None, task_gone: None, set_search: None, retheme: false, taking_back: Default::default(), sys_light, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, popup_shown: None, run_info: Default::default() };
@@ -695,7 +695,7 @@ impl Workspace {
         // (0.9.1) imports organized first when Settings → Editor says so (then reformatted: ui/runui.rs)
         // and a file Tern has no formatter for (Go, C, Java…) is formatted by its language helper and saved again
         if explicit && crate::ui::runui::after_save_here(path, self.saved.settings.organize_imports_on_save, self.saved.settings.format_on_save) { self.runx.organize.push(path.to_string()); }
-        else if explicit && self.saved.settings.format_on_save { self.reformat_path(path.to_string(), cx); }
+        else if explicit && self.saved.settings.format_on_save { self.reformat_saved(path.to_string(), cx); }
         self.web_on_save(cx);
     }
     pub fn refresh_git(&mut self) {
@@ -942,6 +942,7 @@ impl Workspace {
             .when(self.mem_used_pct > 0, |d| d.child(div().text_color(if self.mem_used_pct > 92 { t.red } else if self.mem_used_pct > 80 { t.amber } else { t.mu }).child(format!("RAM {}%", self.mem_used_pct))))
             .when(running > 0 || queued > 0, |d| d.child(div().id("st-runs").flex().items_center().gap(px(6.)).text_color(t.clay).child(spin(12., t.clay)).child(match (running, queued) { (r, 0) => format!("{r} running"), (0, q) => format!("{q} queued"), (r, q) => format!("{r} running · {q} queued") }).on_click(cx.listener(|w, _, _, cx| { w.show_term = true; cx.notify(); }))))
             // the file's language helper (its state; a tap: the helpers' menu with memory and Stop) and the problems
+            .children(self.inst_chip(t, cx))
             .children(self.lsp_chip(t, li.as_ref(), ls.as_ref().map(|x| x.1.clone()), lkey.clone(), cx))
             .children(self.problems_chip(t, cx))
             // (0.9.1) the current line's blame while Annotate is on (a tap: its commit)
@@ -1075,13 +1076,15 @@ impl Workspace {
         let mut a = island(t).flex_1()
             .when(!self.wins.own_bar_hidden(), |d| d.child(self.file_tabs(t, p, group, cx)))
             // (0.8.5) the project's packages are missing or out of date: one tap installs them (ui/pkgui.rs)
-            .children(if self.saved.show_tree { None } else { self.deps_bar(t, cx) });
+            .children(if self.saved.show_tree { None } else { self.deps_bar(t, cx) })
+            // (0.18.2) a language's helper is missing: asked once (ui/installui.rs)
+            .children(self.inst_bar(t, cx));
         if let Some((path, v)) = p.active.as_ref().and_then(|x| self.editors.views.get(x).map(|v| (x.clone(), v.clone()))) {
             return a.child(editor::crumbs(t, &p.root, &path)).child(self.file_view(t, &path, &v, cx)).into_any_element()
         }
         match p.active.as_ref().and_then(|x| self.editors.docs.get(x).map(|d| (x.clone(), d.state.clone()))) {
             Some((path, st)) => { let crumbs = self.crumbs_view(t, &p.root, &path, &st, cx);
-                a = a.child(self.file_bar(t, &path, crumbs, cx)).children(self.disk_bar(t, &path, cx)).children(self.helper_card(t, &path, cx)).children(self.restart_card(t, cx)).children(self.scripts_row(t, &path, cx)).child(div().relative().flex_1().min_h_0().flex().flex_col().child(self.file_body(t, &path, &st, |w, window, cx| w.gx_wrap(t, &path, &st, editor::editor_view(&st, w.saved.settings.font_size, &path), window, cx), window, cx))); }
+                a = a.child(self.file_bar(t, &path, crumbs, cx)).children(self.disk_bar(t, &path, cx)).children(self.restart_card(t, cx)).children(self.scripts_row(t, &path, cx)).child(div().relative().flex_1().min_h_0().flex().flex_col().child(self.file_body(t, &path, &st, |w, window, cx| w.gx_wrap(t, &path, &st, editor::editor_view(&st, w.saved.settings.font_size, &path), window, cx), window, cx))); }
             None => { a = a.child(div().flex_1().flex().items_center().justify_center().text_color(t.fa)
                 .child(div().flex().flex_col().items_center().child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).mb(px(8.)).child("No file open")).child("Press ⇧ ⇧ to search, or pick a file in the tree"))); }
         }
@@ -1368,7 +1371,7 @@ impl Workspace {
             else if self.remote.net_dlg.is_some() && self.remote.acct_dlg.is_some() { self.proj_close(); true }
             else if self.keys.welcome { self.close_welcome(cx); true }
             else { self.wins.where_ask.take().is_some() || self.wins.close_ask.take().is_some() || self.term_ask.take().is_some() || self.docker.confirm.take().is_some() || self.files.ask.take().is_some() || self.files.mover.take().is_some() || self.files.ai_new.take().is_some()
-                || self.web.app.take().is_some() || self.web.cert.take().is_some() || self.copy_ask.take().is_some() || self.cs_stop_ask.take().is_some() || self.team_dlg.take().is_some() || self.gh_signin.take().is_some() 
+                || self.web.app.take().is_some() || self.web.cert.take().is_some() || self.copy_ask.take().is_some() || self.inst.dlg.take().is_some() || self.cs_stop_ask.take().is_some() || self.team_dlg.take().is_some() || self.gh_signin.take().is_some() 
                 || (idle && (self.cs_stop_note.take().is_some() || (self.upd.card && { self.update_later(); true }) || (self.upd.cli_card && { self.cli_later(); true }))) };
         if done { cx.notify(); }
         done
@@ -1500,6 +1503,7 @@ impl Workspace {
         v.extend(self.proj_dlg_view(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.update_card(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.cli_card(&t, cx).into_iter().map(|e| e.into_any_element()));
+        v.extend(self.inst_card(&t, cx));
         v.extend(self.remote_ask_card(&t, cx).into_iter().map(|e| e.into_any_element()));
         v.extend(self.gh_signin_card(&t, cx).into_iter().map(|e| e.into_any_element()));
         // the stop notice under Claude's question (a question Claude waits on stays on top)

@@ -26,7 +26,7 @@ pub fn extra_info(root: &str, path: &str) -> Vec<Lang> {
     let Some(base) = lang_info(path) else { return vec![] };
     super::lsp_recipes::extra_groups(root, path).into_iter().filter_map(|g| super::lsp_recipes::recipe(g).map(|r| Lang { lang: g, lang_id: base.lang_id, group: g, label: r.label })).collect()
 }
-/// The groups whose servers run (Settings → Language servers): every recipe's.
+/// The groups whose servers run (Settings → Languages & Tools): every recipe's.
 pub fn groups() -> impl Iterator<Item = &'static str> { super::lsp_recipes::groups() }
 /// (program, args) or Err("not-installed:<label>")
 #[allow(dead_code)]
@@ -34,7 +34,7 @@ pub fn server_for(lang: &str, root: &str) -> Result<(PathBuf, Vec<String>), Stri
     #[cfg(test)] LOOKED.with(|c| c.set(c.get() + 1));
     super::lsp_recipes::find(lang, root, "").map(|s| (s.bin, s.args))
 }
-/// For Settings → Language servers: what is missing for a language (None: installed), remembered for a few seconds
+/// For Settings → Languages & Tools: what is missing for a language (None: installed), remembered for a few seconds
 /// (looking runs `rustup which` for Rust: never on every redraw).
 #[allow(dead_code)]
 pub fn missing_cached(lang: &str, root: &str) -> Option<String> {
@@ -503,7 +503,7 @@ pub struct Hub { /** (0.18.2) who waits for a remote project's folder to be know
     /// the window draws suggestions with snippets and semantic colours itself (`lsp_state::capabilities`): engines are told so
     pub own_list: std::sync::atomic::AtomicBool,
     pub servers: Mutex<HashMap<String, Arc<Server>>>, pub status: Mutex<HashMap<String, (String, Status)>>, pub off: std::sync::atomic::AtomicBool,
-    /// groups turned off in Settings → Language servers
+    /// groups turned off in Settings → Languages & Tools
     pub off_groups: Mutex<std::collections::HashSet<String>>,
     /// set a missing server up by itself, the first time a file of its language opens (the app: on; tests: off)
     pub auto_install: std::sync::atomic::AtomicBool,
@@ -692,7 +692,7 @@ impl Hub {
         let key = format!("{root}::{}", base.group);
         match m.get(&key) {
             Some(Some(v)) => {
-                // (0.9.1 review) Ruff turned On in Settings → Language servers runs there too without the project's config
+                // (0.9.1 review) Ruff turned On in Settings → Languages & Tools runs there too without the project's config
                 let mut v = v.clone();
                 if base.group == "py" && super::lsp_recipes::user_on("ruff") && !v.iter().any(|x| x == "ruff") { v.push("ruff".into()); }
                 v.iter().filter_map(|x| super::lsp_recipes::recipe(x)).map(|r| Lang { lang: r.group, lang_id: base.lang_id, group: r.group, label: r.label }).collect()
@@ -901,7 +901,7 @@ impl Hub {
     }
     /// (0.9.1) Cancel a helper's set-up (the status bar, the helpers' menu, Settings): stopped where it runs (this Mac
     /// or the project's machine), for every project and device waiting for it; what it set up so far never counts.
-    /// The file's language then shows "not set up here" with Install; it is not set up again by itself this session.
+    /// The file's language then shows "not installed" with Install; it is not set up again by itself this session.
     pub fn cancel_install(&self, root: &str, group: &str) {
         let key = format!("{root}::{group}");
         self.cancelled.lock().unwrap().insert(key);
@@ -1794,7 +1794,7 @@ mod tests {
         }
     }
     /// 0.9.1: Cancel stops a helper's set-up at once (also when another project waits for it), the language says
-    /// "not set up here" again, nothing half-installed counts, and it is not set up again by itself (Install does).
+    /// "not installed" again, nothing half-installed counts, and it is not set up again by itself (Install does).
     #[test]
     fn cancel_stops_a_setup_and_it_is_not_started_again_by_itself() {
         let d = std::env::temp_dir().join(format!("tern-lsp-cancel-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
@@ -1823,7 +1823,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         hub.cancel_install(&root, "yaml");
         for _ in 0..300 { if matches!(state(&hub), Some(Status::Missing(_))) { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
-        assert!(matches!(state(&hub), Some(Status::Missing(_))), "not set up here again: {:?}", state(&hub));
+        assert!(matches!(state(&hub), Some(Status::Missing(_))), "not installed again: {:?}", state(&hub));
         assert!(t0.elapsed() < std::time::Duration::from_secs(5), "stopped at once, not after npm ended ({:?})", t0.elapsed());
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(!servers.join("node_modules/.bin/yaml-language-server").exists(), "the stopped npm made nothing");

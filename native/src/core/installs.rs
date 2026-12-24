@@ -279,18 +279,44 @@ fn row(p: &Part, b: &Book, root: &str) -> Value {
         "group": lsp_recipes::recipe_id(p.id).map(|r| r.group), "chosen": b.engine.values().any(|e| e == p.id), "off": b.off.get(p.id).is_some_and(|l| l.iter().any(|r| r == root)), "job": state(p.id)})
 }
 /// Settings → Languages & Tools: every tool, with its state on this machine.
-pub fn list(root: &str) -> Value { let b = book(); Value::Array(PARTS.iter().map(|p| row(p, &b, root)).collect()) }
+/// `used`: the project's language uses it; `yours`: the person's own copy, which Tern finds and never touches; `no_need`: nothing in
+/// this project asks for it; `why`: what is wrong, or why another copy was passed over; `memory`: what it takes.
+pub fn list(root: &str, java_home: &str) -> Value {
+    let b = book(); let (used, debug) = (lsp_recipes::report(root, java_home), super::dap_adapters::report(root));
+    let of = |l: &Value, k: &str, v: &str| l.as_array().into_iter().flatten().find(|u| u[k] == v).cloned().unwrap_or(Value::Null);
+    let path = super::runtimes::path_with(root, &lsp_recipes::login_path());
+    Value::Array(PARTS.iter().map(|p| {
+        let mut v = row(p, &b, root);
+        let yours = |f: &Value| f.as_str().filter(|_| v["here"].is_null()).map(str::to_string);
+        let mine = match p.kind {
+            Language => { let u = of(&used, "id", p.id); let y = yours(&u["found"]); add_report(&mut v, &u); y }
+            Debugger => { let id = super::dap_adapters::ADAPTERS.iter().find(|a| a.recipe.id == p.id).map_or("", |a| a.id); yours(&of(&debug, "id", id)["found"]) }
+            Runtime => lsp_recipes::go_for(&lsp_recipes::Runtime { min: (1, 21), ..lsp_recipes::GO }, "gopls", &path).ok().filter(|_| v["here"].is_null()).map(|p| p.to_string_lossy().into()),
+            Database | Formatter | Browser => None,
+        };
+        if let Some(m) = mine { v["yours"] = json!(m); }
+        v
+    }).collect())
+}
+/// What the look for a language's helper said (`lsp_recipes::report`), in a tool's row.
+fn add_report(v: &mut Value, u: &Value) {
+    let missing = u["missing"].as_str().unwrap_or("");
+    v["used"] = json!(u["found"].is_string()); v["memory"] = u["note"].clone(); v["no_need"] = json!(u["auto_off"] == true || missing.starts_with("not-needed"));
+    v["why"] = if u["why"].is_string() { u["why"].clone() } else if missing.is_empty() || missing.starts_with("not-") { Value::Null } else { json!(missing) };
+}
 /// "This project uses PHP. Install PHP support?": what is missing for a language in this project, or null: nothing is
 /// missing, or the person answered already (`again`: they opened it themselves, from the status bar). The parts it
 /// suggests are the language's helpers; the others (Choose…) can come with it.
 pub fn question(root: &str, lang: &str, again: bool) -> Value {
     let b = book();
-    if !again && (b.never.contains(lang) || b.not_now.get(lang).is_some_and(|l| l.iter().any(|r| r == root))) { return Value::Null }
+    if !again && answered(&b, root, lang) { return Value::Null }
     let want = needed(root, lang);
     if want.is_empty() { return Value::Null }
     let parts: Vec<Value> = PARTS.iter().filter(|p| p.lang == lang && !ours(p.id)).map(|p| { let mut v = row(p, &b, root); v["suggested"] = json!(want.contains(&p.id)); v }).collect();
     json!({"lang": lang, "name": lang_name(lang), "parts": parts})
 }
+/// "Not now" here, or "Don't ask again".
+fn answered(b: &Book, root: &str, lang: &str) -> bool { b.never.contains(lang) || b.not_now.get(lang).is_some_and(|l| l.iter().any(|r| r == root)) }
 /// The question for one tool that is missing (a debugger, a formatter), with the language's others under Choose….
 fn question_of(root: &str, id: &str) -> Value {
     let (b, lang) = (book(), part_of(id).map_or("", |p| p.lang));
@@ -353,6 +379,16 @@ fn older(root: &str, what: &str, a: &Value) -> Result<Value, String> {
             x => Err(format!("\"{x}\" is no answer")),
         },
         "allow" => yes(match older_engine(s("group")).filter(|_| !s("group").is_empty()) { Some(e) => vec![e.to_string()], None => vec![s("id").to_string()] }),
+        // what that machine has, as it says it itself (its helpers, on or off; nothing else can be told or changed from here)
+        "list" => {
+            let l = lsp_recipes::report_any(root, s("java_home")); if let Some(e) = l["error"].as_str() { return Err(e.into()) }
+            let b = book();
+            Ok(Value::Array(l.as_array().into_iter().flatten().filter_map(|u| {
+                let g = u["group"].as_str()?; let p = u["id"].as_str().and_then(part_of).or_else(|| PARTS.iter().find(|p| p.label == u["label"] && p.kind == Language)).or_else(|| part_of(older_engine(g)?))?;
+                let mut v = row(p, &b, root); v["here"] = Value::Null; v["update"] = json!(false); v["older"] = json!(true); v["group"] = json!(g); add_report(&mut v, u);
+                if u["found"].is_string() { v["yours"] = u["found"].clone(); } v["job"] = u["install"].clone(); Some(v)
+            }).collect()))
+        }
         "allowed" => Ok(json!(older_engine(s("group")).is_some_and(|e| book().there.get(&machine).is_some_and(|l| l.contains(e))))),
         _ => Err(OLDER.into()),
     }
@@ -362,9 +398,10 @@ pub fn host_call(a: &Value) -> Result<Value, String> {
     let s = |k: &str| a[k].as_str().unwrap_or("");
     let (id, root, lang) = (s("id"), s("root"), s("lang"));
     Ok(match s("do") {
-        "list" => list(root),
+        "list" => list(root, s("java_home")),
         // ("id": the one tool a request needed; else the language's helpers)
-        "question" => { let mut q = question(root, lang, a["again"] == true); if q.is_null() && a["again"] == true && part_of(id).is_some_and(|p| !ours(p.id)) { q = question_of(root, id) } q }
+        "question" if !id.is_empty() => if part_of(id).is_some_and(|p| !ours(p.id)) && (a["again"] == true || !answered(&book(), root, lang)) { question_of(root, id) } else { Value::Null },
+        "question" => question(root, lang, a["again"] == true),
         // the person's answer: "yes" with the tools they chose, "not_now", "never"
         "answer" => match s("answer") {
             "yes" => { let ids: Vec<&str> = a["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).collect(); allow(&ids)?; json!(ids.iter().map(|i| start(i, root)).collect::<Result<Vec<_>, _>>()?) }
@@ -503,7 +540,9 @@ mod tests {
         ask(&root, "answer", json!({"lang": "oracle", "answer": "never"})).unwrap();
         assert!(ask(&root, "question", json!({"lang": "oracle", "id": "oracle"})).unwrap().is_null() && gate(&root, "oracle").is_err() && !book().never.contains("oracle"), "never there; this machine still asks");
         assert_eq!((ask(&root, "allowed", json!({"group": "php"})), ask(&root, "allow", json!({"group": "php"})), ask(&root, "allowed", json!({"group": "php"}))), (Ok(json!(false)), Ok(json!(true)), Ok(json!(true))));
-        assert_eq!(ask(&root, "list", json!({})).unwrap_err(), OLDER);
+        assert_eq!(ask(&root, "remove", json!({"id": "gopls"})).unwrap_err(), OLDER);
+        let l = ask(&root, "list", json!({})).unwrap(); let l = l.as_array().unwrap();
+        assert!(l.iter().any(|r| r["lang"] == "go") && l.iter().all(|r| r["older"] == true && r["here"].is_null() && r["kind"] == "language"), "its helpers as it tells them: {l:?}");
         *TEST_OLDER.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&home.dir);
     }

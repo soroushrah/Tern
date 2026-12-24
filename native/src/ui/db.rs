@@ -776,7 +776,8 @@ impl Workspace {
                     .child(mini(format!("dbc-rb-{ci}"), "Roll back", false).on_click(cx.listener(move |w, _, _, cx| w.db_commit(&k1, false, cx))))
                     .child(mini(format!("dbc-commit-{ci}"), "Commit", true).on_click(cx.listener(move |w, _, _, cx| w.db_commit(&k2, true, cx)))).into_any_element()
             }
-            DbRow::Failed(_) => { let e = dbs?.as_ref().err()?; div().pl(px(26.)).pr(px(8.)).py(px(4.)).text_size(px(12.)).text_color(t.red).child(e.clone()).into_any_element() }
+            DbRow::Failed(_) => { let e = dbs?.as_ref().err()?; let id = c.id.clone();
+                div().pl(px(26.)).pr(px(8.)).py(px(4.)).flex().flex_col().items_start().gap(px(5.)).text_size(px(12.)).text_color(t.red).child(e.clone()).children(self.db_install(t, "db-install", &c.id, e, cx, move |w, _, cx| w.db_connect_again(&id, cx))).into_any_element() }
             DbRow::Database(ci, di) => {
                 let d = dbs?.as_ref().ok()?.get(di)?;
                     let k = key(&c.id, d); let dopen = self.db.expanded.contains(&k);
@@ -857,6 +858,14 @@ impl Workspace {
         if let Some(ed) = self.db.tabs.iter().find(|t| t.id == id).and_then(|t| t.editor.clone()) { ed.update(cx, |s, cx| s.focus(window, cx)); }
     }
     /// Reload a connection's databases and the tables of the databases that are open.
+    /// (0.18.2) Install next to an error of a connection whose type needs a tool that is not there; then `again`.
+    fn db_install(&self, t: &Theme, id: &str, conn: &str, err: &str, cx: &mut Context<Self>, again: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + Clone + 'static) -> Option<AnyElement> {
+        crate::core::installs::wanted(err)?; let root = self.db_conn(conn).filter(|c| c.from_here).map_or_else(|| self.db_root(), |_| String::new());
+        self.inst_button(t, id, err, &root, cx, again)
+    }
+    /// The project's machine, when that is another one ("": this device).
+    fn db_root(&self) -> String { self.project().map(|p| p.root.clone()).filter(|r| crate::core::remote::is_remote(r)).unwrap_or_default() }
+    fn db_connect_again(&mut self, conn: &str, cx: &mut Context<Self>) { self.db.databases.remove(conn); self.db.busy.insert(conn.to_string()); self.db_req(format!("dbs\u{1}{conn}"), conn, DbOp::Connect); self.redraw(VIEW, cx); }
     fn db_refresh(&mut self, conn: &str, cx: &mut Context<Self>) {
         // (0.14.0) completion's names too, and table lists of databases that are not open (read again when needed)
         self.db_forget_names(conn);
@@ -924,7 +933,9 @@ impl Workspace {
                 .child(div().flex_1().min_w_0().child(format!("{} change{} not committed{}", tx.1, if tx.1 == 1 { "" } else { "s" }, cfg.as_ref().map(|c| format!(" on {}", c.name)).unwrap_or_default())))
                 .child(b("db-rollback".into(), "Roll back").on_click(cx.listener(move |w, _, _, cx| w.db_commit(&c1, false, cx))))
                 .child(div().id("db-commit").relative().child(probe("db-commit")).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child("Commit").on_click(cx.listener(move |w, _, _, cx| w.db_commit(&c2, true, cx)))) });
-        let msg = tab.msg.clone().map(|(m, err)| div().flex_none().px(px(12.)).py(px(5.)).border_b_1().border_color(t.bd).text_size(px(12.5)).font_family(MONO).text_color(if err { t.red } else { t.mu }).child(m));
+        let (conn, again) = (tab.conn.clone(), id.clone());
+        let msg = tab.msg.clone().map(|(m, err)| div().flex_none().px(px(12.)).py(px(5.)).border_b_1().border_color(t.bd).flex().flex_wrap().items_center().gap(px(8.)).text_size(px(12.5)).font_family(MONO).text_color(if err { t.red } else { t.mu }).child(div().max_w_full().child(m.clone()))
+            .children(err.then(|| self.db_install(t, "db-msg-install", &conn, &m, cx, move |w, _, cx| if w.db.tabs.iter().any(|t| t.id == again && matches!(t.kind, TabKind::Console { .. })) { w.db_run(&again, cx) })).flatten()));
         match &tab.kind {
             TabKind::Table { db, table } => {
                 let (id1, id2, id3, id4, id5) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
@@ -1058,7 +1069,8 @@ impl Workspace {
     fn db_grid(&mut self, t: &Theme, tab: &str, editable: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(x) = self.db.tabs.iter().find(|x| x.id == tab) else { return div().into_any_element() };
         let rows = match &x.rows { None => return div().flex_1().flex().items_center().justify_center().text_color(t.mu).text_size(px(13.)).child(if x.loading { "Loading…" } else { "Run a statement to see its result here" }).into_any_element(),
-            Some(Err(e)) => return div().flex_1().p(px(14.)).text_color(t.red).text_size(px(13.)).child(e.clone()).into_any_element(),
+            Some(Err(e)) => { let (e, conn, id) = (e.clone(), x.conn.clone(), tab.to_string());
+                return div().flex_1().p(px(14.)).flex().flex_col().items_start().gap(px(8.)).text_color(t.red).text_size(px(13.)).child(e.clone()).children(self.db_install(t, "db-tab-install", &conn, &e, cx, move |w, _, cx| w.db_reload(&id, cx))).into_any_element() }
             Some(Ok(r)) => r.clone() };
         if rows.cols.is_empty() { return div().flex_1().into_any_element() }
         // column widths from the name and the first rows
@@ -1510,6 +1522,7 @@ impl Workspace {
                     ))
             .child(div().flex_none().flex().flex_wrap().items_center().gap(px(8.)).px(px(16.)).py(px(10.)).border_t_1().border_color(t.bd)
                 .child(div().relative().child(probe("dbdlg-test-result")).flex_1().min_w(px(160.)).text_size(px(12.5)).text_color(match &test { Some(Ok(_)) => t.green, Some(Err(_)) => t.red, None => t.fa }).child(if testing { self.db.setup.get("test").cloned().unwrap_or_else(|| "Testing…".to_string()) } else { match &test { Some(Ok(s)) => s.clone(), Some(Err(e)) => e.clone(), None => String::new() } }))
+                .children(match &test { Some(Err(e)) if !testing => { let root = if self.db.dlg.as_ref().is_some_and(|d| d.from_here) { String::new() } else { self.db_root() }; self.inst_button(t, "dbdlg-install", e, &root, cx, |w, _, cx| if w.db.dlg.is_some() { w.db_dlg_test(cx) }) } _ => None })
                 .when(editing, |d| d.child(div().id("dbdlg-delete").relative().child(probe("dbdlg-delete")).child(ghost(t).text_color(t.red).child("Remove")).on_click(cx.listener(|w, _, _, cx| w.db_dlg_delete(cx)))))
                 // (0.11.1) a connection kept on another machine: a copy kept on this device (its password is typed again here)
                 .when(editing && remote_project && !(global && from_here), |d| d.child(div().id("dbdlg-copy").relative().child(probe("dbdlg-copy")).child(ghost(t).child("Copy to this device")).on_click(cx.listener(|w, _, _, cx| w.db_dlg_copy_here(cx)))))

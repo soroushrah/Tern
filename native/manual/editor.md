@@ -258,7 +258,7 @@ A ▶ beside runnable code:
 
 ## Language servers (language helpers)
 
-- Languages and the helper Tern uses (0.8.4; Settings → Language servers lists them all): PHP → PHPantom (0.18.2;
+- Languages and the helper Tern uses (0.8.4; Settings → Languages & Tools lists them all): PHP → PHPantom (0.18.2;
   it knows Laravel and Blade itself: models, facades, routes, views, config keys), or Intelephense, plus Laravel LSP
   (`laravel/lsp`) next to it in a project with an `artisan` file (routes, views, config keys; also for Blade files);
   TypeScript / JavaScript (TSX, JSX, `.mjs .cjs .mts .cts`) → vtsls (an already installed typescript-language-server is
@@ -266,10 +266,10 @@ A ▶ beside runnable code:
   and ty together with the project's virtualenv (ty answers usages, implementations, rename and callers, Pyrefly the rest;
   one set-up, never two answers to the same question), or basedpyright (an installed Pyright is used too), plus (0.9.1) Ruff (`ruff server`) next to it in a project that configures Ruff
   (`[tool.ruff]` in pyproject.toml, ruff.toml, .ruff.toml), or in every Python project once you turn Ruff On in Settings →
-  Language servers (off there: never; a project without Ruff config shows it Off): Ruff's lint
+  Languages & Tools (off there: never; a project without Ruff config shows it Off): Ruff's lint
   problems, its quick fixes ("Fix: …", "Disable for this line") in Show Context Actions with the other helper's, Organize
   Imports; the project's virtualenv's Ruff first (0.5 or newer), else Tern installs Ruff with pip into its own folder
-  (asked first); Settings → Language servers lists it as "Ruff — Python (lint, fixes,
+  (asked first); Settings → Languages & Tools lists it as "Ruff — Python (lint, fixes,
   format)"; Go → gopls; Rust → rust-analyzer (the heaviest: 1.5–3 GB on a medium
   workspace); Java → Eclipse JDT LS (needs JDK 21 or newer: the project's JDK of Settings → Runtimes, else the JDK path
   of Settings → Runtimes, else one found here); Kotlin → Kotlin LSP (0.9.1: set up by Tern, see below; it
@@ -284,8 +284,8 @@ A ▶ beside runnable code:
   `django-stubs` itself. basedpyright checks at the level "standard", unless the project's own config says another.
 - (0.18.2) Go: gopls needs Go 1.27 or newer to be built. A machine without it is asked for Go itself too (68 MB, from go.dev):
   it goes into `~/.tern/servers`, is used by Tern's helpers, Run tasks and debugger only, and comes after any Go of your own. gopls
-  reads files behind build tags when the project has its tags set (`goTags` of the project in Tern's settings, for example
-  `integration`), and draws its hints only when `goHints` is on (off by default). Reading a big Go project the
+  reads files behind build tags when the project has its tags set (Settings → Languages & Tools, "Go: build tags"), and draws its hints only
+  when "Go: inlay hints" is on (off by default). Reading a big Go project the
   first time takes some seconds and up to 3.9 GB for a short time; after that it is kept on disk.
 - Optional: files open and edit without one. (0.18.2) The helpers of a project's languages start when the project opens, so the first question finds them ready (what is not set up is not started). There is one per language and folder of its own: the nearest composer.json, pyproject.toml, go.mod, package.json, Cargo.toml… above a file decides (a workspace's lock file goes first), so `api/` in PHP with its own `vendor/` and `web/` in TypeScript each get their own packages and virtualenv. It is looked for and started in the background (typing, hover and completion never wait for it); a completion, hover or ⌘-click asked while it starts is answered when it runs. Servers stop when the project closes, and those of a project not used for 10 minutes are stopped. A stopped server starts again by itself at the next completion, hover, ⌘-click or command in any open tab, and every open file of its language is opened in it again (errors come back). (0.18.2) While a helper still reads the project, go to, usages and implementations say "Reading project… 38 %" instead of showing equal names. A server that ends by itself (a crash) starts again the same way; one that ends by itself 3 times within 3 minutes is left alone for 2 minutes and the status bar says "<server> stopped by itself 3 times in a few minutes".
 - The server always works on what you see: a tab's text is sent while you type, a closed tab is closed in the server (it reads the file from disk again), and files changed on disk by anyone (Claude, git, a terminal, the file tree) are told to it twice a second (`workspace/didChangeWatchedFiles`: made, changed, removed), so a class Claude just made or `git pull` brought is found. When changes were too many to keep (a huge checkout) or the watcher had to start again, the server is told every file of its language changed since its last look, and the ones removed. Several servers and the other machine's file tree share one watcher per folder: one ending never stops another's changes. Only the files of its language and their project files count (PHP: `.php`, composer.json / composer.lock; TypeScript: `.ts .tsx .js .jsx .mjs .cjs .vue`, package.json, tsconfig.json; Python: `.py .pyi`, pyproject.toml, its lock files…; Rust: `.rs`, Cargo.toml / Cargo.lock; Go: `.go`, go.mod; Java: `.java`, pom.xml, build.gradle…; C / C++: sources, headers, compile_commands.json). An open file that changed on disk reloads (no unsaved edits) and the server gets its new text. (0.18.2) New, renamed and removed folders, `composer install`, a changed lock file and a switched branch reach it too.
@@ -298,7 +298,7 @@ A ▶ beside runnable code:
   fits: Intelephense 1.10, vtsls 0.2, typescript-language-server 4, Vue language server 2.x (not 3), gopls 0.12, clangd
   15, bash-language-server 5 or newer (its `--version`, read where the project is, in the background, remembered until
   the program changes; one whose version cannot be read is used). Too old: Tern sets up its own and uses it, and the
-  helpers' menu (under "This file") and Settings → Language servers say why: "Tern uses its own Intelephense: the
+  helpers' menu (under "This file") and Settings → Languages & Tools say why: "Tern uses its own Intelephense: the
   Intelephense at /usr/local/bin/intelephense is 1.8, older than 1.10".
 - The project's runtimes (Settings → Runtimes, topic run) are used by its helpers: the chosen Node comes first on PATH
   for the npm-based ones (Intelephense, vtsls, Vue, Svelte, CSS / HTML / JSON, YAML, Bash), the chosen JDK runs JDT LS,
@@ -311,11 +311,17 @@ A ▶ beside runnable code:
   LSP PHP, gopls Go, rust-analyzer Rust. A change made in this window is seen at once; one made elsewhere (Claude on the
   project's machine) within 20 seconds while a helper runs. In a project on another machine the choice and the
   runtime's version are read there.
-- **Asked first, always** (0.18.2): opening a file installs nothing, however small. When a language's helper is missing, a
-  card above the editor asks: "Set up C / C++ / Objective-C support? Downloads clangd (117 MB, from GitHub: clangd)"
-  (", on the other machine" for a remote project) with "Set up" (installs it, as below) and "Not now" (the card does
-  not come back for that language until it is installed from Settings → Language servers or the helpers' menu). The yes
+- **Asked first, always** (0.18.2): opening a file or a project installs nothing, however small. When a helper is missing, a bar above
+  the editor asks once per language: "This project uses PHP. Install PHP support?", with what comes, how big it is, from whom and its
+  licence ("PHPantom 1.1.0 · 19 MB, 61 MB on disk · GitHub: PHPantom-dev · MIT"; "On <machine>" for a project elsewhere).
+  "Install" installs that; "Choose…" shows everything there is for the language (the other engine, the debugger, the formatter) to tick;
+  "Not now" is for this project (another project asks once); "Don't ask again" is for the language on that machine. After either the
+  status bar says "PHP: not installed": a tap on it asks again, "Install" next to it installs what is suggested. The yes
   is that machine's and counts for every project on it; a new version of a helper is asked again, never fetched by itself.
+- (0.18.2) A tool you need just now (Reformat Code's formatter, the Java debugger, Claude's browser on a server) is asked about in a
+  card: "Prettier is not installed. Install it?"; after Install what you asked for goes on by itself. A database type that needs a
+  client (DuckDB, Oracle) has "Install" next to the error. A save that formats asks once ("Not now" is kept). On a machine with an older Tern,
+  which would install by itself, the same question comes first and says "Its Tern is older: update Tern on <machine>".
 - Set up by Tern after your yes: the helper is installed where the project is, into `~/.tern/servers` (never system-wide, never with sudo): npm packages
   (`npm install --prefix ~/.tern/servers …`), basedpyright with pip into its own virtualenv there, gopls with
   `go install` (its program into Tern's folder), PHPantom, Pyrefly, ty, Django's types and Go as release downloads checked
@@ -330,20 +336,20 @@ A ▶ beside runnable code:
   Svelte, CSS, HTML, JSON, YAML, Bash) share one, so a second waits ("Waiting for another helper's set-up to finish
   before …"). Closing one project stops a set-up only when no other project (or member of a remote one) waits for
   it. (0.9.1) "Cancel" stops a set-up now, for every project and device waiting for it: beside the status bar's
-  "<helper> · setting up…", in the helpers' menu (under "This file", in place of Install) and in Settings → Language
-  servers (beside its row's step). The toast says "Cancelled the set-up of <helper> — Install sets it up later"; the
-  language shows "not set up here" with Install again, nothing it set up so far counts as installed (a download is
+  step, in the helpers' menu (under "This file", in place of Install) and in Settings → Languages
+  & Tools. The
+  language shows "not installed" with Install again, nothing it set up so far counts as installed (a download is
   put in place only once complete; npm, pip, Composer or curl is stopped), and it is not set up again by itself in
   this session (Install, Set up or Try again does). The status bar shows
-  "<helper> · setting up…" with a spinner and the step ("Installing Intelephense with npm…", "Downloading clangd…",
-  "Checking…", "Unpacking…") in the helpers' menu; when it is ready the open files of that language get it. What it
+  a spinner and the step ("Installing Intelephense with npm…", "Downloading clangd…",
+  "Checking…", "Unpacking…"); when it is ready the open files of that language get it. What it
   needs is checked first, with a plain message: "Node 18 or newer is needed for Intelephense (this machine has 16.20)
   — Install Node (https://nodejs.org)" (also Python 3.8 for basedpyright, Go 1.27 for gopls unless Tern's own is set up, PHP 8.2 and Composer for
   Laravel LSP, JDK 21 for JDT LS); the menu's "Get it" opens that page. A failed set-up is tried again at once with
   "Try again" in the menu or Install in Settings, and by itself at the next file of that language a minute later at
   the earliest (never in a loop).
-- Status bar: the file's helper with a dot: green running, amber "· starting" or a spinner "· setting up…", red
-  "· install" (missing) or "· error", grey "· off". A tap opens the helpers' menu ("Language helpers"): the file's helper
+- Status bar: the file's helper with a dot: green running, amber "· starting" or a spinner "· installing…", red
+  "· error", grey "· off" or "PHP: not installed" with "Install". A tap opens the helpers' menu ("Language helpers"): the file's helper
   and its state (with Install / Try again / Turn on / Get it), then every helper running for the project with its
   memory ("612 MB", read with `ps` where it runs, every 2 seconds while the menu is open; "· on the other machine") and
   "Stop" (it starts again when you work on a file of its language), and "Settings…". Helpers still stop by themselves
@@ -354,15 +360,18 @@ A ▶ beside runnable code:
   imports of its packages resolve; only open files are checked for problems (memory). Usages cover the whole project, also
   when its own config limits what ty checks.
 - In a project on another machine the helper is looked for, set up and run on that machine (its login PATH, its
-  runtimes, its `~/.tern/servers`); Settings → Language servers lists that machine's helpers ("Asking the other
-  machine…") and Install installs there. What you chose for PHP and Python is that machine's. An older Tern there starts one helper per language
+  runtimes, its `~/.tern/servers`); Settings → Languages & Tools lists that machine's helpers and Install installs there. What you chose for PHP and Python is that machine's. An older Tern there starts one helper per language
   at the project's top, and knows only PHP's, TypeScript's, Python's and Rust's: "The
   other machine runs an older Tern: update Tern there for <helper>".
 
 ## Language-server features
 
-- Completion pops up while typing (after letters, digits and `_ . $ > : \ /`); "Basic Completion" (⌃Space) asks for it explicitly. ↑ / ↓ move one row, Enter or Tab (0.18.2) takes the chosen one, Esc closes the list.
-- Hover shows type / documentation; diagnostics underline errors and warnings.
+- (0.18.2) Suggestions: Tern's own list opens while typing (after letters, digits and what the language asks for, such as `.`, `->`, `::`; Settings → Languages & Tools "Suggestions while typing" turns that off); "Basic Completion" (⌃Space) asks for it. ↑ / ↓ and Page Up / Down move, Enter or Tab takes the chosen one, a tap takes one, Esc closes. Each row has the kind, the name with the letters typed in bold, what it takes and where it comes from; what the helper writes about the chosen one shows beside the list. The helper's own order counts, then how well the letters fit. Each key narrows the list at once; the helper is asked again only for a new word or when it said its list is not complete. Where two helpers answer, the first one's names show at once and the other's join.
+- (0.18.2) Taking a suggestion replaces the word as it stands now (never `os.pathpa`), adds the import it needs, and a function comes with its brackets and arguments to fill in (Tab goes to the next one, while the list is closed). One ⌘Z takes all of it back. With several cursors it goes in at each of them. A function that has its brackets already gets no second pair.
+- (0.18.2) Names are coloured by what the helper knows they are (types, functions, properties, constants; an outdated one struck through), over Tern's own colours, which show at once. The name at the cursor is marked everywhere in the file after a short rest.
+- Hover shows type / documentation ("Reading project…" while the helper still reads it); diagnostics underline errors and warnings.
+- (0.18.2) Going to a name waits for its answer: ⌘-click, "Go to Declaration", type, implementation, usages and Peek show a small card at the name when it takes longer than a moment ("Reading project… 38 %") with "Cancel"; Esc, another key or a click elsewhere calls it off too. Places found only because they have the same name are said to be that ("Same name, not checked"). What a file's helper cannot do is not offered: grey in the menu bar, left out of Find Action and the right-click menu.
+- (0.18.2) Right-click in the code: "Go to Definition", "Peek Definition", "Go to Type", "Go to Implementation", "Find Usages", "Rename…", "Quick Fix…", with cut, copy and paste.
 - "Go to Declaration" (⌘B, or ⌘-click): jumps to the definition, at its line and column. Several definitions (an overloaded or twice-defined name) are listed in Search Everywhere's Text tab, each with its line's text, to pick one; none: "No declaration found for “word”" (⌘B). Without a language server's answer (none for the file, or it found nothing; while it still starts or reads the project Tern waits for it or says "Reading project…", 0.18.2) Tern first resolves the exact target where the project is (0.8.4): a PHP class through Composer's rules (composer.json `autoload` / `autoload-dev` PSR-4, and after `composer install` vendor/composer/autoload_psr4.php and autoload_classmap.php), through the file's `use` lines (aliases, `use A\{B, C}` groups) and its namespace; a JS / TS / Vue import (the module string or a name it imports) to its file: relative paths (extensions, `index` files, `./a.js` that is `a.ts`), tsconfig / jsconfig `paths` and `baseUrl` (through `extends`), packages in node_modules (`types` first, `exports`, `module`, `main`) and `@types`; a Python import (`from a.b import c`, `import a.b as x`, relative `from . import y`) to its module in the project, its `src` or its virtualenv's site-packages; (0.9.1) a Go import path (on the string of an import line) to its package's file (the one named after the package, else doc.go, else its first Go file): the module of go.mod, the other modules of a go.work, a local `replace`, vendor/, the module cache at the version go.mod requires (`$GOMODCACHE`, else `$GOPATH/pkg/mod`, else `~/go/pkg/mod`), Go's own library (`fmt`, `net/http`) of the project's Go; `pkg.Name` to the file of that package that defines Name, `pkg` itself to the package; a Rust `mod foo;` to foo.rs or foo/mod.rs (from a.rs: a/foo.rs; a `#[path = "…"]` above it), and a path (`use crate::a::b::Item`, `self::`, `super::`, a `use a::{b, c}` group, a crate of the workspace or a path dependency by its name, a dependency in Cargo's registry at Cargo.lock's version) to the module clicked, or to the item's line in its module's file. Else its own symbol reader: every class, interface, function… of that name in the project, found in the background (the window never waits; these are Search Everywhere's symbols, read once and kept up to date by the file watcher, freed when the project closes or after 15 minutes unused); a place found that way by ⌘B is said: "Found by its name only" (0.18.2).
 - "Go to Type Declaration" (⌃⇧B): the declaration of the type of the symbol at the cursor (the server's `typeDefinition`); several are listed; none: "No type declaration found here".
 - (0.9.1) "Call Hierarchy" (⌃⌥H; ⇧⌥H in the VS Code preset; Go → Call Hierarchy; Find Action): with the cursor on a
@@ -374,13 +383,16 @@ A ▶ beside runnable code:
   machine its helper there); none for the file: "No language helper for this file: no call hierarchy here"; a helper
   without it: "<helper> has no call hierarchy"; not on a function: "No function here: put the cursor on a function or
   method name".
-- (0.9.1) Inlay hints (Settings → Editor "Inlay hints", On by default, also for people updating from an
+- (0.18.2) "Type Hierarchy" (⌃H in the JetBrains preset; Go menu; Find Action): with the cursor on a class, interface or type, what
+  is made of it ("Subtypes") or what it is made of ("Supertypes"), as the same tree as Call Hierarchy. Offered where the helper
+  has it (gopls, Pyrefly, PHPantom, JDT LS, clangd…).
+- (0.9.1) Inlay hints (Settings → Languages & Tools "Inlay hints", On by default, also for people updating from an
   older Tern): the language helper's parameter names and
   types drawn in the code in a muted colour (not part of the file; the cursor steps over them, copying leaves them out):
   for example `greet(name: "Ann")`, `let x: number`. Asked after each edit (100 ms after typing stops) for the whole
   file, or for a file of more than 3000 lines the rows shown and 300 around them (asked again when you scroll past
   them); moved with the text while you type. vtsls and typescript-language-server are asked for the parameter names of
-  literal arguments and enum values, gopls (only with `goHints` on) for parameter names and composite literal fields; Pyrefly, basedpyright, rust-analyzer,
+  literal arguments and enum values, gopls (only with "Go: inlay hints" on) for parameter names and composite literal fields; Pyrefly, basedpyright, rust-analyzer,
   clangd, jdtls and Kotlin LSP show their own defaults; a helper without hints shows none. Off: they go at once.
 - "Go to Implementation" (⌘⌥B): one result opens; several are listed in Search Everywhere's Text tab; none: "No implementation found here".
 - "Find Usages" (⌥F7): all references including the declaration, listed in Search Everywhere's Text tab (a fixed list with each line's text, from the editor for open files; Enter opens one at its line); none: "No usages found for “word”". Without a language server's answer (0.8.4) it lists the name's text matches instead: every whole-word, same-case occurrence in the project's files (Find in Files' search, where the project is, up to 1000), with the note "Text matches for “word” (no language helper answered): every whole-word “word” in the project" above the list.
@@ -397,8 +409,8 @@ A ▶ beside runnable code:
   the definition's line marked) without leaving the file. Enter or "Open ⏎" opens it there (Back comes back); Esc, ✕
   or a click outside closes it. The language server answers (the first definition); without one, Tern's own symbol
   reader. A file of another machine is read there. None: "No definition found for “word”".
-- "Parameter Info" (⌘P): the signature of the call at the cursor in a small popup at the top of the editor; click or Esc closes; none: "No parameter info here".
-- Without a server for the file, Rename and Parameter Info say "No language server for this file (see Settings ⌘,)", Go to Implementation "No language helper for this file (see Settings → Language servers)"; while it is still starting they say "The language server is starting… try again in a moment" (Find Usages lists text matches, see above).
+- (0.18.2) Parameter help: after `(` what the call takes shows by itself above the line, the argument the cursor is at marked; it follows the cursor through the arguments and closes at `)`, with Esc, or when the cursor leaves the call. Several forms of a function: "1 / 3" with arrows. "Parameter Info" (⌘P) shows it at any time; none: "No parameter info here". Settings → Languages & Tools "Parameter help" turns only the opening by itself off.
+- Without a server for the file, Rename and Parameter Info say "No language server for this file (see Settings ⌘,)", Go to Implementation "No language helper for this file (see Settings → Languages & Tools)"; while it is still starting they say "The language server is starting… try again in a moment" (Find Usages lists text matches, see above).
 - A server's edits (rename, reformat) that insert several texts at one place keep the server's order.
 
 ## Claude and the editor

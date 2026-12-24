@@ -2913,7 +2913,7 @@ fn shortcuts_can_be_changed_and_reset(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| ws.read(cx).saved.settings.shortcuts.is_empty()));
 }
 
-/// Settings → Language servers explains itself, and for a project on another Mac shows that Mac's servers.
+/// Settings → Languages & Tools for a project on another machine shows that machine's tools.
 #[gpui_kit::test]
 fn language_servers_of_a_remote_project_are_the_other_macs(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2924,10 +2924,10 @@ fn language_servers_of_a_remote_project_are_the_other_macs(cx: &mut TestAppConte
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
     frame(cx, h); click(cx, h, "set-tab-lsp");
-    wait_for(cx, h, "the other Mac's servers", |_| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("lsp-state-php")));
-    // (0.8.4) every helper Tern knows, as that Mac has them, each with Install and On / Off
-    for g in ["rs", "ts", "go", "java", "c", "laravel"] { assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key(&format!("lsp-state-{g}"))), "{g}"); }
-    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("lsp-off-php")));
+    wait_for(cx, h, "the other Mac's servers", |_| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("tool-state-phpantom")));
+    // (0.8.4) every helper Tern knows, as that Mac has them, each with its state and what can be done
+    for g in ["rust-analyzer", "vtsls", "gopls", "jdtls", "clangd", "laravel-lsp", "debugpy", "oracle"] { assert!(drawn(&format!("tool-state-{g}")), "{g}"); }
+    assert!(drawn("tool-more-phpantom") && drawn("tools-where"), "and which machine it is");
     let _ = std::fs::remove_dir_all(&home.dir);
 }
 
@@ -8739,7 +8739,7 @@ fn redraws_do_not_copy_tabs_or_look_for_servers(cx: &mut TestAppContext) {
     press(cx, h, "cmd-z");
     assert!(!cx.read(|cx| ws.read(cx).editors.is_dirty(&path, cx)), "undone: saved again");
     assert!(took < std::time::Duration::from_millis(60), "300 looks at a 2 MB tab took {took:?}");
-    // Settings, General: drawn again and again, no server looked for; Language servers: once each
+    // Settings, General: drawn again and again, no server looked for; Languages & Tools: once each
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
     let n0 = crate::core::lsp::LOOKED.with(|c| c.get());
     for _ in 0..10 { frame(cx, h); }
@@ -9363,11 +9363,11 @@ fn the_helpers_menu_shows_memory_and_stops_one(cx: &mut TestAppContext) {
     assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("lh-mem-py")));
     click(cx, h, "lh-stop-py");
     wait_for(cx, h, "stopped", |cx| cx.read(|cx| !ws.read(cx).lsp.running(&root).iter().any(|x| x.0.ends_with("::py"))));
-    // Settings → Language servers: Python off; the file's tab does not start it again
+    // Settings → Languages & Tools: Python off everywhere; the file's tab does not start it again
     press(cx, h, "escape");
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "lsp".into(); } })).unwrap();
-    wait_for(cx, h, "the helpers' list", |_| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("lsp-off-py")));
-    click(cx, h, "lsp-off-py");
+    wait_for(cx, h, "the helpers' list", |_| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("tool-more-pyrefly")));
+    click(cx, h, "tools-search"); input(cx, h, "pyrefly"); clear_probes(); frame(cx, h); click(cx, h, "tool-more-pyrefly"); clear_probes(); frame(cx, h); click(cx, h, "tool-more-pyrefly:off-all");
     assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.lsp_off.clone()), vec!["py".to_string()]);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.overlay = None; w.editors.close(&f); w.open_file(&f, window, cx); })).unwrap();
     for _ in 0..10 { frame(cx, h); std::thread::sleep(std::time::Duration::from_millis(20)); }
@@ -9571,33 +9571,6 @@ fn the_runtimes_section_shows_and_changes_the_projects_choice(cx: &mut TestAppCo
     clear_probes(); frame(cx, h);
     assert!(!drawn("set-ctl:Build memory") && drawn("set-ctl:Reformat on save"));
     let _ = std::fs::remove_dir_all(&root);
-}
-
-/// (0.18.2) No language helper is ever downloaded by itself: a card asks, with what it downloads and from whom; Not
-/// now is remembered for that language.
-#[gpui_kit::test]
-fn a_helper_is_asked_for_before_it_is_set_up(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([]), json!({})));
-    let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
-    let c = format!("{root}/main.c"); std::fs::write(&c, "int main(void) { return 0; }
-").unwrap();
-    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&c, window, cx); w.lsp_status.insert(format!("{root}::c"), ("clangd".into(), crate::core::lsp::Status::Missing("clangd".into()))); })).unwrap();
-    frame(cx, h);
-    assert!(drawn("lh-big") && drawn("lh-big-setup"), "the card asks");
-    click(cx, h, "lh-big-notnow");
-    assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.lsp_not_now.clone()), vec!["c".to_string()]);
-    clear_probes(); frame(cx, h);
-    assert!(!drawn("lh-big"), "not asked again for C");
-    // set up from Settings → Language servers (or the menu): it may ask again another time
-    cx.update(|cx| ws.update(cx, |w, cx| w.install_helper("c", cx)));
-    assert!(cx.read(|cx| ws.read(cx).saved.settings.lsp_not_now.is_empty()));
-    // a small one (PHP's, npm) asks the same way
-    let php = format!("{root}/a.php"); std::fs::write(&php, "<?php
-").unwrap();
-    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&php, window, cx); w.lsp_status.insert(format!("{root}::php"), ("Intelephense".into(), crate::core::lsp::Status::Missing("Intelephense".into()))); })).unwrap();
-    clear_probes(); frame(cx, h);
-    assert!(drawn("lh-big"), "asked first, however small");
-    let _ = std::fs::remove_file(&c); let _ = std::fs::remove_file(&php);
 }
 
 // ------------------------------------------------------------------------------------------------ 0.9.1
@@ -9869,10 +9842,10 @@ fn inlay_hints_come_from_the_helper_and_turn_off(cx: &mut TestAppContext) {
     };
     let got = ask(cx);
     assert!(got.contains(&(": int".to_string(), 1, 6)) && got.contains(&("n:".to_string(), 2, 6)), "{got:?}");
-    // Settings → Editor has the switch; Off: none
-    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "editor".into(); } })).unwrap();
+    // Settings → Languages & Tools has the switch; Off: none
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "lsp".into(); } })).unwrap();
     clear_probes(); frame(cx, h);
-    assert!(drawn("set-ctl:Inlay hints"), "Settings → Editor → Inlay hints");
+    assert!(drawn("set-ctl:Inlay hints"), "Settings → Languages & Tools → Inlay hints");
     cx.update(|cx| ws.update(cx, |w, cx| { w.saved.settings.inlay_hints = false; w.lang.hints_changed = true; w.overlay = None; cx.notify(); }));
     frame(cx, h);
     let off = ask(cx);

@@ -389,6 +389,7 @@ impl Workspace {
     fn debug_cmd_then(&mut self, op: &str, args: Value, cx: &mut Context<Self>, then: impl FnOnce(&mut Workspace, &Result<Value, String>, &mut Context<Workspace>) + 'static) {
         let Some(root) = self.dbg_root() else { return };
         let (r, o) = (root.clone(), op.to_string());
+        let again = (op == "start").then(|| args.clone());
         let task = cx.background_executor().spawn(async move { dap::call_any(&r, &o, args) });
         let there = self.machine_name(&root);
         cx.spawn(async move |w, cx| {
@@ -399,7 +400,7 @@ impl Workspace {
                 match &got {
                     Ok(v) if v["rev"].is_u64() => { if let Ok(st) = serde_json::from_value::<State>(v.clone()) { w.dbg.err = None; w.debug_apply(&root, st, cx); } }
                     Ok(_) => { w.dbg.err = None; w.debug_fetch(&root, cx); }
-                    Err(e) => { w.dbg.err = Some(e.clone()); w.flash(&e.chars().take(160).collect::<String>(), cx); }
+                    Err(e) => { w.dbg.err = Some(e.clone()); if again.is_none_or(|a| !w.tool_missing(&root, e, false, move |w, _, cx| w.debug_cmd("start", a, cx), cx)) { w.flash(&e.chars().take(160).collect::<String>(), cx); } }
                 }
                 w.redraw(DEBUG.and(CENTER).and(BARS), cx);
             });
@@ -442,8 +443,8 @@ impl Workspace {
         let r = root.clone();
         let setup = cx.background_executor().spawn(async move { dap::call_any(&r, "java_setup", json!({})) });
         let Some((key, srv)) = self.lsp.running(&root).into_iter().find(|(_, s)| s.group == "java") else {
-            // (set up now, so the helper starts with it)
-            cx.spawn(async move |_, _| { let _ = setup.await; }).detach();
+            // (set up now, so the helper starts with it; asked first)
+            cx.spawn(async move |w, cx| { if let Err(e) = setup.await { let _ = w.update(cx, |w, cx| w.tool_missing(&root, &e, false, |_, _, _| {}, cx)); } }).detach();
             self.flash("Java debugging uses the Java helper (Eclipse JDT LS): open a Java file of the project, wait until it is ready, then start again", cx);
             return
         };
@@ -469,7 +470,7 @@ impl Workspace {
                     w.flash("The Java helper restarts with the debugger (java-debug): start debugging again when it is ready", cx);
                     crate::ui::shell::with_ws(cx, move |w, window, cx| w.restart_helper(&key, window, cx));
                 }
-                Err(e) => { w.dbg.err = Some(e.clone()); w.flash(&e.chars().take(200).collect::<String>(), cx); }
+                Err(e) => { w.dbg.err = Some(e.clone()); let (c, f) = (cfg.clone(), file.clone()); if !w.tool_missing(&root, &e, false, move |w, _, cx| w.debug_start_java(c, f, cx), cx) { w.flash(&e.chars().take(200).collect::<String>(), cx); } }
             });
         }).detach();
     }
@@ -676,8 +677,8 @@ impl Workspace {
             let ad = a.adapter.clone();
             panel = panel.child(div().id("dbg-ask").relative().child(probe("dbg-ask")).flex_none().flex().flex_wrap().items_center().gap(px(10.)).px(px(14.)).py(px(8.)).border_b_1().border_color(t.bd).bg(t.clay.opacity(0.08)).text_size(px(13.))
                 .child(div().flex_1().min_w(px(160.)).child(format!("{}{}", a.text, if crate::core::remote::is_remote(&root) { " (on the other machine)" } else { "" })))
-                .child(primary(t).id("dbg-ask-ok").relative().child(probe("dbg-ask-ok")).child("Set Up").on_click(cx.listener(move |w, _, _, cx| { let f = w.project().and_then(|p| p.active.clone()); w.debug_cmd("install_ok", json!({"adapter": ad, "file": f}), cx); })))
-                .child(ghost(t).id("dbg-ask-no").child("Not Now").on_click(cx.listener(|w, _, _, cx| w.debug_cmd("install_no", json!({}), cx)))));
+                .child(primary(t).id("dbg-ask-ok").relative().child(probe("dbg-ask-ok")).child("Install").on_click(cx.listener(move |w, _, _, cx| { let f = w.project().and_then(|p| p.active.clone()); w.debug_cmd("install_ok", json!({"adapter": ad, "file": f}), cx); })))
+                .child(ghost(t).id("dbg-ask-no").child("Not now").on_click(cx.listener(|w, _, _, cx| w.debug_cmd("install_no", json!({}), cx)))));
         }
         panel = panel.child(body);
         if self.dbg.picker { panel = panel.child(self.debug_picker(t, &root, window, cx)); }

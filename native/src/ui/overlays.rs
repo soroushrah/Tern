@@ -17,7 +17,7 @@ thread_local! {
 }
 /// A popup's height limit: its own size, but never taller than the window allows.
 /// Settings' categories (left), in order.
-pub const SETTINGS_TABS: [(&str, &str); 13] = [("general", "General"), ("claude", "Claude"), ("editor", "Editor"), ("snippets", "Snippets"), ("keymap", "Shortcuts"), ("lsp", "Languages"), ("files", "Files"),
+pub const SETTINGS_TABS: [(&str, &str); 13] = [("general", "General"), ("claude", "Claude"), ("editor", "Editor"), ("snippets", "Snippets"), ("keymap", "Shortcuts"), ("lsp", "Languages & Tools"), ("files", "Files"),
     ("machines", "My machines"), ("network", "Network"), ("remote", "Sharing"), ("tools", "Installed tools"), ("runtimes", "Runtimes"), ("updates", "Updates")];
 /// (0.10.0) The sidebar's groups (a newcomer found one flat list of 13): a heading, then its categories.
 pub const SETTINGS_GROUPS: [(&str, &[&str]); 4] = [("", &["general", "claude", "editor", "snippets", "keymap", "lsp", "files"]),
@@ -282,8 +282,8 @@ impl Workspace {
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         // a project on another Mac: its servers are looked for there when a file opens (not here)
         let remote_root = crate::core::remote::is_remote(&root);
-        // Settings → Language servers: every helper Tern knows, looked for where the project is (ui/langui.rs)
-        let helpers = (sec == "lsp").then(|| self.lsp_settings_rows(t, cx));
+        // Settings → Languages & Tools: every tool, looked for where the project is (ui/installui.rs)
+        let helpers = (sec == "lsp").then(|| self.inst_settings(t, window, cx));
         // (0.9.1) Settings → Snippets: your own, per language (ui/snippetsui.rs)
         let snips = (sec == "snippets").then(|| self.snippets_settings(t, "Snippets", window, cx));
         // (0.9.1) Settings → Files: where downloads go (ui/downloads.rs)
@@ -343,8 +343,6 @@ impl Workspace {
                 .when(sec == "editor", |d| d.child(row("Always select opened file", "The file tree follows the open file", seg!("treefollow", onoff, st.tree_follow, |w: &mut Workspace, v: bool| { w.saved.settings.tree_follow = v; w.tree.revealed = None; }).into_any_element())))
                 .when(sec == "editor", |d| d.child(row("Reformat on save", "On ⌘S, with the project's formatter (Prettier, Pint, ruff, rustfmt…)", seg!("fos", onoff, st.format_on_save, |w: &mut Workspace, v: bool| w.saved.settings.format_on_save = v).into_any_element())))
                 .when(sec == "editor", |d| d.child(row("Organize imports on save", "On ⌘S", seg!("ois", onoff, st.organize_imports_on_save, |w: &mut Workspace, v: bool| w.saved.settings.organize_imports_on_save = v).into_any_element())))
-                .when(sec == "editor", |d| d.child(row("Rust: check with Clippy", "Slower on big crates", seg!("clippy", onoff, st.rust_clippy, |w: &mut Workspace, v: bool| { w.saved.settings.rust_clippy = v; w.engine_setting_changed("rs"); }).into_any_element())))
-                .when(sec == "editor", |d| d.child(row("Inlay hints", "Parameter names and types in the code", seg!("inlay", onoff, st.inlay_hints, |w: &mut Workspace, v: bool| { w.saved.settings.inlay_hints = v; w.lang.hints_changed = true; }).into_any_element())))
                 .when_some(dl_dir, |d, c| d.child(row("Downloads go to", "For files from another machine", c)))
                 .when(sec == "files", |d| d.child(row("Ask where to save each download", "", seg!("dlask", onoff, st.download_ask, |w: &mut Workspace, v: bool| w.saved.settings.download_ask = v).into_any_element())))
                 .children(rt_rows)
@@ -387,7 +385,6 @@ impl Workspace {
                 .when(sec == "general", |d| d.child(row("Run tasks in the background", "Tasks and automations go on when Tern is closed", seg!("engine", [(false, "On"), (true, "Off")], st.engine_off, |w: &mut Workspace, v: bool| { w.saved.settings.engine_off = v; w.engine_switched(); }).into_any_element())))
                 .when(sec == "remote", |d| d.children(self.remote_settings(t, false, window, cx)))
                 .when(sec == "machines", |d| d.children(self.remote_settings(t, true, window, cx)))
-                .when(sec == "lsp", |d| d.child(div().pb(px(6.)).text_size(px(12.5)).text_color(t.fa).child(if remote_root { "Code help per language, on the project's machine. Installed only when you say so." } else { "Code help per language (completion, go to definition, errors). Installed only when you say so." })))
                 .children(helpers)
                 .when(sec == "keymap", |d| d.child(self.shortcuts_view(t, window, cx)))
 ))

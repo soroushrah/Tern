@@ -320,9 +320,9 @@ impl Workspace {
                             if lsp::lang_info(p).is_some_and(|i| i.group == group) { d.state.update(cx, |s, cx| s.refresh(cx)); } } }
                     }
                 }
-                let runs = st == Status::Running; if st == Status::Stopped { self.lsp_status.remove(&key); } else { self.lsp_status.insert(key, (label, st)); }
+                let runs = st == Status::Running; if matches!(st, Status::Missing(_)) { self.inst_missing(&key, cx); } if st == Status::Stopped { self.lsp_status.remove(&key); } else { self.lsp_status.insert(key, (label, st)); }
                 // Settings' list shows the change
-                self.lang.report = None;
+                self.inst_list_old();
                 if runs { self.sem_again(None, cx); }
             }
             // a server asks the editor to change files (a quick fix's command)

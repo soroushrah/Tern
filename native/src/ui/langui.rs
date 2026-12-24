@@ -1,6 +1,6 @@
 //! Languages in the window (0.8.4): File Structure (the current file's classes, functions, headings), the symbol
 //! path at the cursor in the breadcrumbs, the Problems list of the project's language helpers, the helpers' menu in
-//! the status bar (each running helper with its memory, and Stop), Settings → Language servers (Install, Off), and the
+//! the status bar (each running helper with its memory, and Stop), Settings → Languages & Tools (Install, Off), and the
 //! commands that fall back without a helper (Find Usages as text matches, Reformat with the helper when the project
 //! has no formatter, Go to Type Declaration, Show Context Actions). The structure is read where the project is
 //! (core/outline.rs; another machine's file is outlined there), never on the window's thread.
@@ -33,9 +33,6 @@ pub struct LangUi {
     pending: RefCell<HashSet<String>>,
     /// File Structure: which file it shows
     pub structure_of: Option<String>,
-    /// Settings → Language servers: (project, when read, the list from where the project is)
-    pub report: Option<(String, std::time::Instant, Value)>,
-    report_pending: bool,
     /// the helpers' menu: each running helper's memory (KB), when read
     pub mem: HashMap<String, Option<u64>>,
     mem_at: Option<std::time::Instant>,
@@ -233,9 +230,18 @@ impl Workspace {
     // ------------------------------------------------------------------------------------------- helpers' menu
     /// The status bar's item for the file's language helper: its name and state; a tap opens the helpers' menu.
     pub fn lsp_chip(&self, t: &Theme, li: Option<&lsp::Lang>, st: Option<Status>, _lkey: Option<String>, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let li = li?;
+        let li = li?; let root = self.project().map(|p| p.root.clone()).unwrap_or_default(); let lang = crate::ui::installui::lang_of_group(li.group);
+        // (0.18.2) being installed: its own item says how far it is
+        if lang.is_some_and(|l| self.inst_runs(&root, l)) { return None }
+        // "PHP: not installed": a tap asks again, Install takes what the question suggests
+        if let (Some(Status::Missing(_)), Some(lang)) = (&st, lang.filter(|_| lsp::installable(li.group))) {
+            let r2 = root.clone();
+            return Some(div().flex().items_center().gap(px(8.)).child(div().id("st-lsp").relative().child(probe("st-lsp")).cursor_pointer().flex().items_center().gap(px(8.)).hover(|s| s.text_color(t.tx)).child(div().size(px(7.)).rounded(px(4.)).bg(t.fa)).child(format!("{}: not installed", crate::core::installs::lang_name(lang)))
+                    .on_click(cx.listener(move |w, _, _, cx| w.inst_ask(&root, lang, None, true, None, cx))))
+                .child(div().id("st-lsp-install").relative().child(probe("st-lsp-install")).cursor_pointer().px(px(8.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(12.)).child("Install").on_click(cx.listener(move |w, _, _, cx| w.inst_quick(&r2, lang, cx)))).into_any_element())
+        }
         let dot = match &st { Some(Status::Running) => t.green, Some(Status::Starting | Status::Installing(_)) => t.amber, Some(Status::Missing(_) | Status::Error(_)) => t.red, _ => t.fa };
-        let tail = match &st { Some(Status::Missing(_)) => " · install".to_string(), Some(Status::Starting) => " · starting".into(), Some(Status::Installing(_)) => " · setting up…".into(), Some(Status::Error(_)) => " · error".into(), Some(Status::Off) => " · off".into(), _ => String::new() };
+        let tail = match &st { Some(Status::Missing(_)) => " · not installed".to_string(), Some(Status::Starting) => " · starting".into(), Some(Status::Installing(_)) => " · installing…".into(), Some(Status::Error(_)) => " · error".into(), Some(Status::Off) => " · off".into(), _ => String::new() };
         Some(div().id("st-lsp").relative().child(probe("st-lsp")).cursor_pointer().flex().items_center().gap(px(8.)).hover(|s| s.text_color(t.tx))
             .child(if matches!(st, Some(Status::Installing(_))) { div().child(spin(11., t.amber)).into_any_element() } else { div().size(px(7.)).rounded(px(4.)).bg(dot).into_any_element() })
             .child(format!("{}{tail}", li.label))
@@ -258,27 +264,22 @@ impl Workspace {
                 if w.overlay.as_ref().is_some_and(|o| o.kind == "lsphelpers") { cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(2100)).await; let _ = w.update(cx, |w, cx| w.redraw(OVER, cx)); }).detach(); } });
         }).detach();
     }
-    /// Install a helper now (the menu's or Settings' button), where the project is.
-    pub fn install_helper(&mut self, group: &str, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let Some(r) = crate::core::lsp_recipes::recipe(group) else { return };
-        let info = lsp::Lang { lang: r.group, lang_id: "", group: r.group, label: r.label };
-        // (0.8.5) set up on purpose: "Set up … support?" may ask again another time
-        if self.saved.settings.lsp_not_now.iter().any(|g| g == r.group) { self.saved.settings.lsp_not_now.retain(|g| g != r.group); self.persist(); }
-        self.lsp.install_now(&root, info, &self.lsp_tx);
-        self.lang.report = None;
-        self.flash(&format!("Setting up {} {}— the open files use it when it is ready", r.label, if crate::core::remote::is_remote(&root) { "on the other machine " } else { "" }), cx);
+    /// The helpers' menu: Install asks (what, how big, from whom); Try again is for one the person said yes to already.
+    fn helper_again(&mut self, group: &str, failed: bool, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return }; let Some(r) = crate::core::lsp_recipes::recipe(group) else { return };
+        if failed { self.lsp.tools_changed(&root, &self.lsp_tx); return }
+        if let Some(l) = crate::ui::installui::lang_of_group(r.group) { self.overlay = None; self.inst_ask(&root, l, None, true, None, cx); }
     }
     /// (0.9.1) Cancel a helper's set-up (the status bar, the helpers' menu, Settings), where the project is.
     pub fn cancel_helper_setup(&mut self, group: &str, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let label = crate::core::lsp_recipes::recipe(group).map(|r| r.label).unwrap_or("the helper");
         self.lsp.cancel_install(&root, group);
-        self.lang.report = None;
-        self.flash(&format!("Cancelled the set-up of {label} — Install sets it up later"), cx);
+        self.inst_list_old();
+        self.flash(&format!("Cancelled the set-up of {label} — Install sets it later"), cx);
         cx.notify();
     }
-    /// Settings → Language servers: a helper on or off (off: stopped now, and never started for this language).
+    /// Settings → Languages & Tools: a helper on or off (off: stopped now, and never started for this language).
     /// (0.9.1) One that starts only where a project asks for it (Ruff) is turned on for every project with On, and
     /// off everywhere with Off; neither chosen, it follows each project's config.
     pub fn set_helper_off(&mut self, group: &str, off: bool, cx: &mut Context<Self>) {
@@ -391,9 +392,9 @@ impl Workspace {
                 Some(Status::Running) => ("running".into(), None),
                 Some(Status::Starting) => ("starting…".into(), None),
                 Some(Status::Installing(step)) => (step.clone(), Some(("lh-cancel", "Cancel"))),
-                Some(Status::Missing(_)) => ("not set up here".into(), if lsp::installable(l.group) { Some(("lh-install", "Install")) } else { None }),
+                Some(Status::Missing(_)) => ("not installed".into(), if lsp::installable(l.group) { Some(("lh-install", "Install")) } else { None }),
                 Some(Status::Error(e)) => (e.clone(), if lsp::installable(l.group) { Some(("lh-install", "Try again")) } else { None }),
-                Some(Status::Off) => ("off (Settings → Language servers)".into(), Some(("lh-on", "Turn on"))),
+                Some(Status::Off) => ("off".into(), Some(("lh-on", "Turn on"))),
                 _ => ("starts when a file of its language is opened".into(), None),
             };
             let manual = crate::core::lsp_recipes::recipe(l.group).and_then(|r| if let crate::core::lsp_recipes::Install::Manual(m) = r.install { Some(m) } else { None });
@@ -404,7 +405,7 @@ impl Workspace {
                 .child(div().text_size(px(12.)).text_color(t.fa).child("This file"))
                 .child(div().flex().items_center().gap(px(10.)).child(div().font_weight(FontWeight::MEDIUM).child(l.label))
                     .child(div().relative().child(probe("lh-state")).flex_1().min_w_0().text_size(px(13.)).text_color(if matches!(st, Some(Status::Error(_)) | Some(Status::Missing(_))) { t.red } else { t.mu }).child(txt.clone()))
-                    .when_some(btn, |d, (id, label)| { let g2 = g.clone(); let on = id == "lh-on"; let cancel = id == "lh-cancel"; d.child(if cancel { ghost(t) } else { primary(t) }.id(id).relative().child(probe(id)).flex().items_center().child(label).on_click(cx.listener(move |w, _, _, cx| { if cancel { w.cancel_helper_setup(&g2, cx); } else if on { w.set_helper_off(&g2, false, cx); } else { w.install_helper(&g2, cx); } cx.notify(); }))) })
+                    .when_some(btn, |d, (id, label)| { let g2 = g.clone(); let failed = label == "Try again"; let on = id == "lh-on"; let cancel = id == "lh-cancel"; d.child(if cancel { ghost(t) } else { primary(t) }.id(id).relative().child(probe(id)).flex().items_center().child(label).on_click(cx.listener(move |w, _, _, cx| { if cancel { w.cancel_helper_setup(&g2, cx); } else if on { w.set_helper_off(&g2, false, cx); } else { w.helper_again(&g2, failed, cx); } cx.notify(); }))) })
                     .when_some(url, |d, u| d.child(ghost(t).id("lh-runtime").flex().items_center().child("Get it").on_click(move |_, _, cx| cx.open_url(&u)))))
                 .when_some(manual.filter(|_| matches!(st, Some(Status::Missing(_)))), |d, m| d.child(div().text_size(px(12.5)).text_color(t.mu).child(m.to_string())))
                 // (0.9.1) a copy passed over for its version: why Tern uses its own
@@ -424,59 +425,6 @@ impl Workspace {
             .child(ghost(t).id("lh-settings").relative().child(probe("lh-settings")).flex().items_center().child("Settings…").on_click(cx.listener(|w, _, window, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "lsp".into(); } w.redraw(OVER, cx); }))).into_any_element());
         modal.child(div().h(px(48.)).flex_none().flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Language helpers")).child(kbd(t, "esc")))
             .child(div().id("lh-list").overflow_y_scroll().flex().flex_col().children(body)).into_any_element()
-    }
-
-    // ------------------------------------------------------------------------------------------- Settings
-    /// Settings → Language servers' rows: every helper Tern knows, whether it is here (where the project is), Install,
-    /// its memory, and On / Off.
-    pub fn lsp_settings_rows(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
-        let java = self.lsp.java_home.lock().unwrap().get(&root).cloned().unwrap_or_default();
-        let fresh = self.lang.report.as_ref().is_some_and(|(r, at, _)| *r == root && at.elapsed() < std::time::Duration::from_secs(8));
-        if !fresh && !self.lang.report_pending {
-            self.lang.report_pending = true;
-            let (r2, j2) = (root.clone(), java.clone());
-            cx.spawn(async move |w, cx| {
-                let v = cx.background_executor().spawn(async move { crate::core::lsp_recipes::report_any(&r2, &j2) }).await;
-                let _ = w.update(cx, |w, cx| { w.lang.report_pending = false; w.lang.report = Some((root, std::time::Instant::now(), v)); w.redraw(OVER, cx); });
-            }).detach();
-        }
-        let Some((_, _, v)) = self.lang.report.clone() else { return div().py(px(10.)).text_size(px(13.)).text_color(t.mu).child(if crate::core::remote::is_remote(&self.project().map(|p| p.root.clone()).unwrap_or_default()) { "Asking the other machine…" } else { "Looking for the helpers…" }).into_any_element() };
-        if let Some(e) = v["error"].as_str() { return div().py(px(10.)).text_size(px(13.)).text_color(t.red).child(e.to_string()).into_any_element() }
-        let off = self.saved.settings.lsp_off.clone(); let on_all = self.saved.settings.lsp_on.clone();
-        // the languages of the open files first (the ones in use), then the rest in Tern's order
-        let used: HashSet<&'static str> = self.editors.docs.keys().filter_map(|p| lsp::lang_info(p)).map(|i| i.group).collect();
-        let mut list = v.as_array().cloned().unwrap_or_default();
-        list.sort_by_key(|r| !used.contains(r["group"].as_str().unwrap_or("")));
-        let rows = list.into_iter().map(|r| {
-            let g = r["group"].as_str().unwrap_or("").to_string();
-            // (0.9.1) Ruff: off where the project does not configure it, unless turned on for all
-            let auto_off = r["auto_off"] == true && !on_all.contains(&g) && !off.contains(&g);
-            let is_off = off.contains(&g) || auto_off;
-            let inst = &r["install"];
-            let state: (String, gpui_kit::Hsla) = if auto_off { ("off here: no Ruff config in this project".into(), t.fa) }
-                else if is_off { ("off".into(), t.fa) }
-                else if inst["state"] == "running" { (inst["step"].as_str().unwrap_or("setting up…").to_string(), t.amber) }
-                else if r["found"].is_string() { ("installed".into(), t.green) }
-                else if inst["state"] == "failed" { (inst["error"].as_str().unwrap_or("the set-up failed").to_string(), t.red) }
-                else if r["missing"].as_str().is_some_and(|m| m.starts_with("not-needed")) { ("only in Laravel projects (artisan)".into(), t.fa) }
-                else if r["missing"].as_str().is_some_and(|m| !m.starts_with("not-installed")) { (r["missing"].as_str().unwrap_or("").to_string(), t.red) }
-                // (0.18.2) every one is asked first, on a card when a file of the language opens
-                else { (crate::core::lsp_recipes::download_words(&g).map_or("not installed".into(), |w| format!("not installed: {w}")), t.mu) };
-            let can_install = !is_off && !r["found"].is_string() && inst["state"] != "running" && lsp::installable(&g) && !r["missing"].as_str().is_some_and(|m| m.starts_with("not-needed")) && r["old"] != true;
-            let (g1, g2) = (g.clone(), g.clone());
-            div().flex().flex_col().gap(px(3.)).border_b_1().border_color(t.bd).py(px(8.))
-                .child(div().flex().items_center().gap(px(10.))
-                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(14.)).text_color(t.tx).child(format!("{} · {}", r["language"].as_str().unwrap_or(""), r["label"].as_str().unwrap_or(""))))
-                        .child(div().relative().child(probe(format!("lsp-state-{g}"))).flex().items_center().gap(px(6.)).text_size(px(12.5)).text_color(state.1).child(div().size(px(7.)).flex_none().rounded(px(4.)).bg(state.1)).child(div().flex_1().min_w_0().child(state.0))))
-                    .when(can_install, |d| d.child(primary(t).id(SharedString::from(format!("inst-{g}"))).relative().child(probe(format!("inst-{g}"))).flex().items_center().child("Install").on_click(cx.listener(move |w, _, _, cx| w.install_helper(&g1, cx)))))
-                    .when(inst["state"] == "running", |d| { let g3 = g.clone(); d.child(ghost(t).id(SharedString::from(format!("cancel-{g}"))).relative().child(probe(format!("cancel-{g}"))).flex().items_center().child("Cancel").on_click(cx.listener(move |w, _, _, cx| w.cancel_helper_setup(&g3, cx)))) })
-                    .child(div().id(SharedString::from(format!("lsp-off-{g}"))).relative().child(probe(format!("lsp-off-{g}"))).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).bg(t.island2).text_color(if is_off { t.mu } else { t.tx })
-                        .child(if is_off { "Off" } else { "On" }).on_click(cx.listener(move |w, _, _, cx| { w.set_helper_off(&g2, !is_off, cx); }))))
-                .child(div().text_size(px(12.)).text_color(t.fa).child(format!("Memory: {}", r["note"].as_str().unwrap_or(""))))
-                .when_some(r["why"].as_str().map(str::to_string), |d, why| d.child(div().text_size(px(12.)).text_color(t.mu).child(why)))
-        }).collect::<Vec<_>>();
-        div().flex().flex_col().children(rows).into_any_element()
     }
 
     // ------------------------------------------------------------------------------------------- commands

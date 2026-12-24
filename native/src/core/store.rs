@@ -128,13 +128,10 @@ pub struct Settings {
     #[serde(rename = "parallelBuilds", default = "auto")] pub parallel_builds: String,
     #[serde(rename = "javaHome", default)] pub java_home: String,
     #[serde(rename = "androidHome", default)] pub android_home: String,
-    /// (0.8.4) language helpers turned off in Settings → Language servers (their groups: "php", "ts", …)
+    /// (0.8.4) language helpers turned off in Settings → Languages & Tools (their groups: "php", "ts", …)
     #[serde(rename = "lspOff", default, skip_serializing_if = "Vec::is_empty")] pub lsp_off: Vec<String>,
     /// (0.9.1) helpers that start only where a project asks for them (Ruff: its config) turned on for every project
     #[serde(rename = "lspOn", default, skip_serializing_if = "Vec::is_empty")] pub lsp_on: Vec<String>,
-    /// (0.8.5) "Not now" on "Set up … support?" (a big helper download): not asked again for these groups until set
-    /// up from Settings → Language servers
-    #[serde(rename = "lspNotNow", default, skip_serializing_if = "Vec::is_empty")] pub lsp_not_now: Vec<String>,
     /// The first-launch offer of the `tern` command was answered (added or "Not now"): it is not made again.
     #[serde(rename = "cliAsked", default)] pub cli_asked: bool,
     /// Keep the Mac awake: "off", "on" (screen too), "system" (the screen may sleep)

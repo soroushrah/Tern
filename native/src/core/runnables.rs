@@ -791,7 +791,7 @@ mod tests {
         let flake = tmp("flake", &[("setup.cfg", "[flake8]\nmax-line-length = 100\n"), ("a.py", "")]);
         let rp = |d: &Path| d.to_string_lossy().to_string();
         assert_eq!(crate::core::lsp_recipes::extra_groups(&rp(&ruff), &format!("{}/a.py", rp(&ruff))), vec!["ruff"]);
-        // (0.9.1 review) no Ruff config: Ruff only when the user turns it on (Settings → Language servers)
+        // (0.9.1 review) no Ruff config: Ruff only when the user turns it on (Settings → Languages & Tools)
         assert!(crate::core::lsp_recipes::extra_groups(&rp(&plain), &format!("{}/a.py", rp(&plain))).is_empty(), "no Ruff config: no Ruff");
         assert!(crate::core::lsp_recipes::extra_groups(&rp(&black), &format!("{}/a.py", rp(&black))).is_empty() && crate::core::lsp_recipes::extra_groups(&rp(&flake), &format!("{}/a.py", rp(&flake))).is_empty());
         let r = crate::core::lsp_recipes::recipe("ruff").unwrap();

@@ -57,7 +57,7 @@ pub struct Recipe {
     pub id: &'static str,
     /// the server group (one server per project and group): also its key in Settings
     pub group: &'static str,
-    /// the language(s), as Settings → Language servers names them
+    /// the language(s), as Settings → Languages & Tools names them
     pub language: &'static str,
     /// the server's name
     pub label: &'static str,
@@ -240,7 +240,7 @@ pub fn uses_ruff(root: &Path) -> bool {
     py.contains("[tool.ruff") || root.join("ruff.toml").is_file() || root.join(".ruff.toml").is_file()
 }
 /// Helpers that run only where a project asks for them (Ruff) and that the user turned on for every project
-/// (Settings → Language servers: the window says so with `set_user_on`).
+/// (Settings → Languages & Tools: the window says so with `set_user_on`).
 /// (tests: each test thread its own, as tests run side by side)
 #[cfg(not(test))] static USER_ON: Mutex<Vec<String>> = Mutex::new(Vec::new());
 #[cfg(test)] thread_local! { static USER_ON: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
@@ -889,7 +889,7 @@ pub fn rss_kb(pid: u32) -> Option<u64> {
 /// "612 MB", "1.4 GB".
 pub fn mem_text(kb: u64) -> String { if kb >= 1024 * 1024 { format!("{:.1} GB", kb as f64 / 1048576.0) } else { format!("{} MB", (kb + 512) / 1024) } }
 
-/// For Settings → Language servers on any machine: each recipe, and whether its server is here.
+/// For Settings → Languages & Tools on any machine: each recipe, and whether its server is here.
 pub fn report(root: &str, java_home: &str) -> Value {
     Value::Array(groups().filter_map(engine_here).map(|r| {
         let f = find(r.group, root, java_home);

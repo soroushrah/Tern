@@ -295,12 +295,12 @@ impl Workspace {
     pub fn organize_then_format(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let (org, fmt) = (self.saved.settings.organize_imports_on_save, self.saved.settings.format_on_save);
         let tern_fmt = tern_formats(&path);
-        let (Some(root), Some(st), Some(info)) = (self.project().map(|p| p.root.clone()), self.editors.docs.get(&path).map(|d| d.state.clone()), crate::core::lsp::lang_info(&path)) else { if fmt { self.reformat_path(path, cx); } return };
+        let (Some(root), Some(st), Some(info)) = (self.project().map(|p| p.root.clone()), self.editors.docs.get(&path).map(|d| d.state.clone()), crate::core::lsp::lang_info(&path)) else { if fmt { self.reformat_saved(path, cx); } return };
         let mut servers: Vec<std::sync::Arc<crate::core::lsp::Server>> = self.lsp.server(&root, &path, &self.lsp_tx).into_iter().collect();
         servers.extend(self.lsp.extras(&root, &path, &self.lsp_tx).into_iter().filter(|s| crate::core::lsp_ask::helps(s.group, "textDocument/formatting")));
         let organizers: Vec<_> = if org { servers.iter().filter(|s| s.can("codeActionProvider")).cloned().collect() } else { vec![] };
         let formatter = if fmt && !tern_fmt { servers.iter().find(|s| s.can("documentFormattingProvider")).cloned() } else { None };
-        if organizers.is_empty() && formatter.is_none() { if fmt && tern_fmt { self.reformat_path(path, cx); } return }
+        if organizers.is_empty() && formatter.is_none() { if fmt && tern_fmt { self.reformat_saved(path, cx); } return }
         let text = st.read(cx).text().clone(); let t = text.to_string();
         for s in &servers { s.sync(&path, info.lang_id, &t); }
         let end = crate::ui::lspui::lsp_pos(&text, text.len());
@@ -320,7 +320,7 @@ impl Workspace {
             let text = w.update_in(cx, |w, window, cx| {
                 // the helper's places are for the text it was given: typed since, they would land in the wrong place
                 if let Some(e) = edit { if answer_applies(&t, now(w, cx).as_deref()) { if w.apply_workspace_edit(&e, window, cx) > 0 { save(w, cx); } } else { w.flash(SKIPPED, cx); return None } }
-                if fmt && tern_fmt { w.reformat_path(p2.clone(), cx); }
+                if fmt && tern_fmt { w.reformat_saved(p2.clone(), cx); }
                 now(w, cx)
             }).ok().flatten();
             // the helper's formatting, on the text as it is now, indented as the file is (.editorconfig, else its lines)

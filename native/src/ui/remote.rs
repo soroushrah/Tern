@@ -681,7 +681,15 @@ impl Workspace {
     }
     /// Turn Claude's browser on a server on or off (it installs there first: a minute).
     pub fn remote_browser(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
-        self.flash(if on { "Turning on Claude's browser there (installing Chromium first: a minute)…" } else { "Turning off Claude's browser there…" }, cx);
+        // (0.18.2) its Chromium is installed only after a yes: asked when it is not there
+        if !on { self.remote_browser_set(id, false, cx); return }
+        let (ask, i2) = (self.inst.ask.clone(), id.to_string()); let root = remote::join(id, "/"); let r2 = root.clone();
+        let got = cx.background_executor().spawn(async move { ask(&r2, "question", serde_json::json!({"lang": "browser", "id": "browser", "again": true})) });
+        cx.spawn(async move |w, cx| { let missing = got.await.is_ok_and(|q| !q.is_null()); let _ = w.update(cx, |w, cx| {
+            if missing { w.remote.menu = false; w.inst_ask(&root, "browser", Some("browser"), true, Some(Box::new(move |w, _, cx| w.remote_browser_set(&i2, true, cx))), cx); } else { w.remote_browser_set(&i2, true, cx); } }); }).detach();
+    }
+    fn remote_browser_set(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
+        self.flash(if on { "Turning on Claude's browser there…" } else { "Turning off Claude's browser there…" }, cx);
         let i2 = id.to_string();
         cx.spawn(async move |w, cx| {
             let i3 = i2.clone();

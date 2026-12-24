@@ -254,11 +254,11 @@ impl Workspace {
         if crate::core::remote::is_remote(&path) { self.reformat_remote(root, path, cx); return }
         // (tests: a formatter looked for, set up or run on this device)
         #[cfg(test)] LOCAL_FORMATS.with(|n| n.set(n.get() + 1));
-        if crate::core::files::formatters::formatter_for(std::path::Path::new(&root), std::path::Path::new(&path)).is_none() { self.flash("Setting up the formatter (first time only)…", cx); }
-        let (p2, r2) = (path.clone(), root.clone());
+        if crate::core::files::formatters::formatter_for(std::path::Path::new(&root), std::path::Path::new(&path)).is_none() { self.flash("Formatting…", cx); }
+        let (p2, r2) = (path.clone(), root.clone()); let (p3, r3) = (path, root);
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn(async move { futures::executor::block_on(crate::core::files::formatters::format_file(r2, p2)) }).await;
-            let _ = w.update(cx, |w, cx| { match r { Ok(tool) => { w.reload_clean(cx); w.flash(&format!("Formatted with {tool}"), cx); } Err(e) => w.flash(&e.chars().take(140).collect::<String>(), cx) } w.refresh_git(); });
+            let _ = w.update(cx, |w, cx| { match r { Ok(tool) => { w.reload_clean(cx); w.inst.saves.remove(&p3); w.flash(&format!("Formatted with {tool}"), cx); } Err(e) => w.not_formatted(&r3, &p3, &e, cx) } w.refresh_git(); });
         }).detach();
     }
 
@@ -278,10 +278,16 @@ impl Workspace {
                     // (the save that went first may not be answered yet: text equal to what was sent counts as saved)
                     let sent_now = w.editors.docs.get(&path).is_some_and(|d| { let t = d.state.read(cx).value().to_string(); w.editors.sent.get(&path).is_some_and(|v| v.iter().any(|s| *s == t)) });
                     if w.editors.docs.contains_key(&path) && (!w.editors.is_dirty(&path, cx) || sent_now) { w.remote.take_theirs.insert(path.clone()); crate::core::remote::read_async(&path); }
-                    w.flash(&format!("Formatted with {}", v), cx);
+                    w.inst.saves.remove(&path); w.flash(&format!("Formatted with {}", v), cx);
                 }
-                Err(e) => w.flash(&e.chars().take(140).collect::<String>(), cx) } w.refresh_git(); cx.notify(); });
+                Err(e) => w.not_formatted(&root, &path, &e, cx) } w.refresh_git(); cx.notify(); });
         }).detach();
+    }
+    /// The same after a save (Settings: Reformat on save).
+    pub fn reformat_saved(&mut self, path: String, cx: &mut Context<Self>) { self.inst.saves.insert(path.clone()); self.reformat_path(path, cx); }
+    /// Not formatted: its formatter is missing (asked, and formatted once it is there), or why.
+    fn not_formatted(&mut self, root: &str, path: &str, e: &str, cx: &mut Context<Self>) {
+        let p = path.to_string(); let soft = self.inst.saves.remove(path); if !self.tool_missing(root, e, soft, move |w, _, cx| w.reformat_path(p, cx), cx) || soft { self.flash(&e.chars().take(140).collect::<String>(), cx); }
     }
 
     fn editor_cmd(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
