@@ -178,7 +178,7 @@ impl Workspace {
         let menu_open = st.read(cx).completion_menu_state().open;
         if let Some(s) = self.gx.snip.session.as_ref().filter(|s| s.path == path) {
             if key == "escape" { if !menu_open { self.snip_end(cx); } return false }
-            // (a list the typing opened does not keep Tab from moving on)
+            // (0.18.2: an open list takes Tab before this, `gx_install`; ⇧Tab closes it and goes back)
             if menu_open { st.update(cx, |x, cx| x.dismiss_completion_overlay(cx)); }
             let sel = st.read(cx).selected_range();
             let inside = s.stops.iter().any(|x| x.ranges.iter().any(|r| sel.start >= r.start && sel.end <= r.end));
@@ -189,14 +189,26 @@ impl Workspace {
             return true
         }
         if key != "tab" || shift { return false }
-        let (cur, before) = { let s = st.read(cx); if !s.selected_range().is_empty() { return false } let cur = s.cursor(); let text = s.text(); let row = text.offset_to_point(cur).row; (cur, text.slice(text.line_start_offset(row)..cur).to_string()) };
-        let all = self.snip_all(&path); let refs: Vec<&Snippet> = all.iter().collect();
-        let Some((sn, n)) = snippets::at_prefix(&refs, &before) else { return false };
-        let body = sn.body.clone();
+        let Some((body, n)) = self.snip_prefix(&path, &st, cx) else { return false };
+        let cur = st.read(cx).cursor();
         // the completion list for the same word goes (Tab took the snippet)
         if menu_open { st.update(cx, |x, cx| x.dismiss_completion_overlay(cx)); }
         self.snip_insert(&path, &st, &body, cur - n..cur, "", None, window, cx);
         true
+    }
+
+    /// The snippet whose prefix the text before the cursor ends with: its body and the prefix's length.
+    fn snip_prefix(&self, path: &str, st: &Entity<EditorState>, cx: &App) -> Option<(String, usize)> {
+        let s = st.read(cx); if !s.selected_range().is_empty() { return None }
+        let cur = s.cursor(); let text = s.text(); let row = text.offset_to_point(cur).row;
+        let before = text.slice(text.line_start_offset(row)..cur).to_string();
+        let all = self.snip_all(path); let refs: Vec<&Snippet> = all.iter().collect();
+        snippets::at_prefix(&refs, &before).map(|(sn, n)| (sn.body.clone(), n))
+    }
+    /// Tab after a snippet's whole prefix, outside a snippet: that snippet (even while the suggestions are open).
+    pub fn snip_at_prefix(&self, cx: &App) -> bool {
+        let Some((path, st)) = self.active_doc() else { return false };
+        self.gx.snip.session.as_ref().is_none_or(|s| s.path != path) && self.snip_prefix(&path, &st, cx).is_some()
     }
 
     /// Put a snippet in place of `replace` (`indent`: Surround's own indentation, the text then starts with it) and go

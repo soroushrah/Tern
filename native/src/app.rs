@@ -279,6 +279,10 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
     ] }]
 }
 
+/// The toolkit, once: `gpui_kit::init` starts gpui-component too. (0.18.2: it was started again after it, so every key of
+/// its lists was registered twice and one arrow moved two rows.) The app, the UI tests and the tour all start it here.
+pub(crate) fn toolkit(cx: &mut App) { gpui_kit::init(cx); }
+
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     let waits = core::instance::init(&args);
@@ -296,8 +300,7 @@ pub fn run() {
         if let Some(ws) = ws { ws.read(cx).wins_reopen(); }
         if let Some(w) = main { let _ = w.update(cx, |_, window, _| window.activate_window()); } });
     app.run(move |cx: &mut App| {
-        gpui_kit::init(cx);
-        gpui_component::init(cx);
+        toolkit(cx);
         let Some(number) = waits else { return start(open, cx) };
         // (0.18.1) the Tern before this one is still saving: said in a small window until it is gone
         let shown = waiting_window(cx);

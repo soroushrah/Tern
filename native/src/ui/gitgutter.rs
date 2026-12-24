@@ -62,6 +62,8 @@ pub struct GitxUi {
     /// git's state may have changed (a save, a commit, Review): the bars are compared again
     pub head_dirty: bool,
     installed: bool,
+    /// an arrow chose a row of the editor's open list (the next key is Enter, Tab or something else)
+    pub list_moved: bool,
     /// snippets: the session, the pickers, the project's sets (ui/snippetsui.rs)
     pub snip: crate::ui::snippetsui::SnipUi,
 }
@@ -85,7 +87,19 @@ pub fn hunk_at(hunks: &[Hunk], row: usize) -> Option<usize> {
     hunks.iter().position(|h| if h.kind == Kind::Deleted { row == h.start || row + 1 == h.start } else { row >= h.start && row < h.start + h.len })
 }
 
+/// The list open at the cursor you type at.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum EditorList { Suggestions, Fixes, Console }
+
 impl Workspace {
+    /// The open list of the editor (or database console) that has the keyboard.
+    pub fn list_open(&self, window: &Window, cx: &gpui_kit::App) -> Option<EditorList> {
+        if self.db_list_open(window, cx) { return Some(EditorList::Console) }
+        let p = self.project()?.active.as_ref()?;
+        let s = self.editors.docs.get(p)?.state.read(cx);
+        if !gpui_kit::Focusable::focus_handle(s, cx).is_focused(window) { return None }
+        if s.completion_menu_state().open { Some(EditorList::Suggestions) } else if s.code_action_menu_state().open { Some(EditorList::Fixes) } else { None }
+    }
     /// Once at start: the snippet keys (Tab, ⇧Tab, Esc in a snippet; Tab after a prefix).
     pub fn gx_install(&mut self, cx: &mut Context<Self>) {
         if self.gx.installed { return }
@@ -94,23 +108,24 @@ impl Workspace {
         let weak = cx.weak_entity();
         cx.intercept_keystrokes(move |ev, window, cx| {
             let k = &ev.keystroke; let m = &k.modifiers;
-            // (0.9.1 review) Enter in the editor's quick-fix or completion list: gpui-component's lists let the key go
-            // on after choosing, so it was also typed as a new line (a quick fix then applied to the wrong text, or,
-            // now, was refused as made for an older text; a completion got a new line after it). The key is taken
-            // here and only the list's Enter action is sent.
-            // (0.14.0) Enter or Tab in a database console's completion list: its choice
-            if (k.key == "enter" || k.key == "tab") && !(m.platform || m.control || m.alt || m.shift) {
-                if let Some(ws) = weak.upgrade() { if ws.read(cx).db_list_open(window, cx) { cx.stop_propagation(); window.dispatch_action(Box::new(gpui_component::input::Enter { secondary: false, shift: false }), cx); return } }
-            }
-            if k.key == "enter" && !(m.platform || m.control || m.alt || m.shift) {
-                let Some(ws) = weak.upgrade() else { return };
-                let open = { let w = ws.read(cx); w.project().and_then(|p| p.active.clone()).and_then(|p| w.editors.docs.get(&p).map(|d| d.state.clone())) }
-                    .is_some_and(|st| { let s = st.read(cx); s.code_action_menu_state().open || s.completion_menu_state().open });
-                if open { cx.stop_propagation(); window.dispatch_action(Box::new(gpui_component::input::Enter { secondary: false, shift: false }), cx); }
-                return
-            }
-            if !(k.key == "tab" || k.key == "escape") || m.platform || m.control || m.alt { return }
+            // The open list of the editor or the database console you type in: Enter, and Tab in a suggestion list, choose
+            // its row. (0.9.1 review) gpui-component's lists let the key go on after choosing, so it was also typed; the
+            // key is taken here and only the list's Enter action is sent.
+            let plain = !(m.platform || m.control || m.alt || m.shift);
             let Some(ws) = weak.upgrade() else { return };
+            if plain && (k.key == "enter" || k.key == "tab") {
+                let list = ws.read(cx).list_open(window, cx);
+                let moved = ws.update(cx, |w, _| std::mem::take(&mut w.gx.list_moved));
+                let choose = match list { None => false, Some(EditorList::Fixes) => k.key == "enter", Some(EditorList::Console) => true,
+                    // (a snippet's whole prefix and Tab is that snippet, unless another row was chosen)
+                    Some(EditorList::Suggestions) => k.key == "enter" || moved || !ws.read(cx).snip_at_prefix(cx) };
+                if choose { cx.stop_propagation(); window.dispatch_action(Box::new(gpui_component::input::Enter { secondary: false, shift: false }), cx); return }
+                if k.key == "enter" { return }
+            } else if k.key == "up" || k.key == "down" {
+                if plain && ws.read(cx).list_open(window, cx).is_some() { ws.update(cx, |w, _| w.gx.list_moved = true); }
+                return
+            } else if ws.read(cx).gx.list_moved { ws.update(cx, |w, _| w.gx.list_moved = false); }
+            if !(k.key == "tab" || k.key == "escape") || m.platform || m.control || m.alt { return }
             if ws.read(cx).key_rec.is_some() { return }
             let (key, shift) = (k.key.clone(), m.shift);
             if ws.update(cx, |w, cx| w.snip_key(&key, shift, window, cx)) { cx.stop_propagation(); }

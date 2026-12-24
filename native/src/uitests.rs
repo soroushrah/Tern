@@ -57,7 +57,7 @@ pub fn open_sized(cx: &mut TestAppContext, st: serde_json::Value, w: f32, hgt: f
     unsafe { std::env::set_var("TERN_NO_ENGINE", "1"); } // never reach a real Claude from UI tests
     // never your clipboard or your Trash
     unsafe { std::env::set_var("TERN_PASTEBOARD", format!("tern-uitest-{}", std::process::id())); std::env::set_var("TERN_TRASH_DIR", std::env::temp_dir().join(format!("tern-uitest-trash-{}", std::process::id()))); }
-    cx.update(|cx| { gpui_kit::init(cx); gpui_component::init(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx); crate::ui::choice::bind_keys(cx); crate::ui::webpanel::bind_keys(cx); crate::ui::actions::bind(cx, &crate::core::keymap::load().0);
+    cx.update(|cx| { crate::app::toolkit(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx); crate::ui::choice::bind_keys(cx); crate::ui::webpanel::bind_keys(cx); crate::ui::actions::bind(cx, &crate::core::keymap::load().0);
         let _ = cx.text_system().add_fonts(crate::assets::FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()); });
     let mut ws = None;
     let h = cx.open_window(size(px(w), px(hgt)), |window, cx| { let w = cx.new(|cx| Workspace::new(None, window, cx)); ws = Some(w.clone()); let root = crate::ui::wins::PanelWin::main(w, cx); gpui_component::Root::new(root, window, cx) });
@@ -10521,6 +10521,78 @@ fn enter_in_the_completion_list_only_chooses(cx: &mut TestAppContext) {
     press(cx, h, "enter");
     gx_settle(cx, h);
     assert_eq!(ed(cx, &ws, &path), "for (const item of items) {\n    \n}", "the snippet, no extra line");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// (0.18.2) One press of an arrow is one row, in the suggestion list and in the quick-fix list: the toolkit's keys were
+/// registered twice, and a list lets its key go on, so the second registration moved it again.
+#[gpui_kit::test]
+fn an_arrow_moves_one_row_in_the_editors_lists(cx: &mut TestAppContext) {
+    let (h, ws, path, root) = gx_open(cx, "list-arrows", "app.ts", "", false);
+    list_snippets(cx, h, &ws, &[("aqa", "ONE"), ("aqb", "TWO"), ("aqc", "THREE"), ("aqd", "FOUR")]);
+    let labels = list_typed(cx, h, &ws, &path, "aq");
+    assert_eq!(labels, ["aqa", "aqb", "aqc", "aqd"]);
+    press(cx, h, "down"); press(cx, h, "enter"); gx_settle(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "TWO", "one press, one row");
+    input(cx, h, "\n"); list_typed(cx, h, &ws, &path, "aq");
+    for k in ["down", "down", "up", "down", "enter"] { press(cx, h, k); } gx_settle(cx, h);
+    assert!(ed(cx, &ws, &path).ends_with("THREE"), "down, down, up, down: the third: {:?}", ed(cx, &ws, &path));
+
+    // the quick-fix list
+    struct Fixes(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+    impl gpui_component::input::CodeActionProvider for Fixes {
+        fn id(&self) -> SharedString { "test-fixes".into() }
+        fn code_actions(&self, _: Entity<gpui_component::input::EditorState>, _: std::ops::Range<usize>, _: &mut gpui_kit::Window, _: &mut gpui_kit::App) -> gpui_kit::Task<anyhow::Result<Vec<lsp_types::CodeAction>>> {
+            gpui_kit::Task::ready(Ok(["one", "two", "three", "four"].map(|t| lsp_types::CodeAction { title: t.into(), ..Default::default() }).to_vec()))
+        }
+        fn perform_code_action(&self, _: Entity<gpui_component::input::EditorState>, a: lsp_types::CodeAction, _: bool, _: &mut gpui_kit::Window, _: &mut gpui_kit::App) -> gpui_kit::Task<anyhow::Result<()>> { self.0.borrow_mut().push(a.title); gpui_kit::Task::ready(Ok(())) }
+    }
+    let done = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let st = gx_state(cx, &ws, &path);
+    cx.update_window(h, |_, window, cx| { st.update(cx, |s, _| s.lsp_mut().code_action_providers = vec![std::rc::Rc::new(Fixes(done.clone()))]); window.dispatch_action(Box::new(gpui_component::input::ToggleCodeActions), cx); }).unwrap();
+    gx_settle(cx, h);
+    assert!(cx.read(|cx| st.read(cx).code_action_menu_state().open), "the quick fixes are open");
+    press(cx, h, "down"); press(cx, h, "enter"); gx_settle(cx, h);
+    assert_eq!(*done.borrow(), ["two"], "one press, one row");
+    let _ = std::fs::remove_dir_all(&root);
+}
+fn list_snippets(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, list: &[(&str, &str)]) {
+    let list: Vec<serde_json::Value> = list.iter().map(|(p, b)| json!({"lang": "typescript", "name": p, "prefix": p, "body": b})).collect();
+    cx.update(|cx| ws.update(cx, |w, _| { w.saved.settings.user_snippets = serde_json::from_value(json!(list)).unwrap(); w.snip_user_changed(); }));
+    frame(cx, h);
+}
+/// Type, wait for the suggestion list, and say what it offers.
+fn list_typed(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, path: &str, t: &str) -> Vec<String> {
+    input(cx, h, t); gx_settle(cx, h);
+    cx.read(|cx| { let s = ws.read(cx).editors.docs[path].state.read(cx).completion_menu_state(); assert!(s.open, "the list is open"); s.items.iter().map(|i| i.label.clone()).collect() })
+}
+
+/// (0.18.2) Tab accepts a suggestion as Enter does. In a snippet, Tab goes to the next field only when the list is
+/// closed; a snippet's whole prefix and Tab still expands that snippet, unless another row was chosen.
+#[gpui_kit::test]
+fn tab_accepts_a_suggestion_and_then_goes_on_in_the_snippet(cx: &mut TestAppContext) {
+    let (h, ws, path, root) = gx_open(cx, "list-tab", "app.ts", "", false);
+    list_snippets(cx, h, &ws, &[("aqa", "ONE"), ("aqb", "TWO"), ("zcall", "f(${1:a}, ${2:b})$0"), ("zz", "SHORT"), ("zzlong", "LONG")]);
+    list_typed(cx, h, &ws, &path, "aq");
+    press(cx, h, "down"); press(cx, h, "tab"); gx_settle(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "TWO", "Tab took the chosen row, and typed nothing else");
+    let clear = |cx: &mut TestAppContext| { press(cx, h, "cmd-a"); press(cx, h, "backspace"); gx_settle(cx, h); };
+    // inside a snippet: the open list first, then the next field
+    clear(cx);
+    list_typed(cx, h, &ws, &path, "zcal"); press(cx, h, "tab"); gx_settle(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "f(a, b)");
+    list_typed(cx, h, &ws, &path, "aq"); press(cx, h, "tab"); gx_settle(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "f(ONE, b)", "the list's row");
+    assert_eq!(cx.read(|cx| ws.read(cx).gx.snip.session.as_ref().map(|s| s.cur)), Some(0), "still in the first field");
+    press(cx, h, "tab"); input(cx, h, "x"); gx_settle(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "f(ONE, x)", "the list is closed: the next field");
+    // a whole prefix: its snippet, as always; another row chosen: that one
+    clear(cx);
+    list_typed(cx, h, &ws, &path, "zz"); press(cx, h, "tab"); gx_settle(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "SHORT");
+    clear(cx);
+    list_typed(cx, h, &ws, &path, "zz"); press(cx, h, "down"); press(cx, h, "tab"); gx_settle(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "LONG", "the row that was chosen");
     let _ = std::fs::remove_dir_all(&root);
 }
 
