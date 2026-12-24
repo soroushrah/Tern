@@ -98,3 +98,11 @@ Only bugs a new feature can bring back, one short line each. A bug that its own 
 70. Names with spaces, brackets, accents and other scripts open, search and rename right.
 71. A path or link opens the same way everywhere, at its line, in the session's own copy.
 72. Files changed outside Tern show by themselves, in the tree, tabs and language helpers.
+
+## Language helpers
+
+73. While a helper reads the project, go to and usages say so: never equal names shown as the answer.
+74. A project in a subfolder gets its own helper there, with its own packages and environment.
+75. Usages cover the whole project, also when its own config limits what a checker reads.
+76. The helper someone has stays, and is never written over, until they choose another.
+77. A rename, quick fix or file move changes all its files or none, with one Undo.
