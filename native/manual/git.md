@@ -59,11 +59,11 @@ Tern keeps versions of every file of a project, git or not, on the machine that 
 - Open: rail Review button, "Review Changes" (default ⌘⌥D; the user can change it in Settings → Shortcuts), tern_open `{"view": "review"}` or tern_action Tern.ReviewChanges. Pressing it again (or "← Back to editor") returns to the Editor.
 - Default content: the working tree against HEAD, with untracked files shown as new files. (0.15.0) New files inside a
   dependency folder (`.venv`, `node_modules`…, by name) or a folder with more new files than the Git status limit are
-  left out; new files over 2 MB or binary show as "Binary files … differ". Tern makes the new files' diffs itself
+  left out; new files over 2 MB or binary show as "Binary files … differ". (0.18.2) All changes together have a limit too: past it each file still shows its first lines and its real +N −M ("Too large to show whole"); so does a very long line. Tern makes the new files' diffs itself
   (seconds faster with many) and in the background ("Reading the changes…"). Other contents opened from the Claude chat: one turn's changes (its checkpoint diff) or a worktree session's branch (topic claude); their title shows in the header.
 - Left: the changed files with +N / −N; click one to focus it (the others fold).
 - "Side by side" / "Unified" switches the diff layout (unified by default).
-- Empty: "No changes" / "The working tree matches HEAD."
+- Empty: "No changes" / "The working tree matches HEAD." When git could not make the diff (also on another machine): "The changes could not be read", why, and "Try Again".
 - In a project on another Mac the diff is made on that Mac ("Reading the changes…"), and revert / reject / stage / commit run there.
 
 ## Review actions (working tree vs HEAD)

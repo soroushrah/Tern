@@ -68,7 +68,7 @@ When the active tab prints a local address (`http://localhost:<port>`, `http://1
 
 ## Files dropped on a terminal (0.18.2)
 
-Their paths are typed at the prompt (quoted where a shell needs it), not run; a program that asked for pasted text (Claude, vim) gets them as a paste.
+Their paths are typed at the prompt (quoted where a shell needs it), not run; a program that asked for pasted text (Claude, vim) gets them as a paste. In a terminal of another machine a file of this device is sent there first, into the project's `.tern/attached/` (as in Claude's chat: topic chat), and the path it has there is typed.
 
 ## tern_terminal (Claude reads terminals)
 

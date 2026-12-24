@@ -92,7 +92,7 @@ pub enum RemoteUi {
     State { id: String, state: LinkState },
     Host(HostEv),
     /// Review's diff for this key
-    Patch { key: String, text: String },
+    Patch { key: String, text: Result<String, String> },
     /// a Review action done on the other Mac
     ReviewDone(Result<String, String>),
     /// a terminal on the other Mac: output (None: it ended, with its exit code)
@@ -462,6 +462,8 @@ fn send_write(p: String, t: String, force: bool, base: Option<String>) {
     if t.len() as u64 > super::fsx::MAX_FILE_BYTES {
         // (0.18.2) in pieces: a terminal's keys go between two of them; the file there is written once all of them are there
         std::thread::spawn(move || {
+            // (an older Tern there does not know pieces: all at once, as before)
+            if has_cap(&p, "big_files") == Ok(false) { ask(&path, move |hp| Op::Write { path: hp.into(), text: t, base }, move |id, r| wrote(id, r, p, t2, force, b2)); return }
             let hash = proto::text_hash(&t); let id = super::store::uid().replace(|c: char| !c.is_ascii_alphanumeric(), ""); let mut at = 0;
             let r = (|| { while at < t.len() { let mut to = (at + super::bigfile::PIECE).min(t.len()); while !t.is_char_boundary(to) { to -= 1; } call(&p, "big_save", serde_json::json!({"id": id, "at": at, "text": &t[at..to]}))?; at = to; } call(&p, "big_save", serde_json::json!({"id": id, "path": p, "base": base, "hash": hash})) })();
             if let Ok(v) = &r { *HASHED.lock().unwrap() = Some((p.clone(), t.len(), hash)); if let Some(s) = v["stamp"].as_str() { BIG_SEEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(p.clone(), s.to_string()); } }
@@ -520,7 +522,7 @@ fn flush_pending(id: &str) {
 }
 /// Review's diff of a project on another Mac; it comes back as RemoteUi::Patch under `key`.
 pub fn patch_async(root: &str, a: Option<String>, b: Option<String>, key: String) {
-    ask(root, move |hp| Op::Patch { root: hp.into(), a, b }, move |_, r| emit(RemoteUi::Patch { key, text: r.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default() }));
+    ask(root, move |hp| Op::Patch { root: hp.into(), a, b }, move |_, r| emit(RemoteUi::Patch { key, text: r.and_then(|v| v.as_str().map(str::to_string).ok_or_else(|| "?".to_string())) }));
 }
 pub fn review_act(root: &str, act: &str, file: &str, a: usize, b: usize, modified: bool) {
     let (act, file) = (act.to_string(), file.to_string());

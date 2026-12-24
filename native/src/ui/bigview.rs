@@ -26,7 +26,7 @@ pub type BigRef = Rc<RefCell<Big>>;
 pub enum Place { Top, Third, Bottom, /** only as far as needed */ Near }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Move { Up, Down, PageUp, PageDown, Left, Right, WordLeft, WordRight, Home, End, Start, Finish }
-struct Find { input: Entity<InputState>, q: String, /** a newer one was asked for */ seq: u64, busy: bool, hits: Option<(Vec<u64>, bool)>, _sub: Subscription }
+struct Find { input: Entity<InputState>, q: String, /** a newer one was asked for */ seq: u64, busy: bool, hits: Option<big::All>, /** they are being counted */ counting: bool, _sub: Subscription }
 /// A row as it was drawn: its text, and where each of its characters is in the file (none: one byte is one character).
 struct Drawn { row: Row, line: ShapedLine, map: Vec<(u32, u32)>, number: Option<u64> }
 impl Drawn {
@@ -133,7 +133,7 @@ impl Big {
         self.busy = false;
         let g = match r { Ok(g) => g, Err(e) => { self.failed = Some(e); return } }; self.failed = None;
         // written anew: another text at the same places
-        if g.id != self.id && !self.id.is_empty() { self.sel = (self.sel.0.min(g.win.size), self.sel.1.min(g.win.size)); self.sel.0 = self.sel.1; self.top = if self.ended { g.win.size } else { self.top.min(g.win.size) }; self.off = 0.; self.cols = 0; if let Some(f) = self.find.as_mut() { f.q.clear(); } }
+        if g.id != self.id && !self.id.is_empty() { self.sel = (self.sel.0.min(g.win.size), self.sel.1.min(g.win.size)); self.sel.0 = self.sel.1; self.top = if self.ended { g.win.size } else { self.top.min(g.win.size) }; self.off = 0.; self.cols = 0; if let Some(f) = self.find.as_mut() { f.hits = None; } }
         let grew = g.win.size != self.win.size; if self.ended && grew && self.goal.is_none() && !self.id.is_empty() { self.goal = Some((g.win.size, Place::Bottom)); }
         (self.win, self.before, self.lines, self.id) = (g.win, g.before, g.lines, g.id); self.note();
     }
@@ -207,7 +207,18 @@ fn ask(b: &BigRef, ws: &WeakEntity<Workspace>, k: u64, cx: &mut App) {
     let (path, have, id) = { let mut s = b.borrow_mut(); if s.busy || s.failed.is_some() { return } s.busy = true; (s.path.clone(), s.win.clone(), s.id.clone()) }; let (b, ws) = (Rc::downgrade(b), ws.clone());
     cx.spawn(async move |cx| {
         let r = cx.background_executor().spawn(async move { read(&path, k.saturating_sub(AROUND), k + AROUND, &have, &id) }).await;
-        if let Some(b) = b.upgrade() { b.borrow_mut().got(r); redraw(&ws, cx); }
+        if let Some(b) = b.upgrade() { b.borrow_mut().got(r); redraw(&ws, cx); count_hits(&b, &ws, cx); }
+    }).detach();
+}
+/// All matches are counted, once at a time: of a file that grew only the new part, of one written anew again.
+fn count_hits(b: &BigRef, ws: &WeakEntity<Workspace>, cx: &mut gpui_kit::AsyncApp) {
+    let (path, who, q, had) = { let mut s = b.borrow_mut(); let (path, who, size) = (s.path.clone(), s.who.clone(), s.size()); let Some(f) = s.find.as_mut().filter(|f| !f.busy && !f.counting && !f.q.is_empty() && f.hits.as_ref().is_none_or(|h| !h.more && h.size < size)) else { return }; f.counting = true; (path, who, f.q.clone(), f.hits.clone().unwrap_or_default()) };
+    let (b, ws, id, q2) = (Rc::downgrade(b), ws.clone(), b.borrow().id.clone(), q.clone());
+    cx.spawn(async move |cx| {
+        let all = cx.background_executor().spawn(async move { big::all(&path, &q, &who, had) }).await; let Some(b) = b.upgrade() else { return };
+        // (another text was typed, or the file was written anew meanwhile: counted again)
+        let again = { let mut s = b.borrow_mut(); let same = s.id == id; let Some(f) = s.find.as_mut() else { return }; f.counting = false; let same = same && f.q == q2; if let (Ok(v), true) = (&all, same) { f.hits = Some(v.clone()); } !same };
+        redraw(&ws, cx); if again { count_hits(&b, &ws, cx); }
     }).detach();
 }
 /// The lines are still being counted: asked again soon.
@@ -294,7 +305,7 @@ impl Workspace {
         if b.borrow().find.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search")); let b2 = Rc::downgrade(&b);
             let _sub = cx.subscribe(&input, move |w: &mut Workspace, _, e: &InputEvent, cx| if let (InputEvent::Change, Some(b)) = (e, b2.upgrade()) { let from = b.borrow().selected().0; w.big_find(&b, from, false, cx) });
-            b.borrow_mut().find = Some(Find { input, q: String::new(), seq: 0, busy: false, hits: None, _sub });
+            b.borrow_mut().find = Some(Find { input, q: String::new(), seq: 0, busy: false, hits: None, counting: false, _sub });
         }
         let input = b.borrow().find.as_ref().unwrap().input.clone(); input.update(cx, |s, cx| { if let Some(q) = chosen { s.set_value(q, window, cx); } s.focus(window, cx); let n = s.value().len(); s.set_selected_range(0..n, cx); });
         let from = b.borrow().selected().0; self.big_find(&b, from, false, cx); self.redraw(CENTER, cx);
@@ -302,13 +313,11 @@ impl Workspace {
     /// The next match from `from` on (`back`: the one before it) is chosen and shown; all of them are counted after it.
     fn big_find(&mut self, b: &BigRef, from: u64, back: bool, cx: &mut Context<Self>) {
         let (path, who, q, seq) = { let mut s = b.borrow_mut(); let (path, who) = (s.path.clone(), s.who.clone()); let Some(f) = s.find.as_mut() else { return }; let q = f.input.read(cx).value().to_string(); f.seq += 1; if f.q != q { f.hits = None; } f.q = q.clone(); f.busy = !q.is_empty(); (path, who, q, f.seq) };
-        if q.is_empty() { big::stop(&who); self.redraw(CENTER, cx); return } let b = b.clone(); let (path2, who2, q2) = (path.clone(), who.clone(), q.clone());
+        if q.is_empty() { big::stop(&who); self.redraw(CENTER, cx); return } let b = b.clone();
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn(async move { big::find(&path, &q, from, back, &who) }).await;
-            let count = { let mut s = b.borrow_mut(); let Some(f) = s.find.as_mut().filter(|f| f.seq == seq) else { return }; f.busy = false; let none = matches!(r, Ok(None)); if none { f.hits = Some((vec![], false)); } let n = f.hits.is_none() && !none; if let Ok(Some((at, len))) = r { s.show((at, at + len), Place::Third); let v = s.win.covers(at) && s.rows.iter().any(|r| r.at <= at && at < r.next); if v { s.goal = Some((at, Place::Near)); } } n };
-            let _ = w.update(cx, |w, cx| { if let Err(e) = &r && e != "stopped" { w.flash(e, cx); } w.redraw(CENTER.and(STATUS), cx) }); if !count { return }
-            let all = cx.background_executor().spawn(async move { big::all(&path2, &q2, &who2) }).await;
-            if let (Ok(v), Some(f)) = (all, b.borrow_mut().find.as_mut()) && !f.q.is_empty() && f.hits.is_none() { f.hits = Some(v); } let _ = w.update(cx, |w, cx| w.redraw(CENTER, cx));
+            { let mut s = b.borrow_mut(); let Some(f) = s.find.as_mut().filter(|f| f.seq == seq) else { return }; f.busy = false; if let Ok(Some((at, len))) = r { s.show((at, at + len), Place::Third); let v = s.win.covers(at) && s.rows.iter().any(|r| r.at <= at && at < r.next); if v { s.goal = Some((at, Place::Near)); } } }
+            let _ = w.update(cx, |w, cx| { if let Err(e) = &r && e != "stopped" { w.flash(e, cx); } w.redraw(CENTER.and(STATUS), cx) }); count_hits(&b, &w, cx);
         }).detach();
         self.redraw(CENTER, cx);
     }
@@ -325,7 +334,7 @@ impl Workspace {
     }
     pub(crate) fn big_view(&self, t: &Theme, path: &str, cx: &mut Context<Self>) -> AnyElement {
         let Some(b) = self.big(path) else { return div().into_any_element() }; let me = cx.weak_entity(); let fs = px(self.saved.settings.font_size); let t = *t;
-        let bar = { let s = b.borrow(); s.find.as_ref().map(|f| (f.input.clone(), match &f.hits { _ if f.q.is_empty() => String::new(), None => "…".into(), Some((v, _)) if v.is_empty() => "No results".into(), Some((v, more)) => { let i = v.partition_point(|x| *x < s.selected().0); let plus = if *more { "+" } else { "" }; if i < v.len() { format!("{} of {}{plus}", i + 1, v.len()) } else { format!("{}{plus}", v.len()) } } })) };
+        let bar = { let s = b.borrow(); s.find.as_ref().map(|f| (f.input.clone(), match &f.hits { _ if f.q.is_empty() => String::new(), None => "…".into(), Some(h) if h.at.is_empty() => "No results".into(), Some(big::All { at: v, more, .. }) => { let i = v.partition_point(|x| *x < s.selected().0); let plus = if *more { "+" } else { "" }; if i < v.len() { format!("{} of {}{plus}", i + 1, v.len()) } else { format!("{}{plus}", v.len()) } } })) };
         let bar = bar.map(|(input, said)| { let b2 = b.clone(); findbar::bar(&t, "big-find", &input, said, None, move |w, g, window, cx| w.big_find_go(&b2, g, window, cx), cx) });
         let (focus, failed) = { let s = b.borrow(); (s.focus.clone(), s.failed.clone().filter(|_| s.id.is_empty())) };
         let mut d = div().id("big-view").relative().child(probe("big-view")).flex_1().min_h_0().min_w_0().overflow_hidden().track_focus(&focus).key_context("Input mode=editor").cursor_text();
@@ -398,4 +407,4 @@ fn paint(b: &BigRef, ws: &WeakEntity<Workspace>, at: Bounds<Pixels>, fs: Pixels,
 }
 
 /// (tests) What is in view: each row's text, and the number of the lines that begin.
-#[cfg(test)] impl Big { pub fn shown(&self) -> Vec<(Option<u64>, String)> { self.drawn.iter().map(|d| (d.number, d.line.text.to_string())).collect() } pub fn found(&self) -> Option<(usize, bool)> { self.find.as_ref()?.hits.as_ref().map(|h| (h.0.len(), h.1)) } pub fn kept(&self) -> usize { self.win.data.len() } pub fn busy(&self) -> bool { self.busy || self.find.as_ref().is_some_and(|f| f.busy || (!f.q.is_empty() && f.hits.is_none())) } }
+#[cfg(test)] impl Big { pub fn shown(&self) -> Vec<(Option<u64>, String)> { self.drawn.iter().map(|d| (d.number, d.line.text.to_string())).collect() } pub fn found(&self) -> Option<(usize, bool)> { self.find.as_ref()?.hits.as_ref().map(|h| (h.at.len(), h.more)) } pub fn kept(&self) -> usize { self.win.data.len() } pub fn busy(&self) -> bool { self.busy || self.find.as_ref().is_some_and(|f| f.busy || (!f.q.is_empty() && f.hits.is_none())) } }

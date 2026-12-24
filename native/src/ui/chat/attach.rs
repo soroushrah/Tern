@@ -31,7 +31,7 @@ const KEPT_DAYS: u64 = 30;
 enum Found { Picture(String), File(String), Moved(f32), Failed(String) }
 
 /// Send a file or folder to the project's machine; its path there. (`day`: today, in days, first in its folder's name.)
-fn send_there(root: &str, src: &str, day: u64, progress: &dyn Fn(f32), stop: &AtomicBool) -> Result<String, String> {
+pub fn send_there(root: &str, src: &str, day: u64, progress: &dyn Fn(f32), stop: &AtomicBool) -> Result<String, String> {
     let base = crate::core::fsx::own_private(root, "attached")?;
     // the ones of a while ago go
     if let Ok(v) = xfer::op(&base, serde_json::json!({"op": "dirs", "root": base})) {

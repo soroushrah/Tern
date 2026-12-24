@@ -28,7 +28,7 @@ pub fn quote(s: &str) -> String { if s.is_empty() || s.chars().any(|c| c.is_whit
 pub fn quote_path(s: &str) -> String {
     if !s.chars().any(char::is_control) { return quote(s) }
     let mut out = String::from("$'");
-    for c in s.chars() { match c { '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"), '\'' => out.push_str("\\'"), '\\' => out.push_str("\\\\"), c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)), c => out.push(c) } }
+    for c in s.chars() { match c { '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"), '\'' => out.push_str("\\'"), '\\' => out.push_str("\\\\"), c if c.is_control() => for b in c.encode_utf8(&mut [0; 4]).bytes() { out.push_str(&format!("\\x{b:02x}")); }, c => out.push(c) } }
     out + "'"
 }
 fn word(c: char) -> bool { c.is_ascii_alphanumeric() || c == '_' }
@@ -211,6 +211,12 @@ mod tests {
     fn cmd(root: &str, c: &str) -> Result<String, String> { vars(root).command(c) }
 
     /// (0.18.1) `rm -rf ${workspaceFolder}/dist` in `.tern/tasks.json` was `rm -rf /dist`.
+    /// Every shell reads the path typed for it as the file's own name.
+    #[test]
+    fn a_path_typed_into_a_shell_is_the_files_name() {
+        for n in ["a b", "it's $x", "two\nlines", "nel\u{85}\u{9b}x", "\u{7f}\u{1b}[0m \\ 'é'"] { for sh in ["/bin/bash", "/bin/zsh"] { if !std::path::Path::new(sh).exists() { continue }
+            let o = std::process::Command::new(sh).args(["-c", &format!("printf %s {}", quote_path(n))]).output().unwrap(); assert_eq!(String::from_utf8_lossy(&o.stdout), *n, "{sh}"); } }
+    }
     #[test]
     fn every_name_of_the_projects_folder_is_known() {
         for n in ["projectFolder", "workspaceFolder", "workspaceRoot", "cwd"] { assert_eq!(cmd("/p/shop/", &format!("rm -rf ${{{n}}}/dist")).unwrap(), "rm -rf /p/shop/dist"); }

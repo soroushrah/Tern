@@ -78,9 +78,11 @@ fn index(path: &str, f: &mut File) -> Result<Arc<Mutex<Index>>, String> {
     drop(i); Ok(ix)
 }
 fn count_lines(path: &str, ix: &Mutex<Index>) {
-    let mut f = File::open(path).ok(); let mut b = vec![0u8; 1 << 20];
+    let (mut f, mut of) = (None, 0); let mut b = vec![0u8; 1 << 20];
     loop {
-        let (at, id, end) = { let mut i = ix.lock().unwrap(); if i.done >= i.size || f.is_none() { i.running = false; return } (i.done, i.id, i.size) };
+        // (another file has the name now, a rotated log's: it is counted, not the one that was open)
+        { let now = ix.lock().unwrap().id; if f.is_none() || now != of { of = now; f = File::open(path).ok(); } }
+        let (at, id, end) = { let mut i = ix.lock().unwrap(); if i.id != of { continue } if i.done >= i.size || f.is_none() { i.running = false; return } (i.done, i.id, i.size) };
         // (pages are counted whole: the first piece goes up to a page's end)
         let want = ((1u64 << 20) - at % PAGE).min(end - at) as usize; let file = f.as_mut().unwrap(); let n = file.seek(SeekFrom::Start(at)).and_then(|_| { let mut n = 0; while n < want { match file.read(&mut b[n..want])? { 0 => break, k => n += k } } Ok(n) }).unwrap_or(0);
         let mut i = ix.lock().unwrap(); if i.id != id { continue } if n == 0 { i.running = false; return }
@@ -147,6 +149,8 @@ pub fn serve(a: &Value) -> Result<Value, String> {
         "look" => { let (size, stamp) = look(p)?; json!({"size": size, "stamp": stamp}) }
         "fits" => match read_text(p) { Ok(_) => json!(true), Err(e) if e == HUGE => json!(false), Err(e) => return Err(e) },
         "page" => { let g = page_here(p, n("k"))?; json!({"data": base64::engine::general_purpose::STANDARD.encode(&g.data), "line": g.line, "size": g.size, "lines": g.lines, "id": g.id}) }
+        "part" => { let mut f = File::open(p).map_err(|e| e.to_string())?; let b = read_at(&mut f, n("a"), n("n").min(PIECE as u64) as usize).map_err(|e| e.to_string())?; json!(base64::engine::general_purpose::STANDARD.encode(b)) }
+        "sum" => { let mut b = vec![]; File::open(p).and_then(|f| f.take(n("n").min(EDIT_MAX)).read_to_end(&mut b)).map_err(|e| e.to_string())?; json!(remote::proto::hash_of(&b)) }
         "line" => json!(line_here(p, n("n"))?),
         "find" => json!(find_here(p, s("q"), (n("a"), n("b")), a["back"].as_bool().unwrap_or(false), s("who"), n("id"))?),
         "all" => json!(all_here(p, s("q"), (n("a"), n("b")), n("max").min(HITS as u64 + 1) as usize, s("who"), n("id"))?),
@@ -182,35 +186,60 @@ pub fn find(path: &str, q: &str, from: u64, back: bool, who: &str) -> Result<Opt
     }
     Ok(None)
 }
-/// Where all of them are, the first HITS; and whether there are more.
-pub fn all(path: &str, q: &str, who: &str) -> Result<(Vec<u64>, bool), String> {
-    let (size, _) = look(path)?; let who = format!("{who}-all"); let id = turn(&who); let (mut v, mut at): (Vec<u64>, u64) = (vec![], 0);
+/// All that were found: where they are (the first HITS), whether there are more, and the size of the file they were looked for in.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct All { pub at: Vec<u64>, pub more: bool, pub size: u64 }
+/// Where all of them are; `had`: what was found when the file was smaller (it only grew: just the new part is read).
+pub fn all(path: &str, q: &str, who: &str, had: All) -> Result<All, String> {
+    if had.more { return Ok(had) }
+    let (size, _) = look(path)?; let who = format!("{who}-all"); let id = turn(&who); let (mut v, mut at) = (had.at, had.size.saturating_sub(q.len() as u64 * 4));
+    // (one that ends in the new part may have begun before it)
+    v.truncate(v.partition_point(|x| *x < at)); if let Some(l) = v.last() { at = at.max(l + q.len() as u64); }
     while at < size && v.len() <= HITS {
         let to = (at + SPAN).min(size); let max = HITS + 1 - v.len();
         let m: Vec<u64> = if remote::is_remote(path) { typed(there(path, "all", json!({"q": q, "a": at, "b": to, "max": max, "who": who, "id": id}))?)? } else { all_here(path, q, (at, to), max, &who, id)? };
         if !latest(&who, id) { return Err("stopped".into()) } v.extend(m); at = to;
     }
-    let more = v.len() > HITS; v.truncate(HITS); Ok((v, more))
+    let more = v.len() > HITS; v.truncate(HITS); Ok(All { at: v, more, size })
 }
 /// The search of `who` ends.
 pub fn stop(who: &str) { turn(&format!("{who}-find")); turn(&format!("{who}-all")); }
 /// The matches in some bytes (the part in view).
 pub fn hits_in(b: &[u8], q: &str) -> Vec<(usize, usize)> { pattern(q).map(|re| re.find_iter(b).map(|m| (m.start(), m.end())).collect()).unwrap_or_default() }
-/// The bytes of a part, page by page.
+/// The bytes of a part; from another machine in pieces, two on their way at a time (what is typed goes between them).
 pub fn bytes(path: &str, from: u64, to: u64) -> Result<Vec<u8>, String> {
-    let mut v = Vec::with_capacity(to.saturating_sub(from) as usize); let mut k = from / PAGE;
-    while k * PAGE < to { let d = page(path, k)?.data; let at = k * PAGE; let (a, b) = (from.saturating_sub(at).min(d.len() as u64) as usize, (to - at).min(d.len() as u64) as usize); v.extend_from_slice(&d[a.min(b)..b]); if d.is_empty() { break } k += 1; }
+    if !remote::is_remote(path) { let mut f = File::open(path).map_err(|e| e.to_string())?; return read_at(&mut f, from, to.saturating_sub(from) as usize).map_err(|e| e.to_string()) }
+    parts(&|op, a| there(path, op, a), from, to)
+}
+/// How a file's machine is asked.
+type Ask<'a> = dyn Fn(&str, Value) -> Result<Value, String> + Sync + 'a;
+fn parts(ask: &Ask, from: u64, to: u64) -> Result<Vec<u8>, String> {
+    use base64::Engine; const P: u64 = PIECE as u64; let mut v = Vec::with_capacity(to.saturating_sub(from) as usize);
+    let one = |at: u64| base64::engine::general_purpose::STANDARD.decode(typed::<String>(ask("part", json!({"a": at, "n": P.min(to - at)}))?)?).map_err(|e| e.to_string());
+    while from + (v.len() as u64) < to {
+        let at = from + v.len() as u64; let (a, b) = std::thread::scope(|s| { let b = (at + P < to).then(|| s.spawn(|| one(at + P))); (one(at), b.map(|b| b.join().unwrap_or(Err("stopped".into())))) });
+        let a = a?; let whole = a.len() as u64 == P; v.extend(a); if !whole { break } if let Some(b) = b { v.extend(b?); }
+    }
     Ok(v)
 }
 
 // ------------------------------------------------------------------------------------------------ a large file of another machine
 /// The most text one message of the link carries (what is typed meanwhile goes between two of them).
 pub const PIECE: usize = 1 << 20;
-/// The text of a file of another machine over 5 MB, or HUGE. In pieces, and again when it changed meanwhile.
-pub fn fetch(path: &str) -> Result<(String, String), String> {
+/// The text of a file of another machine over 5 MB, or HUGE. In pieces, and again when it changed meanwhile; a log that only grew is
+/// what it was when it was asked for.
+pub fn fetch(path: &str) -> Result<(String, String), String> { fetch_by(&|op, a| there(path, op, a)) }
+fn fetch_by(ask: &Ask) -> Result<(String, String), String> {
+    let look = || ask("look", json!({})).map(|v| (v["size"].as_u64().unwrap_or(0), v["stamp"].as_str().unwrap_or_default().to_string()));
     for _ in 0..3 {
-        let (size, stamp) = look(path)?; if !there(path, "fits", json!({}))?.as_bool().unwrap_or(false) { return Err(HUGE.into()) }
-        let b = bytes(path, 0, size)?; if look(path)?.1 == stamp && b.len() as u64 == size { return String::from_utf8(b).map(|t| (t, stamp)).map_err(|_| NOT_TEXT.into()) }
+        let (size, stamp) = look()?; if !ask("fits", json!({}))?.as_bool().unwrap_or(false) { return Err(HUGE.into()) }
+        let mut b = parts(ask, 0, size)?; if b.len() as u64 != size { continue }
+        if look()?.1 != stamp {
+            if ask("sum", json!({"n": size}))? != json!(remote::proto::hash_of(&b)) { continue }
+            // (its last character may be half written)
+            if let Err(e) = std::str::from_utf8(&b) && e.error_len().is_none() { let n = e.valid_up_to(); b.truncate(n); }
+        }
+        return String::from_utf8(b).map(|t| (t, stamp)).map_err(|_| NOT_TEXT.into())
     }
     Err("It is being written there: try again in a moment".into())
 }
@@ -343,9 +372,27 @@ mod tests {
     fn a_search_goes_on_around_the_end_and_over_the_borders() {
         let d = dir("find"); let p = d.join("a.txt").to_string_lossy().into_owned(); let mut t = vec![b'.'; 3 << 20]; let mut put = |i: usize, s: &str| t[i..i + s.len()].copy_from_slice(s.as_bytes());
         put(10, "Needle"); put((1 << 20) - 3, "neeDLE"); put((2 << 20) + 5, "needle"); std::fs::write(&p, &t).unwrap(); let (a, b, c) = (10u64, (1u64 << 20) - 3, (2u64 << 20) + 5);
-        assert_eq!(all(&p, "needle", "t").unwrap(), (vec![a, b, c], false)); let f = |from, back| find(&p, "NEEDLE", from, back, "t").unwrap().map(|x| x.0);
+        let size = t.len() as u64; let got = all(&p, "needle", "t", All::default()).unwrap(); assert_eq!(got, All { at: vec![a, b, c], more: false, size }); let f = |from, back| find(&p, "NEEDLE", from, back, "t").unwrap().map(|x| x.0);
         assert_eq!((f(0, false), f(a + 1, false), f(b + 1, false), f(c + 1, false)), (Some(a), Some(b), Some(c), Some(a))); assert_eq!((f(c, true), f(b, true), f(a, true)), (Some(b), Some(a), Some(c))); assert_eq!(find(&p, "nothing", 5, false, "t").unwrap(), None);
-        std::fs::write(&p, "ab ".repeat(10_050)).unwrap(); let (v, more) = all(&p, "ab", "t").unwrap(); assert_eq!((v.len(), more), (HITS, true)); let _ = std::fs::remove_dir_all(&d);
+        // it grew: one over the old end, and one after it
+        let grow = |s: &[u8]| std::fs::OpenOptions::new().append(true).open(&p).unwrap().write_all(s).unwrap(); grow(b"..nee"); let had = all(&p, "needle", "t", got).unwrap(); assert_eq!(had.at.len(), 3); grow(b"dle needle"); let z = size + 2;
+        assert_eq!(all(&p, "needle", "t", had).unwrap(), All { at: vec![a, b, c, z, z + 7], more: false, size: size + 15 }); let n = all(&p, "..", "t", All::default()).unwrap(); assert!(n.more); assert_eq!(all(&p, "..", "t", n.clone()).unwrap(), n);
+        std::fs::write(&p, "ab ".repeat(10_050)).unwrap(); let v = all(&p, "ab", "t", All::default()).unwrap(); assert_eq!((v.at.len(), v.more), (HITS, true)); let _ = std::fs::remove_dir_all(&d);
+    }
+    /// A log is rotated while its lines are being counted: the numbers are the new file's.
+    #[test]
+    fn a_log_rotated_while_it_is_counted_has_the_new_files_lines() {
+        let d = dir("rotated"); let p = d.join("a.log").to_string_lossy().into_owned(); let (long, new) = ("x\n".repeat(20 << 20), d.join("new"));
+        for i in 0..4 { std::fs::write(&p, &long).unwrap(); page(&p, 0).unwrap(); std::fs::write(&new, "one line of it\n".repeat(2_000_000 + i)).unwrap(); std::fs::rename(&new, &p).unwrap(); page(&p, 0).unwrap(); assert_eq!(wait_lines(&p).lines, Some(2_000_001 + i as u64)); assert_eq!(line(&p, 1_000_001).unwrap(), 15_000_000); }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// A log that is written all the time opens; one written anew each time does not.
+    #[test]
+    fn a_file_that_grows_while_it_comes_is_what_it_was() {
+        let d = dir("grows"); let p = d.join("a.log").to_string_lossy().into_owned(); let t = ("ä".repeat(60) + "line\n").repeat(60_000); std::fs::write(&p, &t).unwrap(); let n = Mutex::new(vec![]);
+        let ask = |how: u8| { let (p, n, t) = (p.clone(), &n, &t); move |op: &str, mut a: Value| { a["path"] = json!(p); a["op"] = json!(op); let r = serve(&a); if op == "part" { n.lock().unwrap().push(0); match how { 0 => {} 1 => std::fs::OpenOptions::new().append(true).open(&p).unwrap().write_all("ä".as_bytes()).unwrap(), _ => std::fs::write(&p, format!("{:03}{t}", n.lock().unwrap().len())).unwrap() } } r } };
+        let t2 = std::fs::read_to_string(&p).unwrap(); assert!(fetch_by(&ask(0)).unwrap().0 == t2); assert_eq!(n.lock().unwrap().len(), t2.len().div_ceil(PIECE), "in pieces of a megabyte");
+        assert!(fetch_by(&ask(1)).unwrap().0 == t2, "it only grew"); assert!(fetch_by(&ask(2)).unwrap_err().contains("being written")); let _ = std::fs::remove_dir_all(&d);
     }
     #[test]
     fn what_the_editor_takes() {

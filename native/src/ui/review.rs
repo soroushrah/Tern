@@ -17,16 +17,20 @@ pub use crate::core::review::{file_act, patch_with, revert_lines, ReviewReq};
 pub struct ReviewUi { pub key: String, pub state: Entity<DiffState>, pub split: bool, pub files: Rc<Vec<(String, usize, usize)>>, pub cur: Option<String>, pub edit: bool,
     /** the file "Edit file" asked for (once: it may come from another machine, or not at all), and whether the button was just pressed */ asked: Option<String>, pressed: bool, wide: Rc<std::cell::Cell<f32>>,
     /// each change of each file: (file, its first changed line in the file as it is now, the lines it spans there)
-    pub hunks: Rc<Vec<(String, usize, usize, usize)>> }
+    pub hunks: Rc<Vec<(String, usize, usize, usize)>>, /** why the changes could not be read */ pub err: Option<String> }
+/// How much of other reviews is kept, for going back to one.
+const KEPT: usize = 8 << 20;
 /// A patch, read (in the background: thousands of files, or one of a megabyte, take longer than a frame).
-pub struct Changes { files: Vec<DiffFile>, list: Vec<(String, usize, usize)>, hunks: Vec<(String, usize, usize, usize)> }
+pub struct Changes { files: Vec<DiffFile>, list: Vec<(String, usize, usize)>, hunks: Vec<(String, usize, usize, usize)>, /** the patch's bytes */ size: usize, /** why there are none */ err: Option<String> }
 impl Changes {
-    pub fn read(patch: &str) -> Changes {
-        let files = DiffFile::parse(patch).unwrap_or_default();
+    pub fn read(patch: &Result<String, String>) -> Changes {
+        let none = |e: String| Changes { files: vec![], list: vec![], hunks: vec![], size: 0, err: Some(e) };
+        let patch = match patch { Ok(p) => p.as_str(), Err(e) => return none(e.clone()) };
+        let files = match DiffFile::parse(patch) { Ok(f) => f, Err(e) => return none(e.to_string()) };
         // (a file too large to show whole says its real numbers)
         let mut all = std::collections::HashMap::new();
         if patch.contains(CUT) { let mut n = 0usize; for l in patch.lines() { if l.starts_with("diff --") { n += 1; } else if let Some((_, t)) = l.split_once(CUT).filter(|_| l.starts_with("@@ -")) && let Some((a, d)) = t.split_once(' ') && let (Ok(a), Ok(d)) = (a[1..].parse::<usize>(), d.trim_start_matches('\u{2212}').parse::<usize>()) { all.insert(n, (a, d)); } } }
-        Changes { list: files.iter().enumerate().map(|(i, f)| { let (a, d) = all.get(&(i + 1)).copied().unwrap_or((f.additions(), f.deletions())); (f.path().to_string(), a, d) }).collect(), hunks: hunks_of(&files, patch), files }
+        Changes { list: files.iter().enumerate().map(|(i, f)| { let (a, d) = all.get(&(i + 1)).copied().unwrap_or((f.additions(), f.deletions())); (f.path().to_string(), a, d) }).collect(), hunks: hunks_of(&files, patch), files, size: patch.len(), err: None }
     }
 }
 /// The changes of a unified patch, one per run of changed lines: (file, the line its ↶ sits on, first and last line it
@@ -90,7 +94,8 @@ impl Workspace {
     /// on the machine that has the project. Review is drawn when they are here.
     fn review_read(&mut self, root: &str, key: &str, cx: &mut Context<Self>) {
         if self.remote.patches.contains_key(key) { return }
-        self.remote.patches.insert(key.to_string(), None);
+        // (the same review read before, or still being read: a large change is not kept once for each save)
+        let of = self.review_of(root); self.remote.patches.retain(|k, _| !k.starts_with(&of)); self.remote.patches.insert(key.to_string(), None);
         let req = self.review.clone();
         if crate::core::remote::is_remote(root) { crate::core::remote::patch_async(root, req.as_ref().map(|r| r.a.clone()), req.as_ref().and_then(|r| r.b.clone()), key.to_string()); return }
         // (git's status as the tree has it; one is being read, after Stage file say: git is asked)
@@ -123,7 +128,7 @@ impl Workspace {
                 cx.observe(&d, |w, _, cx| w.redraw(CENTER, cx)).detach(); d } };
             state.update(cx, |s, cx| s.set_mode(if split { DiffMode::Split } else { DiffMode::Unified }, cx));
             let (edit, asked, pressed, wide) = self.review_ui.as_ref().map(|u| (u.edit, u.asked.clone(), u.pressed, u.wide.clone())).unwrap_or_default();
-            self.review_ui = Some(ReviewUi { key, state, split, files: Rc::new(list), cur, edit, asked, pressed, wide, hunks: Rc::new(hunks) });
+            self.review_ui = Some(ReviewUi { key, state, split, files: Rc::new(list), cur, edit, asked, pressed, wide, hunks: Rc::new(hunks), err: m.err.clone() });
         }
         let u = self.review_ui.as_ref().unwrap();
         let (state, split, list, cur, edit) = (u.state.clone(), u.split, u.files.clone(), u.cur.clone(), u.edit);
@@ -155,7 +160,10 @@ impl Workspace {
             .when_some(wt, |d, sid| { let (s1, s2) = (sid.clone(), sid.clone()); let merged = self.sess(&sid).and_then(|s| s.wt.as_ref().map(|w| w.merged)).unwrap_or(false);
                 d.child(ghost(t).id("rv-discard").text_color(t.red).child("Discard").on_click(cx.listener(move |w, _, _, cx| { w.center = Center::Editor; w.review = None; w.wt_discard(&s1, cx); })))
                  .child(primary(t).id("rv-merge").when(merged, |d| d.opacity(0.5)).child(if merged { "Merged" } else { "Merge" }).on_click(cx.listener(move |w, _, _, cx| { w.wt_merge_then(&s2, cx, |w, _, cx| { w.review_nonce += 1; w.redraw(VIEW, cx); }); w.review_nonce += 1; w.redraw(VIEW, cx); }))) });
-        let body: AnyElement = if list.is_empty() {
+        let body: AnyElement = if let Some(e) = self.review_ui.as_ref().and_then(|u| u.err.clone()) {
+            div().flex_1().flex().items_center().justify_center().child(div().flex().flex_col().items_center().max_w(px(520.)).text_color(t.fa).child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).mb(px(6.)).child("The changes could not be read")).child(div().text_center().child(e))
+                .child(ghost(t).id("rv-again").relative().child(probe("rv-again")).mt(px(12.)).child("Try Again").on_click(cx.listener(|w, _, _, cx| { w.review_nonce += 1; w.redraw(VIEW, cx); })))).into_any_element()
+        } else if list.is_empty() {
             div().flex_1().flex().items_center().justify_center().child(div().flex().flex_col().items_center().text_color(t.fa).child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).mb(px(6.)).child("No changes")).child("The working tree matches HEAD.")).into_any_element()
         } else {
             // (as many as the project has: only those in view are built)
@@ -192,13 +200,14 @@ impl Workspace {
     }
     /// The patch for Review's `key` is made and read in the background, then Review is drawn. (A few are kept: two windows
     /// can show Review of two projects; the ones being read always.)
-    pub fn changes_come(&mut self, key: String, patch: impl FnOnce() -> String + Send + 'static, cx: &mut Context<Self>) {
+    pub fn changes_come(&mut self, key: String, patch: impl FnOnce() -> Result<String, String> + Send + 'static, cx: &mut Context<Self>) {
         // (started here: a task of the window's thread would start it only after this frame)
         let read = cx.background_executor().spawn(async move { std::sync::Arc::new(Changes::read(&patch())) });
         cx.spawn(async move |w, cx| {
             let c = read.await;
             let _ = w.update(cx, |w, cx| {
-                let all = &mut w.remote.patches; if all.values().filter(|v| v.is_some()).count() >= 8 { all.retain(|_, v| v.is_none()); }
+                let all = &mut w.remote.patches; if !all.contains_key(&key) { return } // (it is read again already)
+                let kept = || all.values().flatten(); if kept().count() >= 8 || kept().map(|c| c.size).sum::<usize>() + c.size > KEPT { all.retain(|_, v| v.is_none()); }
                 all.insert(key, Some(c)); w.redraw(VIEW, cx);
             });
         }).detach();

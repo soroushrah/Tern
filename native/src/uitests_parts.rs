@@ -524,8 +524,8 @@ fn a_long_list_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
     wheel(cx, first, -200_000.); assert!(drawn("rvf-new699.txt"), "the wheel goes to the last one");
     // (its changes are read from the click on, not from the next frame)
     cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| {
-        let review = crate::ui::shell::Center::Review; w.toggle_view(review, cx); w.review_nonce += 1; let n = w.remote.patches.len();
-        w.toggle_view(review, cx); assert_eq!(w.remote.patches.len(), n + 1, "read at once");
+        let review = crate::ui::shell::Center::Review; w.toggle_view(review, cx); w.review_nonce += 1; assert!(w.remote.patches.values().all(|p| p.is_some()));
+        w.toggle_view(review, cx); assert!(w.remote.patches.values().any(|p| p.is_none()), "read at once");
     })).unwrap();
     // Commit
     change(cx, h, &ws, |w, window, cx| w.open_overlay("commit", window, cx));

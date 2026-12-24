@@ -169,7 +169,8 @@ pub fn echo_line(by: &str, line: &str) -> Option<String> {
     if !matches!(j["type"].as_str(), Some("user" | "control_response")) { return None }
     Some(serde_json::json!({"type": "tern_echo", "by": by, "line": j}).to_string())
 }
-pub fn text_hash(t: &str) -> String { use sha2::Digest; let d = sha2::Sha256::digest(t.as_bytes()); format!("s1:{}", d.iter().map(|b| format!("{b:02x}")).collect::<String>()) }
+pub fn text_hash(t: &str) -> String { hash_of(t.as_bytes()) }
+pub fn hash_of(b: &[u8]) -> String { use sha2::Digest; let d = sha2::Sha256::digest(b); format!("s1:{}", d.iter().map(|b| format!("{b:02x}")).collect::<String>()) }
 
 #[cfg(test)]
 mod tests {

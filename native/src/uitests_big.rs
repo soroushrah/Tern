@@ -110,7 +110,10 @@ fn a_very_large_log_that_grows_is_followed_at_its_end_only(cx: &mut TestAppConte
     let all = many(24); let (h, ws, f) = with(cx, "big-grow", "all.log", lines(1, all).as_bytes()); let more = |a, z| std::fs::OpenOptions::new().append(true).open(&f).unwrap().write_all(lines(a, z).as_bytes()).unwrap(); let look = |cx: &mut TestAppContext| { change(cx, h, &ws, |w, _, cx| w.fs_view_poll(cx)); settle(cx, h, &ws); };
     more(all + 1, all + 5); look(cx); assert_eq!(n(&view(cx, &ws).0), 1); assert_eq!(big(cx, &ws).borrow().lines, Some(all as u64 + 6));
     press(cx, h, "cmd-down"); settle(cx, h, &ws); assert_eq!(n(&view(cx, &ws).1), all + 5); for i in 0..5 { more(all + 6 + i * 200, all + 205 + i * 200); look(cx); assert_eq!(n(&view(cx, &ws).1), all + 205 + i * 200, "{i}"); }
-    // begun anew (rotated): what it has now
+    // the number of matches follows it, and what it is when it is begun anew (rotated)
+    let found = |cx: &mut TestAppContext, k: usize| { let b = big(cx, &ws); wait_for(cx, h, "counted", |cx| { cx.run_until_parked(); b.borrow().found() == Some((k, false)) }); }; press(cx, h, "cmd-f"); input(cx, h, "line 1000000"); found(cx, 0); more(1_000_000, 1_000_002); look(cx); found(cx, 1); more(1_000_000, 1_000_000); look(cx); found(cx, 2);
+    std::fs::write(&f, lines(1, 30) + &line(1_000_000)).unwrap(); look(cx); found(cx, 1); press(cx, h, "escape");
+    // begun anew: what it has now
     std::fs::write(&f, lines(1, 30)).unwrap(); look(cx); assert_eq!(n(&view(cx, &ws).1), 30); std::fs::remove_file(&f).unwrap(); look(cx); assert!(read(cx, &ws, |w| w.editors.gone.contains(&f)));
 }
 /// The table's middle row: over 5 MB it is edited and saved, as text only.
@@ -199,6 +202,9 @@ fn a_large_file_of_another_machine_is_edited_and_saved_there(cx: &mut TestAppCon
 fn an_older_tern_there_says_why_a_large_file_does_not_open(cx: &mut TestAppContext) {
     let (f, p, _) = far(cx, "oldfar", "small.log", "x\n"); let (h, ws) = (f.h, &f.ws); wait_for(cx, h, "open", |cx| read(cx, ws, |w| w.editors.docs.contains_key(&p))); let g = f.home.dir.join("shop/all.log"); std::fs::write(&g, lines(1, many(6))).unwrap();
     remote::testkit::without_cap(&f.home.id, "big_files"); let g = remote::join(&f.home.id, &g.to_string_lossy()); change(cx, h, ws, |w, window, cx| w.open_file(&g, window, cx)); wait_for(cx, h, "said", |cx| read(cx, ws, |w| w.toast.as_ref().is_some_and(|t| t.contains("larger than 5 MB, and the Tern there is older: update it"))));
+    // an open file that grows past 5 MB is saved there as before
+    change(cx, h, ws, |w, window, cx| w.open_file(&p, window, cx)); frame(cx, h); let t = lines(1, many(6)); change(cx, h, ws, |w, window, cx| { let st = w.editors.docs[&p].state.clone(); st.update(cx, |s, cx| s.set_value(t.clone(), window, cx)); let _ = w.editors.save(&p, cx); });
+    wait_for(cx, h, "saved", |_| std::fs::read_to_string(f.home.dir.join("shop/small.log")).is_ok_and(|x| x == t));
 }
 fn git(root: &str, args: &[&str]) { let o = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-C", root]).args(args).output().unwrap(); assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr)); }
 fn review(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, what: &str, ok: impl Fn(&Vec<(String, usize, usize)>) -> bool) { wait_for(cx, h, what, |cx| { cx.run_until_parked(); read(cx, ws, |w| w.review_ui.as_ref().is_some_and(|u| ok(&u.files))) }); }
@@ -221,6 +227,16 @@ fn reviews_edit_file_follows_the_saves(cx: &mut TestAppContext) {
     let asked = read(cx, &ws, |w| w.remote.patches.len()); change(cx, h, &ws, |_, window, cx| st.update(cx, |s, cx| { s.focus(window, cx); s.set_cursor_position(gpui_component::input::Position::new(2, 0), window, cx); })); input(cx, h, "three"); frame(cx, h); assert_eq!(read(cx, &ws, |w| w.remote.patches.len()), asked, "not read at a key");
     press(cx, h, "cmd-s"); assert!(read(cx, &ws, |w| w.review_ui.as_ref().is_some_and(|u| !u.files.is_empty() && u.edit)), "nothing goes away meanwhile"); review(cx, h, &ws, "the saved line", |f| f.iter().any(|x| x.0 == "a.txt" && x.1 == 2));
     clear_probes(); frame(cx, h); crate::uitests::click(cx, h, "rvf-gone.txt"); frame(cx, h); assert!(read(cx, &ws, |w| w.review_ui.as_ref().is_some_and(|u| !u.edit) && w.toast.is_some() && w.center == crate::ui::shell::Center::Review));
+}
+/// A review read again and again (every save) keeps one copy of its changes; why they could not be read is said, here and on another machine.
+#[gpui_kit::test]
+fn review_keeps_one_copy_and_says_what_went_wrong(cx: &mut TestAppContext) {
+    let (f, p, there) = far(cx, "review-err", "a.txt", "one\n"); let (h, ws) = (f.h, &f.ws); let shop = there.parent().unwrap().to_string_lossy().to_string(); git(&shop, &["init", "-q"]); git(&shop, &["add", "."]); git(&shop, &["commit", "-qm", "one"]); std::fs::write(&there, "ONE\n").unwrap();
+    wait_for(cx, h, "open", |cx| read(cx, ws, |w| w.editors.docs.contains_key(&p))); change(cx, h, ws, |w, _, cx| { w.refresh_git(); w.center = crate::ui::shell::Center::Review; cx.notify(); }); review(cx, h, ws, "the changes", |f| f.len() == 1);
+    for i in 2..5 { std::fs::write(&there, "x\n".repeat(i)).unwrap(); change(cx, h, ws, |w, _, cx| { w.review_nonce += 1; cx.notify(); }); review(cx, h, ws, "the changes again", |f| f.first().is_some_and(|x| x.1 == i)); assert_eq!(read(cx, ws, |w| w.remote.patches.len()), 1); }
+    std::fs::rename(format!("{shop}/.git"), format!("{shop}/git-away")).unwrap(); change(cx, h, ws, |w, _, cx| { w.review_nonce += 1; cx.notify(); });
+    wait_for(cx, h, "why", |cx| { cx.run_until_parked(); read(cx, ws, |w| w.review_ui.as_ref().is_some_and(|u| u.err.as_deref() == Some("This folder is not a git repository"))) });
+    std::fs::rename(format!("{shop}/git-away"), format!("{shop}/.git")).unwrap(); clear_probes(); frame(cx, h); crate::uitests::click(cx, h, "rv-again"); review(cx, h, ws, "read again", |f| f.len() == 1); assert!(read(cx, ws, |w| w.review_ui.as_ref().unwrap().err.is_none()));
 }
 /// The same on another machine: the file comes, and stays beside the diff.
 #[gpui_kit::test]

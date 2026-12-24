@@ -501,7 +501,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::GitStatus { root, limit } => json!(blocking(move || Ok(crate::core::gitstat::status_list(&root, limit.unwrap_or_else(crate::core::gitstat::limit)))).await?),
         Op::GitBranch { root } => json!(blocking(move || Ok(fsx::git_branch(&root))).await?),
         Op::GitShowHead { root, path } => json!(blocking(move || Ok(fsx::git_show_head(&root, &path))).await?),
-        Op::Patch { root, a, b } => json!(blocking(move || Ok(match a { Some(a) => crate::core::review::patch_for(&root, Some(&crate::core::review::ReviewReq { title: String::new(), cwd: root.clone(), a, b, files: vec![], wt_sid: None })), None => crate::core::review::patch_for(&root, None) })).await?),
+        Op::Patch { root, a, b } => json!(blocking(move || match a { Some(a) => crate::core::review::patch_for(&root, Some(&crate::core::review::ReviewReq { title: String::new(), cwd: root.clone(), a, b, files: vec![], wt_sid: None })), None => crate::core::review::patch_for(&root, None) }).await?),
         Op::Review { root, act, file, a, b, modified } => json!(blocking(move || if act == "revert" { crate::core::review::revert_lines(&root, &file, a, b, modified).map(|n| format!("Reverted {n} change{}", if n == 1 { "" } else { "s" })) } else { crate::core::review::file_act(&root, &file, &act) }).await?),
         Op::Start { sid, args, cwd, model, opts } => {
             // typed (0.7.0): this machine builds Claude's arguments from what the session wants, and keeps that

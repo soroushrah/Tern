@@ -252,23 +252,23 @@ mod tests {
         many(&d.join(".venv/lib"), 50); many(&d.join("fresh"), 700); std::fs::create_dir_all(d.join("src/ü")).unwrap(); std::fs::write(d.join("src/b.txt"), "b\n").unwrap(); sh(&d, &["add", "src"]); sh(&d, &["commit", "-qm", "two"]);
         std::fs::write(d.join("a.txt"), "b\n").unwrap(); std::fs::write(d.join("new file.rs"), "fn x() {}\n").unwrap(); std::fs::write(d.join("src/ü/c.txt"), "c").unwrap(); std::fs::write(d.join("src/staged.txt"), "s\n").unwrap(); sh(&d, &["add", "src/staged.txt"]);
         let map = || map_of(status_list(&root, DEFAULT_LIMIT), DEFAULT_LIMIT);
-        let m = map(); let p = patch_with(&root, None, &m);
-        assert_eq!(p, patch_for(&root, None)); assert_eq!(p.matches("diff --git ").count(), 704);
+        let m = map(); let p = patch_with(&root, None, &m).unwrap();
+        assert_eq!(p, patch_for(&root, None).unwrap()); assert_eq!(p.matches("diff --git ").count(), 704);
         // the tree's status is what is used; a file new inside a folder it has is there, one gone is not
         std::fs::write(d.join("late.txt"), "l\n").unwrap(); std::fs::write(d.join("fresh/late.txt"), "l\n").unwrap(); std::fs::remove_file(d.join("new file.rs")).unwrap();
-        let p = patch_with(&root, None, &m);
+        let p = patch_with(&root, None, &m).unwrap();
         assert!(!p.contains("b/late.txt") && p.contains("b/fresh/late.txt") && !p.contains("new file.rs"));
-        assert_eq!(patch_with(&root, None, &map()), patch_for(&root, None));
+        assert_eq!(patch_with(&root, None, &map()).unwrap(), patch_for(&root, None).unwrap());
         let link = format!("{root}-link"); let _ = std::fs::remove_file(&link); std::os::unix::fs::symlink(&d, &link).unwrap();
-        assert!(map().new_in(&link).is_some()); assert_eq!(patch_with(&link, None, &map()), patch_for(&root, None)); let _ = std::fs::remove_file(&link);
+        assert!(map().new_in(&link).is_some()); assert_eq!(patch_with(&link, None, &map()).unwrap(), patch_for(&root, None).unwrap()); let _ = std::fs::remove_file(&link);
         // a project that is a folder of the repository, and a status not read yet: git is asked
         let sub = format!("{root}/src"); let ms = map_of(status_list(&sub, DEFAULT_LIMIT), DEFAULT_LIMIT);
         assert!(ms.new_in(&sub).is_none() && GitMap::default().new_in(&root).is_none());
-        assert_eq!(patch_with(&sub, None, &ms), patch_for(&sub, None)); assert!(patch_for(&sub, None).contains("c.txt"));
+        assert_eq!(patch_with(&sub, None, &ms).unwrap(), patch_for(&sub, None).unwrap()); assert!(patch_for(&sub, None).unwrap().contains("c.txt"));
         // a session's worktree right in the project's folder, the project's only change: git says no more than `two/`
         sh(&d, &["add", "-A"]); sh(&d, &["commit", "-qm", "all"]); sh(&d, &["worktree", "add", "-q", "two"]); let two = format!("{root}/two"); std::fs::write(d.join("two/its own.txt"), "x\n").unwrap();
         let m = map(); assert_eq!(m.iter().map(|x| x.0.to_string()).collect::<Vec<_>>(), [format!("{two}/")]); assert!(m.new_in(&two).is_none());
-        let p = patch_with(&two, None, &m); assert!(p.contains("b/its own.txt"), "{p}"); assert_eq!(p, patch_for(&two, None));
+        let p = patch_with(&two, None, &m).unwrap(); assert!(p.contains("b/its own.txt"), "{p}"); assert_eq!(p, patch_for(&two, None).unwrap());
         let _ = std::fs::remove_dir_all(&d);
     }
 

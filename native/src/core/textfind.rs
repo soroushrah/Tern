@@ -21,7 +21,7 @@ pub const LIMIT: usize = 5000;
 /// matches of the project's own files waiting, or uses up what one search may read before them.
 const FILE_LATE: u64 = 16 << 20;
 /// The longest line searched (it is held in memory whole); a file with a longer one is named.
-const LINE_HELD: usize = 64 << 20;
+const LINE_HELD: usize = if cfg!(test) { 32 << 20 } else { 64 << 20 };
 /// Matches listed per line at most (a minified file).
 const PER_LINE: usize = 100;
 /// A match longer than this (bytes; `.*` over a minified line) is listed with its start only and not replaced: its whole
@@ -302,7 +302,7 @@ struct Search {
     done: AtomicBool,
     cancel: AtomicBool,
     truncated: AtomicBool,
-    /** a file whose lines are too long to be searched */ left_out: Mutex<Option<String>>,
+    /** a file that was not searched, and why */ left_out: Mutex<Option<String>>,
     /// stopped at SEARCH_FILES_MAX / SEARCH_BYTES_MAX (bytes read so far)
     capped: AtomicBool,
     bytes: AtomicU64,
@@ -319,14 +319,17 @@ static LATEST: Mutex<Option<HashMap<(String, String), (u64, Instant)>>> = Mutex:
 /// A number for a window's searches, in the order the window starts them (the other machine runs its calls side by
 /// side: an older start arriving late must never stop a newer one).
 pub fn next_seq() -> u64 { static N: AtomicU64 = AtomicU64::new(1); N.fetch_add(1, Relaxed) }
+/// A file that is being searched: it ends where the search is stopped (nothing found in it asks for a stop of its own).
+struct Until<'a> { f: std::fs::File, stop: &'a AtomicBool }
+impl std::io::Read for Until<'_> { fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { if self.stop.load(Relaxed) { return Ok(0) } self.f.read(b) } }
 impl Finder {
     fn searcher(&self) -> grep_searcher::Searcher { SearcherBuilder::new().line_number(true).multi_line(self.multi).binary_detection(BinaryDetection::quit(0)).heap_limit(Some(LINE_HELD)).build() }
     /// Search one file for `s`. False: the search ends (its limit, or enough matches).
     fn search(&self, s: &Search, searcher: &mut grep_searcher::Searcher, p: &std::path::Path, len: u64) -> bool {
         if s.searched.load(Relaxed) >= SEARCH_FILES_MAX || s.bytes.fetch_add(len, Relaxed) + len > SEARCH_BYTES_MAX { s.capped.store(true, Release); s.cancel.store(true, Release); return false }
         let path = p.to_string_lossy().to_string(); let mut hits = vec![]; let mut l1_bom = false;
-        let r = searcher.search_path(&self.grep, p, Lossy(|lnum, line| { if lnum == 1 { l1_bom = line.starts_with(BOM); } if self.multi { self.block_hits(&path, lnum as u32, line, &mut hits); } else { self.line_hits(&path, lnum as u32, line, &mut hits); } Ok(!s.cancel.load(Relaxed) && hits.len() < LIMIT) }));
-        if r.is_err() && len > LINE_HELD as u64 { *s.left_out.lock().unwrap() = Some(path.rsplit('/').next().unwrap_or(&path).to_string()); }
+        let r = std::fs::File::open(p).and_then(|f| searcher.search_reader(&self.grep, Until { f, stop: &s.cancel }, Lossy(|lnum, line| { if lnum == 1 { l1_bom = line.starts_with(BOM); } if self.multi { self.block_hits(&path, lnum as u32, line, &mut hits); } else { self.line_hits(&path, lnum as u32, line, &mut hits); } Ok(!s.cancel.load(Relaxed) && hits.len() < LIMIT) })));
+        if r.is_err() && len > LINE_HELD as u64 { let why = if self.multi { "too large for a search over several lines" } else { "its lines are too long" }; *s.left_out.lock().unwrap() = Some(format!("{} ({why})", path.rsplit('/').next().unwrap_or(&path))); }
         // the searcher left a byte order mark out of line 1: its columns count it, as the file and the editor do
         if hits.first().is_some_and(|h| h.line == 1) && !l1_bom && starts_with_bom(p) { for h in hits.iter_mut().filter(|h| h.line == 1) { h.col += 1; } }
         s.searched.fetch_add(1, Relaxed);
@@ -419,7 +422,7 @@ pub fn poll(id: u64, guest: &str, from: usize, max: usize) -> Result<Value, Stri
     if let Some(list) = h.get(from..to) { for (k, x) in list.iter().enumerate() { bytes += x.size(); if bytes > PAGE_BYTES && k > 0 { to = from + k; break } } }
     let page: Vec<&Hit> = h.get(from..to).map(|x| x.iter().collect()).unwrap_or_default();
     Ok(json!({"hits": page, "next": to, "total": h.len(), "searched": s.searched.load(Relaxed), "files": s.files.load(Relaxed), "done": done && to >= h.len(),
-        "truncated": s.truncated.load(Acquire), "capped": s.capped.load(Acquire), "error": *s.error.lock().unwrap(), "note": s.note.clone().or_else(|| s.capped.load(Acquire).then(|| capped_note(s.searched.load(Relaxed), s.bytes.load(Relaxed)))).or_else(|| s.left_out.lock().unwrap().as_ref().map(|n| format!("Not searched: {n} (its lines are too long)"))), "ms": s.ms.load(Relaxed), "first_ms": s.first_ms.load(Relaxed)}))
+        "truncated": s.truncated.load(Acquire), "capped": s.capped.load(Acquire), "error": *s.error.lock().unwrap(), "note": s.note.clone().or_else(|| s.capped.load(Acquire).then(|| capped_note(s.searched.load(Relaxed), s.bytes.load(Relaxed)))).or_else(|| s.left_out.lock().unwrap().as_ref().map(|n| format!("Not searched: {n}"))), "ms": s.ms.load(Relaxed), "first_ms": s.first_ms.load(Relaxed)}))
 }
 /// (0.9.1 review) Files that may hold secrets: `.env` and every `.env.*`, private keys and certificates (`*.key`,
 /// `*.pem`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.ppk`, `id_rsa`-like SSH keys), credentials files (`.npmrc`,
@@ -673,6 +676,11 @@ mod tests {
         let all = |q: &str| { let id = start(&r, "", "large", 0, &Opts { q: q.into(), ..Default::default() }).unwrap(); for _ in 0..1000 { let v = poll(id, "", 0, 100).unwrap(); if v["done"] == true { return v } std::thread::sleep(Duration::from_millis(10)); } panic!("never done") };
         let v = all("needle"); let l: Vec<(String, u64)> = v["hits"].as_array().unwrap().iter().map(|h| (h["path"].as_str().unwrap().rsplit('/').next().unwrap().to_string(), h["line"].as_u64().unwrap())).collect(); assert_eq!(l, [("z.txt".to_string(), 1), ("a.csv".to_string(), ((17 << 20) / 16) as u64 + 1)], "{v}"); assert!(v["note"].is_null());
         let e = Edit { line: 1, col: 1, old: "a".into(), new: "b".into() }; std::fs::write(root.join("a.csv"), "x".repeat((20 << 20) + 1)).unwrap(); let v = replace_files(None, "", &[(root.join("a.csv").to_string_lossy().to_string(), vec![e])]); assert!(v.to_string().contains("larger than the editor takes"), "{v}");
+        // stopped: a file nothing is found in is not read to its end
+        let f = Finder::new(&Opts { q: "needle".into(), ..Default::default() }).unwrap(); let s = |stop: bool| { let s = new_search("", "", 0, None).unwrap().1; s.cancel.store(stop, Release); f.search(&s, &mut f.searcher(), &root.join("z.txt"), 7); let n = s.hits.lock().unwrap().len(); n }; assert_eq!((s(false), s(true)), (1, 0));
+        // larger than is held, over several lines: the size is why
+        std::fs::remove_file(root.join("a.csv")).unwrap(); std::fs::write(root.join("dump.sql"), "a line of a dump\n".repeat((33 << 20) / 17)).unwrap(); let multi = Opts { q: "dump\na line that".into(), ..Default::default() }; let id = start(&r, "", "large", 0, &multi).unwrap();
+        let v = (0..1000).find_map(|_| { let v = poll(id, "", 0, 9).unwrap(); if v["done"] == true { Some(v) } else { std::thread::sleep(Duration::from_millis(10)); None } }).unwrap(); assert_eq!(v["note"], "Not searched: dump.sql (too large for a search over several lines)");
         let _ = std::fs::remove_dir_all(&root);
     }
     /// (0.9.1 review) A search stops at its limit of files (and of bytes read) and says so in its note.

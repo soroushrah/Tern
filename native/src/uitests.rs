@@ -5980,7 +5980,7 @@ fn review_072_the_revert_marks_match_what_git_says() {
     std::fs::write(root.join("tail.txt"), rv072_lines(27)).unwrap();
     std::fs::write(root.join("q.sql"), rv072_lines(30).replace("line 5\n", "")).unwrap();
     std::fs::write(root.join("new.txt"), "a new file\nof two lines\n").unwrap();
-    let patch = crate::core::review::patch_for(&r, None);
+    let patch = crate::core::review::patch_for(&r, None).unwrap();
     let hunks = crate::ui::review::patch_hunks(&patch);
     let files: Vec<String> = gpui_component::diff::DiffFile::parse(&patch).unwrap_or_default().iter().map(|f| f.path().to_string()).collect();
     println!("OBS the files as the diff view names them: {files:?}\nOBS the marks: {hunks:?}");
@@ -6015,7 +6015,7 @@ fn review_072_a_revert_mark_in_a_renamed_file_keeps_the_file() {
     rv072_git(&r, &["mv", "old.txt", "new.txt"]);
     std::fs::write(root.join("new.txt"), rv072_lines(30).replace("line 2\n", "LINE TWO\n")).unwrap();
     rv072_git(&r, &["add", "-A"]);
-    let patch = crate::core::review::patch_for(&r, None);
+    let patch = crate::core::review::patch_for(&r, None).unwrap();
     let hunks = crate::ui::review::patch_hunks(&patch);
     println!("OBS the patch's head: {:?}\nOBS the marks: {hunks:?}", patch.lines().take(7).collect::<Vec<_>>());
     // (fixed: a renamed file has no ↶ — Reject file is its way — and a revert of its lines is refused)
@@ -6373,7 +6373,7 @@ fn recheck_072_a_revert_mark_on_deleted_lines_reverts_them() {
     std::fs::write(root.join("f.txt"), rv072_lines(30)).unwrap();
     rv072_git(&r, &["init", "-q"]); rv072_git(&r, &["add", "."]); rv072_git(&r, &["commit", "-qm", "first"]);
     std::fs::write(root.join("f.txt"), rv072_lines(30).replace("line 10\n", "")).unwrap();
-    let hunks = crate::ui::review::patch_hunks(&crate::core::review::patch_for(&r, None));
+    let hunks = crate::ui::review::patch_hunks(&crate::core::review::patch_for(&r, None).unwrap());
     let header = rv072_git(&r, &["diff", "--no-color", "-U0", "HEAD", "--", "f.txt"]).lines().find(|l| l.starts_with("@@")).map(str::to_string);
     println!("OBS the marks: {hunks:?}; git's own header: {header:?}");
     let h = hunks.first().cloned().expect("a mark for the deleted line");
