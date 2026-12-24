@@ -1048,8 +1048,9 @@ impl Workspace {
             d = d.child(wrap(div().flex().flex_col().gap(px(4.)).children(s.convo.queued.iter().enumerate().map(|(i, qd)| { let (q, imgs) = (&qd.text, &qd.images); let (s1, s2, u1, u2) = (sid.clone(), sid.clone(), qd.uuid.clone(), qd.uuid.clone());
                 div().id(SharedString::from(format!("queued-{i}"))).relative().child(probe(format!("queued-{i}"))).flex().items_center().gap(px(8.)).px(px(12.)).py(px(6.)).rounded(px(10.)).bg(t.island2).border_1().border_color(t.bd).text_size(px(13.)).text_color(t.mu)
                     .child(spin(11., t.fa)).child(div().flex_none().text_color(t.fa).child("Queued"))
-                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).child(format!("{}{}", if imgs.is_empty() { String::new() } else { format!("🖼 {} · ", imgs.len()) }, q.lines().next().unwrap_or(""))))
-                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.)).text_color(t.fa).child("Claude reads it at its next step · ↑ to edit"))
+                    // (the person's words first: the hint has the room they leave)
+                    .child(div().relative().child(probe(format!("qtext-{i}"))).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).child(format!("{}{}", if imgs.is_empty() { String::new() } else { format!("🖼 {} · ", imgs.len()) }, q.lines().next().unwrap_or(""))))
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.)).text_color(t.fa).child("Claude reads it at its next step · ↑ to edit"))
                     .child(div().id(SharedString::from(format!("qnow-{i}"))).relative().child(probe(format!("qnow-{i}"))).flex_none().px(px(6.)).rounded(px(6.)).text_size(px(12.)).text_color(t.blue).hover(|s| s.bg(t.hover)).child("Send now")
                         .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Send now (⌃↩)").build(window, cx)).on_click(cx.listener({ let s3 = sid.clone(); move |w, _, _, cx| w.read_now(&s3, cx) })))
                     .child(div().id(SharedString::from(format!("qedit-{i}"))).relative().child(probe(format!("qedit-{i}"))).flex_none().px(px(6.)).rounded(px(6.)).text_size(px(12.)).text_color(t.blue).hover(|s| s.bg(t.hover)).child("Edit")

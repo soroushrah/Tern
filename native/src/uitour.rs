@@ -108,16 +108,21 @@ pub fn run(dir: Option<&str>) {
     if let Err(e) = serde_json::from_value::<crate::core::store::Saved>(fx.clone()) { panic!("tour state does not parse: {e}") }
     std::fs::write(&st, fx.to_string()).unwrap();
     std::fs::write(home.join(".tern/native/databases.json"), databases(&home).to_string()).unwrap();
+    // (before Tern looks for programs)
+    if let Ok(bin) = std::env::var("TERN_TOUR_HELPERS") { unsafe { std::env::set_var("PATH", format!("{bin}:{}", std::env::var("PATH").unwrap_or_default())); } }
     unsafe { std::env::set_var("HOME", &home); std::env::set_var("TERN_NATIVE_STATE", &st); std::env::set_var("TERN_NO_ENGINE", "1");
         std::env::set_var("TERN_PASTEBOARD", "tern-tour"); std::env::set_var("TERN_TRASH_DIR", home.join(".Trash")); std::env::set_var("TERN_CODESPACES", "1"); std::env::set_var("TERN_DOCKER_BIN", "/usr/bin/false"); }
     let mut cx = VisualTestAppContext::with_asset_source(gpui_kit::platform::current_platform(false), std::sync::Arc::new(crate::assets::Assets));
     cx.update(|cx| { crate::app::toolkit(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx); crate::ui::choice::bind_keys(cx); crate::ui::webpanel::bind_keys(cx); crate::ui::actions::bind(cx, &crate::core::keymap::load().0);
         let _ = cx.text_system().add_fonts(crate::assets::FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()); });
     let mut ws: Option<Entity<Workspace>> = None;
-    let h = cx.open_offscreen_window(size(px(1440.), px(900.)), |window, cx| { let w = cx.new(|cx| Workspace::new(None, window, cx)); ws = Some(w.clone()); let root = crate::ui::wins::PanelWin::main(w, cx); cx.new(|cx| gpui_component::Root::new(root, window, cx)) }).unwrap();
+    // TERN_TOUR_SIZE=800x500: the smallest window
+    let (w0, h0) = std::env::var("TERN_TOUR_SIZE").ok().and_then(|v| v.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))).unwrap_or((1440., 900.));
+    let h = cx.open_offscreen_window(size(px(w0), px(h0)), |window, cx| { let w = cx.new(|cx| Workspace::new(None, window, cx)); ws = Some(w.clone()); let root = crate::ui::wins::PanelWin::main(w, cx); cx.new(|cx| gpui_component::Root::new(root, window, cx)) }).unwrap();
     cx.run_until_parked();
     let mut t = Tour { cx, h: h.into(), ws: ws.unwrap(), dir, n: 0 };
-    steps(&mut t);
+    // TERN_TOUR_HELPERS=<a folder with a language engine>: the language helpers' screens, with that engine
+    if std::env::var("TERN_TOUR_HELPERS").is_ok() { helpers(&mut t, &home) } else { steps(&mut t) }
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -280,4 +285,37 @@ fn lists(t: &mut Tour) {
     let _ = std::fs::create_dir_all(format!("{root}/.tern")); let _ = std::fs::write(format!("{root}/.tern/tasks.json"), r#"{"tasks": [{"name": "serve", "command": "npm start"}, {"name": "clean", "command": "rm -rf ${nobody}/dist"}, {"name": "old", "command": "true"}]}"#);
     t.ws(|w, window, cx| w.open_overlay("run", window, cx)); for _ in 0..12 { t.cx.run_until_parked(); std::thread::sleep(std::time::Duration::from_millis(50)); } t.shot("run-own-tasks");
     t.ws(|w, window, cx| w.task_form_open(Some("old".into()), window, cx)); for _ in 0..12 { t.cx.run_until_parked(); std::thread::sleep(std::time::Duration::from_millis(50)); } t.shot("run-edit-task"); t.ws(|w, window, cx| w.task_form_delete(window, cx)); for _ in 0..12 { t.cx.run_until_parked(); std::thread::sleep(std::time::Duration::from_millis(50)); } t.shot("run-deleted-task");
+}
+
+/// Wait for something from a background thread (at most 20 s).
+fn soon(t: &mut Tour, what: &str, f: impl Fn(&Workspace) -> bool) {
+    for _ in 0..400 {
+        t.cx.run_until_parked(); let ws = t.ws.clone(); if t.cx.read(|cx| f(ws.read(cx))) { return }
+        std::thread::sleep(std::time::Duration::from_millis(50)); t.cx.advance_clock(std::time::Duration::from_millis(50)); let _ = t.cx.update_window(t.h, |_, window, _| window.refresh());
+    }
+    eprintln!("tour: {what} did not come");
+}
+/// (0.18.2) The language helpers' screens in both themes: suggestions, parameters, the install question, Settings.
+fn helpers(t: &mut Tour, home: &std::path::Path) {
+    let root = home.join("Projects/shop"); let py = root.join("src/app.py").to_string_lossy().to_string(); let php = root.join("cart.php").to_string_lossy().to_string();
+    let _ = std::fs::write(&py, "import os\n\n\ndef total(prices: list[float], discount: float = 0.0) -> float:\n    \"\"\"What the order costs, the discount taken off.\"\"\"\n    return sum(prices) * (1 - discount)\n\n\ndef place() -> str:\n    here = ");
+    let _ = std::fs::write(&php, "<?php\n\nfunction total(array $prices): float\n{\n    return array_sum($prices);\n}\n");
+    let typed = |t: &mut Tour, text: &str| for c in text.chars() { let _ = t.cx.update_window(t.h, |_, window, cx| { window.dispatch_keystroke(gpui_kit::Keystroke { key: c.to_string(), key_char: Some(c.to_string()), ..Default::default() }, cx); }); t.cx.run_until_parked(); };
+    t.ws(|w, _, _| w.lsp.off.store(false, std::sync::atomic::Ordering::Relaxed));
+    for theme in ["dark", "light"] {
+        t.ws(|w, window, cx| { w.saved.settings.theme = theme.into(); w.retheme = true; w.overlay = None; w.inst.dlg = None; w.inst.qs.clear(); w.show_claude = false; w.open_file(&py, window, cx); cx.notify(); });
+        soon(t, "the file", |w| w.editors.docs.contains_key(&py)); 
+        let end = std::fs::metadata(&py).map(|m| m.len() as usize).unwrap_or(0);
+        let put = |t: &mut Tour| t.ws(|w, window, cx| { if let Some(st) = w.editors.docs.get(&py).map(|d| d.state.clone()) { st.update(cx, |s, cx| { let all = s.text().len(); s.set_selected_range(end.min(all)..all, cx); s.focus(window, cx); }); } });
+        put(t); typed(t, "os.path.jo"); soon(t, "suggestions", |w| w.sug.list.as_ref().is_some_and(|l| l.shown())); std::thread::sleep(std::time::Duration::from_millis(400)); t.cx.run_until_parked();
+        t.shot(&format!("suggestions-{theme}"));
+        t.ws(|w, _, cx| w.sug_close(cx)); put(t); typed(t, "total("); soon(t, "parameters", |w| w.par.now.is_some()); t.shot(&format!("parameters-{theme}"));
+        t.ws(|w, window, cx| { w.inst.qs.clear(); w.open_file(&php, window, cx); w.inst_ask(&root.to_string_lossy(), "php", None, true, None, cx); }); soon(t, "the install question", |w| w.inst.dlg.is_some()); t.shot(&format!("install-question-{theme}"));
+        t.ws(|w, _, cx| { if let Some(q) = w.inst.dlg.as_mut() { q.choose = true; } cx.notify(); }); t.shot(&format!("install-choose-{theme}"));
+        t.ws(|w, _, cx| w.inst_ask(&root.to_string_lossy(), "duckdb", Some("duckdb"), true, None, cx)); soon(t, "the card", |w| w.inst.dlg.is_some()); t.shot(&format!("install-tool-{theme}"));
+        t.ws(|w, window, cx| { w.inst.dlg = None; w.inst.qs.clear(); w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "lsp".into(); } cx.notify(); }); soon(t, "the tools", |w| w.inst.list.is_some()); t.shot(&format!("languages-and-tools-{theme}"));
+        t.ws(|w, window, cx| if let Some((i, _)) = w.inst.search.as_ref() { i.clone().update(cx, |i, cx| i.set_value("python", window, cx)); }); t.shot(&format!("languages-and-tools-found-{theme}"));
+        t.ws(|w, window, cx| if let Some((i, _)) = w.inst.search.as_ref() { i.clone().update(cx, |i, cx| i.set_value("", window, cx)); });
+        t.ws(|w, _, cx| { w.overlay = None; w.show_claude = true; let s = w.sess_mut("s").unwrap(); s.convo.status = crate::core::session::Status::Working; s.convo.queued = ["Use the shop's own currency", "And add a test for an empty cart"].iter().map(|x| crate::core::session::Queued { text: x.to_string(), images: vec![], uuid: x.to_string() }).collect(); cx.notify(); }); t.shot(&format!("queued-{theme}"));
+    }
 }

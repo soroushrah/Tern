@@ -27,7 +27,7 @@ pub struct Q { pub root: String, pub lang: String, pub name: String, /** asked f
 /// What is being installed after a yes.
 pub struct Run { id: u64, q: Q, pub step: String }
 pub struct InstUi { /** the languages' questions, one shown at a time */ pub qs: Vec<Q>, /** one tool a person needs now */ pub dlg: Option<Q>, asked: HashSet<(String, String)>, /** files being formatted because they were saved */ pub saves: HashSet<String>, pub runs: Vec<Run>, next: u64,
-    list: Option<(String, Instant, Result<Value, String>)>, busy: bool, search: Option<(Entity<InputState>, Subscription)>,
+    pub list: Option<(String, Instant, Result<Value, String>)>, busy: bool, pub search: Option<(Entity<InputState>, Subscription)>,
     /// (tests put their own answers here; without one a test installs nothing)
     pub ask: Asker }
 impl Default for InstUi { fn default() -> Self { InstUi { qs: vec![], dlg: None, asked: HashSet::new(), saves: HashSet::new(), runs: vec![], next: 0, list: None, busy: false, search: None, ask: Arc::new(|r, w, a| { if cfg!(test) && matches!(w, "answer" | "start" | "remove") { return Err("not in a test".into()) } installs::ask(r, w, a) }) } } }

@@ -385,11 +385,18 @@ impl Workspace {
         let gap = gpui_kit::px(8.); let w = px(wide as f32 * 7.7 + 60.).clamp(px(240.), px(560.)).min(view.width - gap * 2.); let rows = l.rows.len().min(SHOWN);
         let left = (place.origin.x - px(30.)).min(view.width - w - gap).max(gap);
         let (below, _) = l.under(view, place);
-        // what is known of the chosen row: beside the list, or under it when there is no room beside
+        // what is known of the chosen row: beside the list, or in it when there is no room beside, else on the other side of the
+        // line (where the parameter box may be); always inside the window
         let r = l.rows[l.sel.min(l.rows.len() - 1)]; let item = l.item(r); let more = l.more.get(&l.key(r));
         let full = more.map(|m| m.detail.clone()).filter(|d| !d.is_empty()).or_else(|| item.raw["detail"].as_str().map(str::to_string)).map(|d| d.trim().chars().take(600).collect::<String>()).filter(|d| *d != item.label && (*d != item.detail || d.len() > 36)).unwrap_or_default();
         let doc = if item.snippet && l.batches[r.0 as usize].from == SNIPS { format!("```\n{}\n```", snippets::preview(&item.text)) } else { let d = more.map(|m| m.doc.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| item.doc.clone()); if full.is_empty() { d } else { format!("```{}\n{full}\n```\n{d}", match &l.src { Src::File(p) => ext_of(p), _ => "sql".into() }) } };
         let dw = px(340.); let (right, before) = (view.width - left - w - gap, left - gap); let side = if right >= dw { Some(left + w + px(4.)) } else if before >= dw { Some(left - dw - px(4.)) } else { None };
+        let (here, there) = { let (under, over) = (view.height - place.bottom() - px(2.) - gap, place.top() - px(2.) - gap); if below { (under, over) } else { (over, under) } };
+        let (at, high) = match side {
+            Some(_) if here >= px(120.) => (Doc::Beside, here.min(px(260.))),
+            None if here - px(rows as f32 * ROW + 8.) >= px(60.) => (Doc::Inside, (here - px(rows as f32 * ROW + 8.)).min(px(110.))),
+            _ if there >= px(60.) && !self.par.now.as_ref().is_some_and(|p| p.is_told()) => (Doc::Over, there.min(px(260.))),
+            _ => (Doc::Off, px(0.)) };
         let (tt, scroll, n) = (*t, l.scroll.clone(), l.rows.len());
         let list = gpui_kit::uniform_list("sg-list", n, cx.processor(move |w: &mut Workspace, range: Range<usize>, _window, cx| {
             #[cfg(test)] LONG_ROWS.with(|c| c.set(c.get() + range.len()));
@@ -397,14 +404,17 @@ impl Workspace {
             range.filter_map(|i| l.rows.get(i).map(|r| (i, l.item(*r)))).map(|(i, x)| row(&tt, i, x, i == l.sel, typed, cx)).collect()
         })).track_scroll(&scroll).h(px(rows as f32 * ROW)).w_full();
         let card = |t: &Theme| div().occlude().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).bg(t.modal).border_1().border_color(t.bd2).rounded(px(10.)).shadow_lg().overflow_hidden();
-        let text = (!doc.trim().is_empty()).then(|| div().id("sg-doc").relative().child(probe("sg-doc")).px(px(12.)).py(px(8.)).max_h(if side.is_some() { px(260.) } else { px(110.) }).overflow_y_scroll().text_size(px(12.5)).text_color(t.mu)
+        let text = (at != Doc::Off && !doc.trim().is_empty()).then(|| div().id("sg-doc").relative().child(probe("sg-doc")).px(px(12.)).py(px(8.)).max_h(high).overflow_y_scroll().text_size(px(12.5)).text_color(t.mu)
             .child(crate::ui::chat::rows::markdown(gpui_kit::ElementId::Name(SharedString::from(format!("sg-doc-{}", item.label))), &doc, t, 12.5, cx)));
-        let (inside, beside) = if side.is_some() { (None, text) } else { (text, None) };
+        let (inside, beside) = if at == Doc::Inside { (text, None) } else { (None, text) };
         let main = card(t).absolute().left(left).w(w).p(px(3.)).child(div().child(probe("sg-list"))).child(list).when_some(inside, |d, x| d.child(div().border_t_1().border_color(t.bd).child(x)));
-        let y = |d: gpui_kit::Div| if below { d.top(place.bottom() + px(2.)) } else { d.bottom(view.height - place.top() + px(2.)) };
-        Some(div().absolute().inset_0().child(follow).child(y(main)).when_some(beside, |d, x| d.child(y(card(t).absolute().left(side.unwrap_or_default()).w(dw).child(x)))).into_any_element())
+        let y = |d: gpui_kit::Div, under: bool| if under { d.top(place.bottom() + px(2.)) } else { d.bottom(view.height - place.top() + px(2.)) };
+        Some(div().absolute().inset_0().child(follow).child(y(main, below)).when_some(beside, |d, x| d.child(if at == Doc::Over { y(card(t).absolute().left(left).w(w.max(dw).min(view.width - left - gap)).child(x), !below) } else { y(card(t).absolute().left(side.unwrap_or_default()).w(dw).child(x), below) })).into_any_element())
     }
 }
+/// Where the chosen row's text is.
+#[derive(Clone, Copy, PartialEq)]
+enum Doc { Beside, Inside, Over, Off }
 fn signs(caps: &Value) -> Vec<char> { caps["completionProvider"]["triggerCharacters"].as_array().into_iter().flatten().filter_map(|x| x.as_str()?.chars().next()).collect() }
 fn more_of(v: &Value) -> More { More { detail: v["detail"].as_str().unwrap_or("").chars().take(600).collect(), doc: suggest::doc_of(&v["documentation"]), extra: serde_json::from_value(v["additionalTextEdits"].clone()).unwrap_or_default(),
     put: v["textEdit"]["newText"].as_str().or(v["insertText"].as_str()).map(|t| (t.to_string(), v["insertTextFormat"] == 2)) } }

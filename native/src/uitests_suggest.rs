@@ -126,6 +126,28 @@ fn a_long_list_builds_its_view_and_works_by_touch(cx: &mut TestAppContext) {
     let b = at("sg-10").expect("in a narrow window too"); assert!(b.left() >= gpui_kit::px(0.) && b.right() <= gpui_kit::px(800.) && b.top() >= gpui_kit::px(0.) && b.bottom() <= gpui_kit::px(700.), "{b:?}");
     click(cx, e.h, "sg-10"); assert_eq!(e.text(cx).trim_start(), "name0010");
 }
+/// (0.18.2) The chosen row's text is inside the window at every line and size, and never over the line being typed.
+#[gpui_kit::test]
+fn a_suggestions_text_stays_inside_the_window(cx: &mut TestAppContext) {
+    let doc = (0..40).map(|i| format!("line {i} of what it does")).collect::<Vec<_>>().join("\n\n");
+    let e = ed_with(cx, "inside", "a.py", &"\n".repeat(80), caps(), json!({COMP: [{"label": "path", "documentation": {"kind": "markdown", "value": doc}}]}));
+    let at = |n: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(n).copied()); let mut seen = 0;
+    for (w, hgt) in [(800., 500.), (1000., 640.), (1440., 900.)] {
+        cx.simulate_window_resize(e.h, gpui_kit::size(gpui_kit::px(w), gpui_kit::px(hgt))); frame(cx, e.h);
+        e.press(cx, "cmd-up");
+        for _ in 0..12 {
+            e.typed(cx, "p"); e.wait(cx, "the list", |e, cx| e.open(cx)); clear_probes(); frame(cx, e.h);
+            let list = at("sg-list").expect("the list"); let line = cx.update_window(e.h, |_, _, cx| { let st = e.ws.read(cx).editors.docs.values().next().unwrap().state.clone(); let c = st.read(cx).cursor(); st.read(cx).range_to_bounds(&(c..c)).unwrap() }).unwrap();
+            for b in [Some(list), at("sg-doc")].into_iter().flatten() {
+                assert!(b.left() >= gpui_kit::px(0.) && b.right() <= gpui_kit::px(w) && b.top() >= gpui_kit::px(0.) && b.bottom() <= gpui_kit::px(hgt), "{w}x{hgt}: {b:?}");
+                assert!(b.bottom() <= line.top() + gpui_kit::px(1.) || b.top() >= line.bottom() - gpui_kit::px(1.), "{w}x{hgt}: {b:?} is over the line {line:?}");
+            }
+            if at("sg-doc").is_some_and(|b| b.size.height >= gpui_kit::px(50.)) { seen += 1; }
+            e.press(cx, "escape"); e.press(cx, "backspace"); for _ in 0..3 { e.press(cx, "down"); }
+        }
+    }
+    assert_eq!(seen, 36, "shown every time");
+}
 /// Settings: nothing opens while typing; ⌃Space opens it always, and says when there is nothing.
 #[gpui_kit::test]
 fn suggestions_while_typing_can_be_off(cx: &mut TestAppContext) {

@@ -1820,6 +1820,9 @@ fn send_now_has_claude_read_what_waits_at_once(cx: &mut TestAppContext) {
     let put = |cx: &mut TestAppContext, ws: &Entity<Workspace>, t: &str| { let t = t.to_string(); cx.update(|cx| ws.update(cx, |w, cx| w.set_draft("s", t, cx))); };
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"long job"}]), json!({"status": "working"})));
     frame(cx, h); focus_box(cx, h, &ws); kinds(cx, &ws);
+    // the person's words have their room beside the buttons
+    cx.update(|cx| ws.update(cx, |w, cx| { w.sess_mut("s").unwrap().convo.queued.push(crate::core::session::Queued { text: "Use the shop's own currency ".repeat(20), images: vec![], uuid: "q".into() }); cx.notify(); })); clear_probes(); frame(cx, h);
+    let (text, row) = crate::ui::kit::PROBES.with(|p| (p.borrow()["qtext-0"].size.width, p.borrow()["queued-0"].size.width)); assert!(row - text < gpui_kit::px(300.), "{text:?} of {row:?}"); cx.update(|cx| ws.update(cx, |w, cx| { w.sess_mut("s").unwrap().convo.queued.clear(); cx.notify(); }));
     // Claude writes: the message goes first, then the turn makes way
     put(cx, &ws, "stop, do this"); frame(cx, h); press(cx, h, "ctrl-enter");
     assert_eq!(kinds(cx, &ws), ["message", "interrupt now"]); assert_eq!(draft(cx, &ws), "");

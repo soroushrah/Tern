@@ -25,6 +25,7 @@ pub struct Params {
 #[derive(Default)]
 pub struct ParUi { pub now: Option<Params>, next: u64 }
 impl Params {
+    pub fn is_told(&self) -> bool { self.told.is_some() }
     #[cfg(test)] pub fn said(&self) -> Option<(String, Option<String>)> { match self.told.as_ref()? { Told::Text(t) => Some((t.clone(), None)), Told::Call { list, on, .. } => { let c = &list[*on]; Some((c.label.clone(), c.arg.map(|a| c.label[c.args[a].0.clone()].to_string()))) } } }
 }
 /// A pause before a moved cursor or a deletion is asked about (an arrow held down asks once).
