@@ -486,3 +486,42 @@ fn claudes_web_tools_mean_their_own_projects_pages(cx: &mut TestAppContext) {
     set(cx, h, &ws, |w| w.web_failed(&tab.0, "", "Could not connect to the server."));
     assert_eq!(ask(cx, "web_read", json!({})), Err("This page did not load: Could not connect to the server.".into()));
 }
+
+/// (0.18.1) A page that wants to open another app is asked about, with Cancel as what Enter and Esc do, one question at a
+/// time; an address that only leads to an app says so in the page's place.
+#[gpui_kit::test]
+fn a_page_asks_before_it_opens_another_app(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({})); let root = own_folder(&mut st, "web-app"); let (h, ws) = open(cx, st); frame(cx, h);
+    let id = cx.update(|cx| ws.update(cx, |w, cx| { w.show_claude = false; w.web_open("https://a.example/", cx) })); frame(cx, h);
+    let ask = |cx: &mut TestAppContext, url: &str, app: Option<&str>| cx.update(|cx| ws.update(cx, |w, cx| w.web_app_ask(url, "a.example", app, cx)));
+    let asked = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).web.app.as_ref().map(|a| (a.url.clone(), a.site.clone(), a.app.clone())));
+    for how in ["click", "enter", "escape"] {
+        ask(cx, "slack://open", Some("Slack")); assert_eq!(asked(cx), Some(("slack://open".into(), "a.example".into(), "Slack".into())));
+        assert!(drawn(cx, h, "web-app-ask") && drawn(cx, h, "web-app-open"));
+        // another one meanwhile changes nothing under the person's finger
+        ask(cx, "zoommtg://join", Some("Zoom")); assert_eq!(asked(cx).unwrap().2, "Slack");
+        if how == "click" { click(cx, h, "web-app-cancel"); } else { press(cx, h, how); }
+        assert_eq!(asked(cx), None, "{how}"); assert!(!drawn(cx, h, "web-app-ask"));
+    }
+    // never over another question
+    set(cx, h, &ws, |w| w.web.cert = Some("b.example".into())); ask(cx, "slack://open", Some("Slack")); assert_eq!(asked(cx), None); set(cx, h, &ws, |w| w.web.cert = None);
+    ask(cx, "nothing-has-this:x", None); assert_eq!((asked(cx), toast(cx, &ws)), (None, "No app opens nothing-has-this: links".into()));
+    // the address of a new tab leads to an app
+    set(cx, h, &ws, |w| w.web_led_away(&id, "zoommtg://join", Some("Zoom"), true)); assert!(drawn(cx, h, "web-nopage") && drawn(cx, h, "web-app") && !drawn(cx, h, "web-again"));
+    assert_eq!(cx.read(|cx| ws.read(cx).web_no_page(&id)).unwrap().title, "This address opens in Zoom");
+    set(cx, h, &ws, |w| w.web_led_away(&id, "smb://server/x", Some("Finder"), false)); assert!(drawn(cx, h, "web-nopage") && !drawn(cx, h, "web-app")); assert!(cx.read(|cx| ws.read(cx).web_no_page(&id)).unwrap().note.contains("smb:"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// (0.18.1) Before macOS 14 this device's localhost page is shown with a machine chosen, and what it loads from other sites
+/// comes over this device's network: its chip says so.
+#[gpui_kit::test]
+fn a_page_with_two_networks_says_so(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({})); let root = own_folder(&mut st, "web-mixed"); let (h, ws) = open(cx, st);
+    set(cx, h, &ws, |w| { w.show_claude = false; w.saved.settings.remote_macs.push(crate::core::store::RemoteMac { id: "m1".into(), name: "Home Mac".into(), ..Default::default() });
+        w.saved.projects[0].net = Some(crate::core::netvia::NetVia { machine: "m1".into(), name: "Home Mac".into(), claude: false, web: true, ..Default::default() }); w.net_sync(); });
+    let _ = cx.update(|cx| ws.update(cx, |w, cx| w.web_open("http://localhost:3000/", cx))); assert!(drawn(cx, h, "web-via") && !drawn(cx, h, "web-mixed"));
+    crate::ui::webpanel::OLD_SYSTEM.with(|o| o.set(true)); cx.update(|cx| ws.update(cx, |_, cx| cx.notify())); assert!(drawn(cx, h, "web-mixed") && !drawn(cx, h, "web-nopage"));
+    let _ = cx.update(|cx| ws.update(cx, |w, cx| w.web_open("https://c.example/", cx))); assert!(drawn(cx, h, "web-nopage") && !drawn(cx, h, "web-mixed"), "not loaded: its place says why");
+    crate::ui::webpanel::OLD_SYSTEM.with(|o| o.set(false)); let _ = std::fs::remove_dir_all(root);
+}

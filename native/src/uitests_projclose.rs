@@ -274,7 +274,11 @@ fn a_refused_save_goes_to_its_own_project(cx: &mut TestAppContext) {
     let mine = cx.read(|cx| ws.read(cx).project().unwrap().id.clone()); assert_ne!(mine, "p-far");
     // its project is open, another one is shown
     refuse(cx, &a, "No space left on device", "full\n"); frame(cx, h);
-    assert!(open_tabs(cx, &other).is_empty()); assert_eq!(open_tabs(cx, &root), [a.clone()]); let s = said(cx, &ws); assert!(s.starts_with("a.txt is not saved on ") && s.contains("No space left") && s.contains("in the project Site"), "{s}");
+    assert!(open_tabs(cx, &other).is_empty()); assert_eq!(open_tabs(cx, &root), [a.clone()]); let s = said(cx, &ws);
+    // (its text waits for its tab to be shown: quitting asks about it, and neither its tab nor its project closes)
+    let waits = |cx: &mut TestAppContext, n: usize, tabs: &[String]| { cx.update(|cx| ws.update(cx, |w, cx| { assert_eq!(w.remote_unsaved(cx), n); w.quit_or_ask(cx); assert!(w.quit_ask, "quitting asks"); w.quit_ask = false; let id = w.saved.projects.iter().find(|p| p.root == root).unwrap().id.clone(); assert!(!w.project_close(&id, cx)); w.wins.close_ask = None; })); assert_eq!(open_tabs(cx, &root), tabs); };
+    waits(cx, 1, &[a.clone()]); cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&a, cx))); waits(cx, 1, &[a.clone()]);
+    assert!(s.starts_with("a.txt is not saved on ") && s.contains("No space left") && s.contains("in the project Site"), "{s}");
     show(cx, "p-far"); shows(cx, &a, "full\n"); assert!(cx.read(|cx| ws.read(cx).editors.unsaved.contains_key(&a)) && open_tabs(cx, &other).is_empty());
     // a file asked for there that comes when the other project is shown stays there too
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&b, window, cx); w.project_show(&mine, cx); })).unwrap(); shows(cx, &b, "one\n"); assert!(open_tabs(cx, &other).is_empty()); assert_eq!(open_tabs(cx, &root).len(), 2);
@@ -284,6 +288,8 @@ fn a_refused_save_goes_to_its_own_project(cx: &mut TestAppContext) {
     refuse(cx, &b, "conflict", "mine b\n"); assert!(said(cx, &ws).contains("changed there")); frame(cx, h);
     assert!(open_tabs(cx, &other).is_empty()); assert_eq!(cx.read(|cx| ws.read(cx).remote_unsaved(cx)), 2);
     cx.update(|cx| ws.update(cx, |w, cx| w.open_project_in(&root, crate::ui::recentui::OpenIn::ThisTab, cx))); frame(cx, h); assert_eq!(open_tabs(cx, &root), [a.clone(), b.clone()]);
+    // (two texts refused, and at most one tab shown)
+    waits(cx, 2, &[a.clone(), b.clone()]);
     shows(cx, &b, "mine b\n"); assert!(cx.read(|cx| ws.read(cx).editors.changed.contains(&b)), "which version to keep is asked");
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&a, window, cx))).unwrap(); shows(cx, &a, "mine a\n"); assert_eq!(cx.read(|cx| { let w = ws.read(cx); (w.remote.homeless.len(), w.editors.unsaved.get(&a).cloned()) }), (0, Some("No permission".into())));
     assert!((std::fs::read_to_string(d.join("a.txt")).unwrap(), std::fs::read_to_string(d.join("b.txt")).unwrap()) == ("one\n".into(), "one\n".into()), "nothing there was overwritten");
@@ -329,4 +335,26 @@ fn what_was_not_sent_comes_back(cx: &mut TestAppContext) {
     let back = cx.update(|cx| ws.update(cx, |w, cx| { w.resume_session("c-1", "Test", Default::default(), &root, cx); w.project().unwrap().active_session.clone().unwrap() })); assert_eq!(box_of(cx, &back), "first words");
     cx.update(|cx| ws.update(cx, |w, _| { assert!(w.saved.unsent.is_empty()); w.save_now(); })); let _g = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); assert_eq!(kept(), [pair(&back, "first words")]);
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// (0.18.1, review) The unsaved text of a file that was renamed, whose tab was not shown since, is not saved either: it is
+/// named when Tern quits, and written when its project closes.
+#[gpui_kit::test]
+fn a_text_that_waits_for_its_tab_is_saved_too(cx: &mut TestAppContext) {
+    let (h, ws, r) = ex_open(cx, "carried", &[("a.txt", "one\n"), ("b.txt", "two\n")], "classic"); let b = format!("{r}/b.txt");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.settings.auto_save = false; let p = w.project_mut().unwrap(); if !p.tabs.iter().any(|t| t.path == b) { let mut t = p.tabs[0].clone(); t.path = b.clone(); p.tabs.push(t); } w.editors.carry.insert(b.clone(), "typed\n".into()); assert_eq!(w.editors.dirty_here(cx), [b.clone()]); w.quit_or_ask(cx); assert!(w.quit_ask, "quitting asks"); w.quit_ask = false; }));
+    let id = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    // (a disk that takes nothing: here a folder in its place)
+    std::fs::remove_file(&b).unwrap(); std::fs::create_dir(&b).unwrap(); assert!(!cx.update(|cx| ws.update(cx, |w, cx| w.project_close(&id, cx)))); assert!(said(cx, &ws).contains("b.txt is not saved: "), "{}", said(cx, &ws)); std::fs::remove_dir(&b).unwrap();
+    frame(cx, h); assert!(cx.update(|cx| ws.update(cx, |w, cx| w.project_close(&id, cx)))); assert_eq!(std::fs::read_to_string(&b).unwrap(), "typed\n");
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// (0.18.1, review) An edited connection opens again in the consoles that are open too: each session is let go.
+#[gpui_kit::test]
+fn an_edited_connection_lets_go_of_its_consoles(cx: &mut TestAppContext) {
+    let st = db_state(json!([db_conn("dbe", "local")])); let root = st["projects"][0]["root"].as_str().unwrap().to_string(); let (h, ws) = open(cx, st); frame(cx, h); click(cx, h, "rail-db"); frame(cx, h);
+    let key = cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let t = w.db_open_console("dbe", "", None, window, cx); w.db_open_dialog(Some("dbe".into()), window, cx); w.db_tab_key(&t) })).unwrap(); assert!(key.starts_with("dbe#"));
+    crate::core::db::ops::LET_GO.with(|v| v.borrow_mut().clear()); clear_probes(); frame(cx, h); click(cx, h, "dbdlg-save"); frame(cx, h);
+    crate::core::db::ops::LET_GO.with(|v| { let v = v.borrow(); for k in ["dbe", key.as_str()] { assert!(v.contains(&(root.clone(), k.to_string())), "{k} in {v:?}"); } });
 }

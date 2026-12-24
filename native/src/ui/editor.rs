@@ -148,9 +148,17 @@ impl Editors {
         for p in reloaded { self.told(&p, cx); }
     }
     /// Files of this device with edits that are not saved.
-    pub fn dirty_here(&self, cx: &App) -> Vec<String> { let mut v: Vec<String> = self.docs.keys().filter(|p| !crate::core::remote::is_remote(p) && self.is_dirty(p, cx)).cloned().collect(); v.sort(); v }
+    pub fn dirty_here(&self, cx: &App) -> Vec<String> { let mut v: Vec<String> = self.docs.keys().filter(|p| self.is_dirty(p, cx)).chain(self.carry.keys().filter(|p| !self.docs.contains_key(*p))).filter(|p| !crate::core::remote::is_remote(p)).cloned().collect(); v.sort(); v }
+    /// The unsaved text of a file of this device whose tab was not shown since it was renamed, into the file.
+    pub fn save_carried(&mut self, path: &str) -> Result<(), String> {
+        let Some(text) = self.carry.get(path) else { return Ok(()) };
+        if let Err(e) = fsx::write_file(path, text) { self.unsaved.insert(path.to_string(), e.clone()); return Err(e) }
+        crate::core::localhistory::snapshot_later(path, Some(text.clone()), "Saved", "");
+        self.carry.remove(path); self.unsaved.remove(path); Ok(())
+    }
     /// Save every unsaved file (before Claude reads the project).
-    pub fn save_all(&mut self, cx: &App) { let paths: Vec<String> = self.docs.keys().cloned().collect(); for p in paths { if self.is_dirty(&p, cx) { let _ = self.save(&p, cx); } } }
+    pub fn save_all(&mut self, cx: &App) { let paths: Vec<String> = self.docs.keys().cloned().collect(); for p in paths { if self.is_dirty(&p, cx) { let _ = self.save(&p, cx); } }
+        let left: Vec<String> = self.carry.keys().filter(|p| !crate::core::remote::is_remote(p) && !self.docs.contains_key(*p)).cloned().collect(); for p in left { let _ = self.save_carried(&p); } }
 }
 
 /// The file tabs of a bar (an editor group's; drawn in `Workspace::tab_bar` by `file_tabs`); `tag`: each tab's name

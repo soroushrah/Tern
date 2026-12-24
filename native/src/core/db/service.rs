@@ -21,8 +21,9 @@ static OPEN: Mutex<Option<HashMap<String, Arc<Open>>>> = Mutex::new(None);
 
 
 /// (0.18.1) The open session is right for `cfg`. Not when the connection was changed since (another machine, another
-/// server): it is opened again. Changes not committed yet end first, where they were made.
-pub fn good_for(o: &Open, cfg: &DbConn) -> bool { o.tx.lock().unwrap().0 || !o.held.lock().unwrap().is_empty() || o.cfg.same_place(cfg) }
+/// server): it is opened again. Changes not committed yet end first, where they were made (a transaction with none in it
+/// is no reason to stay).
+pub fn good_for(o: &Open, cfg: &DbConn) -> bool { o.tx.lock().unwrap().1 > 0 || !o.held.lock().unwrap().is_empty() || o.cfg.same_place(cfg) }
 /// Connect (through SSH when set), then the databases are listed.
 pub async fn connect(cfg: DbConn, pass: String) -> Result<Arc<Open>, String> {
     let open = get(&cfg.key());
@@ -83,6 +84,9 @@ pub async fn disconnect(id: &str) {
     // (its tunnel ends with the session itself: a statement still running in it keeps both until it is done)
 }
 
+/// The transaction opened for a statement that failed or was stopped, with nothing else in it: it ends (it would keep its
+/// locks, and the session, for nothing).
+async fn undo(o: &Open, d: &mut Db) { if d.end(false).await.is_ok() { *o.tx.lock().unwrap() = (false, 0); } }
 /// Run a statement you typed (console or table edit). Manual commit: changes join the open transaction; a schema change
 /// commits on its own in MariaDB/MySQL, which is said first by the caller.
 pub async fn run(o: &Arc<Open>, tab: &str, sql: &str, limit: usize) -> Result<Rows, String> {
@@ -100,8 +104,10 @@ pub async fn run(o: &Arc<Open>, tab: &str, sql: &str, limit: usize) -> Result<Ro
     }
     // a change joins the transaction (PostgreSQL's schema changes too: they can be rolled back there)
     let joins = st.kind == Kind::Write || (st.kind == Kind::Schema && !o.ddl_commits);
-    if manual && joins { let open = o.tx.lock().unwrap().0; if !open { d.begin().await?; *o.tx.lock().unwrap() = (true, 0); } }
+    let begun = manual && joins && !o.tx.lock().unwrap().0;
+    if begun { d.begin().await?; *o.tx.lock().unwrap() = (true, 0); }
     let r = d.run(sql, limit, 0).await;
+    if begun && r.is_err() { undo(o, &mut d).await; }
     drop(d);
     match st.kind {
         _ if joins && manual && r.is_ok() => { o.tx.lock().unwrap().1 += 1; }
@@ -130,8 +136,10 @@ pub async fn run_held(o: &Arc<Open>, sql: &str, hold: bool) -> Result<Rows, Stri
         let n = o.tx.lock().unwrap().1;
         return Err(format!("Not run: on {} a schema change commits at once, and would also commit the {n} change{} waiting for the user's Commit. Ask the user to Commit or Roll back in Tern first (Databases).", o.cfg.engine.label(), if n == 1 { "" } else { "s" }))
     }
-    if (hold || open) && joins && !open { d.begin().await?; *o.tx.lock().unwrap() = (true, 0); }
+    let begun = hold && joins && !open;
+    if begun { d.begin().await?; *o.tx.lock().unwrap() = (true, 0); }
     let r = d.run(sql, 50, 0).await;
+    if begun && r.is_err() { undo(o, &mut d).await; }
     drop(d);
     if r.is_ok() { match st.kind { _ if joins && o.tx.lock().unwrap().0 => { o.tx.lock().unwrap().1 += 1; } Kind::Schema => { *o.tx.lock().unwrap() = (false, 0); } _ => {} } }
     r
@@ -195,9 +203,9 @@ async fn a_changed_connection_is_opened_again() {
     let a = connect(cfg("a.db", "A"), String::new()).await.unwrap();
     assert!(Arc::ptr_eq(&a, &connect(cfg("a.db", "Renamed"), String::new()).await.unwrap()), "the same place: kept");
     let b = connect(cfg("b.db", "A"), String::new()).await.unwrap(); assert!(!Arc::ptr_eq(&a, &b) && b.cfg.file.ends_with("b.db"));
-    b.tx.lock().unwrap().0 = true;
+    *b.tx.lock().unwrap() = (true, 1);
     assert!(Arc::ptr_eq(&b, &connect(cfg("a.db", "A"), String::new()).await.unwrap()), "waiting changes are not thrown away");
-    b.tx.lock().unwrap().0 = false; disconnect("again").await; let _ = std::fs::remove_dir_all(&d);
+    *b.tx.lock().unwrap() = (false, 0); disconnect("again").await; let _ = std::fs::remove_dir_all(&d);
 }
 /// (0.18.1) So does a console that is open already: its next statement runs where the connection is now, not where it was
 /// (another file, another commit mode). Commit ends the changes where they were made, and a statement that runs is left to
@@ -214,6 +222,10 @@ async fn an_open_console_follows_its_connection() {
     // a statement running when the connection changes: its session (and its tunnel) stays until it is done
     let old = get("follow#tab").unwrap(); let weak = Arc::downgrade(&old); let busy = old.db.lock().await;
     assert_eq!(who(run(cfg("a.db", true), "select who from t").await.unwrap()), "a.db"); drop(busy); assert!(weak.upgrade().is_some()); drop(old); assert!(weak.upgrade().is_none(), "then it ends");
+    // a change that failed leaves nothing open: the next statement runs where the connection is now
+    assert!(run(cfg("a.db", false), "insert into nowhere values (1)").await.is_err()); assert_eq!(*get("follow#tab").unwrap().tx.lock().unwrap(), (false, 0));
+    get("follow#tab").unwrap().tx.lock().unwrap().0 = true; // (nor does an open transaction with nothing in it)
+    assert_eq!(who(run(cfg("b.db", false), "select who from t").await.unwrap()), "b.db"); assert_eq!(who(run(cfg("a.db", true), "select who from t").await.unwrap()), "a.db");
     // changes that wait: Commit is theirs, with the connection's new settings too
     run(cfg("a.db", false), "update t set who = 'changed'").await.unwrap(); let tx = exec(cfg("b.db", false), DbOp::TxState).await.unwrap(); assert_eq!((tx["tx"]["open"].clone(), tx["tx"]["pending"].clone()), (json!(true), json!(1)));
     exec(cfg("b.db", false), DbOp::Commit { keep: true }).await.unwrap(); assert_eq!(who(run(cfg("b.db", false), "select who from t").await.unwrap()), "b.db"); assert_eq!(who(run(cfg("a.db", true), "select who from t").await.unwrap()), "changed");

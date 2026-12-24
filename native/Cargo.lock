@@ -10813,6 +10813,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "ignore",
+ "image",
  "iroh",
  "jiff 0.2.46",
  "libc",

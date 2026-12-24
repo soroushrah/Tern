@@ -1294,3 +1294,18 @@ When a new bug is reported and fixed, add it here in the same change.
     `a_page_goes_its_projects_way_and_an_offline_machine_is_said`; by hand with real pages: links, forms, frames, new tabs.
 292. **Only the person connects a machine they disconnected** (0.18.1): a saved file (reload on save) or Claude's web_reload
     brought it back. Test: `a_page_goes_its_projects_way_and_an_offline_machine_is_said`.
+293. **A picture has one size that fits both ways** (0.18.1): a very tall picture pasted to Claude ran out of its message over
+    the rows below (its height was worked out again from its width after the limit). Every picture in the chat, the message
+    box and the picture popup is drawn with `ui/picture.rs`: one box with its own shape inside a largest width and height,
+    never cut or stretched. Tests: `a_tall_or_wide_picture_stays_in_its_message`,
+    `a_tall_or_wide_picture_fits_the_box_and_an_answer`.
+294. **A web page opens another app only when the person says so** (0.18.1): only email and phone links open directly, others ask
+    once per click, with Cancel as the default, never over another question. Test: `a_page_asks_before_it_opens_another_app`.
+295. **A page that uses two networks says so** (0.18.1): where the system cannot give each page its own network, other sites
+    use this device's, and the page's network chip says it. Test: `a_page_with_two_networks_says_so`.
+296. **A save that was refused is never lost without a question** (0.18.1): also for a project that is open but not shown, and a text
+    that waits for its tab. Tests: `a_refused_save_goes_to_its_own_project`, `a_text_that_waits_for_its_tab_is_saved_too`.
+297. **An edited connection lets go of everything that used the old one** (0.18.1): also its open transactions' sessions. Test:
+    `an_edited_connection_lets_go_of_its_consoles`.
+298. **A locked chat database loses no text that was not sent** (0.18.1): it is kept beside it until the database opens. Test:
+    `a_locked_database_keeps_what_was_not_sent`.

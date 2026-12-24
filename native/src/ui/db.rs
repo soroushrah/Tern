@@ -404,12 +404,16 @@ impl Workspace {
         self.redraw(VIEW, cx);
     }
     pub fn db_disconnect(&mut self, conn: &str, cx: &mut Context<Self>) {
-        self.db_req(format!("disc\u{1}{conn}"), conn, DbOp::Disconnect);
-        let consoles: Vec<String> = self.db.tabs.iter().filter(|t| t.conn == conn && matches!(t.kind, TabKind::Console { .. })).map(|t| t.id.clone()).collect();
-        for t in consoles { if let Some(c) = self.db_tab_cfg(&t) { self.db_req_cfg("disc".into(), c, DbOp::Disconnect); } }
-        self.db.tx.retain(|k, _| k != conn && !k.starts_with(&format!("{conn}#"))); self.db.databases.remove(conn); self.db.expanded.remove(conn);
+        self.db_sessions_end(conn, format!("disc\u{1}{conn}")); self.db.databases.remove(conn); self.db.expanded.remove(conn);
         self.db.expanded.retain(|k| !k.starts_with(&format!("{conn}\u{1}"))); self.db.tables.retain(|k, _| !k.starts_with(&format!("{conn}\u{1}")));
         self.flash("Disconnected", cx); self.redraw(VIEW, cx);
+    }
+    /// Every open session of a connection ends: its own and each console's.
+    fn db_sessions_end(&mut self, conn: &str, tag: String) {
+        self.db_req(tag, conn, DbOp::Disconnect);
+        let consoles: Vec<String> = self.db.tabs.iter().filter(|t| t.conn == conn && matches!(t.kind, TabKind::Console { .. })).map(|t| t.id.clone()).collect();
+        for t in consoles { if let Some(c) = self.db_tab_cfg(&t) { self.db_req_cfg("disc".into(), c, DbOp::Disconnect); } }
+        self.db.tx.retain(|k, _| k != conn && !k.starts_with(&format!("{conn}#")));
     }
     /// Saved queries: `.tern/queries/*.sql` in the project (kept with it, in git if you like).
     pub fn db_saved_queries(&self) -> Vec<(String, String)> {
@@ -1308,8 +1312,8 @@ impl Workspace {
         let ek = self.db.dlg.as_ref().map(|d| d.embed_key.read(cx).value().to_string()).unwrap_or_default();
         if cfg.embed.is_none() { if editing.is_some() { self.db_req("setpw".into(), &cfg.id, DbOp::SetEmbedKey { key: String::new() }); } }
         else if !ek.is_empty() { self.db_req("setpw".into(), &cfg.id, DbOp::SetEmbedKey { key: ek }); }
-        // settings changed: the next request reconnects with them
-        self.db_req("disc".into(), &cfg.id, DbOp::Disconnect);
+        // settings changed: the next request reconnects with them, a console's too (what waited was asked about above)
+        self.db_sessions_end(&cfg.id, "disc".into());
         self.db.databases.remove(&cfg.id); self.db.expanded.remove(&cfg.id);
         self.db.dlg = None; self.overlay = None; self.persist();
         self.flash(&format!("Saved {}", cfg.name), cx);

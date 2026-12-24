@@ -4,6 +4,7 @@
 use crate::core::claude::{AgentStatus, AskState, Msg, Msgs, PermState, PlanState, Question, Tool, ToolState};
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
+use crate::ui::picture::picture;
 use crate::ui::shell::Workspace;
 use gpui_component::text::TextView;
 use gpui_kit::prelude::*;
@@ -150,7 +151,7 @@ pub fn rich_block(t: &Theme, kind: &'static str, code: &str, id: &str) -> AnyEle
         .child(btn(format!("{id}-code"), if show_code { "Hide code" } else { "Code" }).on_click(move |_, _, _| { RICH_CODE.with(|c| { let mut c = c.borrow_mut(); if !c.remove(&k) { c.insert(k); } }); ready(); }));
     let body: AnyElement = match st {
         RichState::Pending => div().p(px(10.)).text_size(px(12.5)).text_color(t.mu).child(if kind == "mermaid" { "Drawing diagram…" } else { "Drawing preview…" }).into_any_element(),
-        RichState::Image(img, _) => div().p(px(8.)).flex().justify_center().bg(if kind == "html" { gpui_kit::rgb(0xffffff).into() } else { gpui_kit::transparent_black() }).child(gpui_kit::img(gpui_kit::ImageSource::Image(img)).max_w_full().max_h(px(if kind == "html" { 280. } else { 420. }))).into_any_element(),
+        RichState::Image(img, _) => div().p(px(8.)).flex().justify_center().bg(if kind == "html" { gpui_kit::rgb(0xffffff).into() } else { gpui_kit::transparent_black() }).child(picture(img, crate::ui::picture::ANY, if kind == "html" { 280. } else { 420. }).name(format!("dpic:{id}"))).into_any_element(),
         RichState::Err(e) => div().p(px(10.)).text_size(px(12.5)).text_color(t.red).child(format!("Could not draw this {}: {e}", if kind == "mermaid" { "diagram" } else { "preview" })).into_any_element(),
     };
     div().relative().child(probe(format!("diagram:{id}"))).w_full().rounded(px(10.)).border_1().border_color(t.bd).bg(t.island2).overflow_hidden().flex().flex_col().child(head).child(body)
@@ -277,7 +278,9 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
                 .child(
                 div().id(eid(&c.sid, idx, "bubble")).capture_any_mouse_up(tap).relative().child(probe(format!("ub-{idx}"))).max_w(gpui_kit::relative(0.88)).px(px(14.)).py(px(10.)).bg(t.bubble).rounded_tl(px(14.)).rounded_tr(px(14.)).rounded_bl(px(14.)).rounded_br(px(4.))
                     .text_size(px(size)).line_height(px(size * 1.6)).text_color(t.tx)
-                    .children(images.iter().filter_map(|u| image_of(u)).map(|im| gpui_kit::img(gpui_kit::ImageSource::Image(im)).max_w(px(180.)).max_h(px(120.)).rounded(px(8.)).mb(px(6.))))
+                    // (small; a click shows one whole)
+                    .when(!images.is_empty(), |d| d.child(div().flex().flex_wrap().gap(px(6.)).mb(px(6.)).children(images.iter().filter_map(|u| image_of(u)).enumerate().map(|(i, im)| { let (ws, im2) = (c.ws.clone(), im.clone());
+                        div().id(eid(&c.sid, idx, &format!("pic{i}"))).flex_none().cursor_pointer().on_click(act(&ws, move |w, _, cx| { w.popup = Some(("Picture".into(), im2.clone(), 1.0)); cx.notify(); })).child(picture(im, 180., 240.).round(8.).name(format!("pic-{idx}-{i}"))) }))))
                     .child(div().relative().child(probe(format!("{}:{}:u", c.sid, idx))).child(TextView::new(&md_state(&format!("{}:{}:u", c.sid, idx), &literal_md(text), &FIND_Q.with(|f| f.borrow().clone()), t, cx)).selectable(true)))
                     )
                 // always in the layout (the mouse reaches it without leaving the message), seen on hover or after a tap

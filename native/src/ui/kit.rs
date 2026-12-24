@@ -114,6 +114,9 @@ pub fn probe(name: impl Into<String>) -> gpui_kit::AnyElement {
     #[cfg(not(test))] { let _ = name; div().absolute().into_any_element() }
 }
 
+/// (tests) `probe` for an element that knows its own place.
+#[cfg(test)] pub fn probe_at(name: &str, at: gpui_kit::Bounds<gpui_kit::Pixels>) { PROBES.with(|p| p.borrow_mut().insert(name.to_string(), at)); }
+
 /// The chat's font (Settings → Chat font), like today's --chat-font: system sans, New York serif, or the code font.
 pub fn chat_font(setting: &str) -> &'static str { match setting { "mono" => crate::theme::MONO, "serif" => "New York", _ => ".SystemUIFont" } }
 

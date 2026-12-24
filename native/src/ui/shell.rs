@@ -598,10 +598,12 @@ impl Workspace {
         }
     }
     /// This window's files of another machine that are not written there yet: open ones with edits not confirmed or a
-    /// question open, and every save that waits, also of a closed project (Tern quitting says so).
+    /// question open, texts that wait for their tab to be shown, and every save that waits, also of a closed project
+    /// (Tern quitting says so).
     pub fn remote_unsaved(&self, cx: &gpui_kit::App) -> usize {
         let mut paths: std::collections::HashSet<String> = self.editors.docs.keys().filter(|p| crate::core::remote::is_remote(p) && (self.editors.is_dirty(p, cx) || self.editors.changed.contains(*p))).cloned().collect();
         paths.extend(crate::core::remote::pending_paths()); paths.extend(self.remote.homeless.keys().cloned());
+        paths.extend(self.remote.refused.keys().chain(self.editors.carry.keys()).filter(|p| crate::core::remote::is_remote(p)).cloned());
         paths.len()
     }
     /// The open project a file is in: the one shown when it holds it, else the nearest folder.
@@ -664,7 +666,12 @@ impl Workspace {
     pub fn file_saved(&mut self, path: &str, cx: &mut Context<Self>) -> Result<(), String> {
         let remote = crate::core::remote::is_remote(path);
         // a question is open about this file (it changed on the other machine): closing would lose the user's text
-        if self.editors.changed.contains(path) && remote { return Err("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine".into()) }
+        if (self.editors.changed.contains(path) || self.remote.refused.contains_key(path)) && remote { return Err("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine".into()) }
+        // its text waits for its tab to be shown (a save that was refused, a file renamed): that is what is not saved
+        if !self.editors.docs.contains_key(path) && self.editors.carry.contains_key(path) {
+            if remote { return Err(not_saved(path, self.editors.unsaved.get(path).map_or("look at it first", |x| x))) }
+            return self.editors.save_carried(path).map_err(|e| not_saved(path, &e))
+        }
         if !self.editors.is_dirty(path, cx) { return Ok(()) }
         // (the other machine could not write it: the bar's Try Again or Discard Changes first)
         if let Some(why) = self.editors.unsaved.get(path).filter(|_| remote) { return Err(not_saved(path, why)) }
@@ -1355,7 +1362,7 @@ impl Workspace {
             else if self.remote.net_dlg.is_some() && self.remote.acct_dlg.is_some() { self.proj_close(); true }
             else if self.keys.welcome { self.close_welcome(cx); true }
             else { self.wins.where_ask.take().is_some() || self.wins.close_ask.take().is_some() || self.term_ask.take().is_some() || self.docker.confirm.take().is_some() || self.files.ask.take().is_some() || self.files.mover.take().is_some() || self.files.ai_new.take().is_some()
-                || self.web.cert.take().is_some() || self.copy_ask.take().is_some() || self.cs_stop_ask.take().is_some() || self.team_dlg.take().is_some() || self.gh_signin.take().is_some() 
+                || self.web.app.take().is_some() || self.web.cert.take().is_some() || self.copy_ask.take().is_some() || self.cs_stop_ask.take().is_some() || self.team_dlg.take().is_some() || self.gh_signin.take().is_some() 
                 || (idle && (self.cs_stop_note.take().is_some() || (self.upd.card && { self.update_later(); true }) || (self.upd.cli_card && { self.cli_later(); true }))) };
         if done { cx.notify(); }
         done
@@ -1430,7 +1437,7 @@ impl Workspace {
                     .child(chip(&t).id("pz-in").child("+").on_click(cx.listener(|w, _, _, cx| { if let Some(p) = w.popup.as_mut() { p.2 += 0.25; } w.redraw(OVER, cx); })))
                     .child(chip(&t).id("pz-fit").child("Fit").on_click(cx.listener(|w, _, _, cx| { if let Some(p) = w.popup.as_mut() { p.2 = 1.0; } w.redraw(OVER, cx); })))
                     .child(iconbtn(&t).id("pz-x").hover(|s| s.bg(t.hover)).child(icon("x", 14., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.popup = None; w.redraw(OVER, cx); }))))
-                .child(div().id("pz-body").flex_1().min_h_0().overflow_scroll().p(px(16.)).flex().justify_center().child(gpui_kit::img(gpui_kit::ImageSource::Image(img)).w(gpui_kit::relative(z)).flex_none()))));
+                .child(div().id("pz-body").flex_1().min_h_0().overflow_scroll().p(px(16.)).flex().items_start().justify_center().child(crate::ui::picture::picture(img, crate::ui::picture::ANY, crate::ui::picture::ANY).part(z).name("popup-pic")))));
         let askpop = self.ask_pop.clone().map(|(p, text)| div().absolute().occlude().left(menu_x(p.x, 140., window.viewport_size().width)).top((p.y - gpui_kit::px(44.)).max(gpui_kit::px(8.))).p(px(3.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().id("askpop").flex().items_center().gap(px(6.)).px(px(10.)).py(px(5.)).rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).hover(|s| s.bg(t.clay).text_color(t.on_clay)).child(icon("spark", 13., t.clay)).child("Ask Claude")

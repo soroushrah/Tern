@@ -274,7 +274,9 @@ pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub
     /// (0.18.1) sessions closed just now, until their messages are out of the files (core/chatstore.rs)
     #[serde(rename = "closedChats", default, skip_serializing_if = "Vec::is_empty")] pub closed: Vec<String>,
     /// (0.18.1) chats that are not open and have text that was not sent (the text itself: core/chatstore.rs)
-    #[serde(rename = "unsentChats", default, skip_serializing_if = "Vec::is_empty")] pub unsent: Vec<Unsent> }
+    #[serde(rename = "unsentChats", default, skip_serializing_if = "Vec::is_empty")] pub unsent: Vec<Unsent>,
+    /// (0.18.1) what was typed (empty: sent or cleared) while the chats' database could not be used, until it has it
+    #[serde(rename = "unsentTexts", default, skip_serializing_if = "std::collections::BTreeMap::is_empty")] pub texts: std::collections::BTreeMap<String, String> }
 
 /// (0.18.1) A chat that is not open and has text in its message box that was not sent. `tab`: its project was closed with
 /// it open, and it is a tab again when that opens; else the person closed it, and the text is there when its conversation
@@ -474,7 +476,7 @@ pub fn run_dir(p: &Project, cwd: &str) -> String {
 }
 pub fn uid() -> String { let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0); format!("{:08x}", (n as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 32) }
 
-impl Default for Saved { fn default() -> Self { Saved { recent: vec![], projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, ideas: vec![], terms: vec![], main_window: None, windows: vec![], closed: vec![], unsent: vec![] } } }
+impl Default for Saved { fn default() -> Self { Saved { recent: vec![], projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, ideas: vec![], terms: vec![], main_window: None, windows: vec![], closed: vec![], unsent: vec![], texts: Default::default() } } }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct SavedTerm { /** (0.12.0) its tab's id, kept (a window of its own holding it opens again with it) */ #[serde(default, skip_serializing_if = "String::is_empty")] pub id: String, pub proj: String, pub title: String, pub cwd: String, #[serde(default)] pub text: String }
 

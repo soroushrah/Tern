@@ -49,6 +49,8 @@ pub struct WebState {
     pub url_force: bool,
     /// a site whose certificate is not trusted: asked whether to visit it anyway
     pub cert: Option<String>,
+    /// a page wants to open another app: asked first
+    pub app: Option<AppAsk>,
     /// Find in the page (⌘F): the box, and how many matches
     pub find: Option<Entity<InputState>>,
     pub find_count: Option<usize>,
@@ -56,11 +58,13 @@ pub struct WebState {
     pub shown_by: HashMap<u64, Option<String>>,
 }
 pub struct WebTab { pub id: String, pub project: String, pub title: String, pub url: String, /** chosen by hand for this page: this device, whatever the project's network is */ pub here: bool,
-    pub loading: bool, /** reload when a file of the project is saved */ pub on_save: bool, /** why its page did not load */ pub failed: Option<String> }
-impl WebTab { fn new(project: String, title: String, url: String) -> WebTab { let loading = !url.is_empty(); WebTab { id: format!("wt{}", crate::core::store::uid()), project, title, url, here: false, loading, on_save: false, failed: None } } }
+    pub loading: bool, /** reload when a file of the project is saved */ pub on_save: bool, /** why its page did not load */ pub failed: Option<String>, /** (it did not) another app's address it leads to, and that app */ pub app: Option<(String, String)> }
+impl WebTab { fn new(project: String, title: String, url: String) -> WebTab { let loading = !url.is_empty(); WebTab { id: format!("wt{}", crate::core::store::uid()), project, title, url, here: false, loading, on_save: false, failed: None, app: None } } }
+/// A page wants to open another app: asked first.
+pub struct AppAsk { pub url: String, pub site: String, pub app: String }
 /// What is in a page's place while there is no page: the words, a line below them, and what the person can do.
 #[derive(Debug, PartialEq)]
-pub struct NoPage { pub title: String, pub note: String, pub again: bool, pub here: bool }
+pub struct NoPage { pub title: String, pub note: String, pub again: bool, pub here: bool, /** another app's address, and the app */ pub app: Option<(String, String)> }
 pub struct BmDlg { pub editing: Option<String>, pub name: Entity<InputState>, pub url: Entity<InputState>, pub global: bool }
 
 /// The browser commands of the menu bar.
@@ -168,7 +172,7 @@ impl Workspace {
     /// again when it is drawn, the others when they are shown).
     pub fn web_follow(&mut self) {
         let old: Vec<String> = self.web.made.iter().filter(|(id, m)| self.web_route_id(id) != **m).map(|x| x.0.clone()).collect();
-        for id in old { self.web_unmake(&id); if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.failed = None; t.loading = true; } }
+        for id in old { self.web_unmake(&id); if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.failed = None; t.app = None; t.loading = true; } }
     }
     fn web_unmake(&mut self, id: &str) { self.web.views.borrow_mut().remove(id); self.web.made.remove(id); }
     fn web_live(&self, id: &str) -> bool { self.web.made.get(id).is_some_and(|m| *m == self.web_route_id(id)) }
@@ -179,14 +183,16 @@ impl Workspace {
         let m = self.web_needs(t);
         if let Some(m) = &m {
             let name = self.machine_label(m);
-            if !separate_stores() { return Some(NoPage { title: format!("Pages through {name} need macOS 14 or later."), note: String::new(), again: false, here: true }) }
+            if !separate_stores() { return Some(NoPage { title: format!("Pages through {name} need macOS 14 or later."), note: String::new(), again: false, here: true, app: None }) }
             if !self.web_on(m) && (t.failed.is_some() || !self.web_live(id)) {
                 let denied = matches!(self.remote.states.get(m), Some(crate::core::remote::client::LinkState::Denied(_)));
-                return Some(if denied || self.remote.off.contains(m) { let (title, note) = self.web_away(m); NoPage { title, note: note.into(), again: true, here: true } }
-                    else { NoPage { title: format!("Connecting to {name}…"), note: "This page loads through it.".into(), again: false, here: true } })
+                return Some(if denied || self.remote.off.contains(m) { let (title, note) = self.web_away(m); NoPage { title, note: note.into(), again: true, here: true, app: None } }
+                    else { NoPage { title: format!("Connecting to {name}…"), note: "This page loads through it.".into(), again: false, here: true, app: None } })
             }
         }
-        t.failed.as_ref().map(|e| NoPage { title: "This page did not load".into(), note: e.clone(), again: true, here: m.is_some() })
+        t.failed.as_ref().map(|e| match &t.app {
+            Some(x) => NoPage { title: format!("This address opens in {}", x.1), note: String::new(), again: false, here: false, app: Some(x.clone()) },
+            None => NoPage { title: "This page did not load".into(), note: e.clone(), again: true, here: m.is_some(), app: None } })
     }
     /// The person's Try Again and Reload: its machine is connected too when it is away.
     pub fn web_retry(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -197,7 +203,7 @@ impl Workspace {
     /// Claude) never brings one back that they disconnected.
     fn web_again(&mut self, id: &str, cx: &mut Context<Self>) {
         let m = self.web_route_id(id);
-        let failed = self.web.tabs.iter_mut().find(|t| t.id == id).is_some_and(|t| { t.loading = !t.url.is_empty(); t.failed.take().is_some() });
+        let failed = self.web.tabs.iter_mut().find(|t| t.id == id).is_some_and(|t| { t.loading = !t.url.is_empty(); t.app = None; t.failed.take().is_some() });
         // a page that did not load has nothing to reload: its address again (Back still knows the pages before it)
         let to = self.web.tabs.iter().find(|t| t.id == id).map(|t| load_url(&t.url, m.is_some(), self.tab_remote(&t.project))).unwrap_or_default();
         if !self.web_live(id) { self.web_unmake(id); } else if let Some(v) = self.web.views.borrow().get(id) { let _ = if failed { v.load_url(&to) } else { v.reload() }; }
@@ -210,7 +216,7 @@ impl Workspace {
     }
     /// Load on This Device, and the page bar's "Through <machine>" / "This device": this page only, by hand.
     pub fn web_set_here(&mut self, id: &str, here: bool, cx: &mut Context<Self>) {
-        if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.here = here; t.failed = None; t.loading = !t.url.is_empty(); }
+        if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.here = here; t.failed = None; t.app = None; t.loading = !t.url.is_empty(); }
         self.web_follow(); self.redraw(VIEW, cx);
     }
     /// The bookmarks of the active project: its folder's, then every project's (for a remote project kept on the other
@@ -356,6 +362,8 @@ impl Workspace {
     }
     /// Browser keys while the web view is shown (⌘T, ⌘L, ⌘F, ⌘R, ⌘D, ⌘[, ⌘], Escape for the find bar).
     pub fn web_key(&mut self, e: &gpui_kit::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // "Open in <app>?" is answered with Cancel by Enter, as its button says
+        if self.web.app.is_some() && e.keystroke.key == "enter" { self.web.app = None; self.redraw(OVER, cx); return true }
         if self.center != crate::ui::shell::Center::Web || self.overlay.is_some() { return false }
         let m = &e.keystroke.modifiers; let k = e.keystroke.key.as_str();
         let _ = window;
@@ -470,7 +478,8 @@ impl Workspace {
             ["title", id] => { if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == *id) { if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) { t.title = s.chars().take(80).collect(); } } }
             ["load", id] => { let mut moved = false;
                 let remote = self.web.tabs.iter().find(|t| t.id == *id).is_some_and(|t| self.tab_remote(&t.project));
-                if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == *id) { if let Some(u) = v["url"].as_str() { let u = bar_url(u, remote); moved = u != t.url; t.url = u; } t.failed = None; t.loading = !v["done"].as_bool().unwrap_or(false); }
+                if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == *id) { if let Some(u) = v["url"].as_str() { let u = bar_url(u, remote); moved = u != t.url; t.url = u; } t.failed = None; t.app = None; t.loading = !v["done"].as_bool().unwrap_or(false); }
+                if v["done"] == true { use wry::WebViewExtMacOS; if let Some(x) = self.web.views.borrow().get(*id) { crate::core::webtrust::arrived(objc2::rc::Retained::as_ptr(&x.webview()) as usize); } }
                 // the page went somewhere (a link, a form, a redirect): the address bar follows
                 if self.web.urlbox_for.as_deref() == Some(*id) { self.web.urlbox_for = None; if moved { self.web.url_force = true; } } }
             ["console", id] if v["k"] == "nav" => { let remote = self.web.tabs.iter().find(|t| t.id == *id).is_some_and(|t| self.tab_remote(&t.project)); if let (Some(u), Some(t)) = (v["m"].as_str(), self.web.tabs.iter_mut().find(|t| t.id == *id)) { let u = bar_url(u, remote); if u != t.url { t.url = u; if self.web.urlbox_for.as_deref() == Some(*id) { self.web.url_force = true; } } } }
@@ -480,6 +489,9 @@ impl Workspace {
             // it did not load (its place says why); the address is the one it failed at, as in any browser
             ["fail", view] => {
                 if let Some(id) = self.web_view_of(view) { self.web_failed(&id, v["url"].as_str().unwrap_or(""), v["why"].as_str().unwrap_or("")); } }
+            // a page that is there (or was not) leads to another app's address: asked, once a click, never over another question
+            ["app", view] => { if let (Some(_), Some(u)) = (self.web_view_of(view), v["url"].as_str()) { self.web_app_ask(u, v["site"].as_str().unwrap_or(""), v["app"].as_str(), cx); } }
+            ["away", view] => { if let Some(id) = self.web_view_of(view) { self.web_led_away(&id, v["url"].as_str().unwrap_or(""), v["app"].as_str(), v["open"] == true); } }
             ["found"] => { self.web.find_count = v.as_u64().map(|n| n as usize); }
             ["console", id] if v["k"] == "open" => { if let Some(u) = v["m"].as_str() { let u = u.to_string(); self.web_open_from(id, &u, cx); } }
             ["console", id] => { if let (Some(k), Some(m)) = (v["k"].as_str(), v["m"].as_str()) { let l = self.web.console.entry(id.to_string()).or_default(); l.push(format!("{k}: {m}")); if l.len() > 200 { l.remove(0); } } }
@@ -487,6 +499,19 @@ impl Workspace {
             _ => {}
         }
         self.redraw(VIEW, cx);
+    }
+    /// "Open in <app>?" (nothing to ask when no app is there for it). Never over another question: a click meant for that one would answer this.
+    pub fn web_app_ask(&mut self, url: &str, site: &str, app: Option<&str>, cx: &mut Context<Self>) {
+        if self.modal_open() { return }
+        let Some(app) = app else { self.flash(&format!("No app opens {}: links", url.split(':').next().unwrap_or("")), cx); return };
+        self.web.app = Some(AppAsk { url: url.into(), site: shown_host(site), app: app.into() }); self.redraw(OVER, cx);
+    }
+    /// The address of a tab with no page yet only leads to another app's: said in the page's place.
+    pub fn web_led_away(&mut self, id: &str, url: &str, app: Option<&str>, open: bool) {
+        let scheme = url.split(':').next().unwrap_or("");
+        let why = if !open { format!("It leads to a {scheme}: address, which a page cannot open") } else { format!("No app opens {scheme}: links") };
+        self.web_failed(id, "", &why);
+        if let (Some(a), Some(t)) = (app.filter(|_| open), self.web.tabs.iter_mut().find(|t| t.id == id)) { t.app = Some((url.into(), a.into())); }
     }
     /// The tab of a page, by the page's own address in memory (as WebKit's delegate names it).
     fn web_view_of(&self, view: &str) -> Option<String> { use wry::WebViewExtMacOS; self.web.views.borrow().iter().find(|(_, v)| format!("{:p}", objc2::rc::Retained::as_ptr(&v.webview())) == view).map(|x| x.0.clone()) }
@@ -497,14 +522,14 @@ impl Workspace {
         let m = self.web_needs_id(id); let known = m.as_ref().and_then(|m| Some(format!("{} could not reach it: {}", self.machine_label(m), crate::core::remote::socks::why(m, &at)?)));
         let why = known.as_deref().unwrap_or(why);
         let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) else { return };
-        t.loading = false; t.failed = Some(if why.is_empty() { "No answer".into() } else { why.to_string() });
+        t.loading = false; t.app = None; t.failed = Some(if why.is_empty() { "No answer".into() } else { why.to_string() });
         let u = bar_url(url, remote); if !u.is_empty() && u != t.url { t.url = u; if self.web.urlbox_for.as_deref() == Some(id) { self.web.url_force = true; } }
     }
     /// Back: from a page that did not load to the one before it, which is still there.
     fn web_back(&mut self, id: &str) {
         let before = self.web.views.borrow().get(id).and_then(|v| v.url().ok()).filter(|u| !u.is_empty() && u != "about:blank");
         let remote = self.web.tabs.iter().find(|t| t.id == id).is_some_and(|t| self.tab_remote(&t.project));
-        if let (Some(u), Some(t)) = (before, self.web.tabs.iter_mut().find(|t| t.id == id && t.failed.is_some())) { t.failed = None; t.url = bar_url(&u, remote); self.web.url_force = true; return }
+        if let (Some(u), Some(t)) = (before, self.web.tabs.iter_mut().find(|t| t.id == id && t.failed.is_some())) { t.failed = None; t.app = None; t.url = bar_url(&u, remote); self.web.url_force = true; return }
         self.web_run(id, "history.back()");
     }
     /// A file was saved: reload this project's pages set to reload on save (dev servers without hot reload).
@@ -518,7 +543,7 @@ impl Workspace {
         let url = normalize(url);
         let (live, via) = (self.web_live(id), self.web_route_id(id).is_some());
         let remote = self.web.tabs.iter().find(|t| t.id == id).is_some_and(|t| self.tab_remote(&t.project));
-        if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.url = url.clone(); t.loading = true; t.failed = None; }
+        if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.url = url.clone(); t.loading = true; t.failed = None; t.app = None; }
         if let Some(v) = self.web.views.borrow().get(id).filter(|_| live) { let _ = v.load_url(&load_url(&url, via, remote)); }
         // the bar shows the full address (http://… added)
         self.web.url_force = true;
@@ -666,6 +691,7 @@ impl Workspace {
             .when(!n.note.is_empty(), |d| d.child(div().max_w(px(460.)).text_size(px(13.)).text_color(t.mu).child(n.note)))
             .child(div().flex().flex_wrap().justify_center().gap(px(8.))
                 .when(n.again, |d| d.child(primary(t).id("web-again").relative().child(probe("web-again")).child("Try Again").on_click(cx.listener(move |w, _, _, cx| w.web_retry(&a, cx)))))
+                .when_some(n.app, |d, (url, app)| d.child(primary(t).id("web-app").relative().child(probe("web-app")).child(format!("Open in {app}")).on_click(move |_, _, _| crate::core::webtrust::open_in_app(url.clone()))))
                 .when(n.here, |d| d.child(ghost(t).id("web-here").relative().child(probe("web-here")).child("Load on This Device").on_click(cx.listener(move |w, _, _, cx| w.web_set_here(&b, true, cx))))))
     }
     fn web_reach(&mut self, m: &str, cx: &mut Context<Self>) {
@@ -723,9 +749,13 @@ impl Workspace {
             .child(ib("web-fwd", "fwd").on_click(cx.listener(move |w, _, _, _| w.web_run(&i2, "history.forward()"))))
             .child(ib("web-reload", "reload").on_click(cx.listener(move |w, _, _, cx| w.web_retry(&i3, cx))))
             .child(div().flex_1().min_w(px(180.)).on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "enter" { let u = w.web.urlbox.as_ref().map(|b| b.read(cx).value().to_string()).unwrap_or_default(); w.web_load(&i4, &u, cx); } })).child(Input::new(&ub).small()))
-            .when_some(mac_name, |d, m| d.child(div().id("web-via").relative().child(probe("web-via")).flex_none().cursor_pointer().h(px(26.)).px(px(8.)).flex().items_center().gap(px(5.)).rounded(px(7.)).bg(if via { t.blue.opacity(0.15) } else { t.chip }).text_color(if via { t.blue } else { t.mu }).text_size(px(12.)).child(icon("globe", 12., if via { t.blue } else { t.mu })).child(if via { format!("Through {m}") } else { "This device".to_string() })
-                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Load this page through the other machine (its localhost and network), or from this device").build(window, cx))
-                .on_click(cx.listener(move |w, _, _, cx| w.web_set_here(&i5, via, cx)))))
+            .when_some(mac_name, |d, m| d.child({
+                // before macOS 14 the localhost page is there and all it loads from other sites comes over this device's network: said here
+                let mixed = via && !separate_stores() && self.web_no_page(&id).is_none();
+                let (c, bg) = if mixed { (t.amber, t.amber.opacity(0.15)) } else if via { (t.blue, t.blue.opacity(0.15)) } else { (t.mu, t.chip) };
+                div().id("web-via").relative().child(probe("web-via")).when(mixed, |d| d.child(probe("web-mixed"))).flex_none().cursor_pointer().h(px(26.)).px(px(8.)).flex().items_center().gap(px(5.)).rounded(px(7.)).bg(bg).text_color(c).text_size(px(12.)).child(icon("globe", 12., c)).child(if mixed { "This device's network".to_string() } else if via { format!("Through {m}") } else { "This device".to_string() })
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if mixed { "Other sites in this page load from this device: through a machine needs macOS 14" } else { "Load this page through the other machine (its localhost and network), or from this device" }).build(window, cx))
+                .on_click(cx.listener(move |w, _, _, cx| w.web_set_here(&i5, via, cx))) }))
             .child({ let on = self.web.tabs.iter().find(|x| x.id == id).is_some_and(|x| x.on_save); let i8 = id.clone();
                 div().id("web-onsave").relative().child(probe("web-onsave")).flex_none().cursor_pointer().h(px(26.)).px(px(8.)).flex().items_center().gap(px(5.)).rounded(px(7.)).bg(if on { t.green.opacity(0.15) } else { t.chip }).text_color(if on { t.green } else { t.mu }).text_size(px(12.)).child(icon("reload", 11., if on { t.green } else { t.mu })).child("on save")
                     .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Reload this page whenever you save a file").build(window, cx))
@@ -937,8 +967,9 @@ pub fn store_of(machine: &str) -> [u8; 16] {
     let mut b: [u8; 16] = sha2::Sha256::digest(format!("tern web pages through {machine}").as_bytes())[..16].try_into().unwrap();
     b[6] = (b[6] & 0x0f) | 0x80; b[8] = (b[8] & 0x3f) | 0x80; b
 }
+#[cfg(test)] thread_local! { /** a system without them */ pub static OLD_SYSTEM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 /// WebKit can keep pages in stores of their own, each with its proxy (macOS 14).
-fn separate_stores() -> bool { objc2::runtime::AnyClass::get(c"WKWebsiteDataStore").is_none_or(|c| c.class_method(objc2::sel!(dataStoreForIdentifier:)).is_some()) }
+fn separate_stores() -> bool { #[cfg(test)] if OLD_SYSTEM.with(|o| o.get()) { return false } objc2::runtime::AnyClass::get(c"WKWebsiteDataStore").is_none_or(|c| c.class_method(objc2::sel!(dataStoreForIdentifier:)).is_some()) }
 /// How many proxies the page's data store has.
 fn proxies_of(v: &wry::WebView) -> usize {
     use objc2::{msg_send, runtime::AnyObject}; use wry::WebViewExtMacOS;
@@ -970,8 +1001,21 @@ pub fn user_agent() -> String {
 }
 
 impl Workspace {
+    /// "Open in <app>?": the site that wants it, what it opens; Cancel is what Enter and Esc do.
+    fn web_app_card(&self, t: &Theme, a: &AppAsk, cx: &mut Context<Self>) -> AnyElement {
+        let url = a.url.clone(); let shown: String = if a.url.chars().count() > 120 { a.url.chars().take(120).chain("…".chars()).collect() } else { a.url.clone() };
+        div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().child(div().relative().child(probe("web-app-ask")).w(px(420.)).max_w(gpui_kit::relative(0.9)).p(px(18.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd).shadow_lg().flex().flex_col().gap(px(10.))
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(format!("Open in {}?", a.app)))
+            .child(div().text_size(px(13.)).text_color(t.mu).child(format!("{} wants to open this link:", if a.site.is_empty() { "This page" } else { &a.site })))
+            .child(div().text_size(px(12.)).font_family(MONO).text_color(t.mu).child(shown))
+            .child(div().flex().justify_end().gap(px(8.))
+                .child(ghost(t).id("web-app-open").relative().child(probe("web-app-open")).child("Open").on_click(cx.listener(move |w, _, _, cx| { w.web.app = None; crate::core::webtrust::open_in_app(url.clone()); w.redraw(OVER, cx); })))
+                .child(primary(t).id("web-app-cancel").relative().child(probe("web-app-cancel")).child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.web.app = None; w.redraw(OVER, cx); })))))
+            .into_any_element()
+    }
     /// The question about a site whose certificate is not trusted.
     pub fn web_overlays(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if let Some(a) = &self.web.app { return vec![self.web_app_card(t, a, cx)] }
         let Some(host) = self.web.cert.clone() else { return vec![] };
         let h2 = host.clone();
         vec![div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().child(div().w(px(480.)).max_w(gpui_kit::relative(0.9)).p(px(18.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.amber).shadow_lg().flex().flex_col().gap(px(10.))
@@ -991,6 +1035,8 @@ impl Workspace {
             .into_any_element()]
     }
 }
+/// A site's name as it is shown (the machine's localhost is `localhost`).
+fn shown_host(h: &str) -> String { if crate::core::remote::socks::is_alias(h) { crate::core::remote::socks::unaliased(h).to_string() } else { h.to_string() } }
 fn url_host(u: &str) -> String { u.split("://").nth(1).unwrap_or(u).split(['/', '?', '#']).next().unwrap_or("").rsplit('@').next().unwrap_or("").rsplit_once(':').map(|x| x.0.to_string()).unwrap_or_else(|| u.split("://").nth(1).unwrap_or(u).split(['/', '?', '#']).next().unwrap_or("").to_string()) }
 
 #[cfg(test)]

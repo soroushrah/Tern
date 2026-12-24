@@ -84,13 +84,15 @@ objc2-foundation = { version = "0.3", features = ["NSData", "NSDictionary", "NSE
 objc2-app-kit = { version = "0.3", features = ["NSImage", "NSBitmapImageRep", "NSImageRep", "NSPasteboard"], optional = true }
 objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKSnapshotConfiguration", "block2", "objc2-app-kit"], optional = true }
 block2 = { version = "0.6", optional = true }
+# a picture's size from its first bytes (the reader the toolkit uses, with the formats it has on)
+image = { version = "0.25", default-features = false, optional = true }
 wry = { version = "0.58", default-features = false, features = ["os-webview", "devtools", "mac-proxy"], optional = true }
 
 
 [features]
 # the window (GPUI, the web panel, the Mac window libraries); off: Tern's engine only (Tern Server, Linux)
 default = ["ui"]
-ui = ["dep:merman", "dep:gpui-kit", "dep:gpui-base", "dep:gpui-component", "dep:sum_tree", "dep:refineable", "dep:ropey", "dep:wry", "dep:objc2-app-kit", "dep:objc2-web-kit", "dep:block2"]
+ui = ["dep:merman", "dep:gpui-kit", "dep:gpui-base", "dep:gpui-component", "dep:sum_tree", "dep:refineable", "dep:ropey", "dep:wry", "dep:objc2-app-kit", "dep:objc2-web-kit", "dep:block2", "dep:image"]
 # developer only: the screen tour (src/uitour.rs) draws real screens to PNG for UX reviews; never in a release
 tour = ["ui", "gpui-kit/test-support"]
 # developer only: processor use and key-to-screen times in the real window (src/ui/measure.rs); never in a release
