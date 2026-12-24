@@ -43,7 +43,7 @@ pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     // where nothing of Tern had them; none of its old keys, nor what a plain key does in the text (⇧⏎), changes
     ("Generate", "Generate… (in the file tree: a new file)", &["ctrl+enter"]), ("ImplementMethods", "Implement Methods…", &["ctrl+i"]), ("OverrideMethods", "Override Methods…", &["ctrl+shift+o"]),
     ("ExtractMethod", "Extract Method…", &["meta+alt+m"]), ("IntroduceVariable", "Extract Variable…", &["meta+alt+v"]), ("Inline", "Inline…", &["ctrl+meta+i"]), ("Move", "Move…", &["f6", "ctrl+meta+m"]),
-    ("SafeDelete", "Safe Delete", &["meta+delete", "ctrl+meta+backspace"]), ("CopyReference", "Copy Reference", &["meta+alt+shift+c"]), ("GotoSuperMethod", "Go to Super", &["meta+u"]),
+    ("SafeDelete", "Safe Delete", &["ctrl+meta+backspace"]), ("CopyReference", "Copy Reference", &["meta+alt+shift+c"]), ("GotoSuperMethod", "Go to Super", &["meta+u"]),
     ("ShowUsages", "Show Usages", &["meta+alt+f7", "ctrl+alt+shift+u"]), ("EditorCompleteStatement", "Complete Statement", &["meta+shift+enter"]), ("EditorStartNewLine", "Start New Line", &["meta+enter"]), ("EditorStartNewLineBefore", "Start New Line Above", &["meta+alt+enter"]),
     ("MethodUp", "Previous Method", &["ctrl+shift+up"]), ("MethodDown", "Next Method", &["ctrl+shift+down"]), ("ActivateStructureToolWindow", "Structure Panel", &["meta+7"]),
     // (0.8.5) packages and runtimes (Project menu, Find Action)
@@ -94,7 +94,7 @@ const VSCODE_DEBUG: &[(&str, &[&str])] = &[
 /// was only read, not copied. Every F-key action has a second key without an F-key (Macs use F-keys for brightness and
 /// sound), and keys macOS keeps for itself are never used (see RESERVED; ⌘` cycles a Mac app's windows).
 /// The second keys for F-key actions are the same in every preset: ⌃⌥B definition, ⌃⌥I implementation, ⌃⌥U usages,
-/// ⌃⌥N rename (⌃⌥⇧R in the JetBrains sets, where ⌃⌥N is New File…), ⌃⌥E / ⌃⌥⇧E next / previous problem, ⌃` terminal.
+/// ⌃⌥N rename (⌃⌥⇧R in JetBrains Classic, where ⌃⌥N is New File…), ⌃⌥E / ⌃⌥⇧E next / previous problem, ⌃` terminal.
 pub const PRESETS: &[(&str, &str, &[(&str, &[&str])])] = &[
     ("vscode", "VS Code", VSCODE), ("jetbrains", "JetBrains", JETBRAINS), ("jetbrains-classic", "JetBrains Classic", JETBRAINS_CLASSIC), ("sublime", "Sublime Text", SUBLIME), ("zed", "Zed", ZED), ("classic", "Tern classic", CLASSIC),
 ];
@@ -135,12 +135,11 @@ const JETBRAINS: &[(&str, &[&str])] = &[
     // ⌘[ / ⌘] as in IntelliJ (the web view keeps them for its own pages)
     ("Back", &["meta+[", "meta+alt+left"]), ("Forward", &["meta+]", "meta+alt+right"]),
     ("QuickJavaDoc", &["ctrl+j", "f1"]), ("CodeCompletion", &["ctrl+space", "alt+escape"]),
-    ("FindUsages", &["alt+f7", "ctrl+alt+u"]), ("RenameElement", &["shift+f6", "ctrl+alt+shift+r"]), ("GotoNextError", &["f2", "ctrl+alt+e"]), ("GotoPreviousError", &["shift+f2", "ctrl+alt+shift+e"]),
+    ("FindUsages", &["alt+f7", "ctrl+alt+u"]), ("RenameElement", &["shift+f6", "ctrl+alt+n"]), ("GotoNextError", &["f2", "ctrl+alt+e"]), ("GotoPreviousError", &["shift+f2", "ctrl+alt+shift+e"]),
     ("ActivateTerminalToolWindow", &["alt+f12", "ctrl+`"]), ("Tern.ToggleClaude", &["meta+escape", "meta+2"]),
     // (0.9.1) IntelliJ's macOS keymap: Debug is ⌃D (Run ⌃R)
-    ("Debug", &["ctrl+d", "ctrl+alt+d"]), ("TypeHierarchy", &["ctrl+h"]),
-    // (0.18.2) ⌘N is Generate, as there (in the file tree it is a new file); Tern's own New File… and New Claude Session have others
-    ("Generate", &["meta+n", "ctrl+enter"]), ("OverrideMethods", &["ctrl+o"]), ("Inline", &["meta+alt+n"]), ("EditorStartNewLine", &["shift+enter"]), ("Tern.NewFile", &["ctrl+alt+n"]), ("Tern.NewSession", &["ctrl+meta+n"]),
+    ("Debug", &["ctrl+d", "ctrl+alt+d"]),
+    // (0.18.2) the new commands on code have only keys that were free here: ⌘N stays New File…, ⌃H and ⇧⏎ what they do in the text
     // (add a cursor: also double-tap ⌥ and hold it, then ↑ / ↓)
 ];
 /// (0.18.2) JetBrains' other Mac keymap, "IntelliJ IDEA Classic" (its file is "Mac OS X"; the same in all of its editors, so one
@@ -152,7 +151,7 @@ const JETBRAINS_CLASSIC: &[(&str, &[&str])] = &[
     ("OptimizeImports", &["meta+alt+o"]), ("QuickImplementations", &["meta+shift+i", "alt+space"]), ("ToggleBookmark", &["f11", "ctrl+alt+m"]), ("ShowBookmarks", &["shift+f11", "meta+2", "ctrl+alt+shift+m"]),
     ("QuickJavaDoc", &["ctrl+j"]), ("CodeCompletion", &["ctrl+space", "alt+escape"]), ("FindUsages", &["alt+f7", "ctrl+alt+u"]), ("RenameElement", &["shift+f6", "ctrl+alt+shift+r"]), ("GotoNextError", &["f2", "ctrl+alt+e"]), ("GotoPreviousError", &["shift+f2", "ctrl+alt+shift+e"]),
     ("Debug", &["shift+f9", "ctrl+alt+d"]), ("Resume", &["f9", "meta+alt+r"]), ("Rerun", &["ctrl+f5", "ctrl+alt+r"]), ("Tern.Run", &["shift+f10", "ctrl+r"]), ("AddCursorAbove", &["ctrl+alt+up"]), ("AddCursorBelow", &["ctrl+alt+down"]),
-    ("Generate", &["ctrl+n", "ctrl+enter"]), ("ImplementMethods", &["meta+i"]), ("OverrideMethods", &["meta+o"]), ("Inline", &["meta+alt+n"]), ("TypeHierarchy", &["ctrl+h"]), ("EditorStartNewLine", &["shift+enter"]),
+    ("Generate", &["ctrl+n", "ctrl+enter"]), ("ImplementMethods", &["meta+i"]), ("OverrideMethods", &["meta+o"]), ("Inline", &["meta+alt+n"]), ("TypeHierarchy", &["ctrl+h"]), ("EditorStartNewLine", &["shift+enter"]), ("SafeDelete", &["meta+delete", "ctrl+meta+backspace"]),
     ("ActivateTerminalToolWindow", &["alt+f12", "ctrl+alt+`"]), ("Tern.ToggleTheme", &["ctrl+`"]), ("Tern.ToggleClaude", &["meta+escape"]), ("Tern.Agents", &["ctrl+meta+a"]), ("Tern.Inbox", &["ctrl+meta+i"]),
     ("Tern.NewSession", &["ctrl+meta+n"]), ("Tern.NewFile", &["ctrl+alt+n"]), ("Tern.SwitchProject", &["ctrl+meta+p"]), ("Tern.MoveTabToNewWindow", &["ctrl+alt+shift+n"]),
 ];
@@ -397,11 +396,11 @@ mod tests {
     }
     /// (0.9.1) ⌃D started debugging in Tern classic (and Sublime's preset), so it no longer deleted forward in the
     /// editor: a ⌃-letter text key of macOS is never newly taken, except where that preset's editor binds it itself
-    /// (IntelliJ's ⌃D Debug and ⌃H Type Hierarchy; VS Code's, Sublime's and Zed's ⌃T is Transpose, the same as macOS's).
+    /// (IntelliJ's ⌃D Debug; VS Code's, Sublime's and Zed's ⌃T is Transpose, the same as macOS's).
     #[test]
     fn text_ctrl_keys_stay_text_keys() {
         let old: HashSet<String> = BEFORE_PRESETS.iter().flat_map(|(_, ks)| ks.iter().map(|k| canon(k))).collect();
-        let own: &[(&str, &str, &str)] = &[("jetbrains", "ctrl+d", "Debug"), ("jetbrains", "ctrl+h", "TypeHierarchy"), ("jetbrains", "ctrl+o", "OverrideMethods"), ("jetbrains-classic", "ctrl+n", "Generate"), ("jetbrains-classic", "ctrl+h", "TypeHierarchy"), ("vscode", "ctrl+t", "Tern.Transpose"), ("sublime", "ctrl+t", "Tern.Transpose"), ("zed", "ctrl+t", "Tern.Transpose")];
+        let own: &[(&str, &str, &str)] = &[("jetbrains", "ctrl+d", "Debug"), ("jetbrains-classic", "ctrl+n", "Generate"), ("jetbrains-classic", "ctrl+h", "TypeHierarchy"), ("vscode", "ctrl+t", "Tern.Transpose"), ("sublime", "ctrl+t", "Tern.Transpose"), ("zed", "ctrl+t", "Tern.Transpose")];
         for (p, name, _) in PRESETS {
             let m = build_for(p, &HashMap::new());
             for k in TEXT_CTRL_KEYS {
@@ -440,6 +439,15 @@ mod tests {
         for (id, want) in [("ReopenClosedTab", vec![]), ("Switcher", vec!["ctrl+tab", "ctrl+shift+tab"]), ("RecentLocations", vec!["meta+shift+e"]), ("GotoTest", vec!["meta+shift+t"]), ("ToggleBookmark", vec!["f3", "ctrl+alt+m"]), ("HideAllWindows", vec!["meta+shift+f12", "ctrl+alt+z"])] {
             assert_eq!(key_of(&c, id), want, "classic {id}");
         }
+    }
+    /// (REGRESSIONS 20) A set that 0.18.1 had keeps every key it had, and what is new takes none of the text's own.
+    #[test]
+    fn every_key_of_0_18_1_does_what_it_did() {
+        const TEXT: &[&str] = &["meta+delete", "alt+delete", "alt+backspace", "ctrl+backspace", "ctrl+delete", "shift+backspace", "shift+delete", "shift+enter", "shift+tab", "alt+left", "alt+right", "alt+shift+left", "alt+shift+right", "meta+left", "meta+right", "meta+up", "meta+down", "ctrl+shift+a", "ctrl+shift+e", "ctrl+home", "ctrl+end"];
+        let old: Vec<(&str, &str, Vec<&str>)> = include_str!("keymap_0181.txt").lines().map(|l| { let mut c = l.split('\t'); let set = c.next().unwrap(); (PRESETS.iter().map(|p| p.0).find(|p| p.starts_with(set)).unwrap(), c.next().unwrap(), c.next().unwrap().split(" | ").collect()) }).collect(); let mut sets = HashSet::new();
+        for (set, id, keys) in &old { sets.insert(*set); let m = build_for(set, &HashMap::new()); for k in keys { assert_eq!(holder(&m, k), Some(*id), "{set}: {k}"); } }
+        assert_eq!(sets.len(), 5);
+        for set in sets { let m = build_for(set, &HashMap::new()); for k in TEXT.iter().chain(TEXT_CTRL_KEYS) { if let Some(id) = holder(&m, k) { assert!(old.iter().any(|o| o.0 == set && o.1 == id && o.2.contains(k)), "{set}: {k} is the text's, not {id}'s"); } } }
     }
     /// (0.18.2) The commands on code have a key in every set, and a second one without an F-key or the ⌦ many keyboards lack.
     #[test]

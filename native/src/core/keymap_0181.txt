@@ -1,0 +1,454 @@
+v	SearchEverywhere	meta shift shift
+v	GotoFile	meta+p
+v	GotoSymbol	meta+t
+v	GotoAction	meta+shift+p
+v	FindInPath	meta+shift+f
+v	ReplaceInPath	meta+shift+h
+v	Find	meta+f
+v	Replace	meta+alt+f
+v	GotoLine	ctrl+g
+v	CommentByLineComment	meta+/
+v	EditorDuplicate	alt+shift+down
+v	EditorDeleteLine	meta+shift+k
+v	EditorSelectWord	ctrl+meta+shift+right
+v	EditorUnSelectWord	ctrl+meta+shift+left
+v	SelectNextOccurrence	meta+d
+v	AddCursorAbove	meta+alt+up
+v	AddCursorBelow	meta+alt+down
+v	MoveLineUp	alt+up
+v	MoveLineDown	alt+down
+v	EditorJoinLines	ctrl+j
+v	CollapseRegion	meta+alt+[
+v	ExpandRegion	meta+alt+]
+v	SaveAll	meta+s
+v	CloseContent	meta+w
+v	PreviousTab	meta+shift+[ | meta+alt+left
+v	NextTab	meta+shift+] | meta+alt+right
+v	Back	ctrl+-
+v	Forward	ctrl+shift+-
+v	GotoDeclaration	f12 | ctrl+alt+b
+v	GotoImplementation	meta+f12 | ctrl+alt+i
+v	FindUsages	shift+f12 | ctrl+alt+u
+v	RenameElement	f2 | ctrl+alt+n
+v	ParameterInfo	meta+shift+space
+v	QuickJavaDoc	meta+k meta+i
+v	CodeCompletion	ctrl+space | meta+i
+v	ReformatCode	alt+shift+f
+v	GotoNextError	f8 | ctrl+alt+e
+v	GotoPreviousError	shift+f8 | ctrl+alt+shift+e
+v	ActivateProjectToolWindow	meta+b | meta+1
+v	ActivateTerminalToolWindow	ctrl+`
+v	Tern.SendToClaude	meta+alt+k
+v	Tern.AgentMode	meta+alt+a
+v	Tern.NewWorktreeSession	meta+alt+w
+v	Tern.Run	ctrl+r
+v	Tern.ToggleClaude	meta+escape | meta+2
+v	Tern.Agents	meta+3
+v	Tern.Inbox	meta+alt+i
+v	Synchronize	meta+alt+y
+v	Tern.NewSession	meta+alt+n
+v	Tern.NewFile	meta+n
+v	Tern.ZoomIn	meta+=
+v	Tern.ZoomOut	meta+-
+v	Tern.ZoomReset	meta+0
+v	Tern.SwitchProject	meta+alt+p
+v	Tern.ProjectSettings	meta+;
+v	Tern.NextProject	ctrl+meta+]
+v	Tern.PreviousProject	ctrl+meta+[
+v	Tern.MoveTabToNewWindow	meta+alt+shift+n
+v	Tern.ReviewChanges	meta+alt+d
+v	Tern.OpenFolder	meta+o
+v	ShowSettings	meta+,
+v	Tern.Keymap	meta+k meta+s
+v	CloseAllEditorsButActive	meta+alt+t
+v	FileStructurePopup	meta+shift+o | ctrl+alt+f
+v	ShowIntentionActions	meta+.
+v	GotoTypeDeclaration	ctrl+shift+b
+v	ActivateProblemsViewToolWindow	meta+shift+m
+v	CallHierarchy	alt+shift+h
+v	ReopenClosedTab	meta+shift+t
+v	Switcher	ctrl+tab | ctrl+shift+tab
+v	SplitVertically	meta+\
+v	SplitHorizontally	meta+k meta+\
+v	MoveEditorToOppositeTabGroup	ctrl+meta+right
+v	Unsplit	meta+k w
+v	CommentByBlockComment	alt+shift+a
+v	SelectAllOccurrences	meta+shift+l
+v	EditorAddCaretPerSelectedLine	alt+shift+i
+v	OptimizeImports	alt+shift+o
+v	QuickImplementations	alt+f12 | ctrl+alt+p
+v	Tern.Transpose	ctrl+t
+v	HideAllWindows	meta+k z
+v	VcsShowNextChangeMarker	alt+f5 | ctrl+alt+shift+down
+v	VcsShowPrevChangeMarker	alt+shift+f5 | ctrl+alt+shift+up
+v	Debug	f5 | ctrl+alt+d
+v	Pause	f6 | ctrl+alt+shift+p
+v	StepOver	f10 | ctrl+alt+s
+v	StepInto	f11 | ctrl+alt+t
+v	StepOut	shift+f11 | ctrl+alt+shift+t
+v	Stop	shift+f5 | ctrl+alt+shift+d
+v	Rerun	meta+shift+f5 | ctrl+alt+r
+v	ToggleLineBreakpoint	f9 | ctrl+alt+k
+v	EvaluateExpression	ctrl+alt+v
+v	ActivateDebugToolWindow	meta+shift+d
+j	SearchEverywhere	meta shift shift
+j	GotoFile	meta+shift+o
+j	GotoClass	meta+o
+j	GotoSymbol	meta+alt+o
+j	RecentFiles	meta+e
+j	GotoAction	meta+shift+a
+j	FindInPath	meta+shift+f
+j	ReplaceInPath	meta+shift+r
+j	Find	meta+f
+j	Replace	meta+r
+j	GotoLine	meta+l
+j	CommentByLineComment	meta+/
+j	EditorDuplicate	meta+d
+j	EditorDeleteLine	meta+backspace
+j	EditorSelectWord	alt+up
+j	EditorUnSelectWord	alt+down
+j	SelectNextOccurrence	ctrl+g
+j	AddCursorAbove	meta+alt+up
+j	AddCursorBelow	meta+alt+down
+j	MoveLineUp	alt+shift+up
+j	MoveLineDown	alt+shift+down
+j	MoveStatementUp	meta+shift+up
+j	MoveStatementDown	meta+shift+down
+j	EditorJoinLines	ctrl+shift+j
+j	CollapseRegion	meta+-
+j	ExpandRegion	meta+=
+j	SaveAll	meta+s
+j	CloseContent	meta+w
+j	PreviousTab	meta+shift+[
+j	NextTab	meta+shift+]
+j	Back	meta+[ | meta+alt+left
+j	Forward	meta+] | meta+alt+right
+j	GotoDeclaration	meta+b
+j	GotoImplementation	meta+alt+b
+j	FindUsages	alt+f7 | ctrl+alt+u
+j	RenameElement	shift+f6 | ctrl+alt+n
+j	ParameterInfo	meta+p
+j	QuickJavaDoc	ctrl+j | f1
+j	CodeCompletion	ctrl+space | alt+escape
+j	ReformatCode	meta+alt+l
+j	GotoNextError	f2 | ctrl+alt+e
+j	GotoPreviousError	shift+f2 | ctrl+alt+shift+e
+j	ActivateProjectToolWindow	meta+1
+j	ActivateTerminalToolWindow	alt+f12 | ctrl+`
+j	Tern.SendToClaude	meta+alt+k
+j	Tern.AgentMode	meta+alt+a
+j	Tern.NewWorktreeSession	meta+alt+w
+j	Tern.Run	ctrl+r
+j	Tern.ToggleClaude	meta+escape | meta+2
+j	Tern.Agents	meta+3
+j	Tern.Inbox	meta+alt+i
+j	Synchronize	meta+alt+y
+j	Tern.NewSession	meta+alt+n
+j	Tern.NewFile	meta+n
+j	Tern.SwitchProject	meta+alt+p
+j	Tern.ProjectSettings	meta+;
+j	Tern.NextProject	ctrl+meta+right
+j	Tern.PreviousProject	ctrl+meta+left
+j	Tern.MoveTabToNewWindow	meta+alt+shift+n
+j	Tern.ReviewChanges	meta+alt+d
+j	ShowSettings	meta+,
+j	FileStructurePopup	meta+f12 | ctrl+alt+f
+j	ShowIntentionActions	alt+enter
+j	GotoTypeDeclaration	ctrl+shift+b
+j	ActivateProblemsViewToolWindow	meta+6
+j	CallHierarchy	ctrl+alt+h
+j	Switcher	ctrl+tab | ctrl+shift+tab
+j	RecentLocations	meta+shift+e
+j	CommentByBlockComment	meta+alt+/
+j	SelectAllOccurrences	ctrl+meta+g
+j	EditorAddCaretPerSelectedLine	alt+shift+g
+j	OptimizeImports	ctrl+alt+o
+j	QuickImplementations	alt+space | meta+y
+j	EditorToggleCase	meta+shift+u
+j	HideAllWindows	meta+shift+f12 | ctrl+alt+z
+j	GotoTest	meta+shift+t
+j	ToggleBookmark	f3 | ctrl+alt+m
+j	ShowBookmarks	meta+f3 | ctrl+alt+shift+m
+j	VcsShowNextChangeMarker	ctrl+alt+shift+down
+j	VcsShowPrevChangeMarker	ctrl+alt+shift+up
+j	InsertLiveTemplate	meta+j
+j	SurroundWith	meta+alt+t
+j	Debug	ctrl+d | ctrl+alt+d
+j	Resume	meta+alt+r
+j	Pause	ctrl+alt+shift+p
+j	StepOver	f8 | ctrl+alt+s
+j	StepInto	f7 | ctrl+alt+t
+j	StepOut	shift+f8 | ctrl+alt+shift+t
+j	Stop	meta+f2 | ctrl+alt+shift+d
+j	Rerun	ctrl+alt+r
+j	ToggleLineBreakpoint	meta+f8 | ctrl+alt+k
+j	EvaluateExpression	alt+f8 | ctrl+alt+v
+j	ActivateDebugToolWindow	meta+5
+s	SearchEverywhere	meta shift shift
+s	GotoFile	meta+p | meta+t
+s	GotoSymbol	meta+shift+r
+s	GotoAction	meta+shift+p
+s	FindInPath	meta+shift+f
+s	ReplaceInPath	meta+alt+shift+f
+s	Find	meta+f
+s	Replace	meta+alt+f
+s	GotoLine	ctrl+g
+s	CommentByLineComment	meta+/
+s	EditorDuplicate	meta+shift+d
+s	EditorDeleteLine	ctrl+shift+k
+s	EditorSelectWord	meta+shift+space
+s	SelectNextOccurrence	meta+d
+s	AddCursorAbove	ctrl+shift+up
+s	AddCursorBelow	ctrl+shift+down
+s	MoveLineUp	ctrl+meta+up
+s	MoveLineDown	ctrl+meta+down
+s	EditorJoinLines	meta+j
+s	CollapseRegion	meta+alt+[
+s	ExpandRegion	meta+alt+]
+s	SaveAll	meta+s
+s	CloseContent	meta+w
+s	PreviousTab	meta+shift+[ | meta+alt+left
+s	NextTab	meta+shift+] | meta+alt+right
+s	Back	ctrl+-
+s	Forward	ctrl+shift+-
+s	GotoDeclaration	f12 | meta+alt+down
+s	GotoImplementation	meta+alt+b
+s	FindUsages	shift+f12 | ctrl+alt+u
+s	RenameElement	shift+f6 | ctrl+alt+n
+s	ParameterInfo	ctrl+shift+space
+s	QuickJavaDoc	ctrl+j
+s	CodeCompletion	ctrl+space | alt+escape
+s	ReformatCode	meta+alt+l
+s	GotoNextError	f2 | ctrl+alt+e
+s	GotoPreviousError	shift+f2 | ctrl+alt+shift+e
+s	ActivateProjectToolWindow	meta+k meta+b | meta+1
+s	ActivateTerminalToolWindow	alt+f12 | ctrl+`
+s	Tern.SendToClaude	meta+alt+k
+s	Tern.AgentMode	meta+alt+a
+s	Tern.NewWorktreeSession	meta+alt+w
+s	Tern.Run	meta+b
+s	Tern.ToggleClaude	meta+escape | meta+2
+s	Tern.Agents	meta+3
+s	Tern.Inbox	meta+alt+i
+s	Synchronize	meta+alt+y
+s	Tern.NewSession	meta+alt+n
+s	Tern.NewFile	meta+n
+s	Tern.SwitchProject	meta+alt+p
+s	Tern.ProjectSettings	meta+;
+s	Tern.NextProject	ctrl+meta+right
+s	Tern.PreviousProject	ctrl+meta+left
+s	Tern.MoveTabToNewWindow	meta+alt+shift+n
+s	Tern.ReviewChanges	meta+alt+d
+s	Tern.OpenFolder	meta+o
+s	ShowSettings	meta+,
+s	FileStructurePopup	meta+r | ctrl+alt+f
+s	ShowIntentionActions	alt+enter
+s	GotoTypeDeclaration	ctrl+shift+b
+s	ActivateProblemsViewToolWindow	meta+6
+s	CallHierarchy	ctrl+alt+h
+s	ReopenClosedTab	meta+shift+t
+s	Switcher	ctrl+tab | ctrl+shift+tab
+s	SplitVertically	meta+alt+2
+s	SplitHorizontally	meta+alt+shift+2
+s	Unsplit	meta+alt+1
+s	CommentByBlockComment	meta+alt+/
+s	SelectAllOccurrences	ctrl+meta+g
+s	EditorAddCaretPerSelectedLine	meta+shift+l
+s	Tern.Transpose	ctrl+t
+s	VcsShowNextChangeMarker	ctrl+alt+shift+down
+s	VcsShowPrevChangeMarker	ctrl+alt+shift+up
+s	SurroundWith	meta+alt+t
+s	Debug	ctrl+alt+d
+s	Resume	meta+alt+r
+s	Pause	ctrl+alt+shift+p
+s	StepOver	f8 | ctrl+alt+s
+s	StepInto	f7 | ctrl+alt+t
+s	StepOut	shift+f8 | ctrl+alt+shift+t
+s	Stop	meta+f2 | ctrl+alt+shift+d
+s	Rerun	ctrl+alt+r
+s	ToggleLineBreakpoint	meta+f8 | ctrl+alt+k
+s	EvaluateExpression	alt+f8 | ctrl+alt+v
+s	ActivateDebugToolWindow	meta+5
+z	SearchEverywhere	meta shift shift
+z	GotoFile	meta+p
+z	GotoSymbol	meta+t
+z	GotoAction	meta+shift+p
+z	FindInPath	meta+shift+f
+z	ReplaceInPath	meta+shift+h
+z	Find	meta+f
+z	Replace	meta+alt+f
+z	GotoLine	ctrl+g
+z	CommentByLineComment	meta+/
+z	EditorDuplicate	alt+shift+down
+z	EditorDeleteLine	meta+shift+k
+z	EditorSelectWord	ctrl+shift+right
+z	EditorUnSelectWord	ctrl+shift+left
+z	SelectNextOccurrence	meta+d
+z	AddCursorAbove	meta+alt+up
+z	AddCursorBelow	meta+alt+down
+z	MoveLineUp	alt+up
+z	MoveLineDown	alt+down
+z	EditorJoinLines	ctrl+j
+z	CollapseRegion	meta+alt+[
+z	ExpandRegion	meta+alt+]
+z	SaveAll	meta+s
+z	CloseContent	meta+w
+z	PreviousTab	meta+shift+[ | meta+alt+left
+z	NextTab	meta+shift+] | meta+alt+right
+z	Back	ctrl+-
+z	Forward	ctrl+shift+-
+z	GotoDeclaration	f12 | ctrl+alt+b
+z	GotoImplementation	shift+f12 | ctrl+alt+i
+z	FindUsages	alt+shift+f12 | ctrl+alt+u
+z	RenameElement	f2 | ctrl+alt+n
+z	ParameterInfo	meta+i
+z	QuickJavaDoc	meta+k meta+i
+z	CodeCompletion	ctrl+space | alt+escape
+z	ReformatCode	meta+shift+i
+z	GotoNextError	f8 | ctrl+alt+e
+z	GotoPreviousError	shift+f8 | ctrl+alt+shift+e
+z	ActivateProjectToolWindow	meta+b | meta+1
+z	ActivateTerminalToolWindow	ctrl+`
+z	Tern.SendToClaude	meta+alt+k
+z	Tern.AgentMode	meta+alt+a
+z	Tern.NewWorktreeSession	meta+alt+w
+z	Tern.Run	ctrl+r
+z	Tern.ToggleClaude	meta+escape | meta+2
+z	Tern.Agents	meta+3
+z	Tern.Inbox	meta+alt+i
+z	Synchronize	meta+alt+y
+z	Tern.NewSession	meta+alt+n
+z	Tern.NewFile	meta+n
+z	Tern.ZoomIn	meta+=
+z	Tern.ZoomOut	meta+-
+z	Tern.ZoomReset	meta+0
+z	Tern.SwitchProject	meta+alt+p
+z	Tern.ProjectSettings	meta+;
+z	Tern.NextProject	ctrl+meta+right
+z	Tern.PreviousProject	ctrl+meta+left
+z	Tern.MoveTabToNewWindow	meta+alt+shift+n
+z	Tern.ReviewChanges	meta+alt+d
+z	Tern.OpenFolder	meta+o
+z	ShowSettings	meta+,
+z	Tern.Keymap	meta+k meta+s
+z	CloseAllEditorsButActive	meta+alt+t
+z	FileStructurePopup	meta+shift+o | ctrl+alt+f
+z	ShowIntentionActions	meta+.
+z	GotoTypeDeclaration	ctrl+shift+b
+z	ActivateProblemsViewToolWindow	meta+shift+m
+z	CallHierarchy	ctrl+alt+h
+z	ReopenClosedTab	meta+shift+t
+z	Switcher	ctrl+tab | ctrl+shift+tab
+z	SplitVertically	meta+\
+z	SplitHorizontally	meta+k down
+z	CommentByBlockComment	alt+shift+a
+z	SelectAllOccurrences	meta+shift+l
+z	OptimizeImports	alt+shift+o
+z	Tern.Transpose	ctrl+t
+z	HideAllWindows	shift+escape
+z	VcsShowNextChangeMarker	ctrl+alt+shift+down
+z	VcsShowPrevChangeMarker	ctrl+alt+shift+up
+z	InsertLiveTemplate	meta+j
+z	Debug	f5 | ctrl+alt+d
+z	Pause	f6 | ctrl+alt+shift+p
+z	StepOver	f10 | ctrl+alt+s
+z	StepInto	f11 | ctrl+alt+t
+z	StepOut	shift+f11 | ctrl+alt+shift+t
+z	Stop	shift+f5 | ctrl+alt+shift+d
+z	Rerun	meta+shift+f5 | ctrl+alt+r
+z	ToggleLineBreakpoint	f9 | ctrl+alt+k
+z	EvaluateExpression	ctrl+alt+v
+z	ActivateDebugToolWindow	meta+shift+d
+c	SearchEverywhere	meta shift shift
+c	GotoFile	meta+shift+o
+c	GotoClass	meta+o
+c	GotoSymbol	meta+alt+o
+c	RecentFiles	meta+e
+c	GotoAction	meta+shift+a
+c	FindInPath	meta+shift+f | ctrl+shift+f
+c	ReplaceInPath	meta+shift+r
+c	Find	meta+f
+c	Replace	meta+r
+c	GotoLine	meta+l
+c	CommentByLineComment	meta+/
+c	EditorDuplicate	meta+d
+c	EditorDeleteLine	meta+backspace
+c	EditorSelectWord	alt+up
+c	EditorUnSelectWord	alt+down
+c	SelectNextOccurrence	ctrl+g
+c	AddCursorAbove	meta+alt+up
+c	AddCursorBelow	meta+alt+down
+c	MoveLineUp	alt+shift+up
+c	MoveLineDown	alt+shift+down
+c	MoveStatementUp	meta+shift+up
+c	MoveStatementDown	meta+shift+down
+c	EditorJoinLines	ctrl+shift+j
+c	CollapseRegion	meta+-
+c	ExpandRegion	meta+=
+c	SaveAll	meta+s
+c	CloseContent	meta+w
+c	PreviousTab	meta+shift+[
+c	NextTab	meta+shift+]
+c	Back	meta+alt+left
+c	Forward	meta+alt+right
+c	GotoDeclaration	meta+b
+c	GotoImplementation	meta+alt+b
+c	FindUsages	alt+f7
+c	RenameElement	shift+f6
+c	ParameterInfo	meta+p
+c	QuickJavaDoc	ctrl+j
+c	CodeCompletion	ctrl+space
+c	ReformatCode	meta+alt+l
+c	GotoNextError	f2
+c	GotoPreviousError	shift+f2
+c	ActivateProjectToolWindow	meta+1
+c	ActivateTerminalToolWindow	alt+f12
+c	Tern.SendToClaude	meta+alt+k
+c	Tern.AgentMode	meta+alt+a
+c	Tern.NewWorktreeSession	meta+alt+w
+c	Tern.Run	ctrl+r
+c	Tern.ToggleClaude	meta+` | meta+2
+c	Tern.Agents	meta+3
+c	Tern.Inbox	meta+alt+i
+c	Synchronize	meta+alt+y
+c	Tern.NewSession	meta+alt+n
+c	Tern.NewFile	meta+n
+c	Tern.SwitchProject	meta+alt+p
+c	Tern.ProjectSettings	meta+;
+c	Tern.NextProject	ctrl+meta+right
+c	Tern.PreviousProject	ctrl+meta+left
+c	Tern.MoveTabToNewWindow	meta+alt+shift+n
+c	Tern.ReviewChanges	meta+alt+d
+c	ShowSettings	meta+,
+c	FileStructurePopup	meta+f12 | ctrl+alt+f
+c	ShowIntentionActions	alt+enter
+c	GotoTypeDeclaration	ctrl+shift+b
+c	ActivateProblemsViewToolWindow	meta+6
+c	CallHierarchy	ctrl+alt+h
+c	Switcher	ctrl+tab | ctrl+shift+tab
+c	RecentLocations	meta+shift+e
+c	CommentByBlockComment	meta+alt+/
+c	SelectAllOccurrences	ctrl+meta+g
+c	EditorAddCaretPerSelectedLine	alt+shift+g
+c	OptimizeImports	ctrl+alt+o
+c	QuickImplementations	alt+space | meta+y
+c	EditorToggleCase	meta+shift+u
+c	HideAllWindows	meta+shift+f12 | ctrl+alt+z
+c	GotoTest	meta+shift+t
+c	ToggleBookmark	f3 | ctrl+alt+m
+c	ShowBookmarks	meta+f3 | ctrl+alt+shift+m
+c	VcsShowNextChangeMarker	ctrl+alt+shift+down
+c	VcsShowPrevChangeMarker	ctrl+alt+shift+up
+c	InsertLiveTemplate	meta+j
+c	SurroundWith	meta+alt+t
+c	Debug	ctrl+alt+d
+c	Resume	meta+alt+r
+c	Pause	ctrl+alt+shift+p
+c	StepOver	f8 | ctrl+alt+s
+c	StepInto	f7 | ctrl+alt+t
+c	StepOut	shift+f8 | ctrl+alt+shift+t
+c	Stop	meta+f2 | ctrl+alt+shift+d
+c	Rerun	ctrl+alt+r
+c	ToggleLineBreakpoint	meta+f8 | ctrl+alt+k
+c	EvaluateExpression	alt+f8 | ctrl+alt+v
+c	ActivateDebugToolWindow	meta+5

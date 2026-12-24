@@ -46,17 +46,13 @@ pub fn bind(cx: &mut App, map: &[keymap::Action]) {
     crate::ui::termsurface::bind_keys(cx, &shortcuts);
 }
 
-/// Shortcuts changed in Settings: keys no longer used do nothing, the new ones work at once (no restart).
-pub fn rebind(cx: &mut App, old: &[keymap::Action], new: &[keymap::Action]) {
-    let now: std::collections::HashSet<&String> = new.iter().flat_map(|a| a.keys.iter()).collect();
-    let mut b = vec![];
-    for a in old { for k in &a.keys { if now.contains(k) { continue } let Some(ks) = keymap::to_gpui(k) else { continue }; let ks: &'static str = Box::leak(ks.into_boxed_str());
-        b.push(KeyBinding::new(ks, gpui_kit::NoAction, Some("Input && mode == editor")));
-        b.push(KeyBinding::new(ks, gpui_kit::NoAction, if !of_editor(a.id) { None } else { Some(IN_PREVIEW) }));
-        if TREE_IDS.contains(&a.id) { b.push(KeyBinding::new(ks, gpui_kit::NoAction, Some("FileTree"))); }
-    } }
-    cx.bind_keys(b);
-    bind(cx, new);
+/// Shortcuts changed in Settings: exactly the keys a restart would give, at once. A key no longer used is again what it was without
+/// it (⌃D deletes forward in the text), and one that now belongs to the editor alone does nothing elsewhere.
+pub fn rebind(cx: &mut App, new: &[keymap::Action]) {
+    let ours = |b: &KeyBinding| b.action().as_any().is::<RunAction>() || b.action().as_any().is::<crate::ui::termsurface::TermKey>();
+    let all: Vec<KeyBinding> = cx.key_bindings().borrow().bindings().cloned().collect(); let first = all.iter().position(ours).unwrap_or(all.len());
+    let (before, after) = all.split_at(first); let after: Vec<KeyBinding> = after.iter().filter(|b| !ours(b)).cloned().collect();
+    cx.clear_key_bindings(); cx.bind_keys(before.to_vec()); bind(cx, new); cx.bind_keys(after);
 }
 
 fn comment_prefix(path: &str) -> (&'static str, &'static str) {

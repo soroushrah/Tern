@@ -1212,8 +1212,7 @@ impl Workspace {
     pub(crate) fn apply_shortcuts(&mut self, cx: &mut Context<Self>) {
         let preset = self.saved.settings.preset();
         let new = crate::core::keymap::build_for(preset, &self.saved.settings.shortcuts);
-        let old = std::mem::replace(&mut self.keymap, vec![]);
-        crate::ui::actions::rebind(cx, &old, &new);
+        crate::ui::actions::rebind(cx, &new);
         self.keymap = new;
         self.keymap_source = crate::core::keymap::source(preset, self.saved.settings.shortcuts.len());
         // the menu bar shows the new keys

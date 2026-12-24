@@ -9234,6 +9234,17 @@ fn importing_a_keymap_built_on_classic_brings_that_set(cx: &mut TestAppContext) 
     unsafe { std::env::remove_var("TERN_EDITORS_HOME"); } let _ = std::fs::remove_dir_all(&home);
 }
 
+/// (0.18.2 review) Another set chosen gives exactly the keys a restart would: a key given back to the text works there again, and one that is
+/// the editor's now does nothing elsewhere.
+#[gpui_kit::test]
+fn a_set_chosen_now_is_the_set_after_a_restart(cx: &mut TestAppContext) {
+    let keys = |cx: &mut TestAppContext| cx.update(|cx| { let k = cx.key_bindings(); let mut v: Vec<String> = k.borrow().bindings().map(|b| format!("{:?} {:?} {}", b.keystrokes().iter().map(|k| format!("{:?}", k.inner())).collect::<Vec<_>>(), b.predicate().map(|p| p.to_string()), if b.action().as_any().is::<crate::ui::actions::RunAction>() { format!("{:?}", b.action().as_any().downcast_ref::<crate::ui::actions::RunAction>()) } else { b.action().name().to_string() })).collect(); v.dedup(); v });
+    let (h, ws, path) = open_editor_preset(cx, "ab\n", Some("classic"), json!({})); let fresh = keys(cx); let pick = |cx: &mut TestAppContext, p: &str| { let p = p.to_string(); cx.update(|cx| ws.update(cx, |w, cx| { w.saved.settings.keymap_preset = Some(p); w.apply_shortcuts(cx); })); cx.run_until_parked(); };
+    for p in ["jetbrains", "vscode", "jetbrains-classic", "classic"] { pick(cx, p); } let now = keys(cx); for (i, k) in fresh.iter().enumerate() { assert_eq!(now.get(i), Some(k), "{i}"); } assert_eq!(now.len(), fresh.len());
+    // ⌃H: Type Hierarchy with the JetBrains Classic keys, deletes backward in the text elsewhere
+    pick(cx, "jetbrains-classic"); pick(cx, "classic"); cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.focus_active(window, cx))).unwrap(); frame(cx, h); input(cx, h, "xy"); press(cx, h, "ctrl-h"); assert_eq!(cx.read(|cx| ws.read(cx).editors.docs[&path].state.read(cx).value().to_string()), "xab\n");
+}
+
 /// Settings → Shortcuts: pick a preset, rebind with a chord (⌘K then a key), the chord works with its hint, find an
 /// action by pressing its key, a reserved key is refused.
 #[gpui_kit::test]

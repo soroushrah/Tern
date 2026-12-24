@@ -23,7 +23,7 @@ Go on a Mac: the first time, macOS itself asks for the password so that a debugg
 
 ## Starting
 
-- **Start Debugging / Continue**: the ▶ button of the Debug panel, Run → Start Debugging / Continue, F5 (VS Code and Zed keys), ⌃D (JetBrains keys) or ⌃⌥D (every preset; 0.9.1: Tern classic no longer has ⌃D, which deletes forward in text on a Mac). It starts the configuration picked in the panel's list (the button at the left of its toolbar), else the last one started, else the first one for the open file. While paused it continues.
+- **Start Debugging / Continue**: the ▶ button of the Debug panel, Run → Start Debugging / Continue, F5 (VS Code and Zed keys), ⌃D (JetBrains keys), ⇧F9 (JetBrains Classic keys) or ⌃⌥D (every preset; 0.9.1: Tern classic no longer has ⌃D, which deletes forward in text on a Mac). It starts the configuration picked in the panel's list (the button at the left of its toolbar), else the last one started, else the first one for the open file. While paused it continues.
 - Unsaved files are saved first.
 - (0.9.1) From the gutter: "Debug '<name>'" in the menu of a ▶ beside a Go, Rust or Python test or program debugs just
   that one (topic editor, "Run from the gutter"); the Debug panel opens.
@@ -67,19 +67,19 @@ The status bar shows a running or paused session; tap it to bring the panel back
 
 ## Keys
 
-| Action | VS Code / Zed keys | JetBrains keys (and Tern classic) | Every preset |
-|---|---|---|---|
-| Start Debugging / Continue | F5 | ⌃D (JetBrains only; not Tern classic: ⌃D deletes forward) | ⌃⌥D |
-| Continue (Resume Program) | F5 | ⌘⌥R | |
-| Pause Program | F6 | | ⌃⌥⇧P |
-| Step Over | F10 | F8 | ⌃⌥S |
-| Step Into | F11 | F7 | ⌃⌥T |
-| Step Out | ⇧F11 | ⇧F8 | ⌃⌥⇧T |
-| Stop Debugging | ⇧F5 | ⌘F2 | ⌃⌥⇧D |
-| Restart Debugging | ⇧⌘F5 | | ⌃⌥R |
-| Toggle Breakpoint | F9 | ⌘F8 | ⌃⌥K |
-| Evaluate Expression (the selection, or the name at the cursor, in the Debug Console) | | ⌥F8 | ⌃⌥V |
-| Debug Panel | ⇧⌘D | ⌘5 | |
+| Action | VS Code / Zed keys | JetBrains, Sublime Text keys and Tern classic | JetBrains Classic keys | Every preset |
+|---|---|---|---|---|
+| Start Debugging / Continue | F5 | ⌃D (JetBrains only: elsewhere it deletes forward in text) | ⇧F9 | ⌃⌥D |
+| Continue (Resume Program) | F5 | ⌘⌥R | F9, ⌘⌥R |  |
+| Pause Program | F6 |  |  | ⌃⌥⇧P |
+| Step Over | F10 | F8 | F8 | ⌃⌥S |
+| Step Into | F11 | F7 | F7 | ⌃⌥T |
+| Step Out | ⇧F11 | ⇧F8 | ⇧F8 | ⌃⌥⇧T |
+| Stop Debugging | ⇧F5 | ⌘F2 | ⌘F2 | ⌃⌥⇧D |
+| Restart Debugging | ⇧⌘F5 |  | ⌃F5 | ⌃⌥R |
+| Toggle Breakpoint | F9 | ⌘F8 | ⌘F8 | ⌃⌥K |
+| Evaluate Expression (the selection, or the name at the cursor, in the Debug Console) |  | ⌥F8 | ⌥F8 | ⌃⌥V |
+| Debug Panel | ⇧⌘D | ⌘5 | ⌘5 |  |
 
 Every one is also in the Run menu and in Find Action, and Settings → Shortcuts changes them. Macs use the F-keys for brightness and sound unless fn is held: the keys without F-keys are the same in every preset.
 

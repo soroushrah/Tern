@@ -33,31 +33,31 @@ const SHOP: &str = "<?php\nclass Shop {\n    public function used() {}\n\n    /*
 #[gpui_kit::test]
 fn safe_delete_refuses_what_is_used_and_shows_where(cx: &mut TestAppContext) {
     let _q = turn(); let m = made(cx, "safedel", "classic", true, &[("a.php", SHOP), ("page.html", "<a onclick=\"used()\">x</a>\n")]);
-    m.at(cx, "function us"); press(cx, m.h, "cmd-delete"); m.is(cx, "the place", |cx| m.overlay(cx).is_some());
+    m.at(cx, "function us"); press(cx, m.h, "ctrl-cmd-backspace"); m.is(cx, "the place", |cx| m.overlay(cx).is_some());
     assert_eq!(m.overlay(cx), Some((1, "The text “used” is in 1 other place".into()))); assert_eq!(m.text(cx), SHOP, "nothing is deleted"); assert!(drawn(cx, m.h, "sr-ask") && drawn(cx, m.h, "sr-note"));
     press(cx, m.h, "escape"); if cx.read(|cx| m.ws.read(cx).overlay.is_some()) { press(cx, m.h, "escape"); }
     // (its own call inside itself is no usage)
-    m.at(cx, "function alo"); press(cx, m.h, "cmd-delete"); m.is(cx, "the deletion", |cx| !m.text(cx).contains("alone"));
+    m.at(cx, "function alo"); press(cx, m.h, "ctrl-cmd-backspace"); m.is(cx, "the deletion", |cx| !m.text(cx).contains("alone"));
     assert_eq!(m.text(cx), "<?php\nclass Shop {\n    public function used() {}\n\n    public function last() {}\n}\n"); assert!(toast(cx, &m.ws).contains("“alone” deleted"));
     press(cx, m.h, "cmd-z"); assert_eq!(m.text(cx), SHOP, "one Undo");
     // used: only when the person says so
     m.at(cx, "function us"); press(cx, m.h, "ctrl-cmd-backspace"); m.is(cx, "the place", |cx| m.overlay(cx).is_some()); click(cx, m.h, "sr-ask"); m.is(cx, "the deletion", |cx| !m.text(cx).contains("function used"));
-    m.at(cx, "return"); press(cx, m.h, "cmd-delete"); m.is(cx, "a word", |cx| toast(cx, &m.ws) == "Put the cursor on a name where it is declared");
+    m.at(cx, "return"); press(cx, m.h, "ctrl-cmd-backspace"); m.is(cx, "a word", |cx| toast(cx, &m.ws) == "Put the cursor on a name where it is declared");
 }
 #[gpui_kit::test]
 fn safe_delete_shows_the_engines_usages(cx: &mut TestAppContext) {
     let _q = turn(); let m = made(cx, "safedel2", "vscode", true, &[("a.php", "<?php\nfunction total() {}\n"), ("b.php", "<?php\ntotal();\ntotal();\n")]); let b = format!("{}/b.php", m.root);
     cx.update_window(m.h, |_, window, cx| m.ws.update(cx, |w, cx| { w.open_file(&b, window, cx); w.open_file(&m.path, window, cx); })).unwrap(); frame(cx, m.h);
     m.is(cx, "both files in the engine", |_| crate::core::lsp::fake::log(m.bin.as_ref().unwrap()).iter().filter(|x| x["m"] == "textDocument/didOpen").count() >= 2);
-    m.at(cx, "function to"); press(cx, m.h, "cmd-delete"); m.is(cx, "the places", |cx| m.overlay(cx).is_some()); assert_eq!(m.overlay(cx), Some((2, "“total” is used in 2 places".into()))); assert!(m.text(cx).contains("total"));
+    m.at(cx, "function to"); press(cx, m.h, "ctrl-cmd-backspace"); m.is(cx, "the places", |cx| m.overlay(cx).is_some()); assert_eq!(m.overlay(cx), Some((2, "“total” is used in 2 places".into()))); assert!(m.text(cx).contains("total"));
 }
 /// Generate…, Implement…, Extract…: only the engine's actions that do this are in the list, whatever comes first in its answer.
 #[gpui_kit::test]
 fn each_command_shows_only_its_own_actions(cx: &mut TestAppContext) {
-    let _q = turn(); let m = made(cx, "families", "jetbrains", true, &[("a.php", "<?php\n$a = 1 + 2;\n")]); let uri = crate::core::lsp::uri_of(&m.path);
+    let _q = turn(); let m = made(cx, "families", "jetbrains-classic", true, &[("a.php", "<?php\n$a = 1 + 2;\n")]); let uri = crate::core::lsp::uri_of(&m.path);
     let act = |title: &str, kind: &str| json!({"title": title, "kind": kind, "edit": {"changes": {uri.clone(): [{"range": {"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 5}}, "newText": format!(" // {title}")}]}}});
     std::fs::write(m.bin.as_ref().unwrap().with_file_name("answers.json"), json!({"textDocument/codeAction": [act("Import class", "quickfix"), act("Extract method", "refactor.extract"), act("Extract variable", "refactor.extract"), act("Generate constructor", "refactor.rewrite"), act("Implement methods", "quickfix"), act("Inline variable", "refactor.inline")]}).to_string()).unwrap();
-    for (key, want) in [("cmd-n", "Generate constructor"), ("ctrl-i", "Implement methods"), ("ctrl-o", "Implement methods"), ("cmd-alt-m", "Extract method"), ("cmd-alt-v", "Extract variable"), ("cmd-alt-n", "Inline variable"), ("alt-enter", "Import class")] {
+    for (key, want) in [("ctrl-n", "Generate constructor"), ("cmd-i", "Implement methods"), ("cmd-o", "Implement methods"), ("cmd-alt-m", "Extract method"), ("cmd-alt-v", "Extract variable"), ("cmd-alt-n", "Inline variable"), ("alt-enter", "Import class")] {
         m.at(cx, "$a = 1"); press(cx, m.h, key);
         // (the list comes from the engine: Enter takes its first row)
         let was = m.text(cx); for _ in 0..200 { std::thread::sleep(std::time::Duration::from_millis(10)); cx.run_until_parked(); frame(cx, m.h); if crate::ui::codeacts::asked().is_some_and(|a| a.found()) { break } } cx.run_until_parked(); frame(cx, m.h);
@@ -65,7 +65,7 @@ fn each_command_shows_only_its_own_actions(cx: &mut TestAppContext) {
     }
     // it has none of these: said, once
     std::fs::write(m.bin.as_ref().unwrap().with_file_name("answers.json"), json!({"textDocument/codeAction": [act("Import class", "quickfix")]}).to_string()).unwrap();
-    m.at(cx, "$a = 1"); press(cx, m.h, "cmd-n"); m.is(cx, "the word", |cx| toast(cx, &m.ws) == "Nothing to generate here"); press(cx, m.h, "cmd-alt-m"); m.is(cx, "the word", |cx| toast(cx, &m.ws) == "Select the code to extract first");
+    m.at(cx, "$a = 1"); press(cx, m.h, "ctrl-n"); m.is(cx, "the word", |cx| toast(cx, &m.ws) == "Nothing to generate here"); press(cx, m.h, "cmd-alt-m"); m.is(cx, "the word", |cx| toast(cx, &m.ws) == "Select the code to extract first");
     // one with a command whose edit is only told when it is chosen (TypeScript's); one that comes to nothing says so
     let late = |title: &str| json!({"title": title, "kind": "refactor.extract", "data": 7, "command": {"title": "", "command": "x.done", "arguments": []}}); let u = crate::core::lsp::uri_of(&m.path);
     let whole = json!({"title": "Extract variable", "kind": "refactor.extract", "command": {"title": "", "command": "editor.action.rename", "arguments": [[u, {"line": 0, "character": 9}]]}, "edit": {"documentChanges": [{"kind": "create", "uri": u, "options": {"ignoreIfExists": true}}, {"textDocument": {"uri": u, "version": null}, "edits": [{"range": {"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 5}}, "newText": " // Extract variable"}]}]}});
@@ -91,7 +91,7 @@ fn go_to_super_finds_the_method_up_the_types(cx: &mut TestAppContext) {
 /// Complete Statement, Start New Line, Next / Previous Method and Copy Reference need no engine; one Undo each.
 #[gpui_kit::test]
 fn the_line_commands_and_copy_reference_need_no_engine(cx: &mut TestAppContext) {
-    let _q = turn(); let m = made(cx, "lines", "jetbrains", false, &[("src/Shop.php", "<?php\nnamespace App\\Models;\nclass Shop {\n    public function one() {\n        $a = f(1\n    }\n\n    public function two() {}\n}\n")]);
+    let _q = turn(); let m = made(cx, "lines", "jetbrains-classic", false, &[("src/Shop.php", "<?php\nnamespace App\\Models;\nclass Shop {\n    public function one() {\n        $a = f(1\n    }\n\n    public function two() {}\n}\n")]);
     m.at(cx, "f(1"); press(cx, m.h, "cmd-shift-enter"); assert!(m.text(cx).contains("        $a = f(1);\n    }"), "{}", m.text(cx)); press(cx, m.h, "cmd-shift-enter"); input(cx, m.h, "g();"); assert!(m.text(cx).contains("$a = f(1);\n        g();\n    }"), "{}", m.text(cx));
     m.at(cx, "$a"); press(cx, m.h, "shift-enter"); input(cx, m.h, "b();"); assert!(m.text(cx).contains("$a = f(1);\n        b();\n        g();"), "{}", m.text(cx)); m.at(cx, "$a"); press(cx, m.h, "cmd-alt-enter"); input(cx, m.h, "c();"); assert!(m.text(cx).contains("one() {\n        c();\n        $a"), "{}", m.text(cx));
     m.at(cx, "c("); press(cx, m.h, "ctrl-shift-down"); m.is(cx, "the next method", |cx| caret_line(cx, &m.ws, &m.path) == 10); press(cx, m.h, "ctrl-shift-up"); m.is(cx, "the one before", |cx| caret_line(cx, &m.ws, &m.path) == 3);
