@@ -347,15 +347,18 @@ pub fn state_path_for(n: u32) -> std::path::PathBuf {
 }
 /// Tests that point TERN_NATIVE_STATE somewhere hold this, so they do not race (the UI tests' open() too).
 #[cfg(test)] pub static STATE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// Set when the saved state could not be read: where the unreadable file was kept (Tern says so at start-up).
-pub static BROKEN_STATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// (0.18.1) What the person must know about their saved sessions (kept aside, not saved…): the window shows it.
+#[cfg(not(test))]
 static TELL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
-pub fn tell(t: String) { let mut l = TELL.lock().unwrap_or_else(|e| e.into_inner()); if !l.contains(&t) { l.push(t); } }
+#[cfg(not(test))]
+fn to_tell<R>(f: impl FnOnce(&mut Vec<String>) -> R) -> R { f(&mut TELL.lock().unwrap_or_else(|e| e.into_inner())) }
+// (tests run side by side in one process: each has its own, or another test's window takes them)
+#[cfg(test)]
+fn to_tell<R>(f: impl FnOnce(&mut Vec<String>) -> R) -> R { thread_local! { static TELL: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) }; } TELL.with(|l| f(&mut l.borrow_mut())) }
+pub fn tell(t: String) { to_tell(|l| if !l.contains(&t) { l.push(t); }) }
 /// What there is to tell, once.
 pub fn told() -> Option<String> {
-    let mut l = std::mem::take(&mut *TELL.lock().unwrap_or_else(|e| e.into_inner()));
-    if let Some(kept) = BROKEN_STATE.lock().unwrap_or_else(|e| e.into_inner()).take() { l.insert(0, format!("Your saved sessions could not be read. The file was kept: {kept}")); }
+    let l = to_tell(std::mem::take);
     (!l.is_empty()).then(|| l.join(" · "))
 }
 
@@ -389,7 +392,7 @@ fn read_state(path: &std::path::Path) -> Option<Result<Saved, ()>> {
 fn keep_aside(path: &std::path::Path) -> bool {
     let keep = path.with_file_name(format!("state.unreadable-{}.json", super::claude::now_ms()));
     let ok = std::fs::rename(path, &keep).is_ok();
-    if ok { super::chatstore::move_aside(path, &keep); super::chatstore::private(&keep); *BROKEN_STATE.lock().unwrap() = Some(keep.to_string_lossy().to_string()); }
+    if ok { super::chatstore::move_aside(path, &keep); super::chatstore::private(&keep); to_tell(|l| l.insert(0, format!("Your saved sessions could not be read. The file was kept: {}", keep.to_string_lossy()))); }
     ok
 }
 /// The state file at `path`; when there is none, what `import` finds (the web build's data), else a new install. A
@@ -638,7 +641,7 @@ mod state_file_tests {
         let kept: Vec<_> = std::fs::read_dir(&d).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("state.unreadable-") && !n.ends_with(".chats.db")).collect();
         assert_eq!(kept.len(), 1, "the unreadable file is kept: {kept:?}");
         assert_eq!(std::fs::read_to_string(d.join(&kept[0])).unwrap(), "{ this is not json");
-        assert!(super::BROKEN_STATE.lock().unwrap().is_some());
+        assert!(super::told().is_some_and(|t| t.starts_with("Your saved sessions could not be read")));
         let _ = std::fs::remove_dir_all(&d);
     }
 

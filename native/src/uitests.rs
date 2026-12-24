@@ -1939,7 +1939,8 @@ pub(crate) fn workspace(root: &gpui_kit::AnyView, cx: &gpui_kit::App) -> Option<
 pub(crate) fn wait_for(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, f: impl Fn(&mut TestAppContext) -> bool) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < until { cx.update_window(h, |root, window, cx| { if let Some(w) = workspace(&root, cx) { w.update(cx, |w, cx| w.pump_remote(window, cx)); } }).unwrap(); frame(cx, h); if f(cx) { return } std::thread::sleep(std::time::Duration::from_millis(30)); }
-    panic!("never happened: {what}");
+    let said = cx.update_window(h, |root, _, cx| workspace(&root, cx).and_then(|w| w.read(cx).toast.clone())).ok().flatten();
+    panic!("never happened: {what} (the window says: {said:?})");
 }
 
 /// `wait_for`, with the test clock moving (Claude's output reaches the window once per frame timer).

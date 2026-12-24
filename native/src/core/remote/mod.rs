@@ -178,7 +178,12 @@ static ENGINE_TX: Mutex<Option<crate::core::engine::Tx>> = Mutex::new(None);
 pub fn set_ui(tx: futures::channel::mpsc::UnboundedSender<()>) { UI_TX.lock().unwrap().push(tx); }
 /// Everything that came since the last time.
 pub fn emit_db(tag: String, r: Result<serde_json::Value, String>) { emit(RemoteUi::Db { tag, r }); }
-pub fn take_ui() -> Vec<RemoteUi> { QUEUE.lock().unwrap().drain(..).collect() }
+pub fn take_ui() -> Vec<RemoteUi> {
+    // (one queue for the process: while a test has its turn, the windows of the tests beside it leave its events alone)
+    #[cfg(test)]
+    if testkit::LOCK.of_another() { return vec![] }
+    QUEUE.lock().unwrap().drain(..).collect()
+}
 pub fn set_engine_tx(tx: crate::core::engine::Tx) {
     let old = ENGINE_TX.lock().unwrap().replace(tx);
     // UI tests: an earlier test's window must not be woken from this test's thread (dropping its sender would)
@@ -6781,10 +6786,30 @@ done
 pub mod testkit {
     use super::host::{Host, HostEv};
     use std::sync::{Arc, Mutex};
-    pub static LOCK: Mutex<()> = Mutex::new(());
+    /// One test at a time has the network's shared state; it knows whose turn it is.
+    pub struct Turn { one: Mutex<()>, whose: Mutex<Option<std::thread::ThreadId>> }
+    pub struct TurnGuard { _one: std::sync::MutexGuard<'static, ()> }
+    impl Turn {
+        pub fn lock(&'static self) -> std::sync::LockResult<TurnGuard> {
+            let (one, hurt) = match self.one.lock() { Ok(g) => (g, false), Err(e) => (e.into_inner(), true) };
+            *self.whose.lock().unwrap() = Some(std::thread::current().id());
+            let g = TurnGuard { _one: one }; if hurt { Err(std::sync::PoisonError::new(g)) } else { Ok(g) }
+        }
+        pub fn of_another(&self) -> bool { self.whose.lock().unwrap().is_some_and(|t| t != std::thread::current().id()) }
+    }
+    impl Drop for TurnGuard { fn drop(&mut self) { *LOCK.whose.lock().unwrap() = None; } }
+    pub static LOCK: Turn = Turn { one: Mutex::new(()), whose: Mutex::new(None) };
     pub struct Home { pub host: Host, pub id: String, pub dir: std::path::PathBuf, pub evs: Arc<Mutex<Vec<HostEv>>> }
     /// A home Mac that lets every Mac in, with `claude` standing in for Claude.
     pub fn home(name: &str, claude: &str) -> Home { home_keyed(name, claude, None) }
+    /// What comes for the test that has its turn is never taken by the window of a test beside it.
+    #[test]
+    fn events_go_to_the_test_that_has_its_turn() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner()); let _ = super::take_ui();
+        super::emit_db("mine".into(), Ok(serde_json::json!(1)));
+        assert!(std::thread::spawn(|| super::take_ui().is_empty()).join().unwrap());
+        assert!(super::take_ui().iter().any(|e| matches!(e, super::RemoteUi::Db { tag, .. } if tag == "mine")));
+    }
     /// The same, with this key (a codespace's Tern Server: its key comes from the repository's seed and its name).
     pub fn home_keyed(name: &str, claude: &str, key: Option<[u8; 32]>) -> Home {
         unsafe { std::env::set_var("TERN_REMOTE_LOCAL", "1"); }
