@@ -93,7 +93,7 @@ impl Workspace {
                 "commit" => self.do_commit(cx),
                 "gotoline" => { let v = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()).unwrap_or_default(); self.overlay = None;
                     let mut it = v.split(':'); let line: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0); let col: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(1);
-                    if line > 0 { self.nav_record(cx); if let Some(p) = self.project().and_then(|p| p.active.clone()) { if let Some(d) = self.editors.docs.get(&p) { let st = d.state.clone(); st.update(cx, |s, cx| s.set_cursor_position(gpui_component::input::Position { line: (line - 1) as u32, character: (col.max(1) - 1) as u32 }, window, cx)); } } } }
+                    if line > 0 { self.nav_record(cx); if let Some(p) = self.project().and_then(|p| p.active.clone()) { if self.big(&p).is_some() { self.big_jump(&p, crate::ui::lspui::Jump::At(line, col.max(1) as u32 - 1), cx); self.big_focus(&p, window, cx); } else if let Some(d) = self.editors.docs.get(&p) { let st = d.state.clone(); st.update(cx, |s, cx| s.set_cursor_position(gpui_component::input::Position { line: (line - 1) as u32, character: (col.max(1) - 1) as u32 }, window, cx)); } } } }
                 "structure" | "problems" | "callhier" => self.lang_overlay_enter(&kind, window, cx),
                 "pkgadd" | "pkgremove" => self.pkg_dialog_enter(window, cx),
                 "runtask" => self.task_form_save(window, cx),

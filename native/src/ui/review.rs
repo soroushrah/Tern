@@ -10,10 +10,12 @@ use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, SharedString, Windo
 use crate::ui::kit::px;
 use std::rc::Rc;
 // the review data and git actions live in the engine (they run on another machine for a remote project)
+use crate::core::review::CUT;
 pub use crate::core::review::{file_act, patch_with, revert_lines, ReviewReq};
 #[allow(unused_imports)] use crate::core::review::git_out;
 
 pub struct ReviewUi { pub key: String, pub state: Entity<DiffState>, pub split: bool, pub files: Rc<Vec<(String, usize, usize)>>, pub cur: Option<String>, pub edit: bool,
+    /** the file "Edit file" asked for (once: it may come from another machine, or not at all), and whether the button was just pressed */ asked: Option<String>, pressed: bool, wide: Rc<std::cell::Cell<f32>>,
     /// each change of each file: (file, its first changed line in the file as it is now, the lines it spans there)
     pub hunks: Rc<Vec<(String, usize, usize, usize)>> }
 /// A patch, read (in the background: thousands of files, or one of a megabyte, take longer than a frame).
@@ -21,7 +23,10 @@ pub struct Changes { files: Vec<DiffFile>, list: Vec<(String, usize, usize)>, hu
 impl Changes {
     pub fn read(patch: &str) -> Changes {
         let files = DiffFile::parse(patch).unwrap_or_default();
-        Changes { list: files.iter().map(|f| (f.path().to_string(), f.additions(), f.deletions())).collect(), hunks: hunks_of(&files, patch), files }
+        // (a file too large to show whole says its real numbers)
+        let mut all = std::collections::HashMap::new();
+        if patch.contains(CUT) { let mut n = 0usize; for l in patch.lines() { if l.starts_with("diff --") { n += 1; } else if let Some((_, t)) = l.split_once(CUT).filter(|_| l.starts_with("@@ -")) && let Some((a, d)) = t.split_once(' ') && let (Ok(a), Ok(d)) = (a[1..].parse::<usize>(), d.trim_start_matches('\u{2212}').parse::<usize>()) { all.insert(n, (a, d)); } } }
+        Changes { list: files.iter().enumerate().map(|(i, f)| { let (a, d) = all.get(&(i + 1)).copied().unwrap_or((f.additions(), f.deletions())); (f.path().to_string(), a, d) }).collect(), hunks: hunks_of(&files, patch), files }
     }
 }
 /// The changes of a unified patch, one per run of changed lines: (file, the line its ↶ sits on, first and last line it
@@ -70,8 +75,17 @@ impl Workspace {
     fn review_key(&self, root: &str) -> String {
         // (0.15.0) the changes' fingerprint, made once when git's status is read (every frame sorted and joined them all)
         let git_sig = self.project().map(|p| format!("{:x}.{}", p.git.sig, p.git.total)).unwrap_or_default();
-        format!("{}|{}|{}|{}", root, self.review.as_ref().map(|r| format!("{}{}{:?}", r.cwd, r.a, r.b)).unwrap_or_default(), git_sig, self.review_nonce)
+        format!("{}{git_sig}|{}", self.review_of(root), self.review_nonce)
     }
+    /// The part of it that says which review this is, however its files change.
+    fn review_of(&self, root: &str) -> String { format!("{root}|{}|", self.review.as_ref().map(|r| format!("{}{}{:?}", r.cwd, r.a, r.b)).unwrap_or_default()) }
+    /// The file whose editor is beside the diff.
+    pub fn review_file(&self) -> Option<String> {
+        let u = self.review_ui.as_ref().filter(|u| u.edit && self.center == Center::Review)?; let dir = match self.review.as_ref() { Some(r) => &r.cwd, None => &self.project()?.root };
+        Some(format!("{dir}/{}", u.cur.as_ref()?)).filter(|f| self.editors.docs.contains_key(f))
+    }
+    /// This file is being opened beside the diff ("Edit file"): it stays there and gets no tab.
+    pub fn review_edits(&self, path: &str) -> bool { self.center == Center::Review && self.review_ui.as_ref().is_some_and(|u| u.edit && u.asked.as_deref() == Some(path)) }
     /// The changes for `key` are read, once: in the background (0.15.0; git ran on the window's thread while drawing), or
     /// on the machine that has the project. Review is drawn when they are here.
     fn review_read(&mut self, root: &str, key: &str, cx: &mut Context<Self>) {
@@ -92,29 +106,39 @@ impl Workspace {
         if self.review_ui.as_ref().is_none_or(|u| u.key != key) { self.review_read(&root, &key, cx); }
     }
     pub fn review_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let _ = window;
         let Some(root) = self.project().map(|p| p.root.clone()) else { return div().into_any_element() };
         let (req, key) = (self.review.clone(), self.review_key(&root));
         let made = if self.review_ui.as_ref().is_some_and(|u| u.key == key) { None } else {
             self.review_read(&root, &key, cx);
-            match self.remote.patches.get(&key).cloned().flatten() { Some(p) => Some(p), None => return div().size_full().flex().items_center().justify_center().text_color(t.mu).child("Reading the changes…").into_any_element() }
+            match self.remote.patches.get(&key).cloned().flatten() { Some(p) => Some(p),
+                // (the same review read again, after a save say: what it showed stays until the new one is here)
+                None if self.review_ui.as_ref().is_some_and(|u| u.key.starts_with(&self.review_of(&root))) => None, None => return div().size_full().flex().items_center().justify_center().text_color(t.mu).child("Reading the changes…").into_any_element() }
         };
-        if self.review_ui.as_ref().is_none_or(|u| u.key != key) {
-            let (files, list, hunks) = made.map(|m| (m.files.clone(), m.list.clone(), m.hunks.clone())).unwrap_or_default();
+        if let Some(m) = made {
+            let (files, list, hunks) = (m.files.clone(), m.list.clone(), m.hunks.clone());
             let split = self.review_ui.as_ref().map(|u| u.split).unwrap_or(false);
             let cur = self.review_ui.as_ref().and_then(|u| u.cur.clone()).filter(|c| list.iter().any(|x| &x.0 == c)).or(list.first().map(|x| x.0.clone()));
             let state = match self.review_ui.as_ref() { Some(u) => { let st = u.state.clone(); st.update(cx, |s, cx| s.set_files(files, cx)); st } None => { let d = cx.new(|cx| DiffState::new(files, cx));
                 // (it colours its text in the background and says so itself; it is not a view of its own)
                 cx.observe(&d, |w, _, cx| w.redraw(CENTER, cx)).detach(); d } };
             state.update(cx, |s, cx| s.set_mode(if split { DiffMode::Split } else { DiffMode::Unified }, cx));
-            let edit = self.review_ui.as_ref().is_some_and(|u| u.edit);
-            self.review_ui = Some(ReviewUi { key, state, split, files: Rc::new(list), cur, edit, hunks: Rc::new(hunks) });
+            let (edit, asked, pressed, wide) = self.review_ui.as_ref().map(|u| (u.edit, u.asked.clone(), u.pressed, u.wide.clone())).unwrap_or_default();
+            self.review_ui = Some(ReviewUi { key, state, split, files: Rc::new(list), cur, edit, asked, pressed, wide, hunks: Rc::new(hunks) });
         }
         let u = self.review_ui.as_ref().unwrap();
         let (state, split, list, cur, edit) = (u.state.clone(), u.split, u.files.clone(), u.cur.clone(), u.edit);
         let sel = state.read(cx).selected_lines();
         let cur_abs = cur.as_ref().map(|c| format!("{}/{c}", req.as_ref().map(|r| r.cwd.clone()).unwrap_or(root.clone())));
-        if edit { if let Some(f) = cur_abs.as_ref() { if !self.editors.docs.contains_key(f) { let _ = self.editors.open(f, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save_pub(p.to_string(), cx); } w.review_nonce += 1; w.redraw(VIEW, cx); }); } } }
+        if edit && let Some(f) = cur_abs.as_ref() && let Some(u) = self.review_ui.as_mut() {
+            let pressed = std::mem::take(&mut u.pressed);
+            if (pressed || u.asked.as_deref() != Some(f)) && !self.editors.docs.contains_key(f) {
+                u.asked = Some(f.clone()); let f = f.clone();
+                let no = self.tab_content(&f, window, cx).err();
+                // (a picture, or a file larger than the editor takes, has its own view: the button opens its tab)
+                let own = no.is_none() && pressed && self.editors.views.contains_key(&f);
+                if (no.is_some() || own) && let Some(u) = self.review_ui.as_mut() { u.edit = false; cx.defer_in(window, move |w, window, cx| { match no { Some(e) => w.flash(&e, cx), None => w.open_file(&f, window, cx) } w.redraw(VIEW, cx); }); }
+            }
+        }
         let wt = req.as_ref().and_then(|r| r.wt_sid.clone());
         let head_title = req.as_ref().map(|r| r.title.clone());
         let head = div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(12.)).border_b_1().border_color(t.bd)
@@ -124,7 +148,7 @@ impl Workspace {
             .child(ghost(t).id("rv-mode").child(if split { "Unified" } else { "Side by side" }).on_click(cx.listener(|w, _, _, cx| { if let Some(u) = w.review_ui.as_mut() { u.split = !u.split; let m = if u.split { DiffMode::Split } else { DiffMode::Unified }; let st = u.state.clone(); st.update(cx, |s, cx| s.set_mode(m, cx)); } w.redraw(VIEW, cx); })))
             .when(req.is_none(), |d| d
                 .child(ghost(t).id("rv-revsel").relative().child(probe("rv-revsel")).when(sel.is_none(), |d| d.opacity(0.5)).child("Revert selection").on_click(cx.listener(|w, _, _, cx| w.revert_selection(cx))))
-                .child(ghost(t).id("rv-edit").relative().child(probe("rv-edit")).when(edit, |d| d.bg(t.sel_soft)).when(cur.is_none(), |d| d.opacity(0.5)).child(if edit { "Done editing" } else { "Edit file" }).on_click(cx.listener(|w, _, _, cx| { if let Some(u) = w.review_ui.as_mut() { u.edit = !u.edit; } w.redraw(VIEW, cx); })))
+                .child(ghost(t).id("rv-edit").relative().child(probe("rv-edit")).when(edit, |d| d.bg(t.sel_soft)).when(cur.is_none(), |d| d.opacity(0.5)).child(if edit { "Done editing" } else { "Edit file" }).on_click(cx.listener(|w, _, _, cx| { if let Some(u) = w.review_ui.as_mut() { u.edit = !u.edit; u.pressed = u.edit; } w.redraw(VIEW, cx); })))
                 .child(ghost(t).id("rv-reject").when(cur.is_none(), |d| d.opacity(0.5)).child("Reject file").on_click(cx.listener(|w, _, _, cx| w.review_file_act("reject", cx))))
                 .child(ghost(t).id("rv-stage").when(cur.is_none(), |d| d.opacity(0.5)).child("Stage file").on_click(cx.listener(|w, _, _, cx| w.review_file_act("stage", cx))))
                 .child(primary(t).id("rv-commit").when(list.is_empty(), |d| d.opacity(0.5)).child("Commit…").on_click(cx.listener(|w, _, window, cx| w.open_overlay("commit", window, cx)))))
@@ -157,7 +181,10 @@ impl Workspace {
                 div().id(m.id().clone()).relative().child(probe(m.id().to_string())).size_full().flex().items_center().justify_center().rounded(px(3.)).cursor_pointer().text_size(px(11.)).text_color(tt.mu).hover(|s| s.bg(tt.hover).text_color(tt.tx)).child("↶")
                     .on_click(move |_, _, cx| { if let Some((f, _, a, b)) = h.clone() { let _ = ws.update(cx, |w, cx| w.revert_hunk(&f, a, b, cx)); } })
             });
-            div().flex_1().min_h_0().flex().child(files).child(div().flex_1().min_w_0().child(diff))
+            // (the diff lays itself out by the width it had when it was drawn last: drawn again when that changed)
+            let wide = self.review_ui.as_ref().unwrap().wide.clone();
+            let fit = gpui_kit::canvas(move |b, window, _| { let w = f32::from(b.size.width); if (wide.replace(w) - w).abs() > 0.5 { let v = window.current_view(); window.on_next_frame(move |_, cx| cx.notify(v)); } }, |_, _, _, _| {}).absolute().inset_0();
+            div().flex_1().min_h_0().flex().child(files).child(div().flex_1().min_w_0().relative().child(diff).child(fit))
                 .when_some(editor, |d, (st, path)| d.child(div().w(gpui_kit::relative(0.45)).flex_none().border_l_1().border_color(t.bd).flex().flex_col().child(crate::ui::editor::editor_view(&st, self.saved.settings.font_size, &path))))
                 .into_any_element()
         };

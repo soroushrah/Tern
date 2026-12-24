@@ -840,16 +840,24 @@ impl Workspace {
         match ev {
             RemoteUi::Dir { path, entries } => { self.tree.dirs.insert(path, entries); }
             RemoteUi::Git { root, status, branch } => { if let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == root) { p.git = std::sync::Arc::new(crate::core::gitstat::map_of(status, crate::core::gitstat::limit())); p.branch = branch; } }
+            // (0.18.2) larger than the editor takes: read only. An editor that has it goes on in that view, or asks when it has edits
+            RemoteUi::Big { path } => {
+                let jump = self.remote.goto.remove(&path); let opening = self.remote.opening.remove(&path);
+                if let Some(mine) = self.remote.refused.remove(&path).or_else(|| self.editors.carry.remove(&path)) { self.editors.open_text(&path, String::new(), window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.redraw(CENTER, cx); }); self.editors.set_unsaved(&path, mine, window, cx); }
+                let theirs = self.remote.take_theirs.remove(&path);
+                if self.editors.docs.contains_key(&path) { if self.editors.is_dirty(&path, cx) && !theirs { self.editors.changed.insert(path.clone()); } else { self.editors.changed.remove(&path); self.editors.outgrew.push(path.clone()); self.big_instead(window, cx); } if opening { self.open_at_home(&path, window, cx); } self.redraw(CENTER.and(crate::ui::parts::STATUS), cx); }
+                else if opening { self.big_open(&path, jump, cx); self.open_at_home(&path, window, cx); }
+            }
             RemoteUi::File { path, text } => {
                 let jump = self.remote.goto.remove(&path);
                 if self.remote.opening.remove(&path) {
                     match text {
-                        Ok(t) => { remote::seen(&path, &t); self.editors.views.remove(&path); let carried = self.editors.carry.remove(&path); self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); w.redraw(CENTER, cx); });
+                        Ok(t) => { remote::seen(&path, &t); self.editors.views.remove(&path); self.editors.big.remove(&path); let carried = self.editors.carry.remove(&path); self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); w.redraw(CENTER, cx); });
                             // a refused save of this file: the user's text comes back as unsaved edits, with the question
                             if let Some(mine) = self.remote.refused.remove(&path) { self.editors.set_unsaved(&path, mine, window, cx); self.editors.changed.insert(path.clone()); }
                             else if let Some(mine) = carried { self.editors.set_unsaved(&path, mine, window, cx); }
                             if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.attach_lsp(&path, &st, cx); }
-                            self.open_at_home(&path, window, cx);
+                            if self.review_edits(&path) { self.redraw(crate::ui::parts::VIEW, cx); } else { self.open_at_home(&path, window, cx); }
                             if let Some(j) = jump { self.jump_in(&path, j, window, cx); } }
                         // a refused save of a file that cannot be read there (removed): the user's text still gets an
                         // editor, unsaved, with the question (Keep Mine puts the file back)
@@ -866,7 +874,7 @@ impl Workspace {
                     }
                 } else {
                     match text {
-                        Ok(t) if self.remote.take_theirs.remove(&path) => { remote::seen(&path, &t); self.editors.set_text(&path, t, window, cx); self.editors.changed.remove(&path); cx.notify(); }
+                        Ok(t) if self.remote.take_theirs.remove(&path) => { remote::seen(&path, &t); self.editors.set_text(&path, &t, window, cx); self.editors.changed.remove(&path); cx.notify(); }
                         Ok(t) => { let t2 = t.clone(); if self.editors.reload_text(&path, t, window, cx) { remote::seen(&path, &t2); } }
                         Err(e) if self.remote.take_theirs.remove(&path) => self.flash(&format!("Could not load their version: {e}"), cx),
                         Err(_) => {}
@@ -877,16 +885,17 @@ impl Workspace {
             // written there: an editor showing that text (or edited since) counts it as saved; one with no edits that
             // shows something else takes what was written (another writer here, e.g. /export, wrote the file)
             RemoteUi::Saved { path, err: None, text } => {
+                self.review_nonce += 1;
                 // one of this editor's own saves: it and the ones sent before it are answered
-                let mine = match self.editors.sent.get_mut(&path).and_then(|v| v.iter().position(|t| *t == text).map(|i| (v, i))) { Some((v, i)) => { v.drain(..=i); true } None => false };
-                let state = self.editors.docs.get(&path).map(|d| (d.state.read(cx).value().to_string(), d.saved.clone()));
+                let mine = match self.editors.sent.get_mut(&path).and_then(|v| v.iter().position(|t| *t == text.as_str()).map(|i| (v, i))) { Some((v, i)) => { v.drain(..=i); true } None => false };
+                let state = self.editors.docs.get(&path).map(|d| (d.state.read(cx).text().clone(), d.saved.clone()));
                 match state {
                     // this editor's own save: what it sent is saved now (edits or an undo made since stay as they are)
-                    Some(_) if mine => self.editors.confirm(&path, &text),
+                    Some((now, _)) if mine => { let r = gpui_component::input::Rope::from_str(&text); self.editors.confirm(&path, if now == r { now } else { r }) }
                     // another writer here (e.g. /export): an editor with no edits shows it; one with edits asks
-                    Some((now, saved)) if now == saved => { if now != text { self.editors.set_text(&path, text.clone(), window, cx); remote::seen(&path, &text); } }
-                    Some((now, _)) if now != text => { self.editors.changed.insert(path.clone()); }
-                    Some(_) => self.editors.confirm(&path, &text),
+                    Some((now, saved)) if now == saved => { if now != text.as_str() { self.editors.set_text(&path, &text, window, cx); remote::seen(&path, &text); } }
+                    Some((now, _)) if now != text.as_str() => { self.editors.changed.insert(path.clone()); }
+                    Some((now, _)) => self.editors.confirm(&path, now),
                     None => {}
                 }
                 self.remote.homeless.remove(&path);

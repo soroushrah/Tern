@@ -85,7 +85,7 @@ use std::sync::{Arc, Mutex};
 pub enum RemoteUi {
     Dir { path: String, entries: Vec<crate::core::fsx::Entry> },
     Git { root: String, status: Vec<(String, String)>, branch: Option<String> },
-    File { path: String, text: Result<String, String> },
+    /** (0.18.2) a file larger than the editor takes: shown read only, the part in view */ Big { path: String }, File { path: String, text: Result<String, String> },
     /// a save's answer: `text` is what was sent. err None: written; "waiting": kept until the other machine is back;
     /// "conflict": refused, the file changed there since this Tern saw it (nothing written); else why it failed.
     Saved { path: String, err: Option<String>, text: String },
@@ -364,24 +364,50 @@ pub fn browse(path: &str) {
 pub fn read_async(path: &str) {
     let p = path.to_string();
     // the base moves only when an editor takes this text (ui: remote::seen), never for a read nobody used
-    ask(path, |hp| Op::Read { path: hp.into() }, move |_, r| emit(RemoteUi::File { path: p, text: r.and_then(|v| v.as_str().map(str::to_string).ok_or_else(|| "not text".to_string())) }));
+    ask(path, |hp| Op::Read { path: hp.into() }, move |_, r| match r {
+        // (0.18.2) in pieces, or what is shown of it only
+        Err(e) if e.contains("larger than 5 MB") => { std::thread::spawn(move || big_read(p, e)); }
+        r => emit(RemoteUi::File { path: p, text: r.and_then(|v| v.as_str().map(str::to_string).ok_or_else(|| "not text".to_string())) }),
+    });
+}
+/// The files over 5 MB an editor shows, with the size and time each had there: with the same ones it is not read again.
+static BIG_SEEN: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+/// The hash of the large text that came last (hashing 20 MB takes longer than a frame: not on the window's thread).
+static HASHED: Mutex<Option<(String, usize, String)>> = Mutex::new(None);
+fn big_read(p: String, e: String) {
+    if !has_cap(&p, "big_files").unwrap_or(false) { emit(RemoteUi::File { path: p, text: Err(format!("{e}, and the Tern there is older: update it")) }); return }
+    match super::bigfile::fetch(&p) {
+        Ok((t, stamp)) => { *HASHED.lock().unwrap() = Some((p.clone(), t.len(), proto::text_hash(&t))); BIG_SEEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(p.clone(), stamp); emit(RemoteUi::File { path: p, text: Ok(t) }) }
+        Err(e) if e == super::bigfile::HUGE => { BIG_SEEN.lock().unwrap().as_mut().map(|m| m.remove(&p)); emit(RemoteUi::Big { path: p }) }
+        Err(e) => emit(RemoteUi::File { path: p, text: Err(e) }),
+    }
+}
+/// An open file again, in case it changed there; one over 5 MB only when it did.
+pub fn reread_async(path: &str) {
+    let Some(was) = BIG_SEEN.lock().unwrap().as_ref().and_then(|m| m.get(path).cloned()) else { read_async(path); return }; let p = path.to_string();
+    std::thread::spawn(move || if super::bigfile::look(&p).is_ok_and(|now| now.1 != was) && !saving(&p) { read_async(&p) });
 }
 /// The text each open file of another machine had there when this Tern last showed or wrote it (a write is refused
 /// when the file there changed since: Claude or someone else worked on it meanwhile).
 static BASES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 /// An editor shows this text of the file now (opened, reloaded, or the other machine's version chosen).
-pub fn seen(path: &str, text: &str) { seen_hash(path, proto::text_hash(text)); }
+pub fn seen(path: &str, text: &str) {
+    if text.len() as u64 <= super::fsx::MAX_FILE_BYTES && let Some(m) = BIG_SEEN.lock().unwrap().as_mut() { m.remove(path); }
+    let known = HASHED.lock().unwrap().as_ref().filter(|h| h.0 == path && h.1 == text.len()).map(|h| h.2.clone()); seen_hash(path, known.unwrap_or_else(|| proto::text_hash(text)));
+}
 fn seen_hash(path: &str, h: String) { if let Some(m) = UNANSWERED.lock().unwrap().as_mut() { m.remove(path); } BASES.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_string(), h); }
 /// A file was renamed or moved: its base and a waiting save follow it.
 pub fn moved(from: &str, to: &str) {
     if let Some(m) = BASES.lock().unwrap().as_mut() { if let Some(b) = m.remove(from) { m.insert(to.to_string(), b); } }
     if let Some(m) = PENDING.lock().unwrap().as_mut() { if let Some(w) = m.remove(from) { m.insert(to.to_string(), w); } }
+    if let Some(m) = BIG_SEEN.lock().unwrap().as_mut() { if let Some(s) = m.remove(from) { m.insert(to.to_string(), s); } }
 }
 /// The file's tab closed: its base is forgotten, unless a save of it is still on its way or waiting (it is checked
 /// against what the user saw when it was made).
 pub fn forget(path: &str) {
     if INFLIGHT.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(path)) || PENDING.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(path)) { return }
     if let Some(m) = BASES.lock().unwrap().as_mut() { m.remove(path); }
+    if let Some(m) = BIG_SEEN.lock().unwrap().as_mut() { m.remove(path); }
 }
 fn base_of(path: &str) -> Option<String> { BASES.lock().unwrap().as_ref().and_then(|m| m.get(path).cloned()) }
 /// Write over whatever is there now (the user chose "Keep Mine" after a conflict).
@@ -433,7 +459,20 @@ fn next_write(p: &str) -> Option<(String, bool)> {
 fn link_lost(e: &str) -> bool { e == "The connection to the other machine was lost" || e.starts_with("The other machine is not connected") || e == "not connected to the other machine" || e == "closed" || e.starts_with("Waiting for the other machine") || e.starts_with("Connecting to the other machine") }
 fn send_write(p: String, t: String, force: bool, base: Option<String>) {
     let path = p.clone(); let t2 = t.clone(); let b2 = base.clone();
-    ask(&path, move |hp| Op::Write { path: hp.into(), text: t, base }, move |id, r| {
+    if t.len() as u64 > super::fsx::MAX_FILE_BYTES {
+        // (0.18.2) in pieces: a terminal's keys go between two of them; the file there is written once all of them are there
+        std::thread::spawn(move || {
+            let hash = proto::text_hash(&t); let id = super::store::uid().replace(|c: char| !c.is_ascii_alphanumeric(), ""); let mut at = 0;
+            let r = (|| { while at < t.len() { let mut to = (at + super::bigfile::PIECE).min(t.len()); while !t.is_char_boundary(to) { to -= 1; } call(&p, "big_save", serde_json::json!({"id": id, "at": at, "text": &t[at..to]}))?; at = to; } call(&p, "big_save", serde_json::json!({"id": id, "path": p, "base": base, "hash": hash})) })();
+            if let Ok(v) = &r { *HASHED.lock().unwrap() = Some((p.clone(), t.len(), hash)); if let Some(s) = v["stamp"].as_str() { BIG_SEEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(p.clone(), s.to_string()); } }
+            drop(t); if let Some((id, _)) = split(&p) { let id = id.to_string(); wrote(&id, r, p, t2, force, b2); }
+        });
+        return
+    }
+    ask(&path, move |hp| Op::Write { path: hp.into(), text: t, base }, move |id, r| wrote(id, r, p, t2, force, b2));
+}
+/// The answer of a save.
+fn wrote(id: &str, r: Result<serde_json::Value, String>, p: String, t2: String, force: bool, b2: Option<String>) {
         let away = link_state_of(id).is_none_or(|s| !s.online());
         let go_on = |p: String| { if let Some((t, f)) = next_write(&p) { let b = if f { None } else { base_of(&p) }; send_write(p, t, f, b); } };
         match r {
@@ -465,7 +504,6 @@ fn send_write(p: String, t: String, force: bool, base: Option<String>) {
             // the other machine could not write it: said, and a newer save of the file still goes
             Err(e) => { emit(RemoteUi::Saved { path: p.clone(), err: Some(e), text: t2 }); go_on(p); }
         }
-    });
 }
 fn link_state_of(id: &str) -> Option<LinkState> { SVC.lock().unwrap().clone()?.links.lock().unwrap().get(id).map(|l| l.state()) }
 /// Back online: write what was saved meanwhile (checked against what each file was when the save was made); a file
@@ -6802,6 +6840,8 @@ pub mod testkit {
     impl Drop for TurnGuard { fn drop(&mut self) { LOCK.whose.lock().unwrap().clear(); } }
     pub static LOCK: Turn = Turn { one: Mutex::new(()), whose: Mutex::new(vec![]) };
     pub struct Home { pub host: Host, pub id: String, pub dir: std::path::PathBuf, pub evs: Arc<Mutex<Vec<HostEv>>> }
+    /// The Tern there is one from before `cap`.
+    pub fn without_cap(id: &str, cap: &str) { super::link(id).unwrap().forget_cap(cap); }
     /// A home Mac that lets every Mac in, with `claude` standing in for Claude.
     pub fn home(name: &str, claude: &str) -> Home { home_keyed(name, claude, None) }
     /// What comes for the test that has its turn is never taken by the window of a test beside it.

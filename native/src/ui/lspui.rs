@@ -209,7 +209,7 @@ impl Workspace {
     }
     /// Attach a newly opened file to its language server (started on first use); without one, ⌘-click uses the symbol reader.
     pub fn attach_lsp(&mut self, path: &str, state: &Entity<EditorState>, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let Some(root) = self.project().map(|p| p.root.clone()).filter(|_| !self.editors.is_large(path)) else { return };
         // (each project's JDK, as Settings say now: jdtls starts with it)
         self.lang_setup();
         let info = lsp::lang_info(path);
@@ -242,6 +242,7 @@ impl Workspace {
     pub fn jump_in(&mut self, path: &str, j: Jump, window: &mut Window, cx: &mut Context<Self>) {
         // (a tab brought back where its cursor was keeps its view)
         if matches!(j, Jump::At(..)) { self.md_show_code(path); }
+        if self.big(path).is_some() { self.big_jump(path, j, cx); return }
         let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) else {
             if crate::core::remote::is_remote(path) && self.remote.opening.contains(path) { self.remote.goto.insert(path.to_string(), j); }
             return

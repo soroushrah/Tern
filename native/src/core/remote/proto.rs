@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// The largest message (a file is at most 5 MB; JSON escaping can grow it).
+/// The largest message (a text in one message is at most 5 MB, JSON escaping can grow it; a larger file goes in pieces).
 pub const MAX_MSG: u32 = 32 * 1024 * 1024;
 pub const VERSION: u32 = 1;
 /// The largest message from a peer not let in yet (its Hello: a name and a password proof).
@@ -24,7 +24,8 @@ pub const MAX_PRE: u32 = 16 * 1024;
 /// conn_delete), "Tell me while I am away" is a webhook, an automation's "when" can be a session finishing. (0.13.0)
 /// "server_auto" is no longer said: the older automations of steps are gone.
 /// "asks_installs" (0.18.2): the machine installs no tool without a person's yes, and answers the call installs.
-pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe", "auto_answers", "text_files", "server_team", "typed_start", "conversations", "machine_load", "agents2", "auto2_set_on", "mcp_connectors", "now_clear", "asks_installs"];
+/// "big_files" (0.18.2): files over 5 MB: `big` answers for the part in view, lines and searches, `big_save` takes a save in pieces.
+pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe", "auto_answers", "text_files", "server_team", "typed_start", "conversations", "machine_load", "agents2", "auto2_set_on", "mcp_connectors", "now_clear", "asks_installs", "big_files"];
 pub fn caps() -> Vec<String> { CAPS.iter().map(|c| c.to_string()).collect() }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

@@ -126,7 +126,7 @@ impl Workspace {
         self.run_results();
         let Some(p) = self.project() else { return };
         let root = p.root.clone();
-        let docs: Vec<(String, Entity<EditorState>)> = p.tabs.iter().filter(|t| runnables::lang_of(&t.path).is_some()).filter_map(|t| self.editors.docs.get(&t.path).map(|d| (t.path.clone(), d.state.clone()))).collect();
+        let docs: Vec<(String, Entity<EditorState>)> = p.tabs.iter().filter(|t| runnables::lang_of(&t.path).is_some() && !self.editors.is_large(&t.path)).filter_map(|t| self.editors.docs.get(&t.path).map(|d| (t.path.clone(), d.state.clone()))).collect();
         if docs.is_empty() { return }
         // a breakpoint's line (or the line the debugger stopped at) shows the debugger's mark
         let taken: Vec<(String, u32)> = self.dbg.st.get(&root).map(|s| s.bps.iter().map(|b| (b.path.clone(), b.line)).chain(s.sess.as_ref().and_then(|x| x.at.clone())).collect()).unwrap_or_default();

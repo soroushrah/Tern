@@ -68,7 +68,7 @@ Order of checks for each incoming connection:
 
 ## What runs where
 
-- Files: read (max 5 MB, text only: "File is larger than 5 MB", "Binary or non-UTF-8 file"), write, new file / folder, rename, move, Trash (the other Mac's Trash; ⌘Z in the tree puts back), "Move to…". Saves made while the link is away are kept (newest text per file, in memory only: lost if Tern quits) and written when it is back.
+- Files: read (text of any size; over 20 MB read only and only the part in view, see "Large files" in the editor topic; "Binary or non-UTF-8 file"), write, new file / folder, rename, move, Trash (the other Mac's Trash; ⌘Z in the tree puts back), "Move to…". Saves made while the link is away are kept (newest text per file, in memory only: lost if Tern quits) and written when it is back.
 - Git: status, diffs, Review actions, commit, the editor's change bars, staging one change, blame (0.9.1), all on the other Mac (the editor's text goes there once, then only the edits since; only the changes and names come back). Local History and the project's snippets are kept and read there too.
 - Claude: sessions run that Mac's `claude` in the remote folder and keep running when the guest leaves; up to 50,000 events per session are kept for a returning guest. History, rewind, checkpoints, the project's / commands and the @ file list come from there. Chat `!command` runs there.
 - Terminals and Run tasks: login shell on the other Mac with its PATH, JDK and Android SDK, and the project's runtimes chosen there; they keep running while away and replay their output.

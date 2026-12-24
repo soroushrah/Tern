@@ -124,7 +124,7 @@ impl Workspace {
         self.gx_mark_stale();
         if self.center != Center::Editor && self.center != Center::Review { return }
         let Some(path) = self.project().and_then(|p| p.active.clone()) else { return };
-        let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) else { return };
+        let Some(st) = self.editors.docs.get(&path).filter(|d| !d.large).map(|d| d.state.clone()) else { return };
         let fresh = self.gx.docs.get(&path).is_some_and(|d| d.state == st.downgrade());
         if !fresh { self.gx_attach(&path, &st, cx); }
         if self.gx.docs.get(&path).is_some_and(|d| d.stale && !d.busy) { if let Some(d) = self.gx.docs.get_mut(&path) { d.stale = false; } self.gx_refresh(&path, cx); }
@@ -518,7 +518,7 @@ impl Workspace {
         let list: AnyElement = match &h.list {
             None => div().p(px(14.)).text_color(t.mu).child("Reading the versions…").into_any_element(),
             Some(Err(e)) => div().p(px(14.)).text_color(t.mu).child(e.clone()).into_any_element(),
-            Some(Ok(l)) if l.is_empty() => div().p(px(14.)).text_color(t.mu).child("No versions yet. Tern keeps one each time the file is saved or changes on disk.").into_any_element(),
+            Some(Ok(l)) if l.is_empty() => div().p(px(14.)).text_color(t.mu).child(if self.editors.big.contains_key(&h.path) || self.editors.docs.get(&h.path).is_some_and(|d| d.state.read(cx).text().len() > crate::core::localhistory::MAX_FILE) { "No versions: only files up to 2 MB are kept." } else { "No versions yet. Tern keeps one each time the file is saved or changes on disk." }).into_any_element(),
             Some(Ok(l)) => { let tt = *t; let l: Vec<(Entry, bool)> = l.iter().map(|e| (e.clone(), h.sel.as_deref() == Some(e.id().as_str()))).collect();
               long_rows(SharedString::from(format!("lh-list:{}", h.path)), l, 46., move |_, i, (e, on), _, cx| {
                 let (t, id, on) = (&tt, e.id(), *on);

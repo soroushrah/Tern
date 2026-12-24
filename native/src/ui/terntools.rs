@@ -167,6 +167,8 @@ impl Workspace {
                     let full = Self::tool_path(&root, path);
                     self.open_file(&full, window, cx);
                     // not text: shown on its card or as a picture (no line to go to)
+                    // (0.18.2) a very large one: read only, at the line
+                    let at = a["line"].as_u64().filter(|l| *l > 0); if self.big(&full).is_some() { if let Some(l) = at { self.goto_line(&full, l as usize, window, cx); } return reply(Ok(format!("Opened {}{}, read only: it is larger than the editor takes", Self::claude_path(&full), at.map(|l| format!(" at line {l}")).unwrap_or_default()))) }
                     if let Some(v) = self.editors.views.get(&full) { return reply(Ok(format!("Shown {} ({}{}): {}, so Tern shows it as {}; it is not opened in the editor", Self::claude_path(&full), v.kind.word(), v.size.map(|n| format!(", {}", crate::core::filetypes::size_words(n))).unwrap_or_default(), v.why.clone().unwrap_or("it is not text".into()), if crate::core::remote::is_remote(&full) { "a card with Download Here, Download to… and Open as Text Anyway (the file is on the other machine)" } else if v.kind == crate::core::filetypes::Kind::Image && v.why.is_none() { "a picture" } else { "a card" }))) }
                     if let Some(l) = a["line"].as_u64().filter(|l| *l > 0) { self.goto_line(&full, l as usize, window, cx); }
                     return reply(Ok(format!("Opened {}{}", Self::claude_path(&full), a["line"].as_u64().map(|l| format!(" at line {l}")).unwrap_or_default())))
@@ -239,10 +241,14 @@ impl Workspace {
         if !here { s.push_str(&format!("The user is looking at another project now: {}\n", self.project().map(|x| x.name.clone()).unwrap_or_default())); }
         let view = match self.center { Center::Editor => "editor", Center::Review => "review (changed files)", Center::Database => "databases", Center::Docker => "docker", Center::Web => "web panel", Center::Agents => "agents (team, inbox, automations)" };
         s.push_str(&format!("View: {view} · Claude panel {} · terminal {} · theme {}\n", if self.show_claude { "shown" } else { "hidden" }, if self.show_term { "shown" } else { "hidden" }, self.saved.settings.theme));
-        if let Some(v) = p.active.clone().and_then(|a| self.editors.views.get(&a).map(|v| (a, v.clone()))) {
+        if let Some((path, b)) = p.active.clone().and_then(|a| self.big(&a).map(|b| (a, b))) {
+            let b = b.borrow(); let (x, y) = b.selected(); let said = b.said(4000);
+            s.push_str(&format!("File in front: {}{} · read only (very large: {})\n", Self::claude_path(&path), b.place.map(|(l, c)| format!(" · line {l}, column {c}")).unwrap_or_default(), crate::core::filetypes::size_words(b.size())));
+            if y > x { s.push_str(&format!("Selected text ({} bytes):\n```\n{said}\n```\n", y - x)); }
+        } else if let Some(v) = p.active.clone().and_then(|a| self.editors.views.get(&a).map(|v| (a, v.clone()))) {
             s.push_str(&format!("File in front: {} ({}{}, shown {}, not text: no cursor or selection)\n", Self::claude_path(&v.0), v.1.kind.word(), v.1.size.map(|n| format!(", {}", crate::core::filetypes::size_words(n))).unwrap_or_default(), if v.1.kind == crate::core::filetypes::Kind::Image { "as a picture" } else { "on a card" }));
         } else if let Some(a) = p.active.clone() {
-            let (line, col, sel, dirty) = self.editors.docs.get(&a).map(|d| { let st = d.state.read(cx); let pos = st.cursor_position(); let sel = st.selected_value().to_string(); (pos.line + 1, pos.character + 1, sel, st.value().as_ref() != d.saved) }).unwrap_or((1, 1, String::new(), false));
+            let (line, col, sel, dirty) = self.editors.docs.get(&a).map(|d| { let st = d.state.read(cx); let pos = st.cursor_position(); let sel = st.selected_value().to_string(); (pos.line + 1, pos.character + 1, sel, self.editors.is_dirty(&a, cx)) }).unwrap_or((1, 1, String::new(), false));
             s.push_str(&format!("File in the editor: {} · line {line}, column {col}{}\n", Self::claude_path(&a), if dirty { " · not saved yet" } else { "" }));
             if !sel.is_empty() { s.push_str(&format!("Selected text ({} characters):\n```\n{}\n```\n", sel.chars().count(), sel.chars().take(4000).collect::<String>())); }
         } else { s.push_str("No file open in the editor\n"); }

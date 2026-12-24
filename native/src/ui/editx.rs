@@ -87,8 +87,9 @@ impl Workspace {
     fn split_done(&mut self, r: Option<Result<(), &'static str>>, window: &mut Window, cx: &mut Context<Self>) {
         match r { Some(Err(e)) => self.flash(e, cx), Some(Ok(())) => { self.center = Center::Editor; self.persist(); self.focus_active(window, cx); } None => {} }
     }
-    fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((_, st)) = self.editx_active() { st.update(cx, |s, cx| s.focus(window, cx)); }
+        else if let Some((p, _)) = self.active_big() { self.big_focus(&p, window, cx); }
     }
 
     /// The editor commands (actions.rs editor_cmd, with the open file).
@@ -498,7 +499,7 @@ impl Workspace {
     }
 }
 
-/// A file's text where it is (this Mac, or the other machine), at most 5 MB; None when it cannot be read.
+/// A file's text where it is (this machine, or the other one), up to 5 MB; None when it cannot be read.
 fn read_text(path: &str) -> Option<String> {
     if crate::core::remote::is_remote(path) { return crate::core::remote::text_get(path).ok().flatten() }
     crate::core::fsx::read_file(std::path::Path::new(path)).ok()

@@ -1,9 +1,9 @@
 //! The editor area (EditorArea.tsx): file tabs with badge, unsaved / Claude dot and close; breadcrumbs; the code editor.
-use crate::core::fsx;
+use crate::core::{bigfile, fsx};
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
 use crate::ui::tree::file_badge;
-use gpui_component::input::{Editor, EditorState, InputEvent};
+use gpui_component::input::{Editor, EditorState, InputEvent, Rope, RopeExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, AnyElement, App, Context, Entity, FontWeight, SharedString, Subscription, Window};
 use crate::ui::kit::px;
@@ -13,11 +13,13 @@ use std::collections::HashMap;
 /// The editor's grammar for a file (tree-sitter grammars bundled with gpui-component: core/fsx.rs language_of).
 pub fn language_for(path: &str) -> &'static str { fsx::language_of(path).0 }
 
-pub struct Doc { pub state: Entity<EditorState>, pub saved: String, _subs: [Subscription; 2],
+pub struct Doc { pub state: Entity<EditorState>,
+    /** the text its file has: the pieces of it that were not edited are the editor's own (no second copy of the file) */ pub saved: Rope,
+    /** (0.18.2) over 5 MB, or with a very long line (core/bigfile.rs `is_large`): edited and saved as text only, without colours, structure and helpers */ pub large: bool, _subs: [Subscription; 2],
     /** whether the text differs from `saved`, known for this very text (the editor's rope, shared: any edit or new
     text makes another one) and forgotten when `saved` changes: the frame asks for every tab, so it never compares
     (or copies) whole texts each time */
-    dirty: std::rc::Rc<std::cell::RefCell<Option<(gpui_component::input::Rope, bool)>>> }
+    dirty: std::cell::RefCell<Option<(Rope, bool)>> }
 
 #[derive(Default)]
 pub struct Editors { pub docs: HashMap<String, Doc>,
@@ -27,6 +29,10 @@ pub struct Editors { pub docs: HashMap<String, Doc>,
     pub gone: std::collections::HashSet<String>,
     /// files open in a tab that are not text: a picture, or a card (Quick Look, Open with Default App…)
     pub views: HashMap<String, View>,
+    /// (0.18.2) the ones larger than the editor takes: read only, the part in view (ui/bigview.rs)
+    pub big: HashMap<String, crate::ui::bigview::BigRef>,
+    /// open files with no unsaved edits that became larger than the editor takes: they go on in that view
+    pub outgrew: Vec<String>,
     /// tabs whose file could not be shown (not there, not readable): not tried again every frame
     pub failed: std::collections::HashSet<String>,
     /// (0.18.1) files whose last save failed, with why: the bar over them says it (Try Again, Discard Changes), and their tab,
@@ -36,15 +42,17 @@ pub struct Editors { pub docs: HashMap<String, Doc>,
     pub carry: HashMap<String, String>,
     /// (0.18.1) files that Auto-save writes in a moment: what is typed until then goes with that save
     pub due: std::collections::HashSet<String>,
+    /// (0.18.2) the size and time each file had when it was last read, or written: with the same ones it is not read again
+    pub looked: HashMap<String, (u64, u128)>,
     /// the texts sent to another machine for each file and not answered yet, oldest first (an answer with one of them
     /// is this editor's own save, not another writer)
-    pub sent: HashMap<String, Vec<String>>,
+    pub sent: HashMap<String, Vec<Rope>>,
     /// the language servers: told when a tab closes, and about text put into an editor from disk or another machine
     pub lsp: Option<std::sync::Arc<crate::core::lsp::Hub>> }
 
 /// A tab for a file that is not text.
 #[derive(Clone, Debug, Default)]
-pub struct View { pub kind: crate::core::filetypes::Kind, pub size: Option<u64>, /** its content is UTF-8 text after all */ pub text_ok: bool,
+pub struct View { pub kind: crate::core::filetypes::Kind, /** (0.18.2) read only, the part in view (ui/bigview.rs) */ pub big: bool, pub size: Option<u64>, /** its content is UTF-8 text after all */ pub text_ok: bool,
     /** why the editor cannot take it, when its name says text ("Larger than 5 MB…", "Not UTF-8 text") */ pub why: Option<String>,
     /** the file's size and change time when it was read (it is read again only when they change) */ pub stamp: Option<(u64, u128)> }
 
@@ -53,53 +61,74 @@ fn edits_of(path: &str, state: &Entity<EditorState>, cx: &mut Context<Workspace>
     let (p, mut last) = (path.to_string(), state.read(cx).text().clone());
     cx.subscribe(state, move |w: &mut Workspace, _, ev: &gpui_component::input::InputEditsEvent, cx| { w.problems_move(&p, &last, ev, cx); w.run_edits(&p, &mut last, ev) })
 }
+/// `text` as pieces: the editor's own when they say the same.
+fn shared(own: &Rope, text: &str) -> Rope { if *own == text { own.clone() } else { Rope::from_str(text) } }
+fn differ(a: &Rope, b: &Rope) -> bool { crate::core::lsp::rope_change(a, b).is_some() }
+impl Doc {
+    /// (0.18.2) The file's text is this now, and the editor shows it: only what differs is put in, so the cursor, the selection and
+    /// the place the person reads stay; at the end of a growing log the view stays at the end.
+    fn take<V: 'static>(&mut self, path: &str, text: &str, window: &mut Window, cx: &mut Context<V>) {
+        put(&self.state, text, window, cx); self.saved = shared(self.state.read(cx).text(), text); self.dirty.replace(None);
+        let large = bigfile::is_large(text); if large != self.large { self.large = large; let lang = if large { "text" } else { language_for(path) }; self.state.update(cx, |s, cx| s.set_highlighter(lang, cx)); }
+    }
+}
+/// Put `text` in an editor as one edit of what differs (see `Doc::take`).
+pub fn put<V: 'static>(st: &Entity<EditorState>, text: &str, window: &mut Window, cx: &mut Context<V>) {
+    let new = Rope::from_str(text);
+    st.update(cx, |s, cx| {
+        let old = s.text().clone(); let Some((a, b, c)) = crate::core::lsp::rope_change(&old, &new) else { return };
+        let (rows, was) = (new.lines_len(), old.lines_len()); let (y, high, lh) = (s.scroll_y_f64(), s.content_height_f64(), s.line_height().map_or(0., f64::from)); let shown = s.visible_row_range();
+        let at_end = b == old.len() && was > 1 && shown.as_ref().is_some_and(|r| r.end >= was); let above = shown.is_some_and(|r| old.offset_to_point(b).row < r.start);
+        let (top, sel) = (s.scroll_offset(), s.selections()); let moved = |i: usize| if i <= a { i } else if i >= b { i - b + c } else { a + (i - a).min(c - a) };
+        s.set_selected_range(a..b, cx); s.replace(new.slice(a..c).to_string(), window, cx);
+        s.set_selections(sel.into_iter().map(|(r, back)| (moved(r.start)..moved(r.end), back)).collect(), cx);
+        // (the same lines stay on the screen: what came in above them, or at the end they are at, moves the view along)
+        let y = if at_end || above { y - (rows as f64 - was as f64) * lh } else { y }; s.set_scroll_offset(top, cx); s.set_scroll_y_f64(y.min(0.), cx);
+        // (new last lines that take more than one row each: known once they are laid out)
+        if at_end { cx.on_next_frame(window, move |s, window, cx| cx.on_next_frame(window, move |s, _, cx| { let more = s.content_height_f64() - high - (rows as f64 - was as f64) * lh; if more > 1. && lh > 0. { s.scroll_by_y_f64(-more, cx); } let _ = s; })); }
+    });
+}
 impl Editors {
     /// The document for a file, opened (read from disk) the first time.
     pub fn open(&mut self, path: &str, window: &mut Window, cx: &mut Context<Workspace>, on_change: impl Fn(&mut Workspace, &str, &mut Context<Workspace>) + 'static) -> Result<(), String> {
         if self.docs.contains_key(path) { return Ok(()) }
-        let text = fsx::read_file(std::path::Path::new(path))?;
-        let lang = language_for(path);
-        let t2 = text.clone();
-        let state = cx.new(|cx| EditorState::new(window, cx).language(lang).default_value(t2));
-        let p = path.to_string(); let dirty: std::rc::Rc<std::cell::RefCell<Option<(gpui_component::input::Rope, bool)>>> = Default::default();
-        let sub = cx.subscribe(&state, move |v, _st, ev: &InputEvent, cx| { if matches!(ev, InputEvent::Change) { on_change(v, &p, cx); } });
-        let edits = edits_of(path, &state, cx);
-        self.docs.insert(path.to_string(), Doc { state, saved: text, _subs: [edits, sub], dirty });
-        Ok(())
+        let n = crate::ui::viewer::stamp(path); let text = bigfile::read_text(path)?; self.open_text(path, text, window, cx, on_change); if let Some(n) = n { self.looked.insert(path.to_string(), n); } Ok(())
     }
     /// Open a file whose text came from elsewhere (another Mac).
     pub fn open_text(&mut self, path: &str, text: String, window: &mut Window, cx: &mut Context<Workspace>, on_change: impl Fn(&mut Workspace, &str, &mut Context<Workspace>) + 'static) {
         if self.docs.contains_key(path) { return }
-        let lang = language_for(path);
-        let t2 = text.clone();
+        let large = bigfile::is_large(&text); let lang = if large { "text" } else { language_for(path) };
+        let text: SharedString = text.into(); let t2 = text.clone();
         let state = cx.new(|cx| EditorState::new(window, cx).language(lang).default_value(t2));
-        let p = path.to_string(); let dirty: std::rc::Rc<std::cell::RefCell<Option<(gpui_component::input::Rope, bool)>>> = Default::default();
+        let p = path.to_string();
         let sub = cx.subscribe(&state, move |v, _st, ev: &InputEvent, cx| { if matches!(ev, InputEvent::Change) { on_change(v, &p, cx); } });
-        let edits = edits_of(path, &state, cx);
-        self.docs.insert(path.to_string(), Doc { state, saved: text, _subs: [edits, sub], dirty });
+        let edits = edits_of(path, &state, cx); let saved = shared(state.read(cx).text(), &text);
+        self.docs.insert(path.to_string(), Doc { state, saved, large, _subs: [edits, sub], dirty: Default::default() });
     }
+    /// Over 5 MB: its text can be edited and saved, and nothing reads all of it at every change.
+    pub fn is_large(&self, path: &str) -> bool { self.docs.get(path).is_some_and(|d| d.large) }
     /// New text of a file from another Mac: shown unless you have unsaved edits in it.
     /// The file's text from disk or the other machine, for an editor with no unsaved edits and no open question.
     /// True when the editor took it.
     pub fn reload_text<V: 'static>(&mut self, path: &str, text: String, window: &mut Window, cx: &mut Context<V>) -> bool {
         if self.changed.contains(path) { return false }
         let Some(d) = self.docs.get_mut(path) else { return false };
-        if d.state.read(cx).value().as_ref() != d.saved || text == d.saved { return false }
-        d.state.update(cx, |s, cx| s.set_value(text.clone(), window, cx)); d.saved = d.state.read(cx).value().to_string(); d.dirty.replace(None);
+        if differ(d.state.read(cx).text(), &d.saved) || d.saved == text.as_str() { return false }
+        d.take(path, &text, window, cx);
         self.told(path, cx);
         true
     }
     /// The other machine wrote this text: it is the file's saved text now (edits made since stay unsaved).
-    pub fn confirm(&mut self, path: &str, text: &str) { self.unsaved.remove(path); if let Some(d) = self.docs.get_mut(path) { d.saved = text.to_string(); d.dirty.replace(None); } }
+    pub fn confirm(&mut self, path: &str, text: Rope) { self.unsaved.remove(path); if let Some(d) = self.docs.get_mut(path) { d.saved = text; d.dirty.replace(None); } }
     /// Put this text in the editor as unsaved edits (a save that was refused: still the user's to keep).
     pub fn set_unsaved<V: 'static>(&mut self, path: &str, text: String, window: &mut Window, cx: &mut Context<V>) {
         if let Some(d) = self.docs.get_mut(path) { d.state.update(cx, |s, cx| s.set_value(text, window, cx)); d.dirty.replace(None); }
         self.told(path, cx);
     }
     /// Put this text in the editor as the file's saved text (the user chose the other machine's version).
-    pub fn set_text<V: 'static>(&mut self, path: &str, text: String, window: &mut Window, cx: &mut Context<V>) {
+    pub fn set_text<V: 'static>(&mut self, path: &str, text: &str, window: &mut Window, cx: &mut Context<V>) {
         let Some(d) = self.docs.get_mut(path) else { return };
-        d.state.update(cx, |s, cx| s.set_value(text, window, cx)); d.saved = d.state.read(cx).value().to_string(); d.dirty.replace(None);
+        d.take(path, text, window, cx);
         self.unsaved.remove(path); self.told(path, cx);
     }
     pub fn is_dirty(&self, path: &str, cx: &App) -> bool {
@@ -107,35 +136,45 @@ impl Editors {
         let text = d.state.read(cx).text();
         // the same rope as last time (no edit since: an edit makes a new one): the same answer, in O(1)
         if let Some((seen, dirty)) = d.dirty.borrow().as_ref() { if ropey::extra::esoterica::ropes_are_instances(seen, text) { return *dirty } }
-        // compared in place (the rope's pieces against the saved text), once per edit
-        let dirty = text.len() != d.saved.len() || *text != d.saved.as_str();
+        // compared in place (pieces no edit touched are the same ones in both), once per edit
+        let dirty = text.len() != d.saved.len() || differ(text, &d.saved);
         d.dirty.replace(Some((text.clone(), dirty))); dirty
     }
     /// The language server that has this file open hears its new text (put in without an edit event: from disk, the
     /// other machine, a choice in the bar).
     fn told(&self, path: &str, cx: &App) {
-        let (Some(h), Some(d), Some(info)) = (self.lsp.as_ref(), self.docs.get(path), crate::core::lsp::lang_info(path)) else { return };
+        let (Some(h), Some(d), Some(info)) = (self.lsp.as_ref(), self.docs.get(path), crate::core::lsp::lang_info(path)) else { return }; if d.large { h.closed(path); return }
         if let Some(s) = h.server_of(path).filter(|s| s.has(path)) { s.sync(path, info.lang_id, &crate::ui::lspui::text_now(d.state.read(cx).text())); }
+    }
+    /// (0.18.2) A file of this device has a text this editor never showed (Claude, git or another program wrote it a moment ago, or no
+    /// watcher sees it): the person is asked which one to keep, before anything is written over it.
+    pub fn asks(&mut self, path: &str) -> bool {
+        if crate::core::remote::is_remote(path) || self.changed.contains(path) { return self.changed.contains(path) }
+        let Some(now) = crate::ui::viewer::stamp(path) else { return false }; if self.looked.get(path) == Some(&now) { return false } let Some(d) = self.docs.get(path) else { return false };
+        match bigfile::read_text(path) { Ok(t) if d.saved == t.as_str() => { self.looked.insert(path.to_string(), now); false } Err(e) if e != bigfile::HUGE => false, _ => { self.changed.insert(path.to_string()); true } }
     }
     pub fn save(&mut self, path: &str, cx: &App) -> Result<(), String> {
         let Some(d) = self.docs.get_mut(path) else { return Ok(()) };
-        let text = d.state.read(cx).value().to_string();
+        let text = d.state.read(cx).text().clone();
         // a file of another machine counts as saved when that machine wrote it (RemoteUi::Saved → confirm); while a
         // question about it is open (it changed there) nothing is sent: the user chooses first
-        if crate::core::remote::is_remote(path) { if self.changed.contains(path) { return Err("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine".into()) } { let v = self.sent.entry(path.to_string()).or_default(); v.push(text.clone()); if v.len() > 16 { v.remove(0); } } return fsx::write_file(path, &text) }
-        if let Err(e) = fsx::write_file(path, &text) { self.unsaved.insert(path.to_string(), e.clone()); return Err(e) }
+        if crate::core::remote::is_remote(path) { if self.changed.contains(path) { return Err("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine".into()) } { let v = self.sent.entry(path.to_string()).or_default(); v.push(text.clone()); if v.len() > 16 { v.remove(0); } } crate::core::remote::write_async(path, &text.to_string()); return Ok(()) }
+        if let Err(e) = fsx::write_pieces(path, &|| text.chunks()) { self.unsaved.insert(path.to_string(), e.clone()); return Err(e) }
         // (0.9.1) Local History keeps the saved version (in the background; core/localhistory.rs)
-        crate::core::localhistory::snapshot_later(path, Some(text.clone()), "Saved", "");
+        crate::core::localhistory::snapshot_rope(path, &text, "Saved");
+        if let Some(n) = crate::ui::viewer::stamp(path) { self.looked.insert(path.to_string(), n); }
         d.saved = text; d.dirty.replace(None); self.changed.remove(path); self.gone.remove(path); self.unsaved.remove(path); Ok(())
     }
-    pub fn close(&mut self, path: &str) { if self.docs.remove(path).is_some() { if let Some(h) = &self.lsp { h.closed(path); } } self.changed.remove(path); self.gone.remove(path); self.views.remove(path); self.failed.remove(path); self.sent.remove(path); self.unsaved.remove(path); if crate::core::remote::is_remote(path) { crate::core::remote::forget(path); } }
+    pub fn close(&mut self, path: &str) { if self.docs.remove(path).is_some() { if let Some(h) = &self.lsp { h.closed(path); } } self.changed.remove(path); self.gone.remove(path); self.views.remove(path); self.big.remove(path); self.failed.remove(path); self.sent.remove(path); self.looked.remove(path); self.unsaved.remove(path); if crate::core::remote::is_remote(path) { crate::core::remote::forget(path); } }
+    /// What the file has now counts as seen: the edits here stay, to be saved over it.
+    pub fn keep_mine(&mut self, path: &str) { let n = crate::ui::viewer::stamp(path); if let (Ok(t), Some(d)) = (bigfile::read_text(path), self.docs.get_mut(path)) { d.saved = Rope::from_str(&t); d.dirty.replace(None); if let Some(n) = n { self.looked.insert(path.to_string(), n); } } }
     /// The bar's choice for a file changed on disk while it had unsaved edits: the disk's text, or keep the edits
     /// (the next save writes them over the disk's).
     pub fn take_disk<V: 'static>(&mut self, path: &str, disk: bool, window: &mut Window, cx: &mut Context<V>) {
         self.changed.remove(path); self.unsaved.remove(path);
         let Some(d) = self.docs.get_mut(path) else { return };
-        let Ok(text) = fsx::read_file(std::path::Path::new(path)) else { return };
-        if disk { d.state.update(cx, |s, cx| s.set_value(text.clone(), window, cx)); d.saved = d.state.read(cx).value().to_string(); } else { d.saved = text; }
+        let text = match bigfile::read_text(path) { Ok(t) => t, Err(e) if e == bigfile::HUGE => { if disk { self.outgrew.push(path.to_string()); } else { d.saved = Rope::new(); d.dirty.replace(None); } return } Err(_) => return };
+        if disk { d.take(path, &text, window, cx); } else { d.saved = Rope::from_str(&text); }
         d.dirty.replace(None);
         if disk { self.told(path, cx); }
     }
@@ -147,12 +186,17 @@ impl Editors {
         for (path, d) in self.docs.iter_mut() {
             if crate::core::remote::is_remote(path) { continue }
             if let Some(u) = under { if path != u && !path.starts_with(&format!("{}/", u.trim_end_matches('/'))) { continue } }
-            let disk = match fsx::read_file(std::path::Path::new(path)) {
+            // (its size and time are those of the last look: it is the same text, not read again)
+            let now = crate::ui::viewer::stamp(path); if now.is_some() && self.looked.get(path) == now.as_ref() { continue }
+            let disk = match bigfile::read_text(path) {
                 Ok(t) => { self.gone.remove(path); t }
+                // (it grew past what the editor takes: with unsaved edits the person is asked, as always)
+                Err(e) if e == bigfile::HUGE => { if differ(d.state.read(cx).text(), &d.saved) { self.changed.insert(path.clone()); } else { self.outgrew.push(path.clone()); } if let Some(n) = now { self.looked.insert(path.clone(), n); } continue }
                 Err(_) => { if !std::path::Path::new(path).exists() { self.gone.insert(path.clone()); } continue }
             };
-            if *d.state.read(cx).text() != d.saved.as_str() { if disk != d.saved { self.changed.insert(path.clone()); } continue }
-            if disk != d.saved { d.state.update(cx, |s, cx| s.set_value(disk.clone(), window, cx)); d.saved = d.state.read(cx).value().to_string(); d.dirty.replace(None); reloaded.push(path.clone()); }
+            if let Some(n) = now { self.looked.insert(path.clone(), n); }
+            if differ(d.state.read(cx).text(), &d.saved) { if d.saved != disk.as_str() { self.changed.insert(path.clone()); } continue }
+            if d.saved != disk.as_str() { d.take(path, &disk, window, cx); reloaded.push(path.clone()); }
             self.changed.remove(path);
         }
         for p in reloaded { self.told(&p, cx); }
@@ -167,7 +211,7 @@ impl Editors {
         self.carry.remove(path); self.unsaved.remove(path); Ok(())
     }
     /// Save every unsaved file (before Claude reads the project).
-    pub fn save_all(&mut self, cx: &App) { let paths: Vec<String> = self.docs.keys().cloned().collect(); for p in paths { if self.is_dirty(&p, cx) { let _ = self.save(&p, cx); } }
+    pub fn save_all(&mut self, cx: &App) { let paths: Vec<String> = self.docs.keys().cloned().collect(); for p in paths { if self.is_dirty(&p, cx) && !self.asks(&p) { let _ = self.save(&p, cx); } }
         let left: Vec<String> = self.carry.keys().filter(|p| !crate::core::remote::is_remote(p) && !self.docs.contains_key(*p)).cloned().collect(); for p in left { let _ = self.save_carried(&p); } }
 }
 

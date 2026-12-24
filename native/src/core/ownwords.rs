@@ -62,7 +62,7 @@ impl Check {
                 // which key it is there: "⌘P in VS Code", "none in Zed", "JetBrains has no key", "VS Code's ⌘T"
                 format!(r"{KEY}[^\n.;]{{0,3}}\s+in\s+{list}"), format!(r"(?:\bnone|\bno key)\s+in\s+{list}"), format!(r"{list}\s+(?:only|(?:have|has)\s+no)\b"), format!(r"{one}[*`]{{0,2}}[:( ]\s*{KEY}"), format!(r"{list}\s+{KEY}"),
                 // the presets' ids, in the code and in tests' names
-                format!(r#""{NAME}""#), format!(r"\w*{NAME}\w*_(?:preset|keys)\w*"), format!(r"\bpreset_{NAME}\w*"), format!(r"\bk[wp]-(?:pick-|installed-|set:)?{NAME}"),
+                format!(r#""{NAME}(?:-classic)?""#), format!(r"\w*{NAME}\w*_(?:preset|keys)\w*"), format!(r"\bpreset_{NAME}\w*"), format!(r"\bk[wp]-(?:pick-|installed-|set:)?{NAME}"),
             ].into_iter().map(|p| re(format!("(?i){p}"))).collect(),
         }
     }
@@ -95,9 +95,9 @@ impl Check {
     }
 }
 
-/// Every file of the repository: what git keeps, or (a copy without git) the folders with words of ours.
+/// Every file of the repository: what git keeps and what is new and not added yet, or (a copy without git) the folders with words of ours.
 fn files(repo: &Path) -> Vec<PathBuf> {
-    let git = std::process::Command::new("git").arg("-C").arg(repo).args(["ls-files", "-z"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).split('\0').filter(|x| !x.is_empty()).map(|x| repo.join(x)).collect::<Vec<_>>()).unwrap_or_default();
+    let git = std::process::Command::new("git").arg("-C").arg(repo).args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).split('\0').filter(|x| !x.is_empty()).map(|x| repo.join(x)).collect::<Vec<_>>()).unwrap_or_default();
     if git.len() > 100 { return git }
     fn walk(at: &Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(at) else { if at.is_file() { out.push(at.to_path_buf()); } return };

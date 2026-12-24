@@ -108,6 +108,8 @@ impl Workspace {
         // (0.14.0) Basic Completion in a database console
         if id == "CodeCompletion" && self.center == Center::Database { self.db_complete_now(window, cx); return }
         if of_editor(id) {
+            // (0.18.2) a very large file is read: its line is gone to, nothing changes it
+            if self.center == Center::Editor && self.active_big().is_some() { if id == "GotoLine" { self.open_overlay("gotoline", window, cx); } return }
             if self.center == Center::Editor && let Some((path, st)) = self.active_editor() { if !self.md_cmd_in_preview(id, &path, &st, window, cx) { self.editor_cmd(id, &path, &st, window, cx); } }
             // (another editor has the keyboard, a database's console: the key is its own)
             else { cx.propagate(); }
@@ -275,7 +277,7 @@ impl Workspace {
         let (p2, r2) = (path.clone(), root.clone()); let (p3, r3) = (path, root);
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn(async move { futures::executor::block_on(crate::core::files::formatters::format_file(r2, p2)) }).await;
-            let _ = w.update(cx, |w, cx| { match r { Ok(tool) => { w.reload_clean(cx); w.inst.saves.remove(&p3); w.flash(&format!("Formatted with {tool}"), cx); } Err(e) => w.not_formatted(&r3, &p3, &e, cx) } w.refresh_git(); });
+            let _ = w.update(cx, |w, cx| { match r { Ok(tool) => { /* (typed meanwhile: the formatter's text is what the file has, the edits stay on top) */ if w.editors.is_dirty(&p3, cx) && !w.editors.changed.contains(&p3) { w.editors.keep_mine(&p3); } w.reload_clean(cx); w.inst.saves.remove(&p3); w.flash(&format!("Formatted with {tool}"), cx); } Err(e) => w.not_formatted(&r3, &p3, &e, cx) } w.refresh_git(); });
         }).detach();
     }
 
@@ -293,7 +295,7 @@ impl Workspace {
                 Ok(v) => {
                     // the formatted text in the editor (read again), unless the user typed meanwhile: then the bar asks
                     // (the save that went first may not be answered yet: text equal to what was sent counts as saved)
-                    let sent_now = w.editors.docs.get(&path).is_some_and(|d| { let t = d.state.read(cx).value().to_string(); w.editors.sent.get(&path).is_some_and(|v| v.iter().any(|s| *s == t)) });
+                    let sent_now = w.editors.docs.get(&path).is_some_and(|d| { let t = d.state.read(cx).text(); w.editors.sent.get(&path).is_some_and(|v| v.iter().any(|s| s == t)) });
                     if w.editors.docs.contains_key(&path) && (!w.editors.is_dirty(&path, cx) || sent_now) { w.remote.take_theirs.insert(path.clone()); crate::core::remote::read_async(&path); }
                     w.inst.saves.remove(&path); w.flash(&format!("Formatted with {}", v), cx);
                 }

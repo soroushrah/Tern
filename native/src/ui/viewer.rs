@@ -34,8 +34,8 @@ impl Workspace {
         if kind.is_text() { return false }
         let size = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len());
         // a known non-text name whose content is text after all (a .dat of numbers): offered as text too (its first 8 KB)
-        let text_ok = size.is_some_and(|n| n <= 5 * 1024 * 1024) && head(path).is_some_and(|b| !filetypes::looks_binary(&b));
-        self.editors.views.insert(path.to_string(), View { kind, size, text_ok, why: None, stamp: stamp(path) });
+        let text_ok = size.is_some() && head(path).is_some_and(|b| !filetypes::looks_binary(&b));
+        self.editors.views.insert(path.to_string(), View { kind, size, text_ok, why: None, stamp: stamp(path), big: false });
         true
     }
     /// Quick Look, as Space does in Finder: a second Space (or Quick Look of the same file) closes it.
@@ -69,6 +69,7 @@ impl Workspace {
     /// A view's file changed or went away on disk: its kind, size and picture are read again (only when its size or
     /// change time differ). Files of another machine are not looked for on this Mac.
     pub fn view_changed(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.editors.big.contains_key(path) { self.big_look(path, cx); return }
         if crate::core::remote::is_remote(path) { return }
         let Some(v) = self.editors.views.get(path) else { return };
         let now = stamp(path);
@@ -80,11 +81,12 @@ impl Workspace {
     pub fn open_as_text(&mut self, path: &str, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
         self.editors.views.remove(path);
         if let Err(e) = self.editors.open(path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); w.redraw(crate::ui::parts::CENTER, cx); }) {
-            self.flash(&e, cx); self.open_view(path);
+            if e == crate::core::bigfile::HUGE { self.big_open(path, None, cx); self.big_focus(path, window, cx); } else { self.flash(&e, cx); self.open_view(path); }
         }
         cx.notify();
     }
     pub fn file_view(&self, t: &Theme, path: &str, v: &View, cx: &mut Context<Self>) -> AnyElement {
+        if v.big { return self.big_view(t, path, cx) }
         let name = path.rsplit('/').next().unwrap_or(path).to_string();
         let remote = crate::core::remote::is_remote(path);
         let col: Hsla = rgb(v.kind.colour()).into();

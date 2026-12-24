@@ -508,7 +508,7 @@ impl Workspace {
             let r = cx.background_executor().spawn(async move { textfind::undo_any(&root, token) }).await;
             let _ = w.update_in(cx, |w, window, cx| {
                 match r { Ok(v) => { let ch = v["changed"].as_array().map(|a| a.len()).unwrap_or(0); w.flash(&format!("Put back {} file{}{}", v["restored"], if v["restored"] == 1 { "" } else { "s" }, if ch > 0 { format!(" ({ch} changed again since: left as they are)") } else { String::new() }), cx); } Err(e) => w.flash(&e, cx) }
-                w.editors.reload_clean(window, cx); w.refresh_git(); cx.notify();
+                w.editors.reload_clean(window, cx); w.big_instead(window, cx); w.refresh_git(); cx.notify();
             });
         }).detach();
     }

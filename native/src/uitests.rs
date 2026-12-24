@@ -4984,14 +4984,15 @@ fn ftr_claude_and_save_know_a_card_is_not_text(cx: &mut TestAppContext) {
 // ---- one is a finding of that recheck; take the #[ignore] away with the fix. Run them with
 // ---- `cargo test rc_ -- --include-ignored --test-threads=1`.
 
-/// Recheck F1 (file kinds, bugs 2 and 4 together): a name that says text with content that is not (a.out, a .pkl,
-/// a .log over 5 MB) gets its card when it is opened, but the card is made in `open_file_nav` only. After a restart
+/// Recheck F1 (file kinds, bugs 2 and 4 together): a name that says text with content that is not (a.out, a .pkl)
+/// gets its card when it is opened, but the card is made in `open_file_nav` only. After a restart
 /// (or a switch to a project whose open tab it is) the frame's "restore the open file" asks `open_view`, which goes
 /// by the name ("text"), then the text editor, which fails: "No file open" under the selected tab, as before the fix.
 /// And because the tab then has neither an editor nor a view, the frame tries again on EVERY frame: `open_view`
 /// plus `fsx::read_file`, which reads a file of up to 5 MB whole each time.
 /// Fix: let the frame use the same fallback as `open_file_nav` (one function that makes a tab's content), and
-/// remember a tab that could not be opened so it is not tried again each frame.
+/// remember a tab that could not be opened so it is not tried again each frame. (0.18.2) A log
+/// of one line of 5 MB, a card until then, opens read only after a restart too.
 #[gpui_kit::test]
 fn rc_a_text_name_with_binary_content_keeps_its_card_after_a_restart(cx: &mut TestAppContext) {
     let (mut st, root) = ftr_root("rc-restart");
@@ -5007,13 +5008,13 @@ fn rc_a_text_name_with_binary_content_keeps_its_card_after_a_restart(cx: &mut Te
     let t = std::time::Instant::now(); for _ in 0..20 { frame(cx, h); } let per_frame = t.elapsed() / 40;
     cx.update(|cx| ws.update(cx, |w, cx| { if let Some(p) = w.project_mut() { p.active = Some(big.clone()); } cx.notify(); }));
     frame(cx, h);
-    let card_big = ftr_has(&ftr_drawn(cx, h), "fv-card");
+    let read_big = cx.update(|cx| ws.read(cx).big(&big).is_some()) && !ftr_has(&ftr_drawn(cx, h), "fv-card");
     // (clicked, both get the card: that part of bug 4 is fixed)
     ftr_open(cx, h, &ws, &out); let clicked = ftr_has(&ftr_drawn(cx, h), "fv-card");
     let t = std::time::Instant::now(); for _ in 0..20 { frame(cx, h); } let with_card = t.elapsed() / 40;
     let _ = std::fs::remove_dir_all(&root);
     assert!(clicked, "opened by a click, a.out has its card");
-    assert!(card_out && card_big, "after a restart: a.out has its card: {card_out}, big.log (over 5 MB) has its card: {card_big}; a frame took {per_frame:?} meanwhile (with the card: {with_card:?})");
+    assert!(card_out && read_big, "after a restart: a.out has its card: {card_out}, big.log (a line of 5 MB) is open read only: {read_big}; a frame took {per_frame:?} meanwhile (with the card: {with_card:?})");
 }
 
 /// Recheck F2: a card of a file on another machine. (a) When Tern reads the disk again (the window comes to the
@@ -5102,7 +5103,7 @@ fn rc_a_remote_save_counts_when_the_other_machine_answers(cx: &mut TestAppContex
     })).unwrap();
     set(cx, "v2\n"); assert!(dirty(cx));
     // (as after two saves of this editor whose answers are still on their way)
-    cx.update(|cx| ws.update(cx, |w, _| { w.editors.sent.insert(path.clone(), vec!["v1 and a bit\n".into(), "v2\n".into()]); }));
+    cx.update(|cx| ws.update(cx, |w, _| { w.editors.sent.insert(path.clone(), vec!["v1 and a bit\n".into(), "v2\n".into()].into_iter().map(|t: &str| gpui_component::input::Rope::from_str(t)).collect()); }));
     // the answer to an older save: what was written is the saved text, what was typed since stays unsaved
     on(cx, RemoteUi::Saved { path: path.clone(), err: None, text: "v1 and a bit\n".into() });
     assert!(dirty(cx) && ed(cx, &ws, &path) == "v2\n", "an answer never changes the editor's text");

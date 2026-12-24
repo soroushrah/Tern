@@ -23,7 +23,7 @@ Only bugs a new feature can bring back, one short line each. A bug that its own 
 13. A failed answer is never asked again at every frame.
 14. A loop ends with what it watched; a hidden window, a hidden or closed project costs nothing.
 15. A huge folder without a .gitignore, or a storm of file changes, never slows Tern.
-16. Nothing grows without an end: text, history, copies, pictures, what waits for a helper.
+16. Nothing grows without an end: text, history, copies, pictures, a file or a change of any size, what waits for a helper.
 17. The window never waits: for a machine, a language helper, a terminal, a lock or a disk.
 18. Tern never queues or refuses the person's own work because of load.
 
@@ -87,7 +87,7 @@ Only bugs a new feature can bring back, one short line each. A bug that its own 
 59. Search finds every file, also gitignored ones; working is never "No results", and a limit is said.
 60. Names with spaces, brackets, accents and other scripts open, search and rename right.
 61. A path or link opens the same way everywhere, at its line, in the session's own copy; a click that moves a pixel or two opens it, and the window never waits for the browser.
-62. Files changed outside Tern show by themselves, in the tree, tabs and language helpers.
+62. Files changed outside Tern show by themselves, in the tree, tabs and language helpers; the cursor and the view stay, and Auto-save never writes over such a change.
 63. A dropped file goes where it is let go, also right after typing: the middle opens it, a chat takes it, a terminal types its path.
 64. ⌘F searches what is in front (a preview too), or does nothing; never the file behind it.
 
@@ -97,4 +97,4 @@ Only bugs a new feature can bring back, one short line each. A bug that its own 
 66. A project in a subfolder gets its own helper there, with its own packages and environment.
 67. The helper someone has stays, and is never written over, until they choose another.
 68. A rename, quick fix or file move changes all its files or none, with one Undo.
-69. ⌘S and ⌘⏎ in a database console save and run its query in every key set.
+69. ⌘S saves the text you are in: the tab, a database console's query, the file beside Review; ⌘⏎ runs the query in every key set.

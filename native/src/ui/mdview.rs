@@ -148,7 +148,7 @@ fn anchor(h: &str) -> String { h.trim().to_lowercase().chars().filter_map(|c| if
 
 impl Workspace {
     pub fn md_mode(&self, path: &str) -> Mode {
-        if !is_md(path) { return Mode::Code }
+        if !is_md(path) || self.editors.is_large(path) { return Mode::Code }
         *self.mdv.modes.borrow_mut().entry(path.to_string()).or_insert_with(|| Mode::of(&self.saved.settings.md_view))
     }
     /// Code / Split / Preview of a file: also how the next Markdown file opens.

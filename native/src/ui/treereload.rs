@@ -24,7 +24,7 @@ impl Workspace {
         if !is_dir { dirs.push(path.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or(root.clone())); }
         for d in &dirs { self.tree.load(d); }
         // open files in it: this Mac's are read again now; another machine's are asked for (unless edited here)
-        self.editors.reload_clean_in(Some(path), window, cx);
+        self.editors.reload_clean_in(Some(path), window, cx); self.big_instead(window, cx);
         for p in self.editors.docs.keys().filter(|p| crate::core::remote::is_remote(p) && (*p == path || p.starts_with(&pre))).cloned().collect::<Vec<_>>() {
             if !self.editors.is_dirty(&p, cx) { crate::core::remote::read_async(&p); }
         }

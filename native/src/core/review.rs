@@ -8,17 +8,67 @@ pub struct ReviewReq { pub title: String, pub cwd: String, pub a: String, pub b:
 
 pub fn git_out(cwd: &str, args: &[&str]) -> String { std::process::Command::new("git").arg("-C").arg(cwd).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default() }
 
+/// (0.18.2) What Review shows of one file at most: a line costs four times its bytes and 200 for its row, half of it for each side. A
+/// 17 MB file written anew took 330 MB of the window's memory; so many lines are never read, and what is cut says so.
+const FILE_COST: usize = 20 << 20;
+/// The text after the last `@@` of a file that is cut: then its real "+N −M".
+pub const CUT: &str = "Too large to show whole: ";
+/// `git diff`, read as it comes: a very large one is never held whole.
+fn diff_out(cwd: &str, args: &[&str]) -> String {
+    use std::process::{Command, Stdio};
+    let Ok(mut c) = Command::new("git").arg("-C").arg(cwd).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return String::new() };
+    let t = c.stdout.take().map(|o| cut(std::io::BufReader::with_capacity(1 << 16, o), FILE_COST)).unwrap_or_default(); let _ = c.wait(); t
+}
+/// The diff with each file's part cut to `max`: both sides of its last change stay (git writes all the lines taken out first), with
+/// a header that counts what is left.
+fn cut(mut r: impl std::io::BufRead, max: usize) -> String {
+    #[derive(Default)] struct Part { /** the last header written: its place, its end, the first lines, the lines kept */ at: Option<(usize, usize, [usize; 2], [usize; 2])>, /** a header no line of came yet */ next: Option<(Vec<u8>, [usize; 2])>, cost: [usize; 2], all: [usize; 2], over: bool, done: bool, added: bool, kept: bool }
+    fn end(p: &Part, out: &mut Vec<u8>) {
+        if !p.over { return }
+        let Some((at, to, [a, b], [n, m])) = p.at else { out.extend_from_slice(b"Binary files differ\n"); return };
+        let head = format!("@@ -{a},{n} +{b},{m} @@ {CUT}+{} \u{2212}{}\n", p.all[1], p.all[0]); out.splice(at..to, head.into_bytes());
+    }
+    let (mut out, mut p, mut l, mut left) = (vec![], Part::default(), vec![], [0usize; 2]);
+    loop {
+        // a line, of which no more than fits is kept
+        l.clear(); let mut len = 0; let more = loop {
+            let Ok(b) = r.fill_buf() else { break false }; if b.is_empty() { break len > 0 }
+            let n = memchr::memchr(b'\n', b).map_or(b.len(), |i| i + 1); let ended = b[n - 1] == b'\n'; if l.len() <= max / 8 { l.extend_from_slice(&b[..n]); } len += n; r.consume(n); if ended { break true }
+        };
+        if !more { break }
+        if left == [0, 0] && l.starts_with(b"diff --") { end(&p, &mut out); p = Part::default(); out.extend_from_slice(&l); continue }
+        if left == [0, 0] && l.starts_with(b"@@ -") {
+            let t = String::from_utf8_lossy(&l); let mut two = t[3..].split_whitespace().take(2).map(|x| { let mut i = x[1..].split(',').map(|n| n.parse::<usize>().unwrap_or(1)); (i.next().unwrap_or(1), i.next().unwrap_or(1)) });
+            let (a, b) = (two.next().unwrap_or((1, 1)), two.next().unwrap_or((1, 1))); left = [a.1, b.1]; p.added = false; if p.over { p.done = true; } p.next = Some((l.clone(), [a.0, b.0])); continue
+        }
+        let side = match l[0] { _ if left == [0, 0] && l[0] != b'\\' => { out.extend_from_slice(&l); continue } b'-' => 0, b'+' => 1, b'\\' => { if p.kept { out.extend_from_slice(&l); } continue } _ => 2 };
+        if side != 1 { left[0] = left[0].saturating_sub(1); } if side != 0 { left[1] = left[1].saturating_sub(1); }
+        if side < 2 { p.all[side] += 1; }
+        // past its share, only the other side of the same change still comes
+        if p.over && (side == 2 || side == 0 && p.added) { p.done = true; }
+        if side == 1 { p.added = true; } else if side == 2 || !p.over { p.added = false; }
+        let cost = len * 4 + 200; let full = match side { 2 => p.cost[0].max(p.cost[1]) + cost > max / 2, x => p.cost[x] + cost > max / 2 };
+        if full { p.over = true; if side == 2 { p.done = true; } else { p.cost[side] = max; } }
+        p.kept = !full && !p.done; if !p.kept { continue }
+        if side != 1 { p.cost[0] += cost; } if side != 0 { p.cost[1] += cost; }
+        if let Some((h, first)) = p.next.take() { let at = out.len(); out.extend_from_slice(&h); p.at = Some((at, out.len(), first, [0, 0])); }
+        if let Some(k) = p.at.as_mut() { if side != 1 { k.3[0] += 1; } if side != 0 { k.3[1] += 1; } }
+        out.extend_from_slice(&l);
+    }
+    end(&p, &mut out); String::from_utf8_lossy(&out).into_owned()
+}
+
 /// The unified diff text for a review request (untracked files included as new).
 pub fn patch_for(root: &str, req: Option<&ReviewReq>) -> String { patch_with(root, req, &Default::default()) }
 /// The same where git's status of `root` is known already (the tree's): git is not asked for it a second time. A file
 /// new since then changes the status, and Review reads again.
 pub fn patch_with(root: &str, req: Option<&ReviewReq>, known: &super::gitstat::GitMap) -> String {
     let (dir, from) = match req {
-        Some(ReviewReq { cwd, a, b: Some(b), .. }) => return git_out(cwd, &["diff", "--no-color", a, b]),
+        Some(ReviewReq { cwd, a, b: Some(b), .. }) => return diff_out(cwd, &["diff", "--no-color", a, b]),
         Some(r) => (r.cwd.as_str(), r.a.as_str()), None => (root, "HEAD"),
     };
     // (git is asked for both at once: neither needs the other)
-    std::thread::scope(|s| { let new = s.spawn(|| new_files(dir, known.new_in(dir))); let p = git_out(dir, &["diff", "--no-color", from]); p + &new.join().unwrap_or_default() })
+    std::thread::scope(|s| { let new = s.spawn(|| new_files(dir, known.new_in(dir))); let p = diff_out(dir, &["diff", "--no-color", from]); p + &new.join().unwrap_or_default() })
 }
 /// (0.15.0) The new files (not added yet) as new in the diff, made here: a program per file took seconds with many, and
 /// `ls-files --others` listed a .venv no .gitignore names (25,000 files). Now as Commit lists them: a dependency folder
@@ -69,4 +119,26 @@ pub fn file_act(root: &str, cur: &str, what: &str) -> Result<String, String> {
         if tracked { crate::core::fsx::git(root, &["restore", "--source=HEAD", "--staged", "--worktree", "--", cur])?; } else { std::fs::remove_file(format!("{root}/{cur}")).map_err(|e| e.to_string())?; }
         Ok(format!("Reverted {name}"))
     } else { crate::core::fsx::git(root, &["add", "--", cur])?; Ok(format!("Staged {name}")) }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+    fn c(p: &str, max: usize) -> String { cut(std::io::Cursor::new(p.as_bytes()), max) }
+    /// (0.18.2) What fits is git's text to the byte; a file past its share keeps both sides of its last change, the right line numbers
+    /// and the real totals, and the files after it are whole.
+    #[test]
+    fn a_large_diff_is_cut_file_by_file_and_says_so() {
+        let small = "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@ fn a()\n a\n-b\n+c\n d\n@@ -9 +9 @@\n---- x\n+@@ -1 +1 @@\n\\ No newline at end of file\n";
+        assert_eq!(c(small, FILE_COST), small); assert_eq!(c("", FILE_COST), "");
+        let bin = "diff --git a/p b/p\nindex 1..2 100644\nBinary files a/p and b/p differ\n"; assert_eq!(c(bin, 100), bin);
+        // one change of 1,000 lines on each side, a second change after it, then a small file
+        let big = format!("diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -5,1001 +5,1001 @@ x\n c\n{}{}@@ -2000 +2000 @@\n-q\n+r\n", "-old\n".repeat(1000), "+new\n".repeat(1000));
+        let got = c(&format!("{big}{small}"), 44_000); let n = got.matches("\n-old").count(); assert!((90..101).contains(&n), "{n}");
+        assert_eq!(got, format!("diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -5,{0} +5,{0} @@ {CUT}+1001 \u{2212}1001\n c\n{1}{2}{small}", n + 1, "-old\n".repeat(n), "+new\n".repeat(n)));
+        // only lines added; one line larger than all of it
+        let add = format!("diff --git a/n b/n\n--- a/n\n+++ b/n\n@@ -3,0 +4,500 @@\n{}", "+new\n".repeat(500)); let got = c(&add, 44_000); let n = got.matches("\n+new").count(); assert!(got.contains(&format!("@@ -3,0 +4,{n} @@ {CUT}+500 \u{2212}0\n")) && n < 101, "{got}");
+        let line = format!("diff --git a/l b/l\n--- a/l\n+++ b/l\n@@ -1 +1 @@\n-{0}\n+{0}\n", "y".repeat(50_000)); assert_eq!(c(&line, 44_000), "diff --git a/l b/l\n--- a/l\n+++ b/l\nBinary files differ\n");
+    }
+
 }

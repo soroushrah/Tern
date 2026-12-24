@@ -60,11 +60,11 @@ impl Workspace {
             Center::Docker => if let Some(i) = self.docker.search.clone() { i.update(cx, |s, cx| s.focus(window, cx)) },
             Center::Agents => if self.agents.page == crate::ui::agents::Page::Overview && let Some(i) = self.agents.find.clone() { i.update(cx, |s, cx| s.focus(window, cx)) },
             Center::Review => {}
-            Center::Editor => match self.active_editor() {
+            Center::Editor => if let Some((p, _)) = self.active_big() { self.big_open_find(&p, window, cx) } else { match self.active_editor() {
                 Some((path, st)) => if !self.md_cmd_in_preview("Find", &path, &st, window, cx) { self.editor_cmd("Find", &path, &st, window, cx) },
                 // no file is open: the conversation is what there is
                 None => if self.project().is_some_and(|p| p.active.is_none()) && let Some(s) = self.project().and_then(|p| p.active_session.clone()) { self.open_find(&s, window, cx) },
-            },
+            } },
         }
     }
 }

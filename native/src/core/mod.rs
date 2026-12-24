@@ -3,6 +3,7 @@ pub mod session;
 pub mod store;
 pub mod chatstore;
 pub mod fsx;
+pub mod bigfile;
 pub mod engine;
 pub mod files;
 pub mod import;
@@ -38,6 +39,7 @@ pub mod xfer;
 pub mod downloads;
 pub mod manual;
 pub mod memo;
+#[cfg(target_os = "macos")] pub mod mem;
 pub mod msgs;
 pub mod models;
 /// (0.13.0) recent projects, here and on machines

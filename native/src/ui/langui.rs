@@ -120,7 +120,7 @@ impl Workspace {
     /// A file's structure as last read (None: not read yet); read again in the background when its text changed.
     pub fn outline_of(&self, path: &str, st: &Entity<EditorState>, cx: &mut Context<Self>) -> Option<Arc<Vec<Item>>> {
         // a language without structure: nothing to read (never asked of the other machine at every edit)
-        if !crate::core::outline::supported(path) { return Some(Arc::new(vec![])) }
+        if !crate::core::outline::supported(path) || self.editors.is_large(path) { return Some(Arc::new(vec![])) }
         let text = st.read(cx).text().clone();
         let (have, fresh) = match self.lang.outlines.borrow().get(path) { Some(o) => (Some(o.items.clone()), ropey::extra::esoterica::ropes_are_instances(&o.text, &text)), None => (None, false) };
         if !fresh && self.lang.pending.borrow_mut().insert(path.to_string()) { self.read_outline(path.to_string(), have.is_some(), cx); }

@@ -29,7 +29,7 @@ impl Workspace {
         fswatch::on_wake(|root| remote::emit_db(format!("fs\u{1}{root}"), Ok(serde_json::Value::Null)));
         cx.spawn(async move |w, cx| loop {
             cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
-            if w.update(cx, |w, cx| w.fs_remote_poll(cx)).is_err() { break }
+            if w.update(cx, |w, cx| { w.fs_remote_poll(cx); w.fs_view_poll(cx); }).is_err() { break }
         }).detach();
     }
     /// (0.15.0) The tree's folders of projects no window shows are let go (read again when the project is shown: every
@@ -111,6 +111,18 @@ impl Workspace {
         self.editors.failed.clear();
         self.refresh_git(); self.reload_clean(cx); cx.notify();
     }
+    /// (0.18.2) The files in view that no watcher sees (a log outside the project, a very large file): looked at every 2 seconds.
+    pub fn fs_view_poll(&mut self, cx: &mut Context<Self>) {
+        self.big_tick(cx);
+        let out = |p: &String| self.editors.docs.contains_key(p) && !remote::is_remote(p) && !self.tree.watched_all.keys().any(|r| p.strip_prefix(r.trim_end_matches('/')).is_some_and(|x| x.starts_with('/')));
+        if self.files_in_view().iter().any(|p| out(p) && crate::ui::viewer::stamp(p).as_ref() != self.editors.looked.get(p)) { self.reload_clean(cx); }
+    }
+    /// The files whose text is on the screen: each window's tab in front, and the other groups of a split.
+    pub fn files_in_view(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.wins.list.iter().filter_map(|w| w.pieces.get(w.active)).filter(|p| p.kind == "file").map(|p| p.id.clone()).collect();
+        for w in std::iter::once(crate::ui::wins::MAIN).chain(self.wins.list.iter().filter(|w| w.kind.whole()).map(|w| w.id)) { let Some(p) = self.win_active_project(w).and_then(|id| self.saved.projects.iter().find(|p| p.id == id)) else { continue }; v.extend(p.active.clone()); if let Some(s) = &p.editor_split { v.extend(s.groups.iter().filter_map(|g| g.active.clone())); } }
+        v.sort(); v.dedup(); v
+    }
     /// A project on another Mac: what changed there since the last look (its Tern watches the folder). A Tern too old
     /// to tell is not asked again; coming back to Tern still reads everything shown.
     fn fs_remote_poll(&mut self, cx: &mut Context<Self>) {
@@ -148,7 +160,7 @@ impl Workspace {
                 .child(ghost(t).id("save-again").relative().child(probe("save-again")).child("Try Again").on_click(cx.listener(move |w, _, _, cx| w.save_again(&p1, cx))))
                 .child(ghost(t).id("save-discard").relative().child(probe("save-discard")).child("Discard Changes").on_click(cx.listener(move |w, _, window, cx| {
                     let saved = w.editors.docs.get(&p2).map(|d| d.saved.clone()).unwrap_or_default();
-                    w.editors.set_text(&p2, saved, window, cx); w.reload_clean(cx); w.redraw(CENTER, cx); }))).into_any_element())
+                    w.editors.set_text(&p2, &saved.to_string(), window, cx); w.reload_clean(cx); w.redraw(CENTER, cx); }))).into_any_element())
         }
         if self.editors.gone.contains(path) {
             let p = path.to_string();
@@ -159,19 +171,19 @@ impl Workspace {
             let (p1, p2) = (path.to_string(), path.to_string());
             return Some(bar().bg(t.amber.opacity(0.10)).child(div().flex_1().min_w(px(160.)).text_color(t.tx).font_weight(FontWeight::MEDIUM).child("This file changed on the other machine since you last saw it. Your save did not overwrite it."))
                 .child(ghost(t).id("disk-load").relative().child(probe("disk-load")).child("Load Their Version").on_click(cx.listener(move |w, _, _, cx| { w.remote.take_theirs.insert(p1.clone()); remote::read_async(&p1); w.redraw(CENTER, cx); })))
-                .child(ghost(t).id("disk-keep").relative().child(probe("disk-keep")).child("Keep Mine").on_click(cx.listener(move |w, _, _, cx| { let text = w.editors.docs.get(&p2).map(|d| d.state.read(cx).value().to_string()); if let Some(text) = text { w.editors.sent.entry(p2.clone()).or_default().push(text.clone()); remote::write_over(&p2, &text); } w.editors.changed.remove(&p2); w.redraw(CENTER, cx); })))
+                .child(ghost(t).id("disk-keep").relative().child(probe("disk-keep")).child("Keep Mine").on_click(cx.listener(move |w, _, _, cx| { let text = w.editors.docs.get(&p2).map(|d| d.state.read(cx).text().clone()); if let Some(text) = text { remote::write_over(&p2, &text.to_string()); w.editors.sent.entry(p2.clone()).or_default().push(text); } w.editors.changed.remove(&p2); w.redraw(CENTER, cx); })))
                 .child({ let p3 = path.to_string(); ghost(t).id("disk-discard").relative().child(probe("disk-discard")).child("Discard Mine").on_click(cx.listener(move |w, _, window, cx| {
                     // the user's edits go; the editor shows the last text it had from the other machine (the tab can close)
                     let saved = w.editors.docs.get(&p3).map(|d| d.saved.clone()).unwrap_or_default();
-                    w.editors.set_text(&p3, saved, window, cx); w.editors.changed.remove(&p3); w.editors.sent.remove(&p3);
+                    w.editors.set_text(&p3, &saved.to_string(), window, cx); w.editors.changed.remove(&p3); w.editors.sent.remove(&p3);
                     w.remote.take_theirs.insert(p3.clone()); remote::read_async(&p3); w.redraw(CENTER, cx); })) })
                 .into_any_element())
         }
         if self.editors.changed.contains(path) {
             let (p1, p2) = (path.to_string(), path.to_string());
             return Some(bar().bg(t.amber.opacity(0.10)).child(div().flex_1().min_w(px(160.)).text_color(t.tx).font_weight(FontWeight::MEDIUM).child("This file changed on disk, and you have unsaved edits."))
-                .child(ghost(t).id("disk-load").relative().child(probe("disk-load")).child("Load Disk Version").on_click(cx.listener(move |w, _, window, cx| { w.editors.take_disk(&p1, true, window, cx); w.redraw(CENTER, cx); })))
-                .child(ghost(t).id("disk-keep").relative().child(probe("disk-keep")).child("Keep Mine").on_click(cx.listener(move |w, _, window, cx| { w.editors.take_disk(&p2, false, window, cx); w.redraw(CENTER, cx); }))).into_any_element())
+                .child(ghost(t).id("disk-load").relative().child(probe("disk-load")).child("Load Disk Version").on_click(cx.listener(move |w, _, window, cx| { w.editors.take_disk(&p1, true, window, cx); w.big_instead(window, cx); w.redraw(CENTER, cx); })))
+                .child(ghost(t).id("disk-keep").relative().child(probe("disk-keep")).child("Keep Mine").on_click(cx.listener(move |w, _, window, cx| { w.editors.take_disk(&p2, false, window, cx); if w.saved.settings.auto_save { w.schedule_save_pub(p2.clone(), cx); } w.redraw(CENTER, cx); }))).into_any_element())
         }
         None
     }

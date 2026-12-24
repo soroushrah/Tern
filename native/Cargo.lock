@@ -10820,6 +10820,7 @@ dependencies = [
  "libc",
  "libloading",
  "lsp-types",
+ "memchr",
  "merman",
  "mongodb",
  "mysql_async",

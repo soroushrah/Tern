@@ -1,7 +1,8 @@
 //! Files and git, ported from src-tauri/src/lib.rs (list_dir_impl, read_file_impl, write_file, parse_porcelain, git).
 use std::{fs, path::Path, process::Command};
 
-const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
+/// Up to here a file opens with everything on (over it: core/bigfile.rs).
+pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry { pub name: String, pub path: String, pub is_dir: bool }
@@ -33,6 +34,11 @@ pub fn write_file(path: &str, content: &str) -> Result<(), String> {
     if super::remote::is_remote(path) { super::remote::write_async(path, content); return Ok(()) }
     if let Some(d) = Path::new(path).parent() { let _ = fs::create_dir_all(d); }
     write_or_back(path, || fs::write(path, content))
+}
+/// The same for a text kept in pieces (never one long copy of a large file).
+pub fn write_pieces<'a, I: Iterator<Item = &'a str>>(path: &str, pieces: &dyn Fn() -> I) -> Result<(), String> {
+    use std::io::Write; if let Some(d) = Path::new(path).parent() { let _ = fs::create_dir_all(d); }
+    write_or_back(path, || { let mut f = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(path)?); for p in pieces() { f.write_all(p.as_bytes())?; } f.flush() })
 }
 /// Writing empties a file first: when it then fails (a full disk), what was there is put back.
 fn write_or_back(path: &str, write: impl Fn() -> std::io::Result<()>) -> Result<(), String> {

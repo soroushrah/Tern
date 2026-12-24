@@ -21,6 +21,7 @@ libc = "0.2"
 qrcode = { version = "0.14", default-features = false }
 anyhow = "1"
 regex = "1"
+memchr = "2"
 futures = "0.3"
 portable-pty = "0.9"
 base64 = "0.23"

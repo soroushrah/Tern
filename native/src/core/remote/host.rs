@@ -1380,7 +1380,7 @@ pub const VIEWER_NO: &str = "You can open and watch here (viewer). Ask the serve
 fn viewer_may(op: &Op) -> bool {
     match op {
         Op::Ping | Op::ListDir { .. } | Op::Read { .. } | Op::GitStatus { .. } | Op::GitBranch { .. } | Op::GitShowHead { .. } | Op::Patch { .. } | Op::Attach { .. } => true,
-        Op::Call { f, .. } => ["sessions", "conversation", "machine", "my_zone", "usage", "team_state", "history", "transcript", "files", "index", "open_target", "search_text", "outline", "health", "claude_info", "fs_changes", "proc_rss", "auto2_list", "agents_list", "srv_tabs", "tools", "team", "my_account"].contains(&f.as_str()),
+        Op::Call { f, .. } => ["sessions", "conversation", "machine", "my_zone", "usage", "team_state", "history", "transcript", "files", "index", "open_target", "search_text", "outline", "health", "claude_info", "fs_changes", "proc_rss", "auto2_list", "agents_list", "srv_tabs", "tools", "team", "my_account", "big"].contains(&f.as_str()),
         _ => false,
     }
 }
@@ -2095,6 +2095,11 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         "transcript" => json!(fit_transcript(files::transcript(&s("root"), &s("id")))),
         "rewind" => json!(files::rewind(&s("root"), &s("id"), a["keep"].as_u64().unwrap_or(0) as usize)?),
         "slash" => json!(files::slash(&s("root"))),
+        // (0.18.2) files over 5 MB: what of one is shown (core/bigfile.rs), and its saves
+        "big" => crate::core::bigfile::serve(a)?,
+        "big_save" if a["hash"].is_null() => crate::core::bigfile::serve_piece(a)?,
+        "big_save" => { let (p, base) = (s("path"), a["base"].as_str()); let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner());
+            let text = crate::core::bigfile::take_pieces(&s("id"), &s("hash"))?; may_write(&p, &text, base)?; crate::core::fsx::write_file(&p, &text)?; crate::core::localhistory::snapshot_later(&p, Some(text), "Saved", ""); crate::core::bigfile::serve(&json!({"op": "look", "path": p}))? }
         "shell" => json!(files::shell_exec(&s("cwd"), &s("cmd"))?),
         // a settings or memory file (Claude's, on this machine): none is no error; at most 4 MB
         "text_get" => { let p = s("path"); let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner());

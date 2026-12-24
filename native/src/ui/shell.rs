@@ -516,6 +516,7 @@ impl Workspace {
         self.nav_idx = n as usize; let (p, off) = self.nav[self.nav_idx].clone();
         self.open_file_nav(&p, window, cx, false);
         if let Some(d) = self.editors.docs.get(&p) { let st = d.state.clone(); st.update(cx, |s, cx| { let o = off.min(s.text().len()); s.set_selected_range(o..o, cx); s.focus(window, cx); }); }
+        else if self.big(&p).is_some() { self.big_jump(&p, crate::ui::lspui::Jump::Offset(off), cx); }
         // a file of another machine still on its way: the place is taken when it comes
         else if self.remote.opening.contains(&p) { self.remote.goto.insert(p, crate::ui::lspui::Jump::Offset(off)); }
     }
@@ -525,7 +526,8 @@ impl Workspace {
         use gpui_component::input::RopeExt;
         let Some(cur) = self.project().and_then(|p| p.active.clone()) else { return };
         let (off, row) = self.editors.docs.get(&cur).map(|d| { let s = d.state.read(cx); (s.cursor(), Some(s.text().clone())) }).unwrap_or((0, None));
-        let line = |o: usize| row.as_ref().map(|t| t.offset_to_point(o.min(t.len())).row).unwrap_or(0);
+        let large = self.big(&cur); let off = large.as_ref().map_or(off, |b| b.borrow().cursor() as usize);
+        let line = |o: usize| if let Some(b) = &large { return if b.borrow().same_line(o as u64, off as u64) { off } else { o } } else { row.as_ref().map(|t| t.offset_to_point(o.min(t.len())).row).unwrap_or(0) };
         if self.nav.get(self.nav_idx).is_some_and(|x| x.0 == cur && line(x.1) == line(off)) { self.nav[self.nav_idx].1 = off; return }
         self.nav.truncate(self.nav_idx + 1); self.nav.push((cur, off));
         if self.nav.len() > 200 { self.nav.remove(0); }
@@ -545,7 +547,7 @@ impl Workspace {
             self.persist(); cx.notify(); return
         }
         // a file on another Mac: fetched first, opened when it arrives (RemoteUi::File)
-        if crate::core::remote::is_remote(path) && !self.editors.docs.contains_key(path) { if record { self.nav_record(cx); } if self.remote.opening.insert(path.to_string()) { crate::core::remote::read_async(path); } return }
+        if crate::core::remote::is_remote(path) && !self.editors.docs.contains_key(path) && !self.editors.big.contains_key(path) { if record { self.nav_record(cx); } if self.remote.opening.insert(path.to_string()) { crate::core::remote::read_async(path); } return }
         if record { self.nav_record(cx); }
         // a file opened from Databases (search, Claude's links): the editor comes back
         if matches!(self.center, Center::Database | Center::Docker | Center::Web | Center::Agents) { self.center = Center::Editor; }
@@ -555,13 +557,13 @@ impl Workspace {
         // not text (a picture, a song, an archive…): its own tab, never the text editor
         if fresh && (self.editors.views.contains_key(path) || self.open_view(path)) {
             if let Some(p) = self.project_mut() { if !p.tabs.iter().any(|t| t.path == path) { p.tabs.push(store::Tab { path: path.to_string(), dirty: false }); } p.active = Some(path.to_string()); }
-            self.center = Center::Editor; self.persist(); cx.notify(); return
+            self.center = Center::Editor; self.big_focus(path, window, cx); self.persist(); cx.notify(); return
         }
         self.editors.failed.remove(path);
         if let Err(e) = self.tab_content(path, window, cx) { self.flash(&e, cx); return }
         if self.editors.views.contains_key(path) {
             if let Some(p) = self.project_mut() { if !p.tabs.iter().any(|t| t.path == path) { p.tabs.push(store::Tab { path: path.to_string(), dirty: false }); } p.active = Some(path.to_string()); }
-            self.center = Center::Editor; self.persist(); cx.notify(); return
+            self.center = Center::Editor; self.big_focus(path, window, cx); self.persist(); cx.notify(); return
         }
         if fresh { if let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) { self.attach_lsp(path, &st, cx); } }
         if let Some(p) = self.project_mut() {
@@ -573,7 +575,7 @@ impl Workspace {
         self.persist(); cx.notify();
     }
     /// What a tab shows, made once: a picture or card for a file that is not text (by its name, or by its content
-    /// when the editor cannot take it: not UTF-8, larger than 5 MB), else the editor. Used by a click and by the frame
+    /// when the editor cannot take it: not UTF-8), the read-only view of a very large one, else the editor. Used by a click and by the frame
     /// (after a restart, a switch of project, a rename). Err: why it cannot be shown at all.
     pub fn tab_content(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         if self.editors.docs.contains_key(path) || self.editors.views.contains_key(path) { return Ok(()) }
@@ -590,11 +592,18 @@ impl Workspace {
                 if let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) { self.attach_lsp(path, &st, cx); }
                 Ok(())
             }
-            // a name that says text, content that is not (or too large to edit): the card, never a dead end
-            Err(e) if e.contains("non-UTF-8") || e.contains("larger than") => {
+            // (0.18.2) larger than the editor takes: read only, the part in view (its unsaved text from before a rename stays to be kept)
+            Err(e) if e == crate::core::bigfile::HUGE => {
+                match self.editors.carry.remove(path) {
+                    Some(mine) => { self.editors.open_text(path, String::new(), window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.redraw(CENTER, cx); }); self.editors.set_unsaved(path, mine, window, cx); self.editors.changed.insert(path.to_string()); }
+                    None => self.big_open(path, None, cx),
+                }
+                Ok(())
+            }
+            // a name that says text, content that is not: the card, never a dead end
+            Err(e) if e.contains("non-UTF-8") => {
                 let kind = crate::core::filetypes::of(path).map(|x| x.1).filter(|k| !k.is_text()).unwrap_or(crate::core::filetypes::Kind::Binary);
-                let why = if e.contains("larger than") { "Larger than 5 MB: too large for the editor" } else { "Not UTF-8 text" };
-                self.editors.views.insert(path.to_string(), crate::ui::editor::View { kind, size: std::fs::metadata(path).ok().map(|m| m.len()), text_ok: false, why: Some(why.into()), stamp: crate::ui::viewer::stamp(path) });
+                self.editors.views.insert(path.to_string(), crate::ui::editor::View { kind, size: std::fs::metadata(path).ok().map(|m| m.len()), text_ok: false, why: Some("Not UTF-8 text".into()), stamp: crate::ui::viewer::stamp(path), big: false });
                 Ok(())
             }
             Err(e) => Err(e),
@@ -656,15 +665,33 @@ impl Workspace {
     pub fn schedule_save_pub(&mut self, path: String, cx: &mut Context<Self>) { self.schedule_save(path, cx) }
     /// Auto-save: the file is written 900 ms after an edit, with every edit made until then (0.18.1: each key had a save of its
     /// own, seven a second while typing, each with git's status, the change bars and the watcher after it).
+    /// (0.18.2) A large file: once nothing was typed for 5 seconds (30 on another machine, where all of it goes over the link), at the
+    /// latest after a minute; closing it, Claude, a run and leaving Tern save it at once, as every file.
     pub fn schedule_save(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.editors.is_large(&path) {
+            if !self.editors.due.insert(path.clone()) { return } let quiet = if crate::core::remote::is_remote(&path) { 30 } else { 5 };
+            cx.spawn(async move |w, cx| {
+                let text = |w: &gpui_kit::WeakEntity<Workspace>, cx: &mut gpui_kit::AsyncApp| w.read_with(cx, |w, cx| w.editors.docs.get(&path).map(|d| d.state.read(cx).text().clone())).ok().flatten();
+                for _ in 0..60 / quiet.min(60) { let was = text(&w, cx); cx.background_executor().timer(std::time::Duration::from_secs(quiet)).await; let now = text(&w, cx); if now.is_none() || was.zip(now).is_some_and(|(a, b)| ropey::extra::esoterica::ropes_are_instances(&a, &b)) { break } }
+                let _ = w.update(cx, |w, cx| w.save_due(&path, cx));
+            }).detach();
+            return
+        }
         if !self.editors.due.insert(path.clone()) { return }
-        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(900)).await; let _ = w.update(cx, |w, cx| { w.editors.due.remove(&path); if w.editors.is_dirty(&path, cx) { if w.editors.save(&path, cx).is_ok() { w.saved_file(&path, false, cx); w.refresh_git(); } w.redraw(CENTER, cx); } }); }).detach();
+        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(900)).await; let _ = w.update(cx, |w, cx| w.save_due(&path, cx)); }).detach();
+    }
+    fn save_due(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.editors.due.remove(path); if !self.editors.is_dirty(path, cx) { return } if self.editors.asks(path) { self.redraw(CENTER, cx); return }
+        if self.editors.save(path, cx).is_ok() { self.saved_file(path, false, cx); self.refresh_git(); } self.redraw(CENTER, cx);
     }
     pub fn save_active(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.project().and_then(|p| p.active.clone()) else { return };
+        // (the file edited beside Review's diff, else the tab's)
+        let Some(path) = self.review_file().or_else(|| self.project().and_then(|p| p.active.clone())) else { return };
         if self.editors.views.contains_key(&path) { return } // a picture or card: nothing to save
         let remote = crate::core::remote::is_remote(&path);
         if remote && self.editors.changed.contains(&path) { self.flash("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine", cx); return }
+        // (the question is open: saving is "Keep Mine", as before; it is new: it is asked first)
+        if !self.editors.changed.contains(&path) && self.editors.asks(&path) { self.flash("The file changed on disk: choose which version to keep", cx); self.redraw(CENTER, cx); return }
         match self.editors.save(&path, cx) { Ok(()) => { self.saved_file(&path, true, cx); self.refresh_git(); self.flash(if remote { "Saving on the other machine…" } else { "Saved" }, cx); } Err(e) => { self.flash(&if self.editors.unsaved.contains_key(&path) { not_saved(&path, &e) } else { e }, cx); self.redraw(CENTER, cx); } }
     }
     /// (0.18.1) What every way of closing a file does first (its tab, its project, a window): its edits are saved. Why it
@@ -679,6 +706,7 @@ impl Workspace {
             return self.editors.save_carried(path).map_err(|e| not_saved(path, &e))
         }
         if !self.editors.is_dirty(path, cx) { return Ok(()) }
+        if !remote && self.editors.asks(path) { self.redraw(CENTER, cx); return Err("Choose which version to keep first: Load Disk Version or Keep Mine".into()) }
         // (the other machine could not write it: the bar's Try Again or Discard Changes first)
         if let Some(why) = self.editors.unsaved.get(path).filter(|_| remote) { return Err(not_saved(path, why)) }
         self.editors.save(path, cx).map_err(|e| not_saved(path, &e))
@@ -691,6 +719,8 @@ impl Workspace {
     }
     /// After a file is written: tell its language server, and reformat it when "Reformat on save" is on (an explicit ⌘S).
     pub fn saved_file(&mut self, path: &str, explicit: bool, cx: &mut Context<Self>) {
+        // (Review reads the changes again; a file of another machine: when it is written there)
+        if !crate::core::remote::is_remote(path) { self.review_nonce += 1; }
         if let (Some(root), Some(info)) = (self.project().map(|p| p.root.clone()), crate::core::lsp::lang_info(path)) { 
             // (the engine of the file's own folder, and the ones beside it)
             let _ = info; for s in self.lsp.having(&root, path) { s.saved(path); }
@@ -698,6 +728,7 @@ impl Workspace {
         }
         // (0.9.1) imports organized first when Settings → Editor says so (then reformatted: ui/runui.rs)
         // and a file Tern has no formatter for (Go, C, Java…) is formatted by its language helper and saved again
+        if self.editors.is_large(path) { self.web_on_save(cx); return } // (its text is only text: no formatter reads it at every save)
         if explicit && crate::ui::runui::after_save_here(path, self.saved.settings.organize_imports_on_save, self.saved.settings.format_on_save) { self.runx.organize.push(path.to_string()); }
         else if explicit && self.saved.settings.format_on_save { self.reformat_saved(path.to_string(), cx); }
         self.web_on_save(cx);
@@ -930,6 +961,7 @@ impl Workspace {
         let ls = p.zip(li.as_ref()).and_then(|(p, li)| self.lsp_status.get(&self.lsp.key_of(&p.root, li.group, p.active.as_deref().unwrap_or(""))).cloned());
         let lkey = p.zip(li.as_ref()).map(|(p, li)| self.lsp.key_of(&p.root, li.group, p.active.as_deref().unwrap_or("")));
         let (line, col) = active.as_ref().and_then(|a| self.editors.docs.get(a)).map(|d| { let st = d.state.read(cx); let pos = st.cursor_position(); (pos.line + 1, pos.character + 1) }).unwrap_or((1, 1));
+        let big = active.as_deref().and_then(|a| self.big(a)); let large = if big.is_some() { Some("Read only") } else { active.as_deref().filter(|a| self.editors.is_large(a)).map(|_| "Large file") };
         // a picture or card has no line, column or encoding to show
         let lang = active.as_deref().filter(|a| !self.editors.views.contains_key(*a)).map(|a| crate::core::fsx::language_of(a).1);
         let awake = self.awake_on();
@@ -957,6 +989,9 @@ impl Workspace {
             .children(self.debug_chip(t, cx))
             .children(self.update_chip(t, cx))
             .child(div().flex_1())
+            // (0.18.2) a file over 5 MB says what it is
+            .when_some(large, |d, l| d.child(div().relative().child(probe("st-large")).child(l)))
+            .when_some(big.and_then(|b| b.borrow().place), |d, (l, c)| d.child(format!("Ln {l}, Col {c}")))
             .when_some(lang, |d, l| d.child(format!("Ln {line}, Col {col}")).child("UTF-8").child(l))
             .when_some(self.toast.clone().filter(|_| self.wins.layer == crate::ui::wins::MAIN || self.wins.get(self.wins.layer).is_none()), |d, x| d.child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.green).child(x)))
             .when(self.toast.is_some(), |d| d.children(match &self.toast_undo { Some(Undo::Downloaded(p)) => self.download_toast_buttons(t, p, cx), _ => vec![] }))
@@ -1283,9 +1318,10 @@ impl Workspace {
         if self.chat.health_recheck { self.chat.health_recheck = false; self.chat.health = None; self.check_claude_health(cx); }
         // (0.15.0) git's status, asked for since the last frame, is read in the background
         if !self.tree.git_due.is_empty() { self.git_start(cx); }
-        if self.reload_pending { self.reload_pending = false; self.editors.reload_clean(window, cx);
+        if !self.editors.outgrew.is_empty() { self.reload_pending = true; }
+        if self.reload_pending { self.reload_pending = false; self.editors.reload_clean(window, cx); self.big_instead(window, cx);
             // files of another Mac: asked for again (shown when they come, unless edited here)
-            for p in self.editors.docs.keys().filter(|p| crate::core::remote::is_remote(p)).cloned().collect::<Vec<_>>() { if !self.editors.is_dirty(&p, cx) { crate::core::remote::read_async(&p); } } }
+            for p in self.editors.docs.keys().filter(|p| crate::core::remote::is_remote(p)).cloned().collect::<Vec<_>>() { if !self.editors.is_dirty(&p, cx) { crate::core::remote::reread_async(&p); } } }
         crate::ui::chat::rows::DARK.with(|d| d.set(!self.light()));
         if main && self.saved.layout.claude_open != self.show_claude { self.saved.layout.claude_open = self.show_claude; self.persist(); }
         if self.retheme { self.retheme = false; crate::ui::kit::set_zoom(self.saved.settings.ui_zoom); crate::ui::ctheme::apply(&self.theme(), cx); for u in self.panes_ui.values_mut() { u.ui_ver += 1; } }

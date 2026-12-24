@@ -49,6 +49,7 @@ pub mod agents2;
 pub mod agenttools;
 pub mod webpanel;
 pub mod fswatch;
+pub mod bigview;
 pub mod viewer;
 pub mod downloads;
 pub mod dragout;
