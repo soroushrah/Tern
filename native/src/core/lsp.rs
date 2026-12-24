@@ -840,7 +840,7 @@ impl Hub {
     /// The person's yes to a group's helper, kept on the project's machine (an older Tern there has no such list).
     fn say_yes(&self, root: &str, group: &str) {
         // (that machine knows which engine the person chose there)
-        if super::remote::is_remote(root) { let _ = super::remote::call(root, "tools", json!({"do": "allow", "group": group})); } else { let _ = super::installs::allow_group(group); }
+        if super::remote::is_remote(root) { let _ = super::installs::ask(root, "allow", json!({"group": group})); } else { let _ = super::installs::allow_group(group); }
     }
     /// Whether the person said yes to a group's helper on the project's machine (an older Tern there: never by itself).
     fn said_yes(&self, root: &str, group: &str) -> bool {

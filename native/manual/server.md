@@ -38,10 +38,12 @@ is the Tern app started as `Tern --server`.
   and takes screenshots there, with no laptop connected; the screenshots show in the conversation on any device.
 - Chromium runs there without its own sandbox (Playwright's way on Linux servers): let Claude open the sites you
   trust (your own app, its staging, documentation).
-- Needs Node.js 18 or newer (npx). Turning it on installs Playwright's Chromium as the server's user (a minute or two;
+- Needs Node.js 20 or newer. Turning it on installs Playwright and its Chromium as the server's user, into Tern's own
+  folder there (a minute or two;
   from a device it goes on in the background and a notice says when it is ready; (0.18.2) a Tern update
   that brings a newer Playwright downloads nothing by itself: the installed one goes on, `tern-server browser update`
-  installs the new one). On Linux Chromium also needs
+  installs the new one; Claude always runs Tern's copy, which never downloads anything: when it is gone, the browser is
+  "not installed" until you turn it on again, also once after the update to 0.18.2). On Linux Chromium also needs
   system libraries: `tern-server doctor` names the missing ones, and they are installed once as root with
   `sudo npx playwright@1.66.0-alpha-2026-12-10 install-deps chromium` (Tern never runs sudo). `tern-server browser off` turns it off; `tern-server browser` and `tern-server doctor` say its state.
 - Sessions already running keep what they had: the next start gets it (or loses it).

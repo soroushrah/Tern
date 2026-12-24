@@ -207,7 +207,7 @@ pub fn rows_text(r: &super::driver::Rows, hidden: &[String], table: Option<&str>
 async fn run_op(root: &str, cfg: &DbConn, op: DbOp) -> Result<Value, String> {
     if ops::runs_remote(root, cfg) {
         let (r, c) = (root.to_string(), cfg.clone());
-        tokio::task::spawn_blocking(move || crate::core::remote::call(&r, "db", json!({"cfg": c, "req": op}))).await.map_err(|e| e.to_string())?
+        tokio::task::spawn_blocking(move || ops::call_there(&r, &c, &op)).await.map_err(|e| e.to_string())?
     } else { ops::exec(cfg.clone(), op).await }
 }
 

@@ -1219,10 +1219,10 @@ impl Workspace {
         let remote = crate::core::db::ops::runs_remote(&root, &tcfg);
         if remote {
             let (r2, c2) = (root.clone(), tcfg.clone());
-            std::thread::spawn(move || { let _ = crate::core::remote::call(&r2, "db", serde_json::json!({"cfg": c2, "req": DbOp::SetPassword { password: pass }}));
-                if !ssh_pass.is_empty() { let _ = crate::core::remote::call(&r2, "db", serde_json::json!({"cfg": c2, "req": DbOp::SetSshPassword { password: ssh_pass }})); }
-                let r = crate::core::remote::call(&r2, "db", serde_json::json!({"cfg": c2, "req": DbOp::Connect}));
-                let _ = crate::core::remote::call(&r2, "db", serde_json::json!({"cfg": c2, "req": DbOp::Disconnect})); let _ = crate::core::remote::call(&r2, "db", serde_json::json!({"cfg": c2, "req": DbOp::SetPassword { password: String::new() }})); let _ = crate::core::remote::call(&r2, "db", serde_json::json!({"cfg": c2, "req": DbOp::SetSshPassword { password: String::new() }}));
+            std::thread::spawn(move || { let _ = crate::core::db::ops::call_there(&r2, &c2, &DbOp::SetPassword { password: pass });
+                if !ssh_pass.is_empty() { let _ = crate::core::db::ops::call_there(&r2, &c2, &DbOp::SetSshPassword { password: ssh_pass }); }
+                let r = crate::core::db::ops::call_there(&r2, &c2, &DbOp::Connect);
+                let _ = crate::core::db::ops::call_there(&r2, &c2, &DbOp::Disconnect); let _ = crate::core::db::ops::call_there(&r2, &c2, &DbOp::SetPassword { password: String::new() }); let _ = crate::core::db::ops::call_there(&r2, &c2, &DbOp::SetSshPassword { password: String::new() });
                 crate::core::remote::emit_db("test".into(), r); });
         } else {
             let sk = format!("{id}#ssh");

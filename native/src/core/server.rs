@@ -504,7 +504,7 @@ fn set_port(p: &str) -> Result<(), String> { let n: u16 = p.parse().map_err(|_| 
 /// Turn Claude's browser on (Playwright's Chromium installed first) or off. New sessions get it.
 pub fn set_browser(on: bool, on_line: impl Fn(String)) -> Result<String, String> {
     // (turning it on is the person's yes to it)
-    if on && !crate::core::browser::installed() { crate::core::installs::allow(&["browser"])?; crate::core::browser::install(&crate::core::installs::permit("browser")?, &|l| on_line(l.to_string()))?; }
+    if on && !crate::core::browser::installed() { crate::core::installs::allow(&["browser"])?; crate::core::browser::install(&crate::core::installs::permit("browser")?, &Default::default(), &|l| on_line(l.to_string()))?; }
     let mut c = load_cfg(); c.browser = on; save_cfg(&c)?;
     Ok(if on { format!("Claude has a browser here: sessions started from now on get it (headless Chromium, nothing kept). {}", if cfg!(target_os = "linux") { crate::core::browser::DEPS_HINT } else { "" }) } else { "Claude's browser is off here (from the next session on)".into() })
 }
@@ -514,7 +514,7 @@ fn browser_cmd(v: &str) -> Result<(), String> {
         "off" => { println!("{}", set_browser(false, |_| {})?); Ok(()) }
         "update" => {
             if crate::core::browser::version_here().as_deref() == Some(crate::core::browser::PLAYWRIGHT_VERSION) { println!("Claude's browser is up to date."); return Ok(()) }
-            crate::core::installs::allow(&["browser"])?; crate::core::browser::install(&crate::core::installs::permit("browser")?, &|l| println!("  {l}"))?; println!("Claude's browser is updated: sessions started from now on use it."); Ok(())
+            crate::core::installs::allow(&["browser"])?; crate::core::browser::install(&crate::core::installs::permit("browser")?, &Default::default(), &|l| println!("  {l}"))?; println!("Claude's browser is updated: sessions started from now on use it."); Ok(())
         }
         _ => { let on = load_cfg().browser; println!("Claude's browser: {}{}", if on { "on" } else { "off" }, crate::core::browser::missing().map(|m| format!(" ({m})")).unwrap_or_default()); Ok(()) }
     }

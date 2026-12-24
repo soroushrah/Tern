@@ -970,11 +970,26 @@ pub fn call_any(root: &str, op: &str, mut args: Value) -> Result<Value, String> 
     args["op"] = json!(op); args["root"] = json!(root);
     if !crate::core::remote::is_remote(root) { return host_call(&args) }
     let id = crate::core::remote::split(root).map(|x| x.0.to_string()).unwrap_or_default();
+    if matches!(op, "start" | "java_setup") { gate_there(root, op, &args)?; }
     let mut v = crate::core::remote::call(root, "dap", args)?;
     let to = |p: &str| if p.starts_with('/') { crate::core::remote::join(&id, p) } else { p.to_string() };
     if v["rev"].is_u64() { if let Ok(mut st) = serde_json::from_value::<State>(v.clone()) { st.map_paths(&to); v = json!(st); } }
     if op == "save_config" { if let Some(p) = v.as_str() { v = json!(to(p)); } }
     Ok(v)
+}
+/// (0.18.2) An older Tern there installs a small debugger by itself: when the one this start needs is not there, the
+/// person is asked here first.
+fn gate_there(root: &str, op: &str, a: &Value) -> Result<(), String> {
+    use crate::core::remote::{call, has_cap};
+    if has_cap(root, "asks_installs")? { return Ok(()) }
+    let ty = if op == "java_setup" { "java".to_string() } else if let Some(t) = a["config"]["type"].as_str() { t.to_string() } else {
+        let l = call(root, "dap", json!({"op": "configs", "root": root, "file": a["file"]}))?; let l = l["configs"].as_array().cloned().unwrap_or_default();
+        let c: Vec<ad::Config> = l.into_iter().filter_map(|c| serde_json::from_value(c).ok()).collect();
+        c.iter().find(|c| Some(c.name.as_str()) == a["name"].as_str()).or(c.first()).and_then(|c| c.json["type"].as_str()).unwrap_or("").to_string()
+    };
+    let Some(ad) = ad::adapter_for_type(&ty) else { return Ok(()) };
+    let there = call(root, "dap", json!({"op": "debuggers", "root": root})).ok().and_then(|v| v.as_array()?.iter().find(|x| x["id"] == ad.id).map(|x| x["found"].is_string()));
+    if there == Some(true) { Ok(()) } else { installs::gate(root, ad.recipe.id) }
 }
 pub fn state_any(root: &str, after: u64, ms: u64, con: u64) -> Result<State, String> { serde_json::from_value(call_any(root, "state", json!({"after": after, "ms": ms, "con": con}))?).map_err(|e| e.to_string()) }
 

@@ -18,6 +18,8 @@ fn what(e: Engine) -> Option<What> {
     }
 }
 
+/// The tool a type needs on the machine that opens it (core/installs.rs).
+pub fn needs(e: Engine) -> Option<&'static str> { what(e).map(|w| w.id) }
 /// Where the type's set-up stands on this machine: None when it needs nothing (ready); its state while it is set up
 /// (started when the person said yes to it and it is not here); else an error in plain words: not installed, or why
 /// the last set-up failed.

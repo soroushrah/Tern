@@ -81,6 +81,16 @@ pub async fn format_file(root: String, path: String) -> Result<String, String> {
     if o.status.success() { Ok(name) } else { Err(format!("{name}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))) }
 }
 
+/// Reformat a file of another machine there: the tool's name. (0.18.2) An older Tern there would install a missing
+/// formatter by itself: the person is asked here first. Waits.
+pub fn format_there(root: &str, path: &str) -> Result<String, String> {
+    use crate::core::remote::call;
+    let args = serde_json::json!({"root": root, "path": path});
+    let ext = Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if let Some(id) = formatter_tool(&ext) { if !call(path, "formatter_here", args.clone()).is_ok_and(|v| v.is_string()) { installs::gate(root, id)?; } }
+    Ok(call(path, "format", args)?["tool"].as_str().unwrap_or("the formatter").to_string())
+}
+
 pub fn formatter_name(root: String, path: String) -> Option<String> {
     formatter_for(Path::new(&root), Path::new(&path)).map(|(b, _)| Path::new(&b).file_name().unwrap().to_string_lossy().to_string())
 }

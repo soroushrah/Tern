@@ -588,6 +588,14 @@ pub fn copy_setup(id: &str) -> Result<String, String> {
     };
     Ok(if skipped.is_empty() { said } else { format!("{said}. Not copied: {}", skipped.join("; ")) })
 }
+/// Whether the machine of a path has a capability (proto::CAPS); waits until it is connected, as `call` does.
+pub fn has_cap(path: &str, cap: &str) -> Result<bool, String> {
+    let l = link(split(path).ok_or("not a folder of another machine")?.0)?;
+    #[cfg(test)] if let Some(older) = TEST_OLDER.lock().unwrap().as_ref() { if path.contains(older.as_str()) { return Ok(false) } }
+    rt().block_on(async { l.online(std::time::Duration::from_secs(5)).await })?; Ok(l.has(cap))
+}
+/// Tests: the machine whose paths hold this is an older Tern.
+#[cfg(test)] pub static TEST_OLDER: Mutex<Option<String>> = Mutex::new(None);
 pub fn call(path: &str, f: &str, mut args: serde_json::Value) -> Result<serde_json::Value, String> {
     let (id, _) = split(path).ok_or("not a folder of another machine")?;
     if let Some(o) = args.as_object_mut() { for v in o.values_mut() { if let Some(s) = v.as_str() { if is_remote(s) { *v = serde_json::Value::String(host_path(s)); } } } }
@@ -2862,7 +2870,7 @@ while read l; do :; done
             crate::core::browser::TEST_ON.store(false, std::sync::atomic::Ordering::SeqCst);
             // (0.17.0) nothing chosen on the device: this machine's Claude Code settings say the mode (none: Manual), and the model
             assert!(args2.contains("--permission-mode manual") && !args2.contains("--model") && !args2.contains("--effort"), "{args2}");
-            assert!(args2.contains(&format!("@playwright/mcp@{}", crate::core::browser::MCP_VERSION)) && args2.contains("tern-db") && args2.matches("--mcp-config").count() == 1, "{args2}");
+            assert!(args2.contains("@playwright/mcp/cli.js") && !args2.contains("npx") && args2.contains("tern-db") && args2.matches("--mcp-config").count() == 1, "{args2}");
             a.stop("ty2").await;
             // its conversation, served by the machine from Claude's transcript there
             let ch = std::path::PathBuf::from(crate::backend::extras::claude_home());

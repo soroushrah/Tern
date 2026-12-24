@@ -637,7 +637,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let on = args["on"].as_bool().unwrap_or(true);
             // installing takes a minute or more: it goes on here, and every project's people hear when it is ready
             if on && !crate::core::browser::installed() {
-                if !crate::core::browser::have_npx() { return Err("Node.js (npx) is not installed on this server: install Node.js 18 or newer there, then try again".into()) }
+                if let Err(e) = blocking(|| Ok::<_, String>(crate::core::browser::node_ok())).await? { return Err(format!("On this server: {e}")) }
                 let i2 = inner.clone();
                 std::thread::spawn(move || {
                     let r = crate::core::server::set_browser(true, |_| {});
@@ -2150,7 +2150,7 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         "formatter_here" => json!(files::formatters::formatter_for(std::path::Path::new(&s("root")), std::path::Path::new(&s("path"))).map(|x| x.0)),
         "lsp_install" => json!(crate::core::lsp_recipes::install_start(&s("group"), &s("root"))?),
         // (0.18.2) the tools of this machine: what is here, the question, the person's answer (core/installs.rs)
-        "tools" => crate::core::installs::host_call(a)?,
+        "installs" => crate::core::installs::host_call(a)?,
         "lsp_install_state" => json!(crate::core::lsp_recipes::install_state(&s("group"))),
         "lsp_install_cancel" => { if b("force") { crate::core::lsp_recipes::install_cancel_now(&s("group")); } else { crate::core::lsp_recipes::install_cancel(&s("group")); } json!(true) }
         "lsp_report" => crate::core::lsp_recipes::report(&s("root"), &s("java_home")),

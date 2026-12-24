@@ -270,7 +270,7 @@ impl Workspace {
                 // the save just made goes first (the formatter reads the file there)
                 let t0 = std::time::Instant::now();
                 while crate::core::remote::saving(&p2) && t0.elapsed() < std::time::Duration::from_secs(20) { std::thread::sleep(std::time::Duration::from_millis(50)); }
-                crate::core::remote::call(&p2, "format", json!({"root": r2, "path": p2}))
+                crate::core::files::formatters::format_there(&r2, &p2)
             }).await;
             let _ = w.update(cx, |w, cx| { match r {
                 Ok(v) => {
@@ -278,7 +278,7 @@ impl Workspace {
                     // (the save that went first may not be answered yet: text equal to what was sent counts as saved)
                     let sent_now = w.editors.docs.get(&path).is_some_and(|d| { let t = d.state.read(cx).value().to_string(); w.editors.sent.get(&path).is_some_and(|v| v.iter().any(|s| *s == t)) });
                     if w.editors.docs.contains_key(&path) && (!w.editors.is_dirty(&path, cx) || sent_now) { w.remote.take_theirs.insert(path.clone()); crate::core::remote::read_async(&path); }
-                    w.flash(&format!("Formatted with {}", v["tool"].as_str().unwrap_or("the formatter")), cx);
+                    w.flash(&format!("Formatted with {}", v), cx);
                 }
                 Err(e) => w.flash(&e.chars().take(140).collect::<String>(), cx) } w.refresh_git(); cx.notify(); });
         }).detach();

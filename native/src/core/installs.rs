@@ -6,7 +6,7 @@
 //!
 //! The answers are the machine's, in `~/.tern/installs.json` where the tools run: yes counts for every project there,
 //! "Not now" for one project, "Don't ask again" for the language. A project on another machine asks that machine (the
-//! host op `tools`). The window only shows `question`, `list` and `state`, and passes the person's answer on.
+//! host op `installs`). The window only shows `question`, `list` and `state`, and passes the person's answer on.
 use super::lsp_recipes::{self, InstallState, Recipe};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -97,6 +97,8 @@ pub struct Book {
     #[serde(default)] pub have: BTreeMap<String, String>,
     /// the tool chosen where a language has several (its group → the tool)
     #[serde(default)] pub engine: BTreeMap<String, String>,
+    /// other machines with an older Tern, which installs by itself: the tools the person said yes to there (`gate`)
+    #[serde(default)] pub there: BTreeMap<String, BTreeSet<String>>,
 }
 /// (a list of projects never grows without end: the oldest go)
 const MOST_PROJECTS: usize = 500;
@@ -162,7 +164,7 @@ pub fn permit(id: &str) -> Result<Permit, String> {
 /// What is said where a tool is missing that the person was not asked for, or said no to.
 pub fn not_here(p: &Part) -> String { format!("{} is not installed on this machine ({}, from {}). Tern installs nothing by itself: Settings → Languages & Tools → {}", p.label, p.size, p.from, p.label) }
 /// The tool an error of `permit` is about: the window offers Install for it.
-pub fn wanted(err: &str) -> Option<&'static Part> { PARTS.iter().find(|p| err.contains(&not_here(p))) }
+pub fn wanted(err: &str) -> Option<&'static Part> { PARTS.iter().find(|p| err.contains(&not_here(p)) || err.contains(&older_there(p))) }
 
 // ---------------------------------------------------------------------------------------------------- setting one up
 /// A set-up here: its state, its cancel flag, and how many wait for it (each start counts one, each cancel takes one
@@ -232,7 +234,7 @@ fn set_up(permit: &Permit, id: &str, root: &str, cancel: &AtomicBool, step: &dyn
     match id {
         "duckdb" => super::db::duckget::install(permit, cancel, step),
         "oracle" => super::db::ora::install(permit, cancel, step),
-        "browser" => super::browser::install(permit, step),
+        "browser" => super::browser::install(permit, cancel, step),
         _ => Err(format!("Tern has no tool \"{id}\"")),
     }
 }
@@ -289,6 +291,12 @@ pub fn question(root: &str, lang: &str, again: bool) -> Value {
     let parts: Vec<Value> = PARTS.iter().filter(|p| p.lang == lang && !ours(p.id)).map(|p| { let mut v = row(p, &b, root); v["suggested"] = json!(want.contains(&p.id)); v }).collect();
     json!({"lang": lang, "name": lang_name(lang), "parts": parts})
 }
+/// The question for one tool that is missing (a debugger, a formatter), with the language's others under Choose….
+fn question_of(root: &str, id: &str) -> Value {
+    let (b, lang) = (book(), part_of(id).map_or("", |p| p.lang));
+    let parts: Vec<Value> = PARTS.iter().filter(|p| p.lang == lang && !ours(p.id)).map(|p| { let mut v = row(p, &b, root); v["suggested"] = json!(p.id == id); v }).collect();
+    json!({"lang": lang, "name": lang_name(lang), "parts": parts})
+}
 /// The tools of a language this project needs and this machine does not have.
 fn needed(root: &str, lang: &str) -> Vec<&'static str> {
     let mut out = vec![];
@@ -309,8 +317,45 @@ pub const OLDER: &str = "The other machine runs an older Tern: update Tern there
 /// `remove`, `off`. Waits: not for the window's thread.
 pub fn ask(root: &str, what: &str, mut args: Value) -> Result<Value, String> {
     args["do"] = json!(what); args["root"] = json!(root);
-    if super::remote::is_remote(root) { return super::remote::call(root, "tools", args).map_err(|e| if e.contains("does not know") { OLDER.into() } else { e }) }
-    host_call(&args)
+    if !super::remote::is_remote(root) { return host_call(&args) }
+    if super::remote::has_cap(root, "asks_installs")? { super::remote::call(root, "installs", args) } else { older(root, what, &args) }
+}
+/// (0.18.2) **An older Tern on another machine installs by itself** what a request needs (a debugger, a formatter, a
+/// database engine). Asked before every such request: Ok on this machine, on one whose Tern asks itself, and where the
+/// person said yes here; else the question's words (`wanted` finds the tool, as after a refusal of the machine's own).
+pub fn gate(root: &str, id: &str) -> Result<(), String> {
+    let (Some((machine, _)), Some(p)) = (super::remote::split(root), part_of(id)) else { return Ok(()) };
+    if super::remote::has_cap(root, "asks_installs")? || book().there.get(machine).is_some_and(|l| l.contains(id)) { return Ok(()) }
+    Err(older_there(p))
+}
+fn older_there(p: &Part) -> String { format!("{} may be missing on that machine, and its older Tern would install it by itself ({}, from {}): update Tern there, or press Install", p.label, p.size, p.from) }
+/// The engine an older Tern sets up for a language's group.
+fn older_engine(group: &str) -> Option<&'static str> {
+    match lsp_recipes::group_of_lang(group) { "php" => Some("intelephense"), "py" => Some("basedpyright"), g => lsp_recipes::recipe(g).map(|r| r.id) }
+}
+/// `ask` for a machine with an older Tern: the question and its answer are this device's.
+fn older(root: &str, what: &str, a: &Value) -> Result<Value, String> {
+    let s = |k: &str| a[k].as_str().unwrap_or(""); let lang = s("lang");
+    let machine = super::remote::split(root).map_or("", |x| x.0).to_string(); let never_key = format!("{machine}/{lang}");
+    let yes = |ids: Vec<String>| change(|b| { b.there.entry(machine.clone()).or_default().extend(ids.into_iter().filter(|i| part_of(i).is_some())); }).map(|_| json!(true));
+    match what {
+        "question" => {
+            let b = book();
+            if a["again"] != true && (b.never.contains(&never_key) || b.not_now.get(lang).is_some_and(|l| l.iter().any(|r| r == root))) { return Ok(Value::Null) }
+            let want: Vec<&str> = match s("id") { "" => lsp_recipes::groups().filter(|g| older_engine(g).and_then(part_of).is_some_and(|p| p.lang == lang)).filter_map(older_engine).collect(), id => vec![id] };
+            let parts: Vec<Value> = want.iter().filter_map(|i| part_of(i)).map(|p| { let mut v = row(p, &b, root); v["here"] = Value::Null; v["job"] = Value::Null; v["suggested"] = json!(true); v }).collect();
+            Ok(if parts.is_empty() { Value::Null } else { json!({"lang": lang, "name": lang_name(lang), "parts": parts, "older": true}) })
+        }
+        "answer" => match s("answer") {
+            "yes" => yes(a["ids"].as_array().into_iter().flatten().filter_map(|i| i.as_str().map(str::to_string)).collect()),
+            "not_now" => { not_now(lang, root)?; Ok(json!(true)) }
+            "never" => { change(|b| { b.never.insert(never_key); })?; Ok(json!(true)) }
+            x => Err(format!("\"{x}\" is no answer")),
+        },
+        "allow" => yes(match older_engine(s("group")).filter(|_| !s("group").is_empty()) { Some(e) => vec![e.to_string()], None => vec![s("id").to_string()] }),
+        "allowed" => Ok(json!(older_engine(s("group")).is_some_and(|e| book().there.get(&machine).is_some_and(|l| l.contains(e))))),
+        _ => Err(OLDER.into()),
+    }
 }
 /// The host's side of `ask`.
 pub fn host_call(a: &Value) -> Result<Value, String> {
@@ -318,7 +363,8 @@ pub fn host_call(a: &Value) -> Result<Value, String> {
     let (id, root, lang) = (s("id"), s("root"), s("lang"));
     Ok(match s("do") {
         "list" => list(root),
-        "question" => question(root, lang, a["again"] == true),
+        // ("id": the one tool a request needed; else the language's helpers)
+        "question" => { let mut q = question(root, lang, a["again"] == true); if q.is_null() && a["again"] == true && part_of(id).is_some_and(|p| !ours(p.id)) { q = question_of(root, id) } q }
         // the person's answer: "yes" with the tools they chose, "not_now", "never"
         "answer" => match s("answer") {
             "yes" => { let ids: Vec<&str> = a["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).collect(); allow(&ids)?; json!(ids.iter().map(|i| start(i, root)).collect::<Result<Vec<_>, _>>()?) }
@@ -335,7 +381,7 @@ pub fn host_call(a: &Value) -> Result<Value, String> {
         "cancel" => { cancel(id, a["now"] == true); json!(true) }
         "remove" => { remove(id)?; json!(true) }
         "off" => { set_off(id, root, a["off"] == true)?; json!(true) }
-        x => return Err(format!("this Tern does not know \"tools {x}\"")),
+        x => return Err(format!("this Tern does not know \"installs {x}\"")),
     })
 }
 /// Whether `dir` holds nothing but what Tern put there: only then a folder is removed whole.
@@ -432,6 +478,36 @@ mod tests {
         assert!(!is_off("svelte-ls", &a));
     }
 
+    /// (0.18.2) A project on another machine asks that machine; one with an older Tern, which installs by itself, is
+    /// asked for nothing that could install before the person said yes here, tool by tool.
+    #[test]
+    fn an_older_machine_is_asked_for_nothing_that_installs_before_the_yes() {
+        use crate::core::remote::{self, testkit, TEST_OLDER};
+        let _g = testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = testkit::home("installs", "/usr/bin/false"); let root = remote::join(&home.id, &home.dir.to_string_lossy());
+        // its Tern asks itself: its own list and question, and the request goes on (Settings' tools check is another call)
+        assert_eq!(ask(&root, "list", json!({})).unwrap().as_array().map(Vec::len), Some(PARTS.len()));
+        assert!(remote::call(&root, "tools", json!({})).unwrap().as_array().is_some_and(|t| t.iter().all(|t| t["size"].is_null())));
+        assert_eq!((gate(&root, "duckdb"), gate("/here", "duckdb")), (Ok(()), Ok(())));
+        *TEST_OLDER.lock().unwrap() = Some(home.id.clone());
+        let e = gate(&root, "duckdb").unwrap_err(); assert_eq!(wanted(&e).map(|p| p.id), Some("duckdb"), "{e}");
+        let cfg: crate::core::db::config::DbConn = serde_json::from_value(json!({"id": "d", "name": "d", "engine": "duckdb", "host": "x.duckdb"})).unwrap();
+        assert_eq!(crate::core::db::ops::call_there(&root, &cfg, &crate::core::db::ops::DbOp::Connect).unwrap_err(), e, "the machine never hears of it");
+        std::fs::create_dir_all(home.dir.join("p")).unwrap(); std::fs::write(home.dir.join("p/a.css"), "a{}").unwrap();
+        let css = format!("{root}/p/a.css"); let format = || crate::core::files::formatters::format_there(&format!("{root}/p"), &css);
+        if remote::call(&css, "formatter_here", json!({"root": format!("{root}/p"), "path": css})).is_ok_and(|v| v.is_null()) { assert_eq!(wanted(&format().unwrap_err()).map(|p| p.id), Some("prettier")); }
+        let q = ask(&root, "question", json!({"lang": "duckdb", "id": "duckdb"})).unwrap();
+        assert_eq!((q["older"].as_bool(), q["parts"][0]["id"].as_str()), (Some(true), Some("duckdb")));
+        assert_eq!(ask(&root, "question", json!({"lang": "php"})).unwrap()["parts"][0]["id"], "intelephense", "what that Tern would set up");
+        ask(&root, "answer", json!({"lang": "duckdb", "answer": "yes", "ids": ["duckdb"]})).unwrap(); assert_eq!(gate(&root, "duckdb"), Ok(()));
+        ask(&root, "answer", json!({"lang": "oracle", "answer": "never"})).unwrap();
+        assert!(ask(&root, "question", json!({"lang": "oracle", "id": "oracle"})).unwrap().is_null() && gate(&root, "oracle").is_err() && !book().never.contains("oracle"), "never there; this machine still asks");
+        assert_eq!((ask(&root, "allowed", json!({"group": "php"})), ask(&root, "allow", json!({"group": "php"})), ask(&root, "allowed", json!({"group": "php"}))), (Ok(json!(false)), Ok(json!(true)), Ok(json!(true))));
+        assert_eq!(ask(&root, "list", json!({})).unwrap_err(), OLDER);
+        *TEST_OLDER.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&home.dir);
+    }
+
     /// **The owner's strictest rule:** no code downloads or installs a tool past this module. The compiler holds most of
     /// it (`http::download*`, `lsp_recipes::install`, `browser::install` want a `Permit`); this looks for a new way
     /// around: a package manager or a downloader started from any other file. A place that only shows a command to the
@@ -442,7 +518,7 @@ mod tests {
         const KNOWN: &[(&str, &str)] = &[
             ("core/installs.rs", "the gate"),
             ("core/lsp_recipes.rs", "its package managers: `install` wants the Permit"),
-            ("core/browser.rs", "`install` wants the Permit; Claude's session runs the version that was set up"),
+            ("core/browser.rs", "`install` wants the Permit; Claude's session runs Tern's own copy"),
             ("core/dap_adapters.rs", "recipes; the words of what to do by hand"),
             ("core/files/formatters.rs", "recipes"),
             ("core/update.rs", "Update Tern: the person's click"), ("core/server_svc.rs", "Tern Server's own update: asked for, or Settings' switch"),

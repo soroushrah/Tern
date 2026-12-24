@@ -23,7 +23,8 @@ pub const MAX_PRE: u32 = 16 * 1024;
 /// "mcp_connectors" (0.13.0): connectors are MCP servers (conn_add takes a pasted entry, conn_try lists its tools,
 /// conn_delete), "Tell me while I am away" is a webhook, an automation's "when" can be a session finishing. (0.13.0)
 /// "server_auto" is no longer said: the older automations of steps are gone.
-pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe", "auto_answers", "text_files", "server_team", "typed_start", "conversations", "machine_load", "agents2", "auto2_set_on", "mcp_connectors", "now_clear"];
+/// "asks_installs" (0.18.2): the machine installs no tool without a person's yes, and answers the call installs.
+pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe", "auto_answers", "text_files", "server_team", "typed_start", "conversations", "machine_load", "agents2", "auto2_set_on", "mcp_connectors", "now_clear", "asks_installs"];
 pub fn caps() -> Vec<String> { CAPS.iter().map(|c| c.to_string()).collect() }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

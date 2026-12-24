@@ -49,7 +49,8 @@ Words never change meaning. Current words: `tolerant`, `caps`, `fs_changes`, `wr
 conversation), `machine_load` (it says its load and disk), `agents2` (runs and automations: the machine's queue, its
 automations and connectors), `auto2_set_on` (On / Off alone), `mcp_connectors` (0.13.0: connectors are plain MCP
 servers, added from a pasted entry; "Tell me while I am away" is a webhook; an automation can start when a session
-finishes). `server_auto` (the older automations of steps) is no longer said since 0.13.0; its calls are gone.
+finishes), `asks_installs` (0.18.2: the destination installs no tool without a person's yes and answers `installs`; a
+device asks the person itself before it sends one without this word a request that could install). `server_auto` (the older automations of steps) is no longer said since 0.13.0; its calls are gone.
 
 ## Letting a device in
 
@@ -147,7 +148,8 @@ Paths are the destination's own (absolute). `text_hash(t)` = `"s1:" + hex(SHA-25
 - **The person:** `my_key` (their Claude API key, held in memory only), `my_zone` (their time zone), `usage`.
 - **The machine:** `health` (Claude Code installed, version, signed in), `update`, `run_info`, `shell`, `trust`,
   `claude_setup_put` (owners), `checkpoint_create` / `checkpoint_restore` / `checkpoint_files`, `commit`,
-  `lsp_server`, `db`, `dbstore`, `docker`, `tool_reply`.
+  `lsp_server`, `db`, `dbstore`, `docker`, `tool_reply`, `installs` (the tools there: list, question, answer, start,
+  state, cancel, remove, off, engine).
 
 Each call's arguments and answer are in `host.rs` (`handle` and `call`); an unknown `f` answers an error.
 

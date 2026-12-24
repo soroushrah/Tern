@@ -275,7 +275,7 @@ pub fn login_path() -> String {
         full.split(':').chain(shell.split(':')).filter(|d| !d.is_empty() && seen.insert(d.to_string())).collect::<Vec<_>>().join(":")
     }).clone()
 }
-fn on_path(path_env: &str, bin: &str) -> Option<PathBuf> { path_env.split(':').map(|d| Path::new(d).join(bin)).find(|p| p.is_file()) }
+pub(in crate::core) fn on_path(path_env: &str, bin: &str) -> Option<PathBuf> { path_env.split(':').map(|d| Path::new(d).join(bin)).find(|p| p.is_file()) }
 /// Where Tern's own install of a recipe puts each of its programs: the package managers' folders, and for a download
 /// its folder `<dir>/<group>/` with the program where the release file has it (clangd: `clangd_<ver>/bin/clangd`).
 fn tern_bins(r: &Recipe, dir: &Path) -> Vec<PathBuf> {
@@ -702,7 +702,7 @@ fn folder_lock(folder: &Path) -> Arc<Mutex<()>> {
 }
 
 /// A command's run, its output kept for the error; stopped when cancelled.
-fn run(cmd: &str, args: &[&str], cwd: &Path, env: &[(&str, String)], cancel: &std::sync::atomic::AtomicBool) -> Result<String, String> {
+pub(in crate::core) fn run(cmd: &str, args: &[&str], cwd: &Path, env: &[(&str, String)], cancel: &std::sync::atomic::AtomicBool) -> Result<String, String> {
     let mut c = Command::new(cmd); c.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     for (k, v) in env { c.env(k, v); }
     let mut child = c.spawn().map_err(|e| format!("{cmd}: {e}"))?;
