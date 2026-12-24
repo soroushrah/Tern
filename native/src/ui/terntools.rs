@@ -221,7 +221,7 @@ impl Workspace {
                     }
                 }
             }
-            "tern_files" => reply(self.tool_files(&root, &a, cx)),
+            "tern_files" => self.tool_files(&root, &a, cx, reply),
             "tern_action" => {
                 let id = a["id"].as_str().unwrap_or("");
                 if !ACTIONS.contains(&id) { return reply(Err(format!("Not one of the commands you may run: {}", ACTIONS.join(", ")))) }
@@ -355,7 +355,11 @@ impl Workspace {
         }).detach();
     }
 
-    pub(crate) fn tool_files(&mut self, root: &str, a: &Value, cx: &mut Context<Self>) -> Result<String, String> {
+    pub(crate) fn tool_files(&mut self, root: &str, a: &Value, cx: &mut Context<Self>, reply: impl Fn(Result<String, String>) + Clone + 'static) {
+        let r = self.tool_files_now(root, a, cx, reply.clone()); if let Some(r) = r.transpose() { reply(r); }
+    }
+    /// (Ok(None): answered later, a language helper changes the imports with the move)
+    fn tool_files_now(&mut self, root: &str, a: &Value, cx: &mut Context<Self>, reply: impl Fn(Result<String, String>) + Clone + 'static) -> Result<Option<String>, String> {
         let paths: Vec<String> = a["paths"].as_array().map(|v| v.iter().filter_map(|x| x.as_str()).map(|x| Self::tool_path(root, x)).collect()).unwrap_or_default();
         if paths.is_empty() { return Err("Give paths".into()) }
         let base = crate::core::remote::split(root).map(|x| x.1.to_string()).unwrap_or(root.to_string());
@@ -372,7 +376,7 @@ impl Workspace {
                 let done: Vec<(String, String)> = serde_json::from_value(crate::core::xfer::op(&paths[0], serde_json::json!({"op": "trash", "paths": paths}))?).map_err(|e| e.to_string())?;
                 let n = done.len(); self.files.undo.push(done); self.files_gone(&paths, &[], cx); self.reload_dirs(&paths.iter().map(|p| parent(p)).collect::<Vec<_>>());
                 self.flash(&format!("Claude moved {n} item{} to the Trash · ⌘Z in the tree puts {} back", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" }), cx);
-                Ok(format!("Moved {n} item(s) to the Trash (the user can put them back)"))
+                Ok(Some(format!("Moved {n} item(s) to the Trash (the user can put them back)")))
             }
             "rename" | "move" => {
                 let to = a["to"].as_str().filter(|s| !s.is_empty()).ok_or("Give `to`")?;
@@ -382,14 +386,18 @@ impl Workspace {
                     vec![(paths[0].clone(), t)]
                 } else { let d = Self::tool_path(root, to); paths.iter().map(|p| (p.clone(), format!("{d}/{}", crate::core::xfer::base(p)))).collect() };
                 if let Some(out) = pairs.iter().find(|x| !inside(&x.1)) { return Err(format!("{} is not in this project", Self::claude_path(&out.1))) }
-                let mut dirs = vec![];
-                for (f, t) in &pairs {
-                    if a["op"] == "move" { let _ = crate::core::xfer::op(t, serde_json::json!({"op": "new_dir", "path": parent(t)})); }
-                    crate::core::xfer::op(f, serde_json::json!({"op": "rename", "from": f, "to": t}))?;
-                    self.files_moved(f, t, cx); dirs.push(parent(f)); dirs.push(parent(t));
-                }
-                self.reload_dirs(&dirs);
-                Ok(pairs.iter().map(|(f, t)| format!("{} → {}", Self::claude_path(f), Self::claude_path(t))).collect::<Vec<_>>().join("\n"))
+                let list = pairs.iter().map(|(f, t)| format!("{} → {}", Self::claude_path(f), Self::claude_path(t))).collect::<Vec<_>>().join("\n");
+                let (mv, l2, r2, p2) = (a["op"] == "move", list.clone(), reply.clone(), pairs.clone());
+                self.move_with_helpers(pairs, if mv { "Moved" } else { "Renamed" }, cx, move |w, cx| {
+                    let mut dirs = vec![];
+                    let r = p2.iter().try_for_each(|(f, t)| -> Result<(), String> {
+                        if mv { let _ = crate::core::xfer::op(t, serde_json::json!({"op": "new_dir", "path": parent(t)})); }
+                        crate::core::xfer::op(f, serde_json::json!({"op": "rename", "from": f, "to": t}))?;
+                        w.files_moved(f, t, cx); dirs.push(parent(f)); dirs.push(parent(t)); Ok(())
+                    });
+                    w.reload_dirs(&dirs); reply(r.map(|_| list));
+                }, move |r, _, _| r2(r.map(|_| format!("{l2}\nThe language helper changed the imports that name them"))));
+                Ok(None)
             }
             _ => Err("op: move, rename or trash".into()),
         }

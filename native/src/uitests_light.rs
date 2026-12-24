@@ -56,7 +56,7 @@ fn bars_and_structure_end_with_the_last_text(cx: &mut TestAppContext) {
 fn unsaved_text_stays_when_its_file_goes(cx: &mut TestAppContext) {
     let (h, ws, r) = ex_open(cx, "stays", &[("d/a.txt", "one\n"), ("d/b.txt", "two\n"), ("c.txt", "three\n")], "classic"); let p = |n: &str| format!("{r}/{n}");
     cx.update(|cx| ws.update(cx, |w, _| w.saved.settings.auto_save = false));
-    let trash = |cx: &mut TestAppContext, n: &str| cx.update(|cx| ws.update(cx, |w, cx| w.tool_files(&r, &serde_json::json!({"op": "trash", "paths": [n]}), cx)));
+    let trash = |cx: &mut TestAppContext, n: &str| cx.update(|cx| ws.update(cx, |w, cx| { let got = std::rc::Rc::new(std::cell::RefCell::new(None)); let g = got.clone(); w.tool_files(&r, &serde_json::json!({"op": "trash", "paths": [n]}), cx, move |r| *g.borrow_mut() = Some(r)); let r = got.borrow_mut().take(); r.expect("answered at once") }));
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&p("d/a.txt"), window, cx))).unwrap(); frame(cx, h); typed(cx, h, &ws, &p("d/a.txt"), 0, "mine ");
     // the file, and the folder it is in
     for n in ["d/a.txt", "d"] { let e = trash(cx, n).unwrap_err(); assert!(e.contains("unsaved text in") && e.contains("d/a.txt"), "{e}"); assert!(std::path::Path::new(&p("d/a.txt")).exists()); }

@@ -436,9 +436,9 @@ impl Workspace {
                 self.lang.report = None;
             }
             // a server asks the editor to change files (a quick fix's command)
-            Event::ApplyEdit(edit, reply) => { self.lang.edits.push((edit, reply)); }
-            // (0.18.2) a page or a file it asks to show (with a window: draw_langs)
-            Event::Show(p, reply) => { self.lang.shows.push((p, reply)); }
+            Event::ApplyEdit(edit, reply) => { self.lang.edits.push(crate::ui::langui::HelperEdit { edit, said: "", then: Box::new(move |r, _, _| reply.applied(r.err().as_deref())) }); Self::helpers_soon(cx); }
+            // (0.18.2) a page or a file it asks to show (ui/langui.rs, helpers_now)
+            Event::Show(p, reply) => { self.lang.shows.push((p, reply)); Self::helpers_soon(cx); }
             // (its messages and how far it is are kept: Hub::said, Hub::message, Hub::reading. A question with choices is answered
             // here as closed until the window shows them)
             Event::Said(id) => { self.lsp.answer(id, None); return }

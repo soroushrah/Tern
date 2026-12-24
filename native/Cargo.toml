@@ -26,6 +26,8 @@ portable-pty = "0.9"
 base64 = "0.23"
 flate2 = "1"
 ignore = "0.4.35"
+# (the same crate `ignore` brings: which files an engine wants to hear of when they are renamed)
+globset = "0.4"
 # Search Everywhere's fuzzy ranking (Helix's matcher) and Find in Files (ripgrep's own search crates), run where the project is
 nucleo-matcher = "0.3"
 grep-searcher = "0.1"

@@ -559,6 +559,15 @@ fn may_auto_install(installs: &mut HashMap<String, Option<std::time::Instant>>, 
         _ => false,
     }
 }
+/// The renamed files a server wants to hear of (`op`: `willRename`, `didRename`), as it registered.
+fn files_param(s: &Server, op: &str, moves: &[(String, String, bool)]) -> Option<Value> {
+    let c = s.caps.lock().unwrap(); let filters = c["workspace"]["fileOperations"][op]["filters"].as_array()?;
+    let globs: Vec<(Option<bool>, globset::GlobMatcher)> = filters.iter().filter(|f| f["scheme"].as_str().is_none_or(|x| x == "file")).filter_map(|f| {
+        let p = &f["pattern"]; let g = globset::GlobBuilder::new(p["glob"].as_str()?).literal_separator(true).case_insensitive(p["options"]["ignoreCase"] == true).build().ok()?.compile_matcher();
+        Some((match p["matches"].as_str() { Some("file") => Some(false), Some("folder") => Some(true), _ => None }, g)) }).collect();
+    let files: Vec<Value> = moves.iter().filter(|(f, _, dir)| { let p = super::remote::split(f).map_or(f.as_str(), |x| x.1); globs.iter().any(|(d, g)| d.is_none_or(|d| d == *dir) && g.is_match(p)) }).map(|(f, t, _)| json!({"oldUri": uri_of(f), "newUri": uri_of(t)})).collect();
+    (!files.is_empty()).then(|| json!({"files": files}))
+}
 /// The problems a server was asked for are kept beside the ones it sends by itself (rust-analyzer does both).
 fn asked_key(key: &str) -> String { format!("{key}#asked") }
 /// A server's (errors, warnings) in a list of diagnostics (no severity counts as an error, as the Problems list sorts).
@@ -935,6 +944,18 @@ impl Hub {
         let m = self.servers.lock().unwrap();
         m.iter().filter(|(k, _)| k.rsplit_once("::").is_some_and(|(r, gr)| gr == g && path.starts_with(&format!("{}/", r.trim_end_matches('/'))))).max_by_key(|(k, _)| k.len()).map(|(_, s)| s.clone())
     }
+    /// (0.18.2) Files that are about to be renamed or moved (from, to, is a folder): the engines that want to change the project's
+    /// texts for it (imports) are asked first. None: none of them does, nothing is waited for. The answer waits up to 5 s: not for
+    /// the window's thread.
+    pub fn will_rename(&self, root: &str, moves: &[(String, String, bool)]) -> Option<impl FnOnce() -> Option<Value> + Send + use<>> {
+        let asked: Vec<Answer> = self.running(root).into_iter().filter_map(|(_, s)| { let f = files_param(&s, "willRename", moves)?; Some(s.request("workspace/willRenameFiles", f)) }).collect();
+        (!asked.is_empty()).then(|| move || { let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            // (the first one that has changes: two engines of one language would make them twice)
+            asked.into_iter().find_map(|mut a| loop { match a.try_recv() { Ok(None) if std::time::Instant::now() < end => std::thread::sleep(std::time::Duration::from_millis(5)), Ok(Some(Ok(v))) => return (!edit_versions(&v).is_empty()).then_some(v), _ => return None } })
+        })
+    }
+    /// They were renamed or moved.
+    pub fn did_rename(&self, root: &str, moves: &[(String, String, bool)]) { for (_, s) in self.running(root) { if let Some(f) = files_param(&s, "didRename", moves) { s.notify("workspace/didRenameFiles", f); } } }
     /// A file's tab closed: every server that has it open is told (didClose); it reads the file from disk again.
     pub fn closed(&self, path: &str) { let all: Vec<Arc<Server>> = self.servers.lock().unwrap().values().cloned().collect(); for s in all { s.close(path); } }
     /// A server's problems leave the list with it.
@@ -1076,7 +1097,7 @@ while True:
     if meth == 'test/never': continue
     if meth == 'initialize':
         sync = 1 if os.path.exists(os.path.join(os.path.dirname(LOG), 'sync-full')) else 2
-        root = path(p['rootUri']); send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'capabilities': {'textDocumentSync': {'openClose': True, 'change': sync}, 'definitionProvider': True, 'renameProvider': True, 'referencesProvider': True, 'codeActionProvider': True, 'documentFormattingProvider': True, 'typeDefinitionProvider': True, 'callHierarchyProvider': True, 'inlayHintProvider': True, **({'diagnosticProvider': {'interFileDependencies': True, 'workspaceDiagnostics': False}} if os.path.exists(os.path.join(os.path.dirname(LOG), 'pull')) else {})}}})
+        root = path(p['rootUri']); send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'capabilities': {'textDocumentSync': {'openClose': True, 'change': sync}, 'definitionProvider': True, 'renameProvider': True, 'referencesProvider': True, 'codeActionProvider': True, 'documentFormattingProvider': True, 'typeDefinitionProvider': True, 'callHierarchyProvider': True, 'inlayHintProvider': True, **({'diagnosticProvider': {'interFileDependencies': True, 'workspaceDiagnostics': False}} if os.path.exists(os.path.join(os.path.dirname(LOG), 'pull')) else {}), 'workspace': {'fileOperations': {k: {'filters': [{'scheme': 'file', 'pattern': {'glob': '**/*.{php,inc}', 'matches': 'file'}}]} for k in ('willRename', 'didRename')}}}}})
     elif meth == 'textDocument/didOpen':
         docs[td['uri']] = td['text']
         send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {'uri': uri(path(td['uri'])), 'diagnostics': [{'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 1}}, 'message': 'seen'}]}})
@@ -1120,6 +1141,16 @@ while True:
         send({'jsonrpc': '2.0', 'id': m['id'], 'result': res})
     elif meth == 'textDocument/diagnostic':
         send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'kind': 'full', 'items': [{'range': r, 'message': 'wrong'} for r in occ(docs.get(td['uri'], ''), 'wrong')]}})
+    elif meth == 'workspace/willRenameFiles':
+        # every `use <old name>;` of the project follows
+        ch = {}
+        for f in p['files']:
+            a, b = [os.path.splitext(os.path.basename(path(f[k])))[0] for k in ('oldUri', 'newUri')]
+            for dp, _, fs in os.walk(root):
+                for n in fs:
+                    e = [{'range': r, 'newText': b} for r in occ(open(os.path.join(dp, n), encoding='utf-8').read(), a)] if n.endswith('.php') else []
+                    if e: ch.setdefault(uri(os.path.join(dp, n)), []).extend(e)
+        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'changes': ch} if ch else None})
     elif meth == 'textDocument/didClose': docs.pop(td['uri'], None)
     elif meth == 'test/crash': sys.exit(3)
     elif meth == 'exit': sys.exit(0)

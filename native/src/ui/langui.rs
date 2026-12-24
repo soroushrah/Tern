@@ -24,6 +24,8 @@ use std::sync::Arc;
 /// A file's structure as last read, for the text it was read from (an edit makes another rope: read again).
 pub struct Outline { pub text: Rope, pub items: Arc<Vec<Item>> }
 
+/// (0.18.2) A helper's changes to make, what the message says ("Renamed"), and who hears what became of it.
+pub struct HelperEdit { pub edit: Value, pub said: &'static str, pub then: Box<dyn FnOnce(Result<usize, String>, &mut Workspace, &mut Context<Workspace>)> }
 #[derive(Default)]
 pub struct LangUi {
     /// each open file's structure (breadcrumbs, File Structure); read again a moment after an edit
@@ -39,7 +41,7 @@ pub struct LangUi {
     mem_at: Option<std::time::Instant>,
     mem_pending: bool,
     /// edits a language server asked for (`workspace/applyEdit`), made at the next frame (the editors need the window)
-    pub edits: Vec<(Value, lsp::Reply)>,
+    pub edits: Vec<HelperEdit>,
     /// (0.18.2) pages and files a helper asks to show
     pub shows: Vec<(Value, lsp::Reply)>,
     /// (0.9.1) Settings → Editor "Inlay hints" (the editors' providers read it), changed in Settings since the last frame
@@ -100,9 +102,12 @@ impl Workspace {
         }
         self.hints_follow_scroll(cx);
         self.rt_check(cx);
+    }
+    /// What the helpers ask the window to do, now (also while it is hidden: nothing here waits for a drawing).
+    pub(crate) fn helpers_soon(cx: &mut gpui_kit::App) { crate::ui::shell::with_ws(cx, |w, window, cx| w.helpers_now(window, cx)); }
+    fn helpers_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (p, reply) in std::mem::take(&mut self.lang.shows) { let ok = self.show_for_helper(&p, window, cx); reply.send(json!({"success": ok})); }
-        if self.lang.edits.is_empty() { return }
-        for (e, reply) in std::mem::take(&mut self.lang.edits) { self.edit_project(&e, "", window, cx, move |r, _, _| reply.applied(r.err().as_deref())); }
+        for e in std::mem::take(&mut self.lang.edits) { self.edit_project(&e.edit, e.said, window, cx, e.then); }
     }
 
     // ------------------------------------------------------------------------------------------- structure
@@ -608,6 +613,23 @@ impl Workspace {
         }).detach();
         n
     }
+    /// Files moved or renamed in Tern (from, to): a language helper that keeps the imports right is asked first, and its changes and
+    /// the move are one step with one Undo. No such helper (or none has changes): `plain`, as ever. `done` hears of the first way.
+    pub(crate) fn move_with_helpers(&mut self, moves: Vec<(String, String)>, said: &'static str, cx: &mut Context<Self>, plain: impl FnOnce(&mut Self, &mut Context<Self>) + 'static, done: impl FnOnce(Result<(), String>, &mut Self, &mut Context<Self>) + 'static) {
+        let root = self.root(); let pre = format!("{root}/");
+        let list: Vec<(String, String, bool)> = moves.iter().map(|(a, b)| (a.clone(), b.clone(), self.is_dir(a))).collect();
+        let ask = if moves.iter().all(|(a, b)| a.starts_with(&pre) && b.starts_with(&pre)) { self.lsp.will_rename(&root, &list) } else { None };
+        let Some(ask) = ask else { return plain(self, cx) };
+        cx.spawn(async move |w, cx| {
+            let got = cx.background_executor().spawn(async move { ask() }).await;
+            let _ = w.update(cx, |w, cx| {
+                let Some(mut edit) = got else { return plain(w, cx) };
+                let mut dc = edit["documentChanges"].as_array().cloned().unwrap_or_default();
+                dc.extend(moves.iter().map(|(a, b)| json!({"kind": "rename", "oldUri": lsp::uri_of(a), "newUri": lsp::uri_of(b)}))); edit["documentChanges"] = Value::Array(dc);
+                w.lang.edits.push(HelperEdit { edit, said, then: Box::new(move |r, w, cx| { if r.is_ok() { w.files.sel = moves.into_iter().map(|x| x.1).collect(); } done(r.map(|_| ()), w, cx) }) }); Self::helpers_soon(cx);
+            });
+        }).detach();
+    }
     /// Files a helper's edit moved, made or deleted: tabs and tree follow.
     fn files_followed(&mut self, moved: &[(String, String)], made: &[String], gone: &[String], cx: &mut Context<Self>) {
         for (a, b) in moved { self.files_moved(a, b, cx); }
@@ -620,6 +642,8 @@ impl Workspace {
     fn texts_back(&mut self, list: Vec<(String, String, String)>, window: &mut Window, cx: &mut Context<Self>) -> usize {
         let mut left = 0;
         for (f, was, now) in list {
+            // (its tab was not shown since: the text waits for it)
+            if self.editors.carry.get(&f) == Some(&now) { self.editors.carry.insert(f, was); continue }
             if self.editors.docs.get(&f).is_none_or(|d| d.state.read(cx).text().to_string() != now) { left += 1; continue }
             if let Some(e) = lsp::text_change(&now, &was).and_then(|c| serde_json::from_value::<lsp_types::TextEdit>(json!({"range": c["range"], "newText": c["text"]})).ok()) { self.edit_buffer(&f, &[e], window, cx); }
         }

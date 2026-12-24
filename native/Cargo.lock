@@ -10801,6 +10801,7 @@ dependencies = [
  "crypto_box",
  "flate2",
  "futures",
+ "globset",
  "gpui-base",
  "gpui-component",
  "gpui-kit",

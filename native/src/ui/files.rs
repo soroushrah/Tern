@@ -62,7 +62,7 @@ impl Workspace {
     pub(crate) fn root(&self) -> String { self.project().map(|p| p.root.clone()).unwrap_or_default() }
     /// What an action is about: the selection, else the open file.
     pub fn files_targets(&self) -> Vec<String> { if !self.files.sel.is_empty() { self.files.sel.clone() } else { self.project().and_then(|p| p.active.clone()).into_iter().collect() } }
-    fn is_dir(&self, p: &str) -> bool { self.tree.dirs.values().flatten().any(|e| e.path == p && e.is_dir) || p == self.root() }
+    pub(crate) fn is_dir(&self, p: &str) -> bool { self.tree.dirs.values().flatten().any(|e| e.path == p && e.is_dir) || p == self.root() }
     /// The folder things go into: a selected folder, else the folder of the selected file, else the project.
     fn files_dir_for(&self, paths: &[String]) -> String {
         match paths.first() { Some(p) if self.is_dir(p) => p.clone(), Some(p) => parent(p), None => self.root() }
@@ -71,6 +71,8 @@ impl Workspace {
     /// A file / folder that moved (renamed): open tabs follow it (saved, reopened at the new path), the tree keeps it open.
     pub(crate) fn files_moved(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
         let pre = format!("{from}/");
+        // (0.18.2) the language helpers hear of it (the imports, for those that change them afterwards)
+        let dir = self.is_dir(from); self.lsp.did_rename(&self.root(), &[(from.to_string(), to.to_string(), dir)]);
         let mut tabs: Vec<String> = self.project().map(|p| p.tabs.iter().map(|t| t.path.clone()).filter(|t| t == from || t.starts_with(&pre)).collect()).unwrap_or_default();
         // (0.9.1) the other groups of a split editor too
         for t in self.project().and_then(|p| p.editor_split.as_ref()).map(|s| s.groups.iter().flat_map(|g| g.tabs.clone()).collect::<Vec<_>>()).unwrap_or_default() { if (t == from || t.starts_with(&pre)) && !tabs.contains(&t) { tabs.push(t); } }
@@ -225,10 +227,13 @@ impl Workspace {
                 if name.contains('/') { self.flash("A name cannot have a slash (use Move to… or drag it)", cx); return }
                 let to = format!("{}/{name}", parent(&path));
                 if to == path { self.redraw(TREE, cx); return }
-                match xfer::op(&path, json!({"op": "rename", "from": path, "to": to})) {
-                    Ok(_) => { self.files_moved(&path, &to, cx); self.reload_dirs(&[parent(&path)]); if is_code(&path) || self.is_dir(&to) { self.files.refs = Some((path, to)); } }
-                    Err(e) => self.flash(&e, cx),
-                }
+                self.move_with_helpers(vec![(path.clone(), to.clone())], "Renamed", cx, move |w, cx| {
+                    match xfer::op(&path, json!({"op": "rename", "from": path, "to": to})) {
+                        Ok(_) => { w.files_moved(&path, &to, cx); w.reload_dirs(&[parent(&path)]); if is_code(&path) || w.is_dir(&to) { w.files.refs = Some((path, to)); } }
+                        Err(e) => w.flash(&e, cx),
+                    }
+                    cx.notify();
+                }, |_, _, _| {});
             }
         }
         cx.notify();
@@ -321,6 +326,11 @@ impl Workspace {
     }
     /// Copy / move on a background thread (with progress), then the tree and the open tabs follow.
     fn files_run(&mut self, plan: Vec<(String, Option<String>)>, dir: String, mv: bool, cx: &mut Context<Self>) {
+        if !mv { return self.files_run_now(plan, dir, mv, cx) }
+        let moves = plan.iter().filter_map(|(s, n)| Some((s.clone(), format!("{dir}/{}", n.as_ref()?)))).collect();
+        self.move_with_helpers(moves, "Moved", cx, move |w, cx| w.files_run_now(plan, dir, true, cx), |_, _, _| {});
+    }
+    fn files_run_now(&mut self, plan: Vec<(String, Option<String>)>, dir: String, mv: bool, cx: &mut Context<Self>) {
         let n = plan.iter().filter(|p| p.1.is_some()).count();
         if n == 0 { return }
         let what = format!("{} {n} item{}", if mv { "Moving" } else { "Copying" }, if n == 1 { "" } else { "s" });
