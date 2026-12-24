@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-/// Folders never listed, anywhere in a project (version control, build output, caches; as JetBrains leaves them out).
+/// Folders never listed, anywhere in a project (version control, build output, caches).
 pub const NEVER: [&str; 22] = [".git", ".hg", ".svn", "target", "dist", "build", "out", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".cache", "coverage", ".idea", ".vscode-test", "__pycache__", ".pytest_cache", ".mypy_cache", ".gradle", "DerivedData", ".DS_Store"];
 /// Folders never listed, by their place in the project (Laravel's caches, logs, uploaded files, and `public/storage`,
 /// the link `php artisan storage:link` makes to storage/app/public). Gitignored, but searched by default (0.9.1):
@@ -22,12 +22,12 @@ pub const NEVER_AT: [&str; 5] = ["storage/framework", "bootstrap/cache", "storag
 /// (0.9.1 review) Files never listed: logs (`*.log`; often huge, and gitignored, so the 0.9.1 default would search them).
 pub fn never_file(name: &str) -> bool { name == ".DS_Store" || name.ends_with(".log") }
 /// The dependency folders of every language (Composer / Go / Bundler / a Cargo vendor, npm, Python's virtualenvs,
-/// CocoaPods): listed only with "Include libraries" (JetBrains' Project and Libraries), .gitignore or not.
+/// CocoaPods): listed only with "Include libraries", .gitignore or not.
 pub const LIBS: [&str; 5] = ["vendor", "node_modules", ".venv", "venv", "Pods"];
 
-/// (0.9.1) What a search looks at: every file of the project, the ones .gitignore lists too (as JetBrains: component
+/// (0.9.1) What a search looks at: every file of the project, the ones .gitignore lists too (component
 /// packages installed into the project are found), but never the folders above; `libs`: with the dependency folders;
-/// `gitignore`: Settings → Editor → "Skip files listed in .gitignore" (VS Code's way).
+/// `gitignore`: Settings → Editor → "Skip files listed in .gitignore".
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Scope { #[serde(default)] pub libs: bool, #[serde(default)] pub gitignore: bool }
 static SKIP_GITIGNORED: AtomicBool = AtomicBool::new(false);
@@ -452,7 +452,7 @@ pub struct Ask {
     #[serde(default)] pub current: Option<String>,
 }
 
-/// `file:line` and `file:line:col` (as in PhpStorm and VS Code): the file part, and where to go.
+/// `file:line` and `file:line:col`: the file part, and where to go.
 pub fn split_line(q: &str) -> (&str, Option<u32>, Option<u32>) {
     let t = q.trim();
     let mut parts = t.rsplitn(3, ':');

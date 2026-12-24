@@ -1,5 +1,6 @@
 //! A keyboard-first list like today's ChoicePicker / ResumePicker: type to filter, ↑/↓ move, Enter picks, Esc closes.
 //! Used for /model, /effort and /resume (grouped by day).
+#[allow(unused_imports)] use crate::ui::parts::{OVER};
 use crate::theme::Theme;
 use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
@@ -36,7 +37,7 @@ impl Workspace {
         let ph = match kind { "model" => "Choose a model…", "effort" => "How hard should Claude think?", _ => "Resume a conversation…" };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
         input.update(cx, |s, cx| s.focus(window, cx));
-        let sub = cx.subscribe(&input, |w: &mut Workspace, _, ev: &InputEvent, cx| { if let InputEvent::Change = ev { if let Some(c) = w.choice.as_mut() { c.sel = 0; } cx.notify(); } });
+        let sub = cx.subscribe(&input, |w: &mut Workspace, _, ev: &InputEvent, cx| { if let InputEvent::Change = ev { if let Some(c) = w.choice.as_mut() { c.sel = 0; } w.redraw(OVER, cx); } });
         let s = self.sess(sid).cloned();
         let cur_model = s.as_ref().and_then(|s| s.model_pref.clone()).unwrap_or(self.saved.settings.model.clone());
         let cur_eff = s.as_ref().and_then(|s| s.effort.clone()).unwrap_or(self.saved.settings.effort.clone());
@@ -94,25 +95,33 @@ impl Workspace {
         }
         cx.notify();
     }
-    pub fn choice_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn choice_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let shown = self.choice_shown(cx);
         let c = self.choice.as_mut()?;
         // the list can arrive late: put the cursor on the current choice once
         if !c.placed && c.input.read(cx).value().is_empty() { if let Some(i) = shown.iter().position(|x| x.on) { c.sel = i; } c.placed = true; }
         let (kind, sel, total, note, inp) = (c.kind, c.sel.min(shown.len().saturating_sub(1)), c.items.len(), c.note.clone(), c.input.clone());
-        let mut rows: Vec<AnyElement> = vec![]; let mut last = String::new();
-        for (i, it) in shown.iter().enumerate() {
-            if kind == "resume" && it.group != last { rows.push(div().px(px(12.)).pt(px(12.)).pb(px(4.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(it.group.to_uppercase()).into_any_element()); last = it.group.clone(); }
+        // a day's name over its sessions
+        let (n_shown, mut at) = (shown.len(), 0); let mut rows: Vec<(usize, Option<Item>)> = vec![]; let mut last = String::new();
+        for (i, it) in shown.into_iter().enumerate() {
+            if kind == "resume" && it.group != last { last = it.group.clone(); rows.push((i, None)); }
+            if i == sel { at = rows.len(); }
+            rows.push((i, Some(it)));
+        }
+        let names: std::collections::HashMap<usize, String> = rows.windows(2).filter_map(|w| match (&w[0], &w[1]) { ((i, None), (_, Some(it))) => Some((*i, it.group.to_uppercase())), _ => None }).collect();
+        let tt = *t;
+        let list = long_rows("choice-list", rows, 60., move |_, _, (i, it), _, cx| {
+            let (t, i) = (&tt, *i);
+            let Some(it) = it else { return div().w_full().px(px(12.)).pt(px(12.)).pb(px(6.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(names.get(&i).cloned().unwrap_or_default()).into_any_element() };
             let it2 = it.clone();
-            rows.push(div().id(SharedString::from(format!("ch-{i}"))).relative().child(probe(format!("ch-{i}"))).min_h(px(58.)).flex().items_center().gap(px(12.)).px(px(12.)).rounded(px(10.)).when(i == sel, |d| d.bg(t.sel))
+            div().w_full().pb(px(2.)).child(div().id(SharedString::from(format!("ch-{i}"))).relative().child(probe(format!("ch-{i}"))).min_h(px(58.)).flex().items_center().gap(px(12.)).px(px(12.)).rounded(px(10.)).when(i == sel, |d| d.bg(t.sel))
                 .when(kind == "resume", |d| d.child(div().size(px(32.)).rounded(px(10.)).flex().items_center().justify_center().bg(t.clay.opacity(if i == sel { 0.26 } else { 0.15 })).child(icon("chat", 14., t.clay))))
                 .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).overflow_hidden().whitespace_nowrap().text_ellipsis().child(it.name.clone())).when(!it.desc.is_empty(), |d| d.child(div().mt(px(3.)).text_size(px(13.)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(it.desc.clone()))))
                 .when(!it.badge.is_empty(), |d| d.child(div().flex_none().text_size(px(13.)).text_color(t.fa).child(it.badge.clone())))
                 .when(it.on, |d| d.child(div().text_color(t.clay).child("✓")))
-                .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(c) = w.choice.as_mut() { if c.sel != i { c.sel = i; cx.notify(); } } }))
-                .on_click(cx.listener(move |w, _, window, cx| w.choice_pick(it2.clone(), window, cx))).into_any_element());
-        }
-        let empty = shown.is_empty();
+                .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(c) = w.choice.as_mut() { if c.sel != i { c.sel = i; w.redraw(OVER, cx); } } }))
+                .on_click(cx.listener(move |w, _, window, cx| w.choice_pick(it2.clone(), window, cx)))).into_any_element()
+        }, window, cx).selected(at, window).w_full().p(px(8.));
         Some(div().absolute().occlude().inset_0().bg(t.scrim).flex().justify_center().pt(px(90.)).key_context("Choice")
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, window, cx| w.choice_key("esc", window, cx)))
             .on_action(cx.listener(|w, _: &ChUp, window, cx| w.choice_key("up", window, cx))).on_action(cx.listener(|w, _: &ChDown, window, cx| w.choice_key("down", window, cx)))
@@ -120,11 +129,10 @@ impl Workspace {
             .child(div().on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).w(fit_w(640.)).max_h(px(560.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
                 .child(div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(claude_mark(20., None)).child(div().flex_1().min_w_0().child(Input::new(&inp).appearance(false))).child(kbd(t, "esc")))
                 .when(!note.is_empty(), |d| d.child(div().px(px(16.)).pt(px(6.)).text_size(px(12.5)).text_color(t.mu).child(note)))
-                .child(div().id("ch-list").flex_1().min_h(px(60.)).overflow_y_scroll().p(px(8.)).flex().flex_col().child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows))
-                    .when(empty, |d| d.child(div().p(px(14.)).text_color(t.mu).child(if kind == "resume" && total == 0 { "No earlier sessions for this project yet" } else if kind == "resume" { "No matching sessions" } else { "Nothing matches" }))))
+                .child(if n_shown > 0 { list.into_any_element() } else { div().p(px(8.)).child(div().p(px(14.)).text_color(t.mu).child(if kind == "resume" && total == 0 { "No earlier sessions for this project yet" } else if kind == "resume" { "No matching sessions" } else { "Nothing matches" })).into_any_element() })
                 .child(div().flex().items_center().gap(px(16.)).px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
                     .child(div().flex().gap(px(4.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(4.)).child(kbd(t, "⏎")).child(if kind == "resume" { "resume" } else { "choose" })).child(div().flex().gap(px(4.)).child(kbd(t, "esc")).child("close"))
-                    .child(div().flex_1()).child(format!("{} of {}", shown.len(), total))))
+                    .child(div().flex_1()).child(format!("{n_shown} of {total}"))))
             .into_any_element())
     }
 }

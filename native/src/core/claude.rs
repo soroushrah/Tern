@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+pub use super::msgs::Msgs;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -77,6 +78,12 @@ pub enum Msg {
     Plan { id: String, #[serde(rename = "toolUseId", skip_serializing_if = "Option::is_none")] tool_use_id: Option<String>, plan: String, state: PlanState, #[serde(skip_serializing_if = "Option::is_none")] feedback: Option<String> },
     Turn { ms: u64, cost: f64, usage: Usage, turns: u64, #[serde(skip_serializing_if = "Option::is_none")] model: Option<String> },
     Checkpoint { before: String, after: String, files: Vec<CheckpointFile>, #[serde(default, skip_serializing_if = "is_false")] restored: bool, #[serde(skip_serializing_if = "Option::is_none")] safety: Option<String> },
+    /// (0.18.1) One this Tern does not know (a newer Tern wrote it): shown as a line, and kept and passed on as it came.
+    #[serde(untagged)] Newer(Value),
+}
+impl Msg {
+    /// The card (a question, a plan, a permission) with this id.
+    pub fn is_card(&self, rid: &str) -> bool { matches!(self, Msg::Perm { id, .. } | Msg::Ask { id, .. } | Msg::Plan { id, .. } if id == rid) }
 }
 fn is_false(b: &bool) -> bool { !*b }
 
@@ -92,7 +99,7 @@ pub struct Tool {
     #[serde(skip_serializing_if = "Option::is_none")] pub ms: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")] pub open: bool,
     #[serde(skip_serializing_if = "Option::is_none")] pub agent: Option<AgentInfo>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub kids: Vec<Msg>,
+    #[serde(default, skip_serializing_if = "Msgs::is_empty")] pub kids: Msgs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,7 +251,7 @@ fn agent_for(name: &str, input: &Value) -> Option<AgentInfo> {
 
 /// A served conversation, message by message: one of a kind this Tern does not know (from a newer machine) is left
 /// out and the rest kept.
-pub fn msgs_lenient(v: &Value) -> Vec<Msg> { v.as_array().map(|a| a.iter().filter_map(|x| serde_json::from_value(x.clone()).ok()).collect()).unwrap_or_default() }
+pub fn msgs_lenient(v: &Value) -> Vec<Msg> { v.as_array().map(|a| a.iter().filter_map(|x| serde_json::from_value(x.clone()).ok()).filter(|m| !matches!(m, Msg::Newer(_))).collect()).unwrap_or_default() }
 pub fn parse(line: &str, root: &str) -> Vec<Ev> {
     let Ok(j) = serde_json::from_str::<Value>(line) else { return vec![] };
     parse_value(&j, root)
@@ -291,7 +298,7 @@ pub fn parse_value(j: &Value, root: &str) -> Vec<Ev> {
                         let name = s(&b["name"]);
                         let sm = summarize(&name, &input, root);
                         if let Some(f) = sm.file.clone() { touched.push(f); }
-                        blocks.push(Msg::Tool(Box::new(Tool { raw: None, id: s(&b["id"]), agent: agent_for(&name, &input), name, summary: sm.summary, input: Some(input), diff: sm.diff, state: ToolState::Run, result: None, t0: Some(now_ms()), ms: None, open: false, kids: vec![] })));
+                        blocks.push(Msg::Tool(Box::new(Tool { raw: None, id: s(&b["id"]), agent: agent_for(&name, &input), name, summary: sm.summary, input: Some(input), diff: sm.diff, state: ToolState::Run, result: None, t0: Some(now_ms()), ms: None, open: false, kids: Default::default() })));
                     }
                     _ => {}
                 }
@@ -391,7 +398,8 @@ fn parse_system(j: &Value) -> Vec<Ev> {
 }
 
 /// Rebuild chat messages from a Claude Code transcript (~/.claude/projects/.../<id>.jsonl) so /resume shows history.
-pub fn msgs_from_transcript(lines: &[String], root: &str) -> Vec<Msg> {
+pub fn msgs_from_transcript(lines: &[String], root: &str) -> Msgs { transcript_msgs(lines, root).into() }
+fn transcript_msgs(lines: &[String], root: &str) -> Vec<Msg> {
     let mut results: HashMap<String, (String, bool)> = HashMap::new();
     let parsed: Vec<Value> = lines.iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
     for j in &parsed {

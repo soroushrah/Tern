@@ -17,7 +17,7 @@ pub enum Engine { #[default] Mariadb, Mysql, Postgres, Oracle,
     /// (0.14.0) vector databases (their HTTP APIs)
     Qdrant, Chroma, Weaviate, Milvus, Pinecone }
 
-/// The groups of the type picker (DBeaver's tabs, DataGrip's sections).
+/// The groups of the type picker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group { Sql, KeyValue, Documents, TimeSeries, Analytics, Vector }
 impl Group {
@@ -67,8 +67,7 @@ impl Engine {
     }
 }
 
-/// (0.14.0) A type in the picker: a database Tern speaks to with one of its drivers (wire-compatible ones included,
-/// as DBeaver and DataGrip list them), with its default port.
+/// (0.14.0) A type in the picker: a database Tern speaks to with one of its drivers (wire-compatible ones included), with its default port.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Flavor { pub id: &'static str, pub label: &'static str, pub engine: Engine, pub port: u16, pub group: Group, /** often used: on top */ pub top: bool, pub note: &'static str }
 pub const FLAVORS: &[Flavor] = &[
@@ -191,6 +190,12 @@ pub struct DbConn {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub session: Option<String>,
 }
 impl DbConn {
+    /// (0.18.1) Reached the same way, at the same place, as the same user, committing the same way: an open session is good
+    /// for both.
+    pub fn same_place(&self, o: &DbConn) -> bool {
+        (self.engine, &self.host, self.port(), &self.user, &self.database, &self.file, &self.ssh, &self.via) == (o.engine, &o.host, o.port(), &o.user, &o.database, &o.file, &o.ssh, &o.via)
+            && (self.auto_commit(), self.claude_commits_itself(), &self.embed) == (o.auto_commit(), o.claude_commits_itself(), &o.embed)
+    }
     /// The open session this configuration uses: a console's own, or the connection's.
     pub fn key(&self) -> String { self.session.clone().unwrap_or_else(|| self.id.clone()) }
     /// What the tree's level under the connection opens by itself, and a new console works in: MariaDB's database, or

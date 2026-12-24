@@ -44,7 +44,7 @@ impl Workspace {
             // answered, or the tool stopped waiting: a card still open says it expired
             let _ = w.update(cx, |w, cx| {
                 let open = w.sess(&sid).is_some_and(|s| s.convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::Perm { id, state: crate::core::claude::PermState::Pending, .. } if *id == rid)));
-                if open { if let Some(s) = w.sess_mut(&sid) { for m in s.convo.msgs.iter_mut() { if let crate::core::claude::Msg::Perm { id, state, note, .. } = m { if *id == rid { *state = crate::core::claude::PermState::Denied; *note = Some("expired".into()); } } } } cx.notify(); }
+                if open { if let Some(s) = w.sess_mut(&sid) { s.convo.msgs.each_mut(|m| m.is_card(&rid), |m| if let crate::core::claude::Msg::Perm { state, note, .. } = m { *state = crate::core::claude::PermState::Denied; *note = Some("expired".into()); }); } cx.notify(); }
             });
             return
         }).detach();
@@ -304,6 +304,7 @@ impl Workspace {
         let tab = if let Some(task) = a["task"].as_str().filter(|s| !s.is_empty()) {
             if !self.run_info.contains_key(&p.root) { self.tool_load_run_info(&p, cx); return reply(Err("Tern is still looking at the project's build files; try again in a moment (tern_tasks lists the tasks)".into())) }
             let Some(t) = self.tool_run_tasks(&p).into_iter().find(|t| t.id == task) else { return reply(Err(format!("No task {task}: tern_tasks lists them"))) };
+            if let Some(why) = crate::core::tasks::refused(&t) { return reply(Err(why)) }
             let tc = self.run_info.get(&p.root).map(|x| x.1.clone());
             let miss = crate::core::tasks::missing_tools(&t, tc.as_ref());
             if !miss.is_empty() { return reply(Err(format!("{} needs {} first", t.title, miss.iter().map(|m| format!("{} ({})", m.0, m.1)).collect::<Vec<_>>().join(", ")))) }
@@ -354,7 +355,7 @@ impl Workspace {
         }).detach();
     }
 
-    fn tool_files(&mut self, root: &str, a: &Value, cx: &mut Context<Self>) -> Result<String, String> {
+    pub(crate) fn tool_files(&mut self, root: &str, a: &Value, cx: &mut Context<Self>) -> Result<String, String> {
         let paths: Vec<String> = a["paths"].as_array().map(|v| v.iter().filter_map(|x| x.as_str()).map(|x| Self::tool_path(root, x)).collect()).unwrap_or_default();
         if paths.is_empty() { return Err("Give paths".into()) }
         let base = crate::core::remote::split(root).map(|x| x.1.to_string()).unwrap_or(root.to_string());
@@ -364,8 +365,12 @@ impl Workspace {
         match a["op"].as_str().unwrap_or("") {
             "trash" => {
                 if paths.iter().any(|p| Self::claude_path(p) == base) { return Err("Not the project folder itself".into()) }
+                // (0.18.1) text the user has not saved is never thrown away for them (what Auto-save is about to write goes first)
+                if self.saved.settings.auto_save { for p in self.files_unsaved(&paths, cx) { if !crate::core::remote::is_remote(&p) && !self.editors.changed.contains(&p) { let _ = self.editors.save(&p, cx); } } }
+                let kept = self.files_unsaved(&paths, cx);
+                if !kept.is_empty() { return Err(format!("Not moved to the Trash: the user has unsaved text in {}. Ask them to save it or to discard it first.", kept.iter().map(|p| Self::claude_path(p)).collect::<Vec<_>>().join(", "))) }
                 let done: Vec<(String, String)> = serde_json::from_value(crate::core::xfer::op(&paths[0], serde_json::json!({"op": "trash", "paths": paths}))?).map_err(|e| e.to_string())?;
-                let n = done.len(); self.files.undo.push(done); self.files_gone(&paths, cx); self.reload_dirs(&paths.iter().map(|p| parent(p)).collect::<Vec<_>>());
+                let n = done.len(); self.files.undo.push(done); self.files_gone(&paths, &[], cx); self.reload_dirs(&paths.iter().map(|p| parent(p)).collect::<Vec<_>>());
                 self.flash(&format!("Claude moved {n} item{} to the Trash · ⌘Z in the tree puts {} back", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" }), cx);
                 Ok(format!("Moved {n} item(s) to the Trash (the user can put them back)"))
             }

@@ -1,9 +1,9 @@
-//! Dragging files out of Tern's window (0.9.1), as from Finder and VS Code: a row of the file tree (or several selected
+//! Dragging files out of Tern's window (0.9.1), as from Finder: a row of the file tree (or several selected
 //! rows, or a file tab) dragged past the window's edge becomes a real macOS drag. While it stays inside the window it
 //! is Tern's own drag, as before (rows move into folders, tabs reorder).
 //! - This Mac's files: file URLs (public.file-url). Finder, the Desktop, Mail or any app copies them; with ⌘ held
 //!   Finder moves them (Finder's own rule), and the tree follows.
-//! - Another machine's files (a remote project): file promises (NSFilePromiseProvider, as Safari and Mail do). Finder
+//! - Another machine's files (a remote project): file promises (NSFilePromiseProvider). Finder
 //!   names the place; the files then come from the other machine into it (core/downloads.rs), folders whole, with
 //!   progress under the tree and a message when they are there.
 //! - The picture under the pointer: each file's icon and name; macOS adds the count for several.

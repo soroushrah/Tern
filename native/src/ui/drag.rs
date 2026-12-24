@@ -1,6 +1,6 @@
 //! (0.14.1) The tab drag: one explicit state machine, a pure function (plans/design-0.14.1-windows.md §3–4).
 //!
-//! The standard (Chrome's TabDragController, AppKit): one drag at a time with one owner of the gesture at each moment,
+//! The standard: one drag at a time with one owner of the gesture at each moment,
 //! the pointer read on the desktop, the bar under it found by the windows' real order, the only tab of a window moving
 //! that window (macOS moves it: it got the press).
 //!
@@ -8,10 +8,8 @@
 //!   move hands the window to macOS (`Effect::NativeMove`).
 //! - `InBar`: Tern owns the drag; the tab is live in a bar (its own: reordering; or another window's). GPUI only saw
 //!   the 2 pt threshold and its drag is stopped. (0.14.2) It carries the pointer: the grabbed tab is drawn lifted
-//!   under it, along its bar (`Drag::lifted`), and the other tabs slide aside as its place changes (Chrome, Safari,
-//!   VS Code; drawn by `ui::tablift`, the one path every bar's tabs take).
-//! - `Carry`: a window is carried (by macOS when it got the press; else it follows the pointer, as Chrome's Mac move
-//!   loop does); over a bar that takes its tab a line shows the place and the window turns see-through; let go there,
+//!   under it, along its bar (`Drag::lifted`), and the other tabs slide aside as its place changes (drawn by `ui::tablift`, the one path every bar's tabs take).
+//! - `Carry`: a window is carried (by macOS when it got the press; else it follows the pointer); over a bar that takes its tab a line shows the place and the window turns see-through; let go there,
 //!   the tab joins that bar and the emptied window closes.
 //!
 //! `step` returns the new state and what to do; the Workspace does it afterwards (nothing re-enters the machine).

@@ -1,6 +1,6 @@
 [package]
 name = "tern-native"
-version = "0.18.0"
+version = "0.18.1"
 license = "FSL-1.1-ALv2"
 edition = "2024"
 
@@ -9,7 +9,7 @@ name = "tern-native"
 path = "src/main.rs"
 
 [dependencies]
-# (0.11.4) Mermaid diagrams in the chat, drawn in Rust (what Zed uses; Mermaid 12.4.1 syntax): no JavaScript, no web view
+# (0.11.4) Mermaid diagrams in the chat, drawn in Rust (Mermaid 12.4.1 syntax): no JavaScript, no web view
 merman = { version = "0.12.5", optional = true, default-features = false, features = ["all-diagrams", "layout-cytoscape", "layout-dagre", "svg"] }
 gpui-kit = { version = "0.13", default-features = false, features = ["gpui-pre", "component", "assets"], optional = true }
 serde = { version = "1", features = ["derive"] }
@@ -84,15 +84,19 @@ objc2-foundation = { version = "0.3", features = ["NSData", "NSDictionary", "NSE
 objc2-app-kit = { version = "0.3", features = ["NSImage", "NSBitmapImageRep", "NSImageRep", "NSPasteboard"], optional = true }
 objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKSnapshotConfiguration", "block2", "objc2-app-kit"], optional = true }
 block2 = { version = "0.6", optional = true }
+# a picture's size from its first bytes (the reader the toolkit uses, with the formats it has on)
+image = { version = "0.25", default-features = false, optional = true }
 wry = { version = "0.58", default-features = false, features = ["os-webview", "devtools", "mac-proxy"], optional = true }
 
 
 [features]
 # the window (GPUI, the web panel, the Mac window libraries); off: Tern's engine only (Tern Server, Linux)
 default = ["ui"]
-ui = ["dep:merman", "dep:gpui-kit", "dep:gpui-base", "dep:gpui-component", "dep:sum_tree", "dep:refineable", "dep:ropey", "dep:wry", "dep:objc2-app-kit", "dep:objc2-web-kit", "dep:block2"]
+ui = ["dep:merman", "dep:gpui-kit", "dep:gpui-base", "dep:gpui-component", "dep:sum_tree", "dep:refineable", "dep:ropey", "dep:wry", "dep:objc2-app-kit", "dep:objc2-web-kit", "dep:block2", "dep:image"]
 # developer only: the screen tour (src/uitour.rs) draws real screens to PNG for UX reviews; never in a release
 tour = ["ui", "gpui-kit/test-support"]
+# developer only: processor use and key-to-screen times in the real window (src/ui/measure.rs); never in a release
+measure = ["ui", "gpui-kit/profiler"]
 
 [profile.release]
 opt-level = 3
@@ -107,6 +111,8 @@ overflow-checks = false
 # the window's tests (UI tests) need GPUI's test platform: on the Mac only (Linux tests the engine)
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui-kit = { version = "0.13", default-features = false, features = ["gpui-pre", "component", "assets", "test-support"] }
+# (0.18.1) the UI tests compare what a window shows with the window built from scratch (src/uihands.rs)
+gpui-pre = { version = "=0.3.16", default-features = false, features = ["bench-support"] }
 # (0.11.4) tests read the chat's diagrams with the same SVG reader the window uses
 usvg = "0.49"
 

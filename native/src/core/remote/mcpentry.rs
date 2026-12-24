@@ -1,6 +1,5 @@
 //! (0.13.0) MCP server entries as people find them, and a look at a server's tools. Every app writes the same entry
-//! (a local server {command, args, env}, a remote one {url, headers}) inside its own wrapper: Claude Code's `.mcp.json`,
-//! Claude Desktop's and Cursor's `mcpServers`, VS Code's `servers`, Zed's `context_servers`, Codex's TOML
+//! (a local server {command, args, env}, a remote one {url, headers}) inside its own wrapper: `mcpServers` (Claude Code's `.mcp.json` and others), `servers`, `context_servers`, TOML
 //! `[mcp_servers.<name>]`; READMEs also give a `claude mcp add` / `codex mcp add` line, a command or a URL. `parse`
 //! reads any of them; `lift_secrets` takes a token typed into an entry out of it (it becomes a variable, the entry says
 //! `{{NAME}}`); `list_tools` starts a server once (stdio, or Streamable HTTP) and asks for its tools (Try it).
@@ -63,7 +62,7 @@ pub fn name_of(entry: &Value) -> String {
 /// Only what an MCP entry is: command / args / env, or type / url / headers ("stdio" is a local one's default).
 fn clean(v: &Value) -> Option<Value> {
     let mut e = Map::new();
-    // Zed's older form: {"command": {"path", "args", "env"}}
+    // an older form: {"command": {"path", "args", "env"}}
     let (cmd, args, env) = if v["command"].is_object() { (v["command"]["path"].clone(), v["command"]["args"].clone(), v["command"]["env"].clone()) } else { (v["command"].clone(), v["args"].clone(), v["env"].clone()) };
     if let Some(u) = v["url"].as_str().or(v["serverUrl"].as_str()).or(v["httpUrl"].as_str()).filter(|u| !u.trim().is_empty()) {
         let t = v["type"].as_str().or(v["transport"].as_str()).unwrap_or("");
@@ -98,7 +97,7 @@ fn from_json(v: &Value) -> Vec<(String, Value)> {
     if let Some(m) = v.as_object() { if !m.is_empty() && m.values().all(is_entry) { return from_map(m) } }
     vec![]
 }
-/// JSON with // comments and trailing commas (VS Code's mcp.json allows them).
+/// JSON with // comments and trailing commas (some files have them).
 fn loose_json(t: &str) -> Option<Value> {
     if let Ok(v) = serde_json::from_str(t) { return Some(v) }
     let mut out = String::new(); let mut in_str = false; let mut esc = false; let cs: Vec<char> = t.chars().collect(); let mut i = 0;
@@ -349,10 +348,10 @@ mod tests {
         assert_eq!(one("claude mcp add --transport http sentry https://mcp.sentry.dev/mcp --header \"Authorization: Bearer {{SENTRY}}\"").1["headers"], json!({ "Authorization": "Bearer {{SENTRY}}" }));
         assert_eq!(one("claude mcp add-json weather '{\"type\":\"stdio\",\"command\":\"/opt/weather\",\"args\":[\"--x\"]}'"), ("weather".into(), json!({ "command": "/opt/weather", "args": ["--x"] })));
         assert_eq!(one("codex mcp add docs -- npx -y docs-mcp").1, json!({ "command": "npx", "args": ["-y", "docs-mcp"] }));
-        // Claude Code / Claude Desktop / Cursor, VS Code (comments, trailing commas), Zed (both forms), one entry, a part
+        // `mcpServers`, `servers` (comments, trailing commas), `context_servers` (both forms), one entry, a part
         let two = parse(r#"{"mcpServers": {"github": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"], "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": "${GH}"}}, "notion": {"type": "http", "url": "https://mcp.notion.com/mcp"}}}"#).unwrap();
         assert_eq!(two.len(), 2);
-        assert_eq!(one("{\n  // VS Code\n  \"servers\": { \"pw\": { \"type\": \"stdio\", \"command\": \"npx\", \"args\": [\"@playwright/mcp@latest\"], }, },\n}"), ("pw".into(), json!({ "command": "npx", "args": ["@playwright/mcp@latest"] })));
+        assert_eq!(one("{\n  // ours\n  \"servers\": { \"pw\": { \"type\": \"stdio\", \"command\": \"npx\", \"args\": [\"@playwright/mcp@latest\"], }, },\n}"), ("pw".into(), json!({ "command": "npx", "args": ["@playwright/mcp@latest"] })));
         assert_eq!(one(r#"{"context_servers": {"pg": {"command": {"path": "/usr/bin/pg-mcp", "args": ["--ro"], "env": {}}}}}"#).1, json!({ "command": "/usr/bin/pg-mcp", "args": ["--ro"] }));
         assert_eq!(one(r#"{"context_servers": {"pg": {"command": "pg-mcp", "args": []}}}"#).1, json!({ "command": "pg-mcp" }));
         assert_eq!(one(r#"{"command": "node", "args": ["/srv/mcp/index.js"]}"#).0, "index");

@@ -1,6 +1,6 @@
 //! Downloads to this Mac, as browsers do them (0.9.1): one folder for them (Settings → Files "Downloads go to", the
 //! Mac's Downloads folder unless chosen), or asked each time; a name that is taken there is never replaced, the new
-//! one is called "name (2).ext" (as Safari does). Also what a file dragged from a remote project to Finder needs (a
+//! one is called "name (2).ext". Also what a file dragged from a remote project to Finder needs (a
 //! file promise): Finder names the place, the file comes from the other machine into it.
 //! No window here: the Workspace starts these on a thread (ui/downloads.rs) and shows their progress.
 use std::path::{Path, PathBuf};
@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 /// The Mac's own Downloads folder (~/Downloads).
 pub fn default_dir() -> String { std::env::var("HOME").map(|h| format!("{h}/Downloads")).unwrap_or_else(|_| "/tmp".into()) }
 
-/// Where downloads go: the folder chosen in Settings while it is there, else the Downloads folder (as Safari falls
-/// back when the chosen folder is gone, a disk unplugged).
+/// Where downloads go: the folder chosen in Settings while it is there, else the Downloads folder (the chosen folder is gone, a disk unplugged).
 pub fn dir_for(chosen: &str) -> String {
     let c = chosen.trim();
     if !c.is_empty() && Path::new(c).is_dir() { return c.trim_end_matches('/').to_string() }
@@ -31,7 +30,7 @@ fn split_ext(name: &str) -> (&str, &str) {
     match name.rfind('.') { Some(i) if i > 0 => name.split_at(i), _ => (name, "") }
 }
 
-/// A name that is free: "report.pdf", else "report (2).pdf", "report (3).pdf" … (Safari's way; never a replace).
+/// A name that is free: "report.pdf", else "report (2).pdf", "report (3).pdf" … (never a replace).
 pub fn unique_name(taken: impl Fn(&str) -> bool, name: &str) -> String {
     if !taken(name) { return name.to_string() }
     let (stem, ext) = split_ext(name);

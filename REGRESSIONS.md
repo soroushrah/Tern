@@ -53,9 +53,10 @@ When a new bug is reported and fixed, add it here in the same change.
 28. **Standard keys work inside native views.** In a web page, ⌘A / ⌘C / ⌘V / ⌘X / ⌘Z select, copy, paste, cut and
     undo, and Tern's keys (⌘T, ⌘L, ⌘W, ⌘R, ⌘F, ⌘D, ⌘[ / ⌘]) still work; the menu bar (File, Edit, View, History,
     Bookmarks) has them (⌘A and ⌘F did nothing in a page, 0.3.1).
-29. **Pages load as in Safari.** A dev server's self-signed certificate loads on this device's own addresses
+29. **A page of your own machines loads.** A dev server's self-signed certificate loads on this device's own addresses
     (localhost, *.localhost, loopback; 0.11.1, as browsers do: the local network's .local and private addresses ask,
-    once per run); another site's bad certificate asks, never a white page. The page sees Safari's browser name, so sites do not fall
+    once per run); another site's bad certificate asks, never a white page. The page sees the browser name of the Mac's
+    own web engine, so sites do not fall
     back to an old layout or an empty page (localhost:8543 login page, 0.3.1).
 30. **Browser tabs are standard.** A + right after the tabs opens an empty tab with the address bar ready (words
     search); tabs shrink and scroll when many, never hide the +; a star bookmarks the page (0.3.1).
@@ -280,7 +281,7 @@ When a new bug is reported and fixed, add it here in the same change.
     place only once complete, a cancelled or broken one leaves the old one working, and a folder without its
     completion mark is not an install (Install repairs it). Test: `a_download_is_found_where_it_unpacks_and_installed_whole`.
 87. **A terminal of Tern keeps the user's shell history and shell** (review 0.9.0): with a runtime chosen, macOS'
-    /etc/zshrc put the history into Tern's startup folder (`HISTFILE` is set back, as VS Code does), and ZDOTDIR is
+    /etc/zshrc put the history into Tern's startup folder (`HISTFILE` is set back), and ZDOTDIR is
     the user's (none again when they had none). The folder is the user's own (`~/.tern/zsh-shim`, mode 0700, checked:
     it was `/tmp/tern-zsh-$USER`, which another user could make first). A terminal needs no startup folder at all when
     nothing is chosen or the shell finds the chosen one first anyway, and a JDK moved from an older Tern leaves plain
@@ -416,8 +417,8 @@ When a new bug is reported and fixed, add it here in the same change.
 112. **Local History stays small and private to Tern**: one compressed copy per content, 30 days and 100 MB per project
     (oldest first), never build or dependency folders, binary files or files over 2 MB, never its own folder. Tests:
     `old_versions_and_too_much_are_pruned_oldest_first`, `versions_are_kept_once_per_text_newest_first`.
-113. **The git and snippet actions take only free keys** (#66): ⌃⌥⇧↓ / ⌃⌥⇧↑ (Next / Previous Change), ⌘J (Insert Live
-    Template) and ⌘⌥T (Surround With) in Tern classic and JetBrains; VS Code's ⌥F5 / ⇧⌥F5 with ⌃⌥⇧↓ / ↑ as the second
+113. **The git and snippet actions take only free keys** (#66): ⌃⌥⇧↓ / ⌃⌥⇧↑ (Next / Previous Change), ⌘J and ⌘⌥T in
+    Tern classic and JetBrains (Insert Live Template, Surround With); VS Code's ⌥F5 / ⇧⌥F5 with ⌃⌥⇧↓ / ↑ as the second
     key; no old key changes. Tests: `tern_classic_is_todays_keys`, `every_preset_is_safe_on_a_mac`.
 
 ## Review fixes (0.9.1)
@@ -441,7 +442,7 @@ When a new bug is reported and fixed, add it here in the same change.
     "Changes moved, try again" and the bars are made again; the project's machine checks the change is one of the text
     it got. Tests: `revert_and_stage_refuse_outdated_change_bars`, `outdated_changes_are_refused_never_past_the_end`.
 117. **No snippet body can hang or crash the editor** (review 0.9.1): a project's `${1:x$1}` recursed forever. A
-    placeholder inside itself is left out (VS Code), nesting deeper than 32 is text, an expansion stops at 256 KB;
+    placeholder inside itself is left out, nesting deeper than 32 is text, an expansion stops at 256 KB;
     malformed bodies stay text. "!" and other prefixes that start with a sign expand only at the start of a word; HTML's
     set is not offered in plain PHP files; the clipboard is read only for a snippet that uses `$CLIPBOARD`. Tests:
     `no_snippet_body_can_hang_or_crash`, `a_prefix_before_the_cursor_is_found_as_a_word`.
@@ -494,7 +495,7 @@ When a new bug is reported and fixed, add it here in the same change.
     program (Django on :8000 crashing while starting) killed only the debugger, and the program kept its port. Now the
     debugger is told `disconnect` with terminateDebuggee, then the debugger's process group and every program it
     reported launching (`process` events) are ended. Tests: `a_failed_start_ends_what_it_launched`.
-128. **Add Configuration… never rewrites launch.json** (review 0.9.1): it parsed the file and wrote it pretty-printed,
+128. **Add Configuration… never rewrites the project's file** (review 0.9.1): it parsed the file and wrote it pretty-printed,
     losing every comment. Now the configuration is inserted as text at the end of "configurations" (a comma after the
     last one, its indentation); a file whose list Tern cannot find for certain is not touched (said). Tests:
     `add_configuration_keeps_the_users_comments`.
@@ -611,7 +612,7 @@ When a new bug is reported and fixed, add it here in the same change.
 
 ## Windows of their own (0.12.0, plans/0.12.0-windows.md)
 
-160. **Tearing a tab off never fights reordering** (the owner's key test, Chrome's rules): inside its tab bar, and
+160. **Tearing a tab off never fights reordering** (the owner's key test): inside its tab bar, and
     wobbling within a margin around it, a drag only reorders; out of the bar the tab becomes a window at once and
     that window follows the pointer; over any Tern tab bar that can hold it (its own, the main window's, another
     window's) a line shows the place, and let go there it joins it and the window made during the drag goes (0.14.1: a
@@ -695,9 +696,10 @@ When a new bug is reported and fixed, add it here in the same change.
     with drag-to-reorder): `tabs_tear_off_and_join_on_a_display_right_of_the_main_one`, `…_left_of_the_main_one`,
     `…_above_the_main_one`, `windows_open_on_the_display_of_their_point`; live: two displays, one left of or above the
     main one.
-176. **A tab torn off in full screen stays over it** (owner, 0.12.0: it opened full screen in a new Space). As Chrome
-    (FullScreenAuxiliary, above the others while it follows the drag) and Firefox 155 (no full screen on its first
-    show): a window opened from a full-screen Tern window (a drag, Move Tab to New Window) is shown only after it is told
+176. **A tab torn off in full screen stays over it** (owner, 0.12.0: it opened full screen in a new Space). It is an
+    auxiliary window (FullScreenAuxiliary, above the others while it follows the drag) and is not asked to be full
+    screen at its first show: a window opened from a full-screen Tern window (a drag, Move Tab to New Window) is shown
+    only after it is told
     to stay in that Space; an ordinary window again once no Tern window is full screen (0.14.1: a project window, File →
     New Window and a project moved to a new window, gets a full-screen Space of its own instead: #219). Test:
     `full_screen_windows`; live: full screen.
@@ -818,7 +820,7 @@ When a new bug is reported and fixed, add it here in the same change.
 
 ## More databases (0.14.0)
 
-202. **A new type is picked, then only its fields show** (DBeaver, DataGrip, TablePlus): Add opens on the searchable,
+202. **A new type is picked, then only its fields show**: Add opens on the searchable,
     grouped type picker (Enter picks the first match); a server asks host and port, a file its path (no Connect: it
     opens where it is), an address its URL and key. A wire-compatible database is its own tile with its own port and
     name, through the driver of its protocol. Test: `the_type_picker_shows_only_each_types_fields`.
@@ -878,8 +880,8 @@ When a new bug is reported and fixed, add it here in the same change.
     `a_session_starts_with_its_choice_else_the_apps_default`.
 219. **This Window replaces, New Window is separate** (0.14.2: the question is now This Tab / New Tab, #226; This
     Tab keeps everything said here about This Window; New Window's separate window is File → New Window now) (the owner, 0.14.0: This Window added a tab; New Window's window
-    looked "added as a tab, attached"). Opening a project in a window that shows one asks This Window / New Window, as
-    JetBrains: This Window closes the shown project as closing it does (files saved; work going on, such as Claude
+    looked "added as a tab, attached"). Opening a project in a window that shows one asks This Window / New Window: This
+    Window closes the shown project as closing it does (files saved; work going on, such as Claude
     working, a console with changes not committed or a running task, is asked about first: Close Project goes on,
     Cancel leaves everything as it was; a file of another machine with an open question keeps it) and opens the new
     one in its place; New Window is a separate project window, cascaded at the size
@@ -910,7 +912,7 @@ When a new bug is reported and fixed, add it here in the same change.
     with changes not committed or a running task without a word). One `project_close` for the ✕, the menu, a project
     window's red button and This Window; work going on is asked about (Close Project / Cancel), never dropped
     silently. Tests:
-    `closing_a_project_saves_its_files_and_never_drops_work`, `this_tab_replaces_and_new_tab_adds`.
+    `closing_a_project_saves_its_files_and_never_drops_work`, `this_tab_replaces_and_new_tab_adds` (0.18.1: item 279).
 225. **The model chip never flips at a turn's end** (the manager, 0.14.0: Opus during a turn, Sonnet after it). Which
     model answered comes from the session's start (init) and its main replies' `model` only, never from a result's
     `modelUsage`, which lists every model the turn used (subagents, web search, titles) and serves only per-model
@@ -931,7 +933,7 @@ When a new bug is reported and fixed, add it here in the same change.
     `tern` command and a dropped folder always make a New Tab. Tests: `this_tab_replaces_and_new_tab_adds`,
     `a_remembered_window_choice_becomes_a_tab_choice`, `an_old_open_projects_in_choice_migrates`.
 227. **A tab being sorted is seen moving** (the owner, 0.14.1: "nothing shows it is dragged; it seems stuck until I
-    release"). As Chrome and Safari: once the drag starts the grabbed tab is lifted and follows the pointer along its
+    release"): once the drag starts the grabbed tab is lifted and follows the pointer along its
     bar, kept inside it, above its neighbours; the others slide aside live; let go, it settles into its place. One
     drawing path for every bar (`Workspace::bar_tab`, `ui/tablift.rs`): project, file, session, terminal, database and
     page tabs, the rail, a window of its own; the drag state holds the pointer (`InBar { p }`), and every move that
@@ -1033,15 +1035,15 @@ When a new bug is reported and fixed, add it here in the same change.
     again when shown), and the / commands are read in the background.
 244. **A bar's end buttons are never pushed out** (the owner, 0.14.2: with many tabs the "+" went out of the window).
     Every tab bar is one container (`Workspace::tab_bar`): its tabs in a strip that takes the room the bar has, its
-    end buttons ("+", ⎇, the globe) after it, pinned. As Chrome's scrolling tab strip and VS Code's "shrink" tabs: a
-    tab is its title's width up to 240, shrinks to 80 when the bar is full (title cut with "…"), then the strip scrolls
+    end buttons ("+", ⎇, the globe) after it, pinned. A tab is its title's width up to 240, shrinks to 80 when the bar
+    is full (title cut with "…"), then the strip scrolls
     sideways; the tab shown is scrolled into view when it changes (never while a tab of that bar is sorted). One size
     rule for every row of tabs, in `Workspace::bar_tab`. Tests: `the_plus_stays_with_40_project_tabs`, `…_session_tabs`,
     `…_terminal_tabs`, `…_database_tabs`, `…_page_tabs`, `the_bar_scrolls_with_40_file_tabs`,
     `the_bar_scrolls_with_40_tabs_in_a_window_of_its_own` (900 points wide).
 245. **A cut-off title is seen whole, also by touch**: every tab's tooltip says its full title (a file: its path in the
-    project; a project: its name and where it is; a page: title and address), as VS Code and Chrome show it on every
-    tab; a press held half a second without moving shows the same tooltip under the tab (a finger has no hover), gone
+    project; a project: its name and where it is; a page: title and address), on every tab; a press held half a second
+    without moving shows the same tooltip under the tab (a finger has no hover), gone
     1.5 s after the press ends; a short press shows nothing. Tests: `a_project_tabs_full_title_shows`,
     `a_file_tabs_full_title_shows`, `a_session_tabs_full_title_shows`, `a_terminal_tabs_full_title_shows`,
     `a_database_tabs_full_title_shows`, `a_page_tabs_full_title_shows`, `a_window_tabs_full_title_shows`.
@@ -1090,11 +1092,11 @@ When a new bug is reported and fixed, add it here in the same change.
     (`layers`), never a list of flags; a form goes with its popup; Esc closes every menu and card, wherever the keyboard
     is. Test: `a_page_is_hidden_only_while_something_is_drawn_over_it`.
 255. **The chat starts as the person's settings say, like the standard clients** (0.17.0): `defaultMode` never applied, as
-    Tern always sent its own mode. The order is VS Code's (Tern's setting, the last picked, the person's Claude Code
-    settings on the machine that runs it, Claude Code's default); never a project's; model and effort only when chosen; a
+    Tern always sent its own mode. The order: Tern's setting, the last picked, the person's Claude Code settings on the
+    machine that runs it, Claude Code's default; never a project's; model and effort only when chosen; a
     member of a server never gets Skip permissions from the owner's settings. The rule for every engine: a flag only for a
     person's choice. Tests: `a_new_session_starts_in_the_persons_mode`, `the_start_mode_of_the_persons_settings`,
-    `the_start_mode_follows_vs_codes_order`.
+    `the_start_mode_has_an_order`.
 256. **A machine's old Claude Code is seen and updated from Tern** (the owner: a remote project had no new models): the
     button shows only when it is behind, runs the machine's own update, never by itself; no network or an older Tern there
     shows nothing. Test: `claude_code_is_updated_from_the_chat_and_settings`.
@@ -1122,3 +1124,226 @@ When a new bug is reported and fixed, add it here in the same change.
 261. **What only tells something never hides a page** (0.18.0, found in review): the full path shown over a link counted as
     a popup, and the open web page went away. Small signs are added in `layers` after `layers_cover` is set. They go when
     the pointer leaves or the window goes to the back. Test: `the_pointer_over_a_link_says_the_files_full_path`.
+262. **A spinner, a cursor or a terminal's line never draws the window again** (0.18.1, the owner: with one running task
+    Tern used 167% CPU and typing lagged). Every step of a spinner built the whole window: files, editor, terminal, chat,
+    and copied the project's conversations. Now a spinner turns on the graphics card (`kit::spin`), and the window is in
+    parts (`ui/parts.rs`) that keep their drawing until their own data changes: what happens often
+    says which part changed (`redraw(PARTS, cx)`), never `cx.notify()` on the Workspace. Tests: `uitests_parts` (they count
+    builds, not time).
+263. **A part of the window is never left behind** (0.18.1): what keeps its drawing must hear of every change (theme, zoom,
+    git, problems, files, another project, a machine, windows of their own). Every UI test draws each frame twice, from
+    what is kept and afresh, and fails when they differ (`checked_frame`). Something that is not a view (`DiffState`, a
+    list's state) needs an observer that redraws its part. What the pointer lit goes dark when it leaves, also a row that
+    scrolled under a still pointer, and when only the wheel says that the pointer is elsewhere. Tests:
+    `a_row_goes_dark_when_the_pointer_leaves`, `a_popup_keeps_clicks_and_scrolling_away_from_what_is_behind`.
+264. **A loop that watches something runs once** (0.18.1): the memory reader started another of itself at every reading,
+    hundreds of `vm_stat` a second after a minute of any task, and Tern stayed slow for many seconds after the task was
+    closed, until they had all ended. A repeating reader is one loop with a flag. Test: `the_memory_is_read_by_one_reader`.
+265. **Only what changed is written to disk** (0.18.1; 2 GB in 4 minutes while sessions worked): each piece of Claude's
+    answer, and each letter typed to Claude, marked everything as changed, and every second all conversations were copied
+    and written again. Conversations are rows of `state.chats.db` and only the changed ones are written; `state.json` holds
+    the rest and is written only when it differs. An older Tern's state is taken over at the first start. Tests:
+    `core::chatstore`, `typing_builds_where_it_is_typed`.
+266. **A window no one sees does nothing** (0.18.1): hidden, minimized or fully covered, it draws no frame, however many
+    spinners, terminals and answers go on in it (`scripts/measure-redraw.sh`, "window hidden").
+267. **Closing a terminal asks when something runs in it** (0.18.1): ✕ killed a dev server without a word. Every way (✕, ⌥
+    on ✕, the tab's menu, the actions, ⌘W and the red button of a window of its own) goes through `close_terms`: one
+    question that names each tab and its program; Cancel closes none. The terminal's own machine says what runs, off the
+    window's thread; no answer is asked about too. Tests: `uitests_termclose`, `core::termbusy`.
+268. **Saved conversations are never cut, overwritten or dropped without a word** (0.18.1, review): a read error was
+    ignored, so a damaged page cut a conversation short and new messages were written over the rest. A conversation is
+    read whole or not at all; a damaged database is kept aside and the person is told; a locked one stays where it is.
+    Data moves only when a copy is on the disk itself (synced) first, and what only the database has is saved in a file
+    before it goes. Tests in `core::chatstore`: every page damaged in turn, the first move cut off at each step.
+    Only the start sets a file aside (`store::open`; the rest reads with `load_quiet`). A session that comes back never
+    mixes with the rows it had; a message only a newer Tern knows (`Msg::Newer`) is kept and is no damage; a chat the
+    person closed is copied nowhere (`Saved::closed`). `databases.json` that does not read is kept too, never replaced.
+269. **Two Terns never write the same files, and an older snapshot never replaces a newer one** (0.18.1, review): the lock
+    on `state.lock` is held while Tern runs, a second Tern with the same number takes the next free one; saves are
+    numbered (`save_at`). One that is quitting says so in `state.lock`, and one started then waits for it (before, after
+    3 seconds it opened as window 2, without the projects). State files are mode 600. Tests: `core::instance`, `core::chatstore`.
+270. **A long conversation is drawn only when it changes** (0.18.1, review): GPUI builds what is inside a cached view again
+    with it, caches in there included. With Claude's panel a cached part, the conversation's own cache did nothing, and
+    each letter to Claude, a cursor's blink, a word in the chat beside and a running time built every row on screen. A
+    first fix opened and closed the panel's cache by a timer and nudged its opacity to have it drawn: home-made, and it
+    built the panel twice for each word. Now the session tabs, each conversation, its search, its message box and what
+    covers it lie side by side, each kept until its own data changes, no cache inside another (CLAUDE.md, `ui/parts.rs`).
+    A word goes to the text's own view outside drawing and is drawn once. The pointer that goes to the chat beside, a
+    conversation in a window of its own that comes back: never behind. A test that guards speed is never dropped with
+    the code it guards. Tests: `only_the_conversation_that_changed_is_drawn`, `typing_builds_where_it_is_typed`,
+    `the_pointer_in_another_chat_draws_the_two_conversations`, `a_conversation_is_never_behind_in_any_window`,
+    `a_search_reads_each_message_once`, `a_conversation_is_not_redrawn_when_something_else_changes`,
+    `a_chat_screen_keeps_scrolling_away_from_the_conversation`.
+271. **Who changes something tells the part that draws it** (0.18.1, review): "Later" on the bar over the editor, a click
+    that closes the debugger's list, a picture of a preview that changed on disk, a file made after its tab, told another
+    part or none, and stayed old until something else drew the window. `redraw(PARTS, cx)` names where the state is
+    *drawn*, not where the click was. A shared helper (`close_menus`, `debug_close_popups`) tells its parts itself. The
+    test asks whether that part was told by the change itself (`uitests_parts::told`): git's next reading or a press
+    draws the window too, and hides the mistake. Insert Live Template's arrow keys moved the choice
+    without drawing it (`uitests_lists::the_popups_build_only_the_rows_in_view`).
+272. **A list that can grow builds only the rows in view** (0.18.1, measured): Review built a row for each of 3,000 changed
+    files at every frame (a click took 87 ms, opening it 193 ms). Commit's files, databases and their tables, problems,
+    the structure popup, calls, variables and the pick popups did the same. All use `kit::long_column` now; it also goes
+    to its real last row at once and stays where it was when rows come or go
+    (`a_long_list_builds_only_the_rows_in_view`). Review's first opening still took 115 ms: it asked git again for the
+    status the tree has, and began a frame late. It reads from the click on, with that status where it is certain
+    (`review_reads_the_same_changes_with_the_status_the_tree_has`; not certain also where the folder itself is one new
+    entry of the repository around it, as a session's worktree inside the project: its new files were missing).
+    Every other list that grows with what a person has does the same since the second review (a subagent's
+    conversation, Resume, templates, folders, saved pages, Docker, the debugger, a server's activity). The row the arrow
+    keys choose comes into view, a list that shrinks stays at the nearest row, one that was empty opens at its first row
+    when it fills (not its last), a log can be scrolled up while it grows, and a popup with a long list stays inside the
+    window ("Move to…" ran off its top while this was being built). Tests: `uitests_lists`.
+    Third review: "Needs you" was one row with every card in it, a new tab's saved pages and Settings → Snippets still
+    built all of them. A value typed or pasted into a card that is scrolled away arrives (a row's text fields are told
+    to the list: `typed_in`). After a scroll by hand a change of the list leaves the place alone, until a key is used
+    again: the toolkit does not count the wheel as input. A test that says "the last row is reached" must be able to
+    fail (one compared a count with `>= 0`).
+273. **A part that is as high as its content is measured again when that settles late** (0.18.1, review): a panel edge
+    dragged, or the window made narrower, with a long draft in the message box: the box stayed cut off or too tall until
+    the next letter, because the field wraps its text only while it is laid out. A new width is measured in two frames,
+    and a kept drawing that is not as high as its box is drawn again (`ui/parts.rs`: `part_high`, `measure`;
+    `a_long_message_fits_its_box_when_the_panel_gets_narrower`). The tests' comparison from scratch measures the heights
+    afresh too: it used the kept one and could never see this.
+274. **Tern writes nothing into another product's folder** (0.18.1, reported by the owner): Add Task… and Add
+    Configuration… wrote `.vscode/tasks.json` and `.vscode/launch.json`. A project's tasks, debug configurations and
+    snippets live in its `.tern/` folder now; what a project already has in the other place is only read, and still
+    listed and run. Tests: `run_and_debug_write_only_into_the_projects_tern_folder`,
+    `tasks_are_saved_to_terns_own_folder_only`, `add_configuration_keeps_the_users_comments`.
+    The rule is checked in the code too: `fsx::write_own` is the only way Tern writes into a project
+    (`tern_writes_into_a_project_only_in_its_own_folder`).
+275. **A `${name}` Tern does not know is never an empty word** (0.18.1, review): the new `.tern/tasks.json` knew only
+    `${projectFolder}`, so `rm -rf ${workspaceFolder}/dist`, a name the last version's manual taught, ran as
+    `rm -rf /dist`. The old names work everywhere; a task, a debug configuration or the task before one with a name
+    nobody knows is not run, and says which. The shell's own (`${HOME}`, one set in the command or in `env`, one with a
+    default) stay. Tests: `core::taskvars`, `a_variable_nobody_knows_stops_the_configuration`.
+276. **A tasks file that does not read runs nothing in its place** (0.18.1, review): with a broken `.tern/tasks.json` the
+    other editor's task, or a package script, of the same name ran silently, also as preLaunchTask. Numbers and
+    true / false in a task's or configuration's `env` were dropped, and a renamed task was listed twice. Tests:
+    `core::projtasks`.
+277. **Pictures of pages never reach git** (0.18.1, review): `.tern/screenshots/` was left out of git only where the
+    project is a repository's own folder on this device, not in a worktree, a folder inside a repository or on another
+    machine, and `.tern/` is shared in git now. A private folder there brings its own `.gitignore`
+    (`fsx::own_private`), before the first file. Tests: `core::fsx::own_files_tests`.
+278. **What is said about something in a popup is said in that popup** (0.18.1, found by its test): Undo of a deleted
+    task stood in the bar at the window's bottom, behind Run: a tap on it closed Run instead
+    (`run_and_debug_write_only_into_the_projects_tern_folder`).
+279. **A closed project leaves nothing of this window running, and stops nothing that runs elsewhere** (0.18.1, found
+    while its terminals got their question): its shells and the programs in them, idle Claude processes, a debug session
+    and its web pages went on with no way to reach them; only the first reason was named, a window with two busy projects
+    asked about one, an unsaved file in the other half of a split editor was lost, and changes not committed were dropped
+    unasked when another project was shown. What this window runs ends with the project (`ui/projclose.rs`), after one
+    question that names all of it (queued tasks, and changes made in a table's tab, too); what began while it stood is asked about before anything stops;
+    Cancel changes nothing, also of the window. Sessions of the background engine, and everything of a project on another
+    machine (a working Claude and a Run task too: 0.18.0 stopped them), are never named and never stopped, and are there when the
+    project is opened again. Whatever a window can run for a project is added to `project_at_work` and `project_ends` in
+    the same change. Tests: `uitests_projclose`, `closing_a_project_saves_the_files_of_every_editor_group`,
+    `closing_the_project_asks_about_its_debug_session_and_ends_it`.
+280. **Tern never judges a shell's text** (0.18.1, review: telling by reading a command whether `${out}` has a value let
+    `echo web | read out; rm -rf ${out}/x` through and refused `. ./env.sh; echo ${out}`). A `${name}` is told apart by its
+    name alone: those of an editor's fixed list are put in or stop the task, in any quotes; every other one goes to the shell
+    as it is written. A command that may set `file` or `cwd` itself and uses `${file}` or `${cwd}` stops and says to write
+    `$cwd`: working out whose it is deleted `<project>/dist` for `f() { local cwd=$1; rm -rf ${cwd}/dist; }; f web`. Tests: `core::taskvars` (put in with a real shell), `core::projtasks` (sh, bash and zsh).
+281. **The name asked for is looked for first, a renamed one's old name after it** (0.18.1, review: a task that `replaces`
+    "build" was run although one named "build" was there). And a broken `.tern/debug.json` never starts another file's
+    configuration of the same name: it is said. Tests: `core::projtasks`, `core::dap_adapters`.
+282. **The cards above the message box are built as they come into view** (0.18.1, review: every open value, sign-in and
+    approval card was built each time that part was drawn). They scroll together, each can be reached, and a field being
+    typed in stays. Test: `the_cards_above_the_message_box_are_built_as_they_come_into_view`.
+283. **Text that is not saved is never dropped without a word** (0.18.1, review; 0.18.0 too): a save that failed (a full
+    disk) was ignored by closing a tab, Close Other Tabs, a project or a window, by quitting and by an update, and had
+    emptied the file; a file another machine could not write was gone when its tab was closed; a save waiting for a machine
+    that is away was in no question once its project was closed; Auto-save off lost everything at quit; the last seconds of
+    an SQL console were lost with its project. Every way to close a file asks `Workspace::file_saved` first and stops on its
+    answer; nothing else calls `editors.close` for a file with edits. Tests: `uitests_projclose`
+    (`a_file_that_cannot_be_saved_never_closes`, `a_save_that_waits_for_its_machine_is_named`,
+    `a_closed_projects_console_text_is_kept_and_its_tables_changes_end`), `a_save_that_fails_leaves_the_file_as_it_was`.
+284. **A page goes the way its project says now, and no other** (0.18.1): with projects on this device, no web page opened at
+    all: WebKit keeps a proxy on the data store, and every page shared one, so after one page through a machine all pages of
+    all projects went through it until Tern quit (with two machines, the last one's). This device's
+    store never gets a proxy; each machine's pages have a store of their own (`webpanel::store_of`), and nothing loads
+    before the store's proxy is checked. The way is asked from the project each time (`web_route`), never kept with the
+    tab. A machine that is off is said in the page's place, never a blank page or another network. The same for whatever
+    else outlives its setting: a changed database connection is opened again, "this device for now" ends when a network is
+    chosen, a Chrome through a machine keeps its proxy's port. And the project's tab names that machine (it said "via this
+    device": the name was asked with a path that names no machine; `net_label`). Tests: `a_page_goes_its_projects_way_and_an_offline_machine_is_said`,
+    `a_machine_has_one_store_and_it_stays`, `a_changed_connection_is_opened_again`, `the_port_of_an_open_chrome`; by hand
+    in the real app (a test cannot hold a native page): through a machine, then this device, then another project.
+285. **The window draws only what it was told** (0.18.1): the status bar read the list of connected guests while drawing;
+    the network's thread changes it before it says so, and a kept part missed Disconnect until the next change (seen in CI).
+    What other threads change is copied into the window's own `remote::told()` together with the event (`remote::look`), and
+    parts read only that copy: guests, a guest's busy Claude, links and what they can do, waiting saves, files read from
+    another machine, Sharing, server roles, a download's progress. Test: `a_mac_asking_to_come_in_is_shown_and_can_be_allowed`.
+286. **Claude's web tools mean the project they are asked from** (0.18.1): web_read said "No page is open" while web_pages
+    listed two: without a tab id it looked only at the project the person had in front, and web_open opened there too (through
+    that project's network). Every answer gives the real reason. Test: `claudes_web_tools_mean_their_own_projects_pages`.
+287. **Text not sent is never lost** (0.18.1): quitting, a crash or closing a project dropped what was in the message box. It is
+    kept with its chat (`drafts` in the chat database, written at most once a second and alone), comes back with the chat,
+    its project or its conversation, never in another chat, and not after it was sent. Tests: `what_was_not_sent_comes_back`,
+    `what_was_not_sent_is_kept_with_its_chat`, `a_damaged_database_keeps_what_was_not_sent`.
+288. **Copies made for safety have an end** (0.18.1): `state.before-0.18.1.json` kept chats closed later for good. It goes
+    after 30 days, only when the chat database opens and reads well. Test: `the_copy_from_before_goes_after_30_days`.
+289. **What comes back by itself comes back in its own project** (0.18.1): a save another machine refused, and a file that
+    arrived late, became tabs of the project that was shown. Test: `a_refused_save_goes_to_its_own_project`.
+290. **An edited database connection is used by every open console, and saving it loses nothing** (0.18.1): an open console ran on
+    by the old way or on the old host, and changes not committed were rolled back without a word. Tests:
+    `an_open_console_follows_its_connection`, `a_connection_with_changes_waiting_asks_before_it_is_saved`.
+291. **A remote project's localhost is its machine's, however the page gets there** (0.18.1): a link, form or redirect to
+    `http://localhost` showed this device's while the bar said "Through <machine>". A local project's own localhost needs no
+    machine. A link of another app never replaces the page. Tests: `a_page_goes_only_where_it_may`,
+    `a_page_goes_its_projects_way_and_an_offline_machine_is_said`; by hand with real pages: links, forms, frames, new tabs.
+292. **Only the person connects a machine they disconnected** (0.18.1): a saved file (reload on save) or Claude's web_reload
+    brought it back. Test: `a_page_goes_its_projects_way_and_an_offline_machine_is_said`.
+293. **A picture has one size that fits both ways** (0.18.1): a very tall picture pasted to Claude ran out of its message over
+    the rows below (its height was worked out again from its width after the limit). Every picture in the chat, the message
+    box and the picture popup is drawn with `ui/picture.rs`: one box with its own shape inside a largest width and height,
+    never cut or stretched. Tests: `a_tall_or_wide_picture_stays_in_its_message`,
+    `a_tall_or_wide_picture_fits_the_box_and_an_answer`.
+294. **A web page opens another app only when the person says so** (0.18.1): only email and phone links open directly, others ask
+    once per click, with Cancel as the default, never over another question. Test: `a_page_asks_before_it_opens_another_app`.
+295. **A page that uses two networks says so** (0.18.1): where the system cannot give each page its own network, other sites
+    use this device's, and the page's network chip says it. Test: `a_page_with_two_networks_says_so`.
+296. **A save that was refused is never lost without a question** (0.18.1): also for a project that is open but not shown, and a text
+    that waits for its tab. Tests: `a_refused_save_goes_to_its_own_project`, `a_text_that_waits_for_its_tab_is_saved_too`.
+297. **An edited connection lets go of everything that used the old one** (0.18.1): also its open transactions' sessions. Test:
+    `an_edited_connection_lets_go_of_its_consoles`.
+298. **A locked chat database loses no text that was not sent** (0.18.1): it is kept beside it until the database opens. Test:
+    `a_locked_database_keeps_what_was_not_sent`.
+299. **A key in the editor does only what the key needs** (0.18.1): the whole file was read for the ▶ marks while drawing, Auto-save
+    wrote (and asked git) seven times a second, and the change bars and the file's structure drew the window when they said
+    the same as before. Whole-file work goes to the background and its marks move with the text meanwhile; an answer that
+    changes nothing draws nothing. Tests: `the_marks_move_with_the_text`, `the_marks_are_right_after_typing`,
+    `auto_save_writes_once_for_many_keys_and_never_late`, `bars_and_structure_end_with_the_last_text`.
+300. **Nobody waits for a language server that does not read** (0.18.1): the window waited up to 0.6 s for one that was starting. What
+    goes to a server is written by a thread of its own, and nothing but `initialize` is sent before it answered that. Test:
+    `a_server_that_does_not_read_yet_keeps_nobody_waiting`.
+301. **A drawing or preview wider than the chat is made smaller, not cut off** (0.18.1), also in a narrow panel, and a turned
+    photo has its sides as it is shown. Tests: `a_wide_drawing_is_never_cut_off`, `a_turned_photo_has_its_sides_as_shown`,
+    `a_tall_picture_in_an_answer_has_a_largest_height`.
+302. **A picture is never read or decoded while drawing** (0.18.1): its place has its size at once, the rest comes from the
+    background. Test: `a_large_picture_has_its_place_before_it_is_read`.
+303. **A text that waits for its tab goes with its file** (0.18.1): renamed again it went to the middle name, deleted it made the
+    file again. Test: `a_waiting_text_follows_its_file`. The older text kept in `state.json` goes in the
+    same step as the save that finds it: `an_older_text_leaves_the_state_file`, `an_older_text_leaves_the_state_file_at_once`.
+304. **Text that is not saved never goes without the person's word** (0.18.1): only deleting or replacing a file themselves takes it
+    along. Dragged out of the window it stays in its tab, and Claude's trash is refused while it waits. Tests:
+    `a_waiting_text_follows_its_file`, `unsaved_text_stays_when_its_file_goes`.
+305. **Pictures of a chat are read near view, once, and let go** (0.18.1): over 64 in one answer they were read again without end, and
+    none was ever let go. One in view is never let go; a file written again shows its new picture. All kinds of pictures in an
+    answer have the largest height. Tests: `an_answer_with_many_pictures_reads_only_those_near`,
+    `pictures_out_of_view_are_let_go`, `a_tall_picture_in_an_answer_has_a_largest_height`.
+306. **What waits for a language server is limited** (0.18.1): only a file's newest whole text waits, and a server that does not read
+    is started again. Test: `a_server_that_stops_reading_is_started_again`.
+307. **A key that changes nothing for the ▶ marks reads nothing again** (0.18.1), and a commit during a comparison is seen without a
+    drawing. Tests: `an_edit_that_says_the_same_changes_nothing`, `a_key_in_a_plain_line_reads_no_marks_again`,
+    `a_commit_during_a_comparison_is_seen`.
+308. **An answer of a language server and an edit never wait for each other** (0.18.1): the locks of a server are taken in one order
+    (`core/lsp.rs`), none held in the head of an `if let` or `match` while another is taken. Who waits for a server that ended
+    hears it at once. Tests: `an_answer_during_an_edit_stops_nobody`, `who_waits_for_a_server_that_ended_hears_it`,
+    `who_waits_for_a_stopped_server_behind_a_script_hears_it`.
+309. **A picture scrolled to comes by itself, and one that moves moves** (0.18.1): it stayed blank until the next drawing when its
+    size was looked at in the same one, and a GIF in an answer stood still. One in a
+    sent message or in the box stands still and costs no drawing. Tests: `a_picture_scrolled_to_comes_by_itself` (with one
+    drawing: more of them hide it), `a_moving_picture_moves_in_an_answer_only`.
+310. **A word after a picture or a diagram is one drawing** (0.18.1), as in a plain text, while Claude writes: the whole message was
+    read again for each. Test: `text_after_a_picture_comes_as_it_is_written`.

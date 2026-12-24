@@ -20,9 +20,14 @@ fn held_rows(n: usize, what: &str) -> Rows { Rows { note: format!("Waits for Com
 static OPEN: Mutex<Option<HashMap<String, Arc<Open>>>> = Mutex::new(None);
 
 
+/// (0.18.1) The open session is right for `cfg`. Not when the connection was changed since (another machine, another
+/// server): it is opened again. Changes not committed yet end first, where they were made (a transaction with none in it
+/// is no reason to stay).
+pub fn good_for(o: &Open, cfg: &DbConn) -> bool { o.tx.lock().unwrap().1 > 0 || !o.held.lock().unwrap().is_empty() || o.cfg.same_place(cfg) }
 /// Connect (through SSH when set), then the databases are listed.
 pub async fn connect(cfg: DbConn, pass: String) -> Result<Arc<Open>, String> {
-    if let Some(o) = OPEN.lock().unwrap().as_ref().and_then(|m| m.get(&cfg.key()).cloned()) { return Ok(o) }
+    let open = get(&cfg.key());
+    if let Some(o) = open { if good_for(&o, &cfg) { return Ok(o) } disconnect(&cfg.key()).await; }
     // (0.14.0) where it is reached: a file needs no network; an address (URL) is reached at its host and port
     use super::config::Form;
     let file = cfg.engine.form() == Form::File;
@@ -75,9 +80,13 @@ pub fn get(id: &str) -> Option<Arc<Open>> { OPEN.lock().unwrap().as_ref().and_th
 pub async fn disconnect(id: &str) {
     let o = OPEN.lock().unwrap().as_mut().and_then(|m| m.remove(id));
     // only what is waiting is rolled back (nothing is sent when no transaction is open)
-    if let Some(o) = o { if o.tx.lock().unwrap().0 && o.transactional { let mut d = o.db.lock().await; let _ = d.end(false).await; } o.held.lock().unwrap().clear(); o.tunnel.lock().unwrap().take(); o.via.lock().unwrap().take(); }
+    if let Some(o) = o { if o.tx.lock().unwrap().0 && o.transactional { let mut d = o.db.lock().await; let _ = d.end(false).await; } o.held.lock().unwrap().clear(); }
+    // (its tunnel ends with the session itself: a statement still running in it keeps both until it is done)
 }
 
+/// The transaction opened for a statement that failed or was stopped, with nothing else in it: it ends (it would keep its
+/// locks, and the session, for nothing).
+async fn undo(o: &Open, d: &mut Db) { if d.end(false).await.is_ok() { *o.tx.lock().unwrap() = (false, 0); } }
 /// Run a statement you typed (console or table edit). Manual commit: changes join the open transaction; a schema change
 /// commits on its own in MariaDB/MySQL, which is said first by the caller.
 pub async fn run(o: &Arc<Open>, tab: &str, sql: &str, limit: usize) -> Result<Rows, String> {
@@ -95,8 +104,10 @@ pub async fn run(o: &Arc<Open>, tab: &str, sql: &str, limit: usize) -> Result<Ro
     }
     // a change joins the transaction (PostgreSQL's schema changes too: they can be rolled back there)
     let joins = st.kind == Kind::Write || (st.kind == Kind::Schema && !o.ddl_commits);
-    if manual && joins { let open = o.tx.lock().unwrap().0; if !open { d.begin().await?; *o.tx.lock().unwrap() = (true, 0); } }
+    let begun = manual && joins && !o.tx.lock().unwrap().0;
+    if begun { d.begin().await?; *o.tx.lock().unwrap() = (true, 0); }
     let r = d.run(sql, limit, 0).await;
+    if begun && r.is_err() { undo(o, &mut d).await; }
     drop(d);
     match st.kind {
         _ if joins && manual && r.is_ok() => { o.tx.lock().unwrap().1 += 1; }
@@ -125,8 +136,10 @@ pub async fn run_held(o: &Arc<Open>, sql: &str, hold: bool) -> Result<Rows, Stri
         let n = o.tx.lock().unwrap().1;
         return Err(format!("Not run: on {} a schema change commits at once, and would also commit the {n} change{} waiting for the user's Commit. Ask the user to Commit or Roll back in Tern first (Databases).", o.cfg.engine.label(), if n == 1 { "" } else { "s" }))
     }
-    if (hold || open) && joins && !open { d.begin().await?; *o.tx.lock().unwrap() = (true, 0); }
+    let begun = hold && joins && !open;
+    if begun { d.begin().await?; *o.tx.lock().unwrap() = (true, 0); }
     let r = d.run(sql, 50, 0).await;
+    if begun && r.is_err() { undo(o, &mut d).await; }
     drop(d);
     if r.is_ok() { match st.kind { _ if joins && o.tx.lock().unwrap().0 => { o.tx.lock().unwrap().1 += 1; } Kind::Schema => { *o.tx.lock().unwrap() = (false, 0); } _ => {} } }
     r
@@ -178,4 +191,43 @@ pub async fn cancel(o: &Arc<Open>) -> Result<(), String> {
         Canceller::Own(f) => { f(); Ok(()) }
         Canceller::None => Err("This database's requests cannot be stopped from outside: it ends by itself (reads have a 30 s limit)".into()),
     }
+}
+
+/// (0.18.1) An open session never outlives a change of its connection (another file, server, user or machine); a name or
+/// a colour changed keeps it, and so do changes that wait for Commit (they end where they were made).
+#[cfg(test)]
+#[tokio::test]
+async fn a_changed_connection_is_opened_again() {
+    let d = std::env::temp_dir().join(format!("tern-db-again-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap();
+    let cfg = |f: &str, name: &str| DbConn { engine: super::config::Engine::Sqlite, ..serde_json::from_value(serde_json::json!({ "id": "again", "name": name, "host": "", "file": d.join(f).to_string_lossy() })).unwrap() };
+    let a = connect(cfg("a.db", "A"), String::new()).await.unwrap();
+    assert!(Arc::ptr_eq(&a, &connect(cfg("a.db", "Renamed"), String::new()).await.unwrap()), "the same place: kept");
+    let b = connect(cfg("b.db", "A"), String::new()).await.unwrap(); assert!(!Arc::ptr_eq(&a, &b) && b.cfg.file.ends_with("b.db"));
+    *b.tx.lock().unwrap() = (true, 1);
+    assert!(Arc::ptr_eq(&b, &connect(cfg("a.db", "A"), String::new()).await.unwrap()), "waiting changes are not thrown away");
+    *b.tx.lock().unwrap() = (false, 0); disconnect("again").await; let _ = std::fs::remove_dir_all(&d);
+}
+/// (0.18.1) So does a console that is open already: its next statement runs where the connection is now, not where it was
+/// (another file, another commit mode). Commit ends the changes where they were made, and a statement that runs is left to
+/// end where it began.
+#[cfg(test)]
+#[tokio::test]
+async fn an_open_console_follows_its_connection() {
+    use super::ops::{exec, DbOp}; use serde_json::json;
+    let d = std::env::temp_dir().join(format!("tern-db-follow-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+    let cfg = |f: &str, auto: bool| DbConn { engine: super::config::Engine::Sqlite, session: Some("follow#tab".into()), auto_commit: Some(auto), ..serde_json::from_value(json!({ "id": "follow", "name": "F", "host": "", "file": d.join(f).to_string_lossy() })).unwrap() };
+    let run = |c: DbConn, sql: &str| { let sql = sql.to_string(); async move { exec(c, DbOp::Run { sql, limit: 10 }).await } }; let who = |v: serde_json::Value| v["rows"]["rows"][0][0].as_str().unwrap_or("").to_string();
+    for f in ["a.db", "b.db"] { run(cfg(f, true), "create table t(who text)").await.unwrap(); run(cfg(f, true), &format!("insert into t values ('{f}')")).await.unwrap(); }
+    assert_eq!(who(run(cfg("a.db", true), "select who from t").await.unwrap()), "a.db"); assert_eq!(who(run(cfg("b.db", true), "select who from t").await.unwrap()), "b.db");
+    // a statement running when the connection changes: its session (and its tunnel) stays until it is done
+    let old = get("follow#tab").unwrap(); let weak = Arc::downgrade(&old); let busy = old.db.lock().await;
+    assert_eq!(who(run(cfg("a.db", true), "select who from t").await.unwrap()), "a.db"); drop(busy); assert!(weak.upgrade().is_some()); drop(old); assert!(weak.upgrade().is_none(), "then it ends");
+    // a change that failed leaves nothing open: the next statement runs where the connection is now
+    assert!(run(cfg("a.db", false), "insert into nowhere values (1)").await.is_err()); assert_eq!(*get("follow#tab").unwrap().tx.lock().unwrap(), (false, 0));
+    get("follow#tab").unwrap().tx.lock().unwrap().0 = true; // (nor does an open transaction with nothing in it)
+    assert_eq!(who(run(cfg("b.db", false), "select who from t").await.unwrap()), "b.db"); assert_eq!(who(run(cfg("a.db", true), "select who from t").await.unwrap()), "a.db");
+    // changes that wait: Commit is theirs, with the connection's new settings too
+    run(cfg("a.db", false), "update t set who = 'changed'").await.unwrap(); let tx = exec(cfg("b.db", false), DbOp::TxState).await.unwrap(); assert_eq!((tx["tx"]["open"].clone(), tx["tx"]["pending"].clone()), (json!(true), json!(1)));
+    exec(cfg("b.db", false), DbOp::Commit { keep: true }).await.unwrap(); assert_eq!(who(run(cfg("b.db", false), "select who from t").await.unwrap()), "b.db"); assert_eq!(who(run(cfg("a.db", true), "select who from t").await.unwrap()), "changed");
+    disconnect("follow#tab").await; let _ = std::fs::remove_dir_all(&d);
 }

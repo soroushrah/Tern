@@ -259,12 +259,16 @@ mod mac {
             }).collect()
         }
         fn pointer(&self) -> Option<DPt> {
+            #[cfg(feature = "measure")] if let Some(p) = super::HAND.with(|h| h.get()) { return Some(p) }
             let mtm = MainThreadMarker::new()?;
             let h = main_h(mtm)?;
             let p = NSEvent::mouseLocation();
             Some(dpt(p.x as f32, (h - p.y) as f32))
         }
-        fn button_down(&self) -> bool { NSEvent::pressedMouseButtons() & 1 == 1 }
+        fn button_down(&self) -> bool {
+            #[cfg(feature = "measure")] if super::HAND.with(|h| h.get()).is_some() { return true }
+            NSEvent::pressedMouseButtons() & 1 == 1
+        }
         fn frame(&self, w: Native) -> Option<DRect> { let mtm = MainThreadMarker::new()?; let h = main_h(mtm)?; Some(flip(win(w.ns)?.frame(), h)) }
         fn z_order(&self, all: &[Native]) -> Vec<u64> {
             let Some(mtm) = MainThreadMarker::new() else { return vec![] };
@@ -280,8 +284,7 @@ mod mac {
         }
         fn see_through(&self, w: Native, on: bool) { if let Some(x) = win(w.ns) { x.setAlphaValue(if on { 0.45 } else { 1.0 }); } }
         fn is_full(&self, w: Native) -> bool { win(w.ns).is_some_and(|x| x.styleMask().contains(NSWindowStyleMask::FullScreen)) }
-        /// (0.13.0) A window opened from a full-screen window stays over it, in that Space, as Chrome's torn-off tab
-        /// does (macOS would give a new window a full-screen Space of its own); off: an ordinary window again.
+        /// (0.13.0) A window opened from a full-screen window stays over it, in that Space (macOS would give a new window a full-screen Space of its own); off: an ordinary window again.
         fn over_full(&self, w: Native, on: bool) {
             let Some(x) = win(w.ns) else { return };
             let mut b = x.collectionBehavior();
@@ -332,3 +335,15 @@ mod tests {
         assert_eq!(u64::from(d), 2); assert_eq!(f32::from(b.origin.x), -140.);
     }
 }
+/// The measured window (scripts/measure-redraw.sh): on screen by a strip of 4 points at the main display's right edge.
+#[cfg(all(target_os = "macos", feature = "measure"))]
+pub fn measure_place(win: usize) {
+    use objc2::{class, msg_send, runtime::AnyObject};
+    unsafe {
+        let screen: *mut AnyObject = msg_send![class!(NSScreen), mainScreen]; let f: objc2_foundation::NSRect = msg_send![screen, frame];
+        let _: () = msg_send![win as *mut AnyObject, setFrameOrigin: objc2_foundation::NSPoint { x: f.origin.x + f.size.width - 4., y: f.origin.y + 40. }];
+    }
+}
+/// The pointer of a measured drag, with its button down (never the person's own).
+#[cfg(all(target_os = "macos", feature = "measure"))]
+thread_local! { pub static HAND: std::cell::Cell<Option<DPt>> = const { std::cell::Cell::new(None) }; }

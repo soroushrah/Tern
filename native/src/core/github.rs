@@ -1,5 +1,4 @@
-//! GitHub from Tern itself, with no tool on the device (0.7.3): "Sign in with GitHub" (OAuth device flow, as GitHub's
-//! own CLI and VS Code sign in), then GitHub's REST API for Codespaces. A Mac, a tablet or a phone does the same: a
+//! GitHub from Tern itself, with no tool on the device (0.7.3): "Sign in with GitHub" (OAuth device flow, as GitHub's own CLI signs in), then GitHub's REST API for Codespaces. A Mac, a tablet or a phone does the same: a
 //! code typed on github.com/login/device, the token kept in this device's keychain.
 //!
 //! A codespace gets Tern Server by itself: "Set this repository up for Tern" adds a dev container configuration

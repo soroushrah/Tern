@@ -1,9 +1,10 @@
-//! (0.9.1) The everyday editor actions VS Code and JetBrains people reach for (core/editx.rs has the logic without
+//! (0.9.1) The everyday editor actions (core/editx.rs has the logic without
 //! the window): Reopen Closed Tab, the ⌃Tab tab switcher (recently used), Recent Locations, the split editor (two or
 //! three groups, each with its tabs), Comment with Block Comment, Select All Occurrences, Add Cursors to Line Ends,
 //! Organize Imports, Peek Definition, change case / sort lines / transpose, Hide All Panels (zen), Go to Test (and
 //! back), and bookmarks in code (a mark in the gutter, a list, saved with the project). Every one is in a menu and in
 //! Find Action (by touch), and its keys come from the keymap preset (core/keymap.rs).
+#[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER};
 use crate::core::editx as ex;
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
@@ -56,7 +57,7 @@ impl Workspace {
         let Some(p) = self.project() else { return };
         let (pid, active) = (p.id.clone(), p.active.clone());
         if let Some(a) = active { let v = self.editx.mru.entry(pid).or_default(); if v.first() != Some(&a) { v.retain(|x| *x != a); v.insert(0, a); v.truncate(100); } }
-        // (0.15.0) a group a dragged tab left empty stays until the drag is over (VS Code keeps it too): the tab may go back
+        // (0.15.0) a group a dragged tab left empty stays until the drag is over: the tab may go back
         if self.wins.drag.is_idle() && self.project().is_some_and(|p| p.editor_split.is_some()) { if let Some(p) = self.project_mut() { if ex::normalize(p) { self.persist(); } } }
         // a panel shown again while they were hidden: Hide All Panels is over (the rest stays as it is)
         if self.editx.zen.is_some() && (self.saved.show_tree || self.show_claude || self.show_term) { self.editx.zen = None; }
@@ -120,7 +121,7 @@ impl Workspace {
                 let len = new.len(); put(st, r.clone(), new, if sel.is_empty() { sel.clone() } else { r.start..r.start + len }, window, cx);
             }
             "Tern.SortLines" => {
-                // the selected lines; none selected: the whole file (as JetBrains does)
+                // the selected lines; none selected: the whole file
                 let r = if sel.is_empty() { 0..text.len() } else { ex::line_span(&text, sel) };
                 let new = ex::sort_lines(&text[r.clone()]); let len = new.len(); put(st, r.clone(), new, r.start..r.start + len, window, cx);
             }
@@ -156,17 +157,17 @@ impl Workspace {
     }
 
     // -------------------------------------------------------------------------------------------- the list popup
-    fn open_pick(&mut self, kind: &'static str, title: String, rows: Vec<PickRow>, sel: usize, held: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_pick(&mut self, kind: &'static str, title: String, rows: Vec<PickRow>, sel: usize, held: bool, window: &mut Window, cx: &mut Context<Self>) {
         let focus = cx.focus_handle(); window.focus(&focus, cx);
         let sel = sel.min(rows.len().saturating_sub(1));
-        self.editx.pick = Some(Pick { kind, title, rows, sel, held, focus }); cx.notify();
+        self.editx.pick = Some(Pick { kind, title, rows, sel, held, focus }); self.redraw(OVER, cx);
     }
     /// ⌃Tab (⌃⇧Tab backwards): the open tabs, the most recently used first; held ⌃ and Tab again moves, letting ⌃ go
-    /// opens it (VS Code's editor history, JetBrains' Switcher). Opened from a menu: a list to tap.
+    /// opens it. Opened from a menu: a list to tap.
     fn switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let back = window.modifiers().shift;
         if let Some(p) = self.editx.pick.as_mut().filter(|p| p.kind == "switcher") {
-            let n = p.rows.len().max(1); p.sel = if back { (p.sel + n - 1) % n } else { (p.sel + 1) % n }; cx.notify(); return
+            let n = p.rows.len().max(1); p.sel = if back { (p.sel + n - 1) % n } else { (p.sel + 1) % n }; self.redraw(OVER, cx); return
         }
         let Some(p) = self.project() else { return };
         if p.tabs.is_empty() { self.flash("No open tabs", cx); return }
@@ -187,7 +188,7 @@ impl Workspace {
         }
         self.focus_active(window, cx); cx.notify();
     }
-    fn pick_close(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.editx.pick = None; self.focus_active(window, cx); cx.notify(); }
+    fn pick_close(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.editx.pick = None; self.focus_active(window, cx); self.redraw(OVER, cx); }
     /// Recent Locations (JetBrains ⌘⇧E): the places of Back / Forward, the newest first, each with its line's text
     /// (an open file's from its editor; the others read where they are, off the window's thread).
     fn recent_locations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -217,7 +218,7 @@ impl Workspace {
     }
 
     // -------------------------------------------------------------------------------------------- zen
-    /// Hide All Panels (JetBrains ⌘⇧F12, VS Code's zen ⌘K Z): only the editor; the same key, Esc or the button brings
+    /// Hide All Panels (JetBrains ⌘⇧F12, VS Code ⌘K Z): only the editor; the same key, Esc or the button brings
     /// the panels back as they were.
     pub fn zen_toggle(&mut self, cx: &mut Context<Self>) {
         match self.editx.zen.take() {
@@ -245,7 +246,7 @@ impl Workspace {
         cx.spawn_in(window, async move |w, cx| {
             let found = cx.background_executor().spawn(async move { let files = crate::core::files::search_files(&root, 200_000); ex::related(&p2, &files) }).await;
             let _ = w.update_in(cx, |w, window, cx| match found.len() {
-                // (0.9.1) Rust keeps its unit tests in the file itself: its `mod tests` (RustRover's Go to Test)
+                // (0.9.1) Rust keeps its unit tests in the file itself: its `mod tests`
                 0 if !test && path.ends_with(".rs") && w.editors.docs.get(&path).and_then(|d| crate::core::runnables::scan(&path, &d.state.read(cx).value()).into_iter().find(|r| r.kind == "mod")).is_some() => {
                     let line = w.editors.docs.get(&path).and_then(|d| crate::core::runnables::scan(&path, &d.state.read(cx).value()).into_iter().find(|r| r.kind == "mod")).map(|r| r.line as usize).unwrap_or(1);
                     w.nav_record(cx); w.jump_to(&path, crate::ui::lspui::Jump::At(line, 0), window, cx);
@@ -331,7 +332,7 @@ impl Workspace {
             if lines.is_empty() { if let Some(g) = self.editx.gutters.remove(&r.path) { g.1.dispose(cx); } }
             else { let marks = Self::bm_marks(&st, &lines, cx); if let Some(g) = self.editx.gutters.get_mut(&r.path) { g.1.set(marks, cx); g.2 = lines; } } }
         if let Some(p) = self.editx.pick.as_mut() { p.sel = p.sel.min(p.rows.len().saturating_sub(1)); if p.rows.is_empty() { self.editx.pick = None; } }
-        self.persist(); cx.notify();
+        self.persist(); self.redraw(CENTER.and(OVER), cx);
     }
 
     // -------------------------------------------------------------------------------------------- language server
@@ -393,7 +394,7 @@ impl Workspace {
                 Some((dp, line, first, lines))
             }) {
                 None => w.flash(&if word.is_empty() { "No definition here".to_string() } else { format!("No definition found for “{word}”") }, cx),
-                Some((dp, line, first, lines)) => { let focus = cx.focus_handle(); window.focus(&focus, cx); w.editx.peek = Some(Peek { path: dp, line, first, lines, focus }); cx.notify(); }
+                Some((dp, line, first, lines)) => { let focus = cx.focus_handle(); window.focus(&focus, cx); w.editx.peek = Some(Peek { path: dp, line, first, lines, focus }); w.redraw(OVER, cx); }
             });
         }).detach();
     }
@@ -410,12 +411,12 @@ impl Workspace {
     }
     /// The editor area: one group, or the groups of a split side by side (Split Right) or one above the other.
     pub fn editx_groups(&mut self, t: &Theme, p: &crate::core::store::Project, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(sp) = p.editor_split.clone().filter(|s| s.groups.len() > 1 && self.wins.cur_piece().is_none()) else { return self.editor_area(t, p, cx) };
+        let Some(sp) = p.editor_split.clone().filter(|s| s.groups.len() > 1 && self.wins.cur_piece().is_none()) else { return self.editor_area(t, p, window, cx) };
         let mut shown: Vec<String> = p.active.iter().cloned().collect();
         let mut row = div().flex_1().flex().min_w_0().min_h_0().gap(px(6.)).when(sp.down, |d| d.flex_col());
         for (i, g) in sp.groups.iter().enumerate() {
             let focused = i == sp.focus;
-            let inner = if focused { self.editor_area(t, p, cx) } else { self.group_view(t, p, i, g, &mut shown, window, cx) };
+            let inner = if focused { self.editor_area(t, p, window, cx) } else { self.group_view(t, p, i, g, &mut shown, window, cx) };
             row = row.child(div().id(SharedString::from(format!("egroup-{i}"))).relative().child(probe(format!("egroup-{i}"))).flex_1().flex_basis(gpui_kit::relative(0.)).min_w_0().min_h_0().flex().rounded(px(15.)).border_1()
                 .border_color(if focused { t.clay.opacity(0.55) } else { gpui_kit::transparent_black() }).child(inner));
         }
@@ -440,7 +441,7 @@ impl Workspace {
             Some(path) => {
                 shown.push(path.clone());
                 if !self.editors.docs.contains_key(&path) && !self.editors.views.contains_key(&path) && !self.editors.failed.contains(&path) { if self.tab_content(&path, window, cx).is_err() { self.editors.failed.insert(path.clone()); } }
-                let el = if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.file_body(t, &path, &st, |w, _| crate::ui::editor::editor_view(&st, w.saved.settings.font_size, &path), cx) }
+                let el = if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.file_body(t, &path, &st, |w, _, _| crate::ui::editor::editor_view(&st, w.saved.settings.font_size, &path), window, cx) }
                     else if let Some(v) = self.editors.views.get(&path).cloned() { self.file_view(t, &path, &v, cx) }
                     else { div().flex_1().flex().items_center().justify_center().text_color(t.fa).child(if self.editors.failed.contains(&path) { "This file cannot be shown" } else { "Opening…" }).into_any_element() };
                 div().flex_1().min_h_0().flex().flex_col().capture_any_mouse_down(cx.listener(move |w, _, window, cx| w.editx_focus_group(i, window, cx))).child(el).into_any_element()
@@ -469,46 +470,47 @@ impl Workspace {
 
     // -------------------------------------------------------------------------------------------- drawing
     /// The popups of this module.
-    pub fn editx_popups(&mut self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub fn editx_popups(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out = vec![];
         if let Some(p) = &self.editx.pick {
-            let (kind, sel) = (p.kind, p.sel);
-            let rows = p.rows.iter().enumerate().map(|(i, r)| {
+            let (kind, tt) = (p.kind, *t);
+            let list = long_column("pick-list", p.rows.len(), 42., cx.processor(move |w: &mut Workspace, i: usize, _window, cx| {
+                let t = &tt; let Some((r, sel)) = w.editx.pick.as_ref().and_then(|p| Some((p.rows.get(i)?, p.sel))) else { return div().into_any_element() };
                 let title = name_of(&r.path);
-                div().id(SharedString::from(format!("pick-{i}"))).relative().child(probe(format!("pick-{i}"))).min_h(px(40.)).flex().items_center().gap(px(10.)).px(px(12.)).py(px(4.)).rounded(px(9.)).cursor_pointer().when(i == sel, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
+                div().w_full().pb(px(2.)).child(div().id(SharedString::from(format!("pick-{i}"))).relative().child(probe(format!("pick-{i}"))).min_h(px(40.)).flex().items_center().gap(px(10.)).px(px(12.)).py(px(4.)).rounded(px(9.)).cursor_pointer().when(i == sel, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
                     .child(crate::ui::tree::file_badge(&r.path, 20.))
                     .child(div().flex_1().min_w_0().flex().flex_col()
                         .child(div().flex().gap(px(6.)).child(div().font_weight(FontWeight::MEDIUM).child(title)).when_some(r.line, |d, l| d.child(div().text_color(t.fa).child(format!(":{l}")))))
                         .when(!r.text.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().when(r.line.is_some(), |d| d.font_family(MONO)).child(r.text.clone()))))
                     .when(kind == "bookmarks", |d| d.child(div().id(SharedString::from(format!("pick-x-{i}"))).relative().child(probe(format!("pick-x-{i}"))).p(px(4.)).rounded(px(5.)).hover(|s| s.bg(t.bd2)).child(icon("x", 13., t.fa))
                         .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.bm_remove(i, cx); }))))
-                    .on_click(cx.listener(move |w, _, window, cx| w.pick_open(i, window, cx)))
-            }).collect::<Vec<_>>();
+                    .on_click(cx.listener(move |w, _, window, cx| w.pick_open(i, window, cx)))).into_any_element()
+            }), window, cx).selected(p.sel, window).w_full().p(px(6.));
             let hint = match kind { "switcher" => "Hold ⌃ and press Tab to move, let go to open · ↑↓ ⏎ · Esc", "bookmarks" => "⏎ or a tap goes there · ✕ removes · Esc", _ => "↑↓ ⏎ or a tap · Esc" };
             out.push(div().absolute().occlude().inset_0().bg(t.scrim).flex().justify_center().pt(px(90.)).key_context("Overlay").track_focus(&p.focus)
                 .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, window, cx| w.pick_close(window, cx)))
-                .on_action(cx.listener(|w, _: &crate::ui::overlays::OvUp, _, cx| { if let Some(p) = w.editx.pick.as_mut() { p.sel = p.sel.saturating_sub(1); } cx.notify(); }))
-                .on_action(cx.listener(|w, _: &crate::ui::overlays::OvDown, _, cx| { if let Some(p) = w.editx.pick.as_mut() { p.sel = (p.sel + 1).min(p.rows.len().saturating_sub(1)); } cx.notify(); }))
+                .on_action(cx.listener(|w, _: &crate::ui::overlays::OvUp, _, cx| { if let Some(p) = w.editx.pick.as_mut() { p.sel = p.sel.saturating_sub(1); } w.redraw(OVER, cx); }))
+                .on_action(cx.listener(|w, _: &crate::ui::overlays::OvDown, _, cx| { if let Some(p) = w.editx.pick.as_mut() { p.sel = (p.sel + 1).min(p.rows.len().saturating_sub(1)); } w.redraw(OVER, cx); }))
                 .on_action(cx.listener(|w, _: &crate::ui::overlays::OvEnter, window, cx| { let i = w.editx.pick.as_ref().map(|p| p.sel).unwrap_or(0); w.pick_open(i, window, cx); }))
                 .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, window, cx| w.pick_close(window, cx)))
                 // the switcher: ⌃ let go opens the chosen tab
                 .on_modifiers_changed(cx.listener(|w, e: &gpui_kit::ModifiersChangedEvent, window, cx| { if w.editx.pick.as_ref().is_some_and(|p| p.kind == "switcher" && p.held) && !e.modifiers.control { let i = w.editx.pick.as_ref().map(|p| p.sel).unwrap_or(0); w.pick_open(i, window, cx); } }))
                 .child(div().id("pick").relative().child(probe(format!("pick:{kind}"))).on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).w(fit_w(560.)).max_h(crate::ui::overlays::ov_max(560.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
                     .child(div().h(px(46.)).flex_none().flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child(div().flex_1().min_w_0().child(p.title.clone())).child(kbd(t, "esc")))
-                    .child(div().id("pick-list").p(px(6.)).flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.)).children(rows))
+                    .child(list)
                     .child(div().flex_none().px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu).child(hint)))
                 .into_any_element());
         }
         if let Some(pk) = &self.editx.peek {
             let lines = pk.lines.iter().enumerate().map(|(k, l)| { let n = pk.first + k; div().flex().gap(px(12.)).when(n == pk.line, |d| d.bg(t.sel_soft)).child(div().w(px(44.)).flex_none().text_color(t.fa).flex().justify_end().child(format!("{}", n + 1))).child(div().whitespace_nowrap().child(if l.is_empty() { " ".to_string() } else { l.replace('\t', "    ") })) }).collect::<Vec<_>>();
             out.push(div().absolute().occlude().inset_0().flex().justify_center().pt(px(110.)).key_context("Overlay").track_focus(&pk.focus)
-                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, window, cx| { w.editx.peek = None; w.focus_active(window, cx); cx.notify(); }))
+                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, window, cx| { w.editx.peek = None; w.focus_active(window, cx); w.redraw(OVER, cx); }))
                 .on_action(cx.listener(|w, _: &crate::ui::overlays::OvEnter, window, cx| w.peek_open(window, cx)))
-                .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, window, cx| { w.editx.peek = None; w.focus_active(window, cx); cx.notify(); }))
+                .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, window, cx| { w.editx.peek = None; w.focus_active(window, cx); w.redraw(OVER, cx); }))
                 .child(div().id("peek").relative().child(probe("peek")).on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).w(fit_w(760.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().flex().flex_col().overflow_hidden()
                     .child(div().h(px(40.)).flex().items_center().gap(px(10.)).px(px(14.)).border_b_1().border_color(t.bd).child(crate::ui::tree::file_badge(&pk.path, 18.)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(format!("{}:{}", name_of(&pk.path), pk.line + 1)))
                         .child(div().id("peek-open").relative().child(probe("peek-open")).child(primary(t).child("Open ⏎")).on_click(cx.listener(|w, _, window, cx| w.peek_open(window, cx))))
-                        .child(div().id("peek-x").p(px(4.)).rounded(px(5.)).cursor_pointer().hover(|s| s.bg(t.bd2)).child(icon("x", 13., t.fa)).on_click(cx.listener(|w, _, window, cx| { w.editx.peek = None; w.focus_active(window, cx); cx.notify(); }))))
+                        .child(div().id("peek-x").p(px(4.)).rounded(px(5.)).cursor_pointer().hover(|s| s.bg(t.bd2)).child(icon("x", 13., t.fa)).on_click(cx.listener(|w, _, window, cx| { w.editx.peek = None; w.focus_active(window, cx); w.redraw(OVER, cx); }))))
                     .child(div().id("peek-body").p(px(10.)).max_h(px(360.)).overflow_y_scroll().overflow_x_hidden().font_family(MONO).text_size(px(13.)).text_color(t.tx).flex().flex_col().children(lines)))
                 .into_any_element());
         }

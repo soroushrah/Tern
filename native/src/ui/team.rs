@@ -1,6 +1,7 @@
 //! The project's Claude sessions as a team (see core/team.rs): new workers, tasks handed over (a session busy with
 //! one gets the next when it is free), the report sent back to whoever asked when the worker's turn ends, finished
 //! work in the Inbox with the checks Tern ran itself, and a word when two sessions change the same file.
+#[allow(unused_imports)] use crate::ui::parts::{VIEW};
 use crate::core::session::Status;
 use crate::core::store::{self, Session};
 use crate::core::team::{self, InboxItem, TeamTask};
@@ -343,7 +344,7 @@ impl Workspace {
 
     pub fn inbox_add(&mut self, pid: &str, item: InboxItem, cx: &mut Context<Self>) {
         if let Some(q) = self.project_by_id_mut(pid) { q.inbox.insert(0, item); team::trim_inbox(&mut q.inbox); }
-        self.persist(); cx.notify();
+        self.persist(); self.redraw(VIEW, cx);
     }
     /// The project's checks (Agents → Inbox → Checks), run by Tern in the session's folder (its worktree when it has one).
     pub fn inbox_run_checks(&mut self, pid: &str, iid: &str, cx: &mut Context<Self>) {
@@ -354,7 +355,7 @@ impl Workspace {
         let (pid, iid, cmds) = (pid.to_string(), iid.to_string(), p.checks.clone());
         let limit = std::time::Duration::from_secs(if p.checks_limit == 0 { 600 } else { p.checks_limit as u64 * 60 });
         let iid_bg = iid.clone();
-        self.agents.checks_running.insert(iid.clone()); cx.notify();
+        self.agents.checks_running.insert(iid.clone()); self.redraw(VIEW, cx);
         cx.spawn(async move |w, cx| {
             let res = cx.background_executor().spawn(async move {
                 // one folder runs its checks one set at a time (two `cargo test` in one folder collide)
@@ -372,7 +373,7 @@ impl Workspace {
                 let was_stopped = CHECK_STOPPED.lock().unwrap_or_else(|e| e.into_inner()).remove(&iid);
                 let failed: Vec<(String, String)> = res.iter().filter(|c| !c.1).map(|c| (c.0.clone(), c.2.clone())).collect();
                 if let Some(i) = w.project_by_id_mut(&pid).and_then(|p| p.inbox.iter_mut().find(|i| i.id == iid)) { i.checks = res; }
-                w.persist(); cx.notify();
+                w.persist(); w.redraw(VIEW, cx);
                 let res = w.project_by_id(&pid).and_then(|p| p.inbox.iter().find(|i| i.id == iid)).map(|i| i.checks.clone()).unwrap_or_default();
                 if was_stopped { w.release_report_why(&pid, &iid, "stopped by the user before they finished", cx); return }
                 let fixing = !failed.is_empty() && w.checks_fix(&pid, &iid, &failed, cx);

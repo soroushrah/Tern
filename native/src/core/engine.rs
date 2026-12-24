@@ -13,8 +13,8 @@ pub type Tx = UnboundedSender<(String, EngineEv)>;
 pub struct StartOpts { /** the project has database connections: Claude gets Tern's database tools */ pub db_tools: bool, pub cwd: String, pub resume: Option<String>, pub mode: String, pub model: Option<String>, pub effort: Option<String>, pub fork: bool, pub suggest: bool, pub add_dirs: Vec<String>, pub chrome: bool, /** Tern's session id (Tern's tools find the window it belongs to) */ pub sid: String, /** its project (folder), title and team role: a typed start tells the machine */ pub project: String, pub title: String, pub role: String }
 
 /// What the stream engine adds to Claude Code's environment: Claude Code's own Artifact tools (claude-artifacts), which
-/// it otherwise loads only in its interactive CLI and in Anthropic's apps (VS Code, the desktop app). With it the stream
-/// engine gets the same tools, skills, plugins and commands as the VS Code extension (compared on Claude Code 2.1.341).
+/// it otherwise loads only in its interactive CLI and in Anthropic's apps. With it the stream
+/// engine gets the same tools, skills, plugins and commands as Anthropic's editor extension (compared on Claude Code 2.1.341).
 /// The switch is not documented: `check-claude-cli` checks after every Claude Code update that it still works.
 pub const STREAM_ENV: [(&str, &str); 1] = [("CLAUDE_CODE_ARTIFACT", "1")];
 

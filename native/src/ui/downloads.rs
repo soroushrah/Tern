@@ -1,7 +1,7 @@
 //! Download to This Mac and Download to… (0.9.1): files and folders of another machine (a Mac, a Tern Server, a
 //! codespace) brought to this Mac the way browsers do it. "Download to This Mac" puts them in the folder of Settings →
 //! Files ("Downloads go to", the Downloads folder unless changed), or asks each time when "Ask where to save each
-//! download" is on; a name taken there is never replaced ("name (2).ext", as Safari). "Download to…" always asks: a
+//! download" is on; a name taken there is never replaced ("name (2).ext"). "Download to…" always asks: a
 //! save panel for one file, a folder picker for several or a folder. Progress shows under the tree; when they are
 //! there a message says where, with Show in Finder and Open. The other machine sends the files (core/xfer.rs); the
 //! names and folders are core/downloads.rs.
@@ -23,7 +23,7 @@ impl Workspace {
 
     /// Download to This Mac: into the downloads folder (or asked, when Settings says so); never over a file there.
     pub fn download_here(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
-        self.files.menu = None;
+        self.files.menu = None; self.redraw(crate::ui::parts::OVER, cx);
         if paths.is_empty() { self.flash("Nothing to download: these files are here already", cx); return }
         if self.saved.settings.download_ask { self.download_to(paths, cx); return }
         let dir = self.download_dir();
@@ -32,7 +32,7 @@ impl Workspace {
     }
     /// Download to…: where, asked each time (a name for one file; a folder for several or a folder).
     pub fn download_to(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
-        self.files.menu = None;
+        self.files.menu = None; self.redraw(crate::ui::parts::OVER, cx);
         if paths.is_empty() { self.flash("Nothing to download: these files are here already", cx); return }
         let start = std::path::PathBuf::from(self.download_dir());
         if paths.len() == 1 && !self.dl_is_dir(&paths[0]) {
@@ -90,7 +90,7 @@ impl Workspace {
                 let paths: Vec<String> = serde_json::from_value(v["paths"].clone()).unwrap_or_default();
                 if v["mv"].as_bool().unwrap_or(false) && !paths.is_empty() {
                     let dirs: Vec<String> = paths.iter().map(|p| p.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default()).collect();
-                    self.files_gone(&paths, cx); self.reload_dirs(&dirs);
+                    self.files_dragged_out(&paths, cx); self.reload_dirs(&dirs);
                 }
             }
             _ => return false,

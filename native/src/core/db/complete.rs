@@ -1,6 +1,6 @@
-//! (0.14.0) SQL autocompletion for the database console, as DBeaver's SQL Assist and DataGrip's completion do it:
+//! (0.14.0) SQL autocompletion for the database console:
 //! what the cursor is after decides what is offered (tables after FROM / JOIN / UPDATE / INTO…, a table's columns after
-//! `alias.`, keywords, the engine's functions and the statement's columns elsewhere), with DataGrip's two extras (an
+//! `alias.`, keywords, the engine's functions and the statement's columns elsewhere), with two extras (an
 //! INSERT's column list, a JOIN's ON from the foreign keys). No window here: the console's provider (ui/dbcomplete.rs)
 //! hands in what the tree already knows through `Catalog`, and loads in the background what `needs` says is missing.
 use super::driver::{Column, ForeignKey, TableInfo};
@@ -9,7 +9,7 @@ use super::driver::{Column, ForeignKey, TableInfo};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialect { My, Pg, Ora, Mssql, Sqlite, Duck }
 
-/// What a proposal is (shown on its row, as DataGrip's and DBeaver's icons say it).
+/// What a proposal is (shown on its row).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemKind { Schema, Table, View, Column, Function, Procedure, Keyword, Join, ColumnList }
 impl ItemKind {
@@ -386,7 +386,7 @@ pub fn complete(text: &str, cursor: usize, d: Dialect, default_schema: &str, cat
         Want::InsertColumns(r) => {
             if let Some((s, t)) = resolve(cat, r, default_schema, &mut needs) {
                 if let Some(c) = cols_of(cat, &s, &t, &mut needs) {
-                    // DataGrip: the whole list at once, then each column
+                    // the whole list at once, then each column
                     let all: Vec<String> = c.columns.iter().filter(|c| !c.extra.to_lowercase().contains("auto_increment") && !c.default.as_deref().unwrap_or("").starts_with("nextval(")).map(|c| ident(d, &c.name)).collect();
                     if all.len() > 1 && ctx.prefix.is_empty() { items.push((0, 0, Item { label: all.join(", "), kind: ItemKind::ColumnList, detail: "all columns".into(), insert: all.join(", ") })); }
                     for col in &c.columns { add(&mut items, 1, &col.name, ItemKind::Column, col.ty.clone(), name(&col.name)); }
@@ -439,9 +439,8 @@ pub fn complete(text: &str, cursor: usize, d: Dialect, default_schema: &str, cat
     (ctx, out, needs)
 }
 
-/// (0.14.0) Completion for the consoles that do not speak SQL: Redis commands and key prefixes (RedisInsight's
-/// Workbench), MongoDB's `db.` collections, their methods, a collection's fields and the query operators (Studio 3T's
-/// IntelliShell), Tern's vector commands and the collections. (where the replaced text starts, the items, what to load)
+/// (0.14.0) Completion for the consoles that do not speak SQL: Redis commands and key prefixes,
+/// MongoDB's `db.` collections, their methods, a collection's fields and the query operators, Tern's vector commands and the collections. (where the replaced text starts, the items, what to load)
 pub fn complete_kind(e: super::config::Engine, text: &str, cursor: usize, db: &str, cat: &dyn Catalog) -> (usize, Vec<Item>, Vec<Need>) {
     use super::config::Engine::*;
     let cursor = (0..=cursor.min(text.len())).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
@@ -615,7 +614,7 @@ mod tests {
         assert!(l.contains(&"COUNT".into()) && l.contains(&"COALESCE".into()), "{l:?}");
         let l = labels("select ord| from orders", Dialect::My, &c);
         assert!(l.contains(&"order_total".into()) && l.contains(&"ORDER BY".into()), "routines and keywords: {l:?}");
-        // DataGrip's extras: the INSERT column list, a JOIN's ON from the foreign key
+        // the extras: the INSERT column list, a JOIN's ON from the foreign key
         let (_, items, _) = complete("insert into orders (", 20, Dialect::My, "shop", &c);
         assert_eq!(items[0].insert, "id, user_id, total");
         let t = "select * from users u join orders o on "; let (_, items, _) = complete(t, t.len(), Dialect::My, "shop", &c);

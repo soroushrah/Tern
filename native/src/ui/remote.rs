@@ -1,5 +1,6 @@
 //! Remote projects in the window: Connect to a Mac (ID, password, the other Mac's folders), the question a Mac
 //! asking to come in raises here, the Remote access settings, and what comes back from the other Mac.
+#[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER};
 use crate::core::fsx::Entry;
 use crate::core::remote::{self, client::LinkState, host::HostEv, RemoteUi};
 use crate::theme::{Theme, MONO};
@@ -59,6 +60,8 @@ pub struct RemoteState {
     pub take_theirs: HashSet<String>,
     /// saves refused (the file changed there) for files with no open editor: shown as unsaved edits once it opens
     pub refused: HashMap<String, String>,
+    /// (0.18.1) the same for files whose project is closed: (why; None: it changed there, the text). They come back with it
+    pub homeless: HashMap<String, (Option<String>, String)>,
     pub dlg: Option<Dlg>,
     /// the password field in Settings
     pub pw_input: Option<Entity<InputState>>,
@@ -73,6 +76,8 @@ pub struct RemoteState {
     pub confirm_new: bool,
     /// a Mac is connected to this one: kept awake meanwhile (unless you turned it off then)
     pub awake_auto: bool,
+    /// machines that did not answer last time (a new try does not say "online" yet)
+    pub off: HashSet<String>,
     pub awake_declined: bool,
     /// language servers of remote projects: project root → (language → None installed / Some(what to install)); None while asking
     pub lsp: HashMap<String, Option<HashMap<String, Option<String>>>>,
@@ -96,8 +101,8 @@ pub struct RemoteState {
     pub cs_watch_gen: u64,
     /// tasks found in the folders of remote projects (Run…), by project root
     pub tasks: HashMap<String, Vec<(String, String, String)>>,
-    /// Review's diffs of remote projects, by review key (asked: None until it comes)
-    pub patches: HashMap<String, Option<String>>,
+    /// Review's changes, by review key (asked: None until they are read)
+    pub patches: HashMap<String, Option<std::sync::Arc<crate::ui::review::Changes>>>,
     /// (0.13.0) recent projects: waiting for a machine, errors, folders gone, a row's menu (ui/recentui.rs)
     pub recent: crate::ui::recentui::RecentUi,
 }
@@ -186,8 +191,8 @@ impl Workspace {
             self.persist();
         }
         let Some(d) = self.remote.dlg.as_mut() else { return };
-        if id.is_empty() { d.err = Some("Paste its ID first".into()); cx.notify(); return }
-        if id == remote::my_id() { d.err = Some("That is this device's own ID. Paste the other one.".into()); cx.notify(); return }
+        if id.is_empty() { d.err = Some("Paste its ID first".into()); self.redraw(OVER, cx); return }
+        if id == remote::my_id() { d.err = Some("That is this device's own ID. Paste the other one.".into()); self.redraw(OVER, cx); return }
         d.err = None; d.target = Some(id.clone()); d.browse = None;
         let pw = Some(pw).filter(|p| !p.is_empty());
         if pw.is_none() { remote::reconnect(&id); }
@@ -196,6 +201,7 @@ impl Workspace {
             Ok(l) => { if fresh && !l.state().online() { l.retry(None); } let st = l.state(); self.remote.states.insert(id.clone(), st.clone()); if let LinkState::Online { home, .. } = st { self.remote_browse(&remote::join(&id, &home), cx); } }
             Err(e) => { if let Some(d) = self.remote.dlg.as_mut() { d.err = Some(e); d.target = None; } }
         }
+        // (its state shows beside its name too: at the top, in the lists of machines)
         cx.notify();
     }
     /// Install on a server over SSH: Tern Server is installed (or updated) there with your own ssh, then Tern connects
@@ -204,7 +210,7 @@ impl Workspace {
         let Some(d) = self.remote.dlg.as_mut() else { return };
         if d.ssh_busy { return }
         let target = d.ssh.read(cx).value().trim().to_string();
-        if let Err(e) = crate::core::serversetup::ssh_args(&target) { d.err = Some(e); cx.notify(); return }
+        if let Err(e) = crate::core::serversetup::ssh_args(&target) { d.err = Some(e); self.redraw(OVER, cx); return }
         let pw = d.ssh_pw.read(cx).value().to_string();
         let used_pw = !pw.is_empty();
         d.ssh_pw.update(cx, |s, cx| s.set_value("", window, cx));
@@ -223,15 +229,15 @@ impl Workspace {
                     Err(e) if e == "password" => { d.ssh_need_pw = true; d.err = Some(if used_pw { "Wrong password: type it again (or set up an SSH key: ssh-copy-id)".into() } else { "This server asks for a password: type it below and press Install and connect".into() }); }
                     Err(e) => { d.err = Some(e); }
                 }
-                cx.notify();
+                w.redraw(OVER, cx);
         }, cx);
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// Long work off the window's thread (an install, a codespace starting): each line it says shows in the dialog,
     /// then `done` gets its result.
     fn with_progress<T: Send + 'static>(&mut self, job: impl FnOnce(Box<dyn Fn(String) + Send + Sync>) -> T + Send + 'static, done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static, cx: &mut Context<Self>) {
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
-        cx.spawn(async move |w, cx| { use futures::StreamExt; while let Some(l) = rx.next().await { let _ = w.update(cx, |w, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_lines.push(l); let n = d.ssh_lines.len(); if n > 8 { d.ssh_lines.drain(..n - 8); } } cx.notify(); }); } }).detach();
+        cx.spawn(async move |w, cx| { use futures::StreamExt; while let Some(l) = rx.next().await { let _ = w.update(cx, |w, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_lines.push(l); let n = d.ssh_lines.len(); if n > 8 { d.ssh_lines.drain(..n - 8); } } w.redraw(OVER, cx); }); } }).detach();
         let task = cx.background_executor().spawn(async move { job(Box::new(move |l| { let _ = tx.unbounded_send(l); })) });
         cx.spawn(async move |w, cx| { let r = task.await; let _ = w.update(cx, |w, cx| done(w, r, cx)); }).detach();
     }
@@ -262,7 +268,7 @@ impl Workspace {
             let _ = w.update(cx, |w, cx| { if let Some(d) = w.remote.dlg.as_mut() { if let Some(c) = d.cs.as_mut() {
                 // the sign-in was refused (revoked on GitHub): forgotten, and the Sign in button shows again
                 if [r.0.as_ref().err(), r.1.as_ref().err()].iter().any(|e| e.is_some_and(|e| e == crate::core::github::SIGNED_OUT)) { c.signed_in = false; c.login = None; c.list = None; d.err = Some(crate::core::github::SIGNED_OUT.into()); }
-                else { c.login = r.0.ok(); c.list = Some(r.1); } } } cx.notify(); });
+                else { c.login = r.0.ok(); c.list = Some(r.1); } } } w.redraw(OVER, cx); });
         }).detach();
     }
     /// Sign in with GitHub (device flow, as GitHub's own CLI): the code copied, GitHub's page in the system browser
@@ -275,7 +281,7 @@ impl Workspace {
                 w.gh_signin = Some((dc.user_code.clone(), dc.verification_uri.clone()));
                 w.overlay = None; w.remote.dlg = None;
                 if !cfg!(test) { cx.open_url(&dc.verification_uri); }
-                cx.notify();
+                w.redraw(OVER, cx);
             });
             let mut every = dc.interval.max(5);
             let until = std::time::Instant::now() + std::time::Duration::from_secs(dc.expires_in);
@@ -311,7 +317,7 @@ impl Workspace {
                     .child(b("gh-copy", "Copy").on_click(cx.listener(move |w, _, _, cx| { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(c2.clone())); w.flash("Copied", cx); })))
                     .child(b("gh-page", "Open GitHub's page again").on_click(cx.listener(move |_, _, _, cx| { cx.open_url(&u2); })))
                     .child(div().flex_1())
-                    .child(b("gh-cancel", "Cancel").on_click(cx.listener(|w, _, _, cx| { w.gh_signin = None; cx.notify(); })))))
+                    .child(b("gh-cancel", "Cancel").on_click(cx.listener(|w, _, _, cx| { w.gh_signin = None; w.redraw(OVER, cx); })))))
             .into_any_element())
     }
     /// A GitHub error in the codespaces part: said in the dialog (or as a message when it is closed); a refused sign-in
@@ -322,7 +328,7 @@ impl Workspace {
             Some(d) => { if let Some(c) = d.cs.as_mut() { c.busy = None; if out { c.signed_in = false; c.login = None; c.list = None; } } d.err = Some(e); }
             None => self.flash(&e, cx),
         }
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// Connect to a codespace made from Tern's setup (any version of it): its identity and this device given to it,
     /// started if stopped, then connected by the ID Tern made for it. One tap.
@@ -375,7 +381,7 @@ impl Workspace {
                 Err(e) => w.cs_fail(e, cx),
             });
         }).detach();
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// A deleted codespace leaves the globe's menu (disconnected first).
     pub fn cs_forget_entry(&mut self, name: &str) {
@@ -388,7 +394,7 @@ impl Workspace {
     fn cs_devices(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn(async move { crate::core::github::devices() }).await;
-            let _ = w.update(cx, |w, cx| { if r.as_ref().err().is_some_and(|e| e == crate::core::github::SIGNED_OUT) { return w.cs_fail(r.err().unwrap_or_default(), cx) } if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.devices = Some(r); } cx.notify(); });
+            let _ = w.update(cx, |w, cx| { if r.as_ref().err().is_some_and(|e| e == crate::core::github::SIGNED_OUT) { return w.cs_fail(r.err().unwrap_or_default(), cx) } if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.devices = Some(r); } w.redraw(OVER, cx); });
         }).detach();
     }
     /// Forget a device (the person said yes): its secret goes; each codespace drops it at its next start.
@@ -422,9 +428,9 @@ impl Workspace {
                 Err(e) if e == crate::core::github::RESTART => { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.restart_ask = Some(ask.clone()); } }
                 Err(e) => w.cs_fail(e, cx),
             }
-            cx.notify();
+            w.redraw(OVER, cx);
         }, cx);
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// A codespace runs (Tern's setup in it): remembered under its server's ID, then connected with no pairing code
     /// (the codespace knows this device already; its Tern Server may take a minute to start: connecting retries).
@@ -495,7 +501,7 @@ impl Workspace {
     pub fn cs_stop_tick(&mut self, cx: &mut Context<Self>) {
         let now = crate::core::claude::now_ms();
         // a notice whose time has passed goes by itself
-        if self.cs_stop_note.as_ref().is_some_and(|n| now > n.2 + 60_000) { self.cs_stop_note = None; cx.notify(); }
+        if self.cs_stop_note.as_ref().is_some_and(|n| now > n.2 + 60_000) { self.cs_stop_note = None; self.redraw(OVER, cx); }
         // (0.11.0) how long each codespace has run, as seen here
         let mut up_changed = false;
         for m in self.saved.settings.remote_macs.iter_mut().filter(|m| !m.codespace.is_empty()) {
@@ -540,11 +546,11 @@ impl Workspace {
                     if at != m.stop_at_ms { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == m.id) { x.stop_at_ms = at; } w.persist(); }
                     let now = crate::core::claude::now_ms();
                     // said once per stop, within its last ten minutes
-                    if at == 0 || now + 10 * 60_000 < at || now > at + 60_000 || !w.remote.cs_warned.insert(format!("{}:{at}", m.codespace)) { cx.notify(); return }
+                    if at == 0 || now + 10 * 60_000 < at || now > at + 60_000 || !w.remote.cs_warned.insert(format!("{}:{at}", m.codespace)) { w.redraw(OVER, cx); return }
                     let clock = crate::core::codespaces::clock(at);
                     if !cfg!(test) { crate::core::files::notify(&format!("GitHub stops {} at {clock}", m.name), "Unless it sees use in its own editor. Its files are kept; Claude sessions and terminals there stop. Start it again from Tern's globe."); }
                     w.cs_stop_note = Some((m.codespace.clone(), m.name.clone(), at));
-                    cx.notify();
+                    w.redraw(OVER, cx);
                 });
             }).detach();
         }
@@ -561,9 +567,9 @@ impl Workspace {
                 .child(div().relative().child(probe("cs-stopask")).font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(format!("Stop {name}?")))
                 .child(div().text_size(px(13.)).text_color(t.mu).child("What runs there stops; its files are kept."))
                 .child(div().flex().justify_end().gap(px(8.)).pt(px(4.))
-                    .child(div().id("cs-stopask-cancel").relative().child(probe("cs-stopask-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.cs_stop_ask = None; cx.notify(); })))
+                    .child(div().id("cs-stopask-cancel").relative().child(probe("cs-stopask-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.cs_stop_ask = None; w.redraw(OVER, cx); })))
                     .child(div().id("cs-stopask-yes").relative().child(probe("cs-stopask-yes")).child(div().h(px(28.)).px(px(14.)).flex().items_center().rounded(px(8.)).cursor_pointer().bg(t.red).text_color(gpui_kit::white()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Stop"))
-                        .on_click(cx.listener(move |w, _, _, cx| { w.cs_stop_ask = None; w.cs_stop_now(&cs, cx); })))))
+                        .on_click(cx.listener(move |w, _, _, cx| { w.cs_stop_ask = None; w.redraw(OVER, cx); w.cs_stop_now(&cs, cx); })))))
             .into_any_element())
     }
     /// Stop a codespace on GitHub; this device disconnects from it first.
@@ -581,10 +587,10 @@ impl Workspace {
         Some(div().absolute().occlude().top(px(56.)).left_0().right_0().flex().justify_center().px(px(12.))
             .child(div().w_full().max_w(px(460.)).p(px(16.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.amber).shadow_lg().flex().flex_col().gap(px(8.))
                 .child(div().relative().child(probe("cs-stop-note")).font_weight(FontWeight::SEMIBOLD).child(format!("GitHub stops {name} at {clock}{}", if self.saved.settings.remote_macs.iter().any(|m| m.codespace == cs && m.cs_again) { " · Tern starts it again" } else { "" })))
-                .child(div().text_size(px(13.)).text_color(t.mu).child("Unless it sees use in its own editor (VS Code, the codespace's page on GitHub): work through Tern is not counted. Its files are kept; Claude sessions and terminals running there stop. Starting it again now gives it a fresh idle time (what runs there stops now instead)."))
+                .child(div().text_size(px(13.)).text_color(t.mu).child("Unless it sees use from another editor connected to it, or on its page on GitHub: work through Tern is not counted. Its files are kept; Claude sessions and terminals running there stop. Starting it again now gives it a fresh idle time (what runs there stops now instead)."))
                 .child(div().flex().flex_wrap().justify_end().gap(px(8.))
                     .child(div().id("cs-stop-again").relative().child(probe("cs-stop-again")).child(ghost(t).child("Start it again now")).on_click(cx.listener(move |w, _, window, cx| { w.cs_stop_note = None; w.open_remote(window, cx); w.cs_open(window, cx); w.cs_connect_r(&cs, true, cx); })))
-                    .child(div().id("cs-stop-ok").relative().child(probe("cs-stop-ok")).child(primary(t).child("OK")).on_click(cx.listener(|w, _, _, cx| { w.cs_stop_note = None; cx.notify(); })))))
+                    .child(div().id("cs-stop-ok").relative().child(probe("cs-stop-ok")).child(primary(t).child("OK")).on_click(cx.listener(|w, _, _, cx| { w.cs_stop_note = None; w.redraw(OVER, cx); })))))
             .into_any_element())
     }
     /// New codespace: first the sizes GitHub offers (and the question), then create, set up and connect.
@@ -594,9 +600,9 @@ impl Workspace {
         c.machines = None; c.machine.clear();
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn(async move { crate::core::github::machines(&repo) }).await;
-            let _ = w.update(cx, |w, cx| { if let Err(e) = &r { if e == crate::core::github::SIGNED_OUT { return w.cs_fail(e.clone(), cx) } } if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { if let Ok(m) = &r { c.machine = m.first().map(|x| x.0.clone()).unwrap_or_default(); } c.machines = Some(r); } cx.notify(); });
+            let _ = w.update(cx, |w, cx| { if let Err(e) = &r { if e == crate::core::github::SIGNED_OUT { return w.cs_fail(e.clone(), cx) } } if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { if let Ok(m) = &r { c.machine = m.first().map(|x| x.0.clone()).unwrap_or_default(); } c.machines = Some(r); } w.redraw(OVER, cx); });
         }).detach();
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     fn cs_create(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) else { return };
@@ -608,11 +614,11 @@ impl Workspace {
             let up = cx.background_executor().spawn(async move { crate::core::github::is_set_up(&r2, &b2) }).await;
             let _ = w.update(cx, |w, cx| match up {
                 Ok(true) => { let m = w.remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).map(|c| c.machine.clone()).unwrap_or_default(); w.cs_go(repo.clone(), None, branch.clone(), m, false, cx) }
-                Ok(false) => { if let Some(x) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { x.setup_ask = Some((repo.clone(), branch.clone())); } cx.notify(); }
+                Ok(false) => { if let Some(x) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { x.setup_ask = Some((repo.clone(), branch.clone())); } w.redraw(OVER, cx); }
                 Err(e) => w.cs_fail(e, cx),
             });
         }).detach();
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     pub(crate) fn cs_stop(&mut self, name: &str, cx: &mut Context<Self>) {
         let n = name.to_string();
@@ -669,7 +675,7 @@ impl Workspace {
                         let line = format!("{name} restarts in {mins} minute{} for an update (it waits for running work)", if mins == 1 { "" } else { "s" });
                         if w.window_active { w.flash(&line, cx); } else { crate::core::files::notify(&name, &line); }
                     }
-                    w.remote.loads.insert(id, v); cx.notify(); }); }
+                    w.remote.loads.insert(id, v); w.redraw(OVER, cx); }); }
             }).detach();
         }
     }
@@ -695,7 +701,7 @@ impl Workspace {
         let mem = v["mem_free_gb"].as_f64().filter(|m| *m > 0.0).map(|m| format!(" · {} memory free", gb(m))).unwrap_or_default();
         (format!("{busy}{mem}{}{} disk free{}", if busy.is_empty() && mem.is_empty() { "" } else { " · " }, gb(free), if low { " (almost full)" } else { "" }), low)
     }
-    /// The globe's menu, the one list of machines (0.13.0; VS Code's Remote Explorer, Finder's Locations): each machine
+    /// The globe's menu, the one list of machines (0.13.0): each machine
     /// with its status dot and words, its own recent projects under it, and for a connected one Open Folder…,
     /// Terminal, Docker and ⏏ Disconnect (visible buttons: touch); a tap on one not connected connects it (no folder
     /// forced); Connect to a Machine… at the bottom. Status is what the links say (never tested while drawing).
@@ -772,7 +778,7 @@ impl Workspace {
                 let (id7, again) = (m.id.clone(), m.cs_again);
                 acts = acts.child(chip_btn(format!("rmac-csagain-{i}"), if again { "Start again: on" } else { "Start again: off" }).when(again, |d| d.bg(t.sel_soft))
                     .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id7) { x.cs_again = !again; } w.persist(); w.flash(if again { "Start again: off" } else { "Start again: on (when GitHub stops it and you still use it)" }, cx); cx.notify(); })));
-                if online { let (cs6, n6) = (m.codespace.clone(), m.name.clone()); acts = acts.child(chip_btn(format!("rmac-csstop-{i}"), "Stop").text_color(t.red).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.remote.menu = false; w.cs_stop_ask = Some((cs6.clone(), n6.clone())); cx.notify(); }))); }
+                if online { let (cs6, n6) = (m.codespace.clone(), m.name.clone()); acts = acts.child(chip_btn(format!("rmac-csstop-{i}"), "Stop").text_color(t.red).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.remote.menu = false; w.cs_stop_ask = Some((cs6.clone(), n6.clone())); w.redraw(OVER, cx); }))); }
             }
             if any { body = body.child(acts); }
             // its own recent projects (a tap opens; not connected: it connects first)
@@ -788,7 +794,7 @@ impl Workspace {
     }
     /// The Mac being worked on: who is connected now, and Disconnect (it must be let in again).
     pub fn remote_guests_chip(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let g = remote::guests();
+        let g = &remote::told().guests;
         let (name, id) = g.first().cloned()?;
         let more = g.len().saturating_sub(1);
         Some(div().flex().items_center().gap(px(6.)).text_color(t.green).child(icon("globe", 13., t.green)).child(format!("{name}{} connected", if more > 0 { format!(" +{more}") } else { String::new() }))
@@ -829,6 +835,8 @@ impl Workspace {
     pub fn pump_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) { for ev in remote::take_ui() { self.on_remote(ev, window, cx); } }
     /// What came back from the other Mac (or from a Mac asking to come in).
     pub fn on_remote(&mut self, ev: RemoteUi, window: &mut Window, cx: &mut Context<Self>) {
+        // (0.18.1) what the window draws of the network side is taken here, with the event that tells of it
+        if matches!(ev, RemoteUi::State { .. } | RemoteUi::Host(_) | RemoteUi::Saved { .. } | RemoteUi::Changed) && remote::look() { cx.notify(); }
         match ev {
             RemoteUi::Dir { path, entries } => { self.tree.dirs.insert(path, entries); }
             RemoteUi::Git { root, status, branch } => { if let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == root) { p.git = std::sync::Arc::new(crate::core::gitstat::map_of(status, crate::core::gitstat::limit())); p.branch = branch; } }
@@ -836,21 +844,20 @@ impl Workspace {
                 let jump = self.remote.goto.remove(&path);
                 if self.remote.opening.remove(&path) {
                     match text {
-                        Ok(t) => { remote::seen(&path, &t); self.editors.views.remove(&path); let carried = self.editors.carry.remove(&path); self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); });
+                        Ok(t) => { remote::seen(&path, &t); self.editors.views.remove(&path); let carried = self.editors.carry.remove(&path); self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); w.redraw(CENTER, cx); });
                             // a refused save of this file: the user's text comes back as unsaved edits, with the question
                             if let Some(mine) = self.remote.refused.remove(&path) { self.editors.set_unsaved(&path, mine, window, cx); self.editors.changed.insert(path.clone()); }
                             else if let Some(mine) = carried { self.editors.set_unsaved(&path, mine, window, cx); }
                             if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.attach_lsp(&path, &st, cx); }
-                            self.open_file(&path, window, cx);
+                            self.open_at_home(&path, window, cx);
                             if let Some(j) = jump { self.jump_in(&path, j, window, cx); } }
                         // a refused save of a file that cannot be read there (removed): the user's text still gets an
                         // editor, unsaved, with the question (Keep Mine puts the file back)
-                        Err(e) if self.remote.refused.contains_key(&path) => {
-                            let mine = self.remote.refused.remove(&path).unwrap_or_default();
-                            self.editors.open_text(&path, String::new(), window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } cx.notify(); });
+                        Err(e) if self.remote.refused.contains_key(&path) || self.editors.carry.contains_key(&path) => {
+                            let mine = self.remote.refused.remove(&path).or_else(|| self.editors.carry.remove(&path)).unwrap_or_default();
+                            self.editors.open_text(&path, String::new(), window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.redraw(CENTER, cx); });
                             self.editors.set_unsaved(&path, mine, window, cx); self.editors.changed.insert(path.clone());
-                            if let Some(p) = self.project_mut() { if !p.tabs.iter().any(|t| t.path == path) { p.tabs.push(crate::core::store::Tab { path: path.clone(), dirty: false }); } p.active = Some(path.clone()); }
-                            self.center = crate::ui::shell::Center::Editor;
+                            self.open_at_home(&path, window, cx);
                             self.flash(&format!("{} is not on the other machine any more ({e}): your text is kept here; Keep Mine puts it back", path.rsplit('/').next().unwrap_or("")), cx); cx.notify();
                         }
                         // "Open as Text Anyway" of a card: the card stays, with why
@@ -882,6 +889,7 @@ impl Workspace {
                     Some(_) => self.editors.confirm(&path, &text),
                     None => {}
                 }
+                self.remote.homeless.remove(&path);
                 self.refresh_git(); cx.notify();
             }
             // the other machine is away: kept and written when it is back; the editor stays unsaved until then
@@ -889,10 +897,16 @@ impl Workspace {
             // changed (or removed) there since this Tern saw it: nothing overwritten; the user's text stays theirs to keep
             RemoteUi::Saved { path, err: Some(e), text } if e == "conflict" => {
                 self.editors.changed.insert(path.clone());
-                if !self.editors.docs.contains_key(&path) { self.remote.refused.insert(path.clone(), text); self.open_file(&path, window, cx); }
+                if !self.editors.docs.contains_key(&path) { self.not_written(&path, None, text, window, cx); self.redraw(CENTER, cx); return }
                 self.flash(&format!("{} changed on the other machine since you last saw it: nothing was overwritten. Choose which version to keep.", path.rsplit('/').next().unwrap_or("")), cx); cx.notify();
             }
-            RemoteUi::Saved { path, err: Some(e), .. } => { self.flash(&format!("Not saved on the other machine ({}): {e}", path.rsplit('/').next().unwrap_or("")), cx); }
+            // it could not write it (a full disk, no permission): the text stays the person's, also when its tab was closed
+            // meanwhile (it opens again), and the bar over it says why
+            RemoteUi::Saved { path, err: Some(e), text } => {
+                if !self.editors.docs.contains_key(&path) { self.not_written(&path, Some(e), text, window, cx); self.redraw(CENTER, cx); return }
+                self.flash(&format!("Not saved on the other machine ({}): {e}", path.rsplit('/').next().unwrap_or("")), cx);
+                self.editors.unsaved.insert(path, e); self.redraw(CENTER, cx);
+            }
             RemoteUi::State { id, state } => {
                 // remembered for the globe's menu (named as that Mac calls itself)
                 // the shown project is on this machine: its Claude Code is checked (the card says what is missing there)
@@ -908,6 +922,8 @@ impl Workspace {
                 }
                 let back = state.online() && !self.remote.states.get(&id).is_some_and(|s| s.online());
                 self.remote.states.insert(id.clone(), state.clone());
+                match &state { LinkState::Online { .. } => { self.remote.off.remove(&id); } LinkState::Offline(_) | LinkState::Denied(_) => { self.remote.off.insert(id.clone()); } _ => {} }
+                if back { self.web_back_online(&id, cx); }
                 // back: the sessions of every project on that machine (running ones are joined again, ones that went on
                 // meanwhile are read again)
                 // this person's own Claude key, for the server's sessions started from here
@@ -925,16 +941,17 @@ impl Workspace {
                 self.recent_on_state(&id, &state, cx);
                 if back { self.recent_menu_sync(cx); }
             }
-            // (0.13.0) every window's patch is kept (two windows on Review of two remote projects asked again and again);
-            // a few at most, the waiting ones always
-            RemoteUi::Patch { key, text } => { if self.remote.patches.values().filter(|v| v.is_some()).count() >= 8 { self.remote.patches.retain(|_, v| v.is_none()); } self.remote.patches.insert(key, Some(text)); }
+            RemoteUi::Patch { key, text } => self.changes_come(key, move || text, cx),
             RemoteUi::ReviewDone(r) => self.review_done(r, cx),
             RemoteUi::Db { tag, r } => self.on_db(tag, r, window, cx),
             RemoteUi::Lsp { root, status } => { self.remote.lsp.insert(root, Some(status)); }
             RemoteUi::Slash { root, list } => { self.slash_cache.insert(root, list); }
             RemoteUi::Pty { tid, data, code } => self.term_remote(&tid, data, code.filter(|c| *c >= 0).map(|c| c as u32)),
             RemoteUi::Changed => cx.notify(),
-            RemoteUi::RunInfo { root, info, tasks } => { self.remote.tasks.insert(root.clone(), tasks); self.run_info.insert(root, *info); }
+            RemoteUi::RunInfo { root, info, tasks } => {
+                // (an older Tern there sends a task's `${…}` as it is written: filled in, or refused, before it goes back to run)
+                let there = remote::host_path(&root); let tasks = tasks.into_iter().map(|(n, c, g)| (n, crate::core::taskvars::checked(&there, &c), g)).collect();
+                self.remote.tasks.insert(root.clone(), tasks); self.run_info.insert(root, *info); }
             RemoteUi::Browse { id, path, entries } => { if let Some(d) = self.remote.dlg.as_mut() { if d.target.as_deref() == Some(&id) && d.browse.as_ref().is_some_and(|b| b.0 == path) { d.browse = Some((path, Some(entries))); } } }
             RemoteUi::Host(e) => match e {
                 HostEv::Ask { ask, name, id } => {
@@ -954,7 +971,7 @@ impl Workspace {
                     self.flash(&format!("{name} connected{}", if self.remote.awake_auto { " · kept awake while it is connected" } else { "" }), cx);
                 }
                 HostEv::Left { name, .. } => {
-                    if remote::guests().is_empty() { self.remote.awake_declined = false; if self.remote.awake_auto { self.remote.awake_auto = false; self.apply_awake(); } }
+                    if remote::told().guests.is_empty() { self.remote.awake_declined = false; if self.remote.awake_auto { self.remote.awake_auto = false; self.apply_awake(); } }
                     self.flash(&format!("{name} disconnected"), cx);
                 }
                 HostEv::WrongPassword { name, locked_min } => {
@@ -967,7 +984,7 @@ impl Workspace {
     }
 
     /// The Connect to a Mac popup.
-    pub fn remote_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub fn remote_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(d) = self.remote.dlg.as_ref() else { return div().into_any_element() };
         let st = d.target.as_ref().and_then(|id| self.remote.states.get(id).cloned());
         let head = |title: &str| div().h(px(52.)).flex_none().flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("globe", 16., t.blue)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(title.to_string())).child(kbd(t, "esc"));
@@ -978,12 +995,13 @@ impl Workspace {
             let (id, host_path) = remote::split(&path).map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_else(|| (String::new(), path.clone()));
             let local = id.is_empty();
             let up = std::path::Path::new(&host_path).parent().map(|p| if local { p.to_string_lossy().to_string() } else { remote::join(&id, &p.to_string_lossy()) });
-            let rows: Vec<AnyElement> = match &list {
-                None => vec![div().p(px(14.)).text_color(t.mu).child("Reading folders…").into_any_element()],
-                Some(Err(e)) => vec![div().p(px(14.)).text_color(t.red).child(e.clone()).into_any_element()],
-                Some(Ok(v)) => v.iter().filter(|e| e.is_dir && !e.name.starts_with('.')).enumerate().map(|(i, e)| { let p = e.path.clone();
-                    btn(&format!("rb-{i}"), "").h(px(34.)).flex().items_center().gap(px(10.)).px(px(12.)).rounded(px(8.)).hover(|s| s.bg(t.hover)).child(icon("folder", 15., t.blue)).child(e.name.clone())
-                        .on_click(cx.listener(move |w, _, _, cx| { if crate::core::remote::is_remote(&p) { w.remote_browse(&p, cx) } else { w.local_browse(&p, cx) } })).into_any_element() }).collect(),
+            let folders: AnyElement = match list {
+                None => div().flex_1().p(px(22.)).text_color(t.mu).child("Reading folders…").into_any_element(),
+                Some(Err(e)) => div().flex_1().p(px(22.)).text_color(t.red).child(e).into_any_element(),
+                Some(Ok(v)) => { let tt = *t; let v: Vec<(String, String)> = v.into_iter().filter(|e| e.is_dir && !e.name.starts_with('.')).map(|e| (e.name, e.path)).collect();
+                    long_rows(SharedString::from(format!("rb-list:{path}")), v, 36., move |_, i, (name, p), _, cx| { let (t, p, id) = (&tt, p.clone(), format!("rb-{i}"));
+                        div().w_full().pb(px(2.)).child(div().id(SharedString::from(id.clone())).cursor_pointer().relative().child(probe(id)).h(px(34.)).flex().items_center().gap(px(10.)).px(px(12.)).rounded(px(8.)).hover(|s| s.bg(t.hover)).child(icon("folder", 15., t.blue)).child(name.clone())
+                            .on_click(cx.listener(move |w, _, _, cx| { if crate::core::remote::is_remote(&p) { w.remote_browse(&p, cx) } else { w.local_browse(&p, cx) } }))).into_any_element() }, window, cx).w_full().p(px(8.)).into_any_element() }
             };
             let host = if local { "this device".to_string() } else { match &st { Some(LinkState::Online { host, .. }) => host.clone(), _ => self.machine_label(&id) } };
             let pick = d.pick;
@@ -995,12 +1013,12 @@ impl Workspace {
             let where_dd = pick.then(|| self.dropdown(t, "rb-where", &if local { "here".to_string() } else { format!("m:{id}") }, places, "This device", cx, |w, v, cx| { let m = v.strip_prefix("m:").map(str::to_string); w.folder_where(m.as_deref(), cx); }));
             return modal.child(head(&title))
                 .when_some(where_dd, |d, dd| d.child(div().flex_none().flex().items_center().gap(px(10.)).px(px(16.)).pt(px(10.)).child(div().text_size(px(13.)).text_color(t.mu).child("Where")).child(dd)
-                    .when(local, |d| d.child(div().flex_1()).child(btn("rb-finder", "").flex_none().child(ghost(t).child("Choose in Finder…")).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; w.pick_folder(cx); }))))))
+                    .when(local, |d| d.child(div().flex_1()).child(btn("rb-finder", "").flex_none().child(ghost(t).child("Choose in Finder…")).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; w.redraw(OVER, cx); w.pick_folder(cx); }))))))
                 .child(div().flex_none().flex().items_center().gap(px(8.)).px(px(16.)).py(px(8.)).border_b_1().border_color(t.bd)
                     .when_some(up, |d, u| d.child(btn("rb-up", "").child(chip(t).child("↑ Up")).on_click(cx.listener(move |w, _, _, cx| { if crate::core::remote::is_remote(&u) { w.remote_browse(&u, cx) } else { w.local_browse(&u, cx) } }))))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(host_path.clone())))
                 // the folders scroll; the bar with Open stays whole below them
-                .child(div().id("rb-list").flex_1().min_h_0().overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(2.)).child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows)))
+                .child(folders)
                 .child(div().flex_none().flex().flex_wrap().items_center().gap(px(8.)).px(px(16.)).py(px(10.)).border_t_1().border_color(t.bd)
                     .child(div().flex_1().min_w(px(180.)).text_size(px(12.5)).text_color(t.fa).child(if local { "Open a folder of this device as a project." } else { "It stays connected: open a folder now or later (Machines)." }))
                     .when(!local, |d| d.child(btn("rb-setup", "").flex_none().child(ghost(t).child("Copy my Claude setup")).on_click(cx.listener(move |w, _, _, cx| {
@@ -1010,7 +1028,7 @@ impl Workspace {
                             let _ = w.update(cx, |w, cx| match r { Ok(m) => w.flash(&m, cx), Err(e) => w.flash(&format!("Not copied: {e}"), cx) }); }).detach();
                     }))))
                     // Done: closes, the machine stays connected (no folder forced)
-                    .child(btn("rb-done", "").flex_none().child(ghost(t).child(if pick { "Cancel" } else { "Done" })).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; cx.notify(); })))
+                    .child(btn("rb-done", "").flex_none().child(ghost(t).child(if pick { "Cancel" } else { "Done" })).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; w.redraw(OVER, cx); })))
                     .child(btn("rb-open", "").flex_none().child(primary(t).child("Open This Folder")).on_click(cx.listener(move |w, _, _, cx| w.remote_open_folder_asking(&p2, cx)))))
                 .into_any_element();
         }
@@ -1030,7 +1048,7 @@ impl Workspace {
                 // (0.10.0) three ways in, picked first (a newcomer met the hardest one first and the easy one as a link at the bottom)
                 .child(div().flex().p(px(2.)).rounded(px(9.)).bg(t.island2).children([("rc-tab-mac", "Has Tern", tab == 0), ("rc-tab-ssh", "Install Tern on a server", tab == 1), ("rc-tab-cs", "GitHub codespace", tab == 2)].into_iter().enumerate().map(|(k, (id, label, on))|
                     div().id(id).relative().child(probe(id)).cursor_pointer().flex_1().h(px(28.)).flex().items_center().justify_center().rounded(px(7.)).text_size(px(13.)).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(label)
-                        .on_click(cx.listener(move |w, _, window, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_open = k == 1; if k != 2 { d.cs = None; } } if k == 2 { w.cs_open(window, cx); } cx.notify(); })))))
+                        .on_click(cx.listener(move |w, _, window, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_open = k == 1; if k != 2 { d.cs = None; } } if k == 2 { w.cs_open(window, cx); } w.redraw(OVER, cx); })))))
                 .when(tab == 0, |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child("Tern with a window: its ID from Settings → Sharing there. Tern Server: the pairing string from tern-server pair.")))
                 // Paste (⌘V as well): the ID or pairing string is what a tablet user pastes first
                 .when(tab == 0, |d| d.child(div().flex().gap(px(6.)).child(div().flex_1().min_w_0().child(Input::new(&idi))).child({ let i2 = idi.clone(); btn("rc-paste", "").flex_none().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).child("Paste")
@@ -1050,7 +1068,7 @@ impl Workspace {
                 // no Tern Server yet: install it from here with your own ssh (keys, ~/.ssh/config), then it connects
                 .when(tab == 1, |d| d.child(div().flex().flex_col().gap(px(8.))
                     .when(!ssh_open, |x| x.child(btn("rc-ssh", "").flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.blue).child("No Tern Server there yet? Install it over SSH…")
-                        .on_click(cx.listener(|w, _, window, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_open = true; let s = d.ssh.clone(); s.update(cx, |s, cx| s.focus(window, cx)); } cx.notify(); }))))
+                        .on_click(cx.listener(|w, _, window, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_open = true; let s = d.ssh.clone(); s.update(cx, |s, cx| s.focus(window, cx)); } w.redraw(OVER, cx); }))))
                     .when(ssh_open, |x| x
                         .child(div().text_size(px(12.5)).text_color(t.fa).child("Uses your SSH login once to install Tern. Then Tern connects on its own."))
                         .child(Input::new(&sshi))
@@ -1063,7 +1081,7 @@ impl Workspace {
             ))
             // Cancel and Connect stay at the bottom, outside what scrolls
             .child(div().flex_none().relative().child(probe("rc-foot")).flex().justify_end().gap(px(8.)).px(px(16.)).py(px(10.)).border_t_1().border_color(t.bd)
-                    .child(btn("rc-cancel", "").child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; cx.notify(); })))
+                    .child(btn("rc-cancel", "").child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; w.redraw(OVER, cx); })))
                     .when(tab == 0, |d| d.child(btn("rc-go", "").child(primary(t).child(if busy || waiting { "Connecting…" } else { "Connect" })).on_click(cx.listener(|w, _, _, cx| w.remote_connect(cx))))))
             .into_any_element()
     }
@@ -1082,7 +1100,7 @@ impl Workspace {
         let mut col = div().border_t_1().border_color(t.bd).pt(px(10.)).flex().flex_col().gap(px(6.))
             .child(div().flex().items_center().gap(px(8.)).child(div().flex_1().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("GitHub codespaces"))
                 .when_some(c.login.clone(), |r, l| r.child(div().text_size(px(12.)).text_color(t.fa).child(format!("as {l}")))
-                    .child(btn("rc-gh-out".into()).h(px(28.)).px(px(8.)).flex().items_center().text_size(px(12.5)).text_color(t.blue).child("Sign out").on_click(cx.listener(|w, _, _, cx| { crate::core::github::sign_out(); if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.login = None; c.list = None; c.signed_in = false; c.devices = None; } if let Some(d) = w.remote.dlg.as_mut() { d.note = Some("Signed out on this device. To end Tern's access to your GitHub account on every device, revoke Tern at github.com/settings/applications".into()); } cx.notify(); })))))
+                    .child(btn("rc-gh-out".into()).h(px(28.)).px(px(8.)).flex().items_center().text_size(px(12.5)).text_color(t.blue).child("Sign out").on_click(cx.listener(|w, _, _, cx| { crate::core::github::sign_out(); if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.login = None; c.list = None; c.signed_in = false; c.devices = None; } if let Some(d) = w.remote.dlg.as_mut() { d.note = Some("Signed out on this device. To end Tern's access to your GitHub account on every device, revoke Tern at github.com/settings/applications".into()); } w.redraw(OVER, cx); })))))
             .child(div().text_size(px(12.5)).text_color(t.mu).child("Claude, terminals and files run in the codespace. It stops 4 hours after it starts (files kept; Connect starts it again)."));
         if !c.signed_in {
             return col.child(div().text_size(px(13.)).child("Sign in with GitHub once. Nothing to install."))
@@ -1095,7 +1113,7 @@ impl Workspace {
                 .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(format!("Start {name} again for this device?")))
                 .child(div().text_size(px(12.5)).text_color(t.mu).child("To let this device in, it starts again: sessions and terminals there stop (files are kept)."))
                 .child(div().flex().justify_end().gap(px(8.))
-                    .child(small("rc-cs-restart-no".into(), "Not now", false).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.restart_ask = None; } cx.notify(); })))
+                    .child(small("rc-cs-restart-no".into(), "Not now", false).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.restart_ask = None; } w.redraw(OVER, cx); })))
                     .child(small("rc-cs-restart-yes".into(), "Start it again", true).on_click(cx.listener(|w, _, _, cx| w.cs_restart(cx)))))).into_any_element()
         }
         if let Some(name) = c.delete_ask.clone() {
@@ -1105,7 +1123,7 @@ impl Workspace {
                 .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(format!("Delete {what}?")))
                 .child(div().text_size(px(12.5)).text_color(t.amber).child(format!("{}Its files and anything not pushed to GitHub are gone for good, Claude's sessions there too. GitHub stops billing its storage.", if x.unpushed { "It has work that is not pushed to GitHub. " } else { "" })))
                 .child(div().flex().justify_end().gap(px(8.))
-                    .child(small("rc-cs-del-no".into(), "Cancel", false).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.delete_ask = None; } cx.notify(); })))
+                    .child(small("rc-cs-del-no".into(), "Cancel", false).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.delete_ask = None; } w.redraw(OVER, cx); })))
                     .child(btn("rc-cs-del-yes".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.red).text_color(gpui_kit::white()).text_size(px(12.5)).child("Delete").on_click(cx.listener(|w, _, _, cx| w.cs_delete(cx)))))).into_any_element()
         }
         if let Some((repo, branch)) = c.setup_ask.clone() {
@@ -1115,7 +1133,7 @@ impl Workspace {
                 .child(div().text_size(px(12.5)).text_color(t.mu).child(format!("Tern adds one file to the repository, {} (a commit on {on}). It keeps the repository's own dev container settings and adds Tern Server and Claude Code, which then start in every codespace made from it. Codespaces made before stay as they are.", crate::core::github::DEVCONTAINER)))
                 .child(div().text_size(px(12.5)).text_color(t.amber).child("GitHub bills each hour it runs, plus storage (free hours first)."))
                 .child(div().flex().justify_end().gap(px(8.))
-                    .child(btn("rc-cs-ask-no".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Cancel").on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.setup_ask = None; } cx.notify(); })))
+                    .child(btn("rc-cs-ask-no".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Cancel").on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.setup_ask = None; } w.redraw(OVER, cx); })))
                     .child(btn("rc-cs-ask-yes".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).child("Set up and make a codespace").on_click(cx.listener(|w, _, _, cx| w.cs_setup_then(cx)))))).into_any_element()
         }
         let mut col = col
@@ -1146,7 +1164,7 @@ impl Workspace {
                     .when(running, |r| r.child(btn(format!("rc-cs-stop-{i}")).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Stop")
                         .on_click(cx.listener(move |w, _, _, cx| w.cs_stop(&n2, cx)))))
                     .child(btn(format!("rc-cs-del-{i}")).h(px(28.)).px(px(8.)).flex().items_center().rounded(px(7.)).text_size(px(12.5)).text_color(t.red).child("Delete")
-                        .on_click(cx.listener(move |w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.delete_ask = Some(n3.clone()); } cx.notify(); })))
+                        .on_click(cx.listener(move |w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.delete_ask = Some(n3.clone()); } w.redraw(OVER, cx); })))
                     .when(x.config != crate::core::github::DEVCONTAINER, |r| r.child(div().text_size(px(11.5)).text_color(t.fa).child("made without Tern's setup")))
                     .when(x.config == crate::core::github::DEVCONTAINER, |r| r.child(btn(format!("rc-cs-go-{i}")).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5))
                         .child(if busy.as_deref() == Some(n1.as_str()) { "Starting…" } else { "Connect" })
@@ -1163,12 +1181,12 @@ impl Workspace {
                 for (i, (name, what)) in ms.iter().enumerate() {
                     let (n, sel) = (name.clone(), *name == c.machine);
                     row = row.child(btn(format!("rc-cs-m-{i}")).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).text_size(px(12.5)).bg(if sel { t.sel_soft } else { t.chip }).child(what.clone())
-                        .on_click(cx.listener(move |w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.machine = n.clone(); } cx.notify(); })));
+                        .on_click(cx.listener(move |w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.machine = n.clone(); } w.redraw(OVER, cx); })));
                 }
                 col = col.child(row)
                     .child(div().text_size(px(12.5)).text_color(t.amber).child("This creates a codespace on your GitHub account. GitHub bills it for every hour it runs, plus its storage (your plan's free hours count first). Stop it, or let it stop when idle, to stop the hours."))
                     .child(div().flex().justify_end().gap(px(8.))
-                        .child(btn("rc-cs-cancel".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Cancel").on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.machines = None; } cx.notify(); })))
+                        .child(btn("rc-cs-cancel".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Cancel").on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.machines = None; } w.redraw(OVER, cx); })))
                         .child(btn("rc-cs-create".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).child("Create and connect").on_click(cx.listener(|w, _, _, cx| w.cs_create(cx)))));
             }
         }
@@ -1191,9 +1209,9 @@ impl Workspace {
                     let what = match (this, named.is_empty()) { (true, _) => "This device".to_string(), (false, true) => format!("Another device · {code}"), (false, false) => format!("{named} · {code}") };
                     box_ = box_.child(div().flex().flex_wrap().items_center().gap(px(8.))
                         .child(div().flex_1().min_w(px(160.)).text_size(px(12.5)).child(format!("{what}{}", at.get(..10).map(|d| format!(" · added {d}")).unwrap_or_default())))
-                        .when(!asking, |r| r.child(small(format!("rc-cs-forget-{i}"), "Forget", false).on_click(cx.listener(move |w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.forget_ask = Some(s1.clone()); } cx.notify(); }))))
+                        .when(!asking, |r| r.child(small(format!("rc-cs-forget-{i}"), "Forget", false).on_click(cx.listener(move |w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.forget_ask = Some(s1.clone()); } w.redraw(OVER, cx); }))))
                         .when(asking, |r| r.child(div().text_size(px(12.)).text_color(t.amber).child(if this { "Forget this device?" } else { "Forget it?" }))
-                            .child(small("rc-cs-forget-no".into(), "Cancel", false).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.forget_ask = None; } cx.notify(); })))
+                            .child(small("rc-cs-forget-no".into(), "Cancel", false).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.forget_ask = None; } w.redraw(OVER, cx); })))
                             .child(small("rc-cs-forget-yes".into(), "Forget", true).on_click(cx.listener(|w, _, _, cx| w.cs_forget(cx))))));
                 }
                 col.child(box_)
@@ -1261,11 +1279,11 @@ impl Workspace {
             let Ok(go_on) = w.update(cx, |w, cx| {
                 if !w.cs_claude_ask.as_ref().is_some_and(|x| x.0 == n) { return false }
                 if crate::core::db::mcp::web_waiting(n) { return true }
-                w.cs_claude_ask = None; cx.notify(); false
+                w.cs_claude_ask = None; w.redraw(OVER, cx); false
             }) else { return };
             if !go_on { return }
         }).detach();
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// Claude asks to make a codespace (billed) and, when its repository is not set up yet, to commit Tern's file:
     /// Allow / Deny, on top of everything, answerable by touch.
@@ -1283,8 +1301,8 @@ impl Workspace {
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(if del { format!("Claude wants to delete the codespace {cs}") } else if stop { format!("Claude wants to stop the codespace {cs}") } else { format!("Claude wants to make a codespace for {repo}") }))
                 .child(div().text_size(px(13.)).text_color(if known.unpushed && del { t.amber } else { t.mu }).child(if del { format!("{}Its files and anything not pushed to GitHub are gone for good, Claude's sessions there too.", if known.unpushed { "It has work that is not pushed to GitHub. " } else { "" }) } else if stop { "Claude sessions and terminals running there stop, also those of your other devices (its files are kept).".to_string() } else { format!("GitHub bills it for every hour it runs, plus its storage. If {repo} is not set up for Tern yet, Tern also adds {} to it (a commit on {on}).", crate::core::github::DEVCONTAINER) }))
                 .child(div().flex().justify_end().gap(px(8.))
-                    .child(div().id("cs-claude-deny").relative().child(probe("cs-claude-deny")).child(ghost(t).child("Deny")).on_click(cx.listener(|w, _, _, cx| { if let Some((n, a, _)) = w.cs_claude_ask.take() { crate::core::db::mcp::web_reply(n, Err(match a["op"].as_str() { Some("codespace_delete") => "The user said no: the codespace stays".into(), Some("codespace_stop") => "The user said no: the codespace keeps running".into(), _ => "The user said no: no codespace was made, nothing was committed".into() })); } cx.notify(); })))
-                    .child(div().id("cs-claude-allow").relative().child(probe("cs-claude-allow")).child(primary(t).child("Allow")).on_click(cx.listener(|w, _, _, cx| { if let Some((n, a, _)) = w.cs_claude_ask.take() { if crate::core::db::mcp::web_waiting(n) { w.cs_tool_run(n, a, cx); } else { w.flash("Claude no longer waits for this: nothing was made", cx); } } cx.notify(); })))))
+                    .child(div().id("cs-claude-deny").relative().child(probe("cs-claude-deny")).child(ghost(t).child("Deny")).on_click(cx.listener(|w, _, _, cx| { if let Some((n, a, _)) = w.cs_claude_ask.take() { crate::core::db::mcp::web_reply(n, Err(match a["op"].as_str() { Some("codespace_delete") => "The user said no: the codespace stays".into(), Some("codespace_stop") => "The user said no: the codespace keeps running".into(), _ => "The user said no: no codespace was made, nothing was committed".into() })); } w.redraw(OVER, cx); })))
+                    .child(div().id("cs-claude-allow").relative().child(probe("cs-claude-allow")).child(primary(t).child("Allow")).on_click(cx.listener(|w, _, _, cx| { if let Some((n, a, _)) = w.cs_claude_ask.take() { if crate::core::db::mcp::web_waiting(n) { w.cs_tool_run(n, a, cx); } else { w.flash("Claude no longer waits for this: nothing was made", cx); } } w.redraw(OVER, cx); })))))
             .into_any_element())
     }
     /// A Mac asking to come in: Allow / Deny, on top of everything.
@@ -1295,8 +1313,8 @@ impl Workspace {
                 .child(div().flex().items_center().gap(px(8.)).child(icon("globe", 16., t.amber)).child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{name} wants to connect"))))
                 .child(div().text_size(px(13.)).text_color(t.mu).child(format!("ID {} · If you allow it, it can open and change your files and run Claude here, now and later (until you remove it in Settings → Sharing).", remote::short(&id))))
                 .child(div().flex().justify_end().gap(px(8.))
-                    .child(div().id("ra-deny").relative().child(probe("ra-deny")).child(ghost(t).child("Deny")).on_click(cx.listener(move |w, _, _, cx| { remote::answer(ask, false); w.remote.ask = None; cx.notify(); })))
-                    .child(div().id("ra-allow").relative().child(probe("ra-allow")).child(primary(t).child("Allow")).on_click(cx.listener(move |w, _, _, cx| { remote::answer(ask, true); w.remote.ask = None; cx.notify(); })))))
+                    .child(div().id("ra-deny").relative().child(probe("ra-deny")).child(ghost(t).child("Deny")).on_click(cx.listener(move |w, _, _, cx| { remote::answer(ask, false); w.remote.ask = None; w.redraw(OVER, cx); })))
+                    .child(div().id("ra-allow").relative().child(probe("ra-allow")).child(primary(t).child("Allow")).on_click(cx.listener(move |w, _, _, cx| { remote::answer(ask, true); w.remote.ask = None; w.redraw(OVER, cx); })))))
             .into_any_element())
     }
 
@@ -1319,7 +1337,7 @@ impl Workspace {
         // (0.9.10) every machine: Tern Servers and other Macs running Tern alike
         if crate::core::claude_keys::macs_keep_own(&mut self.saved.settings) { self.persist(); }
         let servers_list: Vec<crate::core::store::RemoteMac> = self.saved.settings.remote_macs.clone();
-        let roles = SERVER_ROLE.lock().unwrap().clone();
+        let roles = remote::told().roles.clone();
         let chipb = |id: String, label: String, sel: bool| div().id(SharedString::from(id.clone())).cursor_pointer().relative().child(probe(id)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(13.)).max_w(px(200.)).overflow_hidden().whitespace_nowrap().text_ellipsis().when(sel, |d| d.bg(t.sel_soft).text_color(t.tx)).when(!sel, |d| d.bg(t.chip).text_color(t.mu)).child(label);
 
         // sessions running on the account before the change: restart them on the new one? (what they do now stops)
@@ -1367,14 +1385,14 @@ impl Workspace {
         if !crate::core::instance::is_main() {
             return vec![div().py(px(10.)).text_size(px(13.5)).text_color(t.mu).child(format!("This is Tern window {}. Remote access is served by your first Tern window: turn it on and copy the ID there. This window can still connect to other machines (the globe), with an ID of its own: each asks to allow it once.", crate::core::instance::n())).into_any_element()]
         }
-        let cfg = remote::host_cfg();
-        let me = remote::my_id();
+        let cfg = remote::sharing();
+        let me = cfg.me.clone();
         let pw = self.remote.pw_input.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("New password").masked(true))).clone();
         let row = |label: &str, hint: &str, ctl: AnyElement| div().flex().flex_col().gap(px(3.)).border_b_1().border_color(t.bd).py(px(8.))
             .child(div().min_h(px(30.)).flex().items_center().gap(px(14.)).child(div().flex_1().min_w_0().child(label.to_string())).child(div().flex_none().max_w_full().child(ctl)))
             .when(!hint.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child(hint.to_string())));
         let b = |id: &str, label: &str| div().id(SharedString::from(id.to_string())).cursor_pointer().relative().child(probe(id.to_string())).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(label.to_string());
-        let on = cfg.enabled;
+        let on = cfg.on;
         let seg = |id: &str, label: &str, sel: bool| div().id(SharedString::from(id.to_string())).cursor_pointer().relative().child(probe(id.to_string())).h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(sel, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!sel, |d| d.text_color(t.mu)).child(label.to_string());
         let me2 = me.clone();
         let mut out = vec![
@@ -1388,10 +1406,10 @@ impl Workspace {
             row("Let others in", "", div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2)
                 .child(seg("rm-on", "On", on).on_click(cx.listener(|w, _, _, cx| { if let Err(e) = remote::set_access(true) { w.flash(&e, cx); } cx.notify(); })))
                 .child(seg("rm-off", "Off", !on).on_click(cx.listener(|_, _, _, cx| { let _ = remote::set_access(false); cx.notify(); }))).into_any_element()).into_any_element(),
-            row("Password", if cfg.pw.is_some() { "The ID and the password let a device in." } else { "None: you are asked each time." }, div().flex().items_center().gap(px(6.))
+            row("Password", if cfg.password { "The ID and the password let a device in." } else { "None: you are asked each time." }, div().flex().items_center().gap(px(6.))
                 .child(div().w(px(180.)).child(Input::new(&pw).small()))
-                .child(b("rm-setpw", if cfg.pw.is_some() { "Change" } else { "Set" }).on_click(cx.listener(move |w, _, window, cx| { let v = pw.read(cx).value().to_string(); if v.chars().count() < 6 { w.flash("Use at least 6 characters", cx); return } remote::update_host(|c| c.set_password(Some(&v))); pw.update(cx, |s, cx| s.set_value("", window, cx)); w.flash("Password set", cx); cx.notify(); })))
-                .when(cfg.pw.is_some(), |d| d.child(b("rm-nopw", "Remove").on_click(cx.listener(|w, _, _, cx| { remote::update_host(|c| c.set_password(None)); w.flash("No password: you are asked about each new device", cx); cx.notify(); })))).into_any_element()).into_any_element(),
+                .child(b("rm-setpw", if cfg.password { "Change" } else { "Set" }).on_click(cx.listener(move |w, _, window, cx| { let v = pw.read(cx).value().to_string(); if v.chars().count() < 6 { w.flash("Use at least 6 characters", cx); return } remote::update_host(|c| c.set_password(Some(&v))); pw.update(cx, |s, cx| s.set_value("", window, cx)); w.flash("Password set", cx); cx.notify(); })))
+                .when(cfg.password, |d| d.child(b("rm-nopw", "Remove").on_click(cx.listener(|w, _, _, cx| { remote::update_host(|c| c.set_password(None)); w.flash("No password: you are asked about each new device", cx); cx.notify(); })))).into_any_element()).into_any_element(),
         ];
         if machines { out.clear(); }
         if crate::core::claude_keys::move_old(&mut self.saved.settings) { self.persist(); }
@@ -1418,7 +1436,7 @@ impl Workspace {
             div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2)
                 .child(seg("rm-n0-on", "On", servers).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.remote_servers = true; w.persist(); cx.notify(); })))
                 .child(seg("rm-n0-off", "Off", !servers).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.remote_servers = false; w.persist(); cx.notify(); }))).into_any_element()).into_any_element());
-        let guests = remote::guests();
+        let guests = remote::told().guests.clone();
         if cfg.trusted.is_empty() { out.push(row("Allowed", "None yet", div().into_any_element()).into_any_element()); }
         for (i, tr) in cfg.trusted.iter().enumerate() {
             let now_in = guests.iter().any(|g| g.1 == tr.id);
@@ -1442,11 +1460,11 @@ impl Workspace {
                     .child(icon("globe", 14., t.blue)).child(div().relative().child(probe("rm-old")).flex_1().min_w_0().child(format!("{host} has Tern {version} (here {cur}). Update it from here: it restarts when Claude is done there, and reconnects by itself.")))
                     .child(div().id("rm-update").relative().child(probe("rm-update")).cursor_pointer().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child("Update it")
                         .on_click(cx.listener(move |w, _, _, cx| {
-                            let (r2, v2, id2) = (r1.clone(), v1.clone(), id.clone()); w.remote.updating.insert(id2.clone()); cx.notify();
+                            let (r2, v2, id2) = (r1.clone(), v1.clone(), id.clone()); w.remote.updating.insert(id2.clone()); w.redraw(OVER, cx);
                             cx.spawn(async move |w, cx| {
                                 let r = cx.background_executor().spawn(async move { crate::core::remote::update_other(&r2) }).await;
                                 let _ = w.update(cx, |w, cx| { match r { Ok(()) => w.flash("It updates when Claude is done there, then reconnects", cx),
-                                    Err(e) => { w.remote.updating.remove(&id2); w.flash(&if e.contains("does not know") { format!("Tern {v2} there cannot be updated from here: update it there once (Tern menu → Check for Updates…)") } else { e }, cx) } } cx.notify(); });
+                                    Err(e) => { w.remote.updating.remove(&id2); w.flash(&if e.contains("does not know") { format!("Tern {v2} there cannot be updated from here: update it there once (Tern menu → Check for Updates…)") } else { e }, cx) } } w.redraw(OVER, cx); });
                             }).detach();
                         })))
                     .into_any_element())
@@ -1457,13 +1475,13 @@ impl Workspace {
             LinkState::Offline(w) => (format!("Not connected, trying again by itself: {w}. Keep working: saves and messages wait and are sent when it is back."), t.amber, true),
             LinkState::Denied(w) => (w.clone(), t.red, true),
         };
-        let waiting = remote::pending_saves(&id);
+        let waiting = remote::told().unsent.get(&id).copied().unwrap_or(0);
         let text = if waiting > 0 { format!("{text} · {waiting} saved file{} waiting", if waiting == 1 { "" } else { "s" }) } else { text };
         let (i1, i2) = (id.clone(), id.clone());
         let btn = |idn: &str, l: &str| div().id(SharedString::from(idn.to_string())).relative().child(probe(idn.to_string())).cursor_pointer().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(l.to_string());
         Some(div().mx(px(8.)).mb(px(6.)).px(px(12.)).py(px(6.)).flex().items_center().gap(px(10.)).rounded(px(10.)).bg(t.island2).border_1().border_color(color).text_size(px(13.))
             .child(icon("globe", 14., color)).child(div().relative().child(probe("rm-banner")).flex_1().min_w_0().child(text))
-            .when(retry, |d| d.child(btn("rm-retry", if matches!(&st, LinkState::Offline(w) if w == "Disconnected") { "Connect" } else { "Try again" }).on_click(cx.listener(move |_, _, _, cx| { remote::reconnect(&i1); cx.notify(); }))))
+            .when(retry, |d| d.child(btn("rm-retry", if matches!(&st, LinkState::Offline(w) if w == "Disconnected") { "Connect" } else { "Try again" }).on_click(cx.listener(move |w, _, _, cx| { remote::reconnect(&i1); w.redraw(OVER, cx); }))))
             .when(matches!(st, LinkState::Denied(_)), |d| d.child(btn("rm-pw", "Use password…").on_click(cx.listener(move |w, _, window, cx| { w.open_remote(window, cx); let id = i2.clone(); if let Some(dl) = w.remote.dlg.as_ref() { let inp = dl.id.clone(); inp.update(cx, |s, cx| s.set_value(id, window, cx)); } }))))
             .into_any_element())
     }
@@ -1523,7 +1541,7 @@ impl Workspace {
                 let list: Vec<remote::RemoteSession> = remote::sessions(&r2)?.into_iter().filter(|e| !closed.contains(&e.sid)).collect();
                 let mid = remote::split(&r2).map(|x| x.0.to_string()).unwrap_or_default();
                 // the conversation from Claude's transcript there: for a session new here, or one that went on meanwhile
-                let mut msgs: HashMap<String, Vec<crate::core::claude::Msg>> = HashMap::new();
+                let mut msgs: HashMap<String, crate::core::msgs::Msgs> = HashMap::new();
                 for e in &list {
                     let k = known.get(&e.sid);
                     let behind = k.is_none_or(|k| !k.live && e.rev > k.rev);
@@ -1533,7 +1551,7 @@ impl Workspace {
                     if remote::link(&mid).ok().is_some_and(|l| l.has("conversations")) {
                         // message by message: one of a kind this Tern does not know (a newer machine) is left out, the rest shows
                         let Ok(v) = remote::call(&r2, "conversation", serde_json::json!({ "sid": e.sid })) else { continue };
-                        let m: Vec<crate::core::claude::Msg> = crate::core::claude::msgs_lenient(&v);
+                        let m: crate::core::msgs::Msgs = crate::core::claude::msgs_lenient(&v).into();
                         if m.is_empty() && k.is_some() { continue }
                         msgs.insert(e.sid.clone(), m); continue
                     }
@@ -1595,7 +1613,7 @@ impl Workspace {
         }
         if added { self.schedule(cx); cx.notify(); }
     }
-    fn apply_remote_sessions(&mut self, root: &str, list: Vec<remote::RemoteSession>, mut msgs: HashMap<String, Vec<crate::core::claude::Msg>>, cx: &mut Context<Self>) {
+    pub(crate) fn apply_remote_sessions(&mut self, root: &str, list: Vec<remote::RemoteSession>, mut msgs: HashMap<String, crate::core::msgs::Msgs>, cx: &mut Context<Self>) {
         use crate::core::session::Status;
         let Some(mid) = remote::split(root).map(|x| x.0.to_string()) else { return };
         let host_root = remote::split(root).map(|x| x.1.to_string()).unwrap_or_default();
@@ -1633,8 +1651,8 @@ impl Workspace {
                 if let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == target) { p.sessions.push(s); }
                 changed = true;
             } else if let Some(m) = msgs.remove(&e.sid) {
-                // it went on while this window was away: its conversation as Claude has it
-                if let Some(s) = self.sess_mut(&e.sid) { s.convo.msgs = m; s.remote_rev = e.rev; if !e.claude_id.is_empty() { s.convo.cli_id = Some(e.claude_id.clone()); } }
+                // it went on while this window was away: its conversation as Claude has it (and what only a newer Tern knows)
+                if let Some(s) = self.sess_mut(&e.sid) { s.convo.msgs = crate::ui::chat::logic::with_newer(&s.convo.msgs, m); s.remote_rev = e.rev; if !e.claude_id.is_empty() { s.convo.cli_id = Some(e.claude_id.clone()); } }
                 changed = true;
             }
             // its worktree as the machine has it (merged, or not any more: git says), with or without new messages
@@ -1667,8 +1685,6 @@ impl Workspace {
     }
 }
 
-/// What each server said of this device when it got its key: (this device owns it, a company key is set there).
-pub static SERVER_ROLE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (bool, bool)>>> = std::sync::LazyLock::new(Default::default);
 pub fn send_my_key_keep(list: Vec<(String, Option<(String, String)>, bool)>) {
     if list.is_empty() { return }
     std::thread::spawn(move || { for (id, key, keep) in list {
@@ -1680,7 +1696,7 @@ pub fn send_my_key_keep(list: Vec<(String, Option<(String, String)>, bool)>) {
         let (label, k) = key.unwrap_or_default();
         let root = remote::join(&id, "/");
         if let Ok(v) = remote::call(&root, "my_key", serde_json::json!({ "key": k, "label": label, "keep": keep })) {
-            if v.is_object() { SERVER_ROLE.lock().unwrap().insert(id.clone(), (v["owner"] == true, v["company"] == true)); }
+            if v.is_object() { remote::role_said(&id, &v); }
         }
     } });
 }
@@ -1710,7 +1726,7 @@ impl Workspace {
                     let (label, k) = key.unwrap_or_default();
                     let root = remote::join(&id, "/");
                     let keep = keeps.get(&id).copied().unwrap_or(false);
-                    if let Ok(v) = remote::call(&root, "my_key", serde_json::json!({ "key": k, "label": label, "keep": keep })) { if v.is_object() { SERVER_ROLE.lock().unwrap().insert(id.clone(), (v["owner"] == true, v["company"] == true)); } }
+                    if let Ok(v) = remote::call(&root, "my_key", serde_json::json!({ "key": k, "label": label, "keep": keep })) { if v.is_object() { remote::role_said(&id, &v); } }
                     let n = remote::call(&root, "my_restart", serde_json::json!({ "dry": true })).ok().and_then(|v| v["count"].as_u64()).unwrap_or(0);
                     if n > 0 { asks.push((id, name, if label.is_empty() { "its own sign-in".to_string() } else { format!("your key \"{label}\"") }, n)); }
                 }

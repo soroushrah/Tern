@@ -79,7 +79,7 @@ impl Workspace {
     /// "Open as Text Anyway": the editor, for a file whose content is text.
     pub fn open_as_text(&mut self, path: &str, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
         self.editors.views.remove(path);
-        if let Err(e) = self.editors.open(path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); }) {
+        if let Err(e) = self.editors.open(path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); w.redraw(crate::ui::parts::CENTER, cx); }) {
             self.flash(&e, cx); self.open_view(path);
         }
         cx.notify();

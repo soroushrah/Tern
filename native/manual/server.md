@@ -20,8 +20,8 @@ is the Tern app started as `Tern --server`.
 
 - Tern → globe → "Connect to a machine…" → "No Tern Server there yet? Install it over SSH…": type the server as
   `user@host`, `user@host:port`, `user@host -p port` or a name from `~/.ssh/config`, then "Install and connect". Tern
-  runs the one-line install above there with this Mac's own `ssh` (your keys, ssh-agent and `~/.ssh/config`, as VS
-  Code's Remote-SSH does), shows its progress, reads the pairing string it prints and connects by itself; a private
+  runs the one-line install above there with this Mac's own `ssh` (your keys, ssh-agent and `~/.ssh/config`), shows its
+  progress, reads the pairing string it prints and connects by itself; a private
   address in it is replaced by the host ssh reached. Running it again updates the server.
 - A server that asks for a password: a password box appears ("This server asks for a password"); it is given to ssh
   through SSH_ASKPASS for that one run and never kept. A host key that changed is refused by ssh (said with the fix).
@@ -84,7 +84,7 @@ is the Tern app started as `Tern --server`.
 
 A Tern Server is for one person or a small team that trusts each other: everything runs as the server's one Linux
 user, so anyone with a terminal can reach every file ("Everyone here can reach everything on this server."). People who
-must not see each other's work get a server each (one Tern Server per Linux user or container, as VS Code Remote,
+must not see each other's work get a server each (one Tern Server per Linux user or container,
 Codespaces and Coder do). Tern keeps a team safe from accidents and gives the owner a view and a few limits.
 
 - **People:** each device belongs to a person (a person with a laptop and a tablet is one person). A device paired

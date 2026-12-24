@@ -1,5 +1,5 @@
-//! (0.9.1) The debuggers Tern runs (Debug Adapter Protocol servers, as VS Code and Zed use them), the launch
-//! configurations it makes for a project by itself, and VS Code's `.vscode/launch.json` read as it is. Everything here
+//! (0.9.1) The debuggers Tern runs (Debug Adapter Protocol servers), the launch
+//! configurations it makes for a project by itself, and the project's saved ones (`.tern/debug.json`; a `.vscode/launch.json` it already has is read). Everything here
 //! runs where the project is (this Mac, a Tern Server, a codespace): looking for a debugger (Tern's own folder
 //! `~/.tern/debuggers` first, then the developer tools or PATH), setting one up there on first use with visible steps
 //! (the big ones only after the user says so), and turning a configuration into the adapter's launch request.
@@ -8,6 +8,7 @@
 //! debugpy (pip, into a virtualenv of Tern's made with the project's Python); PHP: vscode-php-debug (Xdebug's adapter;
 //! the project's PHP needs Xdebug); Go: Delve (`dlv dap`, `go install` into Tern's folder); Rust / C / C++ / Swift:
 //! lldb-dap (the Mac's developer tools, or `lldb-dap` / `lldb-vscode` on a Linux server's PATH; else CodeLLDB's release).
+use crate::core::jsonlist;
 use crate::core::lsp_recipes::{self, Asset, Install, Pack, Recipe, GO, NODE, PYTHON};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -20,7 +21,7 @@ use std::sync::{Arc, Mutex};
 /// Microsoft's js-debug, the standalone DAP server (`js-debug/src/dapDebugServer.js <port>`); the SHA-256 is the one
 /// GitHub keeps for the release file (v1.151.0).
 const JS_DEBUG: &[Asset] = &[Asset { os: "", arch: "", url: "https://github.com/microsoft/vscode-js-debug/releases/download/v1.151.0/js-debug-dap-v1.151.0.tar.gz", sha256: "e106f4b93e28240a6d02587709c9b243b866f0fa4a2db3fc44d6e7f69bef27d4", pack: Pack::TarGz, bin: "js-debug/src/dapDebugServer.js" }];
-/// Xdebug's VS Code adapter (its release's .vsix is a zip: `extension/out/phpDebug.js`), v1.40.2.
+/// Xdebug's adapter (its release's .vsix is a zip: `extension/out/phpDebug.js`), v1.40.2.
 const PHP_DEBUG: &[Asset] = &[Asset { os: "", arch: "", url: "https://github.com/xdebug/vscode-php-debug/releases/download/v1.40.2/php-debug-1.40.2.vsix", sha256: "17631993fe800083a2fc89a6782c8bf58a79603ad201ddff60d9b59ba2345d5f", pack: Pack::Zip, bin: "extension/out/phpDebug.js" }];
 /// CodeLLDB (v1.12.3), for a machine without lldb-dap: its own LLDB inside (`extension/adapter/codelldb --port <p>`).
 const CODELLDB: &[Asset] = &[
@@ -30,7 +31,7 @@ const CODELLDB: &[Asset] = &[
     Asset { os: "linux", arch: "x86_64", url: "https://github.com/vadimcn/codelldb/releases/download/v1.12.3/codelldb-linux-x64.vsix", sha256: "1cd7f386598022b51a5b93b9ffa23e812b23f519cfe1833384ec4bef4bfd1be1", pack: Pack::Zip, bin: "extension/adapter/codelldb" },
 ];
 
-/// (0.9.1) Microsoft's java-debug (the Eclipse JDT LS plugin VS Code's Java debugger is), from Maven Central
+/// (0.9.1) Microsoft's java-debug (an Eclipse JDT LS plugin), from Maven Central
 /// (`com.microsoft.java:com.microsoft.java.debug.plugin:0.53.1`, about 3 MB): its SHA-256 computed from the file whose
 /// SHA-1 Maven Central publishes (dfc433d62cbb5bb71cfe87f1ee5363c549dccc92). The language helper loads it.
 const JAVA_DEBUG: &[Asset] = &[Asset { os: "", arch: "", url: "https://repo1.maven.org/maven2/com/microsoft/java/com.microsoft.java.debug.plugin/0.53.1/com.microsoft.java.debug.plugin-0.53.1.jar", sha256: "4f4778d452a6a0665536f43ce4e32403a24be6593336b80dc85a322912859e24", pack: Pack::File, bin: "com.microsoft.java.debug.plugin-0.53.1.jar" }];
@@ -198,41 +199,45 @@ pub fn php_has_xdebug(path_env: &str) -> Option<bool> {
 pub const XDEBUG_HOWTO: &str = "Xdebug is not in this project's PHP (php -m does not list it). Install it (pecl install xdebug, or your system's php-xdebug package), then add these lines to the php.ini that  php --ini  names:\n    zend_extension=xdebug\n    xdebug.mode=debug\n    xdebug.start_with_request=trigger\nTern never changes php.ini itself. Then start debugging again.";
 
 // ---------------------------------------------------------------------------------------------------- configurations
-/// A launch configuration as the Debug panel lists it: its name, where it comes from ("launch.json" or "auto": made
-/// by Tern for this project, saved nowhere until the user adds it), its language, and the configuration itself in
-/// launch.json's shape (VS Code's keys; Tern's own: `ternBuild` (a command run first), `ternAdapter` (a debugger's
+/// A launch configuration as the Debug panel lists it: its name, where it comes from ("debug.json", "launch.json", or "auto": made
+/// by Tern for this project, saved nowhere until the user adds it), its language, and the configuration itself (the debuggers' own keys; Tern's: `ternBuild` (a command run first), `ternAdapter` (a debugger's
 /// own command)).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 pub struct Config { pub name: String, pub source: String, #[serde(default)] pub lang: String, pub json: Value }
 
-/// JSON with comments and trailing commas (VS Code's JSONC) as plain JSON.
-pub fn strip_jsonc(s: &str) -> String {
-    let b: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
-    let (mut i, mut in_str) = (0, false);
-    while i < b.len() {
-        let c = b[i];
-        if in_str { out.push(c); if c == '\\' && i + 1 < b.len() { out.push(b[i + 1]); i += 2; continue } if c == '"' { in_str = false; } i += 1; continue }
-        if c == '"' { in_str = true; out.push(c); i += 1; continue }
-        if c == '/' && b.get(i + 1) == Some(&'/') { while i < b.len() && b[i] != '\n' { i += 1; } continue }
-        if c == '/' && b.get(i + 1) == Some(&'*') { i += 2; while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') { i += 1; } i += 2; continue }
-        if c == ',' {
-            // a trailing comma: the next thing that is not white space closes the list or object
-            let mut j = i + 1; while j < b.len() && b[j].is_whitespace() { j += 1; }
-            // (a comment after it is looked past too)
-            if j + 1 < b.len() && b[j] == '/' && (b[j + 1] == '/' || b[j + 1] == '*') { let rest: String = b[j..].iter().collect(); let r = strip_jsonc(&rest); if r.trim_start().starts_with(['}', ']']) { i += 1; continue } }
-            if j < b.len() && (b[j] == '}' || b[j] == ']') { i += 1; continue }
+/// The project's saved configurations: its own (`.tern/debug.json`), then those it already has for another editor
+/// (`.vscode/launch.json`: read, never written; compounds are left out) that have another name. And what cannot be
+/// read, if anything.
+pub const DEBUG_FILE: &str = ".tern/debug.json";
+fn saved_configs(root: &Path) -> (Vec<Config>, Option<String>) {
+    let (mut v, mut bad): (Vec<Config>, Vec<String>) = (vec![], vec![]);
+    for file in [DEBUG_FILE, ".vscode/launch.json"] {
+        let Ok(text) = std::fs::read_to_string(root.join(file)) else { continue };
+        let f = match jsonlist::read(&text, file) { Ok(f) => f, Err(e) => { bad.push(e); continue } };
+        let from = v.len();
+        for c in f["configurations"].as_array().into_iter().flatten().filter(|c| c.is_object()) {
+            let name = c["name"].as_str().unwrap_or("(no name)").to_string();
+            if v[..from].iter().any(|x| x.name == name) { continue }
+            v.push(Config { name, source: file.rsplit('/').next().unwrap_or(file).into(), lang: lang_of_type(c["type"].as_str().unwrap_or("")).into(), json: c.clone() });
         }
-        out.push(c); i += 1;
     }
-    out
+    (v, (!bad.is_empty()).then(|| bad.join("\n")))
 }
-/// The project's `.vscode/launch.json`: its configurations (compounds are left out), or why it cannot be read.
-pub fn launch_json(root: &Path) -> Result<Vec<Config>, String> {
-    let f = root.join(".vscode/launch.json");
-    let Ok(text) = std::fs::read_to_string(&f) else { return Ok(vec![]) };
-    let v: Value = serde_json::from_str(&strip_jsonc(&text)).map_err(|e| format!(".vscode/launch.json does not read as JSON: {e}"))?;
-    Ok(v["configurations"].as_array().map(|a| a.iter().filter(|c| c.is_object()).map(|c| Config { name: c["name"].as_str().unwrap_or("(no name)").to_string(), source: "launch.json".into(), lang: lang_of_type(c["type"].as_str().unwrap_or("")).into(), json: c.clone() }).collect()).unwrap_or_default())
+/// Why a configuration found elsewhere under this name is not started: `.tern/debug.json`, which comes first, does not
+/// read and names it (or may: written with `\u…`).
+pub fn hidden(root: &Path, c: &Config) -> Option<String> {
+    if c.source == "debug.json" { return None }
+    let text = std::fs::read_to_string(root.join(DEBUG_FILE)).ok()?; let bad = jsonlist::read(&text, DEBUG_FILE).err()?;
+    (text.contains(&json!(c.name).to_string()) || text.contains("\\u")).then_some(bad)
+}
+/// Add Configuration…: a configuration (one Tern made) saved to `.tern/debug.json`; one of the same name already
+/// there stays as it is. Gives the file's path.
+pub fn save_config(root: &Path, cfg: &Value) -> Result<String, String> {
+    let f = root.join(DEBUG_FILE);
+    let old = match std::fs::read_to_string(&f) { Ok(t) => Some(t), Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, Err(e) => return Err(format!("{DEBUG_FILE}: {e}")) };
+    let there = match &old { Some(t) if !t.trim().is_empty() => jsonlist::read(t, DEBUG_FILE)?["configurations"].as_array().is_some_and(|a| a.iter().any(|c| c["name"] == cfg["name"])), _ => false };
+    if !there { crate::core::fsx::write_own(&root.to_string_lossy(), DEBUG_FILE, &jsonlist::add(old.as_deref(), DEBUG_FILE, "configurations", cfg)?)?; }
+    Ok(f.to_string_lossy().to_string())
 }
 fn lang_of_type(t: &str) -> &'static str { match adapter_for_type(t).map(|a| a.id) { Some("js") => "js", Some("py") => "py", Some("php") => "php", Some("go") => "go", Some("lldb") => "c", Some("java") => "java", _ => "" } }
 /// The language of a file, for its debugger (None: one Tern cannot debug).
@@ -249,49 +254,49 @@ pub fn auto_configs(root: &Path, file: Option<&str>) -> Vec<Config> {
     let has = |f: &str| root.join(f).exists();
     let flang = file.and_then(lang_of_file);
     // Node
-    if flang == Some("js") { add("Node: current file".into(), "js", json!({"type": "pwa-node", "program": "${file}", "cwd": "${workspaceFolder}", "console": "internalConsole", "skipFiles": ["<node_internals>/**"]})); }
+    if flang == Some("js") { add("Node: current file".into(), "js", json!({"type": "pwa-node", "program": "${file}", "cwd": "${projectFolder}", "console": "internalConsole", "skipFiles": ["<node_internals>/**"]})); }
     if let Some(pkg) = std::fs::read_to_string(root.join("package.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
         let pm = if has("pnpm-lock.yaml") { "pnpm" } else if has("yarn.lock") { "yarn" } else if has("bun.lockb") || has("bun.lock") { "bun" } else { "npm" };
-        if let Some(main) = pkg["main"].as_str().filter(|m| root.join(m).is_file()) { add(format!("Node: {main}"), "js", json!({"type": "pwa-node", "program": format!("${{workspaceFolder}}/{main}"), "cwd": "${workspaceFolder}", "console": "internalConsole", "skipFiles": ["<node_internals>/**"]})); }
+        if let Some(main) = pkg["main"].as_str().filter(|m| root.join(m).is_file()) { add(format!("Node: {main}"), "js", json!({"type": "pwa-node", "program": format!("${{projectFolder}}/{main}"), "cwd": "${projectFolder}", "console": "internalConsole", "skipFiles": ["<node_internals>/**"]})); }
         if let Some(s) = pkg["scripts"].as_object() {
             let mut names: Vec<&String> = s.keys().collect();
             let rank = |n: &str| ["dev", "start", "serve", "test"].iter().position(|x| *x == n).unwrap_or(9);
             names.sort_by_key(|n| rank(n));
-            for n in names.into_iter().take(8) { add(format!("{pm}: {n}"), "js", json!({"type": "pwa-node", "runtimeExecutable": pm, "runtimeArgs": ["run", n], "cwd": "${workspaceFolder}", "console": "internalConsole", "skipFiles": ["<node_internals>/**"]})); }
+            for n in names.into_iter().take(8) { add(format!("{pm}: {n}"), "js", json!({"type": "pwa-node", "runtimeExecutable": pm, "runtimeArgs": ["run", n], "cwd": "${projectFolder}", "console": "internalConsole", "skipFiles": ["<node_internals>/**"]})); }
         }
     }
     // Python
     let py_project = has("pyproject.toml") || has("requirements.txt") || has("setup.py") || has("manage.py");
     if flang == Some("py") {
-        add("Python: current file".into(), "py", json!({"type": "debugpy", "program": "${file}", "cwd": "${workspaceFolder}", "console": "internalConsole", "justMyCode": true}));
+        add("Python: current file".into(), "py", json!({"type": "debugpy", "program": "${file}", "cwd": "${projectFolder}", "console": "internalConsole", "justMyCode": true}));
         let base = Path::new(file.unwrap_or("")).file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if base.starts_with("test_") || base.ends_with("_test.py") { add("Python: pytest current file".into(), "py", json!({"type": "debugpy", "module": "pytest", "args": ["${file}"], "cwd": "${workspaceFolder}", "console": "internalConsole", "justMyCode": true})); }
+        if base.starts_with("test_") || base.ends_with("_test.py") { add("Python: pytest current file".into(), "py", json!({"type": "debugpy", "module": "pytest", "args": ["${file}"], "cwd": "${projectFolder}", "console": "internalConsole", "justMyCode": true})); }
     }
     if py_project || flang == Some("py") {
-        if has("manage.py") { add("Django: manage.py runserver".into(), "py", json!({"type": "debugpy", "program": "${workspaceFolder}/manage.py", "args": ["runserver", "--noreload"], "cwd": "${workspaceFolder}", "console": "internalConsole", "django": true})); }
+        if has("manage.py") { add("Django: manage.py runserver".into(), "py", json!({"type": "debugpy", "program": "${projectFolder}/manage.py", "args": ["runserver", "--noreload"], "cwd": "${projectFolder}", "console": "internalConsole", "django": true})); }
         // packages with a __main__.py: run as a module
         if let Ok(rd) = std::fs::read_dir(root) { let mut mods: Vec<String> = rd.flatten().filter(|e| e.path().join("__main__.py").is_file()).filter_map(|e| e.file_name().to_str().map(str::to_string)).collect(); mods.sort();
-            for m in mods.into_iter().take(4) { add(format!("Python: module {m}"), "py", json!({"type": "debugpy", "module": m, "cwd": "${workspaceFolder}", "console": "internalConsole", "justMyCode": true})); } }
-        if has("pytest.ini") || has("tests") || has("conftest.py") || std::fs::read_to_string(root.join("pyproject.toml")).is_ok_and(|t| t.contains("pytest")) { add("Python: pytest (all tests)".into(), "py", json!({"type": "debugpy", "module": "pytest", "cwd": "${workspaceFolder}", "console": "internalConsole", "justMyCode": true})); }
+            for m in mods.into_iter().take(4) { add(format!("Python: module {m}"), "py", json!({"type": "debugpy", "module": m, "cwd": "${projectFolder}", "console": "internalConsole", "justMyCode": true})); } }
+        if has("pytest.ini") || has("tests") || has("conftest.py") || std::fs::read_to_string(root.join("pyproject.toml")).is_ok_and(|t| t.contains("pytest")) { add("Python: pytest (all tests)".into(), "py", json!({"type": "debugpy", "module": "pytest", "cwd": "${projectFolder}", "console": "internalConsole", "justMyCode": true})); }
     }
     // PHP
     if flang == Some("php") || has("composer.json") || has("artisan") {
         add("PHP: Listen for Xdebug".into(), "php", json!({"type": "php", "port": 9003}));
-        if has("artisan") { add("Laravel: php artisan serve".into(), "php", json!({"type": "php", "port": 9003, "program": "${workspaceFolder}/artisan", "args": ["serve"], "cwd": "${workspaceFolder}", "env": {"XDEBUG_MODE": "debug,develop", "XDEBUG_CONFIG": "client_port=9003 start_with_request=yes"}})); }
+        if has("artisan") { add("Laravel: php artisan serve".into(), "php", json!({"type": "php", "port": 9003, "program": "${projectFolder}/artisan", "args": ["serve"], "cwd": "${projectFolder}", "env": {"XDEBUG_MODE": "debug,develop", "XDEBUG_CONFIG": "client_port=9003 start_with_request=yes"}})); }
         if flang == Some("php") { add("PHP: current script".into(), "php", json!({"type": "php", "port": 9003, "program": "${file}", "cwd": "${fileDirname}", "runtimeArgs": ["-dxdebug.mode=debug", "-dxdebug.start_with_request=yes", "-dxdebug.client_port=9003"]})); }
     }
     // Go
     if has("go.mod") || flang == Some("go") {
-        if flang == Some("go") { add("Go: package of the current file".into(), "go", json!({"type": "go", "mode": "debug", "program": "${fileDirname}", "cwd": "${workspaceFolder}"}));
-            add("Go: tests of the current package".into(), "go", json!({"type": "go", "mode": "test", "program": "${fileDirname}", "cwd": "${workspaceFolder}"})); }
-        if has("main.go") || has("go.mod") { add("Go: main package".into(), "go", json!({"type": "go", "mode": "debug", "program": "${workspaceFolder}", "cwd": "${workspaceFolder}"})); }
+        if flang == Some("go") { add("Go: package of the current file".into(), "go", json!({"type": "go", "mode": "debug", "program": "${fileDirname}", "cwd": "${projectFolder}"}));
+            add("Go: tests of the current package".into(), "go", json!({"type": "go", "mode": "test", "program": "${fileDirname}", "cwd": "${projectFolder}"})); }
+        if has("main.go") || has("go.mod") { add("Go: main package".into(), "go", json!({"type": "go", "mode": "debug", "program": "${projectFolder}", "cwd": "${projectFolder}"})); }
     }
     // Rust: cargo builds it, its JSON says where the program is
     if let Some(cargo) = std::fs::read_to_string(root.join("Cargo.toml")).ok().and_then(|t| toml::from_str::<toml::Value>(&t).ok()) {
         let mut bins: Vec<String> = cargo.get("bin").and_then(|b| b.as_array()).map(|a| a.iter().filter_map(|b| b.get("name").and_then(|n| n.as_str()).map(str::to_string)).collect()).unwrap_or_default();
         if let Some(n) = cargo.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()) { if root.join("src/main.rs").is_file() && !bins.iter().any(|b| b == n) { bins.insert(0, n.to_string()); } }
-        for b in bins.iter().take(4) { add(format!("Rust: cargo run {b}"), "rs", json!({"type": "lldb", "cargo": {"args": ["build", format!("--bin={b}")], "filter": {"name": b, "kind": "bin"}}, "args": [], "cwd": "${workspaceFolder}"})); }
-        if cargo.get("package").is_some() { add("Rust: cargo test".into(), "rs", json!({"type": "lldb", "cargo": {"args": ["test", "--no-run"]}, "args": [], "cwd": "${workspaceFolder}"})); }
+        for b in bins.iter().take(4) { add(format!("Rust: cargo run {b}"), "rs", json!({"type": "lldb", "cargo": {"args": ["build", format!("--bin={b}")], "filter": {"name": b, "kind": "bin"}}, "args": [], "cwd": "${projectFolder}"})); }
+        if cargo.get("package").is_some() { add("Rust: cargo test".into(), "rs", json!({"type": "lldb", "cargo": {"args": ["test", "--no-run"]}, "args": [], "cwd": "${projectFolder}"})); }
     }
     // C / C++ / Objective-C: the current file, built with debug info
     if flang == Some("c") && file.is_some_and(|f| !f.ends_with(".h") && !f.ends_with(".hpp")) {
@@ -302,20 +307,20 @@ pub fn auto_configs(root: &Path, file: Option<&str>) -> Vec<Config> {
     // (0.9.1) Java: the current file's main class (resolved by the Java helper when it starts), or a program already
     // running with the debugger on port 5005 (the Run tasks' "Run with the debugger")
     if flang == Some("java") || has("pom.xml") || has("build.gradle") || has("build.gradle.kts") {
-        if flang == Some("java") { add("Java: current file".into(), "java", json!({"type": "java", "request": "launch", "mainClass": "", "cwd": "${workspaceFolder}", "console": "internalConsole"})); }
+        if flang == Some("java") { add("Java: current file".into(), "java", json!({"type": "java", "request": "launch", "mainClass": "", "cwd": "${projectFolder}", "console": "internalConsole"})); }
         add("Java: attach to port 5005".into(), "java", json!({"type": "java", "request": "attach", "hostName": "localhost", "port": 5005}));
     }
     // Swift packages
     if let Ok(t) = std::fs::read_to_string(root.join("Package.swift")) {
         let re = regex::Regex::new(r#"\.(?:executableTarget|executable)\s*\(\s*name:\s*"([^"]+)""#).unwrap();
-        for c in re.captures_iter(&t).take(3) { let n = &c[1]; add(format!("Swift: swift build {n}"), "swift", json!({"type": "lldb-dap", "ternBuild": ["swift", "build", "--product", n], "program": format!("${{workspaceFolder}}/.build/debug/{n}"), "args": [], "cwd": "${workspaceFolder}"})); }
+        for c in re.captures_iter(&t).take(3) { let n = &c[1]; add(format!("Swift: swift build {n}"), "swift", json!({"type": "lldb-dap", "ternBuild": ["swift", "build", "--product", n], "program": format!("${{projectFolder}}/.build/debug/{n}"), "args": [], "cwd": "${projectFolder}"})); }
     }
     v
 }
-/// Every configuration of a project: launch.json's first (as VS Code lists them), then Tern's own; and what is
-/// wrong with launch.json, if anything.
+/// Every configuration of a project: the saved ones first, then those Tern makes; and what is wrong with a file of
+/// them, if anything.
 pub fn configs(root: &Path, file: Option<&str>) -> (Vec<Config>, Option<String>) {
-    let (mut v, err) = match launch_json(root) { Ok(v) => (v, None), Err(e) => (vec![], Some(e)) };
+    let (mut v, err) = saved_configs(root);
     for c in auto_configs(root, file) { if !v.iter().any(|x| x.name == c.name) { v.push(c); } }
     (v, err)
 }
@@ -333,7 +338,7 @@ impl Ctx {
         let file = || self.file.clone().ok_or_else(|| format!("${{{name}}} needs a file open in the editor"));
         let p = |s: &str| Path::new(s).to_path_buf();
         Ok(match name {
-            "workspaceFolder" | "workspaceRoot" | "cwd" => self.root.clone(),
+            "projectFolder" | "workspaceFolder" | "workspaceRoot" | "cwd" => self.root.clone(),
             "workspaceFolderBasename" => p(&self.root).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
             "file" => file()?,
             "fileBasename" => p(&file()?).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
@@ -350,8 +355,9 @@ impl Ctx {
             "execPath" => std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
             "ternOut" => self.out.clone(),
             n if n.starts_with("env:") => self.env.get(&n[4..]).cloned().unwrap_or_default(),
-            n if n.starts_with("config:") => String::new(),
-            n if n.starts_with("command:") || n.starts_with("input:") => return Err(format!("This configuration uses ${{{n}}}, which only VS Code itself can answer: put the value in .vscode/launch.json instead")),
+            n if n.starts_with("config:") || n.starts_with("command:") || n.starts_with("input:") => return Err(format!("This configuration uses ${{{n}}}, which Tern cannot answer: put the value itself in the configuration")),
+            // a variable of the environment (`${HOME}`): never a name that is only empty
+            n if !n.contains(|c: char| c.is_ascii_lowercase()) && self.env.contains_key(n) => self.env[n].clone(),
             n => return Err(format!("This configuration uses ${{{n}}}, which Tern does not know")),
         })
     }
@@ -396,12 +402,14 @@ pub fn prepare(cfg: &Value, ctx: &Ctx, path_env: &str) -> Result<Prepared, Strin
         None if ty.is_empty() => return Err("This configuration has no \"type\"".into()),
         None => return Err(format!("Tern has no debugger for \"type\": \"{ty}\" (it has: Node, Python, PHP, Go, Rust / C / C++ / Swift)")),
     };
+    // (numbers and true / false in `env` are values too; null takes a variable away)
+    for v in a["env"].as_object_mut().into_iter().flat_map(|o| o.values_mut()) { if v.is_number() || v.is_boolean() { *v = json!(v.to_string()); } }
     let build = a.get("ternBuild").and_then(|b| b.as_array()).map(|b| b.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>()).filter(|b| !b.is_empty());
     let cargo = a.get("cargo").map(|c| c["args"].as_array().map(|x| x.iter().filter_map(|s| s.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_else(|| vec!["build".into()]));
     let cargo_filter = a["cargo"]["filter"].clone();
-    // (0.11.1) VS Code's preLaunchTask / postDebugTask: a task of .vscode/tasks.json or one Tern found, by its label
+    // (0.11.1) preLaunchTask / postDebugTask: any task of Run, by its name
     // (None when there is no such task: said in the Debug Console, never dropped silently)
-    let task_of = |k: &str| a.get(k).and_then(|v| v.as_str().map(str::to_string).or_else(|| v["task"].as_str().map(str::to_string))).filter(|l| !l.trim().is_empty()).map(|l| { let c = resolve_task(&ctx.root, &l); (l, c) });
+    let task_of = |k: &str| a.get(k).and_then(|v| v.as_str().map(str::to_string).or_else(|| v["task"].as_str().map(str::to_string))).filter(|l| !l.trim().is_empty()).map(|l| { let c = crate::core::tasks::resolve_task(&ctx.root, &l); (l, c) });
     let (pre_task, post_task) = (if build.is_some() { None } else { task_of("preLaunchTask") }, task_of("postDebugTask"));
     for k in ["ternBuild", "ternAdapter", "debugServer", "cargo", "preLaunchTask", "postDebugTask", "presentation", "internalConsoleOptions", "serverReadyAction"] { if let Some(o) = a.as_object_mut() { o.remove(k); } }
     let mut check_xdebug = false;
@@ -439,7 +447,7 @@ pub fn prepare(cfg: &Value, ctx: &Ctx, path_env: &str) -> Result<Prepared, Strin
         }
         _ => {}
     }
-    Ok(Prepared { pre_bg: pre_task.as_ref().is_some_and(|(l, _)| crate::core::tasks::vscode_task_background(&ctx.root, l)), pre_task, post_task, name, adapter, request, args: a, build, cargo, cargo_filter, custom, server, check_xdebug })
+    Ok(Prepared { pre_bg: pre_task.as_ref().is_some_and(|(l, _)| crate::core::projtasks::keeps_running(&ctx.root, l)), pre_task, post_task, name, adapter, request, args: a, build, cargo, cargo_filter, custom, server, check_xdebug })
 }
 /// The project's Python: the one chosen in Settings → Runtimes, else its virtualenv, else python3 on PATH.
 pub fn python_for(root: &str, path_env: &str) -> Option<PathBuf> {
@@ -460,7 +468,7 @@ pub fn java_pick_main(cfg: &Value, mains: &Value, file: Option<&str>) -> Result<
         return Ok((m.to_string(), project))
     }
     let pick = file.and_then(|f| list.iter().find(|m| m["filePath"].as_str() == Some(f))).or(if list.len() == 1 { list.first() } else { None })
-        .ok_or_else(|| if list.is_empty() { "No main class in this project: open the file with main() (and let the Java helper finish importing the project)".to_string() } else { format!("Several main classes ({}): open the file whose main() to debug, or set \"mainClass\" in .vscode/launch.json", list.iter().filter_map(|m| m["mainClass"].as_str()).collect::<Vec<_>>().join(", ")) })?;
+        .ok_or_else(|| if list.is_empty() { "No main class in this project: open the file with main() (and let the Java helper finish importing the project)".to_string() } else { format!("Several main classes ({}): open the file whose main() to debug, or set \"mainClass\" in the configuration", list.iter().filter_map(|m| m["mainClass"].as_str()).collect::<Vec<_>>().join(", ")) })?;
     Ok((pick["mainClass"].as_str().unwrap_or("").to_string(), pick["projectName"].as_str().unwrap_or("").to_string()))
 }
 /// (0.9.1) A Java configuration made ready for java-debug (window side, ui/debugui.rs): the port of the debugger the
@@ -497,87 +505,12 @@ pub fn cargo_program(json_lines: &str, filter: &Value) -> Result<String, String>
         many => Err(format!("cargo built several programs: {} — add \"filter\": {{\"name\": …, \"kind\": …}} to \"cargo\"", many.iter().map(|h| h.1.clone()).collect::<Vec<_>>().join(", "))),
     }
 }
-/// A configuration for launch.json, ready to save (Add Configuration…): Tern's own made into the user's. (0.9.1) The
-/// file is never written anew: the configuration goes into its "configurations" list as text (a comma after the
-/// last one, the list's own indentation), so the user's comments, order and layout stay exactly as they were. One of
-/// the same name already there: the file as it is. A file whose list Tern cannot find for certain: an error, nothing
-/// written.
-pub fn launch_json_with(existing: Option<&str>, cfg: &Value) -> Result<String, String> {
-    let Some(text) = existing.filter(|t| !t.trim().is_empty()) else {
-        return Ok(serde_json::to_string_pretty(&json!({"version": "0.2.0", "configurations": [cfg]})).unwrap_or_default() + "\n")
-    };
-    let v: Value = serde_json::from_str(&strip_jsonc(text)).map_err(|e| format!(".vscode/launch.json does not read as JSON: {e}"))?;
-    let name = cfg["name"].as_str().unwrap_or("");
-    if v["configurations"].as_array().is_some_and(|a| a.iter().any(|c| c["name"].as_str() == Some(name))) { return Ok(text.to_string()) }
-    let unsafe_ = || ".vscode/launch.json has a shape Tern cannot add to without changing it: add the configuration there yourself (Tern never rewrites the file)".to_string();
-    let t = jsonc_tokens(text);
-    if t.first().map(|x| x.c) != Some('{') || !v.is_object() { return Err(unsafe_()) }
-    let close_of = |open: usize| -> Option<usize> { let mut d = 0i32; for (i, x) in t.iter().enumerate().skip(open) { match x.c { '{' | '[' => d += 1, '}' | ']' => { d -= 1; if d == 0 { return Some(i) } } _ => {} } } None };
-    // the top-level "configurations": [ … ]
-    let mut d = 0i32; let mut list: Option<usize> = None;
-    for (i, x) in t.iter().enumerate() {
-        match x.c { '{' | '[' => d += 1, '}' | ']' => d -= 1, '"' if d == 1 && &text[x.at..x.end] == "\"configurations\"" && t.get(i + 1).is_some_and(|y| y.c == ':') => { if t.get(i + 2).is_some_and(|y| y.c == '[') { list = Some(i + 2); } else { return Err(unsafe_()) } break } _ => {} }
-    }
-    let out = match list {
-        Some(open) => { let close = close_of(open).ok_or_else(unsafe_)?; append_member(text, &t, open, close, &indent_block(&serde_json::to_string_pretty(cfg).unwrap_or_default(), "")) }
-        // no list yet: one is added to the top-level object
-        None => { let close = close_of(0).ok_or_else(unsafe_)?; append_member(text, &t, 0, close, &format!("\"configurations\": [\n{{IND}}  {}\n{{IND}}]", indent_block(&serde_json::to_string_pretty(cfg).unwrap_or_default(), "  "))) }
-    };
-    // what was written must read as the same file plus the new configuration
-    let check: Value = serde_json::from_str(&strip_jsonc(&out)).map_err(|_| unsafe_())?;
-    let mut want = v.clone(); if !want["configurations"].is_array() { want["configurations"] = json!([]); }
-    if let Some(a) = want["configurations"].as_array_mut() { a.push(cfg.clone()); }
-    if check != want { return Err(unsafe_()) }
-    Ok(out)
-}
-/// A significant piece of JSONC text (outside comments): a string (`c` is '"', `at..end` the whole literal), else one
-/// character.
-struct Tok { at: usize, end: usize, c: char }
-fn jsonc_tokens(s: &str) -> Vec<Tok> {
-    let b = s.as_bytes(); let mut out = vec![]; let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'"' => { let st = i; i += 1; while i < b.len() && b[i] != b'"' { if b[i] == b'\\' { i += 1; } i += 1; } i += 1; out.push(Tok { at: st, end: i.min(b.len()), c: '"' }); }
-            b'/' if b.get(i + 1) == Some(&b'/') => { while i < b.len() && b[i] != b'\n' { i += 1; } }
-            b'/' if b.get(i + 1) == Some(&b'*') => { i += 2; while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') { i += 1; } i += 2; }
-            c if c.is_ascii_whitespace() => i += 1,
-            c => { out.push(Tok { at: i, end: i + 1, c: c as char }); i += 1; }
-        }
-    }
-    out
-}
-/// The white space a line starts with (the line `at` is on).
-fn line_indent(s: &str, at: usize) -> &str { let st = s[..at].rfind('\n').map(|i| i + 1).unwrap_or(0); let l = &s[st..]; &l[..l.len() - l.trim_start_matches([' ', '\t']).len()] }
-/// Every line after the first moved right by `ind` (a pretty-printed value placed at an indentation).
-fn indent_block(v: &str, ind: &str) -> String { v.lines().enumerate().map(|(i, l)| if i == 0 { l.to_string() } else { format!("{{IND}}{ind}{l}") }).collect::<Vec<_>>().join("\n") }
-/// `item` added as the last member of the list or object from token `open` to token `close`: a comma after the
-/// current last one (unless it has one), the item on a line of its own at the members' indentation (`{IND}` in
-/// `item` is that indentation); comments stay where they are.
-fn append_member(s: &str, t: &[Tok], open: usize, close: usize, item: &str) -> String {
-    let last = &t[close - 1];
-    let empty = close - 1 == open;
-    let close_ind = line_indent(s, t[close].at).to_string();
-    // the members' indentation: the first member's, when it starts a line of its own; else the closing line's + 2
-    let first_line = |at: usize| s[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let ind = if !empty && s[first_line(t[open + 1].at)..t[open + 1].at].trim().is_empty() { line_indent(s, t[open + 1].at).to_string() } else { format!("{close_ind}  ") };
-    let item = item.replace("{IND}", &ind);
-    let comma = if empty || last.c == ',' { "" } else { "," };
-    let line_end = s[last.end..].find('\n').map(|i| last.end + i).unwrap_or(s.len());
-    if t[close].at < line_end || line_end == s.len() {
-        // the list closes on the same line: the item before its bracket, the bracket on a line of its own
-        format!("{}{comma}{}\n{ind}{item}\n{close_ind}{}", &s[..last.end], &s[last.end..t[close].at].trim_end(), &s[t[close].at..])
-    } else {
-        // after the last member's line (a comment at its end stays with it)
-        format!("{}{comma}{}\n{ind}{item}{}", &s[..last.end], &s[last.end..line_end], &s[line_end..])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     fn tmp(name: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("tern-dapad-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
 
-    /// VS Code's launch.json is JSON with comments and trailing commas; its variables are put in as VS Code does.
+    /// A launch.json another editor left is JSON with comments and trailing commas; its variables are put in.
     #[test]
     fn launch_json_with_comments_and_variables_is_read() {
         let d = tmp("lj"); std::fs::create_dir_all(d.join(".vscode")).unwrap();
@@ -613,11 +546,22 @@ mod tests {
         assert_eq!(q.args["cwd"], d.join("src").to_string_lossy().to_string());
         assert_eq!(q.args["args"], json!(["src/app.py", ".py", "7"]));
         assert_eq!(q.args["console"], "internalConsole", "the program's output comes to the Debug Console unless asked otherwise");
-        // VS Code-only variables are said plainly, never guessed
+        // variables Tern cannot answer are said plainly, never guessed
         let e = prepare(&json!({"type": "node", "request": "attach", "processId": "${command:PickProcess}"}), &ctx, "").unwrap_err();
-        assert!(e.contains("only VS Code"), "{e}");
+        assert!(e.contains("cannot answer"), "{e}");
         assert!(prepare(&json!({"type": "java", "request": "launch"}), &ctx, "").unwrap_err().contains("Java"));
         assert!(prepare(&json!({"type": "ruby-x", "request": "launch"}), &ctx, "").unwrap_err().contains("no debugger"));
+        // the project's own file comes first, and wins on the same name
+        std::fs::create_dir_all(d.join(".tern")).unwrap(); std::fs::write(d.join(DEBUG_FILE), r#"{ "configurations": [ {"name": "Py", "type": "debugpy", "program": "${projectFolder}/own.py"}, ] }"#).unwrap();
+        let (cs, err) = configs(&d, None); assert!(err.is_none());
+        assert_eq!((cs[0].name.as_str(), cs[0].source.as_str(), cs[1].name.as_str(), cs[1].source.as_str()), ("Py", "debug.json", "Launch Program", "launch.json"));
+        assert_eq!(cs.iter().filter(|c| c.name == "Py").count(), 1);
+        // while it does not read, no other one of the same name is started instead (the others are)
+        std::fs::write(d.join(DEBUG_FILE), r#"{ "configurations": [ {"name": "Py" "type": "debugpy"} ] }"#).unwrap();
+        let (cs, err) = configs(&d, None); assert!(err.unwrap().contains(DEBUG_FILE)); let c = |n: &str| cs.iter().find(|c| c.name == n).unwrap();
+        assert!(hidden(&d, c("Py")).unwrap().contains(DEBUG_FILE) && hidden(&d, c("Launch Program")).is_none());
+        assert!(crate::core::dap::start(&d.to_string_lossy(), Some("Py"), None, None, None, None).unwrap_err().contains(DEBUG_FILE), "said, not started");
+        std::fs::remove_dir_all(d.join(".tern")).unwrap();
         // a launch.json that does not parse: said, Tern's own still listed
         std::fs::write(d.join(".vscode/launch.json"), "{ \"configurations\": [ { \"type\": ").unwrap();
         let (cs, err) = configs(&d, Some(&d.join("a.py").to_string_lossy()));
@@ -625,30 +569,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// (0.9.1 review) Add Configuration… puts the configuration into launch.json's list as text: the user's comments,
+    /// (0.9.1 review) Add Configuration… puts the configuration into .tern/debug.json's list as text: the user's comments,
     /// trailing commas, order and layout stay exactly as they were (the whole file was written anew, comments lost).
     #[test]
     fn add_configuration_keeps_the_users_comments() {
         let cfg = json!({"type": "debugpy", "request": "launch", "name": "Python: current file", "program": "${file}"});
-        let parsed = |t: &str| serde_json::from_str::<Value>(&strip_jsonc(t)).unwrap();
+        let parsed = |t: &str| serde_json::from_str::<Value>(&jsonlist::strip_comments(t)).unwrap();
+        let d = tmp("addcfg"); std::fs::create_dir_all(d.join(".vscode")).unwrap(); std::fs::write(d.join(".vscode/launch.json"), "{}").unwrap();
+        // (what is in .tern/debug.json before → after; an error leaves it as it was)
+        let add = |old: Option<&str>| -> Result<String, String> {
+            let f = d.join(DEBUG_FILE); let _ = std::fs::remove_dir_all(d.join(".tern"));
+            if let Some(o) = old { std::fs::create_dir_all(d.join(".tern")).unwrap(); std::fs::write(&f, o).unwrap(); }
+            match save_config(&d, &cfg) { Ok(p) => { assert_eq!(p, f.to_string_lossy()); Ok(std::fs::read_to_string(&f).unwrap()) } Err(e) => { assert_eq!(std::fs::read_to_string(&f).ok().as_deref(), old, "left as it was"); Err(e) } }
+        };
         let file = "{\n  // my notes about this project\n  \"version\": \"0.2.0\",\n  \"configurations\": [\n    /* the server */\n    {\n      \"type\": \"node\", // old name\n      \"request\": \"launch\",\n      \"name\": \"Server\",\n      \"program\": \"${workspaceFolder}/a.js\" // the entry\n    } // last one\n  ],\n  \"compounds\": []\n}\n";
-        let out = launch_json_with(Some(file), &cfg).unwrap();
+        let out = add(Some(file)).unwrap();
         for c in ["// my notes about this project", "/* the server */", "// old name", "// the entry", "// last one"] { assert!(out.contains(c), "{c} kept:\n{out}"); }
         assert!(out.starts_with("{\n  // my notes about this project\n  \"version\": \"0.2.0\",\n  \"configurations\": [\n    /* the server */\n    {"), "the start as it was:\n{out}");
         assert!(out.contains("    }, // last one\n    {\n      \"type\": \"debugpy\""), "after the last one, at its indentation:\n{out}");
         let v = parsed(&out); assert_eq!(v["configurations"].as_array().unwrap().len(), 2); assert_eq!(v["configurations"][1], cfg); assert_eq!(v["compounds"], json!([]));
         // a trailing comma already there; an empty list; a list on one line; no list yet; already there
-        let out = launch_json_with(Some("{\"configurations\": [\n  {\"name\": \"A\", \"type\": \"node\"},\n],}"), &cfg).unwrap();
+        let out = add(Some("{\"configurations\": [\n  {\"name\": \"A\", \"type\": \"node\"},\n],}")).unwrap();
         assert_eq!(parsed(&out)["configurations"][1]["name"], "Python: current file"); assert!(!out.contains(",,"), "{out}");
-        let out = launch_json_with(Some("{\n  \"version\": \"0.2.0\",\n  \"configurations\": [] // none yet\n}"), &cfg).unwrap();
+        let out = add(Some("{\n  \"version\": \"0.2.0\",\n  \"configurations\": [] // none yet\n}")).unwrap();
         assert!(out.contains("// none yet") && parsed(&out)["configurations"][0] == cfg, "{out}");
-        let out = launch_json_with(Some("// mine\n{\"version\": \"0.2.0\"}"), &cfg).unwrap();
+        let out = add(Some("// mine\n{\"version\": \"0.2.0\"}")).unwrap();
         assert!(out.starts_with("// mine\n") && parsed(&out)["configurations"][0] == cfg && parsed(&out)["version"] == "0.2.0", "{out}");
-        assert_eq!(launch_json_with(Some(&out), &cfg).unwrap(), out, "the same name: the file as it is");
+        assert_eq!(add(Some(&out)).unwrap(), out, "the same name: the file as it is");
         // none: a new file; one that does not parse: an error, nothing written
-        assert_eq!(parsed(&launch_json_with(None, &cfg).unwrap())["configurations"][0], cfg);
-        assert!(launch_json_with(Some("{ \"configurations\": [ "), &cfg).is_err());
-        assert!(launch_json_with(Some("[1, 2]"), &cfg).is_err(), "not an object: never rewritten");
+        assert_eq!(parsed(&add(None).unwrap())["configurations"][0], cfg);
+        assert!(add(Some("{ \"configurations\": [ ")).is_err());
+        assert!(add(Some("[1, 2]")).is_err(), "not an object: never rewritten");
+        assert_eq!(std::fs::read_to_string(d.join(".vscode/launch.json")).unwrap(), "{}", "the other editor's file is never written");
+        let _ = std::fs::remove_dir_all(&d);
     }
     /// (0.9.1 review) Java: Microsoft's java-debug, pinned on Maven Central with its SHA-256 (no question: about 3 MB),
     /// loaded by the Java helper; configurations for a Java file (its main class) and for attaching to port 5005; the
@@ -708,15 +661,31 @@ mod tests {
         assert!(w.pre_bg && !p.pre_bg, "a background task (isBackground) is started, not waited for");
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(p.pre_task, Some(("tsc: build".into(), Some("npx tsc -p .".into()))), "from tasks.json");
-        assert_eq!(p.post_task.as_ref().and_then(|x| x.1.clone()).as_deref(), Some("npm run compile"), "a package script as VS Code names it");
+        assert_eq!(p.post_task.as_ref().and_then(|x| x.1.clone()).as_deref(), Some("npm run compile"), "a package script as npm: <script>");
         assert_eq!(q.pre_task, Some(("nope".into(), None)), "not found: said, not dropped");
         assert!(p.args.get("preLaunchTask").is_none(), "not passed on to the debugger");
     }
+    /// (0.18.1) A name nobody can fill in is never an empty word in a path or a command; the environment's own stay.
+    #[test]
+    fn a_variable_nobody_knows_stops_the_configuration() {
+        let d = std::env::temp_dir().join(format!("tern-dbgvars-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join(".tern")).unwrap(); let root = d.to_string_lossy().to_string();
+        let mut ctx = Ctx::new(&root, None); ctx.env.insert("HOME".into(), "/home/me".into());
+        let go = |c: Value| prepare(&c, &ctx, "/usr/bin"); let base = |k: &str, v: Value| { let mut c = json!({"type": "node", "request": "launch", "name": "App", "program": "x.js"}); c[k] = v; c };
+        for (k, v) in [("program", "${config:app.dir}/x.js"), ("args", "--out=${nobody}"), ("cwd", "${workspacefolder}/x")] { let e = go(base(k, json!(v))).err().unwrap_or_else(|| panic!("{v} ran")); assert!(e.contains(&v[v.find("${").unwrap()..=v.find('}').unwrap()]), "{e}"); }
+        for n in ["projectFolder", "workspaceFolder", "workspaceRoot"] { assert_eq!(go(base("program", json!(format!("${{{n}}}/x.js")))).unwrap().args["program"], format!("{root}/x.js"), "{n}"); }
+        assert_eq!(go(base("program", json!("${HOME}/x.js"))).unwrap().args["program"], "/home/me/x.js");
+        // numbers and true / false in `env` are values too
+        let p = go(base("env", json!({"PORT": 3000, "DEBUG": true, "NAME": "x"}))).unwrap(); assert_eq!((p.args["env"]["PORT"].as_str(), p.args["env"]["DEBUG"].as_str(), p.args["env"]["NAME"].as_str()), (Some("3000"), Some("true"), Some("x")), "{}", p.args);
+        // a task before it that must not be run is known as such
+        std::fs::write(d.join(".tern/tasks.json"), r#"{"tasks": [{"name": "clean", "command": "rm -rf ${fileDirname}/dist"}]}"#).unwrap();
+        let t = go(base("preLaunchTask", json!("clean"))).unwrap().pre_task.unwrap(); assert!(crate::core::taskvars::refused(t.1.as_deref().unwrap()).is_some_and(|w| w.contains("${fileDirname}")), "{t:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
     #[test]
     fn jsonc_keeps_strings_and_drops_trailing_commas() {
-        assert_eq!(strip_jsonc(r#"{"a": "x // y", /* c */ "b": [1, 2,], }"#).replace(' ', ""), r#"{"a":"x//y","b":[1,2]}"#);
-        assert_eq!(serde_json::from_str::<Value>(&strip_jsonc("{\"a\": \"q\\\"//\", // c\n}")).unwrap()["a"], "q\"//");
-        assert_eq!(serde_json::from_str::<Value>(&strip_jsonc("[1, // one\n]")).unwrap(), json!([1]));
+        assert_eq!(jsonlist::strip_comments(r#"{"a": "x // y", /* c */ "b": [1, 2,], }"#).replace(' ', ""), r#"{"a":"x//y","b":[1,2]}"#);
+        assert_eq!(serde_json::from_str::<Value>(&jsonlist::strip_comments("{\"a\": \"q\\\"//\", // c\n}")).unwrap()["a"], "q\"//");
+        assert_eq!(serde_json::from_str::<Value>(&jsonlist::strip_comments("[1, // one\n]")).unwrap(), json!([1]));
     }
 
     /// Tern makes configurations for what a project has (none of them saved until the user adds one).
@@ -804,13 +773,4 @@ mod tests {
         assert!(adapter("lldb").unwrap().big.is_some(), "CodeLLDB's download is asked first");
         let _ = std::fs::remove_dir_all(&d);
     }
-}
-
-/// (0.11.1) A task by its label, as one command: .vscode/tasks.json first, then the tasks Tern finds (package scripts as
-/// "npm: <script>" too, as VS Code names them).
-pub fn resolve_task(root: &str, label: &str) -> Option<String> {
-    if let Some(c) = crate::core::tasks::vscode_task(root, label) { return Some(c) }
-    let found = crate::core::tasks::detect_tasks(root);
-    let script = label.strip_prefix("npm: ").or(label.strip_prefix("npm:")).map(str::trim);
-    found.iter().find(|(t, _, _)| t == label).or_else(|| script.and_then(|s| found.iter().find(|(t, _, g)| t == s && g == "Scripts"))).map(|x| x.1.clone())
 }

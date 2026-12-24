@@ -27,7 +27,8 @@ impl Workspace {
         let (Some(n), Some((pid, key))) = (self.remote.net_dlg.take(), self.remote.acct_dlg.take()) else { self.proj_close(); return };
         let Some(p) = self.saved.projects.iter_mut().find(|p| p.id == pid) else { return };
         let remote = crate::core::remote::is_remote(&p.root);
-        let net_changed = !remote && p.net != n.v;
+        // (the same network chosen again ends "this device's network for now")
+        let net_changed = !remote && (p.net != n.v || (n.picked && self.remote.net_for_now.contains(&pid)));
         let acct_changed = p.claude_key != key;
         if net_changed { p.net = n.v.clone(); }
         if acct_changed { p.claude_key = key; }
@@ -97,6 +98,7 @@ impl Workspace {
             }
             let sel = match &n.v { None => "=".to_string(), Some(v) if v.machine.is_empty() => "here".into(), Some(v) => format!("m:{}", v.machine) };
             l = l.child(self.dropdown(t, "net", &sel, items, "Default", cx, move |w, v, cx| {
+                if let Some(d) = w.remote.net_dlg.as_mut() { d.picked = true; }
                 match v.as_str() {
                     "=" => { if let Some(d) = w.remote.net_dlg.as_mut() { d.v = None; d.members = None; d.note = None; } }
                     "here" => { if let Some(d) = w.remote.net_dlg.as_mut() { d.v = Some(NetVia::default()); d.members = None; d.note = None; } }

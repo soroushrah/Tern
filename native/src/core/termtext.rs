@@ -1,6 +1,6 @@
 //! The text of a terminal (vt100), for Claude's tools: used by the window and by a machine with no window.
 
-/// (0.15.0) Lines a terminal keeps above its screen by default (VS Code's default; Settings → General "Terminal
+/// (0.15.0) Lines a terminal keeps above its screen by default (Settings → General "Terminal
 /// scrollback" chooses another). A kept line costs ~40 bytes per column (vt100 keeps every cell): 1,000 lines of 160
 /// columns are ~6 MB.
 pub const SCROLLBACK: usize = 1000;

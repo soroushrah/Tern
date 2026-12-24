@@ -2,6 +2,7 @@
 //! ⌘⇧R): the popup sends what was typed to where the project is (core/findex.rs ranks, core/textfind.rs searches,
 //! on this Mac or the project's machine) and shows the answer. Nothing is ranked or searched while drawing: the rows
 //! are made when an answer comes, and a hover only moves the selection.
+#[allow(unused_imports)] use crate::ui::parts::{OVER};
 use crate::core::{findex, textfind};
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
@@ -16,8 +17,7 @@ use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, SharedString, Windo
 use std::collections::{HashMap, HashSet};
 
 gpui_kit::actions!(tern, [FindCase, FindWords, FindRegex, FindPreserveCase]);
-/// Find in Files' options from the keyboard (PhpStorm's: ⌥C Match Case, ⌥W Words, ⌥X Regex; ⌥P Preserve case, as VS
-/// Code's), while its tab is shown.
+/// Find in Files' options from the keyboard (⌥C Match Case, ⌥W Words, ⌥X Regex; ⌥P Preserve case), while its tab is shown.
 pub fn bind_keys(cx: &mut gpui_kit::App) {
     use gpui_kit::KeyBinding as K;
     cx.bind_keys([K::new("alt-c", FindCase, Some("FindInFiles")), K::new("alt-w", FindWords, Some("FindInFiles")), K::new("alt-x", FindRegex, Some("FindInFiles")), K::new("alt-p", FindPreserveCase, Some("FindInFiles"))]);
@@ -108,7 +108,7 @@ impl Workspace {
     fn sr(&mut self) -> Option<&mut Sr> { self.overlay.as_mut().map(|o| &mut o.sr) }
     fn query_text(&self, cx: &gpui_kit::App) -> String { self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| textfind::clean_query(&i.read(cx).value())).unwrap_or_default() }
 
-    /// ⇧⇧ = Search Everywhere: only a lone Shift pressed twice, with no other key in between (like PhpStorm), so two
+    /// ⇧⇧ = Search Everywhere: only a lone Shift pressed twice, with no other key in between, so two
     /// capitals typed with separate Shift presses (`IO`, `PDO`) never open it. Again inside it: with ignored files too.
     /// A double Shift (Search Everywhere): "shift shift" alone, or (0.10.2, the default) "meta shift shift" with ⌘ held
     /// through both taps. Only the one the keymap names counts; any key pressed between cancels it.
@@ -175,7 +175,7 @@ impl Workspace {
         let Some(o) = self.overlay.as_mut() else { return };
         o.sr.generation += 1; let generation = o.sr.generation;
         // Find Action: nothing to ask the project for
-        if tab == "actions" { o.sr.rows = actions; o.sr.pending = false; o.sr.state = "ready".into(); cx.notify(); return }
+        if tab == "actions" { o.sr.rows = actions; o.sr.pending = false; o.sr.state = "ready".into(); self.redraw(OVER, cx); return }
         o.sr.pending = true; o.sr.err = None;
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn({ let (root, ask) = (root.clone(), ask.clone()); async move { findex::rank_any(&root, scope, &ask) } }).await;
@@ -191,7 +191,7 @@ impl Workspace {
     fn search_answer(&mut self, generation: u64, root: &str, tab: &str, r: Result<serde_json::Value, String>, actions: Vec<Row>, cx: &mut Context<Self>) -> bool {
         let Some(o) = self.overlay.as_mut() else { return false };
         if o.sr.generation != generation || o.tab != tab || o.kind != "search" { return false }
-        let v = match r { Ok(v) => v, Err(e) => { o.sr.pending = false; o.sr.err = Some(e); o.sr.state = "error".into(); o.sr.rows = if tab == "all" { actions } else { vec![] }; o.sr.enter_wait = false; cx.notify(); return false } };
+        let v = match r { Ok(v) => v, Err(e) => { o.sr.pending = false; o.sr.err = Some(e); o.sr.state = "error".into(); o.sr.rows = if tab == "all" { actions } else { vec![] }; o.sr.enter_wait = false; self.redraw(OVER, cx); return false } };
         let abs = |rel: &str| format!("{root}/{rel}");
         let base = |f: &str| f.rsplit('/').next().unwrap_or(f).to_string();
         let hl = |x: &serde_json::Value| -> Vec<u32> { serde_json::from_value(x["hl"].clone()).unwrap_or_default() };
@@ -219,7 +219,7 @@ impl Workspace {
         // a file or a symbol: no waiting seconds for the symbols of a huge project; never an action of a half answer)
         let whole = !working || (s.state == "ready" && s.rows.get(o.sel).is_some_and(|r| r.kind != "action"));
         let run = (whole && s.enter_wait).then(|| { s.enter_wait = false; s.rows.get(o.sel).cloned() }).flatten();
-        cx.notify();
+        self.redraw(OVER, cx);
         if let Some(it) = run { crate::ui::shell::with_ws(cx, move |w, window, cx| w.search_run(it, window, cx)); }
         working
     }
@@ -227,7 +227,7 @@ impl Workspace {
         let names: Vec<&str> = self.keymap.iter().map(|a| a.title).collect();
         findex::rank_names(q, &names, n).into_iter().filter_map(|i| self.keymap.get(i)).map(|a| Row { kind: "action", title: a.title.into(), sub: String::new(), action: Some(a.id), keys: a.keys.first().map(|k| crate::core::keymap::label(k)).unwrap_or_default(), ..Default::default() }).collect()
     }
-    /// The actions, then (0.11.1) the settings found (as JetBrains' Find Action lists options): each opens its section.
+    /// The actions, then (0.11.1) the settings found: each opens its section.
     #[cfg(test)] pub fn action_rows_pub(&self, q: &str) -> Vec<Row> { self.action_rows(q, 1000) }
     fn action_rows(&self, q: &str, n: usize) -> Vec<Row> {
         let mut v = self.action_rows_only(q, n);
@@ -269,7 +269,7 @@ impl Workspace {
             "group" => { if let Some(p) = &it.path { self.open_file(p, window, cx); } }
             _ => { if let Some(p) = &it.path { match goto { Some((l, c)) => self.jump_to(p, Jump::At(l as usize, c.unwrap_or(1).saturating_sub(1)), window, cx), None => self.open_file(p, window, cx) } } }
         }
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// A match opened: the file at its line, the match selected (a file of another machine on its way: the cursor
     /// goes there when it comes). `end`: a match over several lines ends there.
@@ -303,10 +303,10 @@ impl Workspace {
         // the older search stops (it can never answer over this one)
         if let Some((dir, id)) = o.sr.fid.take() { std::thread::spawn(move || textfind::cancel_any(&dir, id)); }
         o.sr.hits.clear(); o.sr.rows.clear(); o.sr.off_hits.clear(); o.sr.off_files.clear(); o.sr.secret_seen.clear(); o.sr.done = false; o.sr.ferr = None; o.sr.note = None; o.sr.searched = 0; o.sr.nfiles = 0; o.sr.truncated = false; o.sr.first_ms = None; o.sel = 0;
-        if q.chars().count() < 2 && !q.is_empty() { o.sr.searching = false; o.sr.done = true; cx.notify(); return }
-        if q.is_empty() { o.sr.searching = false; o.sr.done = true; cx.notify(); return }
+        if q.chars().count() < 2 && !q.is_empty() { o.sr.searching = false; o.sr.done = true; self.redraw(OVER, cx); return }
+        if q.is_empty() { o.sr.searching = false; o.sr.done = true; self.redraw(OVER, cx); return }
         o.sr.searching = true;
-        cx.notify();
+        self.redraw(OVER, cx);
         let me = owner(cx);
         // the window's number for this search (the project's machine refuses an older one arriving after it)
         let seq = textfind::next_seq();
@@ -325,7 +325,7 @@ impl Workspace {
             let started = { let (d, o) = (dir.clone(), opts.clone()); cx.background_executor().spawn(async move { textfind::start_any(&d, &me, seq, &o) }).await };
             let id = match started {
                 Ok(id) => id,
-                Err(e) => { let _ = w.update(cx, |w, cx| { if live(w, g) { if let Some(o) = w.overlay.as_mut() { o.sr.ferr = Some(e); o.sr.searching = false; o.sr.done = true; cx.notify(); } } }); return }
+                Err(e) => { let _ = w.update(cx, |w, cx| { if live(w, g) { if let Some(o) = w.overlay.as_mut() { o.sr.ferr = Some(e); o.sr.searching = false; o.sr.done = true; w.redraw(OVER, cx); } } }); return }
             };
             let live_now = w.update(cx, |w, cx| { if !live(w, g) { return false } if let Some(o) = w.overlay.as_mut() { o.sr.fid = Some((dir.clone(), id)); } w.find_add(local, cx); true }).unwrap_or(false);
             if !live_now { let d = dir.clone(); std::thread::spawn(move || textfind::cancel_any(&d, id)); return }
@@ -350,7 +350,7 @@ impl Workspace {
                             w.find_add(hits, cx);
                             Some((next, done))
                         }
-                        Err(e) => { o.sr.ferr = Some(e); o.sr.searching = false; o.sr.done = true; o.sr.fid = None; cx.notify(); None }
+                        Err(e) => { o.sr.ferr = Some(e); o.sr.searching = false; o.sr.done = true; o.sr.fid = None; w.redraw(OVER, cx); None }
                     }
                 }).ok().flatten();
                 let Some((next, done)) = go else {
@@ -386,7 +386,7 @@ impl Workspace {
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         let Some(o) = self.overlay.as_mut() else { return };
         let s = &mut o.sr;
-        if hits.is_empty() && !s.rows.is_empty() { cx.notify(); return }
+        if hits.is_empty() && !s.rows.is_empty() { self.redraw(OVER, cx); return }
         // Replace in Files never changes a file that may hold secrets unless the user ticks it (searched all the same)
         for h in &hits { if textfind::secret_looking(&h.path) && s.secret_seen.insert(h.path.clone()) { s.off_files.insert(h.path.clone()); } }
         s.hits.extend(hits);
@@ -403,7 +403,7 @@ impl Workspace {
         s.rows = rows;
         // the first match is selected (not its file's heading)
         if o.sel == 0 && o.sr.rows.len() > 1 && !o.sr.picked { o.sel = 1; }
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// A Find in Files option changed (a tap on it, or its key): the search runs again.
     pub fn find_toggle(&mut self, which: &str, cx: &mut Context<Self>) {
@@ -524,7 +524,7 @@ impl Workspace {
         let s = &o.sr;
         let q = inp.read(cx).value().to_string();
         let tabs = TABS.map(|(id, name)| div().id(SharedString::from(format!("stab-{id}"))).relative().child(probe(format!("srtab-{id}"))).px(px(12.)).h(px(30.)).flex().items_center().rounded(px(8.)).text_size(px(13.)).when(id == tab, |d| d.bg(t.chip).text_color(t.tx)).when(id != tab, |d| d.text_color(t.mu).hover(|s| s.text_color(t.tx))).child(name)
-            .on_click(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = id.to_string(); o.sel = 0; o.sr.rows.clear(); o.sr.fixed_rows = None; } w.search_query(cx); cx.notify(); })));
+            .on_click(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = id.to_string(); o.sel = 0; o.sr.rows.clear(); o.sr.fixed_rows = None; } w.search_query(cx); w.redraw(OVER, cx); })));
         let n = s.rows.len();
         // what the list says when it has no rows: working, an error, or truly nothing
         let empty: Option<String> = (n == 0).then(|| {
@@ -581,7 +581,7 @@ impl Workspace {
             .when(is_text, |d| d.key_context("FindInFiles"))
             .on_action(cx.listener(|w, _: &FindCase, _, cx| w.find_toggle("case", cx))).on_action(cx.listener(|w, _: &FindWords, _, cx| w.find_toggle("word", cx))).on_action(cx.listener(|w, _: &FindRegex, _, cx| w.find_toggle("regex", cx))).on_action(cx.listener(|w, _: &FindPreserveCase, _, cx| { if w.overlay.as_ref().is_some_and(|o| o.sr.replacing) { w.find_toggle("preserve", cx); } }))
             .child(div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("search", 18., t.blue))
-                .when_some(o.scope.clone(), |d, sc| d.child(div().id("scopechip").flex().items_center().gap(px(5.)).px(px(8.)).h(px(24.)).rounded(px(7.)).bg(t.chip).text_size(px(12.5)).text_color(t.mu).child(icon("folder", 12., t.mu)).child(sc.strip_prefix(&format!("{root}/")).unwrap_or(&sc).to_string()).child(icon("x", 11., t.mu)).on_click(cx.listener(|w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.scope = None; o.fixed = false; o.sr.fixed_rows = None; } w.search_query(cx); cx.notify(); }))))
+                .when_some(o.scope.clone(), |d, sc| d.child(div().id("scopechip").flex().items_center().gap(px(5.)).px(px(8.)).h(px(24.)).rounded(px(7.)).bg(t.chip).text_size(px(12.5)).text_color(t.mu).child(icon("folder", 12., t.mu)).child(sc.strip_prefix(&format!("{root}/")).unwrap_or(&sc).to_string()).child(icon("x", 11., t.mu)).on_click(cx.listener(|w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.scope = None; o.fixed = false; o.sr.fixed_rows = None; } w.search_query(cx); w.redraw(OVER, cx); }))))
                 .child(div().flex_1().min_w_0().child(Input::new(&inp).appearance(false))))
             .child(div().flex().gap(px(4.)).px(px(10.)).py(px(6.)).border_b_1().border_color(t.bd).children(tabs))
             .children(find_bar)
@@ -602,7 +602,7 @@ impl Workspace {
                 .when(!status.is_empty(), |d| d.child(div().id("sr-status").relative().child(probe("sr-status")).child(status)))
                 .child(div().id("sr-inc").relative().child(probe("sr-inc")).flex().items_center().gap(px(6.)).cursor_pointer().child(div().size(px(14.)).rounded(px(3.)).border_1().border_color(t.bd2).when(inc, |d| d.bg(t.blue))).child("Include libraries")
                     .tooltip({ let k = self.search_keys_label(); move |window, cx| gpui_component::tooltip::Tooltip::new(format!("Also the project's dependency folders: node_modules, vendor, .venv, Pods ({k} again)")).build(window, cx) })
-                    .on_click(cx.listener(|w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.include = !o.include; } w.search_query(cx); cx.notify(); }))))
+                    .on_click(cx.listener(|w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.include = !o.include; } w.search_query(cx); w.redraw(OVER, cx); }))))
             .into_any_element()
     }
 
@@ -611,7 +611,7 @@ impl Workspace {
         let glyph = |k: &str| match k { "class" | "record" => "C", "interface" => "I", "trait" => "T", "enum" => "E", "struct" => "S", "type" => "T", "mod" => "M", "function" | "method" => "ƒ", "constant" => "K", "property" => "P", "endpoint" => "⇄", "macro" => "#", _ => "•" };
         let id = SharedString::from(format!("sr-{i}"));
         let base = div().id(id.clone()).relative().child(probe(id.to_string())).h(px(ROW_H - 2.)).flex().items_center().gap(px(10.)).px(px(12.)).rounded(px(9.)).when(i == sel, |d| d.bg(t.sel))
-            .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }));
+            .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; w.redraw(OVER, cx); } } }));
         let check = |key: String, on: bool| div().id(SharedString::from(key.clone())).relative().child(probe(key)).size(px(16.)).flex_none().rounded(px(4.)).border_1().border_color(t.bd2).flex().items_center().justify_center().when(on, |d| d.bg(t.blue).child(icon("check", 11., t.on_clay)));
         let r2 = r.clone();
         let el = match r.kind {
@@ -619,7 +619,7 @@ impl Workspace {
                 base.child(file_badge(&p, 22.)).child(div().font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child(r.title.clone())).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.5)).text_color(t.fa).child(r.sub.clone()))
                     .when(rep && off && textfind::secret_looking(&p), |d| d.child(div().flex_none().text_size(px(11.5)).text_color(t.amber).child("may hold secrets: tick to replace")))
                     .child(div().text_size(px(12.)).text_color(t.mu).child(format!("{}", r.count)))
-                    .when(rep, |d| d.child(check(format!("sr-file-{i}"), !off).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if let Some(o) = w.overlay.as_mut() { if !o.sr.off_files.remove(&p2) { o.sr.off_files.insert(p2.clone()); } } cx.notify(); }))))
+                    .when(rep, |d| d.child(check(format!("sr-file-{i}"), !off).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if let Some(o) = w.overlay.as_mut() { if !o.sr.off_files.remove(&p2) { o.sr.off_files.insert(p2.clone()); } } w.redraw(OVER, cx); }))))
                     .on_click(cx.listener(move |w, _, window, cx| { let p = p.clone(); w.overlay = None; w.open_file(&p, window, cx); }))
                     .into_any_element() }
             "text" => { let h = hit.unwrap_or_else(|| textfind::Hit { text: r.title.clone(), ..Default::default() });
@@ -638,7 +638,7 @@ impl Workspace {
                     // a match over several lines: its first line, and how many more it takes
                     .when_some(h.end.filter(|e| e[0] > h.line), |d, e| { let more = e[0] - h.line; d.child(div().id(SharedString::from(format!("sr-ml-{i}"))).relative().child(probe(format!("sr-ml-{i}"))).flex_none().px(px(6.)).h(px(18.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(11.5)).text_color(t.mu).child(format!("↵ +{more} line{}", if more == 1 { "" } else { "s" }))
                         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(format!("This match goes on for {more} more line{}", if more == 1 { "" } else { "s" })).build(window, cx))) })
-                    .when(rep, |d| d.child(check(format!("sr-hit-{i}"), !off).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if let Some(o) = w.overlay.as_mut() { if !o.sr.off_hits.remove(&hi) { o.sr.off_hits.insert(hi); } } cx.notify(); }))))
+                    .when(rep, |d| d.child(check(format!("sr-hit-{i}"), !off).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if let Some(o) = w.overlay.as_mut() { if !o.sr.off_hits.remove(&hi) { o.sr.off_hits.insert(hi); } } w.redraw(OVER, cx); }))))
                     .on_click(cx.listener(move |w, _, window, cx| w.search_run(r2.clone(), window, cx)))
                     .into_any_element() }
             _ => base.child(match r.kind { "file" | "fixed" => file_badge(r.path.as_deref().unwrap_or(""), 22.).into_any_element(), "sym" => div().w(px(22.)).h(px(16.)).rounded(px(5.)).bg(t.sel).text_color(t.blue).text_size(px(10.)).font_weight(FontWeight::BOLD).flex().items_center().justify_center().child(glyph(&r.sk)).into_any_element(), _ => icon("term", 16., t.blue).into_any_element() })

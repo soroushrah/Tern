@@ -1,7 +1,8 @@
 //! Snippets in the editor (core/snippets.rs has the sets and the expansion): offered in completion next to the language
-//! server's items, expanded by Tab after a prefix, listed by Insert Live Template (⌘J, JetBrains), and Surround With
+//! server's items, expanded by Tab after a prefix, listed by Insert Live Template (⌘J), and Surround With
 //! (⌘⌥T) wraps the selection. Inside a snippet Tab / ⇧Tab go from place to place (the places of one number are typed
 //! together), Esc ends it; a place with choices shows them to tap. Settings → Snippets: your own, per language.
+#[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER};
 use crate::core::snippets::{self, Ctx, Expansion, Snippet, Stop, UserSnippet};
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
@@ -31,7 +32,7 @@ pub struct Form { pub idx: Option<usize>, pub lang: String, pub name: Entity<Inp
 pub struct SnipUi {
     pub session: Option<Session>,
     pub pick: Option<Pick>,
-    /// each project's own snippets (.vscode/*.code-snippets, read where it is) and when they were read
+    /// each project's own snippets (.tern/snippets, read where it is) and when they were read
     projects: HashMap<String, (Rc<Vec<Snippet>>, std::time::Instant)>,
     loading: HashSet<String>,
     /// bumped when the snippets a file can use change (a project's were read, yours were changed)
@@ -146,7 +147,7 @@ impl Workspace {
             cx.spawn(async move |w, cx| {
                 let r3 = r2.clone();
                 let got = cx.background_executor().spawn(async move { snippets::project(&r3) }).await;
-                let _ = w.update(cx, |w, cx| { w.gx.snip.loading.remove(&r2); let same = w.gx.snip.projects.get(&r2).is_some_and(|x| *x.0 == got); w.gx.snip.projects.insert(r2, (Rc::new(got), std::time::Instant::now())); if !same { w.gx.snip.ver += 1; cx.notify(); } });
+                let _ = w.update(cx, |w, cx| { w.gx.snip.loading.remove(&r2); let same = w.gx.snip.projects.get(&r2).is_some_and(|x| *x.0 == got); w.gx.snip.projects.insert(r2, (Rc::new(got), std::time::Instant::now())); if !same { w.gx.snip.ver += 1; w.redraw(CENTER, cx); } });
             }).detach();
         }
         // completion: the language server's provider (as the language side set it) inside Tern's
@@ -304,7 +305,7 @@ impl Workspace {
         if items.is_empty() { self.flash("No snippets for this file", cx); return }
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(if kind == "surround" { "Surround with…" } else { "Insert live template…" }));
         input.update(cx, |s, cx| s.focus(window, cx));
-        let sub = cx.subscribe(&input, |w: &mut Workspace, _, ev: &InputEvent, cx| { if matches!(ev, InputEvent::Change) { if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = 0; } cx.notify(); } });
+        let sub = cx.subscribe(&input, |w: &mut Workspace, _, ev: &InputEvent, cx| { if matches!(ev, InputEvent::Change) { if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = 0; } w.redraw(CENTER, cx); } });
         self.gx.snip.pick = Some(Pick { kind, path, items, input, sel: 0, range, _sub: sub });
         cx.notify();
     }
@@ -353,28 +354,30 @@ impl Workspace {
     }
 
     /// The list (Insert Live Template / Surround With) and the current place's choices, over the editor.
-    pub fn snip_overlay(&self, t: &Theme, path: &str, st: &Entity<EditorState>, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn snip_overlay(&self, t: &Theme, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let at = { let s = st.read(cx); let c = s.cursor(); s.range_to_bounds(&(c..c)).map(|b| gpui_kit::point(b.origin.x, b.origin.y + b.size.height + gpui_kit::px(4.))) };
         if let Some(p) = self.gx.snip.pick.as_ref().filter(|p| p.path == path) {
             let list = self.snip_pick_list(cx);
             let sel = p.sel.min(list.len().saturating_sub(1));
             let title = if p.kind == "surround" { "Surround With" } else { "Insert Live Template" };
+            let tt = *t; let none = list.is_empty();
+            let list = long_rows("sn-list", list, 44., move |_, i, s, _, cx| { let t = &tt;
+                div().w_full().id(SharedString::from(format!("sn-item-{i}"))).relative().child(probe(format!("sn-item-{i}"))).cursor_pointer().px(px(12.)).py(px(5.)).flex().items_center().gap(px(10.))
+                    .when(i == sel, |d| d.bg(t.sel)).when(i != sel, |d| d.hover(|x| x.bg(t.hover)))
+                    .child(div().w(px(90.)).flex_none().font_family(MONO).text_size(px(12.5)).text_color(t.clay).overflow_hidden().whitespace_nowrap().child(s.prefix.first().cloned().unwrap_or_default()))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(13.)).text_color(t.tx).child(s.name.clone()))
+                        .child(div().text_size(px(11.5)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{}{}", s.source, if s.description.is_empty() { String::new() } else { format!(" · {}", s.description) }))))
+                    .on_click(cx.listener(move |w, _, window, cx| w.snip_pick_choose(i, window, cx))).into_any_element()
+            }, window, cx).selected(sel, window).w_full().py(px(4.));
             let card = div().id("sn-pick").relative().child(probe("sn-pick")).occlude().key_context("SnipPick").w(px(440.)).max_w(gpui_kit::relative(0.94)).max_h(px(380.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().flex().flex_col().overflow_hidden()
-                .on_action(cx.listener(|w, _: &PkUp, _, cx| { if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = p.sel.saturating_sub(1); } cx.notify(); }))
-                .on_action(cx.listener(|w, _: &PkDown, _, cx| { let n = w.snip_pick_list(cx).len(); if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = (p.sel + 1).min(n.saturating_sub(1)); } cx.notify(); }))
+                .on_action(cx.listener(|w, _: &PkUp, _, cx| { if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = p.sel.saturating_sub(1); } w.redraw(CENTER, cx); }))
+                .on_action(cx.listener(|w, _: &PkDown, _, cx| { let n = w.snip_pick_list(cx).len(); if let Some(p) = w.gx.snip.pick.as_mut() { p.sel = (p.sel + 1).min(n.saturating_sub(1)); } w.redraw(CENTER, cx); }))
                 .on_action(cx.listener(move |w, _: &PkEnter, window, cx| { let i = w.gx.snip.pick.as_ref().map(|p| p.sel).unwrap_or(0); w.snip_pick_choose(i, window, cx); }))
                 .on_action(cx.listener(|w, _: &PkEsc, window, cx| w.snip_pick_close(window, cx)))
                 .on_mouse_down_out(cx.listener(|w, _, window, cx| w.snip_pick_close(window, cx)))
                 .child(div().px(px(12.)).pt(px(10.)).pb(px(4.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.mu).child(title))
                 .child(div().px(px(10.)).pb(px(8.)).border_b_1().border_color(t.bd).child(Input::new(&p.input).appearance(false)))
-                .child(div().id("sn-list").flex().flex_col().overflow_y_scroll().py(px(4.))
-                    .when(list.is_empty(), |d| d.child(div().px(px(12.)).py(px(8.)).text_color(t.fa).text_size(px(13.)).child("No snippet matches")))
-                    .children(list.iter().enumerate().map(|(i, s)| div().id(SharedString::from(format!("sn-item-{i}"))).relative().child(probe(format!("sn-item-{i}"))).cursor_pointer().px(px(12.)).py(px(5.)).flex().items_center().gap(px(10.))
-                        .when(i == sel, |d| d.bg(t.sel)).when(i != sel, |d| d.hover(|x| x.bg(t.hover)))
-                        .child(div().w(px(90.)).flex_none().font_family(MONO).text_size(px(12.5)).text_color(t.clay).overflow_hidden().whitespace_nowrap().child(s.prefix.first().cloned().unwrap_or_default()))
-                        .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(13.)).text_color(t.tx).child(s.name.clone()))
-                            .child(div().text_size(px(11.5)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{}{}", s.source, if s.description.is_empty() { String::new() } else { format!(" · {}", s.description) }))))
-                        .on_click(cx.listener(move |w, _, window, cx| w.snip_pick_choose(i, window, cx))))));
+                .when(none, |d| d.child(div().px(px(12.)).py(px(12.)).text_color(t.fa).text_size(px(13.)).child("No snippet matches"))).when(!none, |d| d.child(list));
             let pos = at.unwrap_or_else(|| gpui_kit::point(gpui_kit::px(300.), gpui_kit::px(160.)));
             return Some(gpui_kit::deferred(gpui_kit::anchored().position(pos).child(card)).with_priority(2).into_any_element())
         }
@@ -389,53 +392,70 @@ impl Workspace {
 
     // ------------------------------------------------------------------------------------- Settings → Snippets
 
-    /// Settings → Snippets: your snippets of a language (add, change, remove) and the ones Tern and the project bring.
-    pub fn snippets_settings(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let _ = window;
+    /// Settings → Snippets: your own of a language, then Tern's and the project's. One long list: only the rows in view
+    /// are built.
+    pub fn snippets_settings(&mut self, t: &Theme, title: &'static str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        enum Row { Head, None(&'static str), Mine(usize, UserSnippet), Form, Theirs, Their(Snippet) }
         let lang = self.gx.snip.lang.clone().unwrap_or_else(|| self.active_doc().and_then(|(p, _)| snippets::langs_of(&p).first().map(|l| l.to_string())).unwrap_or_default());
-        let langs = div().flex().flex_wrap().gap(px(6.)).children(snippets::LANGS.iter().map(|(id, name)| { let on = *id == lang; let id2 = id.to_string();
-            div().id(SharedString::from(format!("snl-{id}"))).relative().child(probe(format!("snl-{id}"))).cursor_pointer().h(px(26.)).px(px(10.)).flex().items_center().rounded(px(7.)).text_size(px(12.5))
-                .when(on, |d| d.bg(t.sel).text_color(t.tx).font_weight(FontWeight::MEDIUM)).when(!on, |d| d.text_color(t.mu).bg(t.island2).hover(|s| s.bg(t.hover)))
-                .child(name.to_string()).on_click(cx.listener(move |w, _, _, cx| { w.gx.snip.lang = Some(id2.clone()); w.gx.snip.form = None; cx.notify(); })) }));
-        let mine: Vec<(usize, UserSnippet)> = self.saved.settings.user_snippets.iter().cloned().enumerate().filter(|(_, s)| s.lang == lang).collect();
-        let row = |t: &Theme, prefix: String, name: String, what: String| div().flex_1().min_w_0().flex().items_center().gap(px(10.))
-            .child(div().w(px(110.)).flex_none().font_family(MONO).text_size(px(12.5)).text_color(t.clay).overflow_hidden().whitespace_nowrap().child(prefix))
-            .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(13.)).text_color(t.tx).child(name)).child(div().text_size(px(11.5)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(what)));
-        let mut out = div().flex().flex_col().gap(px(10.)).pt(px(6.))
-            .child(div().text_size(px(12.5)).text_color(t.mu).child("VS Code's snippet format: $1, ${1:placeholder}, ${1|one,two|}, $0 and variables such as $TM_FILENAME, $TM_SELECTED_TEXT, $CLIPBOARD, $CURRENT_YEAR. In a file: completion offers them, Tab after a prefix expands one, Insert Live Template (⌘J) lists them, Surround With (⌘⌥T) wraps the selection. The project's .vscode/*.code-snippets are used too."))
-            .child(langs)
-            .child(div().flex().items_center().gap(px(8.)).child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(13.5)).child("Your snippets")).child(div().flex_1())
-                .child(primary(t).id("sn-add").relative().child(probe("sn-add")).child("Add snippet").on_click(cx.listener(move |w, _, window, cx| w.snip_form_open(None, window, cx)))));
-        if mine.is_empty() && self.gx.snip.form.is_none() { out = out.child(div().text_size(px(12.5)).text_color(t.fa).child("None yet for this language.")); }
-        for (i, s) in mine {
-            out = out.child(div().flex().items_center().gap(px(8.)).py(px(4.)).border_b_1().border_color(t.bd)
-                .child(row(t, s.prefix.clone(), s.name.clone(), snippets::preview(&s.body).replace('\n', " ⏎ ")))
-                .child(ghost(t).id(SharedString::from(format!("sn-edit-{i}"))).relative().child(probe(format!("sn-edit-{i}"))).child("Edit").on_click(cx.listener(move |w, _, window, cx| w.snip_form_open(Some(i), window, cx))))
-                .child(ghost(t).id(SharedString::from(format!("sn-del-{i}"))).relative().child(probe(format!("sn-del-{i}"))).text_color(t.red).child("Remove").on_click(cx.listener(move |w, _, _, cx| { if i < w.saved.settings.user_snippets.len() { w.saved.settings.user_snippets.remove(i); } w.gx.snip.form = None; w.snip_user_changed(); cx.notify(); }))));
-        }
-        if let Some(f) = self.gx.snip.form.as_ref() {
-            let field = |label: &str, el: AnyElement| div().flex().flex_col().gap(px(3.)).child(div().text_size(px(12.)).text_color(t.mu).child(label.to_string())).child(el);
-            let boxed = |el: AnyElement| div().rounded(px(8.)).border_1().border_color(t.bd2).px(px(8.)).py(px(4.)).child(el).into_any_element();
-            out = out.child(div().id("sn-form").relative().child(probe("sn-form")).flex().flex_col().gap(px(8.)).p(px(12.)).rounded(px(10.)).bg(t.island2)
-                .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child(if f.idx.is_some() { "Change snippet" } else { "New snippet" }))
-                .child(div().flex().gap(px(8.)).child(div().flex_1().min_w_0().child(field("Name", boxed(Input::new(&f.name).appearance(false).into_any_element())))).child(div().w(px(160.)).child(field("Prefix (what you type)", boxed(Input::new(&f.prefix).appearance(false).into_any_element())))))
-                .child(field("Body", div().h(px(150.)).rounded(px(8.)).border_1().border_color(t.bd2).font_family(MONO).text_size(px(13.)).child(Textarea::new(&f.body).appearance(false).h_full()).into_any_element()))
-                .child(field("Description", boxed(Input::new(&f.desc).appearance(false).into_any_element())))
-                .when_some(f.err.clone(), |d, e| d.child(div().text_size(px(12.5)).text_color(t.red).child(e)))
-                .child(div().flex().gap(px(8.)).child(div().flex_1())
-                    .child(ghost(t).id("sn-cancel").child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.gx.snip.form = None; cx.notify(); })))
-                    .child(primary(t).id("sn-save").relative().child(probe("sn-save")).child("Save").on_click(cx.listener(|w, _, _, cx| w.snip_form_save(cx))))));
-        }
+        let form = self.gx.snip.form.as_ref().map(|f| f.idx);
+        let mut rows = vec![Row::Head];
+        // the form stands where it was asked for: a new one at the top, a change under its snippet
+        if form == Some(None) { rows.push(Row::Form); }
+        for (i, s) in self.saved.settings.user_snippets.iter().enumerate().filter(|(_, s)| s.lang == lang) { rows.push(Row::Mine(i, s.clone())); if form == Some(Some(i)) { rows.push(Row::Form); } }
+        if form.is_some() && !rows.iter().any(|r| matches!(r, Row::Form)) { rows.insert(1, Row::Form); }
+        if rows.len() == 1 { rows.push(Row::None("None yet for this language.")); }
         // what Tern and the project bring for this language (read only)
         let path = format!("/x/file{}", match lang.as_str() { "" => "", l => ext_of(l) });
         let theirs: Vec<Snippet> = { let root = self.project().map(|p| p.root.clone()).unwrap_or_default(); let proj = self.gx.snip.projects.get(&root).map(|x| x.0.clone()).unwrap_or_default();
             snippets::for_file(&path, &proj, &[]).into_iter().filter(|s| if lang.is_empty() { s.scope.is_empty() } else { !s.scope.is_empty() }).cloned().collect() };
-        out = out.child(div().pt(px(8.)).font_weight(FontWeight::SEMIBOLD).text_size(px(13.5)).child("Built-in and project snippets"));
-        if theirs.is_empty() { out = out.child(div().text_size(px(12.5)).text_color(t.fa).child("None for this language.")); }
-        for s in theirs { out = out.child(div().flex().items_center().py(px(3.)).child(row(t, s.prefix.join(", "), s.name.clone(), format!("{} · {}", s.source, snippets::preview(&s.body).replace('\n', " ⏎ "))))); }
-        out.into_any_element()
+        rows.push(Row::Theirs);
+        if theirs.is_empty() { rows.push(Row::None("None for this language.")); }
+        rows.extend(theirs.into_iter().map(Row::Their));
+        // (its fields keep the keyboard while they are scrolled out of view)
+        let fields: Vec<(usize, gpui_kit::FocusHandle)> = self.gx.snip.form.as_ref().zip(rows.iter().position(|r| matches!(r, Row::Form)))
+            .map(|(f, i)| [&f.name, &f.prefix, &f.desc].into_iter().map(|x| (i, gpui_kit::Focusable::focus_handle(x.read(cx), cx))).chain([(i, gpui_kit::Focusable::focus_handle(f.body.read(cx), cx))]).collect()).unwrap_or_default();
+        let tt = *t;
+        long_rows("set-snips", rows, 40., move |w, _, r, _, cx| { let t = &tt;
+            let row = |t: &Theme, prefix: String, name: String, what: String| div().flex_1().min_w_0().flex().items_center().gap(px(10.))
+                .child(div().w(px(110.)).flex_none().font_family(MONO).text_size(px(12.5)).text_color(t.clay).overflow_hidden().whitespace_nowrap().child(prefix))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(13.)).text_color(t.tx).child(name)).child(div().text_size(px(11.5)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(what)));
+            div().w_full().px(px(24.)).child(match r {
+                Row::Head => div().flex().flex_col().gap(px(10.)).pb(px(10.)).child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(div().text_size(px(12.5)).text_color(t.mu).child("$1, ${1:placeholder}, ${1|one,two|}, $0 and variables such as $TM_FILENAME, $TM_SELECTED_TEXT, $CLIPBOARD, $CURRENT_YEAR. In a file: completion offers them, Tab after a prefix expands one, Insert Live Template (⌘J) lists them, Surround With (⌘⌥T) wraps the selection. The project's own are in .tern/snippets."))
+                        .child(div().flex().flex_wrap().gap(px(6.)).children(snippets::LANGS.iter().map(|(id, name)| { let on = *id == lang; let id2 = id.to_string();
+            div().id(SharedString::from(format!("snl-{id}"))).relative().child(probe(format!("snl-{id}"))).cursor_pointer().h(px(26.)).px(px(10.)).flex().items_center().rounded(px(7.)).text_size(px(12.5))
+                .when(on, |d| d.bg(t.sel).text_color(t.tx).font_weight(FontWeight::MEDIUM)).when(!on, |d| d.text_color(t.mu).bg(t.island2).hover(|s| s.bg(t.hover)))
+                .child(name.to_string()).on_click(cx.listener(move |w, _, _, cx| { w.gx.snip.lang = Some(id2.clone()); w.gx.snip.form = None; cx.notify(); })) })))
+                        .child(div().flex().items_center().gap(px(8.)).child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(13.5)).child("Your snippets")).child(div().flex_1())
+                .child(primary(t).id("sn-add").relative().child(probe("sn-add")).child("Add snippet").on_click(cx.listener(move |w, _, window, cx| w.snip_form_open(None, window, cx))))),
+                Row::None(s) => div().pb(px(10.)).text_size(px(12.5)).text_color(t.fa).child(*s),
+                Row::Mine(i, s) => { let i = *i;
+                    div().pb(px(10.)).child(div().flex().items_center().gap(px(8.)).py(px(4.)).border_b_1().border_color(t.bd)
+                .child(row(t, s.prefix.clone(), s.name.clone(), snippets::preview(&s.body).replace('\n', " ⏎ ")))
+                .child(ghost(t).id(SharedString::from(format!("sn-edit-{i}"))).relative().child(probe(format!("sn-edit-{i}"))).child("Edit").on_click(cx.listener(move |w, _, window, cx| w.snip_form_open(Some(i), window, cx))))
+                .child(ghost(t).id(SharedString::from(format!("sn-del-{i}"))).relative().child(probe(format!("sn-del-{i}"))).text_color(t.red).child("Remove").on_click(cx.listener(move |w, _, _, cx| { if i < w.saved.settings.user_snippets.len() { w.saved.settings.user_snippets.remove(i); } w.gx.snip.form = None; w.snip_user_changed(); cx.notify(); })))) }
+                Row::Form => div().pb(px(10.)).children(w.snip_form(t, cx)),
+                Row::Theirs => div().pt(px(8.)).pb(px(10.)).font_weight(FontWeight::SEMIBOLD).text_size(px(13.5)).child("Built-in and project snippets"),
+                Row::Their(s) => div().pb(px(10.)).child(div().flex().items_center().py(px(3.)).child(row(t, s.prefix.join(", "), s.name.clone(), format!("{} · {}", s.source, snippets::preview(&s.body).replace('\n', " ⏎ "))))),
+            }).into_any_element()
+        }, window, cx).typed_in(&fields, window).size_full().pt(px(14.)).pb(px(22.)).into_any_element()
     }
-    fn snip_form_open(&mut self, idx: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+    /// The form of a new snippet, or of one that is changed.
+    fn snip_form(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let f = self.gx.snip.form.as_ref()?;
+        let field = |label: &str, el: AnyElement| div().flex().flex_col().gap(px(3.)).child(div().text_size(px(12.)).text_color(t.mu).child(label.to_string())).child(el);
+        let boxed = |el: AnyElement| div().rounded(px(8.)).border_1().border_color(t.bd2).px(px(8.)).py(px(4.)).child(el).into_any_element();
+        Some(div().id("sn-form").relative().child(probe("sn-form")).flex().flex_col().gap(px(8.)).p(px(12.)).rounded(px(10.)).bg(t.island2)
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child(if f.idx.is_some() { "Change snippet" } else { "New snippet" }))
+            .child(div().flex().gap(px(8.)).child(div().flex_1().min_w_0().child(field("Name", boxed(Input::new(&f.name).appearance(false).into_any_element())))).child(div().w(px(160.)).child(field("Prefix (what you type)", boxed(Input::new(&f.prefix).appearance(false).into_any_element())))))
+            .child(field("Body", div().h(px(150.)).rounded(px(8.)).border_1().border_color(t.bd2).font_family(MONO).text_size(px(13.)).child(Textarea::new(&f.body).appearance(false).h_full()).into_any_element()))
+            .child(field("Description", boxed(Input::new(&f.desc).appearance(false).into_any_element())))
+            .when_some(f.err.clone(), |d, e| d.child(div().text_size(px(12.5)).text_color(t.red).child(e)))
+            .child(div().flex().gap(px(8.)).child(div().flex_1())
+                .child(ghost(t).id("sn-cancel").child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.gx.snip.form = None; cx.notify(); })))
+                .child(primary(t).id("sn-save").relative().child(probe("sn-save")).child("Save").on_click(cx.listener(|w, _, _, cx| w.snip_form_save(cx))))).into_any_element())
+    }
+    pub(crate) fn snip_form_open(&mut self, idx: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.gx.snip.lang.clone().unwrap_or_else(|| self.active_doc().and_then(|(p, _)| snippets::langs_of(&p).first().map(|l| l.to_string())).unwrap_or_default());
         let s = idx.and_then(|i| self.saved.settings.user_snippets.get(i).cloned()).unwrap_or_default();
         let mk = |v: String, ph: &str, window: &mut Window, cx: &mut Context<Self>| { let ph = ph.to_string(); cx.new(|cx| { let mut i = InputState::new(window, cx).placeholder(ph); i.set_value(v, window, cx); i }) };

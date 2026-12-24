@@ -4,12 +4,12 @@ The terminal panel (bottom of the middle column) holds the project's terminal ta
 
 
 - (0.11.1) **Font size:** Settings → General → "Terminal font size" (11–18, default 13), for every terminal tab.
-- (0.15.0) **Scrollback:** Settings → General → "Terminal scrollback" (1,000 lines by default, as VS Code; up to 50,000), for
+- (0.15.0) **Scrollback:** Settings → General → "Terminal scrollback" (1,000 lines by default; up to 50,000), for
   terminals opened after the change. A program that prints as fast as it can (a big `pip install`, `yes`) never freezes Tern:
   its output is read and parsed on the terminal's own thread, the window redraws once a frame at most, and when the screen
   is far behind (4 MB) the program waits a moment, as in any terminal (local and Run task tabs; a remote tab's output
   is paced by the connection, and its keys and pastes never hold the window either).
-- (0.11.1) **Tabs come back after a restart** (as VS Code's terminals do): the shell tabs of projects on this device open
+- (0.11.1) **Tabs come back after a restart**: the shell tabs of projects on this device open
   again in their folder, with their name; a new shell starts there. What their screen showed is not kept (a token or a
   password on screen would land in Tern's files). Commands and Run tasks are not run again. Projects on another machine keep their terminals running
   there (topic remote).
@@ -26,8 +26,9 @@ The terminal panel (bottom of the middle column) holds the project's terminal ta
 - Tab icon: spinner = running; amber ring = waiting its turn (a heavy build queued, or a later step); green ✓ = finished with exit code 0; red × = failed; grey × = skipped (an earlier step failed); stop icon = stopped; terminal icon = a shell.
 - New shell tabs are named "Terminal 1", "Terminal 2"…; task tabs are named after the task; "Open Terminal Here" tabs after the folder.
 - Click a tab to show it; the last tab picked is remembered per project. Double-click a tab's name to rename it (at most 40 characters; Enter or clicking away keeps it, Esc cancels). Drag a tab onto another to reorder; (0.12.0) out of the bar, it gets a window of its own (right-click: "Move Tab to New Window"; topic app).
-- × on a tab closes it and kills what runs in it (no question asked).
-- Terminal tabs live as long as Tern runs; they are not restored after a restart.
+- **Closing tabs** (0.18.1): × closes a tab; ⌥-click on × closes the others. Right-click a tab (or hold a finger on it) → "Close", "Close Others" (with two or more), "Close All": this project's terminals, also those in windows of their own; other projects' are never touched. The same as actions, without a default key (Find Action, Settings → Shortcuts): "Close All Terminals", "Close Other Terminals".
+- **Something still runs** (0.18.1): closing a tab with a running or queued task, or a shell with a program in it (a dev server, ssh, a job in the background), asks once for all the tabs being closed, naming each tab and its program ("Still running, stops if you close:"): "Close" stops them, "Cancel" (or Esc) closes none. Idle shells close without a question. It is the same for ×, the menu, the actions and the red button of a window of its own. A project on another machine: that machine says what runs there; one that does not answer within 3 seconds (away, or an older Tern) is asked about too. Claude's tools (tern_terminal, tern_run) work as before.
+- Terminal tabs live as long as Tern runs; they are not restored after a restart. (0.18.1) Closing a project closes its terminals, with one question when something still runs in them (topic overview, Projects); the terminals of a project on another machine go on there and their tabs come back when it is opened again (topic remote).
 
 ## Keys for a screen without a keyboard (0.7.2)
 

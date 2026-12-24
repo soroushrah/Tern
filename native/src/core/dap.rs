@@ -1,4 +1,4 @@
-//! (0.9.1) Debugging: a Debug Adapter Protocol client (as VS Code and Zed have), and each project's debug session,
+//! (0.9.1) Debugging: a Debug Adapter Protocol client, and each project's debug session,
 //! kept where the project is. The debugger (core/dap_adapters.rs), the program being debugged and everything the
 //! session knows (threads, call stack, variables, watches, breakpoints, the Debug Console) live on the machine that has
 //! the project: this Mac for a local project, a Tern Server / codespace / other Mac for a remote one. They keep going
@@ -194,7 +194,14 @@ pub fn touch_known(root: &str) -> bool {
     match p { Some(p) => { p.touch(); true } None => false }
 }
 
-// breakpoints and watches are kept on this machine (as VS Code keeps them in its own storage, not in the project)
+/// The configuration a project's program is debugged with now, on this machine (none: no session). Nothing is made for
+/// a project not known.
+pub fn active(root: &str) -> Option<String> {
+    let p = MGR.lock().unwrap().as_ref().and_then(|m| m.get(&norm(root)).cloned())?;
+    let st = p.st.lock().unwrap(); st.sess.as_ref().filter(|s| !matches!(s.status.as_str(), "ended" | "failed")).map(|s| s.name.clone())
+}
+
+// breakpoints and watches are kept on this machine (not in the project)
 fn store_file() -> PathBuf {
     if let Ok(d) = std::env::var("TERN_DEBUG_DIR") { return PathBuf::from(d).join("debug.json") }
     if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-debug-{}", std::process::id())).join("debug.json") }
@@ -288,10 +295,12 @@ pub fn start(root: &str, name: Option<&str>, cfg: Option<Value>, file: Option<&s
         None => {
             let (list, err) = ad::configs(Path::new(&p.root), file);
             let want = name.map(str::to_string).or_else(|| p.st.lock().unwrap().last.clone());
-            match want {
-                Some(n) => list.iter().find(|c| c.name == n).map(|c| c.json.clone()).ok_or_else(|| format!("No configuration \"{n}\" in this project{}", err.map(|e| format!(" ({e})")).unwrap_or_default()))?,
-                None => list.first().map(|c| c.json.clone()).ok_or_else(|| err.unwrap_or_else(|| "No debug configuration for this project: open the file to debug, or add one (Run → Add Configuration…)".into()))?,
-            }
+            let c = match want {
+                Some(n) => list.iter().find(|c| c.name == n).ok_or_else(|| format!("No configuration \"{n}\" in this project{}", err.map(|e| format!(" ({e})")).unwrap_or_default()))?,
+                None => list.first().ok_or_else(|| err.unwrap_or_else(|| "No debug configuration for this project: open the file to debug, or add one (Run → Add Configuration…)".into()))?,
+            };
+            if let Some(bad) = ad::hidden(Path::new(&p.root), c) { return Err(bad) }
+            c.json.clone()
         }
     };
     stop(&p.root, "restarted");
@@ -360,12 +369,14 @@ fn launch(p: &Arc<Proj>, id: &str, cfg: Value, ctx: Ctx) -> Result<(), String> {
     // PHP: the program's PHP needs Xdebug (never added to php.ini by Tern)
     if prep.check_xdebug && ad::php_has_xdebug(&path_env) == Some(false) { return Err(ad::XDEBUG_HOWTO.into()) }
     if prep.adapter == "php" && !prep.check_xdebug && ad::php_has_xdebug(&path_env) == Some(false) { p.say("info", "This machine's PHP (on the command line) has no Xdebug: a web server's PHP with Xdebug can still connect. To add it: php --ini names the php.ini; add zend_extension=xdebug and xdebug.mode=debug there (Tern never changes it)."); }
-    // (0.11.1) its preLaunchTask, as VS Code runs it; one Tern does not find is said, never skipped silently
+    // (0.11.1) its preLaunchTask; one Tern does not find is said, never skipped silently
     match prep.pre_task.clone() {
+        // (0.18.1) one that must not be run: the session does not start without it
+        Some((l, Some(cmd))) if crate::core::taskvars::refused(&cmd).is_some() => return Err(format!("preLaunchTask \"{l}\" was not run. {}", crate::core::taskvars::refused(&cmd).unwrap_or_default())),
         // one that keeps running (isBackground: a watcher, a dev server): started, and the session goes on after a moment
-        Some((l, Some(cmd))) if prep.pre_bg => { p.say("info", &format!("preLaunchTask \"{l}\" keeps running in the background (isBackground)")); spawn_bg(&cmd, &ctx.root, &path_env); std::thread::sleep(Duration::from_secs(3)); }
+        Some((l, Some(cmd))) if prep.pre_bg => { p.say("info", &format!("preLaunchTask \"{l}\" keeps running in the background")); spawn_bg(&cmd, &ctx.root, &path_env); std::thread::sleep(Duration::from_secs(3)); }
         Some((l, Some(cmd))) => { p.sess_edit(id, |s| { s.status = "building".into(); s.text = format!("preLaunchTask: {l}"); }); run_build(p, id, &["/bin/sh".to_string(), "-c".to_string(), cmd], &ctx.root, &path_env)?; }
-        Some((l, None)) => p.say("warn", &format!("preLaunchTask \"{l}\" is not in .vscode/tasks.json nor among the project's tasks: it was not run")),
+        Some((l, None)) => p.say("warn", &format!("preLaunchTask \"{l}\" is not one of the project's tasks (Run lists them): it was not run")),
         None => {}
     }
     // what runs first: a build, or cargo (its JSON says where the program is)
@@ -781,8 +792,9 @@ fn end(p: &Proj, live: &Arc<Live>, why: &str) {
     // (0.11.1) its postDebugTask, when the session is over (in the background: the session ends at once)
     match live.prep.post_task.clone() {
         // with the project's runtime and network, as its preLaunchTask and terminals (its output in the Debug Console)
+        Some((l, Some(cmd))) if crate::core::taskvars::refused(&cmd).is_some() => p.say("warn", &format!("postDebugTask \"{l}\" was not run. {}", crate::core::taskvars::refused(&cmd).unwrap_or_default())),
         Some((l, Some(cmd))) => { p.say("info", &format!("postDebugTask: {l}")); let (pr, id, root, env) = (proj(&p.root), live.id.clone(), p.root.clone(), crate::backend::extras::full_path()); std::thread::spawn(move || { let _ = run_build(&pr, &id, &["/bin/sh".to_string(), "-c".to_string(), cmd], &root, &env); }); }
-        Some((l, None)) => p.say("warn", &format!("postDebugTask \"{l}\" is not in .vscode/tasks.json nor among the project's tasks: it was not run")),
+        Some((l, None)) => p.say("warn", &format!("postDebugTask \"{l}\" is not one of the project's tasks (Run lists them): it was not run")),
         None => {}
     }
     // the debugger is told (it ends the program it started) and then stopped
@@ -944,8 +956,8 @@ pub fn host_call(a: &Value) -> Result<Value, String> {
             let j = ad::java_debug_jar().ok_or("java-debug was set up, but Tern does not find it")?;
             Ok(json!({"jar": j.to_string_lossy(), "new": true}))
         }
-        "add_config" => { let cfg = a["config"].clone(); let f = Path::new(&root).join(".vscode/launch.json"); let old = std::fs::read_to_string(&f).ok(); let text = ad::launch_json_with(old.as_deref(), &cfg)?;
-            std::fs::create_dir_all(f.parent().unwrap()).map_err(|e| e.to_string())?; crate::core::fsx::write_file(&f.to_string_lossy(), &text)?; Ok(json!(f.to_string_lossy())) }
+        // (0.18.1) into .tern/debug.json ("add_config": an older Tern on the other side asks for it by that name)
+        "save_config" | "add_config" => ad::save_config(Path::new(&root), &a["config"]).map(|f| json!(f)),
         o => Err(format!("Unknown debug op \"{o}\"")),
     }
 }
@@ -958,7 +970,7 @@ pub fn call_any(root: &str, op: &str, mut args: Value) -> Result<Value, String> 
     let mut v = crate::core::remote::call(root, "dap", args)?;
     let to = |p: &str| if p.starts_with('/') { crate::core::remote::join(&id, p) } else { p.to_string() };
     if v["rev"].is_u64() { if let Ok(mut st) = serde_json::from_value::<State>(v.clone()) { st.map_paths(&to); v = json!(st); } }
-    if op == "add_config" { if let Some(p) = v.as_str() { v = json!(to(p)); } }
+    if op == "save_config" { if let Some(p) = v.as_str() { v = json!(to(p)); } }
     Ok(v)
 }
 pub fn state_any(root: &str, after: u64, ms: u64, con: u64) -> Result<State, String> { serde_json::from_value(call_any(root, "state", json!({"after": after, "ms": ms, "con": con}))?).map_err(|e| e.to_string()) }
@@ -974,7 +986,7 @@ pub fn tool(cwd: &str, a: &Value) -> Result<String, String> {
     let rev0 = p.st.lock().unwrap().rev;
     let op = a["op"].as_str().unwrap_or("state");
     match op {
-        "configs" => { let (list, err) = ad::configs(Path::new(&root), a["file"].as_str().map(abs).as_deref()); let mut s = list.iter().map(|c| format!("- {} ({}{})", c.name, c.source, if c.lang.is_empty() { String::new() } else { format!(", {}", c.lang) })).collect::<Vec<_>>().join("\n"); if s.is_empty() { s = "No configurations (open a file to debug, or write .vscode/launch.json)".into(); } if let Some(e) = err { s.push_str(&format!("\n{e}")); } Ok(s) }
+        "configs" => { let (list, err) = ad::configs(Path::new(&root), a["file"].as_str().map(abs).as_deref()); let mut s = list.iter().map(|c| format!("- {} ({}{})", c.name, c.source, if c.lang.is_empty() { String::new() } else { format!(", {}", c.lang) })).collect::<Vec<_>>().join("\n"); if s.is_empty() { s = "No configurations (open a file to debug, or write .tern/debug.json)".into(); } if let Some(e) = err { s.push_str(&format!("\n{e}")); } Ok(s) }
         "debuggers" => Ok(ad::report(&root).as_array().map(|x| x.iter().map(|d| format!("- {} ({}): {}", d["label"].as_str().unwrap_or(""), d["language"].as_str().unwrap_or(""), d["found"].as_str().map(|f| format!("here ({f})")).or(d["missing"].as_str().map(str::to_string)).unwrap_or_default())).collect::<Vec<_>>().join("\n")).unwrap_or_default()),
         "start" => {
             let file = a["file"].as_str().map(abs);
@@ -1436,7 +1448,7 @@ pub(crate) mod tests {
         assert!(s.frames[0].name.contains("add") && s.frames.iter().any(|f| f.name.contains("main")), "{:?}", s.frames);
         let locals = s.vars.values().flatten().collect::<Vec<_>>();
         assert!(locals.iter().any(|v| v.name == "a" && v.value == "40") && locals.iter().any(|v| v.name == "b" && v.value == "2"), "{locals:?}");
-        // (the Debug Console shows LLDB's own answer, "(int) $0 = 42", as VS Code does; a watch or hover the value)
+        // (the Debug Console shows LLDB's own answer, "(int) $0 = 42"; a watch or hover the value)
         assert!(evaluate(&root, "a + b", "repl").unwrap().value.ends_with("42"));
         assert_eq!(evaluate(&root, "a + b", "watch").unwrap().value, "42");
         command(&root, "stepOut", None).unwrap();

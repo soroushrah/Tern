@@ -17,18 +17,24 @@ pub fn set_font_size(n: u32) { TERM_FONT.store(n.clamp(9, 24), std::sync::atomic
 /// A point in a terminal's text: (line, column). Lines count from the oldest line kept in the scrollback, so a selection
 /// stays on its text while the view scrolls (by the wheel, by a drag past an edge, or by new output).
 pub type TextPos = (i64, u16);
-/// (0.15.0) A terminal's screen, shared with the thread that parses its output (as Zed's terminal: alacritty's parser on
-/// its own thread). The window only locks it to draw or read it; it never parses output itself.
+/// (0.15.0) A terminal's screen, shared with the thread that parses its output (alacritty's parser on its own thread). The window only locks it to draw or read it; it never parses output itself.
 pub type Screen = std::sync::Arc<std::sync::Mutex<vt100::Parser>>;
 /// What a terminal's parser thread takes, in order: its program's output, then its end (with the exit code).
 pub enum Chunk { Out(Vec<u8>), End(Option<u32>) }
 /// How output reaches a terminal's parser thread. Bytes not parsed yet are counted: a local terminal's reader waits
-/// while there are many (flow control, as VS Code's terminal: the program waits, never the window).
+/// while there are many (flow control: the program waits, never the window).
 #[derive(Clone)]
 pub struct Feed { tx: std::sync::mpsc::Sender<Chunk>, pending: std::sync::Arc<std::sync::atomic::AtomicUsize>, /** its parser thread still runs (a reader never waits on one that ended) */ alive: std::sync::Arc<std::sync::atomic::AtomicBool> }
 /// Tests: what a terminal's thread tells the window waits here until the test's thread draws (`uitests::frame`), as the
 /// remote events do (TEST_PUMP): GPUI's test scheduler takes no wake from another thread while it runs.
 #[cfg(test)] pub static TEST_WAKES: std::sync::Mutex<Vec<crate::ui::terminal::TermEv>> = std::sync::Mutex::new(Vec::new());
+/// Tests: output taken by the parser threads, and output the window's queue was told of (`caught_up`).
+#[cfg(test)] static TEST_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)] static TEST_TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)] static TEST_PUMPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)] pub fn test_pumping() { TEST_PUMPED.store(TEST_TOLD.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst); }
+/// No terminal's screen changed since the window last heard from its thread.
+#[cfg(test)] pub fn caught_up() -> bool { TEST_TAKEN.load(std::sync::atomic::Ordering::SeqCst) == TEST_PUMPED.load(std::sync::atomic::Ordering::SeqCst) }
 fn wake_window(wake: &futures::channel::mpsc::UnboundedSender<crate::ui::terminal::TermEv>, ev: crate::ui::terminal::TermEv) -> bool {
     #[cfg(test)] { let _ = wake; TEST_WAKES.lock().unwrap().push(ev); true }
     #[cfg(not(test))] { wake.unbounded_send(ev).is_ok() }
@@ -71,6 +77,7 @@ impl TermSurface {
         std::thread::spawn(move || {
             let _ended = ended;
             while let Ok(first) = rx.recv() {
+                #[cfg(test)] TEST_TAKEN.fetch_add(1, Ordering::SeqCst);
                 // everything already waiting is parsed together, then the window is woken once
                 let (mut url, mut end) = (None, None);
                 let mut next = Some(first);
@@ -91,7 +98,8 @@ impl TermSurface {
                     next = rx.try_recv().ok();
                 }
                 if url.is_some() || !dirty.swap(true, Ordering::AcqRel) { if !wake_window(&wake, crate::ui::terminal::TermEv::Changed(id.clone(), url)) { return } }
-                if let Some(code) = end { wake_window(&wake, crate::ui::terminal::TermEv::Exit(id.clone(), code)); return }
+                #[cfg(test)] if end.is_none() { TEST_TOLD.fetch_add(1, Ordering::SeqCst); }
+                if let Some(code) = end { wake_window(&wake, crate::ui::terminal::TermEv::Exit(id.clone(), code)); #[cfg(test)] TEST_TOLD.fetch_add(1, Ordering::SeqCst); return }
             }
         });
         self.feed = Some(feed.clone());
@@ -257,17 +265,17 @@ pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInter
         .on_action(cx.listener(move |w, a: &TermKey, _, cx| {
             let Ok(ks) = Keystroke::parse(a.0) else { return };
             if let Some(b) = w.term_key(&k3, &ks, cx) { w.term_send(&k3, &b); }
-            cx.notify(); }))
+            w.redraw(crate::ui::parts::TERM, cx); }))
         .on_scroll_wheel(cx.listener(move |w, e: &gpui_kit::ScrollWheelEvent, window, cx| {
             let lines = match e.delta { gpui_kit::ScrollDelta::Lines(p) => p.y * 3., gpui_kit::ScrollDelta::Pixels(p) => f32::from(p.y) / (LINE_H() * crate::ui::kit::zoom()) };
             let whole = w.term_surface(&k1).map(|s| scroll_steps(&mut s.scroll_acc, lines)).unwrap_or(lines as i64);
             if whole != 0 {
-                // a program that asked for the mouse (Claude Code's full-screen view) scrolls itself, like in iTerm
+                // a program that asked for the mouse (Claude Code's full-screen view) scrolls itself
                 let at = w.term_surface(&k1).and_then(|s| cell_at(s, e.position, window)).unwrap_or((0, 0));
                 let to_app = w.term_parser(&k1).and_then(|p| wheel_bytes(p.screen(), whole, at));
                 match to_app { Some(b) => w.term_send(&k1, &b), None => if let Some(mut p) = w.term_parser(&k1) { scroll_view(&mut p, whole); } }
             }
-            cx.notify(); }))
+            w.redraw(crate::ui::parts::TERM, cx); }))
         // (0.18.0) ⌘ over an address or a path underlines it, ⌘-click opens it, a right-click (a finger held: `touch_hold`)
         // has its menu
         .hover_listener_mode(gpui_kit::HoverListenerMode::InputModalityIndependent)
@@ -282,7 +290,7 @@ pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInter
             let Some(c) = w.term_surface(&k2).and_then(|s| cell_at(s, e.position, window)) else { return };
             let Some(line) = w.term_parser(&k2).map(|mut p| line_of(&mut p, c.0)) else { return };
             if let Some(s) = w.term_surface(&k2) { let at = (line, c.1); s.sel = Some(match s.sel { Some((a, b)) if e.modifiers.shift => { let (lo, hi) = if a <= b { (a, b) } else { (b, a) }; if at >= lo { (lo, at) } else { (hi, at) } } _ => (at, at) }); s.selecting = true; s.drag_out = 0.; }
-            cx.notify(); }))
+            w.redraw(crate::ui::parts::TERM, cx); }))
         // the drag and the release are followed by the window (term_drag_move, term_drag_end): the pointer leaves the
         // surface when it goes past an edge to scroll
 }
@@ -316,7 +324,8 @@ pub fn scroll_steps(acc: &mut f32, lines: f32) -> i64 {
 }
 
 pub fn measure(bounds: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
-    gpui_kit::canvas(move |b, _, _| { bounds.set(Some(b)); }, |_, _, _, _| {}).absolute().inset_0()
+    // its size is known once it is drawn: with another size it is drawn again (its program starts, or is told its size)
+    gpui_kit::canvas(move |b, window, _| { if bounds.replace(Some(b)).map(|x| x.size) != Some(b.size) { let v = window.current_view(); window.on_next_frame(move |_, cx| cx.notify(v)); } }, |_, _, _, _| {}).absolute().inset_0()
 }
 
 /// Follows a selection drag over the whole window while a terminal surface is drawn: past the surface's edges (where it
@@ -356,7 +365,7 @@ impl Workspace {
         if let Some(s) = self.term_surface(&k) { s.drag_out = out; }
         self.extend_term_sel(&k, e.position, window);
         if start { self.drag_scroll(k, cx); }
-        cx.notify(); true
+        self.redraw(crate::ui::parts::TERM, cx); true
     }
     /// The button went up (wherever the pointer is): the selection is done, and copied when copy-on-select is on.
     pub fn term_drag_end(&mut self, cx: &mut Context<Self>) -> bool {
@@ -365,7 +374,7 @@ impl Workspace {
         let sel = { let Some(s) = self.term_surface(&k) else { return false }; s.selecting = false; s.drag_out = 0.; match s.sel { Some((a, b)) if a != b => Some((a, b)), _ => { s.sel = None; None } } };
         if sel.is_some() { self.term_just_selected = Some(k.clone()); }
         if let (Some(sel), true) = (sel, copy) { let t = self.term_parser(&k).map(|mut p| selected_text(&mut p, sel)); if let Some(t) = t { if !t.trim().is_empty() { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); self.flash("Copied", cx); } } }
-        cx.notify(); true
+        self.redraw(crate::ui::parts::TERM, cx); true
     }
     /// The selection's moving end goes to the text under `pos` (the first or last visible line when past an edge).
     fn extend_term_sel(&mut self, key: &str, pos: gpui_kit::Point<Pixels>, window: &mut Window) {
@@ -385,7 +394,7 @@ impl Workspace {
                 if let Some(mut p) = w.term_parser(&key) { scroll_view(&mut p, lines); }
                 let Some((top, last, cols)) = w.term_parser(&key).map(|mut p| { let (r, c) = p.screen().size(); (line_of(&mut p, 0), line_of(&mut p, r - 1), c) }) else { return false };
                 if let Some(sel) = w.term_surface(&key).and_then(|s| s.sel.as_mut()) { sel.1 = if out < 0. { (top, 0) } else { (last, cols.saturating_sub(1)) }; }
-                cx.notify(); true
+                w.redraw(crate::ui::parts::TERM, cx); true
             }).unwrap_or(false);
             if !go { break }
         }).detach();
@@ -410,8 +419,8 @@ impl Workspace {
             .child(b("tk-paste".into(), "Paste").on_click(cx.listener(move |w, _, _, cx| { let t = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default(); if t.is_empty() { return } let br = w.term_parser(&k1).is_some_and(|p| p.screen().bracketed_paste()); w.term_send(&k1, &if br { format!("\x1b[200~{t}\x1b[201~") } else { t }); })))
             .child(b("tk-copy".into(), "Copy").on_click(cx.listener(move |w, _, _, cx| { let sel = w.term_surface(&k2).and_then(|s| s.sel); let t = sel.and_then(|sel| w.term_parser(&k2).map(|mut p| selected_text(&mut p, sel))); match t { Some(t) => { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); w.flash("Copied", cx); } _ => w.flash("Select text in the terminal first (drag over it)", cx) } })))
             // a full-screen program (less, vim, man) gets Page Up / Page Down; the shell's own scrollback moves otherwise
-            .child(b("tk-pgup".into(), "⇞").on_click(cx.listener(move |w, _, _, cx| { let alt = w.term_parser(&k3).is_some_and(|p| p.screen().alternate_screen()); if alt { w.term_send(&k3, "\x1b[5~"); } else if let Some(mut p) = w.term_parser(&k3) { let rows = p.screen().size().0 as i64; scroll_view(&mut p, rows - 2); } cx.notify(); })))
-            .child(b("tk-pgdn".into(), "⇟").on_click(cx.listener(move |w, _, _, cx| { let alt = w.term_parser(&k4).is_some_and(|p| p.screen().alternate_screen()); if alt { w.term_send(&k4, "\x1b[6~"); } else if let Some(mut p) = w.term_parser(&k4) { let rows = p.screen().size().0 as i64; scroll_view(&mut p, -(rows - 2)); } cx.notify(); })))
+            .child(b("tk-pgup".into(), "⇞").on_click(cx.listener(move |w, _, _, cx| { let alt = w.term_parser(&k3).is_some_and(|p| p.screen().alternate_screen()); if alt { w.term_send(&k3, "\x1b[5~"); } else if let Some(mut p) = w.term_parser(&k3) { let rows = p.screen().size().0 as i64; scroll_view(&mut p, rows - 2); } w.redraw(crate::ui::parts::TERM, cx); })))
+            .child(b("tk-pgdn".into(), "⇟").on_click(cx.listener(move |w, _, _, cx| { let alt = w.term_parser(&k4).is_some_and(|p| p.screen().alternate_screen()); if alt { w.term_send(&k4, "\x1b[6~"); } else if let Some(mut p) = w.term_parser(&k4) { let rows = p.screen().size().0 as i64; scroll_view(&mut p, -(rows - 2)); } w.redraw(crate::ui::parts::TERM, cx); })))
             .into_any_element()
     }
     pub fn term_send(&mut self, key: &str, b: &str) {

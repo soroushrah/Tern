@@ -3,6 +3,7 @@
 //! middle shows today's numbers, what needs you (answered right there), what runs now (each worker's current action,
 //! each run's steps lighting up), then what finished; one click opens the details. Everything is set up by asking
 //! Claude (the box at the top, "Edit with Claude"); nothing has to be configured by hand.
+#[allow(unused_imports)] use crate::ui::parts::{CLAUDE, VIEW};
 use crate::core::claude::Msg;
 use crate::core::session::Status;
 use crate::core::store::Session;
@@ -80,7 +81,7 @@ pub fn one_line(s: &str, n: usize) -> String { let p = plain(s); if p.chars().co
 pub fn activity(s: &Session) -> Option<String> {
     if let Some(todos) = &s.convo.todos { let done = todos.iter().filter(|t| t.status == "completed").count(); if let Some(cur) = todos.iter().find(|t| t.status == "in_progress") { return Some(format!("{} ({}/{})", cur.active_form.clone().unwrap_or(cur.content.clone()), done, todos.len())) } }
     let start = s.convo.msgs.iter().rposition(|m| matches!(m, Msg::User { .. })).unwrap_or(0);
-    s.convo.msgs[start..].iter().rev().find_map(|m| if let Msg::Tool(t) = m { Some(format!("{} {}", t.name.trim_start_matches("mcp__tern-db__"), t.summary).trim().chars().take(80).collect::<String>()) } else { None })
+    s.convo.msgs.iter().skip(start).rev().find_map(|m| if let Msg::Tool(t) = m { Some(format!("{} {}", t.name.trim_start_matches("mcp__tern-db__"), t.summary).trim().chars().take(80).collect::<String>()) } else { None })
 }
 /// What a working session is doing now (its todo step or last tool), for Claude's tools.
 pub fn activity_of(s: &Session) -> Option<String> { activity(s) }
@@ -104,7 +105,7 @@ impl Workspace {
     pub fn agents_pick_session(&mut self, sid: &str, cx: &mut Context<Self>) {
         if let Some(pid) = self.proj_of(sid).map(|p| p.id.clone()) { if self.saved.active_id.as_deref() != Some(pid.as_str()) { self.switch_project(&pid); } }
         self.set_session(sid, cx); self.show_claude = true;
-        self.agents.page = Page::Overview; cx.notify();
+        self.agents.page = Page::Overview; self.redraw(VIEW, cx);
     }
 
     // ---------------------------------------------------------------- the pages: ui/agentsnow.rs
@@ -117,14 +118,14 @@ impl Workspace {
     /// (0.8.1) While Agents is shown: each connected machine that runs runs says what they are doing.
     pub fn agents_runs_tick(&mut self, cx: &mut Context<Self>) {
         if !self.agents_shown() { return }
-        cx.notify(); // what hides by itself (a worker idle for 30 s) and the times
+        self.redraw(VIEW.and(CLAUDE), cx); // what hides by itself (a worker idle for 30 s) and the times
         self.agents2_tick(cx);
         let ids: Vec<String> = self.remote.states.iter().filter(|(_, s)| s.online()).map(|(i, _)| i.clone()).filter(|i| crate::core::remote::link(i).ok().is_some_and(|l| l.has("agents2"))).collect();
         for id in ids {
             cx.spawn(async move |w, cx| {
                 let i2 = id.clone();
                 let r = cx.background_executor().spawn(async move { crate::core::remote::call(&crate::core::remote::join(&i2, "/"), "agents_list", serde_json::json!({})) }).await;
-                if let Ok(v) = r { let runs: Vec<crate::core::remote::serverruns::RunRec> = serde_json::from_value(v["runs"].clone()).unwrap_or_default(); let _ = w.update(cx, |w, cx| { w.remote.runs.insert(id, runs); cx.notify(); }); }
+                if let Ok(v) = r { let runs: Vec<crate::core::remote::serverruns::RunRec> = serde_json::from_value(v["runs"].clone()).unwrap_or_default(); let _ = w.update(cx, |w, cx| { w.remote.runs.insert(id, runs); w.redraw(VIEW.and(CLAUDE), cx); }); }
             }).detach();
         }
     }
@@ -133,7 +134,7 @@ impl Workspace {
     /// queue there: planned, worked, checked and reviewed with no device connected.
     /// "Own worktree" for New task: on by default for a server's runs, off for this Mac's (the switch turns the default).
     pub fn task_wt_on(&self, pid: &str) -> bool {
-        let server = self.saved.projects.iter().find(|p| p.id == pid).is_some_and(|p| self.engine_root(&p.root).is_some() || crate::core::remote::split(&p.root).and_then(|(i, _)| crate::core::remote::link(i).ok()).is_some_and(|l| l.has("agents2")));
+        let server = self.saved.projects.iter().find(|p| p.id == pid).is_some_and(|p| { let t = crate::core::remote::told(); match crate::core::remote::split(&p.root) { Some((i, _)) => t.has(i, "agents2"), None => t.engine.is_some() } });
         server != self.agents.task_wt
     }
     pub fn agents_start_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -208,7 +209,7 @@ impl Workspace {
             .child(div().on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "enter" && e.keystroke.modifiers.platform { let s = w.agents.words.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default(); w.agents_ask_claude(&s, cx); } })).child(Input::new(&words)))
             // (0.13.0) no form: Claude builds it from the words, says it in a few lines, and saves it Off for you to turn on
             .when(engine_off, |d| d.child(div().relative().child(probe("au-engine-off")).flex().flex_wrap().items_center().gap(px(8.)).text_size(px(12.5)).text_color(t.amber).child("Automations of this project run in the background, which is off.")
-                .child(ghost(t).id("au-engine-on").child("Turn it on").on_click(cx.listener(|w, _, _, cx| { w.saved.settings.engine_off = false; w.persist(); w.flash("Background tasks are on: automations go on when Tern is closed", cx); cx.notify(); })))))
+                .child(ghost(t).id("au-engine-on").child("Turn it on").on_click(cx.listener(|w, _, _, cx| { w.saved.settings.engine_off = false; w.persist(); w.flash("Background tasks are on: automations go on when Tern is closed", cx); w.redraw(VIEW, cx); })))))
             .child(div().flex().items_center().gap(px(8.)).child(primary(t).id("au-build").relative().child(probe("au-build")).flex().items_center().gap(px(6.)).child(icon("spark", 12., t.on_clay)).child("Set it up").on_click(go)).child(div().text_size(px(12.)).text_color(t.fa).child("⌘↩")))
             .child(div().flex().items_center().gap(px(10.)).child(div().flex_1().min_w_0().child(self.section(t, "Ideas", None)))
                 .child(ghost(t).id("au-ideas-me").relative().child(probe("au-ideas-me")).flex().items_center().gap(px(6.)).child(icon("spark", 11., t.clay)).child("Suggest more").on_click(cx.listener(|w, _, _, cx| w.agents_ask_claude(IDEAS_FOR_ME, cx)))))
@@ -218,13 +219,13 @@ impl Workspace {
                         .child(div().flex().items_center().gap(px(8.)).child(div().flex_1().min_w_0().font_weight(FontWeight::MEDIUM).overflow_hidden().whitespace_nowrap().text_ellipsis().child(idea.title.clone()))
                             .when(idea.shared, |d| d.child(div().flex_none().text_size(px(11.)).px(px(6.)).rounded(px(6.)).bg(t.chip).text_color(t.mu).child("shared in the project")))
                             .child(div().id(SharedString::from(format!("au-my-x-{i}"))).relative().child(probe(format!("au-my-x-{i}"))).flex_none().p(px(3.)).rounded(px(5.)).hover(|s| s.bg(t.bd2)).child(icon("x", 11., t.fa))
-                                .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); let _ = w.idea_delete(&iid); cx.notify(); }))))
+                                .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); let _ = w.idea_delete(&iid); w.redraw(VIEW, cx); }))))
                         .child(div().text_size(px(12.5)).text_color(t.mu).child(idea.words.clone()))
-                        .on_click(cx.listener(move |w, _, window, cx| { if let Some(i) = w.agents.words.clone() { let v = w2.clone(); i.update(cx, |s, cx| s.set_value(v, window, cx)); } cx.notify(); })).into_any_element() })))
+                        .on_click(cx.listener(move |w, _, window, cx| { if let Some(i) = w.agents.words.clone() { let v = w2.clone(); i.update(cx, |s, cx| s.set_value(v, window, cx)); } w.redraw(VIEW, cx); })).into_any_element() })))
             .child(self.section(t, "Examples", None))
             .children(crate::core::automation::templates().into_iter().enumerate().map(|(i, (title, w))| { let w2 = w.to_string();
                 self.card(t, format!("au-tpl-{i}")).cursor_pointer().hover(|s| s.border_color(t.bd2)).child(div().font_weight(FontWeight::MEDIUM).child(title.to_string())).child(div().text_size(px(12.5)).text_color(t.mu).child(w.to_string()))
-                    .on_click(cx.listener(move |w, _, window, cx| { if let Some(i) = w.agents.words.clone() { let v = w2.clone(); i.update(cx, |s, cx| s.set_value(v, window, cx)); } cx.notify(); })).into_any_element() }))
+                    .on_click(cx.listener(move |w, _, window, cx| { if let Some(i) = w.agents.words.clone() { let v = w2.clone(); i.update(cx, |s, cx| s.set_value(v, window, cx)); } w.redraw(VIEW, cx); })).into_any_element() }))
             .into_any_element()
     }
 
@@ -236,7 +237,7 @@ impl Workspace {
             if !op.is_empty() { let (r, id, op) = (root.clone(), iid.to_string(), op.to_string()); std::thread::spawn(move || { let _ = crate::core::remote::call(&r, "inbox_act", serde_json::json!({ "root": r, "id": id, "op": op })); }); }
         }
         for p in self.saved.projects.iter_mut() { if let Some(x) = p.inbox.iter_mut().find(|x| x.id == iid) { x.state = state.into(); } }
-        self.persist(); cx.notify();
+        self.persist(); self.redraw(VIEW, cx);
     }
     /// Open a pull request for a worktree session's work: commit what is left, push its branch, `gh pr create` with the
     /// report as the body; the item keeps the link and reads "pull request".
@@ -253,7 +254,7 @@ impl Workspace {
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn(async move { crate::core::remote::wt::pr(&root, &wt.path, &wt.base, &wt.branch, &title, &body) }).await;
             let _ = w.update(cx, |w, cx| { w.agents.busy.remove(&format!("pr-{iid}")); match r {
-                Ok((url, again)) => { for p in w.saved.projects.iter_mut() { if let Some(x) = p.inbox.iter_mut().find(|x| x.id == iid) { x.pr = Some(url.clone()); x.state = "pull request".into(); x.pr_ci = "running".into(); x.pr_note.clear(); } } w.auto.pr_seen = crate::core::team::now().saturating_sub(90_000); w.persist(); let m = if again { format!("Pushed to its pull request: {url}") } else { format!("Pull request opened: {url}") }; w.flash(&m, cx); if let Some(a) = answer { crate::core::db::mcp::web_reply(a, Ok(m)); } cx.notify(); }
+                Ok((url, again)) => { for p in w.saved.projects.iter_mut() { if let Some(x) = p.inbox.iter_mut().find(|x| x.id == iid) { x.pr = Some(url.clone()); x.state = "pull request".into(); x.pr_ci = "running".into(); x.pr_note.clear(); } } w.auto.pr_seen = crate::core::team::now().saturating_sub(90_000); w.persist(); let m = if again { format!("Pushed to its pull request: {url}") } else { format!("Pull request opened: {url}") }; w.flash(&m, cx); if let Some(a) = answer { crate::core::db::mcp::web_reply(a, Ok(m)); } w.redraw(VIEW, cx); }
                 Err(e) => { let m = format!("No pull request: {}", e.chars().take(300).collect::<String>()); w.flash(&m, cx); if let Some(a) = answer { crate::core::db::mcp::web_reply(a, Err(m)); } }
             } });
         }).detach();
@@ -306,7 +307,7 @@ impl Workspace {
         let Some(s) = self.sess(&sid).cloned() else { return };
         // from the task's message on (or the last turn)
         let start = item.task.as_ref().and_then(|t| s.convo.msgs.iter().rposition(|m| matches!(m, Msg::User { text, .. } if text.contains(&format!("(task {t})"))))).unwrap_or_else(|| s.convo.msgs.iter().rposition(|m| matches!(m, Msg::User { .. })).unwrap_or(0));
-        let cps: Vec<(String, String, Vec<(String, String)>)> = s.convo.msgs[start..].iter().filter_map(|m| if let Msg::Checkpoint { before, after, files, .. } = m { Some((before.clone(), after.clone(), files.iter().map(|f| (f.path.clone(), f.code.clone())).collect())) } else { None }).collect();
+        let cps: Vec<(String, String, Vec<(String, String)>)> = s.convo.msgs.iter().skip(start).filter_map(|m| if let Msg::Checkpoint { before, after, files, .. } = m { Some((before.clone(), after.clone(), files.iter().map(|f| (f.path.clone(), f.code.clone())).collect())) } else { None }).collect();
         let (Some(first), Some(last)) = (cps.first().cloned(), cps.last().cloned()) else { self.flash("No changes recorded for this work (it changed no files, or ran on another machine)", cx); return };
         let mut files: Vec<(String, String)> = vec![]; for c in &cps { for f in &c.2 { if !files.iter().any(|x| x.0 == f.0) { files.push(f.clone()); } } }
         self.review = Some(crate::ui::review::ReviewReq { title: item.title.chars().take(60).collect(), cwd: self.cwd_for(&sid), a: first.0, b: Some(last.1), files, wt_sid: None });
@@ -383,7 +384,7 @@ impl Workspace {
             "closed" => tell(self, "Pull request closed", &name, cx),
             _ => {}
         }
-        self.persist(); cx.notify();
+        self.persist(); self.redraw(VIEW, cx);
     }
     /// Fix CI: the failing checks' names and the end of their logs go back to the session that did it, as a new task
     /// (its report comes to the Inbox; "Push to pull request" sends the fix).

@@ -1,11 +1,12 @@
 //! The Claude sessions of the workspace: a 1:1 port of the session actions in src/lib/store.ts (send, queue, stop,
 //! answer cards, modes, engines, model/effort, restart, fork, rewind, `!` commands, checkpoints, turn end) and of the
 //! event routing (wireClaude / applyEv / cliQueue / onTurnEnd).
-use crate::core::claude::{self, Ev, Msg, Tool, ToolState, Usage};
+use crate::core::claude::{self, Ev, Msg, Msgs, Tool, ToolState, Usage};
 use crate::core::engine::{EngineEv, StartOpts};
 use crate::core::files;
 use crate::core::session::{self, Convo, Status};
 use crate::core::store::{self, Project, Session};
+use crate::ui::parts::{Part, Parts, BOX, OVER, TALK};
 use crate::ui::shell::Workspace;
 use futures::channel::oneshot;
 use gpui_kit::{Context, Window};
@@ -92,12 +93,13 @@ pub struct Live {
     /// (`Workspace::acct_id`; a token's limits come only this way, two accounts never show each other's), and what the
     /// machine of a remote session said
     pub plan_book: std::path::PathBuf,
-    pub drafts: HashMap<String, String>,
+    /// what stands in each chat's message box, not sent (changed only by `put_draft`), and the chats typed in since it was
+    /// saved
+    pub drafts: HashMap<String, String>, pub typed: HashSet<String>,
     pub dirty: bool,
     /// how many times each session was changed: its conversation view redraws when this moves
     pub sess_ver: HashMap<String, u64>,
     /// conversations drawn since the last spinner step
-    pub lists_shown: HashSet<String>,
     /// the chat whose text can be selected now (the one the pointer is over); the others side by side take no part
     pub sel_pane: Option<String>,
     /// UI tests (no Claude): the lines that would have been written
@@ -156,23 +158,14 @@ fn blank(w: &Workspace, title: String) -> Session {
     Session { id: store::uid(), title, mode: st.start_mode().into(), model_pref: Some(st.model.clone()).filter(|m| !m.is_empty()), effort: Some(st.effort.clone()).filter(|e| !e.is_empty()),
         convo: Convo::default(), ..Default::default() }
 }
-fn slim(msgs: &[Msg]) -> Vec<Msg> {
-    msgs.iter().map(|m| match m {
-        Msg::Tool(t) => { let mut t = t.clone(); t.input = None; t.t0 = None; t.open = false; t.result = t.result.map(|r| r.chars().take(1500).collect()); let k = slim(&t.kids); t.kids = k[k.len().saturating_sub(30)..].to_vec(); Msg::Tool(t) }
-        Msg::User { text, .. } => Msg::User { text: text.clone(), images: vec![] },
-        Msg::Text { text, .. } => Msg::Text { text: text.clone(), streaming: false, open: false },
-        Msg::Thinking { text, ms, .. } => Msg::Thinking { text: text.chars().take(4000).collect(), streaming: false, open: false, ms: *ms, t0: None },
-        x => x.clone(),
-    }).collect()
-}
-/// What is kept across restarts (store.ts subscribe → localStorage): the last 200 messages, slimmed.
+/// What is kept across restarts, without what only this run needs. (0.18.1) A copy costs nothing much: the messages
+/// are shared (core/msgs.rs), and the saver (core/chatstore.rs) cuts and writes those that changed, on its own thread.
 pub fn slim_saved(s: &store::Saved) -> store::Saved {
     let mut s = s.clone();
     for p in &mut s.projects { for x in &mut p.sessions {
         x.queue.clear(); x.restart = false; x.convo.suggestion = None; x.convo.thinking_tokens = None; x.convo.compacting = false; x.convo.compact_t0 = None; x.convo.retry = None;
         if matches!(x.convo.status, Status::Working | Status::Waiting) { x.convo.status = Status::Idle; }
         x.convo.turn_t0 = None;
-        let n = x.convo.msgs.len(); x.convo.msgs = slim(&x.convo.msgs[n.saturating_sub(200)..]);
     } }
     s
 }
@@ -244,7 +237,10 @@ impl Workspace {
             cx.spawn(async move |w, cx| { let ok = cx.background_executor().spawn({ let s3 = s2.clone(); async move { crate::core::remote::call(&cwd, "sess_forget", json!({ "sid": s3, "wt": open_wt })).is_ok() } }).await; if ok { let _ = w.update(cx, |w, _| { w.chat.remote_closed.remove(&s2); }); } }).detach();
         }
         self.kill(sid);
-        self.panes_ui.remove(sid);
+        // text that was not sent waits for its conversation to be opened again (one never begun cannot be)
+        let unsent = self.sess(sid).filter(|s| s.convo.cli_id.is_some() && !self.draft(sid).trim().is_empty()).cloned();
+        match (unsent, self.proj_of(sid).map(|p| p.root.clone())) { (Some(s), Some(root)) => self.saved.put_away(&root, false, &s), _ => { self.chat.drafts.remove(sid); } }
+        self.panes_ui.remove(sid); self.parts_forget(sid);
         if let Some(q) = self.project_mut() {
             // its rows in Agents keep the way back to work that is not merged
             if let Some(w) = &left { crate::core::team::keep_worktree(&mut q.inbox, sid, w); }
@@ -300,12 +296,12 @@ impl Workspace {
             Some("control_response") => {
                 let rid = l["response"]["request_id"].as_str().unwrap_or("");
                 let ok = l["response"]["response"]["behavior"].as_str() != Some("deny");
-                for m in s.convo.msgs.iter_mut() { match m {
-                    Msg::Ask { id, state, answers, .. } if id == rid => { *state = claude::AskState::Answered; if answers.is_none() { *answers = Some(Default::default()); } }
-                    Msg::Plan { id, state, .. } if id == rid => { *state = if ok { claude::PlanState::Approved } else { claude::PlanState::Rejected }; }
-                    Msg::Perm { id, state, .. } if id == rid => { *state = if ok { claude::PermState::Allowed } else { claude::PermState::Denied }; }
+                s.convo.msgs.each_mut(|m| m.is_card(rid), |m| match m {
+                    Msg::Ask { state, answers, .. } => { *state = claude::AskState::Answered; if answers.is_none() { *answers = Some(Default::default()); } }
+                    Msg::Plan { state, .. } => { *state = if ok { claude::PlanState::Approved } else { claude::PlanState::Rejected }; }
+                    Msg::Perm { state, .. } => { *state = if ok { claude::PermState::Allowed } else { claude::PermState::Denied }; }
                     _ => {}
-                } }
+                });
                 let pending = s.convo.msgs.iter().any(|m| matches!(m, Msg::Perm { state: claude::PermState::Pending, .. } | Msg::Ask { state: claude::AskState::Pending, .. } | Msg::Plan { state: claude::PlanState::Pending, .. }));
                 if s.convo.status == Status::Waiting && !pending { s.convo.status = Status::Working; }
             }
@@ -313,23 +309,24 @@ impl Workspace {
         }
     }
     /// (0.11.0) After a restart, each session on this device shows its whole conversation again from Claude Code's own
-    /// transcript (the one source, as the CLI and VS Code read it), not only the last messages Tern kept. Taken only when
-    /// the transcript ends with the same message the kept copy does (never another conversation).
+    /// transcript (the one source, as the CLI reads it), not only the last messages Tern kept. Taken only when
+    /// the transcript ends with the same message the kept copy does (never another conversation), or when nothing was kept
+    /// (0.18.1: the kept messages could not be read).
     pub fn restore_from_transcripts(&mut self, cx: &mut Context<Self>) {
-        let list: Vec<(String, String, String, Option<String>)> = self.saved.projects.iter().flat_map(|p| p.sessions.iter().map(move |s| (p, s)))
+        let list: Vec<(String, String, String, Option<String>, bool)> = self.saved.projects.iter().flat_map(|p| p.sessions.iter().map(move |s| (p, s)))
             .filter(|(p, s)| !crate::core::remote::is_remote(&cwd_of(p, Some(s))) && s.convo.cli_id.is_some())
-            .map(|(p, s)| (s.id.clone(), cwd_of(p, Some(s)), s.convo.cli_id.clone().unwrap_or_default(), last_user(&s.convo.msgs))).collect();
+            .map(|(p, s)| (s.id.clone(), cwd_of(p, Some(s)), s.convo.cli_id.clone().unwrap_or_default(), last_user(&s.convo.msgs), !s.convo.msgs.is_empty())).collect();
         if list.is_empty() { return }
         cx.spawn(async move |w, cx| {
             let got = cx.background_executor().spawn(async move {
-                list.into_iter().filter_map(|(sid, cwd, cid, last)| { let lines = crate::core::files::transcript(&cwd, &cid); if lines.is_empty() { return None } let m = claude::msgs_from_transcript(&lines, &cwd); (last.is_some() && last_user(&m) == last).then_some((sid, m)) }).collect::<Vec<_>>()
+                list.into_iter().filter_map(|(sid, cwd, cid, last, kept)| { let lines = crate::core::files::transcript(&cwd, &cid); if lines.is_empty() { return None } let m = claude::msgs_from_transcript(&lines, &cwd); (last_user(&m) == last || (last.is_none() && !kept)).then_some((sid, m)) }).collect::<Vec<_>>()
             }).await;
-            let _ = w.update(cx, |w, cx| { for (sid, m) in got { if let Some(s) = w.sess_mut(&sid) { if m.len() >= s.convo.msgs.len() && !matches!(s.convo.status, Status::Working | Status::Waiting) { s.convo.msgs = m; } } } cx.notify(); });
+            let _ = w.update(cx, |w, cx| { for (sid, m) in got { if let Some(s) = w.sess_mut(&sid) { let m = with_newer(&s.convo.msgs, m); if m.len() >= s.convo.msgs.len() && !matches!(s.convo.status, Status::Working | Status::Waiting) { s.convo.msgs = m; } } } cx.notify(); });
         }).detach();
     }
     /// Some of a remote session's output was dropped while this window was away (the machine keeps only so much): its
     /// conversation is read again from Claude's transcript there.
-    fn remote_reload(&mut self, sid: &str, cx: &mut Context<Self>) {
+    pub(crate) fn remote_reload(&mut self, sid: &str, cx: &mut Context<Self>) {
         let cwd = self.cwd_for(sid);
         let Some(cid) = self.sess(sid).and_then(|s| s.convo.cli_id.clone()) else { return };
         let sid = sid.to_string();
@@ -339,7 +336,7 @@ impl Workspace {
             if let Some(m) = msgs { let _ = w.update(cx, |w, cx| { if let Some(s) = w.sess_mut(&sid) {
                 // what the transcript cannot have: questions still waiting, and the message being written
                 let keep: Vec<Msg> = s.convo.msgs.iter().filter(|x| matches!(x, Msg::Perm { state: claude::PermState::Pending, .. } | Msg::Ask { state: claude::AskState::Pending, .. } | Msg::Plan { state: claude::PlanState::Pending, .. } | Msg::Text { open: true, .. } | Msg::Thinking { open: true, .. })).cloned().collect();
-                s.convo.msgs = m;
+                s.convo.msgs = with_newer(&s.convo.msgs, m);
                 s.convo.msgs.extend(keep);
             } cx.notify(); }); }
         }).detach();
@@ -456,7 +453,7 @@ impl Workspace {
     pub fn stop(&mut self, sid: &str, cx: &mut Context<Self>) {
         if !self.chat.live.contains(sid) { if let Some(s) = self.sess_mut(sid) { s.convo.status = Status::Idle; } cx.notify(); return }
         let _ = self.engines.write(sid, &control(json!({ "subtype": "interrupt" })).to_string());
-        fn walk(l: &[Msg], out: &mut Vec<String>) { for m in l { if let Msg::Tool(t) = m { if let Some(a) = &t.agent { if a.status == claude::AgentStatus::Running { if let Some(id) = &a.task_id { out.push(id.clone()); } } } walk(&t.kids, out); } } }
+        fn walk(l: &Msgs, out: &mut Vec<String>) { for m in l { if let Msg::Tool(t) = m { if let Some(a) = &t.agent { if a.status == claude::AgentStatus::Running { if let Some(id) = &a.task_id { out.push(id.clone()); } } } walk(&t.kids, out); } } }
         let ids = { let mut v = vec![]; if let Some(s) = self.sess(sid) { walk(&s.convo.msgs, &mut v); v.extend(s.convo.tasks.iter().map(|t| t.id.clone())); } v };
         for tid in ids.into_iter().collect::<HashSet<_>>() { let _ = self.engines.write(sid, &control(json!({ "subtype": "stop_task", "task_id": tid })).to_string()); }
         let generation = *self.chat.turn_gen.get(sid).unwrap_or(&0); let sid = sid.to_string();
@@ -484,7 +481,7 @@ impl Workspace {
             if !crate::core::db::mcp::web_waiting(n) { return }
             crate::core::db::mcp::web_reply(n, Ok(if ok { "allow" } else { "deny" }.into()));
             if let Some(s) = self.sess_mut(sid) {
-                for m in s.convo.msgs.iter_mut() { if let Msg::Perm { id: i, state, note: nt, .. } = m { if i == id { *state = if ok { claude::PermState::Allowed } else { claude::PermState::Denied }; *nt = note.clone(); } } }
+                s.convo.msgs.each_mut(|m| m.is_card(id), |m| if let Msg::Perm { state, note: nt, .. } = m { *state = if ok { claude::PermState::Allowed } else { claude::PermState::Denied }; *nt = note.clone(); });
                 let pending = s.convo.msgs.iter().any(|m| matches!(m, Msg::Perm { state: claude::PermState::Pending, .. } | Msg::Ask { state: claude::AskState::Pending, .. } | Msg::Plan { state: claude::PlanState::Pending, .. }));
                 s.convo.status = if pending { Status::Waiting } else { Status::Working };
             }
@@ -495,12 +492,12 @@ impl Workspace {
         let always = decision == Some("allowAlways");
         if let Some(s) = self.sess_mut(sid) {
             if let Some(m) = new_mode { s.mode = m.to_string(); }
-            for m in s.convo.msgs.iter_mut() { match m {
-                Msg::Ask { id: i, state, answers: a, .. } if i == id => { *state = claude::AskState::Answered; *a = Some(answers.clone().unwrap_or_default()); }
-                Msg::Plan { id: i, state, feedback, .. } if i == id => { *state = if ok { claude::PlanState::Approved } else { claude::PlanState::Rejected }; *feedback = note.clone(); }
-                Msg::Perm { id: i, state, note: n, .. } if i == id => { *state = if ok { claude::PermState::Allowed } else { claude::PermState::Denied }; *n = if always { Some("always".into()) } else { note.clone() }; }
+            s.convo.msgs.each_mut(|m| m.is_card(id), |m| match m {
+                Msg::Ask { state, answers: a, .. } => { *state = claude::AskState::Answered; *a = Some(answers.clone().unwrap_or_default()); }
+                Msg::Plan { state, feedback, .. } => { *state = if ok { claude::PlanState::Approved } else { claude::PlanState::Rejected }; *feedback = note.clone(); }
+                Msg::Perm { state, note: n, .. } => { *state = if ok { claude::PermState::Allowed } else { claude::PermState::Denied }; *n = if always { Some("always".into()) } else { note.clone() }; }
                 _ => {}
-            } }
+            });
             let pending = s.convo.msgs.iter().any(|m| matches!(m, Msg::Perm { state: claude::PermState::Pending, .. } | Msg::Ask { state: claude::AskState::Pending, .. } | Msg::Plan { state: claude::PlanState::Pending, .. }));
             s.convo.status = if pending { Status::Waiting } else { Status::Working };
         }
@@ -514,7 +511,7 @@ impl Workspace {
             .or_else(|| self.claude_up.info.get(&crate::ui::claudeup::machine_of(&self.cwd_for(sid))).map(|i| i.start_mode.clone())).unwrap_or_default() };
         if m.is_empty() || m == "default" { "manual".into() } else { m }
     }
-    /// The person picked a mode with the chip (or ⇧Tab): the last one picked is where new sessions start, as in VS Code.
+    /// The person picked a mode with the chip (or ⇧Tab): the last one picked is where new sessions start.
     /// It counts once a message is sent in it (passing through Auto on the way to Plan is not picking Auto).
     pub fn mode_used(&mut self, sid: &str) {
         if !self.chat.mode_picked.remove(sid) { return }
@@ -641,7 +638,7 @@ impl Workspace {
             None => t.input.as_ref().is_some_and(|i| i["run_in_background"].as_bool() == Some(true)),
         }) || t.kids.iter().any(bg), _ => false } }
         let from = self.chat.proc_from.get(sid).copied().unwrap_or(0).min(s.convo.msgs.len());
-        s.convo.msgs[from..].iter().any(bg)
+        s.convo.msgs.iter().skip(from).any(bg)
     }
     /// Restart now, even if background work stops with it (you said so).
     pub fn restart_now(&mut self, sid: &str, cx: &mut Context<Self>) {
@@ -708,13 +705,13 @@ impl Workspace {
     /// `!command`: run it in the session's folder and show the output as a tool card (Claude is not involved).
     pub fn run_shell_in_chat(&mut self, sid: &str, cmd: String, cx: &mut Context<Self>) {
         let id = format!("sh-{}", store::uid()); let cwd = self.cwd_for(sid);
-        let card = |st: ToolState, result: Option<String>| Msg::Tool(Box::new(Tool { raw: None, id: id.clone(), name: "Bash".into(), summary: format!("!{cmd}"), input: Some(json!({ "command": cmd })), diff: None, state: st, result, t0: Some(claude::now_ms()), ms: None, open: false, agent: None, kids: vec![] }));
+        let card = |st: ToolState, result: Option<String>| Msg::Tool(Box::new(Tool { raw: None, id: id.clone(), name: "Bash".into(), summary: format!("!{cmd}"), input: Some(json!({ "command": cmd })), diff: None, state: st, result, t0: Some(claude::now_ms()), ms: None, open: false, agent: None, kids: Default::default() }));
         if let Some(s) = self.sess_mut(sid) { s.convo.msgs.push(Msg::User { text: format!("!{cmd}"), images: vec![] }); s.convo.msgs.push(card(ToolState::Run, None)); }
         cx.notify();
         let (sid, c2) = (sid.to_string(), cmd.clone());
         cx.spawn(async move |w, cx| {
             let out = cx.background_executor().spawn(async move { files::shell_exec(&cwd, &c2).unwrap_or_else(|e| format!("Error: {e}")) }).await;
-            let _ = w.update(cx, |w, cx| { if let Some(s) = w.sess_mut(&sid) { for m in s.convo.msgs.iter_mut() { if let Msg::Tool(t) = m { if t.id == id { t.state = ToolState::Done; t.result = Some(if out.trim().is_empty() { "(no output)".into() } else { out.trim().to_string() }); } } } } cx.notify(); });
+            let _ = w.update(cx, |w, cx| { if let Some(s) = w.sess_mut(&sid) { s.convo.msgs.each_mut(|m| matches!(m, Msg::Tool(t) if t.id == id), |m| if let Msg::Tool(t) = m { t.state = ToolState::Done; t.result = Some(if out.trim().is_empty() { "(no output)".into() } else { out.trim().to_string() }); }); } cx.notify(); });
         }).detach();
     }
     /// Branch the conversation (claude --fork-session): a new session continuing from this one's history.
@@ -722,27 +719,28 @@ impl Workspace {
         let Some(s) = self.sess(sid).cloned() else { return };
         if s.convo.cli_id.is_none() { self.flash("Nothing to fork yet", cx); return }
         let mut f = blank(self, format!("↳ {}", s.title).chars().take(32).collect());
-        let msgs: Vec<Msg> = s.convo.msgs.iter().filter(|m| !matches!(m, Msg::Checkpoint { .. })).cloned().collect();
-        f.convo.msgs = msgs[msgs.len().saturating_sub(200)..].to_vec(); f.convo.cli_id = s.convo.cli_id.clone(); f.fork = true; f.mode = s.mode.clone(); f.model_pref = s.model_pref.clone();
+        let mut msgs = s.convo.msgs.clone(); msgs.retain(|m| !matches!(m, Msg::Checkpoint { .. }));
+        f.convo.msgs = msgs.tail(200); f.convo.cli_id = s.convo.cli_id.clone(); f.fork = true; f.mode = s.mode.clone(); f.model_pref = s.model_pref.clone();
         f.effort = s.effort.clone(); f.cwd = s.cwd.clone(); f.wt = s.wt.clone(); f.convo.usage = s.convo.usage; f.convo.ctx = s.convo.ctx; f.convo.window = s.convo.window; f.convo.info = s.convo.info.clone();
         let id = f.id.clone();
         if let Some(p) = self.saved.projects.iter_mut().find(|p| p.sessions.iter().any(|x| x.id == sid)) { p.sessions.push(f); }
         self.set_session(&id, cx); self.show_claude = true;
     }
-    pub fn resume_session(&mut self, cli_id: &str, title: &str, msgs: Vec<Msg>, cwd: &str, cx: &mut Context<Self>) {
-        if let Some(open) = self.project().and_then(|p| p.sessions.iter().find(|x| x.convo.cli_id.as_deref() == Some(cli_id)).map(|x| x.id.clone())) { self.set_session(&open, cx); return }
+    pub fn resume_session(&mut self, cli_id: &str, title: &str, msgs: Msgs, cwd: &str, cx: &mut Context<Self>) {
+        if let Some(open) = self.project().and_then(|p| p.sessions.iter().find(|x| x.convo.cli_id.as_deref() == Some(cli_id)).map(|x| x.id.clone())) { self.unsent_back(cli_id, &open, cx); self.set_session(&open, cx); return }
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         let mut s = blank(self, title.chars().take(32).collect()); s.convo.msgs = msgs; s.convo.cli_id = Some(cli_id.to_string());
         let c = cwd.trim_end_matches('/'); s.cwd = (c != root && !c.is_empty()).then(|| c.to_string());
         let id = s.id.clone();
         if let Some(p) = self.project_mut() { p.sessions.push(s); }
+        self.unsent_back(cli_id, &id, cx);
         self.set_session(&id, cx); self.show_claude = true;
     }
     /// Go back to just before one of your messages (and optionally put the files back as they were then).
     pub fn rewind_session(&mut self, sid: &str, idx: usize, with_files: bool, cx: &mut Context<Self>) {
         let Some(s) = self.sess(sid).cloned() else { return };
         let Some(Msg::User { text: target, .. }) = s.convo.msgs.get(idx).cloned() else { return };
-        let keep = s.convo.msgs[..idx].iter().filter(|m| matches!(m, Msg::User { text, .. } if !text.starts_with('!'))).count();
+        let keep = s.convo.msgs.iter().take(idx).filter(|m| matches!(m, Msg::User { text, .. } if !text.starts_with('!'))).count();
         if with_files {
             let cps: Vec<usize> = s.convo.msgs.iter().enumerate().filter(|(i, m)| *i > idx && matches!(m, Msg::Checkpoint { restored: false, .. })).map(|(i, _)| i).rev().collect();
             for i in cps { self.restore_checkpoint(sid, i, cx); }
@@ -840,10 +838,30 @@ impl Workspace {
         if let Some(s) = self.sess_mut(sid) { if !s.add_dirs.iter().any(|d| d == dir) { s.add_dirs.push(dir.to_string()); } }
         self.restart_session(sid, cx);
     }
+    /// What stands in a chat's message box now (kept with the chat: core/chatstore.rs).
+    pub fn put_draft(&mut self, sid: &str, text: String) {
+        if self.chat.drafts.get(sid).map_or("", |x| x) == text { return }
+        self.chat.drafts.insert(sid.to_string(), text); self.chat.typed.insert(sid.to_string());
+    }
+    /// What was typed since it was last asked, to save. `n`: the seconds counted. A long text (a pasted file) waits a
+    /// second more for each 64 KB, so typing under it writes no more than that a second; a sent or cleared one never does.
+    pub fn drafts_due(&mut self, n: u64) -> Vec<(String, String)> {
+        let d = &self.chat.drafts; let mut due = vec![];
+        self.chat.typed.retain(|sid| { let t = d.get(sid).map_or("", |x| x); let now = n % (1 + t.len() as u64 / 65_536) == 0; if now { due.push((sid.clone(), t.to_string())); } !now });
+        due
+    }
+    /// The conversation `cli_id` was closed with text that was not sent: it is in the box of `sid`, which has it now.
+    fn unsent_back(&mut self, cli_id: &str, sid: &str, cx: &mut Context<Self>) {
+        let Some(i) = self.saved.unsent.iter().rposition(|u| u.session.convo.cli_id.as_deref() == Some(cli_id)) else { return };
+        if !self.draft(sid).trim().is_empty() { return }
+        let old = self.saved.unsent.remove(i).session.id;
+        if let Some(t) = self.chat.drafts.remove(&old) { self.set_draft(sid, t, cx); }
+        self.persist();
+    }
     pub fn set_draft(&mut self, sid: &str, text: String, cx: &mut Context<Self>) {
-        self.chat.drafts.insert(sid.to_string(), text.clone());
+        self.put_draft(sid, text.clone());
         if let Some(ui) = self.panes_ui.get(sid) { ui.pending_text.replace(Some(text)); }
-        cx.notify();
+        self.redraw(self.chat_parts(), cx);
     }
 
     // ---------------------------------------------------------------- events from Claude
@@ -901,8 +919,24 @@ impl Workspace {
         if crate::core::remote::is_remote(&self.cwd_for(&id)) && crate::core::remote::proto::turn_line(&line) { if let Some(s) = self.sess_mut(&id) { s.remote_rev += 1; } }
         self.touch(&id);
         let cwd = self.cwd_for(&id);
-        for ev in claude::parse(&line, &cwd) { self.apply_ev(&id, ev, window, cx); }
-        cx.notify();
+        let evs = claude::parse(&line, &cwd);
+        if evs.is_empty() { return }
+        // (0.18.1) what Claude writes, many times a second, changes its conversation only; the rest of the window is drawn
+        // again when more than that happens (it starts, ends, asks, edits files)
+        let only = evs.iter().all(|e| matches!(e, Ev::Delta { .. } | Ev::Start { .. } | Ev::Stop | Ev::ToolInput { .. } | Ev::ThinkingTokens { .. } | Ev::Agent { .. } | Ev::Rate { .. }));
+        // (and its words touch nothing of the message box: its agents, its counters)
+        let words = evs.iter().all(|e| matches!(e, Ev::Delta { .. } | Ev::Stop | Ev::ToolInput { .. } | Ev::ThinkingTokens { .. }));
+        let was = self.sess(&id).map(|s| s.convo.status);
+        let text = evs.iter().all(|e| matches!(e, Ev::Delta { block: claude::Block::Text, .. })) && self.talk_at_its_end(&id, cx);
+        for ev in evs { self.apply_ev(&id, ev, window, cx); }
+        // more text for the message at the end of the screen goes to its text view at once. The view reads it in the
+        // background, then has its conversation drawn: telling it here too would draw every word twice
+        let said = text && self.sess(&id).is_some_and(|s| { let l = &s.convo.msgs; let n = l.len(); matches!(l.last(), Some(Msg::Text { text, .. }) if super::rows::md_said(&id, n - 1, text, cx)) });
+        if said { self.talk_is_told(&id, cx); }
+        if only && self.sess(&id).map(|s| s.convo.status) == was {
+            let p = if words { self.chat_parts().but(BOX).but(Parts::of(Part::Claude)).but(OVER) } else { self.chat_parts() };
+            self.redraw_in(&id, if said { p.but(TALK) } else { p }, cx);
+        } else { cx.notify(); }
     }
     /// One event into the session, and what follows from it: files touched, notifications, end of turn.
     pub fn apply_ev(&mut self, id: &str, ev: Ev, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1024,7 +1058,41 @@ impl Workspace {
 }
 
 /// (0.11.0) The last message the person wrote in a conversation (to tell that a transcript is the same conversation).
-fn last_user(msgs: &[Msg]) -> Option<String> { msgs.iter().rev().find_map(|m| if let Msg::User { text, .. } = m { Some(text.trim().to_string()) } else { None }) }
+fn last_user(msgs: &Msgs) -> Option<String> { msgs.iter().rev().find_map(|m| if let Msg::User { text, .. } = m { Some(text.trim().to_string()) } else { None }) }
+
+/// (0.18.1) A conversation read again from Claude's transcript, with the messages of `old` only a newer Tern knows (the
+/// transcript has none of them for this one): each stays at the end of the turn it was in, counted from the last.
+pub(crate) fn with_newer(old: &Msgs, new: Msgs) -> Msgs {
+    if !old.iter().any(|m| matches!(m, Msg::Newer(_))) { return new }
+    let is_user = |m: &std::sync::Arc<Msg>| matches!(**m, Msg::User { .. });
+    let (mut out, mut turn): (Vec<std::sync::Arc<Msg>>, usize) = (new.shared().to_vec(), 0);
+    for m in old.shared().iter().rev() {
+        if is_user(m) { turn += 1; continue }
+        if !matches!(**m, Msg::Newer(_)) { continue }
+        // before what is already kept of that turn (they come last first), else at its end
+        let end = if turn == 0 { out.len() } else { out.iter().enumerate().rev().filter(|(_, m)| is_user(m)).nth(turn - 1).map_or(0, |x| x.0) };
+        let kept = out[..end].iter().rev().take_while(|m| matches!(***m, Msg::Newer(_))).count();
+        out.insert(end - kept, m.clone());
+    }
+    out.into()
+}
+#[cfg(test)]
+mod newer_tests {
+    use super::*;
+    /// (0.18.1, review) The conversation read again from the transcript keeps what only a newer Tern knows, in its turn.
+    #[test]
+    fn a_transcript_read_again_keeps_what_a_newer_tern_wrote() {
+        let user = |t: &str| Msg::User { text: t.into(), images: vec![] };
+        let text = |t: &str| Msg::Text { text: t.into(), streaming: false, open: false };
+        let newer = |n: u32| Msg::Newer(json!({"kind": "canvas", "n": n}));
+        let old: Msgs = vec![newer(0), user("one"), text("a"), newer(1), newer(2), user("two"), newer(3), text("b")].into();
+        let new = || -> Msgs { vec![user("zero"), text("z"), user("one"), text("a"), text("a2"), user("two"), text("b")].into() };
+        let words = |m: &Msgs| m.iter().map(|m| match m { Msg::User { text, .. } | Msg::Text { text, .. } => text.clone(), Msg::Newer(v) => v["n"].to_string(), _ => "?".into() }).collect::<Vec<_>>().join(" ");
+        assert_eq!(words(&with_newer(&old, new())), "zero z 0 one a a2 1 2 two b 3");
+        assert_eq!(words(&with_newer(&new(), new())), words(&new()));
+        assert_eq!(words(&with_newer(&old, Msgs::new())), "0 1 2 3", "nothing lost when the transcript has no such turn");
+    }
+}
 
 /// (0.14.1) A control request's answer: true when Claude Code confirmed it; false when it refused, is gone, or did not
 /// answer within 8 seconds (the UI never waits silently).

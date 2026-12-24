@@ -93,7 +93,12 @@ pub enum Status { Starting, Running, Missing(String), Error(String), Stopped,
 pub enum Event { Diagnostics(String, Vec<lsp_types::Diagnostic>), Status(String, String, Status), ApplyEdit(Value) }
 
 pub struct Server {
-    stdin: Mutex<Box<dyn Write + Send>>,
+    /// what goes to it, in order: a thread of its own writes it (0.18.1). A server that does not read yet (starting, or
+    /// busy with a big file) keeps that thread waiting, never the one that asks (the window's, while typing).
+    out: Arc<Queue>,
+    /// what waits for its answer to `initialize` (nothing may be sent before it); None: it answered. The files are not in
+    /// it: each is opened then with its text of that moment, whatever was typed meanwhile (`begin`).
+    held: Mutex<Option<Vec<Value>>>,
     child: Mutex<Option<Child>>,
     /// a server on another Mac: (its ID, the process id there)
     remote: Option<(String, String)>,
@@ -107,7 +112,7 @@ pub struct Server {
     lost_seen: std::sync::atomic::AtomicU64,
     /// (0.9.1 review) per edit-making request (formatting, rename, code actions) in flight: the file and its version
     /// when it was sent; edits that come for an older text are refused or pinned to the version they were made for
-    asked: Arc<Mutex<HashMap<i64, (String, i32, &'static str)>>>,
+    asked: Arc<Mutex<HashMap<i64, Asked>>>,
     pub label: &'static str,
     /// stopped by Tern (idle, project closed): its end is no crash
     stopping: std::sync::atomic::AtomicBool,
@@ -119,6 +124,58 @@ pub struct Server {
     /// its settings (answers to `workspace/configuration`)
     settings: Value,
 }
+/// What waits to be written to a server (0.18.1). It stays small whatever the server does: a whole text of a file takes the
+/// place of an older one that nothing asked about, and a server that lets more than `most` pile up hangs: it is ended
+/// (`hung`) and started again as after a crash, its open files given as they are then.
+struct Queue { list: Mutex<Queued>, more: std::sync::Condvar, most: usize, hung: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> }
+#[derive(Default)]
+struct Queued { msgs: std::collections::VecDeque<(Value, usize)>, bytes: usize, ended: bool }
+/// (a `didOpen` does not count: there is one per open file)
+const QUEUE_MOST: usize = 32 << 20;
+/// About how many bytes a message takes.
+fn weight(v: &Value) -> usize { match v { Value::String(s) => s.len() + 24, Value::Array(a) => a.iter().map(weight).sum::<usize>() + 24, Value::Object(o) => o.iter().map(|(k, x)| k.len() + 24 + weight(x)).sum::<usize>() + 24, _ => 24 } }
+/// The file whose whole text this `didChange` brings.
+fn whole_text_of(m: &Value) -> Option<&str> {
+    if m["method"] != "textDocument/didChange" { return None }
+    let c = m["params"]["contentChanges"].as_array()?; if c.len() != 1 || c[0].get("range").is_some() { return None }
+    m["params"]["textDocument"]["uri"].as_str()
+}
+impl Queue {
+    fn new(most: usize) -> Arc<Self> { Arc::new(Self { list: Default::default(), more: Default::default(), most, hung: Default::default() }) }
+    /// `asked`: whether someone still waits for a request's answer.
+    fn put(&self, msg: Value, asked: impl Fn(i64) -> bool) {
+        let mut q = self.list.lock().unwrap(); if q.ended { return }
+        if let Some(uri) = whole_text_of(&msg) {
+            // back to the last thing that needs the text of its moment: a request someone waits for, or this file saved,
+            // closed or opened
+            let mut i = q.msgs.len();
+            while i > 0 {
+                let m = &q.msgs[i - 1].0; let id = m["id"].as_i64().filter(|_| m.get("method").is_some());
+                if id.is_some_and(&asked) { break }
+                let here = m["params"]["textDocument"]["uri"].as_str() == Some(uri);
+                if here && id.is_none() && m["method"] != "textDocument/didChange" { break }
+                // (a request nobody waits for any more goes too)
+                if here || id.is_some() { let gone = q.msgs.remove(i - 1); q.bytes -= gone.map_or(0, |g| g.1); }
+                i -= 1;
+            }
+        }
+        let n = if msg["method"] == "textDocument/didOpen" { 0 } else { weight(&msg) };
+        q.msgs.push_back((msg, n)); q.bytes += n;
+        if q.bytes > self.most { *q = Queued { ended: true, ..Default::default() }; drop(q); if let Some(f) = self.hung.get() { f(); } }
+        self.more.notify_one();
+    }
+    /// The next one, when there is one; None: the server is let go.
+    fn next(&self) -> Option<Value> {
+        let mut q = self.list.lock().unwrap();
+        loop { if let Some((m, n)) = q.msgs.pop_front() { q.bytes -= n; return Some(m) } if q.ended { return None } q = self.more.wait(q).unwrap(); }
+    }
+    fn over(&self) -> bool { self.list.lock().unwrap().ended }
+    /// Nothing more comes (what is there is still written).
+    fn end(&self) { self.list.lock().unwrap().ended = true; self.more.notify_one(); }
+    /// Nothing can be written any more: nothing is kept.
+    fn stop(&self) { *self.list.lock().unwrap() = Queued { ended: true, ..Default::default() }; self.more.notify_one(); }
+}
+impl Drop for Server { fn drop(&mut self) { self.out.end(); } }
 /// Change every value that is a file URI (a whole string), wherever it is in a message.
 fn map_uris(v: Value, f: &dyn Fn(&str) -> Option<String>) -> Value {
     match v {
@@ -214,29 +271,92 @@ pub fn edit_versions(edit: &Value) -> Vec<(String, Option<i64>)> {
     out
 }
 
+/// A file, its version and what was asked about it (see `answered`).
+type Asked = (String, i32, &'static str);
+/// Who waits for an answer.
+type Waiting = Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>;
+// The locks of a server, in the order they are taken: `docs`, `held`, its queue, `pending`, `asked`. Never one while a later one
+// is held: the window's thread (`sync`) and the one that reads the server would wait for each other for ever.
 impl Server {
-    fn send(&self, msg: Value) {
-        // to a server on another Mac: its own paths
-        let msg = match &self.remote { Some((id, _)) => { let from = format!("file:///tern-remote/{id}/"); map_uris(msg, &|u| u.strip_prefix(from.as_str()).map(|r| format!("file:///{r}"))) } None => msg };
-        let mut s = self.stdin.lock().unwrap(); let _ = s.write_all(&frame(&msg)); let _ = s.flush();
+    /// Sent now (its turn in the queue), also before it answered `initialize`.
+    fn send(&self, msg: Value) { self.out.put(msg, |id| self.pending.lock().unwrap().get(&id).is_some_and(|w| !w.is_canceled())); }
+    /// Sent when it takes messages: at once, or after its answer to `initialize`.
+    fn say(&self, msg: Value) { if self.out.over() { return } let mut h = self.held.lock().unwrap(); match h.as_mut() {
+        Some(v) => { if v.len() >= 256 { let p = self.pending.lock().unwrap(); v.retain(|m| m["id"].as_i64().is_none_or(|i| p.get(&i).is_some_and(|w| !w.is_canceled()))); } v.push(msg) }
+        None => self.send(msg) } }
+    /// Writes to a server what is sent to it, until the server is let go (its input closes then).
+    fn writer(q: Arc<Queue>, mut stdin: Box<dyn Write + Send>, machine: Option<String>) {
+        std::thread::spawn(move || {
+            // to a server on another machine: its own paths
+            let from = machine.map(|id| format!("file:///tern-remote/{id}/"));
+            while let Some(msg) = q.next() {
+                let msg = match &from { Some(f) => map_uris(msg, &|u| u.strip_prefix(f.as_str()).map(|r| format!("file:///{r}"))), None => msg };
+                if stdin.write_all(&frame(&msg)).and_then(|_| stdin.flush()).is_err() { q.stop(); return }
+            }
+        });
     }
-    pub fn notify(&self, method: &str, params: Value) { self.send(json!({"jsonrpc": "2.0", "method": method, "params": params})); }
+    /// It answered `initialize` (`ok`: it runs): it is told so, then every open file as it is now, then what waited.
+    fn begin(&self, ok: bool) {
+        let d = self.docs.lock().unwrap(); let mut h = self.held.lock().unwrap();
+        let Some(waited) = h.take() else { return };
+        let note = |method: &str, params: Value| self.send(json!({"jsonrpc": "2.0", "method": method, "params": params}));
+        if ok {
+            note("initialized", json!({}));
+            if !self.settings.is_null() { note("workspace/didChangeConfiguration", json!({"settings": self.settings})); }
+        }
+        for (u, doc) in d.iter() { note("textDocument/didOpen", json!({"textDocument": {"uri": u, "languageId": doc.lang, "version": doc.version, "text": doc.text}})); }
+        for m in waited { self.send(m); }
+    }
+    pub fn notify(&self, method: &str, params: Value) { self.say(json!({"jsonrpc": "2.0", "method": method, "params": params})); }
     pub fn request(&self, method: &str, params: Value) -> oneshot::Receiver<Result<Value, String>> {
         let id = self.next.fetch_add(1, Ordering::Relaxed); let (tx, rx) = oneshot::channel();
         if let (Some(m), Some(u)) = (EDIT_REQUESTS.iter().find(|m| **m == method), params["textDocument"]["uri"].as_str()) {
             let v = self.docs.lock().unwrap().get(u).map(|d| d.version);
             if let Some(v) = v { self.asked.lock().unwrap().insert(id, (u.to_string(), v, m)); }
         }
-        self.pending.lock().unwrap().insert(id, tx);
-        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        { let mut p = self.pending.lock().unwrap();
+          // (0.18.1) a server that does not answer: the questions nobody waits for any more are forgotten
+          if p.len() >= 256 { p.retain(|_, w| !w.is_canceled()); self.asked.lock().unwrap().retain(|i, _| *i == id || p.contains_key(i)); }
+          p.insert(id, tx); }
+        let m = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        if method == "initialize" { self.send(m); } else { self.say(m); }
+        // (0.18.1) it ended or was stopped: who asks hears it now (looked at after it waits: an end meanwhile clears it)
+        if self.out.over() || self.stopping.load(Ordering::Relaxed) { self.forget(id); }
         rx
     }
+    fn forget(&self, id: i64) { let w = self.pending.lock().unwrap().remove(&id); drop(w); self.asked.lock().unwrap().remove(&id); }
+    /// (0.18.1) It ended: nothing waits for it any more, and what was to be sent goes.
+    fn let_go(&self) {
+        self.out.stop(); if let Some(v) = self.held.lock().unwrap().as_mut() { v.clear(); }
+        self.nobody_waits();
+    }
+    fn nobody_waits(&self) { let w = std::mem::take(&mut *self.pending.lock().unwrap()); drop(w); self.asked.lock().unwrap().clear(); }
+    /// Its answer to request `id`, for who waits. (0.9.1 review) Edits made for an older text than the editor's are never applied.
+    fn answered(srv: &std::sync::Weak<Server>, pending: &Waiting, asked: &Mutex<HashMap<i64, Asked>>, id: i64, m: &Value) {
+        let ctx = asked.lock().unwrap().remove(&id); let w = pending.lock().unwrap().remove(&id); let Some(w) = w else { return };
+        let r = if m.get("error").is_some() { Err(m["error"]["message"].as_str().unwrap_or("error").to_string()) } else {
+            let mut r = m["result"].clone();
+            match ctx { Some((uri, v, method)) => { let now = srv.upgrade().and_then(|s| s.docs.lock().unwrap().get(&uri).map(|d| d.version)); answer_for_version(method, &mut r, &uri, v, now) } None => Ok(r) }
+        };
+        let _ = w.send(r);
+    }
     /// Tell the server about a file's current text (open it the first time; on a change, the range that changed when
-    /// it takes ranges, else the whole text). Sent in order: the documents' lock is held while it goes (two edits
-    /// never reach it the other way round, which would leave its copy wrong).
+    /// it takes ranges, else the whole text). Sent in order: the documents' lock is held while it is put in the queue (two
+    /// edits never reach it the other way round, which would leave its copy wrong). Before it answered `initialize` the
+    /// text is only kept: `begin` opens the file with it.
     pub fn sync(&self, path: &str, lang_id: &str, text: &str) {
         let uri = uri_of(path);
         let mut d = self.docs.lock().unwrap();
+        if self.held.lock().unwrap().is_some() {
+            let now = std::time::Instant::now();
+            match d.get_mut(&uri) {
+                None => { d.insert(uri, Doc { version: 1, text: text.to_string(), lang: lang_id.to_string(), ranged: 0, full_at: now }); }
+                // (a new version: an answer asked for the older text is not taken for this one)
+                Some(doc) if doc.text != text => { doc.version += 1; doc.text = text.to_string(); doc.full_at = now; }
+                _ => {}
+            }
+            return
+        }
         // (0.9.1 review) a send to a server on another machine was lost (the connection dropped): its copies may be
         // wrong, so each open file is opened again with its whole text (a lost didOpen or didClose is put right too)
         if let Some((_, tid)) = &self.remote {
@@ -277,8 +397,8 @@ impl Server {
     pub fn incremental(&self) -> bool { let c = self.caps.lock().unwrap(); let t = &c["textDocumentSync"]; t.as_u64() == Some(2) || t["change"].as_u64() == Some(2) }
     /// The server has this file open (it was told its text).
     pub fn has(&self, path: &str) -> bool { self.docs.lock().unwrap().contains_key(&uri_of(path)) }
-    pub fn close(&self, path: &str) { let uri = uri_of(path); if self.docs.lock().unwrap().remove(&uri).is_some() { self.notify("textDocument/didClose", json!({"textDocument": {"uri": uri}})); } }
-    pub fn saved(&self, path: &str) { let uri = uri_of(path); if self.docs.lock().unwrap().contains_key(&uri) { self.notify("textDocument/didSave", json!({"textDocument": {"uri": uri}})); } }
+    pub fn close(&self, path: &str) { let uri = uri_of(path); let mut d = self.docs.lock().unwrap(); if d.remove(&uri).is_some() && self.held.lock().unwrap().is_none() { self.notify("textDocument/didClose", json!({"textDocument": {"uri": uri}})); } }
+    pub fn saved(&self, path: &str) { let uri = uri_of(path); let d = self.docs.lock().unwrap(); if d.contains_key(&uri) && self.held.lock().unwrap().is_none() { self.notify("textDocument/didSave", json!({"textDocument": {"uri": uri}})); } }
     /// Whether it said it can do something (`documentFormattingProvider`, `codeActionProvider`…).
     pub fn can(&self, cap: &str) -> bool { let c = self.caps.lock().unwrap(); !c[cap].is_null() && c[cap] != false }
     /// A server on another machine: (its machine's ID, Tern's process id for it there).
@@ -286,6 +406,12 @@ impl Server {
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::Relaxed);
         let _ = self.request("shutdown", Value::Null); self.notify("exit", Value::Null);
+        self.kill();
+        // (0.18.1) a program behind a script goes on when it hangs, and its output stays open: its end may never come. What is in
+        // the queue still goes out (`shutdown`, `exit`)
+        self.nobody_waits();
+    }
+    fn kill(&self) {
         if let Some(c) = self.child.lock().unwrap().as_mut() { let _ = c.kill(); }
         if let Some((_, tid)) = &self.remote { super::remote::proc_kill(tid); }
     }
@@ -305,7 +431,7 @@ pub struct Hub { pub servers: Mutex<HashMap<String, Arc<Server>>>, pub status: M
     /// each project's JDK (Settings → Editor; jdtls runs with it)
     pub java_home: Mutex<HashMap<String, String>>,
     /// (0.9.1) Settings → Editor "Rust: check with Clippy": rust-analyzer's `check.command` is `clippy` (its warnings as
-    /// you save), as RustRover's External Linter and VS Code's `rust-analyzer.check.command` do
+    /// you save)
     pub rust_clippy: std::sync::atomic::AtomicBool,
     /// the diagnostics of every file, per server (the Problems list; an editor shows all of a file's)
     pub diags: Mutex<HashMap<String, HashMap<String, Vec<lsp_types::Diagnostic>>>>,
@@ -318,6 +444,8 @@ pub struct Hub { pub servers: Mutex<HashMap<String, Arc<Server>>>, pub status: M
     waiting: Mutex<HashMap<String, Vec<oneshot::Sender<Arc<Server>>>>>,
     /// tests: this program stands in for every language's server (also with `off`)
     #[cfg(test)] pub test_bin: Mutex<Option<PathBuf>>,
+    /// tests: so many bytes waiting for a server mean that it hangs (0: as shipped)
+    #[cfg(test)] pub test_most: std::sync::atomic::AtomicUsize,
     /// tests: helpers are looked for and set up in this folder, with this PATH (never the real ones)
     #[cfg(test)] pub test_install: Mutex<Option<(PathBuf, String)>>,
     /// (0.9.1) why a copy of a server was passed over (too old on PATH: Tern uses its own), per server
@@ -580,30 +708,35 @@ impl Hub {
     /// Talk to a started server: read its messages, initialize it, and keep it.
     #[allow(clippy::too_many_arguments)]
     fn launch(self: &Arc<Self>, key: String, info: Lang, stdin: Box<dyn Write + Send>, stdout: Box<dyn Read + Send>, child: Option<Child>, remote: Option<(String, String)>, root: &str, init: Option<Value>, settings: Value, tx: &UnboundedSender<Event>) -> Arc<Server> {
-        let pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>> = Default::default();
+        let pending: Arc<Waiting> = Default::default();
         let rid = remote.as_ref().map(|r| r.0.clone());
         let pid = child.as_ref().map(|c| c.id());
-        let srv = Arc::new(Server { stdin: Mutex::new(stdin), child: Mutex::new(child), remote, next: AtomicI64::new(1), pending: pending.clone(), docs: Default::default(), lost_seen: Default::default(), asked: Default::default(), label: info.label, stopping: Default::default(), group: info.group, pid, caps: Mutex::new(Value::Null), settings });
+        #[cfg(test)] let most = self.test_most.load(Ordering::Relaxed);
+        #[cfg(not(test))] let most = 0;
+        let out = Queue::new(if most > 0 { most } else { QUEUE_MOST }); Server::writer(out.clone(), stdin, rid.clone());
+        let srv = Arc::new(Server { out: out.clone(), held: Mutex::new(Some(vec![])), child: Mutex::new(child), remote, next: AtomicI64::new(1), pending: pending.clone(), docs: Default::default(), lost_seen: Default::default(), asked: Default::default(), label: info.label, stopping: Default::default(), group: info.group, pid, caps: Mutex::new(Value::Null), settings });
+        // its end is taken in once: its output closed, or it hung (then not on the thread that found out: it holds locks)
+        let end: Arc<dyn Fn() + Send + Sync> = { let (me, s, key, tx, once) = (Arc::downgrade(self), Arc::downgrade(&srv), key.clone(), tx.clone(), std::sync::atomic::AtomicBool::new(false)); let label = info.label;
+            // (forgotten first: who hears that it ended and asks again gets another one)
+            Arc::new(move || if !once.swap(true, Ordering::Relaxed) { if let Some(me) = me.upgrade() { me.ended(&key, &s, label, &tx); } if let Some(s) = s.upgrade() { s.let_go(); } }) };
+        { let (end, s) = (end.clone(), Arc::downgrade(&srv)); let _ = out.hung.set(Box::new(move || { let (end, s) = (end.clone(), s.clone()); std::thread::spawn(move || {
+            if let Some(s) = s.upgrade() { s.kill(); }
+            end();
+        }); })); }
         // read the server's messages
         let (s2, tx2, key2, me, asked) = (Arc::downgrade(&srv), tx.clone(), key.clone(), self.clone(), srv.asked.clone());
         std::thread::spawn(move || {
             let mut r = BufReader::new(stdout);
             loop {
                 let mut len = 0usize;
-                loop { let mut l = String::new(); if r.read_line(&mut l).unwrap_or(0) == 0 { me.ended(&key2, &s2, info.label, &tx2); return } let l = l.trim(); if l.is_empty() { break } if let Some(v) = l.strip_prefix("Content-Length:") { len = v.trim().parse().unwrap_or(0); } }
-                let mut buf = vec![0u8; len]; if r.read_exact(&mut buf).is_err() { me.ended(&key2, &s2, info.label, &tx2); return }
+                loop { let mut l = String::new(); if r.read_line(&mut l).unwrap_or(0) == 0 { end(); return } let l = l.trim(); if l.is_empty() { break } if let Some(v) = l.strip_prefix("Content-Length:") { len = v.trim().parse().unwrap_or(0); } }
+                let mut buf = vec![0u8; len]; if r.read_exact(&mut buf).is_err() { end(); return }
                 let Ok(m) = serde_json::from_slice::<Value>(&buf) else { continue };
                 // from a server on another Mac: its file URIs are that Mac's files here (text that mentions a path is left as it is)
                 let m = match &rid { Some(id) => map_uris(m, &|u| u.strip_prefix("file:///").map(|r| format!("file:///tern-remote/{id}/{r}"))), None => m };
                 let method = m["method"].as_str().unwrap_or("");
                 if let (Some(id), "") = (m["id"].as_i64(), method) { // a response
-                    let ctx = asked.lock().unwrap().remove(&id);
-                    if let Some(w) = pending.lock().unwrap().remove(&id) { let _ = w.send(if m.get("error").is_some() { Err(m["error"]["message"].as_str().unwrap_or("error").to_string()) } else {
-                        let mut r = m["result"].clone();
-                        // (0.9.1 review) edits made for an older text than the editor's are never applied
-                        match ctx { Some((uri, v, method)) => { let now = s2.upgrade().and_then(|s| s.docs.lock().unwrap().get(&uri).map(|d| d.version)); answer_for_version(method, &mut r, &uri, v, now) } None => Ok(r) }
-                    }); }
-                    continue
+                    Server::answered(&s2, &pending, &asked, id, &m); continue
                 }
                 if method == "textDocument/publishDiagnostics" { if let Ok(p) = serde_json::from_value::<lsp_types::PublishDiagnosticsParams>(m["params"].clone()) {
                     // kept per server (the Problems list; a file with two servers shows both's)
@@ -647,13 +780,12 @@ impl Hub {
             match futures::executor::block_on(rx) {
                 Ok(Ok(v)) => { let Some(s) = s3.upgrade() else { return };
                     *s.caps.lock().unwrap() = v["capabilities"].clone();
-                    s.notify("initialized", json!({}));
-                    if !s.settings.is_null() { s.notify("workspace/didChangeConfiguration", json!({"settings": s.settings})); }
+                    s.begin(true);
                     // a server here hears about changes on this disk; one on another machine from that machine (host.rs)
                     if s.remote.is_none() { let (a, b) = (s3.clone(), s3.clone()); super::lsp_files::watch_for_server(root3, group, move || a.upgrade().is_some_and(|s| !s.stopping.load(Ordering::Relaxed)), move |p| { if let Some(s) = b.upgrade() { s.notify("workspace/didChangeWatchedFiles", p); } }); }
                     drop(s);
                     let _ = tx3.unbounded_send(Event::Status(key3, label, Status::Running)); }
-                Ok(Err(e)) => { let _ = tx3.unbounded_send(Event::Status(key3, label, Status::Error(e))); }
+                Ok(Err(e)) => { if let Some(s) = s3.upgrade() { s.begin(false); } let _ = tx3.unbounded_send(Event::Status(key3, label, Status::Error(e))); }
                 Err(_) => {}
             }
         });
@@ -740,10 +872,8 @@ impl Hub {
     }
     /// Stop a project's servers (when it closes or sleeps), or all.
     pub fn stop_root(&self, root: Option<&str>) {
-        let mut m = self.servers.lock().unwrap();
-        let keys: Vec<String> = m.keys().filter(|k| root.is_none_or(|r| k.starts_with(&format!("{r}::")))).cloned().collect();
-        for k in keys { if let Some(s) = m.remove(&k) { s.stop(); self.status.lock().unwrap().remove(&k); self.forget_diags(&k); } }
-        drop(m);
+        let gone: Vec<(String, Arc<Server>)> = self.servers.lock().unwrap().extract_if(|k, _| root.is_none_or(|r| k.starts_with(&format!("{r}::")))).collect();
+        for (k, s) in gone { s.stop(); self.status.lock().unwrap().remove(&k); self.forget_diags(&k); }
         // being started: not any more (the start sees it and does not go on)
         let mut st = self.status.lock().unwrap();
         let starting: Vec<String> = st.iter().filter(|(k, v)| root.is_none_or(|r| k.starts_with(&format!("{r}::"))) && v.1 == Status::Starting).map(|(k, _)| k.clone()).collect();
@@ -1080,6 +1210,115 @@ mod tests {
         hub.stop_root(None);
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
+    /// (0.18.1) A server that starts and does not read yet keeps nobody waiting (typing in the window waited for it up to 0.6 s),
+    /// gets nothing before it answered `initialize`, and then the file once, as it is by then, before what was asked.
+    #[test]
+    fn a_server_that_does_not_read_yet_keeps_nobody_waiting() {
+        let bin = fake::server("slow"); let slow = bin.with_file_name("slow-lsp");
+        std::fs::write(&slow, format!("#!/bin/sh\nsleep 2\nexec '{}'\n", bin.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = std::fs::canonicalize(bin.parent().unwrap()).unwrap().join("proj"); std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().to_string(); let (a, b) = (format!("{root}/a.php"), format!("{root}/b.php"));
+        let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(slow);
+        let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let srv = started(&hub, &root, &a, &tx).expect("started");
+        // (much more than a pipe holds)
+        let mut t = format!("<?php\nfunction greet() {{}}\n{}", "// filler line\n".repeat(70_000));
+        let at = std::time::Instant::now();
+        srv.sync(&a, "php", &t); srv.sync(&b, "php", "<?php\n"); srv.close(&b);
+        let old = srv.request("textDocument/formatting", json!({"textDocument": {"uri": uri_of(&a)}}));
+        for i in 0..20 { t.insert(6 + i, 'x'); srv.sync(&a, "php", &t); }
+        let def = srv.request("textDocument/definition", json!({"textDocument": {"uri": uri_of(&a)}, "position": {"line": 1, "character": 31}}));
+        assert!(at.elapsed() < std::time::Duration::from_millis(1500), "waited {:?}", at.elapsed());
+        let r = futures::executor::block_on(def).unwrap().unwrap(); assert_eq!(r.as_array().map(|x| x.len()), Some(1), "asked after the file was opened: {r}");
+        assert_eq!(futures::executor::block_on(old).unwrap(), Err(STALE_EDIT.to_string()), "asked for an older text");
+        let l = fake::log(&bin); let m: Vec<&str> = l.iter().filter_map(|x| x["m"].as_str()).filter(|m| *m != "workspace/didChangeConfiguration").collect();
+        assert_eq!(m, ["initialize", "initialized", "textDocument/didOpen", "textDocument/formatting", "textDocument/definition"], "one didOpen, and nothing of the closed file");
+        assert_eq!(l.iter().find(|x| x["m"] == "textDocument/didOpen").unwrap()["text"].as_str(), Some(t.as_str()), "with the newest text");
+        // and from then on edit by edit
+        t.insert(6, 'y'); srv.sync(&a, "php", &t); let l = fake::wait(&bin, "the edit", |l| l.iter().any(|m| m["m"] == "applied"));
+        assert_eq!(l.iter().find(|m| m["m"] == "applied").unwrap()["doc"].as_str(), Some(t.as_str()));
+        hub.stop_root(None); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+    /// (0.18.1) An answer that comes while a text is given to the server (`sync` holds the documents, then looks who waits): the
+    /// two locks were taken the other way round, and Tern's window stood still for ever.
+    #[test]
+    fn an_answer_during_an_edit_stops_nobody() {
+        let bin = fake::server("lock-order"); let dir = std::fs::canonicalize(bin.parent().unwrap()).unwrap().join("proj"); std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().to_string(); let a = format!("{root}/a.php");
+        let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(bin.clone()); let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let srv = started(&hub, &root, &a, &tx).expect("started"); srv.sync(&a, "php", "<?php\n");
+        let (stx, srx) = oneshot::channel(); srv.pending.lock().unwrap().insert(999, stx); srv.asked.lock().unwrap().insert(999, (uri_of(&a), srv.version_of(&a).unwrap(), EDIT_REQUESTS[0]));
+        // as `sync` does: the documents first. The answer is taken in meanwhile, up to where it needs them
+        let docs = srv.docs.lock().unwrap(); let s2 = srv.clone(); let t = std::thread::spawn(move || Server::answered(&Arc::downgrade(&s2), &s2.pending, &s2.asked, 999, &json!({"id": 999, "result": null})));
+        let t0 = std::time::Instant::now(); while srv.pending.try_lock().map_or(true, |p| p.contains_key(&999)) { assert!(t0.elapsed().as_secs() < 10, "who waits is locked while it waits for the documents"); std::thread::sleep(std::time::Duration::from_millis(2)); }
+        drop(docs); t.join().unwrap(); assert!(futures::executor::block_on(srx).unwrap().is_ok());
+        hub.stop_root(None); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+    /// (0.18.1) A server that ends by itself: who waits for an answer hears it, and so does who asks it later.
+    #[test]
+    fn who_waits_for_a_server_that_ended_hears_it() {
+        let bin = fake::server("ends"); let dir = std::fs::canonicalize(bin.parent().unwrap()).unwrap().join("proj"); std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().to_string(); let a = format!("{root}/a.php");
+        let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(bin.clone()); let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let srv = started(&hub, &root, &a, &tx).expect("started"); srv.sync(&a, "php", "<?php\n");
+        // (one it never answers)
+        let heard = |mut rx: oneshot::Receiver<Result<Value, String>>| { for _ in 0..1000 { match rx.try_recv() { Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)), r => return r.is_err() } } false };
+        let (stx, srx) = oneshot::channel(); srv.pending.lock().unwrap().insert(999, stx); srv.notify("test/crash", Value::Null);
+        assert!(heard(srx)); assert!(hub.servers.lock().unwrap().is_empty(), "forgotten before it is said");
+        for _ in 0..500 { if srv.out.over() { break } std::thread::sleep(std::time::Duration::from_millis(5)); }
+        assert!(heard(srv.request("textDocument/hover", json!({"textDocument": {"uri": uri_of(&a)}}))), "asked later"); srv.notify("x", json!({"y": 1}));
+        assert!(srv.pending.lock().unwrap().is_empty() && srv.asked.lock().unwrap().is_empty() && srv.out.list.lock().unwrap().msgs.is_empty());
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+    /// (0.18.1) A server behind a script that waits for it, and that hangs: stopping it ends the script only, and its output stays
+    /// open. Who waits hears it all the same, and so does who asks later.
+    #[test]
+    fn who_waits_for_a_stopped_server_behind_a_script_hears_it() {
+        let bin = fake::server("wrapped"); let wrap = bin.with_file_name("wrapped-lsp"); let left = bin.with_file_name("pid");
+        std::fs::write(&wrap, format!("#!/bin/sh\nsleep 60 &\necho $! > '{}'\nwait\n", left.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = std::fs::canonicalize(bin.parent().unwrap()).unwrap().join("proj"); std::fs::create_dir_all(&dir).unwrap(); let root = dir.to_string_lossy().to_string(); let a = format!("{root}/a.php");
+        let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(wrap); let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let srv = started(&hub, &root, &a, &tx).expect("started"); let ask = || srv.request("textDocument/hover", json!({"textDocument": {"uri": uri_of(&a)}}));
+        let pid = { let mut p = String::new(); for _ in 0..1000 { p = std::fs::read_to_string(&left).unwrap_or_default(); if p.ends_with('\n') { break } std::thread::sleep(std::time::Duration::from_millis(5)); } p.trim().parse::<i32>().expect("it runs") };
+        let mut before = ask(); assert!(matches!(before.try_recv(), Ok(None)), "it hangs"); hub.stop_root(Some(&root));
+        assert!(before.try_recv().is_err() && ask().try_recv().is_err() && srv.pending.lock().unwrap().is_empty()); assert!(!srv.out.over(), "its output is still open");
+        unsafe { libc::kill(pid, libc::SIGKILL); } let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+    /// (0.18.1) A server that takes whole texts and stops reading: what waits for it stays small (the newest text only, but never
+    /// past a request someone waits for, a save or a close), and when it grows all the same the server is ended and started again
+    /// with the files as they are then.
+    #[test]
+    fn a_server_that_stops_reading_is_started_again() {
+        let bin = fake::server("sync-full-hang"); std::fs::write(bin.with_file_name("sync-full"), "").unwrap();
+        // (the first one stops reading after `initialize`; its shell keeps its output open, as a wrapper script does)
+        let wrap = bin.with_file_name("hangs-lsp"); let d = bin.parent().unwrap().display();
+        std::fs::write(&wrap, format!("#!/bin/sh\nif [ -e '{d}/hung' ]; then exec '{b}'; fi\ntouch '{d}/hung'\n(head -n 2 >/dev/null; printf 'Content-Length: 84\\r\\n\\r\\n{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"capabilities\":{{\"textDocumentSync\":{{\"change\":1}}}}}}}}'; exec sleep 30) &\nexec sleep 30\n", b = bin.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = std::fs::canonicalize(bin.parent().unwrap()).unwrap().join("proj"); std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().to_string(); let a = format!("{root}/a.php");
+        let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(wrap); hub.test_most.store(3 << 20, Ordering::Relaxed);
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let mut running = || { for _ in 0..500 { while let Ok(Some(e)) = rx.try_next() { if let Event::Status(_, _, Status::Running) = e { return true } } std::thread::sleep(std::time::Duration::from_millis(10)); } false };
+        let srv = started(&hub, &root, &a, &tx).expect("started"); assert!(running()); assert!(!srv.incremental());
+        let mut t = format!("<?php\n{}", "// filler line\n".repeat(70_000)); srv.sync(&a, "php", &t);
+        let mut key = |srv: &Server| { t.insert(6, 'x'); srv.sync(&a, "php", &t); t.clone() }; let waits = |srv: &Server| { let q = srv.out.list.lock().unwrap(); (q.msgs.iter().filter(|m| m.0["method"] == "textDocument/didChange").count(), q.bytes) };
+        // 30 keys of a 1 MB file, each asking for completions that nobody waits for any more at the next one
+        for _ in 0..30 { key(&srv); drop(srv.request("textDocument/completion", json!({"textDocument": {"uri": uri_of(&a)}}))); }
+        let (n, bytes) = waits(&srv); assert!(n == 1 && bytes < 2 << 20, "{n} texts, {bytes} bytes wait");
+        // a request someone waits for and a save keep the text of their moment
+        let asked = srv.request("textDocument/hover", json!({"textDocument": {"uri": uri_of(&a)}})); key(&srv); assert_eq!(waits(&srv).0, 2); key(&srv); assert_eq!(waits(&srv).0, 2);
+        srv.saved(&a); let last = key(&srv);
+        for _ in 0..300 { if hub.servers.lock().unwrap().is_empty() { break } std::thread::sleep(std::time::Duration::from_millis(10)); }
+        assert!(hub.servers.lock().unwrap().is_empty(), "it is ended"); assert_eq!(waits(&srv), (0, 0), "nothing of it is kept"); assert!(futures::executor::block_on(asked).is_err(), "who asked hears it"); drop(srv);
+        let again = started(&hub, &root, &a, &tx).expect("started again"); assert!(running()); again.sync(&a, "php", &last);
+        let l = fake::wait(&bin, "the file", |l| l.iter().any(|m| m["m"] == "textDocument/didOpen")); assert_eq!(l.iter().find(|m| m["m"] == "textDocument/didOpen").unwrap()["text"].as_str(), Some(last.as_str()), "with the newest text");
+        // (the end of the first one is taken in once: the new one is not taken for ended)
+        std::thread::sleep(std::time::Duration::from_millis(300)); assert_eq!(hub.running(&root).len(), 1); assert!(!running_ended(&hub, &root));
+        hub.stop_root(None); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+    fn running_ended(hub: &Hub, root: &str) -> bool { hub.crashes.lock().unwrap().iter().any(|(k, v)| k.starts_with(root) && v.len() != 1) }
     /// 0.8.4: a Laravel project's PHP files get Laravel LSP too (when `artisan` is there), as a server of its own
     /// beside PHP's; a group turned off in Settings is never started (its status says Off).
     #[test]
@@ -1147,10 +1386,11 @@ mod tests {
             for (i, ch) in "abc".chars().enumerate() { t.insert(6 + i, ch); srv.sync(&a, "php", &t); }
             t = t.replacen("greet", "greet_all", 1); srv.sync(&a, "php", &t);
             t = t.replacen("// filler line\n", "", 1); srv.sync(&a, "php", &t);
-            let l = fake::wait(&bin, "the last edit", |l| l.iter().filter(|m| m["m"] == "applied").count() == 5);
+            let l = fake::wait(&bin, "the last edit", |l| l.iter().any(|m| m["m"] == "applied" && m["version"] == 6));
             let applied: Vec<&Value> = l.iter().filter(|m| m["m"] == "applied").collect();
             assert_eq!(applied.last().unwrap()["doc"].as_str(), Some(t.as_str()), "the server's copy is the editor's text");
-            assert_eq!(applied.iter().map(|m| m["version"].as_i64().unwrap()).collect::<Vec<_>>(), vec![2, 3, 4, 5, 6], "in order");
+            // (0.18.1) a whole text takes the place of an older one still waiting: versions may be left out, never turned around
+            let got: Vec<i64> = applied.iter().map(|m| m["version"].as_i64().unwrap()).collect(); assert!(got.is_sorted_by(|a, b| a < b) && (full || got == [2, 3, 4, 5, 6]), "in order: {got:?}");
             if full { assert!(applied.iter().all(|m| m["ranged"] == false && m["sent"].as_u64().unwrap() > 3000), "Full: the whole text every time"); }
             else { assert!(applied.iter().all(|m| m["ranged"] == true && m["sent"].as_u64().unwrap() < 10), "only the edit: {applied:?}"); }
             hub.stop_root(None);

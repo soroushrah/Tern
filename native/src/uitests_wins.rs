@@ -12,6 +12,7 @@ use crate::ui::wins::{WinKind, MAIN};
 use crate::uitests::{clear_probes, click, db_conn, db_state, drawn, files_state, frame, open, rail_now, state};
 use gpui_kit::{point, px, AnyWindowHandle, AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, TestAppContext};
 use gpui_kit::test::TestWindowExt;
+#[allow(unused_imports)] use crate::uihands::Hands;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -27,11 +28,11 @@ fn frame_all(cx: &mut TestAppContext, ws: &Entity<Workspace>, h: AnyWindowHandle
     cx.run_until_parked();
     frame(cx, h);
     let ids: Vec<u64> = wins(cx, ws).into_iter().map(|w| w.0).collect();
-    for id in ids { if let Some(wh) = cx.read(|cx| ws.read(cx).wins.handle_of(id)) { let _ = cx.update_window(wh, |_, window, cx| window.render_frame(cx)); } }
+    for id in ids { if let Some(wh) = cx.read(|cx| ws.read(cx).wins.handle_of(id)) { let _ = cx.update_window(wh, |_, window, cx| window.checked_frame(cx)); } }
     cx.run_until_parked();
 }
 /// Draw one window by itself (its probes are the ones read next).
-fn frame_win(cx: &mut TestAppContext, ws: &Entity<Workspace>, id: u64) { clear_probes(); let wh = handle(cx, ws, id); cx.update_window(wh, |_, window, cx| window.render_frame(cx)).unwrap(); cx.run_until_parked(); cx.update_window(wh, |_, window, cx| window.render_frame(cx)).unwrap(); }
+fn frame_win(cx: &mut TestAppContext, ws: &Entity<Workspace>, id: u64) { clear_probes(); let wh = handle(cx, ws, id); cx.update_window(wh, |_, window, cx| window.checked_frame(cx)).unwrap(); cx.run_until_parked(); cx.update_window(wh, |_, window, cx| window.checked_frame(cx)).unwrap(); }
 
 /// The main display (1440×900, its menu bar 25 points) and maybe a second one (1920×1080) on one side of it, in the
 /// desktop's points (the main display's top left is 0,0; y down): left of it has negative x, above it negative y.
@@ -118,6 +119,8 @@ impl<'a> H<'a> {
         if heard && self.d.moving().is_none() { if let Some(w) = self.pressed.filter(|w| self.read(|x| x.wins.kind(*w).is_some())) {
             let local = p.local_in(self.frame_of(w).origin());
             let wh = handle(self.cx, &self.ws, w); ev(self.cx, wh, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: local, modifiers: Modifiers::default(), click_count: 1 }));
+            // (macOS tells where the pointer is after a drag too: what it is over lights up)
+            ev(self.cx, wh, PlatformInput::MouseMove(MouseMoveEvent { position: local, pressed_button: None, modifiers: Modifiers::default() }));
         } }
         self.tick();
         self.pressed = None;
@@ -212,7 +215,7 @@ fn setup(cx: &mut TestAppContext, k: Kind) -> Setup {
             let ids: Vec<String> = (0..3).map(|i| cx.update(|cx| ws.update(cx, |w, cx| { let id = format!("tw{i}"); let proj = w.saved.active_id.clone().unwrap(); let root = w.project().unwrap().root.clone();
                 // a finished task's tab: no shell is started in a test
                 w.terms.push(crate::ui::terminal::TermTab { id: id.clone(), proj, title: format!("T{i}"), cmd: Some("true".into()), cwd: root, surf: crate::ui::termsurface::TermSurface::new(cx), pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
-                w.show_term = true; id }))).collect();
+                w.show_term = true; cx.notify(); id }))).collect();
             (pc("term", &ids[0]), pc("term", &ids[1]), pc("term", &ids[2]))
         }
         Kind::Docker => (pc("view", "docker"), pc("view", "review"), pc("view", "agents")),
@@ -237,7 +240,7 @@ fn away(k: &Piece, from: DPt) -> DPt { if k.kind == "view" { dpt(from.x + 300., 
 
 // ---------------------------------------------------------------------------------------------- the drag rules, every kind
 
-/// Every drag rule for one kind of tab, as rows of one script (the owner's key test, Chrome's rules):
+/// Every drag rule for one kind of tab, as rows of one script (the owner's key test):
 /// 1. inside its bar (also wobbling within the margin) a drag reorders, live, and never makes a window;
 /// 2. reorder and tear-off in one drag: out of the bar it becomes a window following the pointer; let go: it stays;
 /// 3. torn off and back over its own bar in the same drag: a line shows the place; let go: it is there, its window gone;
@@ -340,7 +343,7 @@ fn drag_rules(cx: &mut TestAppContext, k: Kind) {
 // ---------------------------------------------------------------------------------------------- sorting: what is seen
 
 /// (0.14.2, the owner: "when I grab a tab to sort it, nothing shows it is dragged; it seems stuck until I release")
-/// The standard (Chrome, Safari, VS Code), for every bar through the one drawing path (`ui::tablift`): once the drag
+/// The standard, for every bar through the one drawing path (`ui::tablift`): once the drag
 /// starts the grabbed tab is lifted and drawn under the pointer at every move, along its bar (never across it) and
 /// kept inside it; the others make room live (the order changes during the drag, not at the release); let go, it
 /// settles into its place. Rows: file tabs, sessions, terminals (rows) and the rail (a column, its order fixed).
@@ -421,7 +424,7 @@ fn a_shaky_click_on_a_rail_button_or_a_tab_still_acts(cx: &mut TestAppContext) {
     x.press(MAIN, r); x.to(dpt(r.x + 3., r.y + 1.)); x.to(dpt(r.x + 4., r.y + 2.)); x.release(true);
     assert_eq!(x.read(|w| w.center), crate::ui::shell::Center::Docker, "Docker opened");
     assert!(wins(x.cx, &x.ws).is_empty());
-    x.ws(|w, _| w.active_term = Some(b.id.clone()));
+    x.ws(|w, cx| { w.active_term = Some(b.id.clone()); cx.notify(); });
     let t = x.at(MAIN, &main_probe(&a), false);
     x.press(MAIN, t); x.to(dpt(t.x + 3., t.y)); x.to(dpt(t.x + 4., t.y + 1.)); x.release(true);
     assert_eq!(x.read(|w| w.active_term.clone()), Some(a.id.clone()), "the tab was chosen");
@@ -814,7 +817,7 @@ fn closing_a_project_saves_its_files_and_never_drops_work(cx: &mut TestAppContex
     frame(cx, h);
     click(cx, h, "pclose-p2"); frame(cx, h);
     assert!(drawn("close-confirm"), "asked: Close “proj2”?");
-    assert!(cx.read(|cx| ws.read(cx).wins.close_ask.as_ref().is_some_and(|a| a.1.contains("Claude is working in “Busy one”"))));
+    assert!(cx.read(|cx| ws.read(cx).wins.close_ask.as_ref().is_some_and(|a| a.running == [("Busy one".to_string(), "Claude is working".to_string())])));
     click(cx, h, "close-cancel"); frame(cx, h);
     assert!(cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.id == "p2")), "Cancel: it stays open, as it was");
     click(cx, h, "pclose-p2"); frame(cx, h); click(cx, h, "close-confirm"); frame(cx, h);
@@ -830,6 +833,24 @@ fn closing_a_project_saves_its_files_and_never_drops_work(cx: &mut TestAppContex
     assert!(!cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.id == "p3")), "p3 closed");
     assert!(cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.root == r)), "and the new project opened in its place");
     let _ = std::fs::remove_dir_all(&r);
+    for r in roots { let _ = std::fs::remove_dir_all(r); }
+}
+/// (0.18.1) The unsaved file of the split's other group is saved too (only the group in use was), and a file that needs
+/// the person keeps the project and everything in it.
+#[gpui_kit::test]
+fn closing_a_project_saves_the_files_of_every_editor_group(cx: &mut TestAppContext) {
+    let (st, roots) = three_projects("closegroups");
+    let (h, ws) = open(cx, st);
+    let (a, b) = (format!("{}/f0.txt", roots[0]), format!("{}/f1.txt", roots[0]));
+    std::fs::write(&b, "1").unwrap();
+    for f in [&a, &b] { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(f, window, cx); let st = w.editors.docs.get(f).unwrap().state.clone(); st.update(cx, |s, cx| s.set_value("kept", window, cx)); })).unwrap(); frame(cx, h); }
+    cx.update(|cx| ws.update(cx, |w, cx| { let p = w.saved.projects.iter_mut().find(|p| p.id == "p1").unwrap(); crate::core::editx::split_open(p, false, &[]).unwrap(); assert_eq!(crate::core::editx::group_count(p), 2); cx.notify(); }));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.editx_focus_group(0, window, cx); w.close_tab(&b, cx); })).unwrap(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let st = w.editors.docs.get(&b).expect("the other group shows it").state.clone(); st.update(cx, |s, cx| s.set_value("kept there", window, cx)); })).unwrap();
+    click(cx, h, "pclose-p1");
+    assert_eq!((std::fs::read_to_string(&a).unwrap().as_str(), std::fs::read_to_string(&b).unwrap().as_str()), ("kept", "kept there"));
+    assert!(cx.read(|cx| { let w = ws.read(cx); !w.saved.projects.iter().any(|p| p.id == "p1") && !w.editors.docs.contains_key(&b) }), "closed, and nothing of it is kept");
     for r in roots { let _ = std::fs::remove_dir_all(r); }
 }
 
@@ -1057,7 +1078,7 @@ fn a_window_with_a_terminal_and_a_console_comes_back(cx: &mut TestAppContext) {
 
 // ---------------------------------------------------------------------------------------------- project windows
 
-/// (0.13.0) A project tab follows Chrome's tab rules: inside its bar it reorders; out of it the project becomes a
+/// (0.13.0) A project tab follows the tab rules: inside its bar it reorders; out of it the project becomes a
 /// project window that follows the pointer; a project window's own tabs tear off and come back to its own bars; its
 /// red button closes its projects; a project dragged onto another window's project tabs joins them.
 #[gpui_kit::test]
@@ -1247,7 +1268,7 @@ fn many(cx: &mut TestAppContext, b: Bar, n: usize, w: f32) -> Many {
         Bar::Project => (MAIN, "project", (0..n).map(|i| format!("ptab-p{i}")).collect(), vec!["open-folder", "connect-mac"]),
         Bar::File => { let ps: Vec<String> = cx.read(|cx| ws.read(cx).project().unwrap().tabs.iter().map(|t| format!("tab:{}", t.path)).collect()); (MAIN, "file", ps, vec![]) }
         Bar::Session => (MAIN, "session", (0..n).map(|i| format!("stab-s{i}")).collect(), vec!["new-session", "new-wt"]),
-        Bar::Term => { let t2 = titles.clone(); let ids: Vec<String> = cx.update(|cx| ws.update(cx, |w, cx| { let ids: Vec<String> = (0..n).map(|i| term(w, i, &t2[i], cx)).collect(); w.show_term = true; w.active_term = ids.last().cloned(); ids }));
+        Bar::Term => { let t2 = titles.clone(); let ids: Vec<String> = cx.update(|cx| ws.update(cx, |w, cx| { let ids: Vec<String> = (0..n).map(|i| term(w, i, &t2[i], cx)).collect(); w.show_term = true; w.active_term = ids.last().cloned(); cx.notify(); ids }));
             (MAIN, "term", ids.iter().map(|i| format!("tt-{i}")).collect(), vec!["new-term"]) }
         Bar::Db => { let t2 = titles.clone(); let ids: Vec<String> = cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_db(cx); let ids: Vec<String> = (0..n).map(|_| w.db_open_console("c1", "shop", None, window, cx)).collect(); for (i, id) in ids.iter().enumerate() { if let Some(t) = w.db.tabs.iter_mut().find(|t| t.id == *id) { t.title = t2[i].clone(); } } ids })).unwrap();
             (MAIN, "db", ids.iter().map(|i| format!("dbtab-{i}")).collect(), vec!["db-tab-new"]) }
@@ -1306,8 +1327,7 @@ fn tip_now(cx: &mut TestAppContext, ws: &Entity<Workspace>, win: u64) -> Option<
     frame_win(cx, ws, win);
     crate::ui::kit::PROBES.with(|p| p.borrow().keys().find_map(|k| k.strip_prefix("tabtip:").map(str::to_string)))
 }
-/// (0.15.0) A cut-off title is seen whole: on hover the tab's tooltip says its full title (VS Code and Chrome show it
-/// on every tab), and a long press (a finger has no hover) shows the same tooltip under the tab until a moment after
+/// (0.15.0) A cut-off title is seen whole: on hover the tab's tooltip says its full title (on every tab), and a long press (a finger has no hover) shows the same tooltip under the tab until a moment after
 /// the press ends; a short press shows nothing. Every bar, through the one path (`Workspace::bar_tab`).
 fn titles_are_seen(cx: &mut TestAppContext, b: Bar) {
     let m = many(cx, b, 6, 900.);
@@ -1404,9 +1424,8 @@ fn sorting_in_a_scrolled_bar(cx: &mut TestAppContext, b: Bar) {
 #[gpui_kit::test] fn sorting_in_a_scrolled_window_bar_stays_in_view(cx: &mut TestAppContext) { sorting_in_a_scrolled_bar(cx, Bar::Own) }
 
 /// (0.15.0, the owner: "the second group's tabs were never draggable") The tabs of a split editor (View → Split) are
-/// bars like every other, through the same drag: sorted inside either group (the lifted tab), moved to the other group
-/// (as VS Code and JetBrains), torn off into a window of their own from the second group, joined back onto the first
-/// group's bar; a group a drag empties closes when the drag ends (VS Code).
+/// bars like every other, through the same drag: sorted inside either group (the lifted tab), moved to the other group, torn off into a window of their own from the second group, joined back onto the first
+/// group's bar; a group a drag empties closes when the drag ends.
 #[gpui_kit::test]
 fn split_editor_tabs_follow_the_drag_rules(cx: &mut TestAppContext) {
     let Setup { h, ws, a, b, c } = setup(cx, Kind::File);

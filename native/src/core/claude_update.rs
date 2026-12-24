@@ -60,7 +60,7 @@ fn setting(files: &[PathBuf], pointer: &str) -> Option<Value> {
     files.iter().find_map(|f| serde_json::from_str::<Value>(&std::fs::read_to_string(f).ok()?).ok()?.pointer(pointer).cloned())
 }
 /// The mode a session starts in when the person chose none in Tern: `permissions.defaultMode` of the managed settings
-/// or `~/.claude/settings.json`, else Claude Code's default for a program that runs it (Manual). As in VS Code, a
+/// or `~/.claude/settings.json`, else Claude Code's default for a program that runs it (Manual). A
 /// project's settings are never read for it (https://code.claude.com/docs/en/permission-modes.md).
 pub fn start_mode() -> String { start_mode_in(&settings_files()) }
 fn start_mode_in(files: &[PathBuf]) -> String {

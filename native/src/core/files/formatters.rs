@@ -50,7 +50,7 @@ pub fn formatter_for(root: &Path, file: &Path) -> Option<(String, Vec<String>)> 
     }
 }
 
-/// One-time setup for a language's default formatter (what PhpStorm ships built in).
+/// One-time setup for a language's default formatter.
 fn formatter_install_script(ext: &str) -> Option<String> {
     Some(match ext {
         "php" => "mkdir -p ~/.tern/tools/pint && cd ~/.tern/tools/pint && composer require laravel/pint --no-interaction --no-progress".into(),

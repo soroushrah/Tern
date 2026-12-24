@@ -28,6 +28,10 @@ pub struct ChatScrollerState {
     echo: Rc<Cell<bool>>,
 }
 
+/// It scrolled by itself (to a message, to the end, by the wheel's bounce), or keeps other rows drawn: the conversation's
+/// view (`ChatList`) is drawn again. (A splice is made while it is being drawn.)
+pub struct Moved;
+impl gpui_kit::EventEmitter<Moved> for ChatScrollerState {}
 impl ChatScrollerState {
     pub fn new(count: usize, cx: &mut Context<Self>) -> Self {
         let list = ListState::new(count, ListAlignment::Top, NEAR);
@@ -45,7 +49,7 @@ impl ChatScrollerState {
         };
         if keep != self.keep {
             self.keep = keep.clone(); self.list.set_keep(keep);
-            cx.refresh_windows(); // the conversation is a cached view: draw it again with its new rows
+            cx.emit(Moved);
         }
     }
     /// Which rows are ready to be measured (see `rows::row_ready`).
@@ -72,9 +76,9 @@ impl ChatScrollerState {
     }
     pub fn remeasure(&mut self, cx: &mut Context<Self>) { self.list.remeasure(); cx.notify(); }
     pub fn scroll_to_item(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix < self.list.item_count() { self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) }); cx.notify(); }
+        if ix < self.list.item_count() { self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) }); cx.emit(Moved); cx.notify(); }
     }
-    pub fn scroll_to_end(&mut self, cx: &mut Context<Self>) { self.list.set_follow_mode(FollowMode::Tail); self.list.scroll_to_end(); cx.notify(); }
+    pub fn scroll_to_end(&mut self, cx: &mut Context<Self>) { self.list.set_follow_mode(FollowMode::Tail); self.list.scroll_to_end(); cx.emit(Moved); cx.notify(); }
 }
 
 /// The list with its scrollbar and a button back to the latest message when scrolled up.
@@ -93,7 +97,7 @@ pub fn chat_scroller(id: SharedString, state: &gpui_kit::Entity<ChatScrollerStat
     }).size_full().min_h_0();
     let st = state.downgrade();
     let viewport = div().id(ElementId::Name(format!("{id}-viewport").into())).size_full().min_h_0().min_w_0()
-        .child(gpui_base::ScrollBounce::new(ElementId::Name(format!("{id}-bounce").into()), &l, rows).on_scroll(move |_, cx| { let _ = st.update(cx, |_, cx| cx.notify()); }))
+        .child(gpui_base::ScrollBounce::new(ElementId::Name(format!("{id}-bounce").into()), &l, rows).on_scroll(move |_, cx| { let _ = st.update(cx, |_, cx| { cx.emit(Moved); cx.notify() }); }))
         .vertical_scrollbar(&l);
     // after this drawing, and after every scroll step (the wheel, the trackpad's bounce and a drag past an edge each
     // scroll their own way): keep the selection's rows drawn

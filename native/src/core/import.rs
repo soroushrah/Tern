@@ -44,7 +44,7 @@ fn session_from(v: &Value) -> Option<Session> {
     let mut v = v.clone(); let o = v.as_object_mut()?;
     let msgs: Vec<Value> = o.get("msgs").and_then(|m| m.as_array()).cloned().unwrap_or_default();
     // each message on its own, so one unknown shape never drops a conversation
-    let good: Vec<Value> = msgs.into_iter().filter(|m| serde_json::from_value::<crate::core::claude::Msg>(m.clone()).is_ok()).collect();
+    let good: Vec<Value> = msgs.into_iter().filter(|m| serde_json::from_value::<crate::core::claude::Msg>(m.clone()).is_ok_and(|m| !matches!(m, crate::core::claude::Msg::Newer(_)))).collect();
     o.insert("msgs".into(), Value::Array(good));
     for (k, d) in [("usage", json!({"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0})), ("cost", json!(0.0)), ("turns", json!(0)), ("mode", json!("acceptEdits")), ("title", json!("Session"))] { o.entry(k).or_insert(d); }
     if o.get("status").and_then(|s| s.as_str()).is_some_and(|s| s == "working" || s == "waiting") { o.insert("status".into(), json!("idle")); }
@@ -82,7 +82,7 @@ pub fn from_web() -> Option<Saved> {
         show_tree = l["treeOpen"].as_bool().unwrap_or(true); show_claude = l["claudeOpen"].as_bool().unwrap_or(true);
     }
     let _ = show_claude;
-    Some(Saved { recent: vec![], terms: vec![], main_window: None, windows: vec![], projects, active_id: pj["activeId"].as_str().map(String::from), settings, layout, show_tree, ideas: vec![] })
+    Some(Saved { recent: vec![], terms: vec![], main_window: None, windows: vec![], closed: vec![], unsent: vec![], texts: Default::default(), projects, active_id: pj["activeId"].as_str().map(String::from), settings, layout, show_tree, ideas: vec![] })
 }
 
 #[cfg(test)]

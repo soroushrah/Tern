@@ -1,6 +1,5 @@
 //! (0.9.1) The indentation a file uses, for a language helper's formatting (LSP `FormattingOptions`: Reformat on save
-//! for Go, C, Java, Kotlin…): the project's `.editorconfig` first (as VS Code's EditorConfig support and JetBrains IDEs
-//! read it), else what the file's own lines use (as VS Code's "Detect Indentation"), else 4 spaces.
+//! for Go, C, Java, Kotlin…): the project's `.editorconfig` first, else what the file's own lines use, else 4 spaces.
 //!
 //! Pure (no files read here): the caller hands the `.editorconfig` texts it read where the project is (this machine,
 //! or the other machine through `text_get`).

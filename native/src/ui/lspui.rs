@@ -404,12 +404,14 @@ impl Workspace {
     pub fn lsp_changed(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(info) = lsp::lang_info(path) else { return };
         let Some(d) = self.editors.docs.get(path) else { return };
-        let text = d.state.read(cx).text().to_string();
-        if let Some(srv) = self.lsp.server_of(path) { srv.sync(path, info.lang_id, &text); }
         // the other servers that have it open (Laravel LSP)
         let key_root = self.project().map(|p| format!("{}::", p.root)).unwrap_or_default();
         let others: Vec<Arc<lsp::Server>> = self.lsp.servers.lock().unwrap().iter().filter(|(k, s)| k.starts_with(&key_root) && s.group != info.group && s.has(path)).map(|x| x.1.clone()).collect();
-        for s in others { s.sync(path, info.lang_id, &text); }
+        let all: Vec<Arc<lsp::Server>> = self.lsp.server_of(path).into_iter().chain(others).collect();
+        // (the text is only copied when a server is told)
+        if all.is_empty() { return }
+        let text = d.state.read(cx).text().to_string();
+        for s in all { s.sync(path, info.lang_id, &text); }
     }
     pub fn on_lsp(&mut self, ev: Event, cx: &mut Context<Self>) {
         match ev {
@@ -425,7 +427,8 @@ impl Workspace {
                 // a server (started again) runs: every open file of its project and language is opened in it, so
                 // its errors show and its answers know them (a tab opened before it stopped included)
                 if st == Status::Running {
-                    if let (Some((root, group)), Some(srv)) = (key.rsplit_once("::"), self.lsp.servers.lock().unwrap().get(&key).cloned()) {
+                    let srv = self.lsp.servers.lock().unwrap().get(&key).cloned();
+                    if let (Some((root, group)), Some(srv)) = (key.rsplit_once("::"), srv) {
                         let pre = format!("{}/", root.trim_end_matches('/'));
                         for (p, d) in self.editors.docs.iter().filter(|(p, _)| p.starts_with(&pre)) { if let Some(i) = lsp::lang_info(p).filter(|i| i.group == group).or_else(|| lsp::extra_info(root, p).into_iter().find(|i| i.group == group)) { srv.sync(p, i.lang_id, &d.state.read(cx).text().to_string());
                             // (0.9.1) its inlay hints, now that it runs

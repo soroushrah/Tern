@@ -1,8 +1,8 @@
 //! Setting up a Tern Server from Tern (0.6.7): install it over SSH, and copy your Claude Code setup to it.
 //!
-//! Install over SSH works as VS Code's Remote-SSH does: the user's own `ssh` (their keys, agent and ~/.ssh/config).
+//! Install over SSH uses the user's own `ssh` (their keys, agent and ~/.ssh/config).
 //! With keys it runs on its own (BatchMode); a server that asks for a password gets it from the dialog through
-//! SSH_ASKPASS (OpenSSH's own way for a program to answer ssh's prompt, as VS Code does), used once and never kept.
+//! SSH_ASKPASS (OpenSSH's own way for a program to answer ssh's prompt), used once and never kept.
 //!
 //! The Claude setup copied is what makes Claude Code yours (settings, CLAUDE.md, agents, skills, commands, output
 //! styles), never a login: nothing already on the server is overwritten (settings get only the keys they lack).

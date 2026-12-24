@@ -113,7 +113,7 @@ fn run_on(c: &Connection, sql: &str, limit: usize) -> Result<Rows, String> {
 }
 
 impl Lite {
-    /// Open the file (a new name in a folder that exists makes a new database, as TablePlus does).
+    /// Open the file (a new name in a folder that exists makes a new database).
     pub async fn connect(cfg: &DbConn) -> Result<Lite, String> {
         let path = expand(&cfg.file);
         if cfg.file.trim().is_empty() { return Err("Choose the database file".into()) }

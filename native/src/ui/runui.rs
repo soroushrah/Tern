@@ -1,25 +1,25 @@
-//! (0.9.1) The ▶ beside runnable code in the editor's gutter, as GoLand, RustRover, PyCharm show it (and VS Code's
-//! "Run | Debug" code lenses): `func main`, Go tests and benchmarks, Rust's `fn main`, `#[test]` functions and test
+//! (0.9.1) The ▶ beside runnable code in the editor's gutter: `func main`, Go tests and benchmarks, Rust's `fn main`, `#[test]` functions and test
 //! modules, Python's `if __name__ == "__main__":`, pytest and unittest tests. A tap opens its menu: Run, Debug (the
 //! debugger, ui/debugui.rs), Run with Coverage (Go). Run opens a terminal tab like Run tasks; when it ends, each
 //! test's ▶ shows whether it passed (read from the output: core/runnables.rs parse_results).
 //!
 //! The ▶ lines come from the file's text (what the editor shows); what one runs is worked out where the project is
 //! (core/runnables.rs `spec`, host op `runnable_spec`) and runs there. The ▶ shares the gutter's icon column with the
-//! breakpoints, as Zed does (a line with a breakpoint shows the breakpoint); a tap on the line number still toggles a
+//! breakpoints(a line with a breakpoint shows the breakpoint); a tap on the line number still toggles a
 //! breakpoint. Also here: "Organize imports on save" and "Rust: check with Clippy" (Settings → Editor), and the file
 //! tree's New ▸ Go File / Rust File / Python File.
+#[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER};
 use crate::core::runnables::{self, Runnable};
 use crate::theme::Theme;
 use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
 use crate::ui::terminal::RunState;
-use gpui_component::input::{EditorState, GutterColumn, InputHitArea, LineDecoration, LineDecorationCollection, LineDecorationProvider, Rope};
+use gpui_component::input::{EditorState, GutterColumn, InputHitArea, LineDecoration, LineDecorationCollection, LineDecorationProvider, InputEditsEvent, Rope, RopeExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, AnyElement, App, Context, Entity, EntityId, Hsla, Pixels, Point, SharedString, Window};
 use serde_json::json;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// What the gutters draw: each file's ▶ rows (0-based) and their state (0: not run, 1: passed, 2: failed, 3: ran but
@@ -36,7 +36,9 @@ pub struct RunUi {
     view: Rc<RefCell<View>>,
     /// each open file's runnables, for the text they were found in
     scans: HashMap<String, (Rope, Vec<Runnable>)>,
-    colls: HashMap<EntityId, LineDecorationCollection>,
+    /// files being read again for theirs (in the background)
+    reading: HashSet<String>,
+    pub(crate) colls: HashMap<EntityId, LineDecorationCollection>,
     /// what each test did the last time it ran: file → test key → passed (None: no test ran)
     pub results: HashMap<String, HashMap<String, Option<bool>>>,
     pub pending: Vec<Pending>,
@@ -98,6 +100,15 @@ fn answer_applies(sent: &str, now: Option<&str>) -> bool { now == Some(sent) }
 pub fn indent_of(root: &str, path: &str, text: &str) -> crate::core::indent::Indent {
     crate::core::indent::for_file(root, path, text, |p| if crate::core::remote::is_remote(p) { crate::core::remote::text_get(p).ok().flatten() } else { std::fs::read_to_string(p).ok() })
 }
+/// The ▶ after an edit from `start` (row, column) to row `old_end`, whose new text ends on row `new_end` (rows from 0).
+fn moved_by(list: &mut Vec<Runnable>, start: (usize, usize), old_end: usize, new_end: usize) {
+    list.retain_mut(|r| {
+        let row = r.line as usize - 1;
+        // in front of the line, or on a line above it that it is joined to: it goes along
+        if row > old_end || row == old_end && (start.0 < row || start.1 == 0) { r.line = (row + new_end - old_end) as u32 + 1; return true }
+        row < start.0 || row == start.0 && (start.1 > 0 || old_end == row)
+    });
+}
 /// What a ▶ is called in its menu: the test, the module or class, the program's file.
 fn label_of(r: &Runnable, path: &str) -> String {
     match r.kind.as_str() { "main" => path.rsplit('/').next().unwrap_or(path).to_string(), _ => r.name.clone() }
@@ -122,17 +133,64 @@ impl Workspace {
             if !self.runx.colls.contains_key(&id) {
                 let prov = Rc::new(RunGutter { path: path.clone(), view: self.runx.view.clone() });
                 let c = st.update(cx, |s, cx| s.create_line_decorations_collection(prov, cx));
+                // (closed files' go)
+                let open: HashSet<EntityId> = self.editors.docs.values().map(|d| d.state.entity_id()).collect();
+                self.runx.colls.retain(|i, _| open.contains(i));
+                { let RunUi { scans, pending, .. } = &mut self.runx; scans.retain(|p, _| self.editors.docs.contains_key(p) || pending.iter().any(|x| x.path == *p)); }
                 self.runx.colls.insert(id, c);
             }
             let text = st.read(cx).text().clone();
-            let fresh = self.runx.scans.get(&path).is_some_and(|(r, _)| ropey::extra::esoterica::ropes_are_instances(r, &text));
-            if !fresh { let list = runnables::scan(&path, &text.to_string()); self.runx.scans.insert(path.clone(), (text, list)); }
+            match self.runx.scans.get(&path) {
+                None => { let list = runnables::scan(&path, &text.to_string()); self.runx.scans.insert(path.clone(), (text, list)); }
+                // (0.18.1) the whole file is read, so not here, at every key: its marks have moved with the text already
+                Some((r, _)) => if !ropey::extra::esoterica::ropes_are_instances(r, &text) { self.run_read(path.clone(), cx); }
+            }
             let res = self.runx.results.get(&path);
             let marks: Vec<(usize, u8)> = self.runx.scans[&path].1.iter().filter(|r| !taken.iter().any(|(bp, l)| *bp == path && *l == r.line))
                 .map(|r| (r.line as usize - 1, match res.and_then(|m| m.get(&r.key)) { Some(Some(true)) => 1, Some(Some(false)) => 2, Some(None) => 3, None => 0 })).collect();
             let same = self.runx.view.borrow().marks.get(&path) == Some(&marks);
-            if !same { self.runx.view.borrow_mut().marks.insert(path, marks); }
+            if !same { self.runx.view.borrow_mut().marks.insert(path, marks); self.parts_fresh(CENTER); }
         }
+    }
+    /// The text was edited: the ▶ below move with their lines at once, one whose line is gone goes.
+    /// An edit inside one line that says the same to them as before (`outline::line_says`): they, and the file's structure, are
+    /// those of the new text as they are, and nothing is read. `last`: the text before.
+    pub(crate) fn run_edits(&mut self, path: &str, last: &mut Rope, ev: &InputEditsEvent) {
+        let is = |a: &Rope, b: &Rope| ropey::extra::esoterica::ropes_are_instances(a, b);
+        for (e, text) in ev.edits() {
+            let was = std::mem::replace(last, text.clone()); let (row, one) = (e.start_position.row, e.old_end_position.row == e.start_position.row && e.new_end_position.row == e.start_position.row);
+            let mut outlines = self.lang.outlines.borrow_mut(); let (o, s) = (outlines.get_mut(path).filter(|o| is(&o.text, &was)), self.runx.scans.get_mut(path));
+            let line = |t: &Rope| (t.line_len(row) < 1000).then(|| t.slice_line(row).to_string()).and_then(|l| crate::core::outline::line_says(path, l.trim_end_matches('\n')));
+            let same = one && was.len() + e.new_end_byte == text.len() + e.old_end_byte && (o.is_some() || s.as_ref().is_some_and(|s| is(&s.0, &was))) && line(&was).is_some_and(|l| line(text) == Some(l));
+            if same && let Some(o) = o { o.text = text.clone(); }
+            let Some((of, list)) = s else { continue };
+            if same && is(of, &was) { *of = text.clone(); continue }
+            // (the whole text replaced, a reload: they stay until the new one is read)
+            if e.start_byte == 0 && e.new_end_byte == text.len() { continue }
+            moved_by(list, (row, e.start_position.column), e.old_end_position.row, e.new_end_position.row);
+        }
+    }
+    /// (tests) A file's ▶ are those of its text as it is now, and whether they are being read again.
+    #[cfg(test)] pub fn run_known(&self, path: &str, cx: &gpui_kit::App) -> (bool, bool) {
+        let t = self.editors.docs[path].state.read(cx).text().clone(); (self.runx.scans.get(path).is_some_and(|s| ropey::extra::esoterica::ropes_are_instances(&s.0, &t)), self.runx.reading.contains(path))
+    }
+    /// Find a file's ▶ again, in the background; typed in meanwhile, once more.
+    fn run_read(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self.runx.reading.insert(path.clone()) { return }
+        cx.spawn(async move |w, cx| loop {
+            let Ok(Some(text)) = w.update(cx, |w, cx| { let t = w.editors.docs.get(&path).map(|d| d.state.read(cx).text().clone()); if t.is_none() { w.runx.reading.remove(&path); w.runx.scans.remove(&path); } t }) else { return };
+            let (p, t) = (path.clone(), text.clone());
+            let list = cx.background_executor().spawn(async move { runnables::scan(&p, &t.to_string()) }).await;
+            let done = w.update(cx, |w, cx| {
+                if !w.editors.docs.get(&path).is_some_and(|d| ropey::extra::esoterica::ropes_are_instances(d.state.read(cx).text(), &text)) { return false }
+                w.runx.reading.remove(&path);
+                let same = w.runx.scans.get(&path).is_some_and(|(_, l)| *l == list);
+                w.runx.scans.insert(path.clone(), (text, list));
+                if !same { w.redraw(CENTER, cx); }
+                true
+            });
+            if done.unwrap_or(true) { return }
+        }).detach();
     }
     /// The runs started from a ▶ that ended: each test's result from the output, the ▶'s own from it (or from how the
     /// run ended: a module, a class, a test whose line the output does not have).
@@ -171,7 +229,7 @@ impl Workspace {
     pub fn run_gutter_down(&mut self, id: EntityId, row: usize, pos: Point<Pixels>, cx: &mut Context<Self>) -> bool {
         let Some(path) = self.editors.docs.iter().find(|(_, d)| d.state.entity_id() == id).map(|(p, _)| p.clone()) else { return false };
         if !self.runx.view.borrow().marks.get(&path).is_some_and(|m| m.iter().any(|(r, _)| *r == row)) { return false }
-        self.runx.menu = Some((path, row as u32 + 1, pos)); self.runx.pressed = true; cx.notify();
+        self.runx.menu = Some((path, row as u32 + 1, pos)); self.runx.pressed = true; self.redraw(OVER, cx);
         true
     }
     /// A click elsewhere closes the ▶'s menu.
@@ -188,12 +246,12 @@ impl Workspace {
         let m = div().occlude().w(px(260.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().px(px(10.)).py(px(4.)).text_size(px(12.)).text_color(t.fa).child(format!("{}:{line}{}", path.rsplit('/').next().unwrap_or(&path), match res { Some(Some(true)) => " · passed last time", Some(Some(false)) => " · failed last time", Some(None) => " · No test ran last time", None => "" })))
-            .child(item("runm-run", "play", t.green, format!("Run '{name}'")).on_click(cx.listener(move |w, _, _, cx| { w.runx.menu = None; w.run_runnable(&p1, line, "run", cx); })))
-            .child(item("runm-debug", "dbg-bug", t.clay, format!("Debug '{name}'")).on_click(cx.listener(move |w, _, _, cx| { w.runx.menu = None; w.run_runnable(&p2, line, "debug", cx); })))
-            .when(cover, |d| d.child(item("runm-cover", "check", t.mu, format!("Run '{name}' with Coverage")).on_click(cx.listener(move |w, _, _, cx| { w.runx.menu = None; w.run_runnable(&p3, line, "cover", cx); }))));
+            .child(item("runm-run", "play", t.green, format!("Run '{name}'")).on_click(cx.listener(move |w, _, _, cx| { w.runx.menu = None; w.redraw(OVER, cx); w.run_runnable(&p1, line, "run", cx); })))
+            .child(item("runm-debug", "dbg-bug", t.clay, format!("Debug '{name}'")).on_click(cx.listener(move |w, _, _, cx| { w.runx.menu = None; w.redraw(OVER, cx); w.run_runnable(&p2, line, "debug", cx); })))
+            .when(cover, |d| d.child(item("runm-cover", "check", t.mu, format!("Run '{name}' with Coverage")).on_click(cx.listener(move |w, _, _, cx| { w.runx.menu = None; w.redraw(OVER, cx); w.run_runnable(&p3, line, "cover", cx); }))));
         vec![popup_at(at, m)]
     }
-    /// Run (or debug, or run with coverage) the ▶ of a line: the file is saved first (as JetBrains and VS Code do),
+    /// Run (or debug, or run with coverage) the ▶ of a line: the file is saved first,
     /// the machine that has the project says what runs, a terminal tab runs it there (the debugger debugs it there).
     pub fn run_runnable(&mut self, path: &str, line: u32, mode: &str, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
@@ -280,7 +338,7 @@ impl Workspace {
                 // the buffer is still the text the helper formatted, and the helper's copy of it is that version
                 let cur = now(w, cx);
                 if !answer_applies(&text, cur.as_deref()) || !w.lsp.edit_fits(&path, cur.as_deref().unwrap_or(""), v0.map(|v| v as i64)) { w.flash(SKIPPED, cx); return }
-                if w.edit_buffer(&path, &edits, window, cx) > 0 { save(w, cx); } cx.notify();
+                if w.edit_buffer(&path, &edits, window, cx) > 0 { save(w, cx); } w.redraw(CENTER, cx);
             });
         }).detach();
     }
@@ -338,7 +396,7 @@ mod tests {
     fn wait(cx: &mut TestAppContext, p: &Proj, what: &str, f: impl Fn(&Workspace) -> bool) {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(40);
         while std::time::Instant::now() < until {
-            cx.update_window(p.h, |root, window, cx| { if let Ok(r) = root.downcast::<gpui_component::Root>() { let v = r.read(cx).view().clone(); if let Ok(w) = v.downcast::<Workspace>() { w.update(cx, |w, cx| { w.pump_remote(window, cx); w.debug_pump(cx); }); } } }).unwrap();
+            cx.update_window(p.h, |root, window, cx| { if let Some(w) = crate::uitests::workspace(&root, cx) { w.update(cx, |w, cx| { w.pump_remote(window, cx); w.debug_pump(cx); }); } }).unwrap();
             frame(cx, p.h);
             if cx.read(|cx| f(p.ws.read(cx))) { return }
             std::thread::sleep(std::time::Duration::from_millis(30));
@@ -541,6 +599,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
 
+    /// (0.18.1) The ▶ go along with their lines at every edit, before the file is read again, and are right after it.
+    #[test]
+    fn the_marks_move_with_the_text() {
+        let list = |v: &[(u32, &str)]| -> Vec<Runnable> { v.iter().map(|(l, n)| Runnable { line: *l, kind: "test".into(), name: n.to_string(), key: n.to_string() }).collect() };
+        let after = |start: (usize, usize), old_end: usize, new_end: usize| { let mut v = list(&[(3, "a"), (5, "b"), (9, "c")]); moved_by(&mut v, start, old_end, new_end); v.iter().map(|r| (r.line, r.name.clone())).collect::<Vec<_>>() };
+        let is = |got: Vec<(u32, String)>, want: &[(u32, &str)]| assert_eq!(got, want.iter().map(|(l, n)| (*l, n.to_string())).collect::<Vec<_>>());
+        is(after((4, 7), 4, 4), &[(3, "a"), (5, "b"), (9, "c")]); // a letter in b's line
+        is(after((4, 7), 4, 5), &[(3, "a"), (5, "b"), (10, "c")]); // Enter in it
+        is(after((4, 0), 4, 5), &[(3, "a"), (6, "b"), (10, "c")]); // Enter before it
+        is(after((3, 4), 4, 3), &[(3, "a"), (4, "b"), (8, "c")]); // joined to the line above
+        is(after((4, 0), 5, 4), &[(3, "a"), (8, "c")]); // the line deleted
+        is(after((1, 2), 6, 1), &[(4, "c")]); // a piece deleted with a and b in it
+    }
+    #[gpui_kit::test]
+    fn the_marks_are_right_after_typing(cx: &mut TestAppContext) {
+        let rs = "pub fn add() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {}\n}\n"; let (h, ws, r) = crate::uitests::ex_open(cx, "marks", &[("src/lib.rs", rs)], "classic"); let f = format!("{r}/src/lib.rs");
+        let rows = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).runx.view.borrow().marks.get(&f).map(|m| m.iter().map(|x| x.0 + 1).collect::<Vec<_>>()).unwrap_or_default());
+        assert_eq!(rows(cx), [4, 6]);
+        let put = |cx: &mut TestAppContext, at: usize, t: &str| { cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&f].state.clone(); s.update(cx, |s, cx| { s.set_selected_range(at..at, cx); s.replace(t.to_string(), window, cx); }); }).unwrap(); };
+        put(cx, 0, "\n"); assert_eq!(cx.read(|cx| ws.read(cx).runx.scans[&f].1.iter().map(|r| r.line).collect::<Vec<_>>()), [5, 7], "with the edit itself");
+        put(cx, 1, "\n");
+        frame(cx, h); cx.run_until_parked(); frame(cx, h); assert_eq!(rows(cx), [6, 8]); assert!(ws.read_with(cx, |w, _| w.runx.reading.is_empty()));
+        // a new test
+        let at = rs.find("}\n}").unwrap() + 2 + 2; put(cx, at, "    #[test]\n    fn more() {}\n"); frame(cx, h); cx.run_until_parked(); frame(cx, h); assert_eq!(rows(cx), [6, 8, 10]);
+        let _ = std::fs::remove_dir_all(r);
+    }
     /// (0.9.1 review) A language helper's formatting (Reformat on save) is applied only to the text it was asked for:
     /// typed in meanwhile, it is skipped with a note (its places would land in the wrong spot).
     #[test]

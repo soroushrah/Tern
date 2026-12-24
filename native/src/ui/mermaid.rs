@@ -1,4 +1,4 @@
-//! (0.11.4) Mermaid diagrams in the chat, drawn in Rust with merman (Mermaid 12.4.1 syntax, the renderer Zed uses):
+//! (0.11.4) Mermaid diagrams in the chat, drawn in Rust with merman (Mermaid 12.4.1 syntax):
 //! no JavaScript and no hidden web view. The SVG is made safe for the native SVG renderer (resvg): labels are SVG
 //! text, no HTML inside. Slow for a big diagram: run it off the window's thread.
 

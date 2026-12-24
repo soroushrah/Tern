@@ -106,9 +106,8 @@ impl Workspace {
         let old = self.win_active_project(here).filter(|o| self.saved.projects.iter().any(|p| &p.id == o));
         let slot = old.as_ref().and_then(|o| self.bar_items(here, "project").iter().position(|x| x == o));
         let slot = if how == OpenIn::ThisTab { slot } else { None };
-        let then = crate::ui::wins::AfterClose::Open { root: root.to_string(), here, slot };
-        // (work going on there asks first: Close Project goes on with the opening, Cancel leaves everything as it was)
-        if let (OpenIn::ThisTab, Some(o)) = (how, old.clone()) { if !self.project_close_then(&o, then, cx) { cx.notify(); return } }
+        // (what still runs there is asked about first: Close Project goes on with the opening, Cancel leaves everything as it was)
+        if let (OpenIn::ThisTab, Some(o)) = (how, old) { self.projects_close(vec![o], crate::ui::wins::AfterClose::Open { root: root.to_string(), here, slot }, cx); cx.notify(); return }
         self.open_project_put(root, here, slot, cx);
     }
     /// The second half of opening a project: it is added and put in its window (the shown one closed already when it
@@ -117,8 +116,13 @@ impl Workspace {
         let was = self.saved.active_id.clone().filter(|a| self.saved.projects.iter().any(|p| &p.id == a));
         crate::ui::shell::add_project(&mut self.saved, root);
         let Some(pid) = self.saved.projects.iter().find(|p| p.root == root.trim_end_matches('/')).map(|p| p.id.clone()) else { return };
+        self.homeless_back(&pid);
         // (the main window keeps what it showed until the window that gets the project shows it)
         self.saved.active_id = was;
+        self.terms_back(&pid);
+        // (its chats that came back with text not sent: their conversations, from Claude's transcripts)
+        let empty: Vec<String> = self.saved.projects.iter().find(|p| p.id == pid).map(|p| p.sessions.iter().filter(|s| s.convo.msgs.is_empty() && s.convo.cli_id.is_some()).map(|s| s.id.clone()).collect()).unwrap_or_default();
+        for sid in empty { self.remote_reload(&sid, cx); }
         let piece = crate::core::store::Piece { kind: "project".into(), id: pid.clone(), pid };
         // (both are a project tab of the window in use; a project window keeps its place for it: the closed project's
         // piece goes, the new one takes its index)

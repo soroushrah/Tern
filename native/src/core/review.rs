@@ -9,35 +9,34 @@ pub struct ReviewReq { pub title: String, pub cwd: String, pub a: String, pub b:
 pub fn git_out(cwd: &str, args: &[&str]) -> String { std::process::Command::new("git").arg("-C").arg(cwd).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default() }
 
 /// The unified diff text for a review request (untracked files included as new).
-pub fn patch_for(root: &str, req: Option<&ReviewReq>) -> String {
-    match req {
-        Some(r) => match &r.b { Some(b) => git_out(&r.cwd, &["diff", "--no-color", &r.a, b]), None => {
-            let mut p = git_out(&r.cwd, &["diff", "--no-color", &r.a]);
-            new_files(&r.cwd, &mut p);
-            p
-        } },
-        None => {
-            let mut p = git_out(root, &["diff", "--no-color", "HEAD"]);
-            new_files(root, &mut p);
-            p
-        }
-    }
+pub fn patch_for(root: &str, req: Option<&ReviewReq>) -> String { patch_with(root, req, &Default::default()) }
+/// The same where git's status of `root` is known already (the tree's): git is not asked for it a second time. A file
+/// new since then changes the status, and Review reads again.
+pub fn patch_with(root: &str, req: Option<&ReviewReq>, known: &super::gitstat::GitMap) -> String {
+    let (dir, from) = match req {
+        Some(ReviewReq { cwd, a, b: Some(b), .. }) => return git_out(cwd, &["diff", "--no-color", a, b]),
+        Some(r) => (r.cwd.as_str(), r.a.as_str()), None => (root, "HEAD"),
+    };
+    // (git is asked for both at once: neither needs the other)
+    std::thread::scope(|s| { let new = s.spawn(|| new_files(dir, known.new_in(dir))); let p = git_out(dir, &["diff", "--no-color", from]); p + &new.join().unwrap_or_default() })
 }
 /// (0.15.0) The new files (not added yet) as new in the diff, made here: a program per file took seconds with many, and
 /// `ls-files --others` listed a .venv no .gitignore names (25,000 files). Now as Commit lists them: a dependency folder
 /// or a folder past Settings' "Git status limit" is left out (core/gitstat.rs). Paths from `dir`, as git diff gives them.
-fn new_files(dir: &str, p: &mut String) {
-    let lim = super::gitstat::limit();
-    let Ok((raws, _)) = super::gitstat::porcelain(dir, true, lim) else { return };
-    let Some(top) = super::gitstat::top(dir) else { return };
-    let prefix = git_out(dir, &["rev-parse", "--show-prefix"]).trim().to_string();
-    for r in super::gitstat::expand(&top, raws.into_iter().filter(|r| r.xy == *b"??").collect(), lim) {
-        if r.is_dir() { continue }
-        let rel = r.path.strip_prefix(&prefix).unwrap_or(&r.path);
-        p.push_str(&super::gitstat::new_file_patch(&std::path::Path::new(&top).join(&r.path), rel));
-    }
+fn new_files(dir: &str, known: Option<Vec<super::gitstat::Raw>>) -> String {
+    let lim = super::gitstat::limit(); let mut p = String::new();
+    let (raws, top, prefix) = if let Some(k) = known { (Ok((k, 0)), Some(dir.trim_end_matches('/').to_string()), String::new()) } else { std::thread::scope(|s| {
+        let (top, prefix) = (s.spawn(|| super::gitstat::top(dir)), s.spawn(|| git_out(dir, &["rev-parse", "--show-prefix"]).trim().to_string()));
+        (super::gitstat::porcelain(dir, true, lim), top.join().ok().flatten(), prefix.join().unwrap_or_default())
+    }) };
+    let (Ok((raws, _)), Some(top)) = (raws, top) else { return p };
+    let files: Vec<_> = super::gitstat::expand(&top, raws.into_iter().filter(|r| r.xy == *b"??").collect(), lim).into_iter().filter(|r| !r.is_dir()).collect();
+    // (thousands are read by a few threads, and stay in their order)
+    let read = |some: &[super::gitstat::Raw]| some.iter().map(|r| super::gitstat::new_file_patch(&std::path::Path::new(&top).join(&r.path), r.path.strip_prefix(&prefix).unwrap_or(&r.path))).collect::<String>();
+    let each = files.len().div_ceil(std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)).max(100);
+    std::thread::scope(|s| { let parts: Vec<_> = files.chunks(each).map(|c| s.spawn(|| read(c))).collect(); for t in parts { p.push_str(&t.join().unwrap_or_default()); } });
+    p
 }
-
 
 /// Revert the changes in lines a..=b of a file (of the new side, or the old side) in a folder; how many changes.
 /// Runs where the files are: here, or on the other Mac for a remote project.

@@ -81,7 +81,7 @@ impl Workspace {
         if id == "Find" && self.center == Center::Web && self.web_shown().is_some() { self.web_open_find(window, cx); return }
         // ⌘F in the Claude chat (or with no file open) searches the conversation
         if id == "Find" && self.center != Center::Editor || id == "Find" && self.active_editor().is_none() { if let Some(s) = self.project().and_then(|p| p.active_session.clone()) { self.open_find(&s, window, cx); } return }
-        // in the file tree (as in PhpStorm): Duplicate, Delete and Rename act on the selected files
+        // in the file tree: Duplicate, Delete and Rename act on the selected files
         if self.tree_focus.is_focused(window) && self.files.edit.is_none() {
             match id {
                 "EditorDuplicate" => { self.files_duplicate(cx); return }
@@ -113,6 +113,7 @@ impl Workspace {
             "CloseContent" => { if let Some(a) = p.as_ref().and_then(|p| p.active.clone()) { self.close_tab(&a, cx); } }
             // (⌥-click on a tab's ✕ as well): by a tap from Find Action
             "CloseAllEditorsButActive" => { if let Some(a) = p.as_ref().and_then(|p| p.active.clone()) { self.close_other_tabs(&a, cx); } }
+            "Tern.CloseAllTerminals" | "Tern.CloseOtherTerminals" => self.term_close_command(id == "Tern.CloseOtherTerminals", cx),
             "PreviousTab" | "NextTab" => self.cycle_tab(id == "NextTab", window, cx),
             "Tern.ProjectSettings" => { if let Some(pid) = self.project().map(|p| p.id.clone()) { self.open_proj_dlg(&pid, cx); } }
             "Tern.ProjectNetwork" => { if let Some(pid) = self.project().map(|p| p.id.clone()) { self.open_net_dlg(&pid, cx); } }
@@ -143,7 +144,7 @@ impl Workspace {
             // (0.11.1) File → New File…: in the folder chosen in the file tree, else the project's own folder
             "Tern.NewFile" => { if let Some(p) = self.project() { let d = p.sel_dir.clone().unwrap_or(p.root.clone()); self.show_tree(); self.files_start_new(&d, false, window, cx); } }
             "Tern.Run" => self.open_overlay("run", window, cx), "Tern.NewSession" => { self.new_session_ui(cx); } "Tern.SwitchProject" => self.open_overlay("switcher", window, cx),
-            "Tern.ReviewChanges" => { self.toggle_view(Center::Review, cx); self.review = None; }
+            "Tern.ReviewChanges" => { self.review = None; self.toggle_view(Center::Review, cx); }
             "ReformatCode" => self.reformat(window, cx),
             "ShowSettings" => self.open_overlay("settings", window, cx),
             "ActivateProblemsViewToolWindow" => self.open_overlay("problems", window, cx),
@@ -175,7 +176,7 @@ impl Workspace {
         }
         cx.notify();
     }
-/// (0.9.3) Next / Previous Tab (⌘⇧] / ⌘⇧[) in the tabs of where you are, as browsers and VS Code do: the terminal's
+/// (0.9.3) Next / Previous Tab (⌘⇧] / ⌘⇧[) in the tabs of where you are: the terminal's
     /// or Claude's when it has the keyboard, else the middle's (Databases, Web, or the files).
     fn cycle_tab(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
         let step = |ids: &[String], cur: Option<&String>| -> Option<String> {
@@ -248,7 +249,7 @@ impl Workspace {
     pub fn reformat_path(&mut self, path: String, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         if crate::core::remote::is_remote(&path) && self.editors.changed.contains(&path) { self.flash("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine", cx); return }
-        let _ = self.editors.save(&path, cx);
+        if let Err(e) = self.editors.save(&path, cx) { self.flash(&crate::ui::shell::not_saved(&path, &e), cx); self.redraw(crate::ui::parts::CENTER, cx); return }
         // a project of another machine: formatted there, with its formatter (set up there the first time), never here
         if crate::core::remote::is_remote(&path) { self.reformat_remote(root, path, cx); return }
         // (tests: a formatter looked for, set up or run on this device)

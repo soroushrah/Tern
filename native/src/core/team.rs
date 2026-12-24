@@ -148,10 +148,10 @@ pub fn report_message(worker: &str, task_id: &str, title: &str, ok: bool, report
 }
 
 /// The answer of the turn that just ended: the text Claude wrote after the last message it was sent.
-pub fn last_answer(msgs: &[crate::core::claude::Msg]) -> String {
+pub fn last_answer(msgs: &crate::core::msgs::Msgs) -> String {
     use crate::core::claude::Msg;
     let start = msgs.iter().rposition(|m| matches!(m, Msg::User { .. })).map(|i| i + 1).unwrap_or(0);
-    let parts: Vec<&str> = msgs[start..].iter().filter_map(|m| if let Msg::Text { text, .. } = m { Some(text.as_str()) } else { None }).collect();
+    let parts: Vec<&str> = msgs.iter().skip(start).filter_map(|m| if let Msg::Text { text, .. } = m { Some(text.as_str()) } else { None }).collect();
     // the final text block is the answer; earlier ones were said along the way
     let s = parts.last().copied().unwrap_or("");
     let s: String = s.chars().take(12_000).collect();
@@ -219,8 +219,8 @@ mod tests {
     }
     #[test]
     fn the_answer_is_the_last_text_after_the_task() {
-        let msgs = vec![Msg::User { text: "old".into(), images: vec![] }, Msg::Text { text: "old answer".into(), streaming: false, open: false },
-            Msg::User { text: "task".into(), images: vec![] }, Msg::Text { text: "looking…".into(), streaming: false, open: false }, Msg::Text { text: "Done: fixed login.".into(), streaming: false, open: false }];
+        let msgs: crate::core::msgs::Msgs = vec![Msg::User { text: "old".into(), images: vec![] }, Msg::Text { text: "old answer".into(), streaming: false, open: false },
+            Msg::User { text: "task".into(), images: vec![] }, Msg::Text { text: "looking…".into(), streaming: false, open: false }, Msg::Text { text: "Done: fixed login.".into(), streaming: false, open: false }].into();
         assert_eq!(last_answer(&msgs), "Done: fixed login.");
         assert!(task_message("Manager", "t1", "Fix login", "Make it work").starts_with(TASK_MARK));
         assert!(report_message("Worker", "t1", "Fix login", true, "ok").contains("ok"));
@@ -250,8 +250,7 @@ mod pr_tests {
     }
 }
 
-/// (0.11.0) A project's checks as a Claude Code hook too (the person's choice: it also acts in the CLI and VS Code for
-/// everyone in the repository): a Stop hook in the project's `.claude/settings.json` runs them when Claude finishes; one
+/// (0.11.0) A project's checks as a Claude Code hook too (the person's choice: it also acts in the CLI for everyone in the repository): a Stop hook in the project's `.claude/settings.json` runs them when Claude finishes; one
 /// that fails makes Claude go on once with what failed (exit 2), as Claude Code's own quality gates do. Other settings
 /// and hooks there are kept; Tern's own entry is replaced (none when the list is empty).
 pub fn write_check_hooks(root: &str, checks: &[String]) -> Result<String, String> {
@@ -274,7 +273,7 @@ pub fn write_check_hooks(root: &str, checks: &[String]) -> Result<String, String
     let tmp = p.with_extension(format!("json.tern-{}", std::process::id()));
     std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap_or_default() + "\n").map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &p).map_err(|e| { let _ = std::fs::remove_file(&tmp); e.to_string() })?;
-    Ok(if checks.is_empty() { format!("No checks: Tern's hook taken out of {}", p.display()) } else { format!("Also a Claude Code Stop hook in {} (it acts in the CLI and VS Code too)", p.display()) })
+    Ok(if checks.is_empty() { format!("No checks: Tern's hook taken out of {}", p.display()) } else { format!("Also a Claude Code Stop hook in {} (it acts in the CLI too)", p.display()) })
 }
 
 #[cfg(test)]

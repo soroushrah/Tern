@@ -5,10 +5,10 @@ The editor shows the project's open files as tabs with a code editor (syntax hig
 ## Opening files
 
 - Click a file in the tree, pick it in Search Everywhere / "Go to File" (topic search), or Claude opens it with tern_open (`{"path": …, "line": N}`).
-- (0.9.3) The file tree follows the open file (Settings → Editor → "Always select opened file", on by default; as PhpStorm's Always Select Opened File and VS Code's auto reveal): opening a file or switching tabs opens its folders in the tree and scrolls to it, highlighted. Folders you close stay closed until another file is opened there. The target button in the tree's header (tooltip "Select Opened File"), "Select Opened File" in the tree's ⋯ menu, or the action "Select Opened File (in the file tree)" in Find Action do it once, also when the setting is off.
+- (0.9.3) The file tree follows the open file (Settings → Editor → "Always select opened file", on by default): opening a file or switching tabs opens its folders in the tree and scrolls to it, highlighted. Folders you close stay closed until another file is opened there. The target button in the tree's header (tooltip "Select Opened File"), "Select Opened File" in the tree's ⋯ menu, or the action "Select Opened File (in the file tree)" in Find Action do it once, also when the setting is off.
 - Opening a file switches the center back to the Editor (from Review, Databases, Docker or Web), brings the files back if Claude was taking the middle, focuses the editor and adds a tab.
 - Limits: a text file larger than 5 MB is not opened ("File is larger than 5 MB"); a text file that is not UTF-8 is not opened ("Binary or non-UTF-8 file").
-- Files that are not text never open in the editor. Tern knows a file's kind by its name (about 450 extensions and names), else by its first 8 KB (a zero byte or bytes that are not UTF-8: not text). A picture Tern can draw (PNG, JPG, GIF, WebP, BMP, ICO, TIFF) opens in its tab as an image view (fitted to the tab) with its kind, size and the buttons below. Every other file that is not text (audio, video, archives, fonts, PDF and Office documents, programs, databases…) opens in its tab on a card: its badge, name, kind and size, a line on what to do, and "Quick Look" (macOS Quick Look plays media, lists archives, shows documents), "Open with Default App" ("No app opens this kind of file" when none does), "Reveal in Finder", and "Open as Text Anyway" when its content is text after all (e.g. a .dat of numbers). SVG opens as text (as in VS Code). A name that says text but content that is not (a Keynote .key, a pickle, a program called build) or a text file over 5 MB opens on the card too (it says why: "Not UTF-8 text" or "Larger than 5 MB: too large for the editor"), never only an error, also after a restart. A picture Tern cannot draw (damaged, or a format it does not read such as AVIF) says "Tern cannot draw this picture (damaged, or a format it does not read): Quick Look or its app can." with the same buttons; pictures over 30 MB open on the card. Pictures and cards follow the disk (changed: drawn again; deleted: the tab is struck through) and keep their tab after a restart or a rename. Quick Look opens one window: Space again (or Quick Look of the same file) closes it. With a picture or card in front the editor's keys do nothing and ⌘S saves nothing. A file of another machine that is surely not text by its name (audio, video, archive, font, document, program, picture) shows the card with "Download Here" (into the downloads folder of Settings → Files, never over a file there; see files topic), "Download to…" (asks where) and "Open as Text Anyway"; other names are asked for as text as before. There is no hex view. Claude: tern_open of such a file shows its card or picture and answers "Shown <file> (Audio, 4.1 MB): it is not text…"; tern_view says "File in front: <file> (kind, size, shown on a card, not text…)"; to play, unpack or convert one, Claude uses its shell (open, qlmanage, ffprobe, unzip…).
+- Files that are not text never open in the editor. Tern knows a file's kind by its name (about 450 extensions and names), else by its first 8 KB (a zero byte or bytes that are not UTF-8: not text). A picture Tern can draw (PNG, JPG, GIF, WebP, BMP, ICO, TIFF) opens in its tab as an image view (fitted to the tab) with its kind, size and the buttons below. Every other file that is not text (audio, video, archives, fonts, PDF and Office documents, programs, databases…) opens in its tab on a card: its badge, name, kind and size, a line on what to do, and "Quick Look" (macOS Quick Look plays media, lists archives, shows documents), "Open with Default App" ("No app opens this kind of file" when none does), "Reveal in Finder", and "Open as Text Anyway" when its content is text after all (e.g. a .dat of numbers). SVG opens as text. A name that says text but content that is not (a Keynote .key, a pickle, a program called build) or a text file over 5 MB opens on the card too (it says why: "Not UTF-8 text" or "Larger than 5 MB: too large for the editor"), never only an error, also after a restart. A picture Tern cannot draw (damaged, or a format it does not read such as AVIF) says "Tern cannot draw this picture (damaged, or a format it does not read): Quick Look or its app can." with the same buttons; pictures over 30 MB open on the card. Pictures and cards follow the disk (changed: drawn again; deleted: the tab is struck through) and keep their tab after a restart or a rename. Quick Look opens one window: Space again (or Quick Look of the same file) closes it. With a picture or card in front the editor's keys do nothing and ⌘S saves nothing. A file of another machine that is surely not text by its name (audio, video, archive, font, document, program, picture) shows the card with "Download Here" (into the downloads folder of Settings → Files, never over a file there; see files topic), "Download to…" (asks where) and "Open as Text Anyway"; other names are asked for as text as before. There is no hex view. Claude: tern_open of such a file shows its card or picture and answers "Shown <file> (Audio, 4.1 MB): it is not text…"; tern_view says "File in front: <file> (kind, size, shown on a card, not text…)"; to play, unpack or convert one, Claude uses its shell (open, qlmanage, ffprobe, unzip…).
 - After a restart the tabs come back; each file is read when its tab is first shown (a file that is not text comes back as its picture or card).
 - With no file open: "No file open" / "Press ⇧ ⇧ to search, or pick a file in the tree".
 
@@ -26,7 +26,7 @@ The editor shows the project's open files as tabs with a code editor (syntax hig
 
 ## Tabs, places and the split editor (0.9.1)
 
-What VS Code and JetBrains people reach for, with their keys in their preset (Settings → Shortcuts); every one is in
+Each has the keys of your preset (Settings → Shortcuts); every one is in
 the menu bar and in Find Action, so it works by a tap too.
 
 - "Reopen Closed Tab" (File menu; ⌘⇧T in VS Code, Zed and Sublime Text; no key in JetBrains and Tern classic, where
@@ -34,7 +34,7 @@ the menu bar and in Find Action, so it works by a tap too.
   per project, while Tern runs). A file deleted since is skipped; none left: "No closed tab to reopen".
 - "Switcher (recently used tabs)" (⌃Tab in every preset; ⌃⇧Tab backwards; Go menu): a list of the open tabs, the
   most recently used first, with the previous one chosen. Hold ⌃ and press Tab again to move down (⌃⇧Tab up), let ⌃
-  go to open the chosen tab, as in VS Code and JetBrains' Switcher. From the menu or Find Action (⌃ not held) the list
+  go to open the chosen tab. From the menu or Find Action (⌃ not held) the list
   stays open: ↑ ↓ and Enter, or a tap. Esc closes. (In the VS Code, Zed and Sublime Text presets Recent Files has no
   key now: ⌃Tab is the switcher there, as in those editors; Recent Files is in the Go menu.)
 - "Recent Locations" (⌘⇧E in JetBrains and Tern classic; none in VS Code, Zed and Sublime Text, where ⌘⇧E is the
@@ -56,7 +56,7 @@ the menu bar and in Find Action, so it works by a tap too.
   (also after a restart).
   (0.15.0) Each group's tabs are a tab bar like every other (topic app, "Tab bars"): drag a tab along its group's bar
   to sort it (it is lifted and follows the pointer), onto the other group's bar to move it there (that group shows it
-  and gets the keyboard, as in VS Code and JetBrains), out of the bar into a window of its own, or onto a window's
+  and gets the keyboard), out of the bar into a window of its own, or onto a window's
   bar. A group a drag leaves empty stays until the drag ends (the tab may go back), then closes.
 - "Hide All Panels (zen)" (⌘⇧F12 or ⌃⌥Z in JetBrains and Tern classic, ⌘K Z in VS Code, ⇧Esc in Zed; View menu):
   only the editor (the file tree, Claude, the terminal and the left rail hidden). Esc (when nothing else is open),
@@ -67,7 +67,7 @@ the menu bar and in Find Action, so it works by a tap too.
   file's test by the usual names (FooTest.php / FooTests / FooSpec for PHP, Java, Kotlin, C#, Swift; foo.test.ts and
   foo.spec.ts for JS / TS / Vue / Svelte, also under `__tests__`; foo_test.go; test_foo.py and foo_test.py (also in a
   tests/ folder that mirrors the code's); (0.9.1) a Rust file with no test file of its own goes to its `#[cfg(test)] mod
-  tests` (RustRover's way: Rust keeps unit tests in the file);
+  tests` (Rust keeps unit tests in the file);
   foo_spec.rb; foo_test.exs; a Rust file under `tests/`), anywhere in the project: the same folder first, then the
   folder that mirrors it (app/Models ↔ tests/Unit/Models, src/main/kotlin/a ↔ src/test/kotlin/a). From a test it goes
   back to the file it tests. Several: a list to choose from ("Choose a test"). None: "No test found for <file>" ("No
@@ -113,19 +113,20 @@ unsaved text).
   the cursor was when Find Action opened (the file, the message box, any text box; "Nothing to act on" otherwise).
   It also lists Close Other Tabs, and shows every action (no longer only the first 30). Find, Replace and Go to Line
   started from it open as with their keys.
+- (0.18.1) A language helper that stops taking what is typed (it hangs) is ended and started again by itself, with the open files as they are then; typing never waits for it.
 - Quick Documentation (⌃J, or Find Action): what the language server says about the symbol at the cursor (what a
   mouse hover shows), in a popup a tap closes.
 
 ## Snippets, live templates and Surround With (0.9.1)
 
-Snippets in VS Code's format (`prefix`, `body`, `description`, `scope`; bodies with `$1`, `${1:placeholder}`, `${1|one,two|}`, `$0` and variables: `$TM_FILENAME`, `$TM_FILENAME_BASE`, `$TM_DIRECTORY`, `$TM_FILEPATH`, `$RELATIVE_FILEPATH`, `$TM_SELECTED_TEXT`, `$TM_CURRENT_LINE`, `$TM_CURRENT_WORD`, `$TM_LINE_NUMBER`, `$CLIPBOARD`, `$WORKSPACE_NAME`, `$CURRENT_YEAR`, `$CURRENT_MONTH`, `$CURRENT_DATE`, `$CURRENT_HOUR`…, `$UUID`, `$RANDOM`, `$LINE_COMMENT`, `$BLOCK_COMMENT_START`; an unknown variable is written as its name, to type over; transforms are ignored). Three sources, yours first:
+Snippets are JSON (`prefix`, `body`, `description`, `scope`; bodies with `$1`, `${1:placeholder}`, `${1|one,two|}`, `$0` and variables: `$TM_FILENAME`, `$TM_FILENAME_BASE`, `$TM_DIRECTORY`, `$TM_FILEPATH`, `$RELATIVE_FILEPATH`, `$TM_SELECTED_TEXT`, `$TM_CURRENT_LINE`, `$TM_CURRENT_WORD`, `$TM_LINE_NUMBER`, `$CLIPBOARD`, `$WORKSPACE_NAME`, `$CURRENT_YEAR`, `$CURRENT_MONTH`, `$CURRENT_DATE`, `$CURRENT_HOUR`…, `$UUID`, `$RANDOM`, `$LINE_COMMENT`, `$BLOCK_COMMENT_START`; an unknown variable is written as its name, to type over; transforms are ignored). Three sources, yours first:
 - yours: Settings → Snippets (per language, kept with Tern's settings);
-- the project's `.vscode/*.code-snippets` files (read on the machine that has the project, again after 30 s);
+- the project's: `.tern/snippets/*.json` (0.18.1; share them in git), and the `.vscode/*.code-snippets` it may already have (only read; its own win on the same name); read on the machine that has the project, again after 30 s. A file is `{ "Log a value": { "prefix": "logv", "body": ["console.log($1);"], "description": "…", "scope": "javascript,typescript" } }`;
 - built-in sets, small and standard: PHP (php, class, fun, pubf, if, foreach, try), Laravel (Route::get, validate, dd, col), Blade (b:if, b:foreach, b:extends, b:section, b:csrf), JavaScript / TypeScript (log, function, if, ifelse, for, forof, trycatch, import, settimeout; interface, type), React (rfc, useState, useEffect), Python (def, class, if, for, while, try, with, main), Go (func, main, if, iferr, for, forr, struct), Rust (fn, pfn, struct, impl, test, if, for, match, println), Java (psvm / main, sout / sysout, fori, iter / foreach, if, try, class), Kotlin (main, fun, class, data, if, for, try, when), HTML (! / html:5, link:css, script:src, a, img, div; in .html, Blade, Vue and Svelte files, not in plain PHP files), CSS (media, flex, grid, keyframes), Markdown (bold, italic, code, codeblock, link, image, heading2).
 Using them:
 - Completion lists the snippets whose prefix starts with the word being typed, after the language helper's items ("name (snippet)", with the body as its documentation); picking one inserts it.
-- Tab right after a prefix (as a word: "elif" is not "if"; a prefix that starts with a sign, such as "!" or "@if", only at the start of a word or after a space or bracket: "Hello!" is not "!") expands it (JetBrains' live templates; in VS Code this is "Tab completion").
-- The clipboard is read only when the snippet uses `$CLIPBOARD`. A placeholder inside itself (`${1:x$1}`) is left out, as in VS Code; placeholders nested more than 32 deep are plain text and an expansion stops at 256 KB, so a project's snippet file can never hang the editor.
+- Tab right after a prefix (as a word: "elif" is not "if"; a prefix that starts with a sign, such as "!" or "@if", only at the start of a word or after a space or bracket: "Hello!" is not "!") expands it.
+- The clipboard is read only when the snippet uses `$CLIPBOARD`. A placeholder inside itself (`${1:x$1}`) is left out; placeholders nested more than 32 deep are plain text and an expansion stops at 256 KB, so a project's snippet file can never hang the editor.
 - "Insert Live Template…" (⌘J in Tern classic, JetBrains, Sublime Text and Zed keys; Code menu, Find Action) lists every snippet of the file: type to filter (prefix first, then names), ↑ / ↓, Enter or a tap inserts; a selection becomes `$TM_SELECTED_TEXT`.
 - Inside a snippet the places are framed (the current one in the accent colour); Tab goes to the next, ⇧Tab to the previous, the places of one number are typed together (several cursors), `$0` (or the end) is the last stop and ends it; Esc ends it, and so does moving the cursor out (Tab is Tab again). A place with choices shows "Choose:" and a button per choice (a tap writes it and goes on).
 - Lines of a snippet start with the line's indentation; its tabs become the file's indent (a tab, or the smallest indentation the file uses, 4 spaces when none).
@@ -134,13 +135,14 @@ Using them:
 ## Saving and auto-save
 
 - "Save" (⌘S; ⌘S always saves, even if the user rebinds the action) saves the active file only (despite its id SaveAll), shows "Saved", tells the language server and refreshes git. If "Reformat on save" is on (Settings → Editor) an explicit ⌘S also reformats.
-- Auto-save (Settings → General → Auto-save, on by default) writes a file 0.9 s after typing stops, and also saves every unsaved file when Tern's window loses focus, before a message is sent to Claude, and on quit.
+- Auto-save (Settings → General → Auto-save, on by default) writes a file within 0.9 s of an edit, also while you go on typing, and also saves every unsaved file when Tern's window loses focus, before a message is sent to Claude, and on quit.
 - With auto-save off none of that happens: files are written only by ⌘S or when their tab closes, and Claude (which reads the disk) does not see unsaved edits. Before an update installs, Tern saves every file regardless.
+- (0.18.1) **A file that cannot be saved** (a full disk, no permission, its folder gone) stays open, whatever closes it: its tab's ×, Close Other Tabs, its project, a window; the toast says why ("<file> is not saved: <why>") and quitting asks. A bar over it says "Not saved: <why>" with "Try Again" and "Discard Changes" (back to the saved text; then the tab closes). What was in the file on disk stays. An update waits too ("1 file is not saved, here or on another machine. Save or discard the changes, or quit Tern, then try again."). The same for a file another machine could not write: closed meanwhile, it opens again with your text.
 - Files changed on disk by someone else (Claude, git, a checkpoint restore, the formatter, a rename) reload in the editor unless they have unsaved edits there; then the editor keeps the user's version and shows a bar "This file changed on disk, and you have unsaved edits." with "Load Disk Version" and "Keep Mine". A file deleted on disk while open has its tab name struck through and a bar "This file was deleted on disk. Saving (⌘S) puts it back." (topic files: changes made outside Tern, Reload All from Disk ⌥⌘Y).
 
 ## Back and Forward
 
-"Back" (⌘⌥←) and "Forward" (⌘⌥→) move through the history of places (file and cursor position) visited by opening files and jumping, like VS Code and JetBrains: every jump is a place of its own, also inside the same file (Go to Line, go to definition, a usage, a search hit, a symbol lower in the same file come back with ⌘⌥←); moving on the same line only updates the place. At most 200 places are kept. In a project on another machine Back to a file that is not open any more opens it at the place when it arrives.
+"Back" (⌘⌥←) and "Forward" (⌘⌥→) move through the history of places (file and cursor position) visited by opening files and jumping: every jump is a place of its own, also inside the same file (Go to Line, go to definition, a usage, a search hit, a symbol lower in the same file come back with ⌘⌥←); moving on the same line only updates the place. At most 200 places are kept. In a project on another machine Back to a file that is not open any more opens it at the place when it arrives.
 
 ## Go to Line
 
@@ -164,7 +166,7 @@ These act only in the Editor view on the active file:
 - "Extend Selection" (⌥↑): grows the selection step by step: the word, then the inside of the enclosing brackets or quotes (`()`, `[]`, `{}`, `""`, `''`, backticks), then including the brackets, then the whole line, then the whole file. "Shrink Selection" (⌥↓) steps back through the same steps.
 - "Select Next Occurrence" (⌃G): first selects the word at the cursor; each further press adds the next match (wrapping to the top) as an extra cursor, so typing edits all of them.
 - "Fold" (⌘-) / "Unfold" (⌘=): folds / unfolds the innermost foldable block at the cursor.
-- "Add Cursor Above" (⌘⌥↑) / "Add Cursor Below" (⌘⌥↓): another cursor on the line above / below each cursor (Sublime Text preset ⌃⇧↑ / ⌃⇧↓; in the JetBrains preset also double-tap ⌥ and hold it, then ↑ / ↓, as in IntelliJ). ⌥-click adds a cursor where you click, ⌥⇧-drag selects a block. "⌘-click in code" (Settings → Shortcuts) can make ⌘-click add a cursor too (Sublime Text's way) instead of going to the definition.
+- "Add Cursor Above" (⌘⌥↑) / "Add Cursor Below" (⌘⌥↓): another cursor on the line above / below each cursor (Sublime Text preset ⌃⇧↑ / ⌃⇧↓; in the JetBrains preset also double-tap ⌥ and hold it, then ↑ / ↓). ⌥-click adds a cursor where you click, ⌥⇧-drag selects a block. "⌘-click in code" (Settings → Shortcuts) can make ⌘-click add a cursor too instead of going to the definition.
 - "Next Error" (F2) / "Previous Error" (⇧F2): jumps to the next / previous diagnostic (wrapping); none: "No problems in this file".
 - (0.9.1) "Comment with Block Comment" (⌘⌥/ in Tern classic, JetBrains and Sublime Text; ⇧⌥A in VS Code and Zed): wraps
   the selection (no selection: the cursor's line without its indentation) in the language's block comment, or takes
@@ -175,14 +177,13 @@ These act only in the Editor view on the active file:
 - (0.9.1) "Select All Occurrences" (⌘⌃G in Tern classic, JetBrains and Sublime Text; ⌘⇧L in VS Code and Zed; also
   Edit → Find): a cursor on every occurrence of the selection, or (no selection) of the word at the cursor as a whole
   word; typing edits them all. The toast says how many ("3 occurrences of “let”").
-- (0.9.1) "Add Cursors to Line Ends" (⌥⇧G in Tern classic and JetBrains, ⇧⌥I in VS Code, ⌘⇧L in Sublime Text; VS
-  Code's "Add Cursors to Line Ends", Sublime's "Split into Lines"): a cursor at the end of every line the selection
+- (0.9.1) "Add Cursors to Line Ends" (⌥⇧G in Tern classic and JetBrains, ⇧⌥I in VS Code, ⌘⇧L in Sublime Text): a cursor at the end of every line the selection
   touches. Without a selection: "Select some lines first: a cursor goes to the end of each".
-- (0.9.1) Multiple cursors by mouse: ⌥-click adds a cursor (VS Code, Zed); in the JetBrains preset ⌥⇧-click adds one
-  too (IntelliJ's way). ⌥-drag (or ⌥⇧-drag outside the JetBrains preset) selects a column (box). Esc goes back to one cursor.
+- (0.9.1) Multiple cursors by mouse: ⌥-click adds a cursor; in the JetBrains preset ⌥⇧-click adds one
+  too. ⌥-drag (or ⌥⇧-drag outside the JetBrains preset) selects a column (box). Esc goes back to one cursor.
 - (0.9.1) Change case and lines (Code → Change Case and Lines, Find Action): "Toggle Case" (⌘⇧U in Tern classic and
   JetBrains: uppercase when the selection has a lowercase letter, else lowercase; no selection: the word at the
-  cursor), "Transform to Uppercase", "Transform to Lowercase", "Transform to Title Case" (no keys, as in VS Code),
+  cursor), "Transform to Uppercase", "Transform to Lowercase", "Transform to Title Case" (no keys),
   "Sort Lines" (the selected lines, or the whole file without a selection; case-insensitive), "Transpose" (⌃T in VS
   Code, Zed and Sublime Text, as in macOS text: the characters on both sides of the cursor change places; at a line's
   end the two before it). Each is one ⌘Z.
@@ -203,22 +204,21 @@ Black first (`ruff format` reads ruff.toml / `[tool.ruff]`), Black first when th
 (`[tool.black]`), then Ruff or Black on PATH, then the Ruff helper Tern set up (below). golangci-lint reads .golangci.yml
 (Run tasks). (0.9.1) "Reformat on save" formats a file Tern has no formatter for (Go, C / C++, Java, Kotlin…) with its
 language helper too, and saves it again (before: "No formatter for this file type"; so with "Reformat on save" already
-On, these files now change on ⌘S as well). The helper is given the file's own indentation, as VS Code and JetBrains
-do: the project's `.editorconfig` (`indent_style`, `indent_size` / `tab_width`, the nearest file wins, `root = true`
+On, these files now change on ⌘S as well). The helper is given the file's own indentation: the project's `.editorconfig` (`indent_style`, `indent_size` / `tab_width`, the nearest file wins, `root = true`
 stops; read where the project is), else what the file's lines use (tabs, or the common step of spaces), else 4 spaces.
 gofmt always uses tabs. If you type while the helper works, its answer is dropped (it was for the older text) and a
 toast says "Not reformatted: the file changed while its language helper was working. Save again to reformat it"; the
 same for Organize imports on save.
-- "Organize imports on save" (Settings → Editor, off by default, VS Code's `source.organizeImports` on save): an explicit
+- "Organize imports on save" (Settings → Editor, off by default): an explicit
   ⌘S first asks the file's language helpers for Organize Imports (gopls; Ruff's `source.organizeImports.ruff`), applies
   it in the editor and saves again, then reformats when "Reformat on save" is on. No helper that can: only the reformat.
 - "Rust: check with Clippy" (Settings → Editor, off by default): rust-analyzer checks with `cargo clippy` instead of
-  `cargo check` (its `check.command`, RustRover's External Linter "Clippy"), so Clippy's lints show as errors and
+  `cargo check` (its `check.command`), so Clippy's lints show as errors and
   warnings when you save. Changing it starts the project's rust-analyzer again.
 
 ## Run from the gutter (0.9.1)
 
-A ▶ beside runnable code, as GoLand, RustRover and PyCharm show it (VS Code's "Run | Debug" code lenses):
+A ▶ beside runnable code:
 - Go: `func main()` of a `package main` file; in `_test.go` files `func TestXxx(t …)`, `BenchmarkXxx`, `ExampleXxx()`,
   `FuzzXxx` (not TestMain, not `Testing…`).
 - Rust: `fn main` of a program's first file (src/main.rs, src/bin/, examples/); every `#[test]` function (also
@@ -229,7 +229,7 @@ A ▶ beside runnable code, as GoLand, RustRover and PyCharm show it (VS Code's 
 - A tap on the ▶ (or right-click) opens its menu: "Run '<name>'", "Debug '<name>'", and for Go tests "Run '<name>' with
   Coverage" (`go test -cover`). The menu's first line is the file and line, with "passed last time" / "failed last
   time" / "No test ran last time". A tap on the line number next to it still adds a breakpoint; a line with a breakpoint (or where the debugger
-  stopped) shows the debugger's mark instead of the ▶ (they share the gutter's icon column, as in Zed).
+  stopped) shows the debugger's mark instead of the ▶ (they share the gutter's icon column).
 - Run saves the files, then runs just that test in a terminal tab named after it, with the project's runtimes:
   - Go: `go test -v -run '^TestAdd$' ./calc` (benchmarks `-run '^$' -bench '^BenchmarkAdd$'`), `go run ./cmd/api`; in
     the module's folder (`cd svc && …`) when go.mod is not at the root.
@@ -261,8 +261,7 @@ A ▶ beside runnable code, as GoLand, RustRover and PyCharm show it (VS Code's 
 - Languages and the helper Tern uses (0.8.4; Settings → Language servers lists them all): PHP → Intelephense, plus
   Laravel LSP (`laravel/lsp`) in a project with an `artisan` file (routes, views, config keys; also for Blade files);
   TypeScript / JavaScript (TSX, JSX, `.mjs .cjs .mts .cts`) → vtsls (an already installed typescript-language-server is
-  used too); Vue → Vue language server 2.2 (`@vue/language-server@2.2.12`, in its own mode with the TypeScript library, as
-  Zed's Vue extension ran 2.2; a 3.x one is passed over: it needs TypeScript's plugin, "hybrid mode"); Svelte → Svelte language server; Python → basedpyright (an installed Pyright is
+  used too); Vue → Vue language server 2.2 (`@vue/language-server@2.2.12`, in its own mode with the TypeScript library; a 3.x one is passed over: it needs TypeScript's plugin, "hybrid mode"); Svelte → Svelte language server; Python → basedpyright (an installed Pyright is
   used too) with the project's virtualenv, plus (0.9.1) Ruff (`ruff server`) next to it in a project that configures Ruff
   (`[tool.ruff]` in pyproject.toml, ruff.toml, .ruff.toml), or in every Python project once you turn Ruff On in Settings →
   Language servers (off there: never; a project without Ruff config shows it Off): Ruff's lint
@@ -271,10 +270,10 @@ A ▶ beside runnable code, as GoLand, RustRover and PyCharm show it (VS Code's 
   (small: set up by itself, like the npm-based ones); Settings → Language servers lists it as "Ruff — Python (lint, fixes,
   format)"; Go → gopls; Rust → rust-analyzer (the heaviest: 1.5–3 GB on a medium
   workspace); Java → Eclipse JDT LS (needs JDK 21 or newer: the project's JDK of Settings → Runtimes, else the JDK path
-  of Settings → Runtimes, else one found here); Kotlin → JetBrains' Kotlin LSP (0.9.1: set up by Tern, see below; it
+  of Settings → Runtimes, else one found here); Kotlin → Kotlin LSP (0.9.1: set up by Tern, see below; it
   brings its own Java, and the project's JDK of Settings → Runtimes is given to it as JAVA_HOME for importing Gradle /
   Maven projects; its errors are not underlined yet: it sends them only when asked, which Tern does not do); C / C++ / Objective-C → clangd;
-  CSS / SCSS / Less, HTML, JSON → the VS Code language servers (vscode-langservers-extracted); YAML →
+  CSS / SCSS / Less, HTML, JSON → the servers of vscode-langservers-extracted; YAML →
   yaml-language-server; Bash / shell → bash-language-server.
 - Optional: files open and edit without one. A server starts the first time a file of its language opens in that project, one per project and language. It is looked for and started in the background (typing, hover and completion never wait for it); a completion, hover or ⌘-click asked while it starts is answered when it runs. Servers stop when the project closes, and those of a project not used for 10 minutes are stopped. A stopped server starts again by itself at the next completion, hover, ⌘-click or command in any open tab, and every open file of its language is opened in it again (errors come back). A server that ends by itself (a crash) starts again the same way; one that ends by itself 3 times within 3 minutes is left alone for 2 minutes and the status bar says "<server> stopped by itself 3 times in a few minutes".
 - The server always works on what you see: a tab's text is sent while you type, a closed tab is closed in the server (it reads the file from disk again), and files changed on disk by anyone (Claude, git, a terminal, the file tree) are told to it twice a second (`workspace/didChangeWatchedFiles`: made, changed, removed), so a class Claude just made or `git pull` brought is found. When changes were too many to keep (a huge checkout) or the watcher had to start again, the server is told every file of its language changed since its last look, and the ones removed. Several servers and the other machine's file tree share one watcher per folder: one ending never stops another's changes. Only the files of its language and their project files count (PHP: `.php`, composer.json / composer.lock; TypeScript: `.ts .tsx .js .jsx .mjs .cjs .vue`, package.json, tsconfig.json; Python: `.py .pyi`, pyproject.toml…; Rust: `.rs`, Cargo.toml / Cargo.lock; Go: `.go`, go.mod; Java: `.java`, pom.xml, build.gradle…; C / C++: sources, headers, compile_commands.json). An open file that changed on disk reloads (no unsaved edits) and the server gets its new text.
@@ -311,7 +310,7 @@ A ▶ beside runnable code, as GoLand, RustRover and PyCharm show it (VS Code's 
   (`npm install --prefix ~/.tern/servers …`), basedpyright with pip into its own virtualenv there, gopls with
   `go install` (its program into Tern's folder), Laravel LSP with `composer global require` (Composer's home in
   Tern's folder), rust-analyzer with `rustup component add` (else a download), clangd, Eclipse JDT LS and (0.9.1)
-  JetBrains' Kotlin LSP (its standalone archive of release 271.3588.0, for macOS and Linux, Apple silicon and Intel; it
+  Kotlin LSP (its standalone archive of release 271.3588.0, for macOS and Linux, Apple silicon and Intel; it
   runs `bin/intellij-server --stdio`) as release downloads checked against their SHA-256 (checked and unpacked from the
   file, never read into memory whole; a zip's links are kept as links, never one leading out of its folder) (a file that does not match is deleted, never run), unpacked beside Tern's
   folder and put in place only once complete (clangd is found where its release unpacks, `c/clangd_<version>/bin/clangd`;
@@ -339,7 +338,7 @@ A ▶ beside runnable code, as GoLand, RustRover and PyCharm show it (VS Code's 
   "Stop" (it starts again when you work on a file of its language), and "Settings…". Helpers still stop by themselves
   after 10 minutes in another project, and (0.15.0) at once when their project is closed (they kept running until
   Tern quit).
-- Python: the project's virtualenv is found the way VS Code finds it (`.venv` of uv / Poetry in-project / `python -m
+- Python: the project's virtualenv is found where it usually is (`.venv` of uv / Poetry in-project / `python -m
   venv`, `venv`, `env`, then Poetry's own folder for the project) and its interpreter is given to basedpyright, so
   imports of its packages resolve; only open files are checked (memory).
 - In a project on another machine the helper is looked for, set up and run on that machine (its login PATH, its
@@ -354,8 +353,7 @@ A ▶ beside runnable code, as GoLand, RustRover and PyCharm show it (VS Code's 
 - "Go to Declaration" (⌘B, or ⌘-click): jumps to the definition, at its line and column. Several definitions (an overloaded or twice-defined name) are listed in Search Everywhere's Text tab, each with its line's text, to pick one; none: "No declaration found for “word”" (⌘B). Without a language server's answer (none for the file, not running yet, or it found nothing) Tern first resolves the exact target where the project is (0.8.4): a PHP class through Composer's rules (composer.json `autoload` / `autoload-dev` PSR-4, and after `composer install` vendor/composer/autoload_psr4.php and autoload_classmap.php), through the file's `use` lines (aliases, `use A\{B, C}` groups) and its namespace; a JS / TS / Vue import (the module string or a name it imports) to its file: relative paths (extensions, `index` files, `./a.js` that is `a.ts`), tsconfig / jsconfig `paths` and `baseUrl` (through `extends`), packages in node_modules (`types` first, `exports`, `module`, `main`) and `@types`; a Python import (`from a.b import c`, `import a.b as x`, relative `from . import y`) to its module in the project, its `src` or its virtualenv's site-packages; (0.9.1) a Go import path (on the string of an import line) to its package's file (the one named after the package, else doc.go, else its first Go file): the module of go.mod, the other modules of a go.work, a local `replace`, vendor/, the module cache at the version go.mod requires (`$GOMODCACHE`, else `$GOPATH/pkg/mod`, else `~/go/pkg/mod`), Go's own library (`fmt`, `net/http`) of the project's Go; `pkg.Name` to the file of that package that defines Name, `pkg` itself to the package; a Rust `mod foo;` to foo.rs or foo/mod.rs (from a.rs: a/foo.rs; a `#[path = "…"]` above it), and a path (`use crate::a::b::Item`, `self::`, `super::`, a `use a::{b, c}` group, a crate of the workspace or a path dependency by its name, a dependency in Cargo's registry at Cargo.lock's version) to the module clicked, or to the item's line in its module's file. Else its own symbol reader: every class, interface, function… of that name in the project, found in the background (the window never waits; these are Search Everywhere's symbols, read once and kept up to date by the file watcher, freed when the project closes or after 15 minutes unused).
 - "Go to Type Declaration" (⌃⇧B): the declaration of the type of the symbol at the cursor (the server's `typeDefinition`); several are listed; none: "No type declaration found here".
 - (0.9.1) "Call Hierarchy" (⌃⌥H; ⇧⌥H in the VS Code preset; Go → Call Hierarchy; Find Action): with the cursor on a
-  function or method, a popup "Call Hierarchy — <name>" shows who calls it ("Incoming Calls", the default, as in VS
-  Code and JetBrains) or, with the toggle in its header, what it calls ("Outgoing Calls"). The first level is open; the
+  function or method, a popup "Call Hierarchy — <name>" shows who calls it ("Incoming Calls", the default) or, with the toggle in its header, what it calls ("Outgoing Calls"). The first level is open; the
   triangle (▸ / ▾) beside a row opens or closes its own callers or callees (a tap, any depth; "…" while asked); each
   row shows the kind letter, the name, the server's detail, "· N calls" when it calls more than once, and file:line.
   A tap (or ↑ ↓ and Enter) goes there: a caller at its call, a callee or the function itself at its definition (Back
@@ -363,7 +361,7 @@ A ▶ beside runnable code, as GoLand, RustRover and PyCharm show it (VS Code's 
   machine its helper there); none for the file: "No language helper for this file: no call hierarchy here"; a helper
   without it: "<helper> has no call hierarchy"; not on a function: "No function here: put the cursor on a function or
   method name".
-- (0.9.1) Inlay hints (Settings → Editor "Inlay hints", On by default as in VS Code, also for people updating from an
+- (0.9.1) Inlay hints (Settings → Editor "Inlay hints", On by default, also for people updating from an
   older Tern): the language helper's parameter names and
   types drawn in the code in a muted colour (not part of the file; the cursor steps over them, copying leaves them out):
   for example `greet(name: "Ann")`, `let x: number`. Asked after each edit (100 ms after typing stops) for the whole
@@ -376,12 +374,12 @@ A ▶ beside runnable code, as GoLand, RustRover and PyCharm show it (VS Code's 
 - "Show Context Actions (Quick Fix)" (⌥⏎; ⌘. in VS Code and Zed; also ⌘. / ⌃. in the editor and Find Action): the language server's quick fixes and refactorings for the cursor or selection (with the problems on those lines), in the editor's own menu at the cursor; ↑ ↓ and Enter (or a tap) applies one (Enter only chooses: it never types a new line as well, here and in the completion list): its edits go into the editors of open files (one ⌘Z each, unsaved edits kept) and into files not open where the project is; an action with a command runs it in the server (edits it asks for are applied the same way). None: "No quick fixes here". Without a running server: "The language helper is not running for this file (see the status bar)".
 - "Problems" (⌘6; ⌘⇧M in VS Code and Zed; also the status bar's count ✕ errors ⚠ warnings): a popup listing every problem the project's language servers reported, grouped by file (errors first in each, with line:column and the server's name), "Problems — N errors, M warnings"; a tap or Enter opens the place. Most servers report the files you open. None: "No problems…". A stopped server's problems leave the list with it.
 - "Rename (symbol, or a file in the tree)" (⇧F6): a "Rename" box filled with the name under the cursor, taken from the editor (unsaved edits included), for the new name ("Enter renames it everywhere (language server) · Esc to close"; the "Rename" button does the same). The server computes the edits on what the editors show; files open in a tab are changed in their editor (unsaved edits kept, saved like any edit: auto-save or ⌘S, ⌘Z undoes), files not open are changed on disk where the project is; toast "Renamed (N places)" (files that could not be changed are named). With the file tree focused, ⇧F6 renames the selected file instead (topic files).
-- (0.9.1) "Organize Imports" (⌃⌥O in Tern classic and JetBrains, where IntelliJ calls it Optimize Imports; ⇧⌥O in VS
+- (0.9.1) "Organize Imports" (⌃⌥O in Tern classic and JetBrains; ⇧⌥O in VS
   Code and Zed; Code menu): the language server's `source.organizeImports` action for the whole file (unused imports
   removed, the rest sorted, as the server does it), applied in the editor (one ⌘Z). A server that cannot: "Nothing
   to organize (or the language server cannot organize imports)"; none: "No language server for this file (see
   Settings ⌘,)". A remote project's server runs on that machine.
-- (0.9.1) "Peek Definition" (⌥Space or ⌘Y in Tern classic and JetBrains, IntelliJ's Quick Definition; ⌥F12 or ⌃⌥P
+- (0.9.1) "Peek Definition" (⌥Space or ⌘Y in Tern classic and JetBrains; ⌥F12 or ⌃⌥P
   in VS Code; Go menu): the definition of the symbol at the cursor in a small popup ("<file>:<line>" with its lines,
   the definition's line marked) without leaving the file. Enter or "Open ⏎" opens it there (Back comes back); Esc, ✕
   or a click outside closes it. The language server answers (the first definition); without one, Tern's own symbol
@@ -402,7 +400,7 @@ Markdown files have a preview and HTML files open as pages (below). Mermaid diag
 
 ## Markdown: Code, Split, Preview (0.18.0)
 
-- An open .md, .mdx or .markdown file has "Code", "Split" and "Preview" at the end of the breadcrumbs row, as PhpStorm. Code is the default; the last one chosen is how the next Markdown file opens.
+- An open .md, .mdx or .markdown file has "Code", "Split" and "Preview" at the end of the breadcrumbs row. Code is the default; the last one chosen is how the next Markdown file opens.
 - Front matter (the `---` block at the top of a file) shows as a small list of its names and values, or as code when it is nested.
 - The preview follows the text as it is typed, with tables, code ("Copy"), Mermaid diagrams and front matter. Pictures show relative to the file (`/x.png`: from the project's folder), also on another machine (each up to 8 MB; not for a viewer of a Tern Server).
 - Links open by the rule of topic chat, "Links and paths"; `#heading` scrolls to that heading (in a file without diagrams).

@@ -1,6 +1,6 @@
-//! Snippets in VS Code's format (JSON with `prefix`, `body`, `description`, `scope`; bodies with `$1`, `${1:placeholder}`,
+//! Snippets (JSON with `prefix`, `body`, `description`, `scope`; bodies with `$1`, `${1:placeholder}`,
 //! `${1|one,two|}`, `$0` and variables such as `$TM_FILENAME`, `$CLIPBOARD`, `$CURRENT_YEAR`): small built-in sets for
-//! common languages, the project's `.vscode/*.code-snippets` (read where the project is) and your own (Settings →
+//! common languages, the project's `.tern/snippets/*.json` (read where the project is) and your own (Settings →
 //! Snippets, kept with Tern's settings). The editor offers them in completion, expands one with Tab after its prefix,
 //! lists them in Insert Live Template (⌘J) and wraps a selection with the ones that use `$TM_SELECTED_TEXT` (Surround
 //! With). No window here: parsing and expansion are tested on their own.
@@ -14,7 +14,7 @@ pub struct Snippet {
     pub prefix: Vec<String>,
     pub body: String,
     #[serde(default)] pub description: String,
-    /// VS Code language ids it is for (empty: every file)
+    /// language ids it is for (empty: every file)
     #[serde(default)] pub scope: Vec<String>,
     /// "Built-in", "Project" or "Yours"
     #[serde(default)] pub source: String,
@@ -23,7 +23,7 @@ pub struct Snippet {
 /// A snippet of your own (Settings → Snippets), saved with Tern's settings.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UserSnippet {
-    /// a VS Code language id ("php", "typescript"…), or "" for every file
+    /// a language id ("php", "typescript"…), or "" for every file
     #[serde(default)] pub lang: String,
     pub name: String,
     pub prefix: String,
@@ -37,7 +37,7 @@ impl UserSnippet {
     }
 }
 
-/// The built-in sets: (languages, VS Code snippet file).
+/// The built-in sets: (languages, snippet file).
 const BUILTIN: &[(&str, &str)] = &[
     ("php", include_str!("../../snippets/php.json")), ("php", include_str!("../../snippets/laravel.json")), ("blade", include_str!("../../snippets/blade.json")),
     ("javascript,javascriptreact,typescript,typescriptreact,vue,svelte", include_str!("../../snippets/javascript.json")),
@@ -60,7 +60,7 @@ pub fn builtin() -> &'static [Snippet] {
     }).collect())
 }
 
-/// VS Code's language ids for a file (a TSX file gets the TypeScript, React and JavaScript sets).
+/// The language ids of a file (a TSX file gets the TypeScript, React and JavaScript sets).
 pub fn langs_of(path: &str) -> Vec<&'static str> {
     let n = path.rsplit('/').next().unwrap_or("").to_lowercase();
     if n.ends_with(".blade.php") { return vec!["blade", "html"] }
@@ -74,25 +74,9 @@ pub fn langs_of(path: &str) -> Vec<&'static str> {
     }
 }
 
-/// JSON with comments and trailing commas (VS Code's snippet files) as plain JSON.
-pub fn strip_jsonc(s: &str) -> String {
-    let b = s.as_bytes(); let mut out = String::with_capacity(s.len()); let mut i = 0; let mut in_str = false;
-    while i < b.len() {
-        let c = b[i];
-        if in_str { out.push(c as char); if c == b'\\' && i + 1 < b.len() { out.push(b[i + 1] as char); i += 2; continue } if c == b'"' { in_str = false; } i += 1; continue }
-        if c == b'"' { in_str = true; out.push('"'); i += 1; continue }
-        if c == b'/' && b.get(i + 1) == Some(&b'/') { while i < b.len() && b[i] != b'\n' { i += 1; } continue }
-        if c == b'/' && b.get(i + 1) == Some(&b'*') { i += 2; while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') { i += 1; } i += 2; continue }
-        if c == b',' { let mut j = i + 1; while j < b.len() && (b[j] as char).is_whitespace() { j += 1; } if j < b.len() && (b[j] == b'}' || b[j] == b']') { i += 1; continue } }
-        out.push(c as char); i += 1;
-    }
-    // (bytes pushed one by one: put the UTF-8 back together)
-    String::from_utf8(out.chars().map(|c| c as u32 as u8).collect()).unwrap_or_default()
-}
-
-/// A VS Code snippet file: its snippets for these languages (unless one says its own `scope`).
+/// A snippet file: its snippets for these languages (unless one says its own `scope`).
 pub fn parse_file(json: &str, langs: &[&str], source: &str) -> Result<Vec<Snippet>, String> {
-    let v: serde_json::Value = serde_json::from_str(&strip_jsonc(json)).map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&crate::core::jsonlist::strip_comments(json)).map_err(|e| e.to_string())?;
     let o = v.as_object().ok_or("A snippet file is a JSON object")?;
     let strs = |x: &serde_json::Value| -> Vec<String> { match x { serde_json::Value::String(s) => vec![s.clone()], serde_json::Value::Array(a) => a.iter().filter_map(|y| y.as_str().map(str::to_string)).collect(), _ => vec![] } };
     Ok(o.iter().filter_map(|(name, s)| {
@@ -103,12 +87,18 @@ pub fn parse_file(json: &str, langs: &[&str], source: &str) -> Result<Vec<Snippe
     }).collect())
 }
 
-/// The project's snippets (`.vscode/*.code-snippets`), read here.
+/// The project's snippets, read here: its own (`.tern/snippets/*.json`), then those it already has for another editor
+/// (`.vscode/*.code-snippets`: read, never written). One of the same name and languages in both: its own.
 pub fn project_here(root: &str) -> Vec<Snippet> {
-    let Ok(rd) = std::fs::read_dir(std::path::Path::new(root).join(".vscode")) else { return vec![] };
-    let mut files: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "code-snippets")).collect();
-    files.sort();
-    files.into_iter().take(50).filter(|f| std::fs::metadata(f).is_ok_and(|m| m.len() < 1 << 20)).flat_map(|f| std::fs::read_to_string(&f).ok().and_then(|t| parse_file(&t, &[], "Project").ok()).unwrap_or_default()).collect()
+    let of = |dir: &str, ext: &str| -> Vec<Snippet> {
+        let Ok(rd) = std::fs::read_dir(std::path::Path::new(root).join(dir)) else { return vec![] };
+        let mut files: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == ext)).collect();
+        files.sort();
+        files.into_iter().take(50).filter(|f| std::fs::metadata(f).is_ok_and(|m| m.len() < 1 << 20)).flat_map(|f| std::fs::read_to_string(&f).ok().and_then(|t| parse_file(&t, &[], "Project").ok()).unwrap_or_default()).collect()
+    };
+    let mut v = of(".tern/snippets", "json"); let own = v.len();
+    for s in of(".vscode", "code-snippets") { if !v[..own].iter().any(|x| x.name == s.name && x.scope == s.scope) { v.push(s); } }
+    v
 }
 pub const HOST_CALLS: &[&str] = &["snippets"];
 pub fn host_call(a: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -235,7 +225,7 @@ pub struct Expansion { pub text: String, pub stops: Vec<Stop> }
 pub struct Ctx { pub indent: String, pub unit: String, pub vars: HashMap<String, String> }
 
 impl Ctx {
-    /// The variables VS Code knows, for a file (`selected`: the selection; `line` / `word`: the current line and word).
+    /// The variables a snippet can use, for a file (`selected`: the selection; `line` / `word`: the current line and word).
     #[allow(clippy::too_many_arguments)]
     pub fn new(path: &str, root: &str, selected: &str, line: &str, word: &str, line_index: usize, clipboard: &str, indent: &str, unit: &str) -> Ctx {
         let mut v: HashMap<String, String> = HashMap::new();
@@ -246,7 +236,9 @@ impl Ctx {
         for (k, x) in [("TM_SELECTED_TEXT", selected.to_string()), ("TM_CURRENT_LINE", line.to_string()), ("TM_CURRENT_WORD", word.to_string()), ("TM_LINE_INDEX", line_index.to_string()), ("TM_LINE_NUMBER", (line_index + 1).to_string()),
             ("TM_FILENAME", name.clone()), ("TM_FILENAME_BASE", name.split('.').next().unwrap_or("").to_string()), ("TM_DIRECTORY", dir.clone()), ("TM_DIRECTORY_BASE", dir.rsplit('/').next().unwrap_or("").to_string()), ("TM_FILEPATH", host.clone()),
             ("RELATIVE_FILEPATH", host.strip_prefix(&format!("{}/", hroot.trim_end_matches('/'))).unwrap_or(&host).to_string()), ("CLIPBOARD", clipboard.to_string()),
-            ("WORKSPACE_NAME", hroot.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string()), ("WORKSPACE_FOLDER", hroot.clone())] { v.insert(k.into(), x); }
+            ("WORKSPACE_NAME", hroot.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string()), ("WORKSPACE_FOLDER", hroot.clone()),
+            // (0.18.1) the project's folder by the names a task and a debug configuration know it by
+            ("projectFolder", hroot.clone()), ("workspaceFolder", hroot.clone()), ("workspaceRoot", hroot.clone())] { v.insert(k.into(), x); }
         let now = jiff::Zoned::now();
         for (k, f) in [("CURRENT_YEAR", "%Y"), ("CURRENT_YEAR_SHORT", "%y"), ("CURRENT_MONTH", "%m"), ("CURRENT_MONTH_NAME", "%B"), ("CURRENT_MONTH_NAME_SHORT", "%b"), ("CURRENT_DATE", "%d"), ("CURRENT_DAY_NAME", "%A"), ("CURRENT_DAY_NAME_SHORT", "%a"), ("CURRENT_HOUR", "%H"), ("CURRENT_MINUTE", "%M"), ("CURRENT_SECOND", "%S"), ("CURRENT_TIMEZONE_OFFSET", "%:z")] { v.insert(k.into(), now.strftime(f).to_string()); }
         v.insert("CURRENT_SECONDS_UNIX".into(), now.timestamp().as_second().to_string());
@@ -268,8 +260,7 @@ pub fn comments_of(path: &str) -> (&'static str, &'static str, &'static str) {
 }
 
 struct R<'a> { out: String, stops: BTreeMap<u32, Vec<std::ops::Range<usize>>>, choices: HashMap<u32, Vec<String>>, places: HashMap<u32, Vec<Node>>, ctx: &'a Ctx, unknown: u32,
-    /// (0.9.1 review) the placeholders being written: one inside itself (`${1:x$1}`, `${1:${2:$1}}`) is left out, as
-    /// VS Code does
+    /// (0.9.1 review) the placeholders being written: one inside itself (`${1:x$1}`, `${1:${2:$1}}`) is left out
     active: Vec<u32> }
 impl R<'_> {
     fn text(&mut self, t: &str) { for c in t.chars() { match c { '\n' => { self.out.push('\n'); let i = self.ctx.indent.clone(); self.out.push_str(&i); } '\t' => { let u = self.ctx.unit.clone(); self.out.push_str(&u) } c => self.out.push(c) } } }
@@ -292,7 +283,7 @@ impl R<'_> {
             Node::Var { name, kids, default } => match self.ctx.vars.get(name).cloned() {
                 Some(v) if !v.is_empty() || !*default => self.value(&v),
                 _ if *default => self.nodes(kids, record),
-                // a variable Tern does not know: its name, as a place to type over (as VS Code does)
+                // a variable Tern does not know: its name, as a place to type over
                 _ => { let start = self.out.len(); self.out.push_str(name); if record { self.unknown += 1; self.stops.entry(10_000 + self.unknown).or_default().push(start..self.out.len()); } }
             },
         } }
@@ -335,7 +326,7 @@ pub fn surround_for(path: &str, project: &[Snippet], user: &[Snippet]) -> Vec<Sn
         "php" | "csharp" => "#region ${1:name}\n$TM_SELECTED_TEXT\n#endregion$0",
         "css" | "scss" | "less" => "/* #region ${1:name} */\n$TM_SELECTED_TEXT\n/* #endregion */$0",
         "shellscript" | "yaml" | "ruby" => "# region ${1:name}\n$TM_SELECTED_TEXT\n# endregion$0",
-        // JetBrains' and VS Code's folding markers for C-like languages
+        // folding markers for C-like languages
         _ => "// #region ${1:name}\n$TM_SELECTED_TEXT\n// #endregion$0",
     };
     v.push(Snippet { name: "Region".into(), prefix: vec!["region".into()], body: region.into(), description: "A foldable region".into(), scope: vec![], source: "Built-in".into() });
@@ -383,7 +374,7 @@ mod tests {
     #[test]
     fn no_snippet_body_can_hang_or_crash() {
         let e = expand("${1:x$1}", &ctx());
-        assert_eq!(e.text, "x", "the self-reference is left out, as in VS Code");
+        assert_eq!(e.text, "x", "the self-reference is left out");
         assert_eq!(texts(&e)[0], (1, vec!["x"]));
         assert_eq!(expand("${1:a${2:b$1}}", &ctx()).text, "ab");
         assert_eq!(expand("${1:a${2:b$2}} $2", &ctx()).text, "ab b");
@@ -411,7 +402,7 @@ mod tests {
         assert_eq!(texts(&e)[0], (1, vec!["User"]));
         let v = Ctx::new("/p/src/User.php", "/p", "sel", "line", "w", 4, "clip", "", "\t").vars;
         assert_eq!(v["TM_FILENAME"], "User.php"); assert_eq!(v["RELATIVE_FILEPATH"], "src/User.php"); assert_eq!(v["CLIPBOARD"], "clip"); assert_eq!(v["TM_LINE_NUMBER"], "5");
-        assert_eq!(v["CURRENT_YEAR"].len(), 4); assert_eq!(v["UUID"].len(), 36); assert_eq!(v["WORKSPACE_NAME"], "p"); assert_eq!(v["LINE_COMMENT"], "//");
+        assert_eq!(v["CURRENT_YEAR"].len(), 4); assert_eq!(v["UUID"].len(), 36); assert_eq!(v["WORKSPACE_NAME"], "p"); assert_eq!(v["LINE_COMMENT"], "//"); assert!(["projectFolder", "workspaceFolder", "workspaceRoot"].iter().all(|n| v[*n] == v["WORKSPACE_FOLDER"]));
         // an empty variable with a default uses the default; an unknown one is a place to type its name over
         let e = expand("${TM_SELECTED_TEXT:pass} $NOPE", &ctx());
         assert_eq!(e.text, "pass NOPE"); assert_eq!(e.stops[0].ranges, vec![5..9]);
@@ -421,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn vs_code_snippet_files_are_read() {
+    fn snippet_files_are_read() {
         let f = r#"{
             // a comment
             "Print": { "scope": "javascript,typescript", "prefix": ["log", "clg"], "body": ["console.log('$1');", "$2"], "description": "Log output", },
@@ -433,11 +424,14 @@ mod tests {
         let p = s.iter().find(|x| x.name == "Print").unwrap();
         assert_eq!(p.prefix, vec!["log", "clg"]); assert_eq!(p.body, "console.log('$1');\n$2"); assert_eq!(p.scope, vec!["javascript", "typescript"]);
         assert!(s.iter().find(|x| x.name == "Every file").unwrap().scope.is_empty());
-        // a project's .vscode folder
+        // a project that has some for another editor
         let d = std::env::temp_dir().join(format!("tern-snip-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join(".vscode")).unwrap();
         std::fs::write(d.join(".vscode/team.code-snippets"), f).unwrap(); std::fs::write(d.join(".vscode/settings.json"), "{}").unwrap();
         let ps = project_here(&d.to_string_lossy());
         assert_eq!(ps.len(), 2); assert!(ps.iter().all(|x| x.source == "Project"));
+        // its own come first, and win on the same name
+        std::fs::create_dir_all(d.join(".tern/snippets")).unwrap(); std::fs::write(d.join(".tern/snippets/web.json"), r#"{"Print": {"prefix": "own", "body": "x", "scope": "javascript,typescript"}, "Mine": {"prefix": "m", "body": "y"}}"#).unwrap();
+        assert_eq!(project_here(&d.to_string_lossy()).iter().map(|s| (s.name.clone(), s.prefix[0].clone())).collect::<Vec<_>>(), [("Print", "own"), ("Mine", "m"), ("Every file", "hdr")].map(|(a, b)| (a.to_string(), b.to_string())));
         let ts = for_file("/x/a.ts", &ps, &[]);
         assert_eq!(ts.first().map(|x| x.name.as_str()), Some("Print"), "the project's before the built-in ones");
         assert!(for_file("/x/a.py", &ps, &[]).iter().all(|x| x.name != "Print"), "not for Python");

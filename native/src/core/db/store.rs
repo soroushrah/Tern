@@ -126,7 +126,15 @@ pub fn update_at<T>(p: &std::path::Path, f: impl FnOnce(&mut DbStore) -> T) -> R
     if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(p.with_extension("lock")).map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
-    let mut s = load_at(&p);
+    // (0.18.1) one that is there and does not read is never written over with an empty one
+    let mut s = match std::fs::read(&p) {
+        Ok(b) => match serde_json::from_slice::<DbStore>(&b) { Ok(s) => s, Err(_) => {
+            let keep = p.with_file_name(format!("databases.unreadable-{}.json", crate::core::claude::now_ms())); std::fs::rename(&p, &keep).map_err(|e| e.to_string())?;
+            return Err(format!("The saved connections could not be read. The file was kept: {}. Do this again to start a new one", keep.to_string_lossy()))
+        } },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DbStore::default(),
+        Err(e) => return Err(format!("The saved connections cannot be read now ({e}): nothing was changed")),
+    };
     let r = f(&mut s);
     let tmp = p.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -161,6 +169,19 @@ pub fn host_call(a: &serde_json::Value) -> Result<serde_json::Value, String> {
 mod tests {
     use super::*;
     fn c(id: &str) -> DbConn { serde_json::from_value(serde_json::json!({"id": id, "name": id, "host": "h", "user": "u"})).unwrap() }
+    /// (0.18.1) A file that cannot be read is kept, never replaced by one with only the last change.
+    #[test]
+    fn an_unreadable_file_is_never_written_over() {
+        let d = std::env::temp_dir().join(format!("tern-dbstore-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); let p = d.join("databases.json");
+        std::fs::write(&p, "{ \"global\": [ cut").unwrap();
+        let e = update_at(&p, |s| s.put(None, c("a"))).unwrap_err();
+        let kept = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.path()).find(|x| x.to_string_lossy().contains("unreadable")).unwrap();
+        assert!(e.contains(&*kept.to_string_lossy())); assert_eq!(std::fs::read_to_string(&kept).unwrap(), "{ \"global\": [ cut");
+        update_at(&p, |s| s.put(None, c("a"))).unwrap(); assert_eq!(load_at(&p).global.len(), 1);
+        // there, but it cannot be read now (a folder in its place): nothing is done to it
+        let q = d.join("other.json"); std::fs::create_dir_all(&q).unwrap(); assert!(update_at(&q, |s| s.put(None, c("a"))).unwrap_err().contains("nothing was changed")); assert!(q.is_dir());
+        let _ = std::fs::remove_dir_all(&d);
+    }
     #[test]
     fn connections_belong_to_folders_and_global_ones_show_everywhere() {
         let mut s = DbStore::default();

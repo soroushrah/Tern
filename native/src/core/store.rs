@@ -102,10 +102,9 @@ pub struct Settings {
     // (0.15.0) "claudeEngine", "cliLive" and "keepWarmMin" (the CLI engine and its helper) are gone: left unread
     #[serde(rename = "copyOnSelect", default = "yes")] pub copy_on_select: bool, #[serde(rename = "autoSave", default = "yes")] pub auto_save: bool,
     #[serde(rename = "formatOnSave", default)] pub format_on_save: bool,
-    /// (0.9.3) the file tree follows the open file: its folders open, it is selected and scrolled to (PhpStorm's
-    /// "Always Select Opened File", VS Code's explorer.autoReveal; on, as Tern's web-view app always did)
+    /// (0.9.3) the file tree follows the open file: its folders open, it is selected and scrolled to ("Always select opened file"; on, as Tern's web-view app always did)
     #[serde(rename = "treeFollow", default = "yes")] pub tree_follow: bool,
-    /// (0.9.1) search leaves out what .gitignore lists (VS Code's way; off: as JetBrains, everything but build folders)
+    /// (0.9.1) search leaves out what .gitignore lists (off: everything but build folders)
     #[serde(rename = "searchSkipGitignored", default)] pub search_skip_gitignored: bool, #[serde(default)] pub model: String, #[serde(default)] pub effort: String, /** (0.10.0) tool calls in the chat shown as one line each (name and what it did), no preview under them */ #[serde(rename = "toolOneLine", default)] pub tool_one_line: bool,
     #[serde(rename = "suggestPrompts", default = "yes")] pub suggest_prompts: bool,
     #[serde(rename = "showThinking", default = "yes")] pub show_thinking: bool, #[serde(rename = "chatSize", default = "chat14")] pub chat_size: f32,
@@ -118,11 +117,10 @@ pub struct Settings {
     #[serde(rename = "openLinks", default, skip_serializing_if = "String::is_empty")] pub open_links: String,
     /// (0.11.1) the terminal's font size (0: 13)
     #[serde(rename = "termFont", default, skip_serializing_if = "is_zero_u")] pub term_font: u32,
-    /// (0.15.0) lines a terminal keeps above its screen (Settings → General "Terminal scrollback"; 0: the default, VS
-    /// Code's 1,000)
+    /// (0.15.0) lines a terminal keeps above its screen (Settings → General "Terminal scrollback"; 0: the
+    /// default, 1,000)
     #[serde(rename = "termScrollback", default, skip_serializing_if = "is_zero_u")] pub term_scrollback: u32,
-    /// (0.15.0) the most changes git's status keeps (Settings → Editor "Git status limit"; 0: the default, VS Code's
-    /// git.statusLimit 10,000); past it the tree shows folders and says so once
+    /// (0.15.0) the most changes git's status keeps (Settings → Editor "Git status limit"; 0: the default, 10,000); past it the tree shows folders and says so once
     #[serde(rename = "gitStatusLimit", default, skip_serializing_if = "is_zero_u")] pub git_status_limit: u32,
     #[serde(rename = "buildMode", default = "auto")] pub build_mode: String,
     #[serde(rename = "parallelBuilds", default = "auto")] pub parallel_builds: String,
@@ -169,12 +167,12 @@ pub struct Settings {
     /// (0.9.1) Settings → Editor "Inlay hints": parameter names and types from the language helper, drawn in the text
     #[serde(rename = "inlayHints", default = "yes")] pub inlay_hints: bool,
     /// (0.9.1) Settings → Editor "Organize imports on save": an explicit ⌘S first asks the language helper to organize
-    /// the file's imports (gopls, Ruff…: VS Code's `source.organizeImports` on save, GoLand's goimports), then
+    /// the file's imports (gopls, Ruff…: `source.organizeImports`), then
     /// reformats when "Reformat on save" is on
     #[serde(rename = "organizeImportsOnSave", default, skip_serializing_if = "std::ops::Not::not")] pub organize_imports_on_save: bool,
     /// (0.9.1) Settings → Editor "Rust: check with Clippy": rust-analyzer runs `cargo clippy` instead of `cargo check`
     #[serde(rename = "rustClippy", default, skip_serializing_if = "std::ops::Not::not")] pub rust_clippy: bool,
-    /// (0.9.1) your snippets (Settings → Snippets), in VS Code's body format, per language (core/snippets.rs)
+    /// (0.9.1) your snippets (Settings → Snippets), per language (core/snippets.rs)
     #[serde(rename = "userSnippets", default, skip_serializing_if = "Vec::is_empty")] pub user_snippets: Vec<crate::core::snippets::UserSnippet>,
     /// (0.9.1) Settings → Files: where "Download to This Mac" puts files ("" = the Mac's Downloads folder), and whether
     /// it asks where for each download instead (core/downloads.rs)
@@ -185,8 +183,7 @@ pub struct Settings {
     #[serde(rename = "remoteMacs", default)] pub remote_macs: Vec<RemoteMac>,
     /// (0.11.0) quitting with a codespace running was said once (codespaces keep running after Tern quits)
     #[serde(rename = "csQuitTold", default, skip_serializing_if = "std::ops::Not::not")] pub cs_quit_told: bool,
-    /// (0.12.0) Settings → General "Drag tabs out to new windows" (on by default, as VS Code's
-    /// workbench.editor.dragToOpenWindow): off, a tab dragged out of its tab bar stays in it
+    /// (0.12.0) Settings → General "Drag tabs out to new windows" (on by default): off, a tab dragged out of its tab bar stays in it
     #[serde(rename = "dragOut", default = "yes")] pub drag_out: bool,
     /// (0.13.0, 0.14.2) where a project opens when the window already shows one: "" asks (This Tab / New Tab),
     /// "this-tab" (it takes the place of the project shown), "new-tab" (a project tab added to the window). A value an
@@ -245,7 +242,7 @@ impl Default for Settings {
     fn default() -> Self { serde_json::from_str(r#"{"theme":"dark","fontSize":14,"claudeMode":"","startModeAsk":true}"#).unwrap() }
 }
 impl Settings {
-    /// (0.17.0) The mode a new session starts in, in VS Code's order: Tern's own setting, the mode last picked in a chat;
+    /// (0.17.0) The mode a new session starts in, in this order: Tern's own setting, the mode last picked in a chat;
     /// "": Claude Code's settings on its machine, else Claude Code's default (`claude_update::start_mode`, there).
     pub fn start_mode(&self) -> &str { if self.claude_mode.is_empty() { &self.last_mode } else { &self.claude_mode } }
     /// Settings of before 0.17.0: "acceptEdits" was Tern's own default (nobody can tell it was chosen), so it becomes
@@ -264,7 +261,7 @@ pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub
     // machine (this device's engine, a server). An old state file's fields are left unread (never a parse error).
     /// the user's own automation ideas (Agents → New automation → My ideas)
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub ideas: Vec<crate::core::automation::Idea>,
-    /// (0.11.1) the shell tabs of projects on this device, opened again at the next start (as VS Code does): where,
+    /// (0.11.1) the shell tabs of projects on this device, opened again at the next start: where,
     /// named what, and what their screen showed
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub terms: Vec<SavedTerm>,
     /// (0.12.0) where the main window was (display, place, size), opened there again at the next start
@@ -273,7 +270,34 @@ pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub windows: Vec<SavedWin>,
     /// (0.13.0) the projects opened last, here and on machines (core/recent.rs): File → Open Recent, Switch Project,
     /// the welcome screen and the globe's menu
-    #[serde(rename = "recentProjects", default, skip_serializing_if = "Vec::is_empty")] pub recent: Vec<crate::core::recent::RecentProject> }
+    #[serde(rename = "recentProjects", default, skip_serializing_if = "Vec::is_empty")] pub recent: Vec<crate::core::recent::RecentProject>,
+    /// (0.18.1) sessions closed just now, until their messages are out of the files (core/chatstore.rs)
+    #[serde(rename = "closedChats", default, skip_serializing_if = "Vec::is_empty")] pub closed: Vec<String>,
+    /// (0.18.1) chats that are not open and have text that was not sent (the text itself: core/chatstore.rs)
+    #[serde(rename = "unsentChats", default, skip_serializing_if = "Vec::is_empty")] pub unsent: Vec<Unsent>,
+    /// (0.18.1) what was typed (empty: sent or cleared) while the chats' database could not be used, until it has it
+    #[serde(rename = "unsentTexts", default, skip_serializing_if = "std::collections::BTreeMap::is_empty")] pub texts: std::collections::BTreeMap<String, String> }
+
+/// (0.18.1) A chat that is not open and has text in its message box that was not sent. `tab`: its project was closed with
+/// it open, and it is a tab again when that opens; else the person closed it, and the text is there when its conversation
+/// is opened again (/resume).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Unsent { pub root: String, #[serde(default)] pub tab: bool, pub session: Session }
+/// The most of them kept (the oldest goes first).
+pub const UNSENT: usize = 100;
+impl Saved {
+    /// The chat `x` of `root` is not open any more and has text that was not sent.
+    pub fn put_away(&mut self, root: &str, tab: bool, x: &Session) {
+        let mut x = x.clone();
+        // (its messages come back from Claude's transcript, on its machine too)
+        x.queue.clear(); x.restart = false; x.remote_rev = 0;
+        let c = std::mem::take(&mut x.convo);
+        x.convo = super::session::Convo { cli_id: c.cli_id, model: c.model, ctx: c.ctx, window: c.window, usage: c.usage, cost: c.cost, last_total: c.last_total, turns: c.turns, ..Default::default() };
+        self.unsent.retain(|u| u.session.id != x.id);
+        self.unsent.push(Unsent { root: root.trim_end_matches('/').to_string(), tab, session: x });
+        let over = self.unsent.len().saturating_sub(UNSENT); self.unsent.drain(..over);
+    }
+}
 
 /// (0.12.0) What a window of its own holds: a tab or a panel. `kind`: "file" (id = its path), "session", "db" (a
 /// database tab), "web" (a page), "term" (a terminal), "view" (a whole panel: id = "database", "web", "docker",
@@ -319,41 +343,60 @@ pub fn state_path_for(n: u32) -> std::path::PathBuf {
 #[cfg(test)] pub static STATE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Set when the saved state could not be read: where the unreadable file was kept (Tern says so at start-up).
 pub static BROKEN_STATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// (0.18.1) What the person must know about their saved sessions (kept aside, not saved…): the window shows it.
+static TELL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+pub fn tell(t: String) { let mut l = TELL.lock().unwrap_or_else(|e| e.into_inner()); if !l.contains(&t) { l.push(t); } }
+/// What there is to tell, once.
+pub fn told() -> Option<String> {
+    let mut l = std::mem::take(&mut *TELL.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(kept) = BROKEN_STATE.lock().unwrap_or_else(|e| e.into_inner()).take() { l.insert(0, format!("Your saved sessions could not be read. The file was kept: {kept}")); }
+    (!l.is_empty()).then(|| l.join(" · "))
+}
 
-/// The saved state; the first time, what today's Tern (web build) had: projects, sessions, settings, layout.
-pub fn load() -> Saved { load_for(super::instance::n()) }
-pub fn load_for(n: u32) -> Saved {
+/// The window's state with its conversations, and what saves it from now on (only what changed: core/chatstore.rs).
+/// Once, at the start: only this sets a file that cannot be read aside. Everything else reads with `load_quiet`.
+pub fn open() -> (Saved, super::chatstore::Saver) { let (mut s, well) = load_well(super::instance::n()); let v = super::chatstore::Saver::open(&state_path(), &mut s, well); (s, v) }
+#[cfg(test)] pub fn load_for(n: u32) -> Saved { load_well(n).0 }
+/// The saved state without its conversations' messages (they are in the database beside it, see `open`; the first
+/// time, what the web build had: projects, sessions, settings, layout), and whether it is what the file says (false: a new one, there was none or it could not be read).
+fn load_well(n: u32) -> (Saved, bool) {
     let path = if n > 1 && std::env::var("TERN_NATIVE_STATE").is_err() { state_path_for(n) } else { state_path() };
     // another window: its own projects, with the first window's settings (never an import of old data)
     if n > 1 {
         let main = path.with_file_name("state.json");
         let settings = std::fs::read_to_string(&main).ok().and_then(|t| serde_json::from_str::<Saved>(&t).ok()).map(|s| (s.settings, s.layout));
-        let mut s: Saved = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let (mut s, well) = match read_state(&path) { Some(Ok(s)) => (s, true), Some(Err(())) => { keep_aside(&path); (Saved::default(), false) } None => (Saved::default(), false) };
         if let Some((st, lay)) = settings { s.settings = st; s.settings.start_mode_once(); if s.projects.is_empty() { s.layout = lay; } }
-        return s
+        return (s, well)
     }
-    load_file(&path, super::import::from_web)
+    load_file_well(&path, super::import::from_web)
+}
+/// The state file at `path`: none, or what it says, or it is there and cannot be read.
+fn read_state(path: &std::path::Path) -> Option<Result<Saved, ()>> {
+    match std::fs::read(path) {
+        Ok(b) => Some(serde_json::from_slice::<Saved>(&b).map_err(|_| ())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(Err(())),
+    }
+}
+/// Never write over a file we cannot read: it is kept next to the new one with its conversations, so nothing is lost.
+fn keep_aside(path: &std::path::Path) -> bool {
+    let keep = path.with_file_name(format!("state.unreadable-{}.json", super::claude::now_ms()));
+    let ok = std::fs::rename(path, &keep).is_ok();
+    if ok { super::chatstore::move_aside(path, &keep); super::chatstore::private(&keep); *BROKEN_STATE.lock().unwrap() = Some(keep.to_string_lossy().to_string()); }
+    ok
 }
 /// The state file at `path`; when there is none, what `import` finds (the web build's data), else a new install. A
 /// file that is there but cannot be read (broken JSON, not UTF-8, unreadable) is never written over: it is kept next
 /// to the new one, and the person is an existing user (Tern classic keys, no first-run card), never a new install.
-pub fn load_file(path: &std::path::Path, import: impl FnOnce() -> Option<Saved>) -> Saved {
-    let mut existed = false;
-    match std::fs::read(path) {
-        Ok(b) => {
-            existed = true;
-            if let Ok(mut s) = serde_json::from_slice::<Saved>(&b) { s.settings.start_mode_once(); return s }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => existed = true,
-    }
-    if existed {
-        // never overwrite a file we cannot read: keep it next to the new one, so nothing is lost
-        let keep = path.with_file_name(format!("state.unreadable-{}.json", super::claude::now_ms()));
-        if std::fs::rename(path, &keep).is_ok() { *BROKEN_STATE.lock().unwrap() = Some(keep.to_string_lossy().to_string()); }
-        else if path.exists() { return existing_user() } // (it stays where it is: nothing is written over it)
-    }
-    let s = import().unwrap_or_else(|| if existed { existing_user() } else { new_install() }); save_to(path, &s); s
+#[cfg(test)] pub fn load_file(path: &std::path::Path, import: impl FnOnce() -> Option<Saved>) -> Saved { load_file_well(path, import).0 }
+fn load_file_well(path: &std::path::Path, import: impl FnOnce() -> Option<Saved>) -> (Saved, bool) {
+    let existed = match read_state(path) {
+        Some(Ok(mut s)) => { s.settings.start_mode_once(); return (s, true) }
+        Some(Err(())) => { if !keep_aside(path) && path.exists() { return (existing_user(), false) } true } // (it stays where it is: nothing is written over it)
+        None => false,
+    };
+    let s = import().unwrap_or_else(|| if existed { existing_user() } else { new_install() }); save_to(path, &s); (s, false)
 }
 /// Someone who used Tern before (their state could not be read): Tern classic keys, no "Where do you come from?".
 pub fn existing_user() -> Saved { Saved::default() }
@@ -384,12 +427,27 @@ pub fn other_windows_quiet() -> Vec<Saved> {
     let own = state_path();
     windows_quiet().into_iter().filter(|(p, _)| *p != own).map(|(_, s)| s).collect()
 }
-pub fn save(s: &Saved) { save_to(&state_path(), s) }
 /// Save to the file the app opened (a test's file stays its own even when another test points TERN_NATIVE_STATE elsewhere).
 pub fn save_to(p: &std::path::Path, s: &Saved) {
-    let p = p.to_path_buf(); let _ = std::fs::create_dir_all(p.parent().unwrap());
-    if let Ok(t) = serde_json::to_string(s) { let tmp = p.with_extension("tmp"); if std::fs::write(&tmp, t).is_ok() { let _ = std::fs::rename(tmp, p); } }
+    if let Ok(t) = serde_json::to_string(s) { let _ = write_private(p, t.as_bytes(), false); }
 }
+/// A file replaced in one step (a crash in the middle leaves the one before), that only this person can read (0600:
+/// conversations and settings are theirs). `sync`: on the disk itself before this returns (a power loss keeps it).
+pub fn write_private(p: &std::path::Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = p.parent().unwrap_or(std::path::Path::new(".")); let _ = std::fs::create_dir_all(dir);
+    let tmp = p.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    super::chatstore::private(&tmp); // (one left by an older Tern)
+    f.write_all(bytes)?;
+    if sync { f.sync_all()?; }
+    drop(f); std::fs::rename(&tmp, p)?;
+    if sync { sync_dir(dir)?; }
+    Ok(())
+}
+/// The names in a folder (a new or replaced file) on the disk itself.
+pub fn sync_dir(d: &std::path::Path) -> std::io::Result<()> { std::fs::File::open(d)?.sync_all() }
 /// (0.10.0) The project a session's folder belongs to: the longest project root that holds it, else a project whose
 /// session works in that worktree (a remote one too), else the main checkout of a git worktree on this computer (Tern's
 /// worktrees live in ~/.tern/worktrees, outside every project). None: no project of these (never "the one in view").
@@ -418,7 +476,7 @@ pub fn run_dir(p: &Project, cwd: &str) -> String {
 }
 pub fn uid() -> String { let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0); format!("{:08x}", (n as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 32) }
 
-impl Default for Saved { fn default() -> Self { Saved { recent: vec![], projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, ideas: vec![], terms: vec![], main_window: None, windows: vec![] } } }
+impl Default for Saved { fn default() -> Self { Saved { recent: vec![], projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, ideas: vec![], terms: vec![], main_window: None, windows: vec![], closed: vec![], unsent: vec![], texts: Default::default() } } }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct SavedTerm { /** (0.12.0) its tab's id, kept (a window of its own holding it opens again with it) */ #[serde(default, skip_serializing_if = "String::is_empty")] pub id: String, pub proj: String, pub title: String, pub cwd: String, #[serde(default)] pub text: String }
 
@@ -428,7 +486,7 @@ mod state_file_tests {
     /// This Tab, its New window ("new") New Tab, 0.13's "this" New Tab; Ask stays Ask; the next save writes the new one.
     /// (0.17.0) "acceptEdits" was written for everyone before: it becomes Default, once; a chosen mode stays.
     #[test]
-    fn the_start_mode_follows_vs_codes_order() {
+    fn the_start_mode_has_an_order() {
         let get = |m: &str| { let mut s: super::Settings = serde_json::from_str(&format!(r#"{{"theme":"dark","fontSize":14,"claudeMode":"{m}"}}"#)).unwrap(); s.start_mode_once(); s };
         let mut s = get("acceptEdits"); assert_eq!(s.start_mode(), "");
         assert_eq!(get("plan").start_mode(), "plan");
@@ -561,9 +619,17 @@ mod state_file_tests {
         let f = d.join("state.json"); std::fs::write(&f, "{ this is not json").unwrap();
         let _g = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { std::env::set_var("TERN_NATIVE_STATE", &f); }
-        let _ = super::load();
+        // (0.18.1) only the start sets it aside: what Claude's tools and the rest read while Tern runs leaves it and the
+        // open database where they are
+        let db = crate::core::chatstore::db_path(&f); std::fs::write(&db, "the open database").unwrap();
+        let _ = crate::core::db::mcp::conns_for("/x"); let _ = crate::core::remote::servers_on();
+        assert!(super::load_quiet().is_none() && super::windows_quiet().is_empty() && super::other_windows_quiet().is_empty());
+        assert!(crate::core::db::mcp::auto_answer("/x", &serde_json::json!({ "request": { "subtype": "can_use_tool", "tool_name": "mcp__tern-db__docker_exec", "input": {} } })).is_none());
+        assert_eq!((std::fs::read_to_string(&f).unwrap().as_str(), std::fs::read_to_string(&db).unwrap().as_str()), ("{ this is not json", "the open database"));
+        let _ = super::load_for(1);
         unsafe { std::env::remove_var("TERN_NATIVE_STATE"); }
-        let kept: Vec<_> = std::fs::read_dir(&d).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("state.unreadable-")).collect();
+        assert!(!db.exists(), "the start took both aside");
+        let kept: Vec<_> = std::fs::read_dir(&d).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("state.unreadable-") && !n.ends_with(".chats.db")).collect();
         assert_eq!(kept.len(), 1, "the unreadable file is kept: {kept:?}");
         assert_eq!(std::fs::read_to_string(d.join(&kept[0])).unwrap(), "{ this is not json");
         assert!(super::BROKEN_STATE.lock().unwrap().is_some());

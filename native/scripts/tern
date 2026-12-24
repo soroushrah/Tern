@@ -1,5 +1,5 @@
 #!/bin/sh
-# tern — open a folder or file in Tern, like `code .` or `phpstorm .`
+# tern — open a folder or file in Tern
 #   tern            open the current folder
 #   tern <path>...  open each folder or file
 if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then

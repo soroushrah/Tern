@@ -157,7 +157,7 @@ pub fn main(update: bool) -> i32 {
     // the stream engine's Artifacts: an undocumented switch (engine::STREAM_ENV), so it is checked here after every update
     match stream_has_artifacts(&claude) {
         Ok(true) => println!("Artifacts in the stream engine: ✓ claude-artifacts loads with {:?}", crate::core::engine::STREAM_ENV),
-        Ok(false) => problems.push(format!("the stream engine no longer gets Claude Code's Artifact tools with {:?}  → find the new switch (compare with the VS Code extension's launch) or tell users to use the CLI engine for Artifacts", crate::core::engine::STREAM_ENV)),
+        Ok(false) => problems.push(format!("the stream engine no longer gets Claude Code's Artifact tools with {:?}  → find the new switch (compare with how Anthropic's editor extension starts it) or tell users to use the CLI engine for Artifacts", crate::core::engine::STREAM_ENV)),
         Err(e) => problems.push(format!("could not check Artifacts in the stream engine: {e}")),
     }
 

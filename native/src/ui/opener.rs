@@ -43,7 +43,7 @@ pub fn can_bring(path: &str) -> bool { !remote::only_watches(path) }
 /// A path as its own machine writes it (never `tern://…`).
 pub fn shown(path: &str) -> String { remote::split(path).map(|x| x.1.to_string()).unwrap_or_else(|| path.to_string()) }
 fn parent(p: &str) -> String { p.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default() }
-/// An address some app opens that is neither a web page nor a path (`mailto:`, `vscode://…`).
+/// An address some app opens that is neither a web page nor a path (`mailto:`, `slack://…`).
 fn other_scheme(s: &str) -> bool { let l = s.to_ascii_lowercase(); !l.starts_with("file:") && (["mailto:", "tel:", "sms:", "facetime:"].iter().any(|p| l.starts_with(p)) || s.split_once("://").is_some_and(|x| !x.0.is_empty() && x.0.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)))) }
 /// A localhost page of another machine is not on this device: only Tern shows it, through that machine.
 fn only_tern(w: &Workspace, url: &str) -> bool { opener::is_loopback(url) && remote::is_remote(&w.root()) }
@@ -107,7 +107,7 @@ impl Workspace {
         match f.line { Some(l) => self.jump_to(&p, Jump::At(l.max(1) as usize, f.col.unwrap_or(1).saturating_sub(1)), window, cx), None => self.open_file(&p, window, cx) }
     }
     fn link_pop(&mut self, p: Pop, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_menus(); self.wins.layer = self.wins.id_of(window.window_handle()); self.opener.pop = Some((p, at)); cx.notify();
+        self.close_menus(cx); self.wins.layer = self.wins.id_of(window.window_handle()); self.opener.pop = Some((p, at)); cx.notify();
     }
     /// A web address: in Tern or the browser (`tern`: chosen now; None: the setting). A localhost page of a project on
     /// another machine is that machine's: always in Tern, through it.

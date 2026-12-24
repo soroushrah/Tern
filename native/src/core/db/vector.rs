@@ -1,5 +1,5 @@
-//! (0.14.0) Vector databases over their HTTP APIs: Qdrant, Chroma, Weaviate, Milvus, Pinecone, shown the way their
-//! own consoles do (Qdrant's dashboard, Weaviate's console, Attu, Pinecone's console): collections with their record
+//! (0.14.0) Vector databases over their HTTP APIs: Qdrant, Chroma, Weaviate, Milvus, Pinecone, all
+//! shown the same way: collections with their record
 //! counts and settings, records with their metadata (a vector shown by its first values), the database's own metadata
 //! filter, a similarity search with scores, and create / edit / delete. The console takes Tern's vector commands, the
 //! same for all five (`search`, `get`, `upsert`, `delete`…), and each database's own HTTP API (`GET /path`).

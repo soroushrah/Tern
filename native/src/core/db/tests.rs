@@ -76,7 +76,7 @@ fn defaults_follow_the_environment() {
 }
 
 /// Two consoles on one connection are two sessions: a change waiting in one is not seen by the other, and rolling it
-/// back touches only its own (like DBeaver's editor per connection).
+/// back touches only its own.
 #[test]
 #[ignore]
 fn db_two_consoles_have_their_own_sessions() {

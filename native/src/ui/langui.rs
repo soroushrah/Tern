@@ -4,6 +4,7 @@
 //! commands that fall back without a helper (Find Usages as text matches, Reformat with the helper when the project
 //! has no formatter, Go to Type Declaration, Show Context Actions). The structure is read where the project is
 //! (core/outline.rs; another machine's file is outlined there), never on the window's thread.
+#[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER};
 use crate::core::lsp::{self, Status};
 use crate::core::outline::Item;
 use crate::theme::Theme;
@@ -117,11 +118,14 @@ impl Workspace {
             let Ok(Some((rope, dirty))) = w.update(cx, |w, cx| w.editors.docs.get(&path).map(|d| (d.state.read(cx).text().clone(), w.editors.is_dirty(&path, cx)))) else { let _ = w.update(cx, |w, _| { w.lang.pending.borrow_mut().remove(&path); }); return };
             let remote = crate::core::remote::is_remote(&path);
             // where the project is; a file of another machine as saved there, or its unsaved text
-            let (p2, text) = (path.clone(), if remote && !dirty { None } else { Some(rope.to_string()) });
-            let items = cx.background_executor().spawn(async move { crate::core::outline::outline_any(&p2, text.as_deref()) }).await.unwrap_or_default();
+            let (p2, text) = (path.clone(), if remote && !dirty { None } else { Some(rope.clone()) });
+            let items = cx.background_executor().spawn(async move { let text = text.map(|t| t.to_string()); crate::core::outline::outline_any(&p2, text.as_deref()) }).await.unwrap_or_default();
             let _ = w.update(cx, |w, cx| {
                 w.lang.pending.borrow_mut().remove(&path);
                 let items = Arc::new(items);
+                // (0.18.1) the same structure as before, which is most of the time while typing: nothing to draw
+                let same = w.lang.outlines.borrow().get(&path).is_some_and(|o| o.items == items);
+                let moved = w.editors.docs.get(&path).is_some_and(|d| !ropey::extra::esoterica::ropes_are_instances(d.state.read(cx).text(), &rope));
                 { let mut o = w.lang.outlines.borrow_mut(); o.insert(path.clone(), Outline { text: rope, items: items.clone() });
                   // closed tabs' structures go (each holds its text)
                   o.retain(|p, _| w.editors.docs.contains_key(p)); }
@@ -130,7 +134,9 @@ impl Workspace {
                     let line = w.editors.docs.get(&path).map(|d| d.state.read(cx).cursor_position().line + 1).unwrap_or(1);
                     if let Some(o) = w.overlay.as_mut() { o.sel = items.iter().rposition(|i| i.line <= line && line <= i.end).unwrap_or(0); }
                 }
-                cx.notify();
+                if !same { w.redraw(CENTER, cx); }
+                // typed in meanwhile: read again, whether something draws it or not
+                if moved && w.lang.pending.borrow_mut().insert(path.clone()) { w.read_outline(path.clone(), true, cx); }
             });
         }).detach();
     }
@@ -160,7 +166,7 @@ impl Workspace {
             let sel = items.iter().rposition(|i| i.line <= line && line <= i.end).unwrap_or(0);
             if let Some(o) = self.overlay.as_mut() { o.sel = sel; }
         }
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// The rows File Structure shows: (index in the outline, item), filtered by its box.
     fn structure_rows(&self, cx: &mut Context<Self>) -> Option<Vec<Item>> {
@@ -205,7 +211,7 @@ impl Workspace {
             .when(e > 0, |d| d.child(div().flex().items_center().gap(px(4.)).child(div().text_color(t.red).child("✕")).child(e.to_string())))
             .when(w > 0, |d| d.child(div().flex().items_center().gap(px(4.)).child(div().text_color(t.amber).child("⚠")).child(w.to_string())))
             .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Problems").build(window, cx))
-            .on_click(cx.listener(|w, _, window, cx| { w.open_overlay("problems", window, cx); cx.notify(); })).into_any_element())
+            .on_click(cx.listener(|w, _, window, cx| { w.open_overlay("problems", window, cx); w.redraw(OVER, cx); })).into_any_element())
     }
 
     // ------------------------------------------------------------------------------------------- helpers' menu
@@ -220,7 +226,7 @@ impl Workspace {
             // (0.9.1) a set-up can be stopped from here (a tap)
             .when(matches!(st, Some(Status::Installing(_))), |d| { let g = li.group; d.child(div().id("st-lsp-cancel").relative().child(probe("st-lsp-cancel")).cursor_pointer().px(px(8.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(12.)).child("Cancel")
                 .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.cancel_helper_setup(g, cx); }))) })
-            .on_click(cx.listener(|w, _, window, cx| { w.open_overlay("lsphelpers", window, cx); w.lang.mem_at = None; cx.notify(); })).into_any_element())
+            .on_click(cx.listener(|w, _, window, cx| { w.open_overlay("lsphelpers", window, cx); w.lang.mem_at = None; w.redraw(OVER, cx); })).into_any_element())
     }
     /// The memory of the project's running helpers, read where they run (asked again every 2 s while the menu shows).
     fn read_memory(&mut self, cx: &mut Context<Self>) {
@@ -231,9 +237,9 @@ impl Workspace {
         cx.spawn(async move |w, cx| {
             let servers: Vec<Arc<lsp::Server>> = list.iter().map(|x| x.1.clone()).collect();
             let kb = cx.background_executor().spawn(async move { lsp::memory_of(&servers) }).await;
-            let _ = w.update(cx, |w, cx| { w.lang.mem_pending = false; w.lang.mem_at = Some(std::time::Instant::now()); w.lang.mem = list.iter().map(|x| x.0.clone()).zip(kb).collect(); cx.notify();
+            let _ = w.update(cx, |w, cx| { w.lang.mem_pending = false; w.lang.mem_at = Some(std::time::Instant::now()); w.lang.mem = list.iter().map(|x| x.0.clone()).zip(kb).collect(); w.redraw(OVER, cx);
                 // read again while the menu shows
-                if w.overlay.as_ref().is_some_and(|o| o.kind == "lsphelpers") { cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(2100)).await; let _ = w.update(cx, |_, cx| cx.notify()); }).detach(); } });
+                if w.overlay.as_ref().is_some_and(|o| o.kind == "lsphelpers") { cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(2100)).await; let _ = w.update(cx, |w, cx| w.redraw(OVER, cx)); }).detach(); } });
         }).detach();
     }
     /// Install a helper now (the menu's or Settings' button), where the project is.
@@ -297,14 +303,15 @@ impl Workspace {
                 let body: AnyElement = match rows {
                     None => div().p(px(16.)).text_color(t.mu).child("Reading the file's structure…").into_any_element(),
                     Some(r) if r.is_empty() => div().p(px(16.)).text_size(px(13.)).text_color(t.mu).child(if self.overlay.as_ref().and_then(|o| o.input.as_ref()).is_some_and(|i| !i.read(cx).value().trim().is_empty()) { "Nothing matches".to_string() } else { "No structure found in this file. File Structure lists classes, functions, methods and constants (PHP, JS / TS, Python, Go, Rust, Java, Kotlin, C / C++, C#, Ruby, Swift) and Markdown headings.".to_string() }).into_any_element(),
-                    Some(r) => div().id("structure-list").p(px(6.)).overflow_y_scroll().flex().flex_col().children(r.into_iter().enumerate().map(|(i, it)| {
-                        div().id(SharedString::from(format!("structure-{i}"))).relative().child(probe(format!("structure-{i}"))).h(px(30.)).flex_none().flex().items_center().gap(px(8.)).pr(px(10.)).pl(px(10. + 16. * it.depth as f32)).rounded(px(8.)).cursor_pointer()
+                    Some(r) => { let tt = *t; long_column("structure-list", r.len(), 30., cx.processor(move |w: &mut Workspace, i: usize, _window, cx| {
+                        let t = &tt; let Some(it) = r.get(i) else { return div().into_any_element() }; let sel = w.overlay.as_ref().map(|o| o.sel).unwrap_or(0);
+                        div().id(SharedString::from(format!("structure-{i}"))).relative().child(probe(format!("structure-{i}"))).w_full().h(px(30.)).flex_none().flex().items_center().gap(px(8.)).pr(px(10.)).pl(px(10. + 16. * it.depth as f32)).rounded(px(8.)).cursor_pointer()
                             .when(i == sel, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
                             .child(letter(&it.kind, t)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.5)).child(it.name.clone()))
                             .child(div().text_size(px(12.)).text_color(t.fa).child(format!(":{}", it.line)))
-                            .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }))
-                            .on_click(cx.listener(move |w, _, window, cx| w.structure_go(i, window, cx)))
-                    })).into_any_element(),
+                            .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; w.redraw(OVER, cx); } } }))
+                            .on_click(cx.listener(move |w, _, window, cx| w.structure_go(i, window, cx))).into_any_element()
+                    }), window, cx).selected(sel, window).w_full().p(px(6.)).into_any_element() }
                 };
                 modal(560.).child(head(format!("File Structure — {name}")))
                     .when_some(inp, |d, i| d.child(div().px(px(12.)).py(px(8.)).border_b_1().border_color(t.bd).child(Input::new(&i))))
@@ -314,32 +321,39 @@ impl Workspace {
                 let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
                 let rows = self.problem_rows();
                 let (e, w) = rows.iter().fold((0, 0), |(e, w), (_, d)| match sev_of(d) { 0 => (e + 1, w), 1 => (e, w + 1), _ => (e, w) });
-                let mut list: Vec<AnyElement> = vec![]; let mut last = String::new();
-                for (i, (p, d)) in rows.iter().enumerate() {
-                    if *p != last {
-                        last = p.clone();
-                        let n = rows.iter().filter(|x| x.0 == *p).count();
-                        list.push(div().h(px(28.)).flex_none().flex().items_center().gap(px(8.)).px(px(10.)).mt(px(if i == 0 { 0. } else { 6. })).child(crate::ui::tree::file_badge(p, 22.))
-                            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(p.strip_prefix(&format!("{root}/")).unwrap_or(p).to_string())).child(div().text_size(px(12.)).text_color(t.fa).child(n.to_string())).into_any_element());
+                // a file's name over its problems: (its place in `rows`, how many) or the problem's own place
+                let mut list: Vec<(usize, Option<usize>)> = vec![]; let mut head_at = 0;
+                for (i, (p, _)) in rows.iter().enumerate() {
+                    if i == 0 || rows[i - 1].0 != *p { head_at = list.len(); list.push((i, Some(0))); }
+                    if let Some(n) = list[head_at].1.as_mut() { *n += 1; }
+                    list.push((i, None));
+                }
+                let n = list.len(); let (tt, list2) = (*t, list.clone());
+                let column = long_column("problems-list", n, 30., cx.processor(move |w: &mut Workspace, k: usize, _window, cx| {
+                    let t = &tt; let Some(&(i, head)) = list2.get(k) else { return div().into_any_element() }; let (p, d) = &rows[i];
+                    if let Some(n) = head {
+                        return div().w_full().h(px(if i == 0 { 28. } else { 34. })).flex_none().flex().items_center().gap(px(8.)).px(px(10.)).pt(px(if i == 0 { 0. } else { 6. })).child(crate::ui::tree::file_badge(p, 22.))
+                            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(p.strip_prefix(&format!("{root}/")).unwrap_or(p).to_string())).child(div().text_size(px(12.)).text_color(t.fa).child(n.to_string())).into_any_element()
                     }
+                    let sel = w.overlay.as_ref().map(|o| o.sel).unwrap_or(0);
                     let (g, c) = match sev_of(d) { 0 => ("✕", t.red), 1 => ("⚠", t.amber), _ => ("ⓘ", t.blue) };
                     let msg = d.message.lines().next().unwrap_or("").to_string();
                     let src = d.source.clone().unwrap_or_default();
-                    list.push(div().id(SharedString::from(format!("problem-{i}"))).relative().child(probe(format!("problem-{i}"))).min_h(px(30.)).flex_none().flex().items_center().gap(px(8.)).pl(px(30.)).pr(px(10.)).rounded(px(8.)).cursor_pointer()
+                    div().id(SharedString::from(format!("problem-{i}"))).relative().child(probe(format!("problem-{i}"))).w_full().min_h(px(30.)).flex_none().flex().items_center().gap(px(8.)).pl(px(30.)).pr(px(10.)).rounded(px(8.)).cursor_pointer()
                         .when(i == sel, |x| x.bg(t.sel)).hover(|s| s.bg(t.hover))
                         .child(div().w(px(14.)).text_color(c).child(g)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).child(msg))
                         .when(!src.is_empty(), |x| x.child(div().text_size(px(12.)).text_color(t.fa).child(src)))
                         .child(div().text_size(px(12.)).text_color(t.fa).child(format!("{}:{}", d.range.start.line + 1, d.range.start.character + 1)))
-                        .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }))
-                        .on_click(cx.listener(move |w, _, window, cx| w.problem_go(i, window, cx))).into_any_element());
-                }
+                        .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; w.redraw(OVER, cx); } } }))
+                        .on_click(cx.listener(move |w, _, window, cx| w.problem_go(i, window, cx))).into_any_element()
+                }), window, cx).selected(list.iter().position(|x| *x == (sel, None)).unwrap_or(0), window).w_full().p(px(6.));
                 let empty = list.is_empty();
                 modal(720.).child(head(if empty { "Problems".to_string() } else { format!("Problems — {e} error{}, {w} warning{}", if e == 1 { "" } else { "s" }, if w == 1 { "" } else { "s" }) }))
                     .child(if empty { div().p(px(16.)).text_size(px(13.)).text_color(t.mu).child("No problems. The list shows what the language helpers found in the project's files (most check the files you open).").into_any_element() }
-                        else { div().id("problems-list").p(px(6.)).overflow_y_scroll().flex().flex_col().children(list).into_any_element() })
+                        else { column.into_any_element() })
                     .into_any_element()
             }
-            "callhier" => self.calls_view(t, sel, cx),
+            "callhier" => self.calls_view(t, window, cx),
             _ => self.helpers_view(t, cx),
         }
     }
@@ -391,7 +405,7 @@ impl Workspace {
                 .into_any_element());
         }
         body.push(div().px(px(14.)).py(px(10.)).flex().items_center().gap(px(8.)).child(div().flex_1().text_size(px(12.)).text_color(t.fa).child("Helpers stop by themselves after 10 minutes in another project."))
-            .child(ghost(t).id("lh-settings").relative().child(probe("lh-settings")).flex().items_center().child("Settings…").on_click(cx.listener(|w, _, window, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "lsp".into(); } cx.notify(); }))).into_any_element());
+            .child(ghost(t).id("lh-settings").relative().child(probe("lh-settings")).flex().items_center().child("Settings…").on_click(cx.listener(|w, _, window, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "lsp".into(); } w.redraw(OVER, cx); }))).into_any_element());
         modal.child(div().h(px(48.)).flex_none().flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Language helpers")).child(kbd(t, "esc")))
             .child(div().id("lh-list").overflow_y_scroll().flex().flex_col().children(body)).into_any_element()
     }
@@ -408,7 +422,7 @@ impl Workspace {
             let (r2, j2) = (root.clone(), java.clone());
             cx.spawn(async move |w, cx| {
                 let v = cx.background_executor().spawn(async move { crate::core::lsp_recipes::report_any(&r2, &j2) }).await;
-                let _ = w.update(cx, |w, cx| { w.lang.report_pending = false; w.lang.report = Some((root, std::time::Instant::now(), v)); cx.notify(); });
+                let _ = w.update(cx, |w, cx| { w.lang.report_pending = false; w.lang.report = Some((root, std::time::Instant::now(), v)); w.redraw(OVER, cx); });
             }).detach();
         }
         let Some((_, _, v)) = self.lang.report.clone() else { return div().py(px(10.)).text_size(px(13.)).text_color(t.mu).child(if crate::core::remote::is_remote(&self.project().map(|p| p.root.clone()).unwrap_or_default()) { "Asking the other machine…" } else { "Looking for the helpers…" }).into_any_element() };
@@ -604,7 +618,7 @@ impl Workspace {
                     tree.reset(true);
                     w.lang.calls = Some(tree);
                     w.open_overlay("callhier", window, cx);
-                    // the first level at once, as VS Code and JetBrains show it
+                    // the first level at once
                     let n = w.lang.calls.as_ref().map(|c| c.rows.len()).unwrap_or(0);
                     for i in (0..n).rev() { w.calls_toggle(i, cx); }
                 }
@@ -619,7 +633,7 @@ impl Workspace {
         if let Some(o) = self.overlay.as_mut() { o.sel = 0; }
         let n = c.rows.len();
         for i in (0..n).rev() { self.calls_toggle(i, cx); }
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// A row opens (its callers or callees asked for) or closes.
     pub fn calls_toggle(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -628,7 +642,7 @@ impl Workspace {
         if r.loading || r.leaf { return }
         if r.open {
             let end = c.rows[i + 1..].iter().position(|x| x.depth <= r.depth).map(|k| i + 1 + k).unwrap_or(c.rows.len());
-            c.rows.drain(i + 1..end); c.rows[i].open = false; cx.notify(); return
+            c.rows.drain(i + 1..end); c.rows[i].open = false; self.redraw(OVER, cx); return
         }
         c.rows[i].loading = true;
         let (srv, incoming, id) = (c.srv.clone(), c.incoming, r.id);
@@ -646,10 +660,10 @@ impl Workspace {
                 let kids: Vec<CallRow> = list.into_iter().filter_map(|x| { let it = x[if incoming { "from" } else { "to" }].clone(); if it.is_null() { return None } let from = x["fromRanges"].as_array().cloned().unwrap_or_default(); Some((it, from)) }).collect::<Vec<_>>().into_iter().map(|(it, from)| c.row(it, depth, from)).collect();
                 if kids.is_empty() { c.rows[i].leaf = true; } else { c.rows[i].open = true; }
                 let at = i + 1; c.rows.splice(at..at, kids);
-                cx.notify();
+                w.redraw(OVER, cx);
             });
         }).detach();
-        cx.notify();
+        self.redraw(OVER, cx);
     }
     /// A row's place: a caller at its call (incoming), a callee or the function itself at its definition.
     fn calls_place(c: &CallTree, r: &CallRow) -> Option<Spot> {
@@ -665,13 +679,18 @@ impl Workspace {
         self.jump_to(&p, Jump::At(l as usize + 1, ch), window, cx);
         cx.notify();
     }
-    fn calls_view(&mut self, t: &Theme, sel: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn calls_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         let Some(c) = self.lang.calls.as_ref() else { return div().into_any_element() };
         let incoming = c.incoming;
         let seg = |id: &'static str, label: &'static str, on: bool, inc: bool| div().id(id).relative().child(probe(id)).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM)
             .when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(label).on_click(cx.listener(move |w, _, _, cx| w.calls_direction(inc, cx)));
-        let rows: Vec<AnyElement> = c.rows.iter().enumerate().map(|(i, r)| {
+        let ways = div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2).child(seg("ch-incoming", "Incoming Calls", incoming, true)).child(seg("ch-outgoing", "Outgoing Calls", !incoming, false));
+        let (title, empty) = (format!("Call Hierarchy — {}", c.name), c.rows.iter().all(|r| r.leaf) && c.rows.len() == c.roots.len());
+        let tt = *t;
+        let rows = long_column("ch-list", c.rows.len(), 30., cx.processor(move |w: &mut Workspace, i: usize, _window, cx| {
+            let t = &tt; let sel = w.overlay.as_ref().map(|o| o.sel).unwrap_or(0);
+            let Some((c, r)) = w.lang.calls.as_ref().and_then(|c| Some((c, c.rows.get(i)?))) else { return div().into_any_element() };
             let name = r.item["name"].as_str().unwrap_or("").to_string();
             let detail = r.item["detail"].as_str().unwrap_or("").to_string();
             let file = r.item["uri"].as_str().map(lsp::path_of).unwrap_or_default();
@@ -679,7 +698,7 @@ impl Workspace {
             let line = Self::calls_place(c, r).map(|s| s.1 + 1).unwrap_or(1);
             let tri = if r.loading { "…" } else if r.leaf { " " } else if r.open { "▾" } else { "▸" };
             let calls = if r.from.len() > 1 { format!(" · {} calls", r.from.len()) } else { String::new() };
-            div().id(SharedString::from(format!("ch-row-{i}"))).relative().child(probe(format!("ch-row-{i}"))).h(px(30.)).flex_none().flex().items_center().gap(px(6.)).pr(px(10.)).pl(px(6. + 16. * r.depth as f32)).rounded(px(8.)).cursor_pointer()
+            div().id(SharedString::from(format!("ch-row-{i}"))).relative().child(probe(format!("ch-row-{i}"))).w_full().h(px(30.)).flex_none().flex().items_center().gap(px(6.)).pr(px(10.)).pl(px(6. + 16. * r.depth as f32)).rounded(px(8.)).cursor_pointer()
                 .when(i == sel, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
                 // the triangle opens a level (a tap: no keys needed)
                 .child(div().id(SharedString::from(format!("ch-x-{i}"))).relative().child(probe(format!("ch-x-{i}"))).w(px(20.)).h(px(24.)).flex().items_center().justify_center().text_color(t.mu)
@@ -688,16 +707,15 @@ impl Workspace {
                 .child(div().flex_none().text_size(px(13.5)).child(name))
                 .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.)).text_color(t.fa).child(format!("{}{calls}", if detail.is_empty() { String::new() } else { format!("  {detail}") })))
                 .child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(format!("{rel}:{line}")))
-                .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }))
+                .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; w.redraw(OVER, cx); } } }))
                 .on_click(cx.listener(move |w, _, window, cx| w.calls_go(i, window, cx))).into_any_element()
-        }).collect();
-        let empty = c.rows.iter().all(|r| r.leaf) && c.rows.len() == c.roots.len();
+        }), window, cx).selected(self.overlay.as_ref().map(|o| o.sel).unwrap_or(0), window).w_full().p(px(6.));
         div().w(fit_w(680.)).max_h(crate::ui::overlays::ov_max(620.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().min_h(px(48.)).flex_none().flex().flex_wrap().items_center().gap(px(10.)).px(px(16.)).py(px(6.)).border_b_1().border_color(t.bd)
-                .child(div().flex_1().min_w(px(160.)).font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("Call Hierarchy — {}", c.name)))
-                .child(div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2).child(seg("ch-incoming", "Incoming Calls", incoming, true)).child(seg("ch-outgoing", "Outgoing Calls", !incoming, false)))
+                .child(div().flex_1().min_w(px(160.)).font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
+                .child(ways)
                 .child(kbd(t, "esc")))
-            .child(div().id("ch-list").p(px(6.)).overflow_y_scroll().flex().flex_col().children(rows))
+            .child(rows)
             .when(empty, |d| d.child(div().px(px(16.)).pb(px(12.)).text_size(px(13.)).text_color(t.mu).child(if incoming { "Nothing calls it (that the language helper knows of)." } else { "It calls nothing (that the language helper knows of)." })))
             .child(div().px(px(16.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.)).text_color(t.fa).child(if incoming { "▸ opens who calls that one · a tap on a row goes to the call" } else { "▸ opens what that one calls · a tap on a row goes to the function" }))
             .into_any_element()
@@ -746,7 +764,7 @@ impl Workspace {
         Some(div().id("lh-restart").relative().child(probe("lh-restart")).flex_none().flex().flex_wrap().items_center().gap(px(10.)).px(px(16.)).py(px(6.)).text_size(px(12.5)).border_b_1().border_color(t.bd).bg(t.blue.opacity(0.08))
             .child(div().flex_1().min_w(px(160.)).text_color(t.tx).child(format!("Restart {} to use {}?", c.label, c.runtime)))
             .child(primary(t).id("lh-restart-go").relative().child(probe("lh-restart-go")).flex().items_center().child("Restart").on_click(cx.listener(move |w, _, window, cx| w.restart_helper(&k1, window, cx))))
-            .child(ghost(t).id("lh-restart-later").relative().child(probe("lh-restart-later")).flex().items_center().child("Later").on_click(cx.listener(move |w, _, _, cx| { w.lang.rt_later.insert(k2.clone(), v2.clone()); w.lang.rt_ask.retain(|x| x.key != k2); cx.notify(); })))
+            .child(ghost(t).id("lh-restart-later").relative().child(probe("lh-restart-later")).flex().items_center().child("Later").on_click(cx.listener(move |w, _, _, cx| { w.lang.rt_later.insert(k2.clone(), v2.clone()); w.lang.rt_ask.retain(|x| x.key != k2); w.redraw(CENTER, cx); })))
             .into_any_element())
     }
     /// Restart a helper (the card's Restart): stopped, then started again for the open files of its language, with

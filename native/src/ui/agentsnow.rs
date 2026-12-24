@@ -4,7 +4,8 @@
 //! Nothing needs a button press to get out of the way: a subagent goes when it finishes (a failed one after 30 s), a
 //! worker 30 s after its last task, a finished session or run goes to its project's Completed until Clear. The items
 //! and runs live where the work runs; this only draws them.
-use crate::core::claude::{AgentStatus, Msg, Tool, ToolState};
+#[allow(unused_imports)] use crate::ui::parts::{CLAUDE, VIEW};
+use crate::core::claude::{AgentStatus, Msg, Msgs, Tool, ToolState};
 use crate::core::remote::{self, serverruns::RunRec};
 use crate::core::session::Status;
 use crate::core::store::{Project, Session};
@@ -41,21 +42,31 @@ pub struct Done { pub key: String, pub title: String, pub failed: bool, pub at: 
 #[derive(Clone, Debug, Default)]
 pub struct Card { pub key: String, pub root: String, pub name: String, pub place: String, pub rows: Vec<Row>, pub done: Vec<Done> }
 
+/// The rows of Now.
+enum Now { Task, /** Needs you, and how many */ Needs(usize), Need { need: Need, last: bool }, Clear, Find(usize), NoMatch, Card { row: CardRow, key: String, first: bool, last: bool } }
+/// What waits for the person: a question of a session, failed work, a run of a machine that failed, that reached its
+/// budget or asks something, a connector to approve, a message or a card held, a value or a sign-in Claude asks for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum NeedKind { Session, Failed, Run, Budget, Connector, Answer, Outbox, Value }
+/// One of them: the machine ("" for work of this window) and its id.
+type Need = (NeedKind, String, String);
+enum CardRow { Name(String, String), Row(Row), Completed { key: String, name: String, n: usize, one: bool, open: bool, open_wt: usize }, ClearAsk(String, usize), Done(Done, /** its report shows */ bool) }
+
 /// The width of the steps column.
 const BARS_W: f32 = 190.;
 /// The background of what needs the person: a tint over the card colour, so it stays clean on a light page too.
 pub fn need_bg(t: &Theme) -> gpui_kit::Hsla { t.island.blend(t.amber.opacity(0.12)) }
 /// The last steps of a turn as small bars: as wide as they took, the one going on lit.
-fn bars(msgs: &[Msg]) -> Vec<(f32, bool)> {
+fn bars(msgs: &Msgs) -> Vec<(f32, bool)> {
     let start = msgs.iter().rposition(|m| matches!(m, Msg::User { .. })).unwrap_or(0);
-    let mut v: Vec<(f32, bool)> = msgs[start..].iter().rev().filter_map(|m| if let Msg::Tool(t) = m { Some((8. + ((t.ms.unwrap_or(0) as f32 / 1000.).sqrt() * 7.).min(40.), t.state == ToolState::Run)) } else { None }).take(6).collect();
+    let mut v: Vec<(f32, bool)> = msgs.iter().skip(start).rev().filter_map(|m| if let Msg::Tool(t) = m { Some((8. + ((t.ms.unwrap_or(0) as f32 / 1000.).sqrt() * 7.).min(40.), t.state == ToolState::Run)) } else { None }).take(6).collect();
     for b in v.iter_mut().filter(|b| b.1) { b.0 = 40.; }
     // the newest that fit the column whole (a cut bar looks broken)
     let mut w = 0.; v.retain(|b| { w += b.0 + 3.; w <= BARS_W + 3. });
     v.reverse(); v
 }
 /// The subagents of a conversation still worth a row: running, or failed less than 30 s ago.
-fn agents_now<'a>(l: &'a [Msg], depth: usize, now: u64, out: &mut Vec<(usize, &'a Tool)>) {
+fn agents_now<'a>(l: &'a Msgs, depth: usize, now: u64, out: &mut Vec<(usize, &'a Tool)>) {
     for m in l { if let Msg::Tool(t) = m {
         let show = t.is_agent() && t.agent.as_ref().is_some_and(|a| a.status == AgentStatus::Running || (a.status == AgentStatus::Failed && a.ended.is_some_and(|e| now.saturating_sub(e) < LINGER_MS)));
         if show { out.push((depth, t)); }
@@ -73,12 +84,23 @@ impl Workspace {
         let inside = |root: &str| { let root = root.trim_end_matches('/'); r.root == root || r.root.starts_with(&format!("{root}/")) };
         self.saved.projects.iter().filter(|p| match remote::split(&p.root) { Some((m, path)) => m == mid && inside(path), None => engine && inside(&p.root) }).max_by_key(|p| p.root.len())
     }
-    /// What waits for the person: sessions with a question, failed work nobody looked at, and what waits on the machines.
-    /// The Agents button's number, and Needs you's.
-    pub fn needs_count(&self) -> usize {
-        self.saved.projects.iter().map(|p| p.sessions.iter().filter(|s| s.convo.status == Status::Waiting).count() + self.failed_items(p).count()).sum::<usize>()
-            + self.failed_runs().len() + self.agents2_needs_count() + self.vars.asks.iter().filter(|(_, a)| a.state == "open").count()
+    /// What waits for the person, in the order of Needs you: sessions with a question, failed work nobody looked at, and
+    /// what waits on the machines (their lists read last).
+    fn needs(&self) -> impl Iterator<Item = (NeedKind, &str, &str)> {
+        let here: HashSet<&str> = self.saved.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.as_str())).collect();
+        let runs = || self.remote.runs.iter().flat_map(|(m, v)| v.iter().filter(|r| r.status == "needs").map(move |r| (m.as_str(), r)));
+        let budget = |r: &RunRec| r.note.starts_with("Reached $");
+        self.saved.projects.iter().flat_map(|p| p.sessions.iter().filter(|s| s.convo.status == Status::Waiting).map(|s| (NeedKind::Session, "", s.id.as_str())))
+            .chain(self.saved.projects.iter().flat_map(|p| self.failed_items(p).map(|i| (NeedKind::Failed, "", i.id.as_str()))))
+            .chain(self.failed_runs().into_iter().map(|(m, r)| (NeedKind::Run, m.as_str(), r.id.as_str())))
+            .chain(runs().filter(move |(_, r)| budget(r)).map(|(m, r)| (NeedKind::Budget, m, r.id.as_str())))
+            .chain(self.agents.machines.iter().filter(|(_, m)| !m.member).flat_map(|(k, m)| m.connectors.iter().filter(|c| c.waiting).map(move |c| (NeedKind::Connector, k.as_str(), c.id.as_str()))))
+            .chain(runs().filter(move |(_, r)| !budget(r) && !here.contains(r.sid.as_str())).map(|(m, r)| (NeedKind::Answer, m, r.id.as_str())))
+            .chain(self.agents.machines.iter().flat_map(|(k, m)| m.outbox.iter().filter(|o| o.state == "held" || o.state == "waiting").map(move |o| (NeedKind::Outbox, k.as_str(), o.id.as_str()))))
+            .chain(self.vars_open(None).map(|(m, a)| (NeedKind::Value, m.as_str(), a.id.as_str())))
     }
+    /// The Agents button's number, and Needs you's.
+    pub fn needs_count(&self) -> usize { self.needs().count() }
     fn failed_items<'a>(&'a self, p: &'a Project) -> impl Iterator<Item = &'a InboxItem> {
         p.inbox.iter().filter(move |i| i.asks(&p.inbox) && !i.sid.as_ref().is_some_and(|s| p.sessions.iter().any(|x| &x.id == s && matches!(x.convo.status, Status::Working | Status::Waiting))))
     }
@@ -87,14 +109,6 @@ impl Workspace {
         self.remote.runs.iter().flat_map(|(m, v)| v.iter().map(move |r| (m, r))).filter(|(m, r)| r.alert && !r.cleared && matches!(r.status.as_str(), "failed" | "stopped" | "review") && !self.agents.cleared.contains(&r.id) && !self.run_item_here(m, r)).collect()
     }
     fn run_item_here(&self, mid: &str, r: &RunRec) -> bool { !r.item.is_empty() && self.run_project(mid, r).is_some_and(|p| p.inbox.iter().any(|i| i.id == r.item)) }
-    /// What waits on the machines (their lists read last): a budget reached, a question of a run not shown here, a
-    /// connector to approve, a card or a message.
-    pub fn agents2_needs_count(&self) -> usize {
-        let here: HashSet<&str> = self.saved.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.as_str())).collect();
-        self.remote.runs.values().flatten().filter(|r| r.status == "needs" && (r.note.starts_with("Reached $") || !here.contains(r.sid.as_str()))).count()
-            + self.agents.machines.values().map(|m| if m.member { 0 } else { m.connectors.iter().filter(|c| c.waiting).count() } + m.outbox.iter().filter(|o| o.state == "held" || o.state == "waiting").count()).sum::<usize>()
-    }
-
     /// The project cards: who works now, as a tree, and what completed there. (Reads what is in memory only.)
     pub fn now_cards(&self, now: u64) -> Vec<Card> {
         let mut cards: Vec<Card> = vec![];
@@ -192,7 +206,7 @@ impl Workspace {
         if !matches!(r.status.as_str(), "review" | "done" | "failed" | "stopped") || r.alert { return None }
         let auto = self.agents.machines.get(m).and_then(|x| x.automations.iter().find(|a| a.id == r.automation)).map(|a| a.name.clone()).unwrap_or_default();
         // (a machine of before 0.16.0 does not say what is merged: a run still to look at counts as not merged)
-        let old = !remote::link(m).ok().is_some_and(|l| l.has("now_clear"));
+        let old = !remote::told().has(m, "now_clear");
         let unmerged = r.open_wt || (old && r.worktree && r.status == "review" && r.template != "answer");
         // (such a machine keeps no "cleared": done there is what Clear made it)
         if old && r.status == "done" { return None }
@@ -206,7 +220,7 @@ impl Workspace {
             Go::Agent(s, id) => { self.agents_pick_session(s, cx); self.open_agent(s, Some(id.clone()), cx); }
             Go::Run(m, root, sid) => self.agents2_open_run(m, root, sid, window, cx),
             // its chat is closed: the report, right under its row
-            Go::Report(i) => { self.agents.page = if self.agents.page == Page::Inbox(Some(i.clone())) { Page::Overview } else { Page::Inbox(Some(i.clone())) }; cx.notify(); }
+            Go::Report(i) => { self.agents.page = if self.agents.page == Page::Inbox(Some(i.clone())) { Page::Overview } else { Page::Inbox(Some(i.clone())) }; self.redraw(VIEW, cx); }
         }
     }
     fn now_stop(&mut self, h: &Halt, cx: &mut Context<Self>) {
@@ -216,7 +230,7 @@ impl Workspace {
             Halt::Run(m, id) => self.agents2_call(m, "agents_act", serde_json::json!({ "id": id, "op": "stop" }), "Stopped", cx),
             Halt::Checks(i) => crate::ui::team::stop_checks(i),
         }
-        cx.notify();
+        self.redraw(VIEW.and(CLAUDE), cx);
     }
     /// A failed one was looked at (opened, or put away): it goes to its project's Completed.
     fn now_seen(&mut self, d_item: Option<&str>, run: Option<&(String, String)>, cx: &mut Context<Self>) {
@@ -241,7 +255,7 @@ impl Workspace {
         for d in &go { self.agents.cleared.insert(d.key.clone()); }
         let there = self.saved.projects.iter().find(|p| p.id == card).map(|p| p.id.clone()).and_then(|p| self.server_team(&p));
         for p in self.saved.projects.iter_mut().filter(|p| p.id == card) { for i in p.inbox.iter_mut().filter(|i| items.contains(&i.id)) { i.state = "dismissed".into(); } }
-        self.persist(); cx.notify();
+        self.persist(); self.redraw(VIEW, cx);
         // where the work ran
         let mut calls: Vec<(String, Vec<String>, Vec<String>)> = vec![];
         if let Some(r) = there { let runs = remote::split(&r).and_then(|(m, _)| by_machine.remove(m)).unwrap_or_default(); if !items.is_empty() || !runs.is_empty() { calls.push((r, items, runs)); } }
@@ -261,7 +275,7 @@ impl Workspace {
     /// ⋯ of a completed row whose work is not merged.
     fn now_more(&mut self, d: &Done, what: &str, cx: &mut Context<Self>) {
         let here = d.sid.clone().filter(|s| self.sess(s).is_some());
-        if what == "discard" { self.agents.confirm_delete = Some(format!("wt:{}", d.key)); cx.notify(); return }
+        if what == "discard" { self.agents.confirm_delete = Some(format!("wt:{}", d.key)); self.redraw(VIEW, cx); return }
         let Some(sid) = here else { return };
         if self.sess(&sid).is_some_and(crate::ui::chat::logic::is_busy) { self.flash("It is working: wait until it finishes", cx); return }
         if let Some(pid) = self.proj_of(&sid).map(|p| p.id.clone()) { self.switch_project(&pid); }
@@ -309,7 +323,7 @@ impl Workspace {
                 .when(sel, |d| d.bg(t.sel_soft).font_weight(FontWeight::SEMIBOLD)).when(!sel, |d| d.hover(|s| s.bg(t.hover)))
                 .child(div().when(wide, |d| d.flex_1()).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
                 .when(!n.is_empty() && (wide || hot), |d| d.child(div().flex_none().text_size(px(12.)).text_color(if hot { t.amber } else { t.mu }).child(n)))
-                .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = to.clone(); w.agents.tried = None; w.agents.confirm_delete = None; if let Page::Vars(m) = &to { if !m.is_empty() { w.vars_refresh(m, cx); } } cx.notify(); })).into_any_element()).collect()
+                .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = to.clone(); w.agents.tried = None; w.agents.confirm_delete = None; if let Page::Vars(m) = &to { if !m.is_empty() { w.vars_refresh(m, cx); } } w.redraw(VIEW, cx); })).into_any_element()).collect()
     }
     pub fn agents_panel(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.agents_compact(window) { return div().into_any_element() }
@@ -323,8 +337,8 @@ impl Workspace {
     // ---------------------------------------------------------------- the page
     pub fn agents_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let places = self.agent_places();
-        let pick = |w: &Self, m: &str, to: fn(String) -> Page, cx: &mut Context<Self>| (places.len() > 1).then(|| w.dropdown(t, "ag-place", m, places.iter().map(|i| item(i.clone(), w.machine_name(&remote::join(i, "/")))).collect(), "", cx, move |w, v, cx| { if matches!(to(String::new()), Page::Vars(_)) { w.vars_refresh(&v, cx); } w.agents.page = to(v); w.agents.tried = None; cx.notify(); }));
-        let back = |cx: &mut Context<Self>| div().id("ag-back-autos").relative().child(probe("ag-back-autos")).cursor_pointer().self_start().min_h(px(28.)).flex().items_center().text_size(px(13.)).text_color(t.mu).hover(|s| s.text_color(t.tx)).child("‹ Automations").on_click(cx.listener(|w, _, _, cx| { w.agents.page = Page::Autos; cx.notify(); }));
+        let pick = |w: &Self, m: &str, to: fn(String) -> Page, cx: &mut Context<Self>| (places.len() > 1).then(|| w.dropdown(t, "ag-place", m, places.iter().map(|i| item(i.clone(), w.machine_name(&remote::join(i, "/")))).collect(), "", cx, move |w, v, cx| { if matches!(to(String::new()), Page::Vars(_)) { w.vars_refresh(&v, cx); } w.agents.page = to(v); w.agents.tried = None; w.redraw(VIEW, cx); }));
+        let back = |cx: &mut Context<Self>| div().id("ag-back-autos").relative().child(probe("ag-back-autos")).cursor_pointer().self_start().min_h(px(28.)).flex().items_center().text_size(px(13.)).text_color(t.mu).hover(|s| s.text_color(t.tx)).child("‹ Automations").on_click(cx.listener(|w, _, _, cx| { w.agents.page = Page::Autos; w.redraw(VIEW, cx); }));
         let none = || div().text_size(px(13.)).text_color(t.mu).child("No machine is connected yet").into_any_element();
         let now = matches!(self.agents.page, Page::Overview | Page::Inbox(_) | Page::Team(_));
         let body = match self.agents.page.clone() {
@@ -340,8 +354,9 @@ impl Workspace {
         let nav = self.agents_compact(window).then(|| div().flex_none().flex().flex_wrap().gap(px(4.)).p(px(8.)).children(self.agents_nav(t, false, cx)));
         // the room it has, measured while drawn (the chat beside it, a small window): rows show less when it is narrow
         let cell = self.agents.width.clone();
-        let measure = gpui_kit::canvas(move |b, window, _| { let w = b.size.width / px(1.); if (cell.replace(w) - w).abs() > 1. { window.on_next_frame(|window, _| window.refresh()); } }, |_, _, _, _| {}).absolute().inset_0();
-        let page = div().id("ag-page").flex_1().min_h_0().overflow_y_scroll().child(div().relative().child(measure).max_w(px(if now { 1100. } else { 920. })).w_full().mx_auto().p(px(if now { 6. } else { 22. })).flex().flex_col().gap(px(18.)).child(body));
+        let measure = gpui_kit::canvas(move |b, window, _| { let w = b.size.width / px(1.); if (cell.replace(w) - w).abs() > 1. { let v = window.current_view(); window.on_next_frame(move |_, cx| cx.notify(v)); } }, |_, _, _, _| {}).absolute().inset_0();
+        let page = if now { div().id("ag-page").relative().child(probe("ag-page")).flex_1().min_h_0().flex().flex_col().child(div().flex_none().relative().child(measure).max_w(px(1100.)).w_full().mx_auto().h(px(1.))).child(body) }
+            else { div().id("ag-page").relative().child(probe("ag-page")).flex_1().min_h_0().overflow_y_scroll().child(div().relative().child(measure).max_w(px(920.)).w_full().mx_auto().p(px(22.)).flex().flex_col().gap(px(18.)).child(body)) };
         // Now is cards on the window itself; the other pages are one panel
         if now { div().flex_1().min_w_0().min_h_0().flex().flex_col().children(nav).child(page).into_any_element() } else { island(t).flex_1().min_w_0().min_h_0().children(nav).child(page).into_any_element() }
     }
@@ -353,7 +368,7 @@ impl Workspace {
         let paused = ms.iter().any(|(_, m)| !m.member && m.paused);
         let mut col = div().flex().flex_col().gap(px(12.)).child(div().flex().flex_wrap().items_center().gap(px(8.)).child(div().flex_1().min_w(px(140.)).text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Automations"))
             .when(ms.iter().any(|(_, m)| !m.member), |d| d.child(ghost(t).id("ag-pause").relative().child(probe("ag-pause")).when(paused, |d| d.text_color(t.amber)).child(if paused { "Resume all" } else { "Pause all" }).on_click(cx.listener(move |w, _, _, cx| w.auto_pause_all(!paused, cx)))))
-            .child(primary(t).id("ag-new").relative().child(probe("ag-new")).child("New automation").on_click(cx.listener(|w, _, _, cx| { w.agents.page = Page::New; cx.notify(); }))));
+            .child(primary(t).id("ag-new").relative().child(probe("ag-new")).child("New automation").on_click(cx.listener(|w, _, _, cx| { w.agents.page = Page::New; w.redraw(VIEW, cx); }))));
         let mut n = 0;
         for (mid, m) in &ms {
             if m.automations.is_empty() { continue }
@@ -366,7 +381,7 @@ impl Workspace {
                     .child(sdot(if a.on && !m.paused { t.green } else { t.fa }))
                     .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(a.name.clone())).child(div().text_size(px(12.5)).text_color(if a.last_error.is_empty() { t.mu } else { t.red }).overflow_hidden().whitespace_nowrap().text_ellipsis().child(sub)))
                     .child(icon("chev", 12., t.fa))
-                    .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = to.clone(); w.agents.confirm_delete = None; w.agents.trail = None; cx.notify(); })));
+                    .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = to.clone(); w.agents.confirm_delete = None; w.agents.trail = None; w.redraw(VIEW, cx); })));
                 n += 1;
             }
             col = col.child(list);
@@ -382,126 +397,156 @@ impl Workspace {
                 .child(div().flex_1().min_w_0().flex().flex_col().gap(px(3.)).child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title)).child(div().text_size(px(12.5)).text_color(t.mu).child(what))))
             .child(div().flex().flex_wrap().gap(px(8.)).children(buttons))
     }
-    fn now_needs(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut v: Vec<AnyElement> = vec![];
+    /// The card of one thing that waits for the person (`None`: it is answered since).
+    fn need_row(&mut self, t: &Theme, (kind, mid, id): &Need, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let btn = |d: gpui_kit::Div, id: String, label: String| d.h(px(32.)).id(SharedString::from(id.clone())).relative().child(probe(id)).child(label);
-        for p in &self.saved.projects {
-            for s in p.sessions.iter().filter(|s| s.convo.status == Status::Waiting) {
-                let sid = s.id.clone();
-                let pending = s.convo.msgs.iter().rev().find(|m| matches!(m, Msg::Perm { state: crate::core::claude::PermState::Pending, .. } | Msg::Ask { state: crate::core::claude::AskState::Pending, .. } | Msg::Plan { state: crate::core::claude::PlanState::Pending, .. }));
-                let (what, quick): (String, Option<(String, &'static str, &'static str)>) = match pending {
-                    Some(Msg::Perm { id, tool, input, .. }) => { let c = input["command"].as_str().or(input["file_path"].as_str()).unwrap_or(""); let long = c.chars().count() > 400;
-                        // a command too long to show here is read in its chat before it is allowed
-                        (format!("May it use {}{}{}?", tool.trim_start_matches("mcp__tern-db__"), if c.is_empty() { "" } else { ": " }, if long { format!("{}…", c.chars().take(400).collect::<String>()) } else { c.to_string() }), (!long).then(|| (id.clone(), "Allow", "allow"))) }
-                    Some(Msg::Ask { questions, .. }) => (questions.first().map(|q| q.question.clone()).unwrap_or("A question".into()), None),
-                    Some(Msg::Plan { id, plan, .. }) => (format!("A plan to approve: {}", one_line(plan, 200)), Some((id.clone(), "Approve", "allowAlways"))),
-                    _ => ("Waiting for your answer".into(), None),
-                };
-                let mut b: Vec<AnyElement> = vec![];
-                // a single question with choices: answered with one click
-                if let Some(Msg::Ask { id, questions, .. }) = pending { if questions.len() == 1 && !questions[0].multi_select { for (k, o) in questions[0].options.iter().enumerate() {
-                    let (s1, c1, q, l) = (sid.clone(), id.clone(), questions[0].question.clone(), o.label.clone());
-                    b.push(btn(ghost(t), format!("ag-opt-{sid}-{k}"), l.clone()).on_click(cx.listener(move |w, _, _, cx| w.answer_card(&s1, &c1, None, None, Some(HashMap::from([(q.clone(), l.clone())])), cx))).into_any_element());
-                } } }
-                if let Some((cid, label, dec)) = quick {
-                    let (s1, c1) = (sid.clone(), cid.clone());
-                    b.push(btn(primary(t), format!("ag-quick-{sid}"), label.into()).on_click(cx.listener(move |w, _, _, cx| w.answer_card(&s1, &c1, Some(dec), None, None, cx))).into_any_element());
-                    if dec == "allow" { let s1 = sid.clone(); b.push(btn(ghost(t), format!("ag-deny-{sid}"), "Deny".into()).on_click(cx.listener(move |w, _, _, cx| w.answer_card(&s1, &cid, Some("deny"), None, None, cx))).into_any_element()); }
-                }
-                let s1 = sid.clone();
-                b.push(btn(ghost(t), format!("ag-need-open-{sid}"), "Open".into()).on_click(cx.listener(move |w, _, _, cx| w.agents_pick_session(&s1, cx))).into_any_element());
-                v.push(self.need_card(t, format!("ag-need-{sid}"), s.title.clone(), what, b).into_any_element());
-            }
-        }
         // failed: opened or put away, it goes to Completed
-        let mut failed: Vec<(String, String, String, Option<String>, Option<(String, String)>, Go)> = vec![];
-        for p in &self.saved.projects { for i in self.failed_items(p) {
-            let go = match i.sid.as_deref().filter(|s| p.sessions.iter().any(|x| x.id == *s)) { Some(s) => Go::Session(s.into()), None => Go::Report(i.id.clone()) };
-            let why = one_line(&i.summary, 200); failed.push((i.id.clone(), i.title.clone(), if why.is_empty() { "It stopped with an error".into() } else { why }, Some(i.id.clone()), None, go));
-        } }
-        for (m, r) in self.failed_runs() { failed.push((r.id.clone(), r.title.clone(), r.note.clone(), None, Some((m.clone(), r.id.clone())), Go::Run(m.clone(), r.root.clone(), r.sid.clone()))); }
-        for (key, title, why, it, run, go) in failed {
+        let failed = |key: &str, title: String, why: String, it: Option<String>, run: Option<(String, String)>, go: Go, cx: &mut Context<Self>| {
             let (i2, r2) = (it.clone(), run.clone());
             let b = vec![
                 btn(primary(t), format!("ag-fail-open-{key}"), "Open".into()).on_click(cx.listener(move |w, _, window, cx| { w.now_seen(it.as_deref(), run.as_ref(), cx); w.now_open(&go, window, cx); })).into_any_element(),
                 btn(ghost(t), format!("ag-fail-ok-{key}"), "Dismiss".into()).on_click(cx.listener(move |w, _, _, cx| w.now_seen(i2.as_deref(), r2.as_ref(), cx))).into_any_element()];
-            v.push(self.need_card(t, format!("ag-fail-{key}"), title, why, b).into_any_element());
+            Some(self.need_card(t, format!("ag-fail-{key}"), title, why, b).into_any_element())
+        };
+        match kind {
+            NeedKind::Session => {
+                let s = self.saved.projects.iter().flat_map(|p| &p.sessions).find(|s| s.id == *id)?;
+            let sid = s.id.clone();
+            let pending = s.convo.msgs.iter().rev().find(|m| matches!(m, Msg::Perm { state: crate::core::claude::PermState::Pending, .. } | Msg::Ask { state: crate::core::claude::AskState::Pending, .. } | Msg::Plan { state: crate::core::claude::PlanState::Pending, .. }));
+            let (what, quick): (String, Option<(String, &'static str, &'static str)>) = match pending {
+                Some(Msg::Perm { id, tool, input, .. }) => { let c = input["command"].as_str().or(input["file_path"].as_str()).unwrap_or(""); let long = c.chars().count() > 400;
+                    // a command too long to show here is read in its chat before it is allowed
+                    (format!("May it use {}{}{}?", tool.trim_start_matches("mcp__tern-db__"), if c.is_empty() { "" } else { ": " }, if long { format!("{}…", c.chars().take(400).collect::<String>()) } else { c.to_string() }), (!long).then(|| (id.clone(), "Allow", "allow"))) }
+                Some(Msg::Ask { questions, .. }) => (questions.first().map(|q| q.question.clone()).unwrap_or("A question".into()), None),
+                Some(Msg::Plan { id, plan, .. }) => (format!("A plan to approve: {}", one_line(plan, 200)), Some((id.clone(), "Approve", "allowAlways"))),
+                _ => ("Waiting for your answer".into(), None),
+            };
+            let mut b: Vec<AnyElement> = vec![];
+            // a single question with choices: answered with one click
+            if let Some(Msg::Ask { id, questions, .. }) = pending { if questions.len() == 1 && !questions[0].multi_select { for (k, o) in questions[0].options.iter().enumerate() {
+                let (s1, c1, q, l) = (sid.clone(), id.clone(), questions[0].question.clone(), o.label.clone());
+                b.push(btn(ghost(t), format!("ag-opt-{sid}-{k}"), l.clone()).on_click(cx.listener(move |w, _, _, cx| w.answer_card(&s1, &c1, None, None, Some(HashMap::from([(q.clone(), l.clone())])), cx))).into_any_element());
+            } } }
+            if let Some((cid, label, dec)) = quick {
+                let (s1, c1) = (sid.clone(), cid.clone());
+                b.push(btn(primary(t), format!("ag-quick-{sid}"), label.into()).on_click(cx.listener(move |w, _, _, cx| w.answer_card(&s1, &c1, Some(dec), None, None, cx))).into_any_element());
+                if dec == "allow" { let s1 = sid.clone(); b.push(btn(ghost(t), format!("ag-deny-{sid}"), "Deny".into()).on_click(cx.listener(move |w, _, _, cx| w.answer_card(&s1, &cid, Some("deny"), None, None, cx))).into_any_element()); }
+            }
+            let s1 = sid.clone();
+            b.push(btn(ghost(t), format!("ag-need-open-{sid}"), "Open".into()).on_click(cx.listener(move |w, _, _, cx| w.agents_pick_session(&s1, cx))).into_any_element());
+                Some(self.need_card(t, format!("ag-need-{sid}"), s.title.clone(), what, b).into_any_element())
+            }
+            NeedKind::Failed => {
+                let (p, i) = self.saved.projects.iter().find_map(|p| Some((p, p.inbox.iter().find(|i| i.id == *id)?)))?;
+                let go = match i.sid.as_deref().filter(|s| p.sessions.iter().any(|x| x.id == *s)) { Some(s) => Go::Session(s.into()), None => Go::Report(i.id.clone()) };
+                let why = one_line(&i.summary, 200);
+                failed(id, i.title.clone(), if why.is_empty() { "It stopped with an error".into() } else { why }, Some(i.id.clone()), None, go, cx)
+            }
+            NeedKind::Run => {
+                let r = self.remote.runs.get(mid)?.iter().find(|r| r.id == *id)?;
+                failed(id, r.title.clone(), r.note.clone(), None, Some((mid.clone(), r.id.clone())), Go::Run(mid.clone(), r.root.clone(), r.sid.clone()), cx)
+            }
+            NeedKind::Value => self.vars_card(t, mid, id, window, cx),
+            NeedKind::Budget | NeedKind::Connector | NeedKind::Answer | NeedKind::Outbox => self.agents2_need(t, *kind, mid, id, cx),
         }
-        v.extend(self.agents2_needs(t, cx));
-        v.extend(self.vars_cards(t, None, window, cx));
-        v
     }
 
-    fn now_page(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let mut col = div().flex().flex_col().gap(px(18.));
-        // New task: what Claude should do, where, in its own worktree or not
+    /// New task: what Claude should do, where, in its own worktree or not.
+    fn now_task(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Div {
         let task = self.agents.task.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("What should Claude do?"))).clone();
         let pick = self.agents.task_project.clone().filter(|id| self.saved.projects.iter().any(|p| &p.id == id)).or_else(|| self.project().map(|p| p.id.clone())).unwrap_or_default();
         let places: Vec<crate::ui::dropdown::Item> = self.saved.projects.iter().map(|p| crate::ui::dropdown::Item { value: p.id.clone(), label: p.name.clone(), note: if remote::is_remote(&p.root) { self.machine_name(&p.root) } else { String::new() } }).collect();
         // (0.8.x) a server's run gets its own worktree unless switched off (Discard can then take its work away)
         let wt = self.task_wt_on(&pick);
-        let drop = self.dropdown(t, "ag-task-where", &pick, places, "No project", cx, |w, v, cx| { w.agents.task_project = Some(v); cx.notify(); });
-        col = col.child(div().flex().flex_wrap().items_center().gap(px(10.))
+        let drop = self.dropdown(t, "ag-task-where", &pick, places, "No project", cx, |w, v, cx| { w.agents.task_project = Some(v); w.redraw(VIEW, cx); });
+        div().flex().flex_wrap().items_center().gap(px(10.))
             .child(div().flex_1().min_w(px(220.)).on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" && !e.keystroke.modifiers.shift { w.agents_start_task(window, cx); } })).child(Input::new(&task).large()))
             .child(drop)
             .child(div().id("ag-task-wt").relative().child(probe("ag-task-wt")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(8.)).text_size(px(13.)).when(wt, |d| d.bg(t.sel_soft).text_color(t.tx).child(icon("check", 11., t.blue))).when(!wt, |d| d.bg(t.chip).text_color(t.mu)).child("Own worktree")
-                .on_click(cx.listener(|w, _, _, cx| { w.agents.task_wt = !w.agents.task_wt; cx.notify(); })))
-            .child(primary(t).h(px(36.)).px(px(20.)).id("ag-task-go").relative().child(probe("ag-task-go")).child("Start").on_click(cx.listener(|w, _, window, cx| w.agents_start_task(window, cx)))));
-        let needs = self.now_needs(t, window, cx);
-        let none = needs.is_empty();
-        if !none { col = col.child(div().relative().child(probe("ag-needs")).flex().flex_col().gap(px(8.)).child(self.section(t, "Needs you", Some(needs.len()))).children(needs)); }
-
+                .on_click(cx.listener(|w, _, _, cx| { w.agents.task_wt = !w.agents.task_wt; w.redraw(VIEW, cx); })))
+            .child(primary(t).h(px(36.)).px(px(20.)).id("ag-task-go").relative().child(probe("ag-task-go")).child("Start").on_click(cx.listener(|w, _, window, cx| w.agents_start_task(window, cx))))
+    }
+    /// The page as one long list (what completed stays until it is cleared, up to 200 of a project): only the rows in
+    /// view are built, a card is the rows between its first and its last one.
+    fn now_page(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let mut l: Vec<Now> = vec![Now::Task];
+        let list: Vec<Need> = self.needs().map(|(k, m, i)| (k, m.to_string(), i.to_string())).collect(); let needs = list.len();
+        if needs > 0 { l.push(Now::Needs(needs)); l.extend(list.into_iter().enumerate().map(|(i, need)| Now::Need { need, last: i + 1 == needs })); }
         let find = self.agents.find.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("Find agent or project"))).clone();
         let q = find.read(cx).value().trim().to_lowercase();
         let all = self.now_cards(team::now());
-        if all.is_empty() {
-            if none { col = col.child(div().relative().child(probe("ag-clear-all")).py(px(48.)).flex().justify_center().text_size(px(15.)).text_color(t.mu).child("All clear")); }
-            return col.into_any_element()
-        }
-        let running: usize = all.iter().map(|c| c.rows.len()).sum();
-        let mut list = div().flex().flex_col().gap(px(8.)).child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().min_w(px(120.)).child(if running > 0 { self.section(t, "Running", Some(running)) } else { self.section(t, "Nothing running", None) }))
-            .child(div().relative().child(probe("ag-find")).w(px(240.)).max_w_full().child(Input::new(&find))));
-        let hit = |s: &str| s.to_lowercase().contains(&q);
-        let mut shown = 0;
-        for mut c in all {
-            if !q.is_empty() && !hit(&c.name) && !hit(&c.place) {
-                // a match keeps those above it, so the tree still reads
-                let mut keep = vec![false; c.rows.len()];
-                for k in 0..c.rows.len() { if hit(&c.rows[k].title) { keep[k] = true; let mut d = c.rows[k].depth; for j in (0..k).rev() { if c.rows[j].depth < d { d = c.rows[j].depth; keep[j] = true; } } } }
-                let mut k = 0; c.rows.retain(|_| { k += 1; keep[k - 1] });
-                c.done.retain(|d| hit(&d.title));
-                if c.rows.is_empty() && c.done.is_empty() { continue }
+        if all.is_empty() { if needs == 0 { l.push(Now::Clear); } } else {
+            l.push(Now::Find(all.iter().map(|c| c.rows.len()).sum()));
+            let hit = |s: &str| s.to_lowercase().contains(&q);
+            let mut shown = 0;
+            for mut c in all {
+                if !q.is_empty() && !hit(&c.name) && !hit(&c.place) {
+                    // a match keeps those above it, so the tree still reads
+                    let mut keep = vec![false; c.rows.len()];
+                    for k in 0..c.rows.len() { if hit(&c.rows[k].title) { keep[k] = true; let mut d = c.rows[k].depth; for j in (0..k).rev() { if c.rows[j].depth < d { d = c.rows[j].depth; keep[j] = true; } } } }
+                    let mut k = 0; c.rows.retain(|_| { k += 1; keep[k - 1] });
+                    c.done.retain(|d| hit(&d.title));
+                    if c.rows.is_empty() && c.done.is_empty() { continue }
+                }
+                shown += 1;
+                self.now_card(c, !q.is_empty(), &mut l);
             }
-            shown += 1;
-            list = list.child(self.now_card(t, c, !q.is_empty(), cx));
+            if shown == 0 { l.push(Now::NoMatch); }
         }
-        if shown == 0 { list = list.child(div().py(px(20.)).text_size(px(13.)).text_color(t.mu).child("No match")); }
-        col.child(list).into_any_element()
+        let field = |i: &gpui_kit::Entity<InputState>, cx: &Context<Self>| gpui_kit::Focusable::focus_handle(i.read(cx), cx);
+        let mut fields: Vec<(usize, gpui_kit::FocusHandle)> = self.agents.task.iter().map(|i| (0, field(i, cx))).collect();
+        // (a value typed or pasted into a card out of view still goes there)
+        for (at, x) in l.iter().enumerate() { if let Now::Need { need: (NeedKind::Value, _, id), .. } = x { fields.extend(self.vars_fields(id).iter().map(|i| (at, field(i, cx)))); } }
+        if let Some(at) = l.iter().position(|x| matches!(x, Now::Find(_))) { fields.push((at, field(&find, cx))); }
+        let tt = *t;
+        long_rows("ag-now", l, 48., move |w, _, x, window, cx| { let t = &tt;
+            let e = match x {
+                Now::Task => div().pb(px(18.)).child(w.now_task(t, window, cx)),
+                Now::Needs(n) => div().pb(px(8.)).child(div().relative().child(probe("ag-needs")).child(w.section(t, "Needs you", Some(*n)))),
+                Now::Need { need, last } => div().pb(px(if *last { 18. } else { 8. })).children(w.need_row(t, need, window, cx)),
+                Now::Clear => div().child(div().relative().child(probe("ag-clear-all")).py(px(48.)).flex().justify_center().text_size(px(15.)).text_color(t.mu).child("All clear")),
+                Now::Find(running) => div().pb(px(8.)).child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().min_w(px(120.)).child(if *running > 0 { w.section(t, "Running", Some(*running)) } else { w.section(t, "Nothing running", None) }))
+                    .child(div().relative().child(probe("ag-find")).w(px(240.)).max_w_full().children(w.agents.find.as_ref().map(Input::new)))),
+                Now::NoMatch => div().child(div().py(px(20.)).text_size(px(13.)).text_color(t.mu).child("No match")),
+                Now::Card { row, key, first, last } => div().when(*last, |d| d.pb(px(8.))).child(div().relative().when(*first, |d| d.child(probe(format!("ag-card-{key}"))).border_t_1().rounded_t(px(12.))).when(*last, |d| d.border_b_1().rounded_b(px(12.)))
+                    .bg(t.island).border_l_1().border_r_1().border_color(t.bd).overflow_hidden().child(w.now_card_row(t, row, cx))),
+            };
+            div().w_full().flex().justify_center().child(e.w_full().max_w(px(1100.)).px(px(6.))).into_any_element()
+        }, window, cx).typed_in(&fields, window).flex_1().min_h_0().w_full().py(px(6.)).into_any_element()
     }
 
-    fn now_card(&mut self, t: &Theme, c: Card, searching: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// A card's rows: its name over who works, what completed (folded), a question about it.
+    fn now_card(&self, c: Card, searching: bool, l: &mut Vec<Now>) {
         let one = c.rows.is_empty();
         let report = match &self.agents.page { Page::Inbox(Some(i)) => Some(i.clone()), _ => None };
         let open = self.agents.done_open.contains(&c.key) || (searching && one) || report.as_ref().is_some_and(|r| c.done.iter().any(|d| &d.key == r));
-        let mut el = div().relative().child(probe(format!("ag-card-{}", c.key))).rounded(px(12.)).bg(t.island).border_1().border_color(t.bd).overflow_hidden().flex().flex_col();
-        if !one {
-            el = el.child(div().px(px(16.)).py(px(9.)).rounded_t(px(11.)).bg(t.island2).flex().justify_between().gap(px(12.)).text_size(px(12.)).text_color(t.mu).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::BOLD).text_color(t.tx).child(c.name.clone())).child(div().flex_none().child(c.place.clone())));
-            for r in c.rows { el = el.child(self.now_row(t, r, cx)); }
+        let mut v: Vec<CardRow> = vec![];
+        if !one { v.push(CardRow::Name(c.name.clone(), c.place)); v.extend(c.rows.into_iter().map(CardRow::Row)); }
+        if !c.done.is_empty() {
+            let open_wt = c.done.iter().filter(|d| d.unmerged).count();
+            v.push(CardRow::Completed { key: c.key.clone(), name: c.name, n: c.done.len(), one, open, open_wt });
+            if self.agents.clear_ask.as_deref() == Some(c.key.as_str()) { v.push(CardRow::ClearAsk(c.key.clone(), open_wt)); }
+            if open { v.extend(c.done.into_iter().map(|d| { let r = report.as_deref() == Some(d.key.as_str()); CardRow::Done(d, r) })); }
         }
-        if c.done.is_empty() { return el.into_any_element() }
-        let n = c.done.len(); let open_wt = c.done.iter().filter(|d| d.unmerged).count();
-        let (k1, k2, k3, k4) = (c.key.clone(), c.key.clone(), c.key.clone(), c.key.clone());
-        el = el.child(div().id(SharedString::from(format!("ag-done-{}", c.key))).relative().child(probe(format!("ag-done-{}", c.key))).cursor_pointer().min_h(px(38.)).pl(px(16.)).pr(px(4.)).flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(t.mu).when(one, |d| d.bg(t.island2).rounded_t(px(11.)).when(!open, |d| d.rounded_b(px(11.)))).when(!one, |d| d.border_t_1().border_color(t.bd)).hover(|s| s.text_color(t.tx))
-            .child(div().flex_none().child(if open { "▾" } else { "▸" }))
-            .child(div().flex_1().min_w_0().flex().overflow_hidden().whitespace_nowrap().map(|d| if one { d.child(div().min_w_0().overflow_hidden().text_ellipsis().font_weight(FontWeight::BOLD).text_color(t.tx).child(c.name.clone())).child(div().flex_none().child(format!("\u{a0}· {n} completed"))) } else { d.child(format!("Completed ({n})")) }))
-            .child(div().id(SharedString::from(format!("ag-clear-{}", c.key))).relative().child(probe(format!("ag-clear-{}", c.key))).cursor_pointer().flex_none().h(px(32.)).px(px(12.)).flex().items_center().rounded(px(8.)).hover(|s| s.bg(t.hover).text_color(t.tx)).child("Clear")
-                .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if open_wt > 0 { w.agents.clear_ask = Some(k1.clone()); cx.notify(); } else { w.now_clear(&k1, cx); } })))
-            .on_click(cx.listener(move |w, _, _, cx| { let was = open; if was { w.agents.done_open.remove(&k2); if matches!(w.agents.page, Page::Inbox(_)) { w.agents.page = Page::Overview; } } else { w.agents.done_open.insert(k2.clone()); } cx.notify(); })));
-        if self.agents.clear_ask.as_deref() == Some(c.key.as_str()) {
-            el = el.child(self.now_ask(t, format!("ag-clear-ask-{}", c.key), format!("{open_wt} not merged. Clear keeps the worktree and the chat: merge there later."), "Clear", false, cx.listener(move |w, _: &gpui_kit::ClickEvent, _, cx| w.now_clear(&k3, cx)), cx.listener(move |w, _: &gpui_kit::ClickEvent, _, cx| { let _ = &k4; w.agents.clear_ask = None; cx.notify(); })));
+        let n = v.len();
+        l.extend(v.into_iter().enumerate().map(|(i, row)| Now::Card { row, key: c.key.clone(), first: i == 0, last: i + 1 == n }));
+    }
+    fn now_card_row(&mut self, t: &Theme, r: &CardRow, cx: &mut Context<Self>) -> AnyElement {
+        match r {
+            CardRow::Name(name, place) => div().px(px(16.)).py(px(9.)).rounded_t(px(11.)).bg(t.island2).flex().justify_between().gap(px(12.)).text_size(px(12.)).text_color(t.mu).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::BOLD).text_color(t.tx).child(name.clone())).child(div().flex_none().child(place.clone())).into_any_element(),
+            CardRow::Row(r) => self.now_row(t, r.clone(), cx),
+            CardRow::Completed { key, name, n, one, open, open_wt } => { let (one, open, open_wt, k1, k2) = (*one, *open, *open_wt, key.clone(), key.clone());
+                div().id(SharedString::from(format!("ag-done-{}", key))).relative().child(probe(format!("ag-done-{}", key))).cursor_pointer().min_h(px(38.)).pl(px(16.)).pr(px(4.)).flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(t.mu).when(one, |d| d.bg(t.island2).rounded_t(px(11.)).when(!open, |d| d.rounded_b(px(11.)))).when(!one, |d| d.border_t_1().border_color(t.bd)).hover(|s| s.text_color(t.tx))
+                    .child(div().flex_none().child(if open { "▾" } else { "▸" }))
+                    .child(div().flex_1().min_w_0().flex().overflow_hidden().whitespace_nowrap().map(|d| if one { d.child(div().min_w_0().overflow_hidden().text_ellipsis().font_weight(FontWeight::BOLD).text_color(t.tx).child(name.clone())).child(div().flex_none().child(format!("\u{a0}· {n} completed"))) } else { d.child(format!("Completed ({n})")) }))
+                    .child(div().id(SharedString::from(format!("ag-clear-{}", key))).relative().child(probe(format!("ag-clear-{}", key))).cursor_pointer().flex_none().h(px(32.)).px(px(12.)).flex().items_center().rounded(px(8.)).hover(|s| s.bg(t.hover).text_color(t.tx)).child("Clear")
+                        .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if open_wt > 0 { w.agents.clear_ask = Some(k1.clone()); w.redraw(VIEW, cx); } else { w.now_clear(&k1, cx); } })))
+                    .on_click(cx.listener(move |w, _, _, cx| { let was = open; if was { w.agents.done_open.remove(&k2); if matches!(w.agents.page, Page::Inbox(_)) { w.agents.page = Page::Overview; } } else { w.agents.done_open.insert(k2.clone()); } w.redraw(VIEW, cx); })).into_any_element()
+            }
+            CardRow::ClearAsk(key, open_wt) => { let k3 = key.clone();
+                self.now_ask(t, format!("ag-clear-ask-{key}"), format!("{open_wt} not merged. Clear keeps the worktree and the chat: merge there later."), "Clear", false, cx.listener(move |w, _: &gpui_kit::ClickEvent, _, cx| w.now_clear(&k3, cx)), cx.listener(|w, _: &gpui_kit::ClickEvent, _, cx| { w.agents.clear_ask = None; w.redraw(VIEW, cx); })) }
+            CardRow::Done(d, report) => self.now_done(t, d.clone(), report.then_some(d.key.as_str()), cx),
         }
-        if open { for d in c.done { el = el.child(self.now_done(t, d, report.as_deref(), cx)); } }
-        el.into_any_element()
     }
     /// A question in the list, answered there.
     #[allow(clippy::too_many_arguments)]
@@ -547,7 +592,7 @@ impl Workspace {
                 .on_click(cx.listener(move |w, _, window, cx| w.now_open(&go, window, cx))));
         if asks {
             let d2 = d.clone();
-            el = el.child(self.now_ask(t, format!("ag-discard-{}", d.key), "Discard its worktree, branch and chat? This cannot be undone.".into(), "Discard", true, cx.listener(move |w, _: &gpui_kit::ClickEvent, _, cx| w.now_discard(&d2, cx)), cx.listener(|w, _: &gpui_kit::ClickEvent, _, cx| { w.agents.confirm_delete = None; cx.notify(); })));
+            el = el.child(self.now_ask(t, format!("ag-discard-{}", d.key), "Discard its worktree, branch and chat? This cannot be undone.".into(), "Discard", true, cx.listener(move |w, _: &gpui_kit::ClickEvent, _, cx| w.now_discard(&d2, cx)), cx.listener(|w, _: &gpui_kit::ClickEvent, _, cx| { w.agents.confirm_delete = None; w.redraw(VIEW, cx); })));
         }
         if report == Some(d.key.as_str()) { if let Some(i) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|i| i.id == d.key)).cloned() {
             el = el.child(div().relative().child(probe(format!("ag-report-{}", d.key))).px(px(16.)).pb(px(14.)).flex().flex_col().gap(px(8.))

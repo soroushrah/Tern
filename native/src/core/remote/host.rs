@@ -233,12 +233,18 @@ fn with_exe(args: &[String], me: &str) -> Vec<String> {
 
 /// Input for a program, written by a thread of its own: a program that is busy and not reading (a language server
 /// indexing) must never hold up anything else here (it used to block the lock every session and terminal needs).
-fn input(mut w: Box<dyn Write + Send>) -> std::sync::mpsc::Sender<Vec<u8>> {
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || { while let Ok(b) = rx.recv() { if w.write_all(&b).and_then(|_| w.flush()).is_err() { break } } });
-    tx
+fn input(mut w: Box<dyn Write + Send>) -> Input {
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>(); let left = Arc::new(std::sync::atomic::AtomicUsize::new(0)); let l = left.clone();
+    std::thread::spawn(move || { while let Ok(b) = rx.recv() { if w.write_all(&b).and_then(|_| w.flush()).is_err() { break } l.fetch_sub(b.len(), Ordering::Relaxed); } drop(rx); l.store(0, Ordering::Relaxed); });
+    Input { tx, left }
 }
-struct HostSess { /** its folder (Claude's, a terminal's) */ cwd: String, /** a guest's Claude is in a turn (a message sent, no result yet) */ busy: bool, pid: u32, stdin: Option<std::sync::mpsc::Sender<Vec<u8>>>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, /** every device showing it (a session belongs to the machine, not to the device that started it) */ sinks: Vec<(u64, mpsc::UnboundedSender<Msg>)>, done: bool, /** Claude's whole messages so far ([`super::proto::turn_line`]) */ rev: u64, /** the seq of the last whole message: a device that joins gets what came after it */ mark: u64, /** questions Claude waits on (request id, seq) */ waiting: Vec<(String, u64)>, /** the device that wrote into it last: Tern's tool questions go to it */ last_writer: Option<u64>, /** this start of its program (random: process ids repeat after a restart of the machine) */ epoch: u32, /** a Claude session: its conversation, read from its output (the same reader as the window's) */ convo: Option<Box<crate::core::session::Convo>>, /** files its current turn changed */ touched: Vec<String>, /** bytes kept in `log` */ bytes: usize, /** keep only a small tail (language servers) */ small_log: bool, ended: Option<std::time::SystemTime>, /** (0.15.0) the account its Claude runs with (`usage::acct_key`): its plan windows are kept under it */ acct: String }
+#[derive(Clone)]
+struct Input { tx: std::sync::mpsc::Sender<Vec<u8>>, /** bytes the program has not taken yet */ left: Arc<std::sync::atomic::AtomicUsize> }
+impl Input { fn send(&self, b: Vec<u8>) -> Result<(), std::sync::mpsc::SendError<Vec<u8>>> { let n = b.len(); self.left.fetch_add(n, Ordering::Relaxed); self.tx.send(b).inspect_err(|_| { self.left.fetch_sub(n, Ordering::Relaxed); }) } }
+/// (0.18.1) A language server that does not read: the device that writes to it is answered later while this much waits here, so
+/// what it types waits there, where a server that hangs is noticed (`lsp::Queue`).
+const INPUT_WAITS: usize = 4 << 20;
+struct HostSess { /** its folder (Claude's, a terminal's) */ cwd: String, /** a guest's Claude is in a turn (a message sent, no result yet) */ busy: bool, pid: u32, stdin: Option<Input>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, /** every device showing it (a session belongs to the machine, not to the device that started it) */ sinks: Vec<(u64, mpsc::UnboundedSender<Msg>)>, done: bool, /** Claude's whole messages so far ([`super::proto::turn_line`]) */ rev: u64, /** the seq of the last whole message: a device that joins gets what came after it */ mark: u64, /** questions Claude waits on (request id, seq) */ waiting: Vec<(String, u64)>, /** the device that wrote into it last: Tern's tool questions go to it */ last_writer: Option<u64>, /** this start of its program (random: process ids repeat after a restart of the machine) */ epoch: u32, /** a Claude session: its conversation, read from its output (the same reader as the window's) */ convo: Option<Box<crate::core::session::Convo>>, /** files its current turn changed */ touched: Vec<String>, /** bytes kept in `log` */ bytes: usize, /** keep only a small tail (language servers) */ small_log: bool, ended: Option<std::time::SystemTime>, /** (0.15.0) the account its Claude runs with (`usage::acct_key`): its plan windows are kept under it */ acct: String }
 
 /// A device's name as the machine knows it (who set a variable, who asked), else the start of its ID.
 pub fn guest_name(inner: &Inner, guest: &str) -> String { inner.cfg.lock().unwrap().trusted.iter().find(|t| t.id == guest).map(|t| t.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| guest.chars().take(10).collect()) }
@@ -307,8 +313,8 @@ impl Host {
     pub fn update(&self, f: impl FnOnce(&mut HostCfg)) { let fresh = HostCfg::edit_in(&self.inner.dir, f); apply_cfg(&self.inner, fresh); }
     /// Answer a Mac that asked to come in.
     pub fn answer(&self, ask: u64, allow: bool) { if let Some(tx) = self.inner.asks.lock().unwrap().remove(&ask) { let _ = tx.send(allow); } }
-    /// Who is connected now: (name, ID).
-    pub fn guests(&self) -> Vec<(String, String)> { self.inner.guests.lock().unwrap().values().map(|(n, i, _)| (n.clone(), i.clone())).collect() }
+    /// Who is connected now, in the order they came: (name, ID).
+    pub fn guests(&self) -> Vec<(String, String)> { let g = self.inner.guests.lock().unwrap(); let mut v: Vec<_> = g.iter().collect(); v.sort_by_key(|x| *x.0); v.into_iter().map(|(_, (n, i, _))| (n.clone(), i.clone())).collect() }
     /// Remove a trusted Mac and disconnect it now.
     pub fn remove(&self, id: &str) {
         self.update(|c| c.trusted.retain(|t| t.id != id));
@@ -995,6 +1001,12 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let pids: Vec<Option<u32>> = args["tids"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).map(|t| inner.sess.lock().unwrap().get(&format!("{guest}/proc:{t}")).filter(|x| !x.done).map(|x| x.pid)).collect();
             blocking(move || Ok(json!(pids.into_iter().map(|p| p.and_then(crate::core::lsp_recipes::rss_kb)).collect::<Vec<_>>()))).await?
         }
+        // (0.18.1) what still runs in a device's terminals here (asked before their tabs close): its own, and the tabs this
+        // machine opened itself; one that ended runs nothing
+        Op::Call { f, args } if f == "term_running" => {
+            let pids: Vec<Option<u32>> = args["tids"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).map(|t| { let k = skey(inner, guest, &format!("pty:{t}")); inner.sess.lock().unwrap().get(&k).filter(|x| !x.done).map(|x| x.pid) }).collect();
+            blocking(move || Ok(json!(crate::core::termbusy::running(&pids)))).await?
+        }
         // (0.11.0) Docker Auto is machine-wide: the owner's (members when the owner allows it)
         Op::Call { f, args } if f == "dbstore" && args["op"] == "dk_allow" && !is_owner(inner, guest) && !inner.cfg.lock().unwrap().team.members_switches => return Err("Only the server's owner can change Docker's Auto".into()),
         // (0.11.0) Ask to join another person's session; its person answers (Let them type = shared)
@@ -1086,9 +1098,12 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             use base64::Engine;
             let b = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| e.to_string())?;
             let key = skey(inner, guest, &tid);
-            let mut m = inner.sess.lock().unwrap();
-            let s = m.get_mut(&key).filter(|s| !s.done).ok_or("not-running")?;
-            s.stdin.as_ref().ok_or("not-running")?.send(b).map_err(|_| "not-running".to_string())?;
+            let left = {
+                let mut m = inner.sess.lock().unwrap();
+                let s = m.get_mut(&key).filter(|s| !s.done).ok_or("not-running")?;
+                let i = s.stdin.as_ref().ok_or("not-running")?; i.send(b).map_err(|_| "not-running".to_string())?; i.left.clone()
+            };
+            if tid.starts_with("proc:") { let t = std::time::Instant::now(); while left.load(Ordering::Relaxed) > INPUT_WAITS && t.elapsed() < std::time::Duration::from_secs(2) { tokio::time::sleep(std::time::Duration::from_millis(20)).await; } }
             json!(true)
         }
         Op::PtyResize { tid, rows, cols } => {
@@ -1470,7 +1485,7 @@ pub(crate) fn answer_waiting(inner: &Inner, sid: &str, allow: bool, answers: &se
     let mut b = line.clone().into_bytes(); b.push(b'\n');
     s.stdin.as_ref().ok_or("not-running")?.send(b).map_err(|_| "not-running".to_string())?;
     s.waiting.retain(|(r, _)| *r != rid);
-    if let Some(c) = s.convo.as_mut() { for x in c.msgs.iter_mut() { match x { M::Perm { id, state, .. } if *id == rid => *state = if allow { PermState::Allowed } else { PermState::Denied }, M::Plan { id, state, .. } if *id == rid => *state = if allow { PlanState::Approved } else { PlanState::Rejected }, M::Ask { id, state, .. } if *id == rid => *state = AskState::Answered, _ => {} } } }
+    if let Some(c) = s.convo.as_mut() { c.msgs.each_mut(|m| m.is_card(&rid), |x| match x { M::Perm { state, .. } => *state = if allow { PermState::Allowed } else { PermState::Denied }, M::Plan { state, .. } => *state = if allow { PlanState::Approved } else { PlanState::Rejected }, M::Ask { state, .. } => *state = AskState::Answered, _ => {} }); }
     if let Some(e) = super::proto::echo_line("this machine", &line) { s.next += 1; let seq = s.next; let ev = SessEv::Line(e); fan_out(s, sid, seq, &ev, None); keep(s, seq, ev); }
     Ok(what.into())
 }
@@ -1618,8 +1633,8 @@ fn turn_done(s: &HostSess) -> TurnDone { TurnDone { report: s.convo.as_ref().map
 fn commands_of(c: &crate::core::session::Convo) -> Vec<String> {
     use crate::core::claude::Msg as M;
     let start = c.msgs.iter().rposition(|x| matches!(x, M::User { .. })).map(|i| i + 1).unwrap_or(0);
-    fn walk(v: &[M], out: &mut Vec<String>) { for x in v { if let M::Tool(t) = x { if t.name == "Bash" { if let Some(cmd) = t.input.as_ref().and_then(|i| i["command"].as_str()) { out.push(cmd.to_string()); } } walk(&t.kids, out); } } }
-    let mut out = vec![]; walk(&c.msgs[start..], &mut out); out
+    fn walk(v: &crate::core::msgs::Msgs, out: &mut Vec<String>) { for x in v { if let M::Tool(t) = x { if t.name == "Bash" { if let Some(cmd) = t.input.as_ref().and_then(|i| i["command"].as_str()) { out.push(cmd.to_string()); } } walk(&t.kids, out); } } }
+    let mut out = vec![]; walk(&c.msgs.since(start), &mut out); out
 }
 pub(crate) fn notify_ui(inner: &Inner, title: &str, text: &str) { (inner.ui)(HostEv::Notice { title: title.into(), text: text.into() }); }
 
@@ -1702,6 +1717,7 @@ async fn no_window(inner: &Arc<Inner>, cwd: &str, tool: &str, a: &serde_json::Va
                     let all = crate::core::tasks::all_tasks(&info, crate::core::tasks::low_ram_for("auto", tc.mem_gb), None, crate::core::tasks::detect_tasks(&r));
                     let t = all.into_iter().find(|t| t.id == task).ok_or(format!("No task {task}: tern_tasks lists them"))?;
                     let miss = crate::core::tasks::missing_tools(&t, Some(&tc));
+                    if let Some(why) = crate::core::tasks::refused(&t) { return Err(why) }
                     if !miss.is_empty() { return Err(format!("{} needs {} first", t.title, miss.iter().map(|m| format!("{} ({})", m.0, m.1)).collect::<Vec<_>>().join(", "))) }
                     Ok((t.title.clone(), crate::core::tasks::task_command(&t)))
                 }).await?
@@ -1881,7 +1897,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
                     let before = c.cost;
                     crate::core::session::reduce(c, e, now);
                     if c.cost > before { cost_now += c.cost - before; }
-                    if c.msgs.len() > 600 { let n = c.msgs.len() - 400; c.msgs.drain(..n); }
+                    if c.msgs.len() > 600 { let n = c.msgs.len() - 400; c.msgs.drop_first(n); }
                 }
             }
             if ours && l.contains("\"type\":\"result\"") { s.busy = false; }
@@ -2040,8 +2056,8 @@ pub(crate) fn watch_disk(inner: &Arc<Inner>) {
 }
 /// A session's conversation from Claude's transcript here (fitted like the transcript: long outputs cut, the oldest
 /// messages left out when it is too large to send).
-pub fn conversation_of(e: &RegEntry) -> Vec<crate::core::claude::Msg> {
-    if e.claude_id.is_empty() { return vec![] }
+pub fn conversation_of(e: &RegEntry) -> crate::core::msgs::Msgs {
+    if e.claude_id.is_empty() { return Default::default() }
     let lines = fit_transcript(crate::core::files::transcript(&e.cwd, &e.claude_id));
     crate::core::claude::msgs_from_transcript(&lines, &e.cwd)
 }
@@ -2178,6 +2194,7 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         f if crate::core::gitlines::HOST_CALLS.contains(&f) => crate::core::gitlines::host_call(a)?,
         f if crate::core::localhistory::HOST_CALLS.contains(&f) => crate::core::localhistory::host_call(a)?,
         f if crate::core::snippets::HOST_CALLS.contains(&f) => crate::core::snippets::host_call(a)?,
+        f if crate::core::projtasks::HOST_CALLS.contains(&f) => crate::core::projtasks::host_call(a)?,
         _ => return Err(format!("Tern on the other machine does not know \"{f}\" (update both to the same version)")),
     })
 }

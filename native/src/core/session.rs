@@ -29,7 +29,7 @@ pub fn new_uuid() -> String {
 /// The part of a session that Claude's event stream drives.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Convo {
-    pub msgs: Vec<Msg>,
+    pub msgs: Msgs,
     pub status: Status,
     #[serde(rename = "cliId", skip_serializing_if = "Option::is_none")] pub cli_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")] pub model: Option<String>,
@@ -59,18 +59,17 @@ pub struct Convo {
 
 const RESULT_MAX: usize = 20000;
 
-fn map_tool(list: &mut [Msg], id: &str, f: &mut dyn FnMut(&mut Tool)) -> bool {
-    for m in list.iter_mut() {
-        if let Msg::Tool(t) = m {
-            if t.id == id { f(t); return true }
-            if !t.kids.is_empty() && map_tool(&mut t.kids, id, f) { return true }
-        }
-    }
-    false
+fn map_tool(list: &mut Msgs, id: &str, f: &mut dyn FnMut(&mut Tool)) -> bool {
+    // (looked for first: only the message that holds it is changed, every other one stays shared)
+    fn holds(m: &Msg, id: &str) -> bool { matches!(m, Msg::Tool(t) if t.id == id || t.kids.iter().any(|k| holds(k, id))) }
+    let Some(i) = list.iter().position(|m| holds(m, id)) else { return false };
+    let Msg::Tool(t) = &mut list[i] else { return false };
+    if t.id == id { f(t); return true }
+    map_tool(&mut t.kids, id, f)
 }
 
 /// A tool call's name and input (inside agents too), by its id.
-pub fn tool_named(list: &[Msg], id: &str) -> Option<(String, serde_json::Value)> {
+pub fn tool_named(list: &Msgs, id: &str) -> Option<(String, serde_json::Value)> {
     for m in list {
         if let Msg::Tool(t) = m {
             if t.id == id { return Some((t.name.clone(), t.input.clone().unwrap_or_default())) }
@@ -81,7 +80,7 @@ pub fn tool_named(list: &[Msg], id: &str) -> Option<(String, serde_json::Value)>
 }
 
 /// The tool whose background task has this id.
-fn find_task(list: &[Msg], tid: &str) -> Option<String> {
+fn find_task(list: &Msgs, tid: &str) -> Option<String> {
     for m in list { if let Msg::Tool(t) = m { if t.agent.as_ref().and_then(|a| a.task_id.as_deref()) == Some(tid) { return Some(t.id.clone()) } if let Some(x) = find_task(&t.kids, tid) { return Some(x) } } }
     None
 }
@@ -96,7 +95,7 @@ fn merge_agent(base: Option<AgentInfo>, over: &Option<AgentInfo>) -> Option<Agen
 }
 
 /// Fold one complete assistant message (its blocks) into a message list, replacing the streamed versions of the same blocks.
-fn apply_blocks(list: &mut Vec<Msg>, blocks: Vec<Msg>, now: u64) {
+fn apply_blocks(list: &mut Msgs, blocks: Vec<Msg>, now: u64) {
     for b in blocks {
         match b {
             Msg::Text { text, .. } => {
@@ -155,7 +154,7 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
             let m = match block {
                 Block::Text => Msg::Text { text: String::new(), streaming: true, open: true },
                 Block::Thinking => Msg::Thinking { text: String::new(), streaming: true, open: true, ms: None, t0: Some(now) },
-                Block::Tool => { let n = name.unwrap_or_default(); Msg::Tool(Box::new(Tool { raw: None, id: id.unwrap_or_default(), agent: is_agent_tool(&n).then(|| AgentInfo { task_id: None, description: String::new(), kind: "agent".into(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false, done_at: None, ended: None }), name: n, summary: String::new(), input: None, diff: None, state: ToolState::Run, result: None, t0: Some(now), ms: None, open: true, kids: vec![] })) }
+                Block::Tool => { let n = name.unwrap_or_default(); Msg::Tool(Box::new(Tool { raw: None, id: id.unwrap_or_default(), agent: is_agent_tool(&n).then(|| AgentInfo { task_id: None, description: String::new(), kind: "agent".into(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false, done_at: None, ended: None }), name: n, summary: String::new(), input: None, diff: None, state: ToolState::Run, result: None, t0: Some(now), ms: None, open: true, kids: Default::default() })) }
             };
             s.msgs.push(m);
             if s.status != Status::Waiting { s.status = Status::Working; }
@@ -309,9 +308,19 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
     }
 }
 
-fn settle(list: &mut Vec<Msg>) {
+fn settle(list: &mut Msgs) {
     list.retain(|m| !matches!(m, Msg::Text { open: true, text, .. } if text.is_empty()));
-    for m in list.iter_mut() {
+    // (only what is not settled yet is changed: the messages before stay shared)
+    fn open_yet(m: &Msg) -> bool {
+        match m {
+            Msg::Text { streaming, open, .. } => *streaming || *open,
+            Msg::Thinking { streaming, open, t0, .. } => *streaming || *open || t0.is_some(),
+            Msg::Tool(t) => t.open || t.state == ToolState::Run || t.agent.as_ref().is_some_and(|a| a.status == AgentStatus::Running && !a.background) || t.kids.iter().any(open_yet),
+            Msg::Perm { state, .. } => *state == PermState::Pending, Msg::Ask { state, .. } => *state == AskState::Pending, Msg::Plan { state, .. } => *state == PlanState::Pending,
+            _ => false,
+        }
+    }
+    list.each_mut(open_yet, |m| {
         match m {
             Msg::Text { streaming, open, .. } => { *streaming = false; *open = false; }
             Msg::Thinking { streaming, open, t0, .. } => { *streaming = false; *open = false; *t0 = None; }
@@ -325,7 +334,7 @@ fn settle(list: &mut Vec<Msg>) {
             Msg::Plan { state, .. } if *state == PlanState::Pending => *state = PlanState::Rejected,
             _ => {}
         }
-    }
+    });
 }
 
 #[cfg(test)]

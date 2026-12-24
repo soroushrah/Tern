@@ -152,7 +152,7 @@ fn vscode_action(c: &str) -> Option<&'static str> {
         "editor.action.smartSelect.expand" => "EditorSelectWord", "editor.action.smartSelect.shrink" => "EditorUnSelectWord", "editor.action.addSelectionToNextFindMatch" => "SelectNextOccurrence",
         "editor.action.insertCursorAbove" => "AddCursorAbove", "editor.action.insertCursorBelow" => "AddCursorBelow",
         "editor.action.moveLinesUpAction" => "MoveLineUp", "editor.action.moveLinesDownAction" => "MoveLineDown", "editor.action.joinLines" => "EditorJoinLines", "editor.fold" => "CollapseRegion", "editor.unfold" => "ExpandRegion",
-        "workbench.action.files.save" | "workbench.action.files.saveAll" => "SaveAll", "workbench.action.closeActiveEditor" => "CloseContent", "workbench.action.closeOtherEditors" => "CloseAllEditorsButActive",
+        "workbench.action.files.save" | "workbench.action.files.saveAll" => "SaveAll", "workbench.action.closeActiveEditor" => "CloseContent", "workbench.action.closeOtherEditors" => "CloseAllEditorsButActive", "workbench.action.terminal.killAll" => "Tern.CloseAllTerminals",
         "workbench.action.previousEditor" => "PreviousTab", "workbench.action.nextEditor" => "NextTab", "workbench.action.navigateBack" => "Back", "workbench.action.navigateForward" => "Forward",
         "editor.action.revealDefinition" | "editor.action.goToDeclaration" => "GotoDeclaration", "editor.action.goToImplementation" => "GotoImplementation",
         "editor.action.goToReferences" | "editor.action.referenceSearch.trigger" | "references-view.findReferences" => "FindUsages", "editor.action.rename" => "RenameElement",

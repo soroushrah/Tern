@@ -1,9 +1,11 @@
 //! One chat item drawn like today's chat (chat.tsx + ClaudePanel renderMsg + the chat CSS): your message bubble, Claude's
 //! reply (Markdown), thinking, tool cards (with sub-agents and nested calls), permission / question / plan cards, the
 //! turn footer, notices, errors and checkpoints.
-use crate::core::claude::{AgentStatus, AskState, Msg, PermState, PlanState, Question, Tool, ToolState};
+use crate::core::claude::{AgentStatus, AskState, Msg, Msgs, PermState, PlanState, Question, Tool, ToolState};
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
+use crate::ui::picture::{Pic, picture};
+use crate::ui::pics::{self, TALL};
 use crate::ui::shell::Workspace;
 use gpui_component::text::TextView;
 use gpui_kit::prelude::*;
@@ -66,13 +68,67 @@ fn spaced_link(l: &str) -> String {
 }
 /// A file's Markdown: `[x](a path with spaces.md)` made a link; nothing else changes.
 pub fn fix_links(md: &str) -> String { each_line(md, false) }
+/// Where a block of code (``` or ~~~) starts and ends, line by line.
+#[derive(Default)]
+struct Fence(Option<(char, usize)>);
+impl Fence {
+    fn open(&self) -> bool { self.0.is_some() }
+    /// This line is in a block of code, or its first or last one.
+    fn line(&mut self, l: &str) -> bool {
+        let l = l.trim(); let c = l.chars().next().filter(|c| matches!(c, '`' | '~')).unwrap_or(' '); let n = l.chars().take_while(|x| *x == c).count(); let rest = &l[n..];
+        match self.0 { Some((o, m)) => { if c == o && n >= m && rest.is_empty() { self.0 = None; } true } None => { let starts = c != ' ' && n >= 3 && (c == '~' || !rest.contains('`')); if starts { self.0 = Some((c, n)); } starts } }
+    }
+}
+/// (0.18.1) A picture in Markdown (a file, one on the web, one in the text itself) that is higher than a drawing may be gets
+/// that height (the text view knows only a largest width, so it ran over many screens), and a click opens it whole. One not
+/// read yet stays as it is until then.
+pub fn limit_pictures(md: &str) -> std::borrow::Cow<'_, str> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    if !md.contains("![") { return md.into() }
+    let re = RE.get_or_init(|| regex::Regex::new(r#"`[^`\n]*`|(\[)?!\[([^\]\n]*)\]\((?:<([^>\n]+)>|([^\s()<>]+))(?:\s+"[^"\n]*")?\)"#).unwrap());
+    let esc = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+    let mut out = String::with_capacity(md.len()); let mut fence = Fence::default();
+    for line in md.split_inclusive('\n') {
+        if fence.line(line) { out.push_str(line); continue }
+        if line.starts_with("    ") || !line.contains("![") { out.push_str(line); continue }
+        out.push_str(&re.replace_all(line, |c: &regex::Captures| {
+            let whole = c[0].to_string(); let Some(p) = c.get(3).or(c.get(4)).map(|x| x.as_str()) else { return whole };
+            let Some(f) = pics::size_named(p).flatten().and_then(pics::limited) else { return whole };
+            let im = format!("<img src=\"{}\" alt=\"{}\" width=\"{}\" height=\"{}\">", esc(p), esc(&c[2]), f32::from(f.width).round().max(1.), f32::from(f.height).round());
+            // (a picture that is a link already keeps its own)
+            if c.get(1).is_some() { return format!("[{im}") }
+            match picture_link(p) { Some(l) => format!("<a href=\"{}\">{im}</a>", esc(&l)), None => im }
+        }));
+    }
+    out.into()
+}
+/// What a click on a picture opens: the file in Tern, the address of one on the web.
+fn picture_link(uri: &str) -> Option<String> { match pics::key_of(uri) { pics::Key::File(p) => Some(format!("tern-file:{}", p.to_string_lossy().replace(' ', "%20"))), pics::Key::Web(u) => Some(u.to_string()), pics::Key::Data(..) => None } }
+/// A picture that is a paragraph of its own: what it is, where it is, what it links to.
+pub struct PicLine { alt: String, uri: String, link: Option<String> }
+fn pic_line(l: &str) -> Option<PicLine> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new(); if !l.starts_with(['!', '[']) { return None }
+    let c = RE.get_or_init(|| regex::Regex::new(r#"^(\[)?!\[([^\]\n]*)\]\((?:<([^>\n]+)>|([^\s()<>]+))(?:\s+"[^"\n]*")?\)(?:\]\(([^\s()]+)\))?\s*$"#).unwrap()).captures(l)?;
+    if c.get(1).is_some() != c.get(5).is_some() { return None }
+    Some(PicLine { alt: c[2].to_string(), uri: c.get(3).or(c.get(4))?.as_str().to_string(), link: c.get(5).map(|x| x.as_str().to_string()) })
+}
+/// Such a picture, drawn: read when its place is in view, or nearly (an answer may have hundreds).
+fn answer_picture(t: &Theme, p: &PicLine, id: &str, cx: &mut App) -> AnyElement {
+    let key = pics::key_of(&p.uri);
+    let im = if matches!(key, pics::Key::Data(..)) { pics::of_url(&p.uri, true, cx) } else { match pics::size_of(&key) { Some(None) => None, s => Some(Pic::Late(key, s.flatten())) } };
+    let Some(im) = im else { return div().text_size(px(12.5)).text_color(t.fa).child(if p.alt.is_empty() { p.uri.chars().take(200).collect() } else { p.alt.clone() }).into_any_element() };
+    let (ws, uri, link) = (MD_OPEN.with(|m| m.borrow().clone()), p.uri.clone(), p.link.clone().or_else(|| picture_link(&p.uri)));
+    let from = crate::ui::opener::Source::Chat(id.split(':').next().unwrap_or("").to_string());
+    div().w_full().flex().child(div().id(SharedString::from(format!("apic:{id}"))).min_w_0().cursor_pointer().on_click(move |e, window, cx| { let Some(ws) = ws.as_ref() else { return };
+        match &link { Some(l) => crate::ui::opener::on_text_link(ws, &from, l, e, window, cx), None => { if let Some(i) = pics::whole(&uri) { let _ = ws.update(cx, |w, cx| { w.popup = Some(("Picture".into(), i, 1.0)); cx.notify(); }); } } } })
+        .child(picture(im, crate::ui::picture::ANY, TALL).moving().name(format!("apic:{id}")))).into_any_element()
+}
 /// File names in a reply become links that open the file in Tern (Markdown.tsx FileLink): `path` and bare paths.
 pub fn link_files(md: &str) -> String { each_line(md, true) }
 fn each_line(md: &str, files: bool) -> String {
-    let re = file_re(); let mut out = String::with_capacity(md.len() + 64); let mut fence = false;
+    let re = file_re(); let mut out = String::with_capacity(md.len() + 64); let mut fence = Fence::default();
     for line in md.split_inclusive('\n') {
-        if line.trim_start().starts_with("```") { fence = !fence; out.push_str(line); continue }
-        if fence || line.starts_with("    ") { out.push_str(line); continue }
+        if fence.line(line) || line.starts_with("    ") { out.push_str(line); continue }
         out.push_str(&re.replace_all(line, |c: &regex::Captures| {
             if let Some(l) = c.name("l") { return spaced_link(l.as_str()) }
             if !files { return c[0].to_string() }
@@ -83,25 +139,37 @@ fn each_line(md: &str, files: bool) -> String {
     out
 }
 thread_local! { pub static MD_OPEN: std::cell::RefCell<Option<WeakEntity<Workspace>>> = Default::default(); }
-pub enum Seg { Md(String), Rich(&'static str, String) }
-/// Closed ```mermaid / ```html / ```svg blocks come out of the Markdown to be drawn as diagrams and previews.
-/// `diagrams`: only mermaid is drawn (a file's preview: its ```html is code to read).
-pub fn segments(text: &str, diagrams: bool) -> Vec<Seg> {
+pub enum Seg { Md(String), Rich(&'static str, String), Pic(PicLine) }
+/// Closed ```mermaid / ```html / ```svg blocks come out of the Markdown to be drawn as diagrams and previews (in a
+/// file's preview only mermaid is, ui/mdview.rs: its ```html is code to read).
+fn segments(text: &str) -> Vec<Seg> {
     let mut out = vec![]; let mut md = String::new(); let mut lines = text.split_inclusive('\n').peekable();
+    // (`free`: a paragraph may start here; `fence`: inside a block of code)
+    let (mut free, mut fence) = (true, Fence::default());
     while let Some(l) = lines.next() {
+        if !fence.open() && free && let Some(p) = pic_line(l) && lines.peek().is_none_or(|n| n.trim().is_empty() || pic_line(n).is_some()) {
+            if !md.trim().is_empty() { out.push(Seg::Md(std::mem::take(&mut md))); } md.clear(); out.push(Seg::Pic(p)); continue
+        }
+        free = l.trim().is_empty();
         let tag = l.trim().strip_prefix("```").map(|x| x.trim().to_lowercase());
-        let kind = match tag.as_deref() { Some("mermaid") => Some("mermaid"), Some("html") if !diagrams => Some("html"), Some("svg") if !diagrams => Some("svg"), _ => None };
-        if let Some(k) = kind {
+        let kind = match tag.as_deref() { Some("mermaid") => Some("mermaid"), Some("html") => Some("html"), Some("svg") => Some("svg"), _ => None };
+        if let Some(k) = kind && !fence.open() {
             let mut code = String::new(); let mut closed = false; let mut taken = vec![];
-            for b in lines.by_ref() { if b.trim() == "```" { closed = true; break } code.push_str(b); taken.push(b); }
+            for b in lines.by_ref() { taken.push(b); if b.trim() == "```" { closed = true; break } code.push_str(b); }
             if closed && (k != "html" || code.contains('<')) { if !md.trim().is_empty() { out.push(Seg::Md(std::mem::take(&mut md))); } md.clear(); out.push(Seg::Rich(k, code)); }
             else { md.push_str(l); for b in taken { md.push_str(b); } }
-            continue
+            free = true; continue
         }
-        md.push_str(l);
+        fence.line(l); md.push_str(l);
     }
-    if !md.is_empty() { out.push(Seg::Md(md)); }
+    if !md.trim().is_empty() || out.is_empty() { out.push(Seg::Md(md)); }
     out
+}
+/// The parts a message is drawn as: how many, and all of them but the text at its end (more is said there).
+fn shape(segs: &[Seg]) -> u64 {
+    use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); segs.len().hash(&mut h);
+    for (i, s) in segs.iter().enumerate() { match s { Seg::Md(m) => { 0.hash(&mut h); if i + 1 < segs.len() { m.hash(&mut h); } } Seg::Rich(k, c) => (1, k, c).hash(&mut h), Seg::Pic(p) => (2, &p.alt, &p.uri, &p.link).hash(&mut h) } }
+    h.finish()
 }
 #[derive(Clone)]
 enum RichState { Pending, Image(std::sync::Arc<gpui_kit::Image>, String), Err(String) }
@@ -133,6 +201,8 @@ fn rich_state(kind: &'static str, code: &str) -> RichState {
     }
     RichState::Pending
 }
+/// (tests) A drawing that is ready.
+#[cfg(test)] pub fn rich_drawn(kind: &str, code: &str, im: std::sync::Arc<gpui_kit::Image>) { for dark in [true, false] { RICH.with(|r| r.borrow_mut().insert(h64(&format!("{kind}{dark}{code}")), RichState::Image(im.clone(), String::new()))); } }
 /// A diagram / preview block (Rich.tsx Diagram and Preview): header with Open larger, Copy, Code; the picture.
 pub fn rich_block(t: &Theme, kind: &'static str, code: &str, id: &str) -> AnyElement {
     let st = rich_state(kind, code); let k = h64(&format!("{kind}{code}"));
@@ -141,7 +211,7 @@ pub fn rich_block(t: &Theme, kind: &'static str, code: &str, id: &str) -> AnyEle
     let page = |body: String| format!("<!doctype html><meta charset=utf-8><body style=\"margin:0;display:grid;place-items:center;min-height:100vh;background:{}\">{body}</body>", if kind == "html" { "#fff" } else if DARK.with(|d| d.get()) { "#14171c" } else { "#fff" });
     let big_html = match (&st, kind) { (_, "html") => code.to_string(), (RichState::Image(_, svg), _) => page(svg.clone()), _ => String::new() };
     let copy_text = match (&st, kind) { (RichState::Image(_, svg), "mermaid") => svg.clone(), _ => code.to_string() };
-    let btn = |id2: String, l: &str| div().id(SharedString::from(id2)).cursor_pointer().px(px(6.)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(l.to_string());
+    let btn = |id2: String, l: &str| div().id(SharedString::from(id2.clone())).relative().child(probe(format!("d:{id2}"))).cursor_pointer().px(px(6.)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(l.to_string());
     let title = label.to_string();
     let head = div().flex().items_center().gap(px(6.)).px(px(10.)).py(px(4.)).border_b_1().border_color(t.bd).text_size(px(12.)).text_color(t.fa).child(label).child(div().flex_1())
         .when(!big_html.is_empty(), |d| { let img = if let RichState::Image(i, _) = &st { Some(i.clone()) } else { None }; d.child(btn(format!("{id}-big"), "Open larger").on_click(move |_, _, cx| {
@@ -150,20 +220,21 @@ pub fn rich_block(t: &Theme, kind: &'static str, code: &str, id: &str) -> AnyEle
         .child(btn(format!("{id}-code"), if show_code { "Hide code" } else { "Code" }).on_click(move |_, _, _| { RICH_CODE.with(|c| { let mut c = c.borrow_mut(); if !c.remove(&k) { c.insert(k); } }); ready(); }));
     let body: AnyElement = match st {
         RichState::Pending => div().p(px(10.)).text_size(px(12.5)).text_color(t.mu).child(if kind == "mermaid" { "Drawing diagram…" } else { "Drawing preview…" }).into_any_element(),
-        RichState::Image(img, _) => div().p(px(8.)).flex().justify_center().bg(if kind == "html" { gpui_kit::rgb(0xffffff).into() } else { gpui_kit::transparent_black() }).child(gpui_kit::img(gpui_kit::ImageSource::Image(img)).max_w_full().max_h(px(if kind == "html" { 280. } else { 420. }))).into_any_element(),
+        RichState::Image(img, _) => div().p(px(8.)).flex().justify_center().bg(if kind == "html" { gpui_kit::rgb(0xffffff).into() } else { gpui_kit::transparent_black() }).child(picture(img, crate::ui::picture::ANY, if kind == "html" { 280. } else { TALL }).name(format!("dpic:{id}"))).into_any_element(),
         RichState::Err(e) => div().p(px(10.)).text_size(px(12.5)).text_color(t.red).child(format!("Could not draw this {}: {e}", if kind == "mermaid" { "diagram" } else { "preview" })).into_any_element(),
     };
-    div().w_full().rounded(px(10.)).border_1().border_color(t.bd).bg(t.island2).overflow_hidden().flex().flex_col().child(head).child(body)
-        .when(show_code, |d| d.child(div().px(px(10.)).py(px(8.)).border_t_1().border_color(t.bd).font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(code.to_string())))
+    div().relative().child(probe(format!("diagram:{id}"))).w_full().rounded(px(10.)).border_1().border_color(t.bd).bg(t.island2).overflow_hidden().flex().flex_col().child(head).child(body)
+        .when(show_code, |d| d.child(div().relative().child(probe(format!("dtext:{id}"))).px(px(10.)).py(px(8.)).border_t_1().border_color(t.bd).font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(code.to_string())))
         .into_any_element()
 }
 pub fn markdown(id: ElementId, text: &str, t: &Theme, size: f32, cx: &mut App) -> AnyElement {
-    let segs = segments(text, false);
-    if segs.iter().any(|s| matches!(s, Seg::Rich(..))) {
+    let segs = segments(text); if format!("{id}").ends_with(":md") { MD_SHAPES.with(|m| m.borrow_mut().insert(format!("{id}"), shape(&segs))); }
+    if segs.iter().any(|s| !matches!(s, Seg::Md(_))) {
         let sid = format!("{id}");
         return div().w_full().flex().flex_col().gap(px(10.)).children(segs.into_iter().enumerate().map(|(i, s)| match s {
             Seg::Md(m) => markdown_plain(ElementId::Name(SharedString::from(format!("{sid}-{i}"))), &m, t, size, cx),
             Seg::Rich(k, code) => rich_block(t, k, &code, &format!("{sid}-{i}")),
+            Seg::Pic(p) => answer_picture(t, &p, &format!("{sid}-{i}"), cx),
         })).into_any_element();
     }
     markdown_plain(id, text, t, size, cx)
@@ -171,6 +242,8 @@ pub fn markdown(id: ElementId, text: &str, t: &Theme, size: f32, cx: &mut App) -
 thread_local! {
     /// Each reply's text view, kept while it is on screen (a reply streaming in is extended, not re-parsed).
     static MD_STATES: std::cell::RefCell<HashMap<String, (gpui_kit::Entity<gpui_component::text::TextViewState>, String, u64, String)>> = Default::default();
+    /// What each reply was drawn as (`shape`).
+    static MD_SHAPES: std::cell::RefCell<HashMap<String, u64>> = Default::default();
     static MD_FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The chat search: matches are painted in place.
     pub static FIND_Q: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
@@ -179,7 +252,7 @@ thread_local! {
 /// scrolled out of view, it came back empty, then suddenly tall, and the chat jumped to its start). Only when there are
 /// very many are the ones not drawn for the longest let go.
 pub fn md_new_frame() {
-    MD_FRAME.with(|f| f.set(f.get() + 1));
+    MD_FRAME.with(|f| f.set(f.get() + 1)); MD_SHAPES.with(|m| { let mut m = m.borrow_mut(); if m.len() > 4000 { m.clear(); } });
     MD_STATES.with(|m| { let mut m = m.borrow_mut(); if m.len() > 4000 { let mut ages: Vec<u64> = m.values().map(|v| v.2).collect(); ages.sort_unstable(); let cut = ages[m.len() - 3000]; m.retain(|_, v| v.2 >= cut); } });
 }
 /// Whether a message's text is laid out: a long text is parsed in the background, and until then it has no height.
@@ -187,6 +260,26 @@ pub fn md_new_frame() {
 pub fn row_ready(sid: &str, idx: usize, cx: &App) -> bool {
     MD_STATES.with(|m| { let m = m.borrow(); ["md", "u"].iter().all(|k| m.get(&format!("{sid}:{idx}:{k}")).is_none_or(|(st, src, _, _)| src.trim().is_empty() || !st.read(cx).rendered_text().as_str().is_empty())) })
 }
+/// What Claude just said in message `idx`: its text view on screen gets it now, outside a drawing. The view reads it in
+/// the background and has the conversation drawn when it is there: nothing else needs to. False: it has no view yet, or the
+/// message is not made of the same parts any more (a picture or a diagram came to stand between its texts): to be drawn.
+pub fn md_said(sid: &str, idx: usize, text: &str, cx: &mut App) -> bool {
+    let id = format!("{sid}:{idx}:md"); let segs = segments(text); if MD_SHAPES.with(|m| m.borrow().get(&id).copied()) != Some(shape(&segs)) { return false }
+    // (what comes is at its end: the last text's view)
+    let n = segs.len(); let Some(Seg::Md(text)) = segs.last() else { return true }; let id = if n == 1 { id } else { format!("{id}-{}", n - 1) };
+    let Some((st, old)) = MD_STATES.with(|m| m.borrow().get(&id).map(|x| (x.0.clone(), x.1.clone()))) else { return false };
+    let new = limit_pictures(&link_files(text)).into_owned(); if old == new { return true }
+    st.update(cx, |s, cx| s.set_text(&new, cx));
+    MD_STATES.with(|m| if let Some(x) = m.borrow_mut().get_mut(&id) { x.1 = new; if !x.3.is_empty() { x.3 = "\0".into(); } /* (what is searched is marked again) */ });
+    true
+}
+/// (tests) What the texts of message `idx` that the last frame drew say, one after the other.
+#[cfg(test)] pub fn drawn_text(sid: &str, idx: usize, cx: &App) -> String {
+    let (f, id) = (MD_FRAME.with(|f| f.get()), format!("{sid}:{idx}:md")); MD_STATES.with(|m| { let m = m.borrow(); let mut v: Vec<(usize, String)> = m.iter().filter(|(k, x)| k.starts_with(&id) && x.2 == f).map(|(k, x)| (k[id.len()..].trim_start_matches('-').parse().unwrap_or(0), x.0.read(cx).rendered_text().as_str().trim().to_string())).collect(); v.sort(); v.into_iter().map(|x| x.1).collect::<Vec<_>>().join("\n") })
+}
+/// (`ui/measure.rs`) The text of message `idx` is on screen.
+#[cfg(feature = "measure")]
+pub fn row_is_laid_out(sid: &str, idx: usize, cx: &App) -> bool { MD_STATES.with(|m| m.borrow().get(&format!("{sid}:{idx}:md")).is_some_and(|x| !x.0.read(cx).rendered_text().as_str().is_empty())) }
 fn md_state(id: &str, md: &str, q: &str, t: &Theme, cx: &mut App) -> gpui_kit::Entity<gpui_component::text::TextViewState> {
     let frame = MD_FRAME.with(|f| f.get());
     let have = MD_STATES.with(|m| m.borrow().get(id).cloned());
@@ -209,7 +302,7 @@ fn markdown_plain(id: ElementId, text: &str, t: &Theme, size: f32, cx: &mut App)
     // the session it is in: the ids are "session:message:md…"
     let from = crate::ui::opener::Source::Chat(format!("{id}").split(':').next().unwrap_or("").to_string());
     let q = FIND_Q.with(|f| f.borrow().clone());
-    let st = md_state(&format!("{id}"), &link_files(text), &q, t, cx);
+    let st = md_state(&format!("{id}"), &limit_pictures(&link_files(text)), &q, t, cx);
     div().relative().child(probe(format!("{id}"))).w_full().text_size(px(size)).line_height(px(size * 1.6)).text_color(t.ai_tx)
         .child(md_text_view(&st, ws, from))
         .into_any_element()
@@ -218,7 +311,7 @@ fn markdown_plain(id: ElementId, text: &str, t: &Theme, size: f32, cx: &mut App)
 pub fn md_text_view(st: &gpui_kit::Entity<gpui_component::text::TextViewState>, ws: Option<WeakEntity<Workspace>>, from: crate::ui::opener::Source) -> TextView {
     let (ws2, from2) = (ws.clone(), from.clone());
     TextView::new(st).selectable(true)
-            .image_source(|uri: &gpui_kit::SharedUri| { let u = uri.to_string(); if u.starts_with("http") || u.starts_with("data:") { gpui_kit::ImageSource::from(u) } else { match image_at(std::path::Path::new(u.trim_start_matches("file://"))) { Some(i) => gpui_kit::ImageSource::Image(i), None => gpui_kit::ImageSource::from(u) } } })
+            .image_source(pics::source_of)
             // (0.18.0) every link the same way (ui/opener.rs); the pointer over it says the full path
             .link_tooltip(move |url, _, cx| crate::ui::opener::link_tip(ws2.as_ref(), &from2, url, cx))
             .on_link_click(move |url, e, window, cx| if let Some(w) = ws.as_ref() { crate::ui::opener::on_text_link(w, &from, url, e, window, cx) } else { cx.open_url(url) })
@@ -250,7 +343,7 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
             let ws3 = c.ws.clone();
             // a tap (it came up where it went down: the pane said so just before this) marks this message; seen on the
             // way up, before the message's text takes it for selecting
-            let tap = move |_: &gpui_kit::MouseUpEvent, _: &mut Window, cx: &mut App| { let _ = ws3.update(cx, |w, cx| { if let Some(u) = w.ui(&sid3) { if u.press.take().is_some() && u.tapped != Some(idx) { u.tapped = Some(idx); u.ui_ver += 1; cx.notify(); } } }); };
+            let tap = move |_: &gpui_kit::MouseUpEvent, _: &mut Window, cx: &mut App| { let _ = ws3.update(cx, |w, cx| { if let Some(u) = w.ui(&sid3) { if u.press.take().is_some() && u.tapped != Some(idx) { u.tapped = Some(idx); u.ui_ver += 1; w.redraw(w.chat_parts(), cx); } } }); };
             let small = |id: &str, label: &'static str| div().id(eid(&c.sid, idx, id)).relative().when(acts, |d| d.child(probe(format!("ua-{id}-{idx}")))).px(px(6.)).py(px(1.)).rounded(px(6.)).bg(t.bg).border_1().border_color(t.bd).text_color(t.mu).text_size(px(12.)).child(label);
             // its buttons under the bubble, never on its text: in the flow for the last message and the one tapped,
             // below it on hover for the others (as Claude's own apps do)
@@ -265,7 +358,9 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
                 .child(
                 div().id(eid(&c.sid, idx, "bubble")).capture_any_mouse_up(tap).relative().child(probe(format!("ub-{idx}"))).max_w(gpui_kit::relative(0.88)).px(px(14.)).py(px(10.)).bg(t.bubble).rounded_tl(px(14.)).rounded_tr(px(14.)).rounded_bl(px(14.)).rounded_br(px(4.))
                     .text_size(px(size)).line_height(px(size * 1.6)).text_color(t.tx)
-                    .children(images.iter().filter_map(|u| image_of(u)).map(|im| gpui_kit::img(gpui_kit::ImageSource::Image(im)).max_w(px(180.)).max_h(px(120.)).rounded(px(8.)).mb(px(6.))))
+                    // (small; a click shows one whole)
+                    .when(!images.is_empty(), |d| d.child(div().flex().flex_wrap().gap(px(6.)).mb(px(6.)).children(images.iter().enumerate().filter_map(|(i, u)| Some((i, pics::of_url(u, false, cx)?))).map(|(i, im)| { let (ws, sid) = (c.ws.clone(), c.sid.clone());
+                        div().id(eid(&c.sid, idx, &format!("pic{i}"))).flex_none().cursor_pointer().on_click(act(&ws, move |w, _, cx| { let i = w.sess(&sid).and_then(|s| match s.convo.msgs.get(idx) { Some(Msg::User { images, .. }) => images.get(i).and_then(|u| pics::whole(u)), _ => None }); if let Some(i) = i { w.popup = Some(("Picture".into(), i, 1.0)); cx.notify(); } })).child(picture(im, 180., 240.).round(8.).name(format!("pic-{idx}-{i}"))) }))))
                     .child(div().relative().child(probe(format!("{}:{}:u", c.sid, idx))).child(TextView::new(&md_state(&format!("{}:{}:u", c.sid, idx), &literal_md(text), &FIND_Q.with(|f| f.borrow().clone()), t, cx)).selectable(true)))
                     )
                 // always in the layout (the mouse reaches it without leaving the message), seen on hover or after a tap
@@ -354,7 +449,7 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
         }
         // one line inside the chat, cut with "…" (a finished background command's note carries the whole command:
         // many long lines, which ran past both sides of the chat); the full command stays in its tool card
-        Msg::Notice { text } => { let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(400).collect();
+        Msg::Notice { .. } | Msg::Newer(_) => { let text = match m { Msg::Notice { text } => text.as_str(), _ => "A newer Tern shows this message" }; let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(400).collect();
             div().relative().child(crate::ui::kit::probe(format!("{}:{}:note", c.sid, c.idx))).w_full().min_w_0().flex().justify_center().text_size(px(12.5)).text_color(t.fa).py(px(2.))
                 .child(div().min_w_0().max_w_full().overflow_hidden().whitespace_nowrap().text_ellipsis().child(one)).into_any_element() }
         Msg::Error { text } => { let offline = text.contains("this project's network goes through it"); let sid = c.sid.clone();
@@ -457,7 +552,7 @@ pub fn tool_card(t: &Theme, m: &Tool, c: &RowCtx, key: &str, cx: &mut App) -> Op
     Some(el.into_any_element())
 }
 /// The last `n` tool calls of an agent (name, what, still running), oldest first.
-pub fn agent_steps(kids: &[Msg], n: usize) -> Vec<(String, String, bool)> {
+pub fn agent_steps(kids: &Msgs, n: usize) -> Vec<(String, String, bool)> {
     let mut v: Vec<(String, String, bool)> = kids.iter().rev().filter_map(|k| if let Msg::Tool(x) = k { Some((x.name.clone(), x.summary.clone(), x.state == ToolState::Run)) } else { None }).take(n).collect();
     v.reverse(); v
 }
@@ -469,7 +564,7 @@ pub fn changed_lines(old: &str, new: &str) -> (usize, usize) {
     let suf = o[pre..].iter().rev().zip(n[pre..].iter().rev()).take_while(|(a, b)| a == b).count();
     (n.len() - pre - suf, o.len() - pre - suf)
 }
-fn count_tools(kids: &[Msg]) -> usize { kids.iter().filter(|k| matches!(k, Msg::Tool(_))).count() }
+fn count_tools(kids: &Msgs) -> usize { kids.iter().filter(|k| matches!(k, Msg::Tool(_))).count() }
 /// A finished tool's result in short: a few lines (and how many more), or a count; and whether it failed.
 pub fn result_preview(m: &Tool) -> Option<(Vec<String>, usize, bool)> {
     const SKIP: [&str; 5] = ["TodoWrite", "AskUserQuestion", "ExitPlanMode", "EnterPlanMode", "Skill"];
@@ -491,6 +586,8 @@ pub fn result_preview(m: &Tool) -> Option<(Vec<String>, usize, bool)> {
     let shown = lines.iter().take(keep).map(|l| l.chars().take(300).collect::<String>()).collect();
     Some((shown, lines.len().saturating_sub(keep), err))
 }
+/// Whether a subagent's step has a row in its own view (`kid_row`).
+pub fn kid_shows(m: &Msg) -> bool { matches!(m, Msg::Text { .. } | Msg::Thinking { .. } | Msg::Tool(_)) }
 /// A message inside a tool (sub-agent thread).
 pub fn kid_row(t: &Theme, m: &Msg, c: &RowCtx, key: &str, cx: &mut App) -> Option<AnyElement> {
     match m {
@@ -507,9 +604,15 @@ fn mini_diff(t: &Theme, del: &str, add: &str, big: bool) -> AnyElement {
         .children(add.lines().take(if big { 200 } else { 1 }).map(|l| line(l, t.add_bg, "+")))
         .into_any_element()
 }
+/// The time since `t0`, as it runs: "3.4s", then "12s", "1m 4s"; the view it is in is drawn again when it changes.
+fn running_time(t0: u64) -> String {
+    let ms = crate::core::claude::now_ms().saturating_sub(t0);
+    crate::ui::kit::clock(t0, if ms < 10_000 { 100 } else { 1000 });
+    match ms { 0..10_000 => format!("{}.{}s", ms / 1000, ms % 1000 / 100), 10_000..60_000 => format!("{}s", ms / 1000), _ => format!("{}m {}s", ms / 60_000, ms % 60_000 / 1000) }
+}
 /// Seconds since a tool started, ticking.
 pub fn elapsed(t: &Theme, t0: Option<u64>) -> AnyElement {
-    match t0 { Some(t0) => div().flex_none().text_size(px(12.)).text_color(t.clay).child(fmt_ms(crate::core::claude::now_ms().saturating_sub(t0))).into_any_element(), None => div().into_any_element() }
+    match t0 { Some(t0) => div().flex_none().text_size(px(12.)).text_color(t.clay).child(running_time(t0)).into_any_element(), None => div().into_any_element() }
 }
 
 /// The questions as plain text, to paste elsewhere (another AI, a message): each question with its numbered options.
@@ -599,33 +702,14 @@ pub fn data_url(fmt: gpui_kit::ImageFormat, bytes: &[u8]) -> String {
     let mime = match fmt { gpui_kit::ImageFormat::Jpeg => "image/jpeg", gpui_kit::ImageFormat::Gif => "image/gif", gpui_kit::ImageFormat::Webp => "image/webp", gpui_kit::ImageFormat::Svg => "image/svg+xml", _ => "image/png" };
     format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
 }
-thread_local! { static IMGS: std::cell::RefCell<HashMap<u64, std::sync::Arc<gpui_kit::Image>>> = Default::default(); }
-pub fn image_of(url: &str) -> Option<std::sync::Arc<gpui_kit::Image>> {
-    use base64::Engine; use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new(); url.hash(&mut h); let k = h.finish();
-    if let Some(i) = IMGS.with(|m| m.borrow().get(&k).cloned()) { return Some(i) }
-    let (mime, b64) = url.strip_prefix("data:")?.split_once(";base64,")?;
-    let fmt = match mime { "image/jpeg" => gpui_kit::ImageFormat::Jpeg, "image/gif" => gpui_kit::ImageFormat::Gif, "image/webp" => gpui_kit::ImageFormat::Webp, "image/svg+xml" => gpui_kit::ImageFormat::Svg, _ => gpui_kit::ImageFormat::Png };
-    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-    let img = std::sync::Arc::new(gpui_kit::Image::from_bytes(fmt, bytes));
-    IMGS.with(|m| { let mut m = m.borrow_mut(); if m.len() > 64 { m.clear(); } m.insert(k, img.clone()); });
-    Some(img)
-}
-/// (0.11.3) A picture file in a message, decoded once and kept while the file stays the same (it is asked for on every
-/// frame: never read and decode it again each time).
-pub fn image_at(path: &std::path::Path) -> Option<std::sync::Arc<gpui_kit::Image>> {
-    thread_local! { static AT: std::cell::RefCell<std::collections::HashMap<std::path::PathBuf, (String, Option<std::sync::Arc<gpui_kit::Image>>)>> = Default::default(); }
-    let st = crate::core::memo::stamp(&[path]);
-    if let Some((s, i)) = AT.with(|m| m.borrow().get(path).cloned()) && s == st { return i }
-    let i = image_file(path).and_then(|d| image_of(&d));
-    AT.with(|m| { let mut m = m.borrow_mut(); if m.len() > 64 { m.clear(); } m.insert(path.to_path_buf(), (st, i.clone())); });
-    i
-}
-pub fn image_file(path: &std::path::Path) -> Option<String> {
+fn image_bytes(path: &std::path::Path) -> Option<(gpui_kit::ImageFormat, Vec<u8>)> {
     let ext = path.extension()?.to_str()?.to_lowercase();
     let fmt = match ext.as_str() { "png" => gpui_kit::ImageFormat::Png, "jpg" | "jpeg" => gpui_kit::ImageFormat::Jpeg, "gif" => gpui_kit::ImageFormat::Gif, "webp" => gpui_kit::ImageFormat::Webp, _ => return None };
     let b = std::fs::read(path).ok()?; if b.len() > 8_000_000 { return None }
-    Some(data_url(fmt, &b))
+    Some((fmt, b))
+}
+pub fn image_file(path: &std::path::Path) -> Option<String> {
+    let (fmt, b) = image_bytes(path)?; Some(data_url(fmt, &b))
 }
 
 #[cfg(test)]
@@ -639,6 +723,11 @@ mod tests {
         assert!(out.contains("https://x.com/a.md") && !out.contains("(tern-file:https"), "{out}");
         // a link stays one link, also with `code` as its text or brackets in its address
         for l in ["[`src/a.rs`](src/a.rs)", "[`foo()`](src/a.rs#L3)", "[wiki](https://a.b/c_(d))", "[x](src/a.ts)"] { assert_eq!(super::link_files(l), l); }
+        // (~~~ and longer fences are code too; a picture alone in its paragraph is drawn by itself, not one in code or in a line)
+        assert_eq!(super::link_files("~~~\n`a/b.md`\n~~~\n````\n```\n`a/b.md`\n````\n"), "~~~\n`a/b.md`\n~~~\n````\n```\n`a/b.md`\n````\n");
+        let kinds = |t: &str| super::segments(t).iter().map(|s| match s { super::Seg::Md(_) => 'm', super::Seg::Rich(..) => 'r', super::Seg::Pic(_) => 'p' }).collect::<String>();
+        for (t, want) in [("a\n\n![x](/a.png)\n\nb", "mpm"), ("![x](/a.png)\n![y](/b.png)\n", "pp"), ("a ![x](/a.png)\n", "m"), ("a\n![x](/a.png)\nb\n", "m"), ("- ![x](/a.png)\n", "m"), ("```\n\n![x](/a.png)\n\n```\n", "m"), ("~~~\n\n![x](/a.png)\n\n~~~\n", "m"),
+            ("````md\n```svg\n<svg/>\n```\n````\n", "m"), ("```svg\n<svg/>\n```\n", "r"), ("[![x](/a.png)](https://a.b)\n", "p"), ("```html\nno tag\n```\n\n![x](/a.png)\n", "mp")] { assert_eq!(kinds(t), want, "{t:?}"); }
         assert_eq!(super::link_files("[a `b`](my docs/a.md), `x/y z.md`"), "[a `b`](<my docs/a.md>), [x/y z.md](tern-file:x/y%20z.md)");
         assert_eq!(super::fix_links("`[a](b c.md)` [a](b c.md) src/a.rs"), "`[a](b c.md)` [a](<b c.md>) src/a.rs");
         assert!(out.contains("`npm run build`") && out.contains("keep src/a.ts\n"), "{out}");
@@ -650,7 +739,7 @@ mod preview_tests {
     use super::*;
     use crate::core::claude::{Diff, Tool, ToolState};
     fn tool(name: &str, state: ToolState, result: Option<&str>, diff: Option<(&str, &str)>) -> Tool {
-        Tool { raw: None, id: "t".into(), name: name.into(), summary: String::new(), input: None, diff: diff.map(|(d, a)| Diff { del: d.into(), add: a.into() }), state, result: result.map(String::from), t0: None, ms: None, open: false, agent: None, kids: vec![] }
+        Tool { raw: None, id: "t".into(), name: name.into(), summary: String::new(), input: None, diff: diff.map(|(d, a)| Diff { del: d.into(), add: a.into() }), state, result: result.map(String::from), t0: None, ms: None, open: false, agent: None, kids: Default::default() }
     }
     #[test]
     fn a_finished_tool_shows_its_result_in_short() {

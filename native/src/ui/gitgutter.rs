@@ -1,14 +1,15 @@
-//! Git inside the editor (VS Code's and JetBrains' change bars, Annotate, Local History): the window's side. The
+//! Git inside the editor (change bars, Annotate, Local History): the window's side. The
 //! changes, blame and versions are made where the project is (core/gitlines.rs, core/localhistory.rs); here they are
 //! drawn and acted on.
 //!
-//! - Change bars in the gutter, between the line numbers and the text (VS Code's place: breakpoints stay left of the
+//! - Change bars in the gutter, between the line numbers and the text (breakpoints stay left of the
 //!   numbers): green added, blue modified, a red mark where lines were deleted; also on the scrollbar. They follow the
 //!   text as you type (compared again 300 ms after the last key) and after commits and checkouts. A tap on a bar: the
 //!   old lines, "Revert" and "Stage this change". Next / Previous Change move between them.
 //! - Annotate with Git Blame: author and date of every line in a column left of the editor, the current line's at the
 //!   end of the line, a tap shows the commit (message, author, date, files) with "Copy hash".
 //! - Show Local History: the file's versions, one against the current text, "Revert to this version".
+#[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER, STATUS};
 use crate::core::gitlines::{self, Blame, CommitInfo, Hunk, Kind};
 use crate::core::localhistory::{self, Entry};
 use crate::theme::{Theme, MONO};
@@ -33,6 +34,8 @@ pub struct DocGit {
     gutter: GutterDecorationCollection, ruler: OverviewRulerDecorationCollection,
     /// the changes against HEAD, for the text of `gen_at`
     pub hunks: Vec<Hunk>,
+    /// the colours its marks were drawn with
+    drawn: Vec<Hsla>,
     ver: u64, gen_at: u64, busy: bool, again: bool,
     /// HEAD may have moved since the last look (a commit, a checkout): looked at when it is shown again
     stale: bool,
@@ -95,7 +98,7 @@ impl Workspace {
             // on after choosing, so it was also typed as a new line (a quick fix then applied to the wrong text, or,
             // now, was refused as made for an older text; a completion got a new line after it). The key is taken
             // here and only the list's Enter action is sent.
-            // (0.14.0) Enter or Tab in a database console's completion list: its choice (DBeaver, DataGrip)
+            // (0.14.0) Enter or Tab in a database console's completion list: its choice
             if (k.key == "enter" || k.key == "tab") && !(m.platform || m.control || m.alt || m.shift) {
                 if let Some(ws) = weak.upgrade() { if ws.read(cx).db_list_open(window, cx) { cx.stop_propagation(); window.dispatch_action(Box::new(gpui_component::input::Enter { secondary: false, shift: false }), cx); return } }
             }
@@ -119,7 +122,7 @@ impl Workspace {
     pub fn gx_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _ = window;
         self.gx.docs.retain(|p, d| d.state.upgrade().is_some() && self.editors.docs.contains_key(p));
-        if self.gx.head_dirty { self.gx.head_dirty = false; for d in self.gx.docs.values_mut() { d.stale = true; } }
+        self.gx_mark_stale();
         if self.center != Center::Editor && self.center != Center::Review { return }
         let Some(path) = self.project().and_then(|p| p.active.clone()) else { return };
         let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) else { return };
@@ -129,10 +132,13 @@ impl Workspace {
         self.snip_frame(&path, &st, cx);
     }
 
+    /// (tests) Nothing waits for a comparison.
+    #[cfg(test)] pub fn gx_settled(&self, path: &str) -> bool { !self.gx.head_dirty && self.gx.docs.get(path).is_some_and(|d| !d.stale && !d.busy) }
+    /// git's state may have changed: every file is to be compared again.
+    fn gx_mark_stale(&mut self) { if std::mem::take(&mut self.gx.head_dirty) { for d in self.gx.docs.values_mut() { d.stale = true; } } }
     fn gx_attach(&mut self, path: &str, st: &Entity<EditorState>, cx: &mut Context<Self>) {
         let (gutter, ruler) = st.update(cx, |s, cx| {
-            // from the text outward: fold marks, change bars, line numbers, then the icons (breakpoints) at the edge,
-            // as in VS Code
+            // from the text outward: fold marks, change bars, line numbers, then the icons (breakpoints) at the edge
             s.set_gutter_order([GutterColumn::FoldIcons, GutterColumn::Decorations, GutterColumn::LineNumbers, GutterColumn::Icons], cx);
             s.set_gutter_decorations_width(gpui_kit::px(4.), cx);
             (s.create_gutter_decorations_collection(vec![], cx), s.create_overview_ruler_decorations_collection(vec![], cx))
@@ -142,7 +148,7 @@ impl Workspace {
             cx.subscribe(st, move |w: &mut Workspace, _, ev: &InputEvent, cx| { if matches!(ev, InputEvent::Change) { w.gx_changed(&p1, cx); } }),
             cx.subscribe(st, move |w: &mut Workspace, st, ev: &InputEditsEvent, cx| { w.snip_edits(&p2, &st, ev, cx); }),
         ];
-        self.gx.docs.insert(path.to_string(), DocGit { state: st.downgrade(), gutter, ruler, hunks: vec![], ver: 0, gen_at: u64::MAX, busy: false, again: false, stale: false, blame: None, blame_gen: u64::MAX, blame_busy: false, _subs: subs });
+        self.gx.docs.insert(path.to_string(), DocGit { state: st.downgrade(), gutter, ruler, hunks: vec![], drawn: vec![], ver: 0, gen_at: u64::MAX, busy: false, again: false, stale: false, blame: None, blame_gen: u64::MAX, blame_busy: false, _subs: subs });
         self.gx_refresh(path, cx);
     }
 
@@ -172,19 +178,27 @@ impl Workspace {
                 let Some(d) = w.gx.docs.get_mut(&p) else { return };
                 d.busy = false;
                 // (a project on another machine that is away keeps its last bars)
-                if let Ok(h) = r { if d.ver == g { d.hunks = h; d.gen_at = g; w.gx_draw(&p, cx); } }
+                let mut moved = false;
+                if let Ok(h) = r { if d.ver == g { moved = d.hunks != h; d.hunks = h; d.gen_at = g; w.gx_draw(&p, cx); } }
                 let again = w.gx.docs.get_mut(&p).map(|d| std::mem::take(&mut d.again) || d.ver != g).unwrap_or(false);
                 if again { w.gx_refresh(&p, cx); }
-                cx.notify();
+                // (a commit meanwhile: compared again now, a drawing may not come)
+                else { w.gx_mark_stale(); if w.gx.docs.get_mut(&p).is_some_and(|d| std::mem::take(&mut d.stale)) { w.gx_refresh(&p, cx); } }
+                // (0.18.1) the same changes as before, which is most of the time: nothing to draw
+                if moved { w.redraw(CENTER.and(STATUS).and(OVER), cx); }
             });
         }).detach();
     }
 
     fn gx_draw(&mut self, path: &str, cx: &mut Context<Self>) {
         let t = self.theme();
-        let Some(d) = self.gx.docs.get(path) else { return };
+        let Some(d) = self.gx.docs.get_mut(path) else { return };
         let Some(st) = d.state.upgrade() else { return };
         let text = st.read(cx).text().clone();
+        // (they moved with the text as it was typed in: already where they belong, nothing to draw)
+        let (at, colors): (Vec<_>, Vec<Hsla>) = d.hunks.iter().map(|h| (hunk_range(&text, h), bar_color(&t, h.kind))).unzip();
+        if d.drawn == colors && d.gutter.get_ranges(cx) == at { return }
+        d.drawn = colors;
         let marks: Vec<GutterDecoration> = d.hunks.iter().map(|h| GutterDecoration::new(hunk_range(&text, h)).with_color(bar_color(&t, h.kind))).collect();
         let ruler: Vec<OverviewRulerDecoration> = d.hunks.iter().map(|h| OverviewRulerDecoration::new(hunk_range(&text, h)).with_lane(OverviewRulerLane::Left).with_color(bar_color(&t, h.kind))).collect();
         let (g, r) = (d.gutter.clone(), d.ruler.clone());
@@ -245,7 +259,7 @@ impl Workspace {
         st.update(cx, |s, cx| s.set_cursor_position(gpui_component::input::Position { line: line as u32, character: 0 }, window, cx));
         let at = st.read(cx).row_bounds(line).map(|b| gpui_kit::point(b.origin.x + gpui_kit::px(48.), b.origin.y + b.size.height)).unwrap_or_else(|| gpui_kit::point(gpui_kit::px(320.), gpui_kit::px(240.)));
         self.gx.pop = Some(ChangePop { path, idx: i, at });
-        cx.notify();
+        self.redraw(CENTER.and(STATUS).and(OVER), cx);
     }
 
     // ------------------------------------------------------------------------------------------------- blame
@@ -253,7 +267,7 @@ impl Workspace {
     pub fn gx_toggle_blame(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.project().and_then(|p| p.active.clone()).filter(|p| self.editors.docs.contains_key(p)) else { self.flash("Open a file to annotate it", cx); return };
         if !self.gx.blame_on.remove(&path) { self.gx.blame_on.insert(path.clone()); self.gx_blame_fetch(&path, cx); } else { self.gx.commit = None; }
-        cx.notify();
+        self.redraw(CENTER.and(STATUS).and(OVER), cx);
     }
     fn gx_blame_fetch(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(d) = self.gx.docs.get_mut(path) else { return };
@@ -269,22 +283,22 @@ impl Workspace {
                 d.blame_busy = false;
                 match r { Ok(b) => { d.blame = Some(Rc::new(b)); d.blame_gen = g; } Err(e) => { w.gx.blame_on.remove(&p); w.flash(&e, cx); } }
                 if w.gx.docs.get(&p).is_some_and(|d| d.ver != g) && w.gx.blame_on.contains(&p) { w.gx_blame_fetch(&p, cx); }
-                cx.notify();
+                w.redraw(CENTER.and(STATUS).and(OVER), cx);
             });
         }).detach();
     }
     /// Show the commit of a line (blame's tap).
     pub fn gx_show_commit(&mut self, path: &str, line: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(c) = self.gx.docs.get(path).and_then(|d| d.blame.as_ref()).and_then(|b| b.of_line(line)).cloned() else { return };
-        if c.uncommitted() { self.gx.commit = Some(CommitPop { path: path.to_string(), sha: c.sha, at, info: Some(Err("Not committed yet: these lines changed since the last commit.".into())) }); cx.notify(); return }
+        if c.uncommitted() { self.gx.commit = Some(CommitPop { path: path.to_string(), sha: c.sha, at, info: Some(Err("Not committed yet: these lines changed since the last commit.".into())) }); self.redraw(CENTER.and(STATUS).and(OVER), cx); return }
         self.gx.commit = Some(CommitPop { path: path.to_string(), sha: c.sha.clone(), at, info: None });
         let (p, sha) = (path.to_string(), c.sha);
         cx.spawn(async move |w, cx| {
             let s2 = sha.clone();
             let r = cx.background_executor().spawn(async move { gitlines::commit(&p, &s2) }).await;
-            let _ = w.update(cx, |w, cx| { if let Some(c) = w.gx.commit.as_mut().filter(|c| c.sha == sha) { c.info = Some(r); } cx.notify(); });
+            let _ = w.update(cx, |w, cx| { if let Some(c) = w.gx.commit.as_mut().filter(|c| c.sha == sha) { c.info = Some(r); } w.redraw(CENTER.and(STATUS).and(OVER), cx); });
         }).detach();
-        cx.notify();
+        self.redraw(CENTER.and(STATUS).and(OVER), cx);
     }
     /// The status bar's blame of the current line (Annotate on): a tap shows its commit.
     pub fn gx_status_chip(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -313,10 +327,10 @@ impl Workspace {
                 let first = r.as_ref().ok().and_then(|l| l.first().map(|e| e.id()));
                 if let Some(h) = w.gx.history.as_mut().filter(|h| h.path == path) { h.list = Some(r); }
                 if let Some(id) = first { w.gx_history_pick(&id, cx); }
-                cx.notify();
+                w.redraw(CENTER.and(STATUS).and(OVER), cx);
             });
         }).detach();
-        cx.notify();
+        self.redraw(CENTER.and(STATUS).and(OVER), cx);
     }
     pub fn gx_history_pick(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(h) = self.gx.history.as_mut() else { return };
@@ -331,12 +345,12 @@ impl Workspace {
                 let patch = r.as_ref().ok().map(|old| gitlines::unified(&name, old, &cur, 3));
                 let Some(h) = w.gx.history.as_mut().filter(|h| h.path == path && h.sel.as_deref() == Some(id.as_str())) else { return };
                 h.empty_diff = patch.as_ref().is_some_and(|p| p.is_empty());
-                h.diff = patch.filter(|p| !p.is_empty()).map(|p| { let files = gpui_component::diff::DiffFile::parse(&p).unwrap_or_default(); cx.new(|cx| gpui_component::diff::DiffState::new(files, cx)) });
+                h.diff = patch.filter(|p| !p.is_empty()).map(|p| { let files = gpui_component::diff::DiffFile::parse(&p).unwrap_or_default(); { let d = cx.new(|cx| gpui_component::diff::DiffState::new(files, cx)); cx.observe(&d, |w, _, cx| w.redraw(CENTER, cx)).detach(); d } });
                 h.text = Some(r);
-                cx.notify();
+                w.redraw(CENTER.and(STATUS).and(OVER), cx);
             });
         }).detach();
-        cx.notify();
+        self.redraw(CENTER.and(STATUS).and(OVER), cx);
     }
     /// Put the chosen version in the editor (an edit: ⌘Z takes it back; the text before is kept as a version first).
     pub fn gx_history_revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -374,7 +388,7 @@ impl Workspace {
 
     /// The editor with its git parts: the blame column, the current line's blame, the popups, Local History, and the
     /// snippet lists.
-    pub fn gx_wrap(&self, t: &Theme, path: &str, st: &Entity<EditorState>, editor: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+    pub fn gx_wrap(&self, t: &Theme, path: &str, st: &Entity<EditorState>, editor: AnyElement, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let fs = self.saved.settings.font_size;
         let blame = if self.gx.blame_on.contains(path) { Some(self.gx.docs.get(path).and_then(|d| d.blame.clone())) } else { None };
         let hunks: Rc<Vec<Hunk>> = Rc::new(self.gx_hunks(path));
@@ -388,7 +402,7 @@ impl Workspace {
                     Some(InputHit { area: InputHitArea::Gutter { column: Some(GutterColumn::Decorations), .. }, row: Some(r), .. }) => Some(r),
                     _ => None,
                 });
-                if let Some(i) = row.and_then(|r| hunk_at(&h1, r)) { w.gx.pop = Some(ChangePop { path: p1.clone(), idx: i, at: gpui_kit::point(e.position.x + gpui_kit::px(10.), e.position.y + gpui_kit::px(8.)) }); w.gx.commit = None; cx.stop_propagation(); cx.notify(); }
+                if let Some(i) = row.and_then(|r| hunk_at(&h1, r)) { w.gx.pop = Some(ChangePop { path: p1.clone(), idx: i, at: gpui_kit::point(e.position.x + gpui_kit::px(10.), e.position.y + gpui_kit::px(8.)) }); w.gx.commit = None; cx.stop_propagation(); w.redraw(CENTER.and(STATUS).and(OVER), cx); }
             }));
         // Annotate: who and when, line by line, left of the editor
         if let Some(b) = blame.clone() {
@@ -425,7 +439,7 @@ impl Workspace {
                 })));
         }
         let mut ed = div().relative().flex_1().min_w_0().min_h_0().flex().flex_col().child(editor);
-        // the current line's blame, faint, after its end (GitLens' and JetBrains' inline blame)
+        // the current line's blame, faint, after its end
         if let Some(Some(b)) = blame {
             let (st4, tt) = (st.clone(), *t);
             let now = (crate::core::claude::now_ms() / 1000) as i64;
@@ -446,8 +460,8 @@ impl Workspace {
         // the change popup
         if let Some(pop) = self.gx.pop.as_ref().filter(|p| p.path == path) { if let Some(h) = hunks.get(pop.idx) { w = w.child(self.gx_change_card(t, pop, h, hunks.len(), cx)); } }
         if let Some(c) = self.gx.commit.as_ref().filter(|c| c.path == path) { w = w.child(self.gx_commit_card(t, c, cx)); }
-        if let Some(h) = self.gx.history.as_ref().filter(|h| h.path == path) { w = w.child(self.gx_history_view(t, h, cx)); }
-        if let Some(x) = self.snip_overlay(t, path, st, cx) { w = w.child(x); }
+        if let Some(h) = self.gx.history.as_ref().filter(|h| h.path == path) { w = w.child(self.gx_history_view(t, h, window, cx)); }
+        if let Some(x) = self.snip_overlay(t, path, st, window, cx) { w = w.child(x); }
         w.into_any_element()
     }
 
@@ -456,7 +470,7 @@ impl Workspace {
         let (p1, p2, i) = (pop.path.clone(), pop.path.clone(), pop.idx);
         let more = old.as_ref().map(|o| o.len().saturating_sub(14)).unwrap_or(0);
         let card = div().id("gx-pop").relative().child(probe("gx-pop")).occlude().w(px(520.)).max_w(px(640.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().p(px(10.)).flex().flex_col().gap(px(8.))
-            .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.gx.pop = None; cx.notify(); }))
+            .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.gx.pop = None; w.redraw(CENTER.and(STATUS).and(OVER), cx); }))
             .child(div().flex().items_center().gap(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx)
                 .child(div().w(px(4.)).h(px(14.)).rounded(px(2.)).bg(bar_color(t, h.kind))).child(title).child(div().flex_1())
                 .child(div().text_size(px(12.)).font_weight(FontWeight::NORMAL).text_color(t.fa).child(format!("{} of {n}", i + 1))))
@@ -469,7 +483,7 @@ impl Workspace {
                 .child(div().flex_1())
                 .child(ghost(t).id("gx-prev").child("↑").on_click(cx.listener(|w, _, window, cx| w.gx_next_change(false, window, cx))))
                 .child(ghost(t).id("gx-next").child("↓").on_click(cx.listener(|w, _, window, cx| w.gx_next_change(true, window, cx))))
-                .child(ghost(t).id("gx-close").child("✕").on_click(cx.listener(|w, _, _, cx| { w.gx.pop = None; cx.notify(); }))));
+                .child(ghost(t).id("gx-close").child("✕").on_click(cx.listener(|w, _, _, cx| { w.gx.pop = None; w.redraw(CENTER.and(STATUS).and(OVER), cx); }))));
         gpui_kit::deferred(gpui_kit::anchored().position(pop.at).child(card)).with_priority(2).into_any_element()
     }
 
@@ -491,31 +505,32 @@ impl Workspace {
                         .when(more > 0, |d| d.child(div().text_color(t.fa).child(format!("and {more} more files")))))
                     .child(div().flex().gap(px(8.))
                         .child(ghost(t).id("gx-copyhash").relative().child(probe("gx-copyhash")).child("Copy hash").on_click(cx.listener(move |w, _, _, cx| { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(sha.clone())); w.flash("Commit hash copied", cx); })))
-                        .child(ghost(t).id("gx-commit-close").child("Close").on_click(cx.listener(|w, _, _, cx| { w.gx.commit = None; cx.notify(); }))))
+                        .child(ghost(t).id("gx-commit-close").child("Close").on_click(cx.listener(|w, _, _, cx| { w.gx.commit = None; w.redraw(CENTER.and(STATUS).and(OVER), cx); }))))
                     .into_any_element()
             }
         };
         let card = div().id("gx-commit").relative().child(probe("gx-commit")).occlude().w(px(460.)).max_w(gpui_kit::relative(0.94)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().p(px(12.)).text_size(px(13.))
-            .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.gx.commit = None; cx.notify(); }))
+            .on_mouse_down_out(cx.listener(|w, _, _, cx| { w.gx.commit = None; w.redraw(CENTER.and(STATUS).and(OVER), cx); }))
             .child(body);
         gpui_kit::deferred(gpui_kit::anchored().position(c.at).child(card)).with_priority(2).into_any_element()
     }
 
-    fn gx_history_view(&self, t: &Theme, h: &HistoryUi, cx: &mut Context<Self>) -> AnyElement {
+    fn gx_history_view(&self, t: &Theme, h: &HistoryUi, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let name = h.path.rsplit('/').next().unwrap_or("").to_string();
         let list: AnyElement = match &h.list {
             None => div().p(px(14.)).text_color(t.mu).child("Reading the versions…").into_any_element(),
             Some(Err(e)) => div().p(px(14.)).text_color(t.mu).child(e.clone()).into_any_element(),
             Some(Ok(l)) if l.is_empty() => div().p(px(14.)).text_color(t.mu).child("No versions yet. Tern keeps one each time the file is saved or changes on disk.").into_any_element(),
-            Some(Ok(l)) => div().id("lh-list").flex().flex_col().overflow_y_scroll().py(px(4.)).children(l.iter().enumerate().map(|(i, e)| {
-                let id = e.id(); let on = h.sel.as_deref() == Some(id.as_str());
+            Some(Ok(l)) => { let tt = *t; let l: Vec<(Entry, bool)> = l.iter().map(|e| (e.clone(), h.sel.as_deref() == Some(e.id().as_str()))).collect();
+              long_rows(SharedString::from(format!("lh-list:{}", h.path)), l, 46., move |_, i, (e, on), _, cx| {
+                let (t, id, on) = (&tt, e.id(), *on);
                 let what = if e.label.is_empty() { e.source.clone() } else { e.label.clone() };
-                div().id(SharedString::from(format!("lh-row-{i}"))).relative().child(probe(format!("lh-row-{i}"))).cursor_pointer().px(px(12.)).py(px(6.)).flex().flex_col().gap(px(1.))
+                div().w_full().id(SharedString::from(format!("lh-row-{i}"))).relative().child(probe(format!("lh-row-{i}"))).cursor_pointer().px(px(12.)).py(px(6.)).flex().flex_col().gap(px(1.))
                     .when(on, |d| d.bg(t.sel)).when(!on, |d| d.hover(|s| s.bg(t.hover)))
                     .child(div().text_size(px(13.)).text_color(t.tx).child(when_label(e.time)))
                     .child(div().text_size(px(12.)).text_color(if e.label.is_empty() { t.mu } else { t.clay }).when(!e.label.is_empty(), |d| d.font_weight(FontWeight::MEDIUM)).child(what))
-                    .on_click(cx.listener(move |w, _, _, cx| w.gx_history_pick(&id, cx)))
-            })).into_any_element(),
+                    .on_click(cx.listener(move |w, _, _, cx| w.gx_history_pick(&id, cx))).into_any_element()
+              }, window, cx).size_full().py(px(4.)).into_any_element() }
         };
         let right: AnyElement = match (&h.text, &h.diff) {
             (None, _) if h.sel.is_some() => div().flex_1().flex().items_center().justify_center().text_color(t.mu).child("Reading this version…").into_any_element(),
@@ -531,7 +546,7 @@ impl Workspace {
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.tx).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("Local History: {name}")))
                     .child(div().text_size(px(12.)).text_color(t.fa).child("older version on the left, the editor's text on the right")))
                 .child(primary(t).id("lh-revert").relative().child(probe("lh-revert")).when(!can, |d| d.opacity(0.5)).child("Revert to this version").on_click(cx.listener(move |w, _, window, cx| { if can { w.gx_history_revert(window, cx); } })))
-                .child(ghost(t).id("lh-close").relative().child(probe("lh-close")).child("Close").on_click(cx.listener(|w, _, _, cx| { w.gx.history = None; cx.notify(); }))))
+                .child(ghost(t).id("lh-close").relative().child(probe("lh-close")).child("Close").on_click(cx.listener(|w, _, _, cx| { w.gx.history = None; w.redraw(CENTER.and(STATUS).and(OVER), cx); }))))
             .child(div().flex_1().min_h_0().flex()
                 .child(div().w(px(250.)).flex_none().border_r_1().border_color(t.bd).flex().flex_col().min_h_0().child(list))
                 .child(right))

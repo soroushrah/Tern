@@ -17,13 +17,17 @@ pub struct NetDlg { pub pid: String,
     /// None: the same as all projects; a machine "": this computer's network; else through that machine
     pub v: Option<NetVia>,
     /// the chosen machine's answer: (members may use its network, you are its owner); None: not asked yet
-    pub members: Option<(bool, bool)>, pub note: Option<String> }
+    pub members: Option<(bool, bool)>, pub note: Option<String>,
+    /// something was chosen in its list, also what was chosen before
+    pub picked: bool }
 
 impl Workspace {
     /// Every project's choice, for the engines, databases, pages and terminals (set again whenever it changes).
-    pub fn net_sync(&self) {
+    pub fn net_sync(&mut self) {
         // (0.9.10) one place for both (core::accounts::sync_from, which This Mac's engine uses too)
         crate::core::accounts::sync_from(self.remote.teller.id(), &self.saved, &self.remote.net_for_now);
+        // (0.18.1) open pages go the new way at once
+        self.web_follow();
     }
     /// (0.9.9) The network a project uses, in words, and whether it goes through a machine: (words, machine id).
     pub fn net_of(&self, p: &crate::core::store::Project) -> (String, Option<String>) {
@@ -31,6 +35,11 @@ impl Workspace {
         if self.remote.net_for_now.contains(&p.id) { return ("this device's network for now".into(), None) }
         let v = match &p.net { Some(n) if n.machine.is_empty() => None, Some(n) => Some(n.clone()), None => self.saved.settings.net_default.clone().filter(|d| !d.machine.is_empty()) };
         match v { Some(n) => (format!("through {}", if n.name.is_empty() { crate::core::remote::short(&n.machine) } else { n.name.clone() }), Some(n.machine)), None => ("this device's network".into(), None) }
+    }
+    /// What the project's tab says of it: "via <machine>" (and that it is offline); None: this device's network.
+    pub fn net_label(&self, p: &crate::core::store::Project) -> Option<(String, bool)> {
+        let m = self.net_of(p).1?; let off = !self.remote.states.get(&m).is_some_and(|s| s.online());
+        Some((format!("via {}{}", self.machine_label(&m), if off { ": offline" } else { "" }), off))
     }
     /// (0.10.0) the project's Network… is a part of Project Settings
     pub fn open_net_dlg(&mut self, pid: &str, cx: &mut Context<Self>) { self.open_proj_dlg(pid, cx) }
@@ -123,7 +132,7 @@ impl Workspace {
             out.push(div().mt(px(14.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("PROJECTS WITH THEIR OWN NETWORK").into_any_element());
             for (pid, name, words) in own { let p2 = pid.clone();
                 out.push(div().py(px(6.)).border_b_1().border_color(t.bd).flex().items_center().gap(px(10.)).child(div().flex_1().min_w_0().child(format!("{name}: {words}")))
-                    .child(ghost(t).id(SharedString::from(format!("netd-reset-{pid}"))).child("Use the default").on_click(cx.listener(move |w, _, _, cx| { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == p2) { p.net = None; } w.net_sync(); w.persist(); w.restart_project_sessions(&p2, cx); cx.notify(); }))).into_any_element()); }
+                    .child(ghost(t).id(SharedString::from(format!("netd-reset-{pid}"))).child("Use the default").on_click(cx.listener(move |w, _, _, cx| { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == p2) { p.net = None; } w.remote.net_for_now.remove(&p2); w.net_sync(); w.persist(); w.restart_project_sessions(&p2, cx); cx.notify(); }))).into_any_element()); }
         }
         // machines you own: may their members use their network?
         let owned: Vec<(String, String, bool)> = self.saved.settings.remote_macs.iter().filter_map(|m| self.remote.net_members.get(&m.id).filter(|(_, owner)| *owner).map(|(on, _)| (m.id.clone(), m.name.clone(), *on))).collect();
@@ -137,9 +146,11 @@ impl Workspace {
         }
         out
     }
-    fn net_default_changed(&mut self, cx: &mut Context<Self>) {
-        self.net_sync(); self.persist();
+    pub fn net_default_changed(&mut self, cx: &mut Context<Self>) {
         let pids: Vec<String> = self.saved.projects.iter().filter(|p| p.net.is_none() && !crate::core::remote::is_remote(&p.root)).map(|p| p.id.clone()).collect();
+        // (0.18.1) a network is chosen again: "this device's for now" was about the one before
+        for p in &pids { self.remote.net_for_now.remove(p); }
+        self.net_sync(); self.persist();
         for p in pids { self.restart_project_sessions(&p, cx); }
         cx.notify();
     }
