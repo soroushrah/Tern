@@ -19,8 +19,8 @@ How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, Gi
 
 ## Quitting
 
-- The red button of the main window asks "Quit Tern?" (the red button of a window of its own closes only that window and its tabs: see below) (it lists Claude sessions that are working, uncommitted database changes and, 0.11.0, codespaces that keep running on GitHub; Cancel / Quit).
-- ⌘Q (Tern menu → "Quit Tern") while Claude works in any session asks the same "Quit Tern?" question. Otherwise it quits at once, unless database changes are not committed: then the Databases view opens with "N changes not committed" / "Quitting rolls them back. Commit them first to keep them." and "Quit and roll back".
+- The red button of the main window asks "Quit Tern?" (the red button of a window of its own closes only that window and its tabs: see below) (it lists Claude sessions that are working, uncommitted database changes, (0.18.1) files that are not saved, here or on another machine, and, 0.11.0, codespaces that keep running on GitHub; Cancel / Quit).
+- ⌘Q (Tern menu → "Quit Tern") while Claude works in any session, or (0.18.1) when a file is not saved (a full disk, auto-save off, a machine that is away), asks the same "Quit Tern?" question. Otherwise it quits at once, unless database changes are not committed: then the Databases view opens with "N changes not committed" / "Quitting rolls them back. Commit them first to keep them." and "Quit and roll back".
 - On quit: an update download is paused (it resumes next time), unsaved files are saved if auto-save is on, and projects, sessions and layout are kept for next time. Claude conversations continue on the next message after restart; running terminal tasks end.
 
 ## Updates

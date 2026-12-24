@@ -11,6 +11,9 @@ use crate::ui::kit::px;
 
 pub static OPEN_RX: std::sync::Mutex<Option<futures::channel::mpsc::UnboundedReceiver<String>>> = std::sync::Mutex::new(None);
 
+/// What is said of a file that could not be saved.
+pub fn not_saved(path: &str, why: &str) -> String { format!("{} is not saved: {why}", name_of(path)) }
+fn name_of(path: &str) -> &str { path.rsplit('/').next().unwrap_or(path) }
 pub fn hex(s: &str) -> Hsla { rgb(u32::from_str_radix(s.trim_start_matches('#'), 16).unwrap_or(0x7aa2ff)).into() }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -417,7 +420,7 @@ impl Workspace {
         }
     }
     /// Save unsaved editor files (Claude must see what is on screen).
-    pub fn flush_saves(&mut self, cx: &mut Context<Self>) { self.editors.save_all(cx); self.refresh_git(); self.web_on_save(); }
+    pub fn flush_saves(&mut self, cx: &mut Context<Self>) { self.editors.save_all(cx); if !self.editors.unsaved.is_empty() { self.redraw(CENTER, cx); } self.refresh_git(); self.web_on_save(); }
     /// Reload open files that changed on disk and have no unsaved edits (done at the next frame, where the window is at hand).
     pub fn reload_clean(&mut self, cx: &mut Context<Self>) { self.reload_pending = true; self.redraw(OVER.and(CENTER), cx); }
     /// Load the open folders of the active project and its git status.
@@ -594,23 +597,39 @@ impl Workspace {
         }
     }
     /// This window's files of another machine that are not written there yet: open ones with edits not confirmed or a
-    /// question open, and waiting saves of its projects (Tern quitting says so).
+    /// question open, and every save that waits, also of a closed project (Tern quitting says so).
     pub fn remote_unsaved(&self, cx: &gpui_kit::App) -> usize {
         let mut paths: std::collections::HashSet<String> = self.editors.docs.keys().filter(|p| crate::core::remote::is_remote(p) && (self.editors.is_dirty(p, cx) || self.editors.changed.contains(*p))).cloned().collect();
-        let roots: Vec<String> = self.saved.projects.iter().map(|p| format!("{}/", p.root.trim_end_matches('/'))).collect();
-        for p in crate::core::remote::pending_paths() { if roots.iter().any(|r| p.starts_with(r)) { paths.insert(p); } }
+        paths.extend(crate::core::remote::pending_paths());
         paths.len()
     }
     pub fn schedule_save_pub(&mut self, path: String, cx: &mut Context<Self>) { self.schedule_save(path, cx) }
     pub fn schedule_save(&mut self, path: String, cx: &mut Context<Self>) {
-        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(900)).await; let _ = w.update(cx, |w, cx| { if w.editors.is_dirty(&path, cx) { let _ = w.editors.save(&path, cx); w.saved_file(&path, false, cx); w.refresh_git(); w.redraw(CENTER, cx); } }); }).detach();
+        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(900)).await; let _ = w.update(cx, |w, cx| { if w.editors.is_dirty(&path, cx) { if w.editors.save(&path, cx).is_ok() { w.saved_file(&path, false, cx); w.refresh_git(); } w.redraw(CENTER, cx); } }); }).detach();
     }
     pub fn save_active(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.project().and_then(|p| p.active.clone()) else { return };
         if self.editors.views.contains_key(&path) { return } // a picture or card: nothing to save
         let remote = crate::core::remote::is_remote(&path);
         if remote && self.editors.changed.contains(&path) { self.flash("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine", cx); return }
-        match self.editors.save(&path, cx) { Ok(()) => { self.saved_file(&path, true, cx); self.refresh_git(); self.flash(if remote { "Saving on the other machine…" } else { "Saved" }, cx); } Err(e) => self.flash(&e, cx) }
+        match self.editors.save(&path, cx) { Ok(()) => { self.saved_file(&path, true, cx); self.refresh_git(); self.flash(if remote { "Saving on the other machine…" } else { "Saved" }, cx); } Err(e) => { self.flash(&if self.editors.unsaved.contains_key(&path) { not_saved(&path, &e) } else { e }, cx); self.redraw(CENTER, cx); } }
+    }
+    /// (0.18.1) What every way of closing a file does first (its tab, its project, a window): its edits are saved. Why it
+    /// must stay open: a question is open about it, or it could not be saved.
+    pub fn file_saved(&mut self, path: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let remote = crate::core::remote::is_remote(path);
+        // a question is open about this file (it changed on the other machine): closing would lose the user's text
+        if self.editors.changed.contains(path) && remote { return Err("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine".into()) }
+        if !self.editors.is_dirty(path, cx) { return Ok(()) }
+        // (the other machine could not write it: the bar's Try Again or Discard Changes first)
+        if let Some(why) = self.editors.unsaved.get(path).filter(|_| remote) { return Err(not_saved(path, why)) }
+        self.editors.save(path, cx).map_err(|e| not_saved(path, &e))
+    }
+    /// The bar's "Try Again" over a file that could not be saved.
+    pub fn save_again(&mut self, path: &str, cx: &mut Context<Self>) {
+        if crate::core::remote::is_remote(path) { self.editors.unsaved.remove(path); }
+        match self.editors.save(path, cx) { Ok(()) => { self.saved_file(path, false, cx); self.refresh_git(); } Err(e) => self.flash(&not_saved(path, &e), cx) }
+        self.redraw(CENTER, cx);
     }
     /// After a file is written: tell its language server, and reformat it when "Reformat on save" is on (an explicit ⌘S).
     pub fn saved_file(&mut self, path: &str, explicit: bool, cx: &mut Context<Self>) {
@@ -638,10 +657,12 @@ impl Workspace {
     /// What every tab close does first (the ✕ of a tab in any group of a split, ⌘W, Close Others): false when the tab
     /// must stay open; otherwise its unsaved text is saved.
     pub fn tab_close_ok(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
-        // a question is open about this file (it changed on the other machine): closing would lose the user's text
-        if self.editors.changed.contains(path) && crate::core::remote::is_remote(path) { self.flash("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine", cx); return false }
+        if let Err(why) = self.file_saved(path, cx) {
+            // (shown: the bar over it has the choice)
+            if let Some(p) = self.project_mut() { if p.tabs.iter().any(|t| t.path == path) { p.active = Some(path.to_string()); } }
+            self.flash(&why, cx); cx.notify(); return false
+        }
         if self.editors.views.contains_key(path) && !self.editx_held(path) { crate::ui::viewer::forget_picture(path, cx); }
-        if self.editors.is_dirty(path, cx) { let _ = self.editors.save(path, cx); }
         if !self.editx_held(path) { self.md_forget(path, cx); }
         true
     }
@@ -668,7 +689,9 @@ impl Workspace {
     pub fn snapshot(&mut self) -> (u64, store::Saved) { self.snaps += 1; (self.snaps, crate::ui::chat::logic::slim_saved(&self.saved)) }
     /// The red X: quit Tern, after asking (what is still going on is said: Claude working, database changes not committed).
     /// (0.12.0) asked in the main window (in front), whichever Tern window had the keyboard
-    pub fn ask_quit(&mut self, cx: &mut Context<Self>) { self.quit_ask = true; self.ctx_leave(false); self.wins.layer = crate::ui::wins::MAIN; self.win_front(crate::ui::wins::MAIN, cx); self.wins.layer = crate::ui::wins::MAIN; cx.notify(); }
+    pub fn ask_quit(&mut self, cx: &mut Context<Self>) { self.save_before_quit(cx); self.quit_ask = true; self.ctx_leave(false); self.wins.layer = crate::ui::wins::MAIN; self.win_front(crate::ui::wins::MAIN, cx); self.wins.layer = crate::ui::wins::MAIN; cx.notify(); }
+    /// Quitting saves the files first (with Auto-save). True: some are not saved.
+    pub fn save_before_quit(&mut self, cx: &mut Context<Self>) -> bool { if self.saved.settings.auto_save { self.editors.save_all(cx); } !self.editors.dirty_here(cx).is_empty() }
     fn quit_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.quit_ask { return None }
         // sessions on another machine go on there when Tern quits
@@ -682,8 +705,11 @@ impl Workspace {
         // (0.11.0) codespaces keep running after Tern quits, until GitHub's idle stop
         let cs = self.running_codespaces();
         if !cs.is_empty() { lines.push(format!("{} keep{} running on GitHub (billed by the hour) until {} idle stop.", cs.join(", "), if cs.len() == 1 { "s" } else { "" }, if cs.len() == 1 { "its" } else { "their" })); }
+        let here = self.editors.dirty_here(cx);
+        if let [one] = here.as_slice() { lines.push(format!("{}: its changes are lost if you quit now.", match self.editors.unsaved.get(one) { Some(why) => not_saved(one, why), None => format!("{} is not saved", name_of(one)) })); }
+        else if !here.is_empty() { lines.push(format!("{} files are not saved: their changes are lost if you quit now.", here.len())); }
         if lines.is_empty() { lines.push("Your sessions, files and layout are kept for next time.".into()); }
-        let danger = working > 0 || pending > 0 || remote > 0;
+        let danger = working > 0 || pending > 0 || remote > 0 || !here.is_empty();
         Some(div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().key_context("Overlay")
             .child(div().w(px(420.)).max_w(gpui_kit::relative(0.9)).p(px(18.)).rounded(px(14.)).bg(t.modal).border_1().border_color(if danger { t.red } else { t.bd2 }).shadow_lg().flex().flex_col().gap(px(10.))
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child("Quit Tern?"))

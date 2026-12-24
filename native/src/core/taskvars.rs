@@ -2,8 +2,8 @@
 //!
 //! - the names an editor defines (`${workspaceFolder}`, `${file}`, `${env:NAME}`, …: a fixed list). No shell knows them,
 //!   so `rm -rf ${fileDirname}/build` would be `rm -rf /build`: Tern puts them in, wherever they stand (in quotes, a
-//!   here-document), or does not run the task and says why. One the command uses as a variable of its own
-//!   (`for file in *; do echo ${file}`) is the shell's;
+//!   here-document), or does not run the task and says why. Only `file` and `cwd` may be
+//!   the command's own, behind the place where it sets them (`for file in *; do echo ${file}`: see `Own`);
 //! - every other one is the shell's and goes to it as it is written, as in a terminal: a name that is not set is empty,
 //!   and `${out:?}` stops there. A shell's text is never judged here.
 //!
@@ -27,32 +27,95 @@ pub fn quote(s: &str) -> String { if s.is_empty() || s.chars().any(|c| c.is_whit
 fn word(c: char) -> bool { c.is_ascii_alphanumeric() || c == '_' }
 fn escaped(v: &str, signs: &str) -> String { let mut out = String::new(); for c in v.chars() { if signs.contains(c) { out.push('\\'); } out.push(c); } out }
 
-/// Whether a command gives this name a value itself: `file=…`, `for file in …`, `read file`; also a script in it
-/// (`const file = …`). A flag (`--file=…`) is none.
-fn sets(command: &str, name: &str) -> bool {
-    without_flags(&command.replace("\\\n", " ")).split([';', '&', '|', '(', ')', '\n', '`']).any(|cmd| {
-        let w: Vec<&str> = cmd.split(|c: char| c.is_whitespace() || c == '\'' || c == '"').filter(|w| !w.is_empty()).collect();
-        w.iter().enumerate().any(|(i, w1)| {
-            let Some(r) = w1.strip_prefix(name) else { return false };
-            let r = if r.starts_with('[') { r.split_once(']').map(|x| x.1).unwrap_or("") } else { r };
-            if r.is_empty() { return i > 0 && matches!(w[i - 1], "for" | "select" | "const" | "let" | "var") || w[..i].iter().any(|x| matches!(*x, "read" | "mapfile" | "readarray" | "getopts")) }
-            r.starts_with("+=") || r.starts_with('=') && !r.starts_with("==")
-        })
-    })
-}
-/// A command without its flags, each with what is glued to it (`--x="a b"`).
-fn without_flags(s: &str) -> String {
-    let (mut out, mut it) = (String::new(), s.chars().peekable());
-    while let Some(c) = it.next() {
-        if c != '-' || out.ends_with(|p: char| !p.is_whitespace() && !";&|()`'\"".contains(p)) { out.push(c); continue }
-        let mut open = None;
-        while let Some(&x) = it.peek() {
-            match open { None if x.is_whitespace() || ";&|()".contains(x) => break, None if x == '\'' || x == '"' => open = Some(x), Some(q) if x == q => open = None, _ => {} }
-            it.next(); if x == '\\' { it.next(); }
+/// The only names of the list a command may use as a variable of its own.
+const COMMON: [&str; 2] = ["file", "cwd"];
+/// Where in a command `${file}` and `${cwd}` are its own variables: behind `for file in …;`, `read file` or `file=…` (at the
+/// start of a command, or after `export` and the like), up to the end of what it was set in (quotes, brackets, a loop).
+/// Everywhere else they are Tern's, also inside a value given to them (`cwd=${cwd}/web`): put in or refused, never empty.
+#[derive(Default)]
+struct Own { from: Vec<(String, std::ops::Range<usize>)>, not: Vec<(String, std::ops::Range<usize>)> }
+impl Own {
+    fn of(s: &str) -> Own { let mut o = Own::default(); if COMMON.iter().any(|n| s.contains(&format!("${{{n}"))) { o.scan(s, 0, None); } o }
+    fn has(&self, name: &str, at: usize) -> bool { let on = |v: &[(String, std::ops::Range<usize>)]| v.iter().any(|(n, r)| n == name && r.contains(&at)); on(&self.from) && !on(&self.not) }
+    /// The commands from `i` to `close` (or the end); where they end.
+    fn scan(&mut self, s: &str, mut i: usize, close: Option<char>) -> usize {
+        // (words: the text and where it stands; set: a name and from where, dropped with the loop it was set in)
+        let (mut words, mut word): (Vec<(String, std::ops::Range<usize>)>, Option<(String, usize)>) = (vec![], None);
+        let (mut set, mut loops, mut piped, mut docs): (Vec<(String, usize)>, Vec<usize>, bool, Vec<Doc>) = (vec![], vec![], false, vec![]);
+        loop {
+            let (rest, c) = (&s[i..], s[i..].chars().next());
+            let stop = c.is_none() || c == close;
+            let ends = stop || rest.starts_with([';', '&', '|', '\n', ')']);
+            if ends || rest.starts_with(char::is_whitespace) || rest.starts_with("\\\n") { if let Some((w, from)) = word.take() { words.push((w, from..i)); } }
+            if ends {
+                self.command(&std::mem::take(&mut words), i, piped, &mut set, &mut loops);
+                if stop { for (n, from) in set { self.from.push((n, from..i)); } return i }
+                piped = rest.starts_with('|') && !rest.starts_with("||");
+            }
+            let fresh = word.is_none();
+            let mut put = |t: &str| word.get_or_insert((String::new(), i)).0.push_str(t);
+            i += match c.unwrap_or(' ') {
+                '\n' if !docs.is_empty() => { let mut n = 1; for d in docs.drain(..) { n = (n + d.text(&rest[n.min(rest.len())..])).min(rest.len()); n += rest[n..].find('\n').unwrap_or(rest.len() - n); } n }
+                _ if rest.starts_with("&&") || rest.starts_with("||") || rest.starts_with("|&") || rest.starts_with("\\\n") => 2,
+                ';' | '&' | '|' | ')' => 1,
+                c if c.is_whitespace() => c.len_utf8(),
+                '\\' => { let n = rest[1..].chars().next().map_or(0, char::len_utf8); put(&rest[..1 + n]); 1 + n }
+                '\'' => { put("'"); let n = rest[1..].find('\'').unwrap_or(rest.len() - 1); self.scan(&s[..i + 1 + n], i + 1, None); n + 2 }
+                '$' if rest.starts_with("$'") => { put("'"); let mut skip = false; rest[2..].find(|c| { let end = c == '\'' && !skip; skip = c == '\\' && !skip; end }).map_or(rest.len(), |n| n + 3) }
+                '"' => {
+                    put("\""); let mut k = i + 1;
+                    while let Some(c) = s[k..].chars().next().filter(|c| *c != '"') {
+                        k = if c == '\\' { k + 1 + s[k + 1..].chars().next().map_or(0, char::len_utf8) } else if s[k..].starts_with("$(") { self.scan(s, k + 2, Some(')')) + 1 } else if c == '`' { self.scan(s, k + 1, Some('`')) + 1 } else { k + c.len_utf8() }.min(s.len());
+                    }
+                    k + 1 - i
+                }
+                '`' => { put("`"); self.scan(s, i + 1, Some('`')) + 1 - i }
+                '(' => { put("("); self.scan(s, i + 1, Some(')')) + 1 - i }
+                '$' if rest.starts_with("${") => { put("$"); param_end(rest).unwrap_or(2) }
+                '#' if fresh => rest.find('\n').unwrap_or(rest.len()),
+                '<' if rest.starts_with("<<<") => { put("<<<"); 3 }
+                '<' if rest.starts_with("<<") => { put("<<"); let (d, n) = Doc::begins(rest); docs.extend(d); n }
+                c => { put(c.encode_utf8(&mut [0; 4])); c.len_utf8() }
+            };
+            i = i.min(s.len());
         }
-        out.push(' ');
     }
-    out
+    /// One command, which ends at `end`: the names it sets.
+    fn command(&mut self, words: &[(String, std::ops::Range<usize>)], end: usize, piped: bool, set: &mut Vec<(String, usize)>, loops: &mut Vec<usize>) {
+        let (mut words, mut of_loop) = (words, false);
+        while let Some((w, _)) = words.first() { match w.as_str() { "do" | "then" | "else" | "elif" | "if" | "!" | "{" | "time" => {} "while" | "until" => { loops.push(set.len()); of_loop = true; } _ => break } words = &words[1..]; }
+        let common = |w: &str| COMMON.contains(&w).then(|| w.to_string());
+        let value = |w: &(String, std::ops::Range<usize>)| w.0.split_once('=').map(|(n, _)| n.trim_end_matches('+').to_string()).filter(|n| !n.is_empty() && n.chars().all(word) && !n.starts_with(|c: char| c.is_ascii_digit())).map(|n| (n, w.1.clone()));
+        let first = words.iter().take_while(|w| value(w).is_some()).count();
+        for v in words[..first].iter().filter_map(value).filter(|v| common(&v.0).is_some()) { self.not.push(v); }
+        // (behind a pipe it is set in a shell of its own, but for a loop's own words)
+        let here = !piped || of_loop;
+        match words.get(first).map(|w| w.0.as_str()) {
+            // (`cwd=x node a.js` sets it for that program only)
+            None => if here { set.extend(words.iter().filter_map(value).filter(|v| common(&v.0).is_some()).map(|(n, at)| (n, at.end))); },
+            Some("done") => if let Some(n) = loops.pop() { for (n, from) in set.drain(n..) { self.from.push((n, from..end)); } },
+            Some("for" | "select") if first == 0 => { loops.push(set.len()); if words.get(2).is_some_and(|w| w.0 == "in") { set.extend(common(&words[1].0).map(|n| (n, end))); } }
+            Some("read") if here => {
+                let mut skip = false;
+                for (w, _) in &words[first + 1..] { if std::mem::take(&mut skip) { continue } if w.starts_with('-') { skip = w.ends_with(['p', 'd', 'n', 'N', 't', 'u', 'i', 'k']); continue } if w.starts_with('<') { break } set.extend(common(w).map(|n| (n, end))); }
+            }
+            Some("export" | "local" | "declare" | "readonly" | "typeset") => for v in words[first + 1..].iter().filter_map(value).filter(|v| common(&v.0).is_some()) { if here { set.push((v.0.clone(), v.1.end)); } self.not.push(v); },
+            _ => {}
+        }
+    }
+}
+/// A here-document: the line that ends it, whether that stands in quotes, `<<-`.
+struct Doc { end: String, quoted: bool, dash: bool }
+impl Doc {
+    /// The one that `<<END` begins, and the length of that.
+    fn begins(rest: &str) -> (Option<Doc>, usize) {
+        let dash = rest[2..].starts_with('-'); let from = 2 + dash as usize; let from = from + (rest[from..].len() - rest[from..].trim_start_matches([' ', '\t']).len());
+        let take = from + rest[from..].find(|c: char| c.is_whitespace() || ";&|()<>".contains(c)).unwrap_or(rest.len() - from);
+        let raw = &rest[from..take]; let end: String = raw.chars().filter(|c| !"'\"\\".contains(*c)).collect();
+        ((!end.is_empty()).then(|| Doc { end, quoted: raw.contains(['\'', '"', '\\']), dash }), take)
+    }
+    /// The length of its text, which `s` begins with.
+    fn text(&self, s: &str) -> usize { s.split('\n').take_while(|l| (if self.dash { l.trim_start_matches('\t') } else { l }) != self.end).map(|l| l.len() + 1).sum::<usize>().min(s.len()) }
 }
 
 /// Where in a command something is put in: only how it is written there depends on it.
@@ -87,37 +150,38 @@ impl Vars<'_> {
         if rest.starts_with([':', '-', '=', '?', '+', '%', '#', '/', '^', ',', '[', '@']) { no("") } else { Ok((Is::Shell, 0)) }
     }
     /// Text with its `${…}` put in as `put` writes them.
-    fn text(&self, s: &str, own: &dyn Fn(&str) -> bool, put: &dyn Fn(Is) -> Result<String, String>) -> Result<String, String> {
+    fn text(&self, s: &str, own: &dyn Fn(&str, usize) -> bool, put: &dyn Fn(Is) -> Result<String, String>) -> Result<String, String> {
         let (mut out, mut i) = (String::new(), 0);
         while let Some(c) = s[i..].chars().next() {
             if c == '\\' { out.push(c); i += 1; if let Some(n) = s[i..].chars().next() { out.push(n); i += n.len_utf8(); } continue }
-            match self.at(&s[i..], own)? { (Is::Shell, _) => { out.push(c); i += c.len_utf8(); } (is, n) => { out.push_str(&put(is)?); i += n; } }
+            match self.at(&s[i..], |n| own(n, i))? { (Is::Shell, _) => { out.push(c); i += c.len_utf8(); } (is, n) => { out.push_str(&put(is)?); i += n; } }
         }
         Ok(out)
     }
     /// A command with its `${…}` put in. Its quotes are followed only to write what is put in as one word there.
     pub fn command(&self, s: &str) -> Result<String, String> {
-        let own = |name: &str| sets(s, name);
+        let own = Own::of(s);
         let (mut out, mut i) = (String::with_capacity(s.len()), 0);
         let mut on = vec![In::Open(None, false)];
-        let mut docs: Vec<(String, bool, bool)> = vec![]; // (here-documents begun on this line: the end, in quotes, `<<-`)
+        let mut docs: Vec<Doc> = vec![]; // (here-documents begun on this line)
         while let Some(c) = s[i..].chars().next() {
             let (rest, now) = (&s[i..], *on.last().unwrap_or(&In::Open(None, false)));
             // (a quote ends single quotes, whatever stands before it)
             if c == '\\' && now != In::Note { out.push(c); i += 1; if let Some(n) = s[i..].chars().next().filter(|n| now != In::Single || *n != '\'') { out.push(n); i += n.len_utf8(); } continue }
             if c == '\n' && matches!(now, In::Open(..)) && !docs.is_empty() {
                 // the text of here-documents: up to the line that is its end, and without quotes
-                for (end, quoted, dash) in docs.drain(..) {
+                for doc in docs.drain(..) {
+                    let quoted = doc.quoted;
                     out.push('\n'); i = (i + 1).min(s.len());
-                    let n = s[i..].split('\n').take_while(|l| (if dash { l.trim_start_matches('\t') } else { l }) != end).map(|l| l.len() + 1).sum::<usize>().min(s.len() - i);
-                    out.push_str(&self.text(&s[i..i + n], &own, &|is| match is {
+                    let n = doc.text(&s[i..]);
+                    out.push_str(&self.text(&s[i..i + n], &|name, at| own.has(name, i + at), &|is| match is {
                         Is::Text(v) => Ok(if quoted { v } else { escaped(&v, "\\$`") }), Is::Env(v) if !quoted => Ok(format!("${{{v}}}")),
                         Is::Env(v) => Err(format!("Tern cannot fill in ${{env:{v}}} in a here-document whose end is in quotes")), Is::Shell => Ok(String::new()) })?);
                     i += n; let line = s[i..].split('\n').next().unwrap_or(""); out.push_str(line); i += line.len();
                 }
                 continue
             }
-            let (is, n) = self.at(rest, own)?;
+            let (is, n) = self.at(rest, |name| own.has(name, i))?;
             let mut take = 1;
             match (is, now) {
                 (Is::Text(v), In::Open(..) | In::Note) => out.push_str(&quote(&v)),
@@ -140,10 +204,7 @@ impl Vars<'_> {
                         '#' if begins => on.push(In::Note),
                         '<' if rest.starts_with("<<<") => take = 3,
                         '<' if rest.starts_with("<<") && !sum => {
-                            let dash = rest[2..].starts_with('-'); let from = 2 + dash as usize; let from = from + (rest[from..].len() - rest[from..].trim_start_matches([' ', '\t']).len());
-                            take = from + rest[from..].find(|c: char| c.is_whitespace() || ";&|()<>".contains(c)).unwrap_or(rest.len() - from);
-                            let raw = &rest[from..take]; let end: String = raw.chars().filter(|c| !"'\"\\".contains(*c)).collect();
-                            if !end.is_empty() { docs.push((end, raw.contains(['\'', '"', '\\']), dash)); }
+                            let (doc, n) = Doc::begins(rest); docs.extend(doc); take = n;
                         }
                         _ => {}
                     }
@@ -166,7 +227,7 @@ impl Vars<'_> {
                 // `${port}`, `${port:-80}`: to its own `}`, with what stands in it
                 Is::Shell if s[i..].strip_prefix("${").is_some_and(|b| b.starts_with(|c: char| word(c) && !c.is_ascii_digit()) && b.trim_start_matches(word).starts_with(['}', ':', '-', '=', '?', '+', '%', '#', '/', '^', ',', '[', '@'])) => {
                     n = param_end(&s[i..]).ok_or_else(|| format!("{} has no }}", &s[i..]))?;
-                    let t = self.text(&s[i + 2..i + n - 1], &|_| false, &|is| Ok(match is { Is::Text(v) => escaped(&v, "\\\"$`}"), Is::Env(v) => format!("${{{v}}}"), Is::Shell => String::new() }))?;
+                    let t = self.text(&s[i + 2..i + n - 1], &|_, _| false, &|is| Ok(match is { Is::Text(v) => escaped(&v, "\\\"$`}"), Is::Env(v) => format!("${{{v}}}"), Is::Shell => String::new() }))?;
                     format!("${{{t}}}")
                 }
                 Is::Shell => { parts.last_mut().unwrap().0.push(c); i += c.len_utf8(); continue }
@@ -239,12 +300,23 @@ mod tests {
             "node -e 'for (const f of [1]) console.log(`${f} ${a.b}`)'", "x $'it\\'s ${dir}' \"$HOME\"", "cat <<'EOF'\n${dir} don't\nEOF\nls", "echo \\${file} '\\${file}'", "echo ${folder", "echo it costs 5$", "echo ünï ${HOME}", "x=`echo ${out}`", "input=abc; echo ${input:0:2} ${input}"] { assert_eq!(cmd("/p", c).unwrap(), c); }
         assert_eq!(cmd("/p", "echo ${out} ${cwd}").unwrap(), "echo ${out} /p");
     }
-    /// … and so is an editor's name that the command gives a value itself.
+    /// … and so are `${file}` and `${cwd}`, behind the place where the command sets them itself.
     #[test]
     fn a_name_the_command_sets_itself_is_the_shells() {
-        for c in ["for file in *; do echo ${file} ${file%.js}; done", "file=web; echo ${file}", "read file; echo ${file}", "ls | while IFS= read -r a file; do echo \"${file}\"; done", "read \\\n file; echo ${file}", "export A=1 file=web && echo ${file}", "(cwd=x; echo ${cwd})", "file+=a; echo ${file}", "file[1]=a; echo ${file[1]}",
-            "bash -c 'for file in *; do echo ${file}; done'", "node -e 'const cwd = 1; console.log(`${cwd}`)'", "make --x=1 file=web; echo ${file}", "while getopts ab file; do echo ${file}; done"] { assert_eq!(cmd("/p", c).unwrap(), c); }
+        for c in ["for file in *; do echo ${file} ${file%.js}; done", "file=web; echo ${file}", "read file; echo ${file}", "ls | while IFS= read -r a file; do echo \"${file}\"; done", "read \\\n file; echo ${file}", "export A=1 file=web && echo ${file}", "(cwd=x; echo ${cwd})", "A=1 file=web; echo ${file}", "local file=a\necho ${file}",
+            "file=a; for i in 1 2; do file=b; done; echo ${file}", "bash -c 'for file in *; do echo ${file}; done'", "x=\"$(for file in *; do echo ${file}; done)\"", "if read -r file; then echo ${file}; fi", "declare -r file='a b'; cat <<EOF\n${file}\nEOF", "file=x; echo \"${file}\" '${file}' $(echo ${file})"] { assert_eq!(cmd("/p", c).unwrap(), c); }
         let c = "echo ${file}"; assert_eq!(Vars { root: "/p", set: ["file"].into() }.command(c).unwrap(), c);
+    }
+    /// Everywhere else they are Tern's, and every other name of the list always is: a shell would put nothing there.
+    #[test]
+    fn a_name_only_named_in_the_command_is_terns() {
+        for (c, want) in [("cwd=${cwd}; rm -rf ${cwd}/dist", "cwd=/p; rm -rf ${cwd}/dist"), ("workspaceFolder=${workspaceFolder} node x.js", "workspaceFolder=/p node x.js"), ("docker run -v ${cwd}:/app -e cwd=/app img", "docker run -v /p:/app -e cwd=/app img"), ("export cwd=\"${cwd}/a\"; ls ${cwd}", "export cwd=\"/p/a\"; ls ${cwd}"),
+            ("workspaceFolder=x; ls ${workspaceFolder}", "workspaceFolder=x; ls /p"), ("cwd=/x node a.js; rm -rf ${cwd}/dist", "cwd=/x node a.js; rm -rf /p/dist"), ("(cwd=x); rm -rf ${cwd}/dist", "(cwd=x); rm -rf /p/dist"), ("echo 'cwd=x; cd'; rm -rf ${cwd}/dist", "echo 'cwd=x; cd'; rm -rf /p/dist"),
+            ("cat > .env <<EOF\ncwd=x\nEOF\nrm -rf ${cwd}/dist", "cat > .env <<EOF\ncwd=x\nEOF\nrm -rf /p/dist"), ("rm -rf ${cwd}/dist; cwd=x", "rm -rf /p/dist; cwd=x"), ("cwd=a; cwd=${cwd}/b; ls ${cwd}", "cwd=a; cwd=/p/b; ls ${cwd}"), ("ls | cwd=x; ls ${cwd}", "ls | cwd=x; ls /p"), ("# cwd=x\nls ${cwd}", "# cwd=x\nls /p")] { assert_eq!(cmd("/p", c).unwrap(), want, "{c}"); }
+        for c in ["rm -rf ${file}/x || echo 'cannot read file'", "echo 'cannot read file'; rm -rf ${file}/x", "rm -rf ${fileDirname}/b; make fileDirname=x", "fileDirname=x; rm -rf ${fileDirname}/b", "make file=web; rm -rf ${file}/x", "echo web | read file; rm -rf ${file}/x", "for file in $(ls); do :; done; rm -rf ${file}/x", "for file in ${file}/*; do :; done",
+            "read -p file x; rm -rf ${file}/x", "x --file=a; rm -rf ${file}/x", "file = web; cat ${file}", "file[1]=a; echo ${file[1]}", "echo for file in a; rm -rf ${file}/x"] { assert!(cmd("/p", c).unwrap_err().contains("${file"), "{c}"); }
+        // text that is no whole command never makes it stop or loop
+        for c in ["'${cwd}", "\"${cwd}", "$(${cwd}", "`${cwd}", "((${cwd}", "x <<${cwd}", "x <<A ${cwd}", "x <<A\n${cwd}", "\\${cwd} ${cwd}\\", "\"\\", "$'\\${cwd}", ") ; done ${cwd} ü'é", "case a in a) ls ${cwd};; esac", "\"$(ü ${cwd}"] { for n in 0..=c.len() { if c.is_char_boundary(n) { let _ = cmd("/p", &format!("{}${{cwd}}", &c[..n])); let _ = cmd("/p", &c[..n]); } } }
     }
     /// What is put in stays one word, whatever stands around it: checked with a real shell.
     #[test]

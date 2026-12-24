@@ -1233,7 +1233,7 @@ When a new bug is reported and fixed, add it here in the same change.
     and its web pages went on with no way to reach them; only the first reason was named, a window with two busy projects
     asked about one, an unsaved file in the other half of a split editor was lost, and changes not committed were dropped
     unasked when another project was shown. What this window runs ends with the project (`ui/projclose.rs`), after one
-    question that names all of it (queued tasks too); what began while it stood is asked about before anything stops;
+    question that names all of it (queued tasks, and changes made in a table's tab, too); what began while it stood is asked about before anything stops;
     Cancel changes nothing, also of the window. Sessions of the background engine, and everything of a project on another
     machine (a working Claude and a Run task too: 0.18.0 stopped them), are never named and never stopped, and are there when the
     project is opened again. Whatever a window can run for a project is added to `project_at_work` and `project_ends` in
@@ -1242,10 +1242,19 @@ When a new bug is reported and fixed, add it here in the same change.
 280. **Tern never judges a shell's text** (0.18.1, review: telling by reading a command whether `${out}` has a value let
     `echo web | read out; rm -rf ${out}/x` through and refused `. ./env.sh; echo ${out}`). A `${name}` is told apart by its
     name alone: those of an editor's fixed list are put in or stop the task, in any quotes; every other one goes to the shell
-    as it is written. Tests: `core::taskvars` (put in with a real shell), `core::projtasks` (sh, bash and zsh).
+    as it is written. Only `${file}` and `${cwd}` can be the command's own, and only behind the place that surely sets them
+    (`cwd=${cwd}; rm -rf ${cwd}/dist`, `docker run -v ${cwd}:/app -e cwd=/app` had counted as set: empty). Tests: `core::taskvars` (put in with a real shell), `core::projtasks` (sh, bash and zsh).
 281. **The name asked for is looked for first, a renamed one's old name after it** (0.18.1, review: a task that `replaces`
     "build" was run although one named "build" was there). And a broken `.tern/debug.json` never starts another file's
     configuration of the same name: it is said. Tests: `core::projtasks`, `core::dap_adapters`.
 282. **The cards above the message box are built as they come into view** (0.18.1, review: every open value, sign-in and
     approval card was built each time that part was drawn). They scroll together, each can be reached, and a field being
     typed in stays. Test: `the_cards_above_the_message_box_are_built_as_they_come_into_view`.
+283. **Text that is not saved is never dropped without a word** (0.18.1, review; 0.18.0 too): a save that failed (a full
+    disk) was ignored by closing a tab, Close Other Tabs, a project or a window, by quitting and by an update, and had
+    emptied the file; a file another machine could not write was gone when its tab was closed; a save waiting for a machine
+    that is away was in no question once its project was closed; Auto-save off lost everything at quit; the last seconds of
+    an SQL console were lost with its project. Every way to close a file asks `Workspace::file_saved` first and stops on its
+    answer; nothing else calls `editors.close` for a file with edits. Tests: `uitests_projclose`
+    (`a_file_that_cannot_be_saved_never_closes`, `a_save_that_waits_for_its_machine_is_named`,
+    `a_closed_projects_console_text_is_kept_and_its_tables_changes_end`), `a_save_that_fails_leaves_the_file_as_it_was`.

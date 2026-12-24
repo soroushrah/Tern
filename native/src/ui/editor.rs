@@ -28,6 +28,9 @@ pub struct Editors { pub docs: HashMap<String, Doc>,
     pub views: HashMap<String, View>,
     /// tabs whose file could not be shown (not there, not readable): not tried again every frame
     pub failed: std::collections::HashSet<String>,
+    /// (0.18.1) files whose last save failed, with why: the bar over them says it (Try Again, Discard Changes), and their tab,
+    /// their project and Tern do not close without a word
+    pub unsaved: HashMap<String, String>,
     /// unsaved edits of a file that was renamed or moved: put back in its editor when it opens under the new name
     pub carry: HashMap<String, String>,
     /// the texts sent to another machine for each file and not answered yet, oldest first (an answer with one of them
@@ -77,7 +80,7 @@ impl Editors {
         true
     }
     /// The other machine wrote this text: it is the file's saved text now (edits made since stay unsaved).
-    pub fn confirm(&mut self, path: &str, text: &str) { if let Some(d) = self.docs.get_mut(path) { d.saved = text.to_string(); d.dirty.replace(None); } }
+    pub fn confirm(&mut self, path: &str, text: &str) { self.unsaved.remove(path); if let Some(d) = self.docs.get_mut(path) { d.saved = text.to_string(); d.dirty.replace(None); } }
     /// Put this text in the editor as unsaved edits (a save that was refused: still the user's to keep).
     pub fn set_unsaved<V: 'static>(&mut self, path: &str, text: String, window: &mut Window, cx: &mut Context<V>) {
         if let Some(d) = self.docs.get_mut(path) { d.state.update(cx, |s, cx| s.set_value(text, window, cx)); d.dirty.replace(None); }
@@ -87,7 +90,7 @@ impl Editors {
     pub fn set_text<V: 'static>(&mut self, path: &str, text: String, window: &mut Window, cx: &mut Context<V>) {
         let Some(d) = self.docs.get_mut(path) else { return };
         d.state.update(cx, |s, cx| s.set_value(text, window, cx)); d.saved = d.state.read(cx).value().to_string(); d.dirty.replace(None);
-        self.told(path, cx);
+        self.unsaved.remove(path); self.told(path, cx);
     }
     pub fn is_dirty(&self, path: &str, cx: &App) -> bool {
         let Some(d) = self.docs.get(path) else { return false };
@@ -110,16 +113,16 @@ impl Editors {
         // a file of another machine counts as saved when that machine wrote it (RemoteUi::Saved → confirm); while a
         // question about it is open (it changed there) nothing is sent: the user chooses first
         if crate::core::remote::is_remote(path) { if self.changed.contains(path) { return Err("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine".into()) } { let v = self.sent.entry(path.to_string()).or_default(); v.push(text.clone()); if v.len() > 16 { v.remove(0); } } return fsx::write_file(path, &text) }
-        fsx::write_file(path, &text)?;
+        if let Err(e) = fsx::write_file(path, &text) { self.unsaved.insert(path.to_string(), e.clone()); return Err(e) }
         // (0.9.1) Local History keeps the saved version (in the background; core/localhistory.rs)
         crate::core::localhistory::snapshot_later(path, Some(text.clone()), "Saved", "");
-        d.saved = text; d.dirty.replace(None); self.changed.remove(path); self.gone.remove(path); Ok(())
+        d.saved = text; d.dirty.replace(None); self.changed.remove(path); self.gone.remove(path); self.unsaved.remove(path); Ok(())
     }
-    pub fn close(&mut self, path: &str) { if self.docs.remove(path).is_some() { if let Some(h) = &self.lsp { h.closed(path); } } self.changed.remove(path); self.gone.remove(path); self.views.remove(path); self.failed.remove(path); self.sent.remove(path); if crate::core::remote::is_remote(path) { crate::core::remote::forget(path); } }
+    pub fn close(&mut self, path: &str) { if self.docs.remove(path).is_some() { if let Some(h) = &self.lsp { h.closed(path); } } self.changed.remove(path); self.gone.remove(path); self.views.remove(path); self.failed.remove(path); self.sent.remove(path); self.unsaved.remove(path); if crate::core::remote::is_remote(path) { crate::core::remote::forget(path); } }
     /// The bar's choice for a file changed on disk while it had unsaved edits: the disk's text, or keep the edits
     /// (the next save writes them over the disk's).
     pub fn take_disk<V: 'static>(&mut self, path: &str, disk: bool, window: &mut Window, cx: &mut Context<V>) {
-        self.changed.remove(path);
+        self.changed.remove(path); self.unsaved.remove(path);
         let Some(d) = self.docs.get_mut(path) else { return };
         let Ok(text) = fsx::read_file(std::path::Path::new(path)) else { return };
         if disk { d.state.update(cx, |s, cx| s.set_value(text.clone(), window, cx)); d.saved = d.state.read(cx).value().to_string(); } else { d.saved = text; }
@@ -144,6 +147,8 @@ impl Editors {
         }
         for p in reloaded { self.told(&p, cx); }
     }
+    /// Files of this device with edits that are not saved.
+    pub fn dirty_here(&self, cx: &App) -> Vec<String> { let mut v: Vec<String> = self.docs.keys().filter(|p| !crate::core::remote::is_remote(p) && self.is_dirty(p, cx)).cloned().collect(); v.sort(); v }
     /// Save every unsaved file (before Claude reads the project).
     pub fn save_all(&mut self, cx: &App) { let paths: Vec<String> = self.docs.keys().cloned().collect(); for p in paths { if self.is_dirty(&p, cx) { let _ = self.save(&p, cx); } } }
 }

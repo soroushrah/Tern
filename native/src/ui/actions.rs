@@ -249,7 +249,7 @@ impl Workspace {
     pub fn reformat_path(&mut self, path: String, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         if crate::core::remote::is_remote(&path) && self.editors.changed.contains(&path) { self.flash("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine", cx); return }
-        let _ = self.editors.save(&path, cx);
+        if let Err(e) = self.editors.save(&path, cx) { self.flash(&crate::ui::shell::not_saved(&path, &e), cx); self.redraw(crate::ui::parts::CENTER, cx); return }
         // a project of another machine: formatted there, with its formatter (set up there the first time), never here
         if crate::core::remote::is_remote(&path) { self.reformat_remote(root, path, cx); return }
         // (tests: a formatter looked for, set up or run on this device)

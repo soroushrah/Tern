@@ -37,8 +37,8 @@ To debug a program instead (breakpoints, stepping, variables): the Run menu → 
   stand, in quotes too, and a folder's name with spaces stays one word. An editor's name a task has nothing for (`${file}`,
   `${fileDirname}`, `${relativeFile}`, `${selectedText}`, `${lineNumber}`, `${config:…}`, `${input:…}`, `${command:…}`)
   stops the task before it runs: its row says so in red, and so do a tap, tern_run and a debug configuration that wants it
-  first; the tasks of a machine with an older Tern are checked the same way. One the command sets itself is its own
-  (`for file in *; do echo ${file}`).
+  first; the tasks of a machine with an older Tern are checked the same way. Only `${file}` and `${cwd}`
+  can be the command's own, after it sets them (`for file in *; do echo ${file}; done`, `read file`, `cwd=web; ls ${cwd}`).
 - (0.18.1) Every other `${name}` is the shell's, as in a terminal: one that is not set is empty, so `rm -rf ${out}/dist` is
   then `rm -rf /dist`. Write `${out:?}` and the shell stops there instead.
 - (0.11.1) A project that already has a `.vscode/tasks.json`: its tasks are listed under "TASKS.JSON", each by its label,

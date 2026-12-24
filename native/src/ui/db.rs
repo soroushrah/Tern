@@ -385,6 +385,8 @@ impl Workspace {
         if working && !self.db.quit_ok { self.ask_quit(cx); return }
         // saves not yet written on another machine: the same question (they are lost otherwise)
         if self.remote_unsaved(cx) > 0 && !self.db.quit_ok { self.ask_quit(cx); return }
+        // (0.18.1) files of this device that could not be saved (a full disk), or not saved with Auto-save off
+        if !self.db.quit_ok && self.save_before_quit(cx) { self.ask_quit(cx); return }
         // (0.11.0) a codespace running: said the first time only (it keeps running after Tern quits)
         if !self.saved.settings.cs_quit_told && !self.db.quit_ok && !self.running_codespaces().is_empty() { self.saved.settings.cs_quit_told = true; self.persist(); self.ask_quit(cx); return }
         let n = self.db_pending();
@@ -451,6 +453,21 @@ impl Workspace {
         if self.db.active.as_deref() == Some(tab) { self.db.active = self.db_visible().last().map(|t| t.id.clone()); }
         self.redraw(VIEW, cx);
     }
+    /// (0.18.1) The connections (not a console's own) a project worked on that no other open project has: they end with it.
+    /// With what names one: its table's tab, else the connection.
+    pub fn db_of_project(&self, id: &str) -> Vec<(String, DbConn)> {
+        let Some(p) = self.saved.projects.iter().find(|p| p.id == id) else { return vec![] };
+        // (a connection's session is where it runs: this device, or the project's machine)
+        let place = |p: &Project, c: &DbConn| (c.id.clone(), db_where(&p.root).map(|x| x.0).filter(|_| crate::core::db::ops::runs_remote(&p.root, c)));
+        let others: HashSet<(String, Option<String>)> = self.saved.projects.iter().filter(|q| q.id != id).flat_map(|q| self.db_conns_of(q).into_iter().map(move |c| place(q, &c))).collect();
+        self.db_conns_of(p).into_iter().filter(|c| !others.contains(&place(p, c))).filter_map(|c| {
+            let tab = self.db.tabs.iter().find(|t| t.project == id && t.conn == c.id && matches!(t.kind, TabKind::Table { .. }));
+            if tab.is_none() && !self.db.tx.contains_key(&c.id) { return None }
+            Some((tab.map(|t| t.title.clone()).unwrap_or(c.name.clone()), c))
+        }).collect()
+    }
+    /// Let go of a connection: what is not committed on it is rolled back, its locks end.
+    pub fn db_let_go(&mut self, c: DbConn) { self.db.tx.remove(&c.key()); self.db_req_cfg("disc".into(), c, DbOp::Disconnect); }
     /// A console runs on another connection or database, or changes its commit mode. Its session starts again, so
     /// changes not committed must be committed or rolled back first.
     fn db_retarget(&mut self, tab: &str, conn: Option<String>, db: Option<String>, auto: Option<Option<bool>>, cx: &mut Context<Self>) {

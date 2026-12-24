@@ -106,9 +106,12 @@ impl Workspace {
             let _ = w.update(cx, |w, cx| match r {
                 Ok(new) => {
                     w.upd.st = St::Installing(l.clone()); cx.notify();
+                    // (0.18.1) files that could not be saved, here or on another machine: the update waits for the person
+                    w.flush_saves(cx);
+                    let n = w.editors.dirty_here(cx).len() + w.remote_unsaved(cx);
+                    if n > 0 { w.upd.st = St::Failed(Some(l), format!("{n} file{} not saved, here or on another machine. Save or discard the changes, or quit Tern, then try again.", if n == 1 { " is" } else { "s are" })); cx.notify(); return }
                     if let Err(e) = update::swap_after_exit(&new, &app) { w.upd.st = St::Failed(Some(l), e); cx.notify(); return }
                     // everything to disk, then quit: the swap script waits for this process, replaces the app and opens it
-                    w.flush_saves(cx);
                     w.save_now();
                     // sessions on another machine go on there (other devices may show them): only this Mac's end
                     for sid in w.saved.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.clone())).filter(|sid| !crate::core::remote::is_remote(&w.cwd_for(sid))).collect::<Vec<_>>() { w.kill(&sid); }

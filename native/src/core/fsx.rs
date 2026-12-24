@@ -32,7 +32,12 @@ pub fn write_file(path: &str, content: &str) -> Result<(), String> {
     // a file on another Mac: sent there (a failure is reported when the answer comes)
     if super::remote::is_remote(path) { super::remote::write_async(path, content); return Ok(()) }
     if let Some(d) = Path::new(path).parent() { let _ = fs::create_dir_all(d); }
-    fs::write(path, content).map_err(|e| e.to_string())
+    write_or_back(path, || fs::write(path, content))
+}
+/// Writing empties a file first: when it then fails (a full disk), what was there is put back.
+fn write_or_back(path: &str, write: impl Fn() -> std::io::Result<()>) -> Result<(), String> {
+    let old = fs::read(path).ok();
+    write().map_err(|e| { if let Some(old) = old.filter(|o| fs::read(path).ok().as_ref() != Some(o)) { let _ = fs::write(path, old); } e.to_string() })
 }
 
 /// (0.18.1) What Tern itself writes into a project goes through here (what a person saves in the editor: `write_file`):
@@ -154,6 +159,14 @@ pub fn badge(kind: &str) -> (&'static str, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// (0.18.1) A save that fails on a full disk had emptied the file.
+    #[test]
+    fn a_save_that_fails_leaves_the_file_as_it_was() {
+        let f = std::env::temp_dir().join(format!("tern-write-back-{}", std::process::id())); let p = f.to_string_lossy().to_string(); std::fs::write(&f, "old text").unwrap();
+        let full = || { std::fs::write(&f, "ne")?; Err(std::io::Error::other("No space left on device")) };
+        assert_eq!(write_or_back(&p, full).unwrap_err(), "No space left on device"); assert_eq!(std::fs::read_to_string(&f).unwrap(), "old text");
+        write_file(&p, "new").unwrap(); assert_eq!(std::fs::read_to_string(&f).unwrap(), "new"); let _ = std::fs::remove_file(f);
+    }
     /// Audit 2026-12 section 1: Go, C / C++, C#, Ruby, Swift, Svelte, SCSS, Dockerfile and Makefile files were plain
     /// text (the grammars were there, the names not mapped).
     #[test]

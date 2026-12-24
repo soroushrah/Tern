@@ -332,10 +332,13 @@ static INFLIGHT: Mutex<Option<HashMap<String, Option<(String, bool)>>>> = Mutex:
 /// is known as this Tern's own save, not someone else's change.
 static UNANSWERED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 pub fn pending_saves(id: &str) -> usize { let pre = join(id, ""); PENDING.lock().unwrap().as_ref().map(|m| m.keys().filter(|k| k.starts_with(&pre)).count()).unwrap_or(0) }
-/// Files of another machine whose save is waiting for it to come back.
 /// A save of this file is on its way to the other machine or waiting for it.
 pub fn saving(path: &str) -> bool { INFLIGHT.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(path)) || PENDING.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(path)) }
-pub fn pending_paths() -> Vec<String> { PENDING.lock().unwrap().as_ref().map(|m| m.keys().cloned().collect()).unwrap_or_default() }
+/// Files of other machines whose save is on its way or waits for the machine to come back.
+pub fn pending_paths() -> Vec<String> {
+    let mut v: Vec<String> = PENDING.lock().unwrap().as_ref().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    v.extend(INFLIGHT.lock().unwrap().iter().flat_map(|m| m.keys().cloned())); v.sort(); v.dedup(); v
+}
 pub fn write_async(path: &str, text: &str) { write_ex(path, text, false) }
 fn write_ex(path: &str, text: &str, force: bool) {
     // a newer save replaces a waiting one of the same file (never the other way round)

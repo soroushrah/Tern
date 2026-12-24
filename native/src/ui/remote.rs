@@ -847,8 +847,8 @@ impl Workspace {
                             if let Some(j) = jump { self.jump_in(&path, j, window, cx); } }
                         // a refused save of a file that cannot be read there (removed): the user's text still gets an
                         // editor, unsaved, with the question (Keep Mine puts the file back)
-                        Err(e) if self.remote.refused.contains_key(&path) => {
-                            let mine = self.remote.refused.remove(&path).unwrap_or_default();
+                        Err(e) if self.remote.refused.contains_key(&path) || self.editors.carry.contains_key(&path) => {
+                            let mine = self.remote.refused.remove(&path).or_else(|| self.editors.carry.remove(&path)).unwrap_or_default();
                             self.editors.open_text(&path, String::new(), window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.redraw(CENTER, cx); });
                             self.editors.set_unsaved(&path, mine, window, cx); self.editors.changed.insert(path.clone());
                             if let Some(p) = self.project_mut() { if !p.tabs.iter().any(|t| t.path == path) { p.tabs.push(crate::core::store::Tab { path: path.clone(), dirty: false }); } p.active = Some(path.clone()); }
@@ -894,7 +894,13 @@ impl Workspace {
                 if !self.editors.docs.contains_key(&path) { self.remote.refused.insert(path.clone(), text); self.open_file(&path, window, cx); }
                 self.flash(&format!("{} changed on the other machine since you last saw it: nothing was overwritten. Choose which version to keep.", path.rsplit('/').next().unwrap_or("")), cx); cx.notify();
             }
-            RemoteUi::Saved { path, err: Some(e), .. } => { self.flash(&format!("Not saved on the other machine ({}): {e}", path.rsplit('/').next().unwrap_or("")), cx); }
+            // it could not write it (a full disk, no permission): the text stays the person's, also when its tab was closed
+            // meanwhile (it opens again), and the bar over it says why
+            RemoteUi::Saved { path, err: Some(e), text } => {
+                self.flash(&format!("Not saved on the other machine ({}): {e}", path.rsplit('/').next().unwrap_or("")), cx);
+                if !self.editors.docs.contains_key(&path) { self.editors.carry.insert(path.clone(), text); self.open_file(&path, window, cx); }
+                self.editors.unsaved.insert(path, e); self.redraw(CENTER, cx);
+            }
             RemoteUi::State { id, state } => {
                 // remembered for the globe's menu (named as that Mac calls itself)
                 // the shown project is on this machine: its Claude Code is checked (the card says what is missing there)

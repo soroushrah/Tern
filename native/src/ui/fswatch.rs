@@ -139,9 +139,17 @@ impl Workspace {
             } });
         }).detach();
     }
-    /// The bar over a file that changed on disk while it had unsaved edits, or that was deleted.
+    /// The bar over a file that could not be saved, that changed on disk while it had unsaved edits, or that was deleted.
     pub fn disk_bar(&self, t: &Theme, path: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
         let bar = || div().flex_none().flex().flex_wrap().items_center().gap(px(10.)).px(px(16.)).py(px(6.)).text_size(px(12.5)).border_b_1().border_color(t.bd);
+        if let Some(why) = self.editors.unsaved.get(path).filter(|_| self.editors.is_dirty(path, cx)) {
+            let (p1, p2) = (path.to_string(), path.to_string());
+            return Some(bar().bg(t.red.opacity(0.08)).child(div().flex_1().min_w(px(160.)).text_color(t.tx).child(format!("Not saved: {why}")))
+                .child(ghost(t).id("save-again").relative().child(probe("save-again")).child("Try Again").on_click(cx.listener(move |w, _, _, cx| w.save_again(&p1, cx))))
+                .child(ghost(t).id("save-discard").relative().child(probe("save-discard")).child("Discard Changes").on_click(cx.listener(move |w, _, window, cx| {
+                    let saved = w.editors.docs.get(&p2).map(|d| d.saved.clone()).unwrap_or_default();
+                    w.editors.set_text(&p2, saved, window, cx); w.reload_clean(cx); w.redraw(CENTER, cx); }))).into_any_element())
+        }
         if self.editors.gone.contains(path) {
             let p = path.to_string();
             return Some(bar().bg(t.red.opacity(0.08)).child(div().flex_1().min_w(px(160.)).text_color(t.tx).child("This file was deleted on disk. Saving (⌘S) puts it back."))

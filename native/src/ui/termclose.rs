@@ -105,13 +105,14 @@ impl Workspace {
     pub fn term_ask_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let a = self.term_ask.as_ref()?;
         let title = match (a.ids.len(), a.running.first()) { (1, Some((name, _))) => format!("Close “{name}”?"), (n, _) => format!("Close {n} terminals?") };
-        Some(running_card(t, "tclose", title, a.running.clone(), "Close", cx.listener(|w, _, _, cx| { w.term_ask = None; w.redraw(OVER, cx); }), cx.listener(|w, _, _, cx| w.close_terms_confirmed(cx))))
+        Some(running_card(t, "tclose", title, STOPS, a.running.clone(), "Close", cx.listener(|w, _, _, cx| { w.term_ask = None; w.redraw(OVER, cx); }), cx.listener(|w, _, _, cx| w.close_terms_confirmed(cx))))
     }
 }
 
 /// The question before something that runs is closed (terminals, projects): what runs (its name, its program), Cancel and
 /// the button that closes. `id` begins the names of its parts.
-pub fn running_card(t: &Theme, id: &'static str, title: String, running: Vec<(String, String)>, close: &'static str, on_cancel: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static, on_close: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static) -> AnyElement {
+pub const STOPS: &str = "Still running, stops if you close:";
+pub fn running_card(t: &Theme, id: &'static str, title: String, says: &'static str, running: Vec<(String, String)>, close: &'static str, on_cancel: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static, on_close: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static) -> AnyElement {
     const ROW: f32 = 24.;
     let btn = |name: &str, label: &'static str, main: bool| { let name = format!("{id}-{name}"); div().id(SharedString::from(name.clone())).relative().child(probe(name)).cursor_pointer().h(px(32.)).px(px(14.)).flex().items_center().rounded(px(8.)).text_size(px(13.5)).font_weight(FontWeight::MEDIUM)
         .when(main, |d| d.bg(t.red).text_color(t.on_clay)).when(!main, |d| d.bg(t.island2).text_color(t.tx).border_1().border_color(t.bd2)).child(label) };
@@ -123,7 +124,7 @@ pub fn running_card(t: &Theme, id: &'static str, title: String, running: Vec<(St
     div().absolute().inset_0().occlude().flex().items_center().justify_center().bg(gpui_kit::rgba(0x00000066))
         .child(div().w(px(420.)).max_w_full().p(px(18.)).flex().flex_col().gap(px(12.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
-            .child(div().text_size(px(13.)).text_color(t.mu).child("Still running, stops if you close:"))
+            .child(div().text_size(px(13.)).text_color(t.mu).child(says))
             .child(list.h(px((n as f32 * ROW).min(220.))))
             .child(div().flex().flex_wrap().justify_end().gap(px(8.)).child(btn("cancel", "Cancel", false).on_click(on_cancel)).child(btn("confirm", close, true).on_click(on_close))))
         .into_any_element()

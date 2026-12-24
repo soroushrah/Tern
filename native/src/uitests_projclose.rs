@@ -174,3 +174,81 @@ fn what_runs_elsewhere_goes_on_and_comes_back(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, cx| { for t in [&a, &run] { w.close_term(t, cx); } for s in [sid, "auto"] { w.engines.stop(s); } })); for s in [sid] { crate::core::remote::call(&root, "sess_forget", json!({ "sid": s })).ok(); }
     crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui(); for d in [bin, here] { let _ = std::fs::remove_dir_all(d); }
 }
+
+/// The text of an open file is replaced, as typing does.
+fn edit(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, path: &str, text: &str) {
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[path].state.clone(); s.update(cx, |s, cx| { s.set_selected_range(0..s.text().len(), cx); s.replace(text.to_string(), window, cx); }); }).unwrap(); clear_probes(); frame(cx, h);
+}
+fn tabs(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Vec<String> { cx.read(|cx| ws.read(cx).saved.projects.iter().flat_map(|p| p.tabs.iter().map(|t| t.path.rsplit('/').next().unwrap().to_string())).collect()) }
+fn said(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> String { cx.read(|cx| ws.read(cx).toast.clone().map(|t| t.to_string()).unwrap_or_default()) }
+
+/// A file that cannot be saved (a full disk; here a folder is in its place) keeps its tab and its project open, says why,
+/// and quitting asks. Its bar saves it again, or gives its changes up.
+#[gpui_kit::test]
+fn a_file_that_cannot_be_saved_never_closes(cx: &mut TestAppContext) {
+    let (h, ws, r) = ex_open(cx, "nosave", &[("a.txt", "one\n"), ("b.txt", "two\n")], "classic"); let (a, b) = (format!("{r}/a.txt"), format!("{r}/b.txt"));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&b, window, cx); cx.notify(); })).unwrap(); frame(cx, h);
+    let block = || { std::fs::remove_file(&a).unwrap(); std::fs::create_dir(&a).unwrap(); };
+    block(); edit(cx, h, &ws, &a, "mine\n");
+    let kept = |cx: &mut TestAppContext, how: &str| { frame(cx, h); assert_eq!(tabs(cx, &ws), ["a.txt", "b.txt"], "{how}"); assert!(said(cx, &ws).contains("a.txt is not saved: "), "{how}: {}", said(cx, &ws)); cx.read(|cx| { let w = ws.read(cx); assert_eq!(w.editors.docs[&a].state.read(cx).value().to_string(), "mine\n"); assert_eq!(w.project().unwrap().active.as_deref(), Some(a.as_str()), "{how}: it is shown"); }); };
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&a, cx))); kept(cx, "its tab");
+    let id = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    cx.update(|cx| ws.update(cx, |w, cx| { w.toast = None; w.project_mut().unwrap().active = Some(b.clone()); assert!(!w.project_close(&id, cx)); })); kept(cx, "its project"); assert!(said(cx, &ws).contains("stays open"));
+    // Close Others
+    cx.update(|cx| ws.update(cx, |w, cx| { w.toast = None; w.close_other_tabs(&b, cx); })); assert_eq!(tabs(cx, &ws), ["a.txt", "b.txt"]); assert!(said(cx, &ws).contains("a.txt is not saved: "));
+    // Quit asks, and says which
+    cx.update(|cx| ws.update(cx, |w, cx| { w.quit_or_ask(cx); assert!(w.quit_ask, "quitting asks"); w.quit_ask = false; w.project_mut().unwrap().active = Some(a.clone()); cx.notify(); }));
+    // the bar: Try Again fails again, then saves
+    clear_probes(); frame(cx, h); click(cx, h, "save-again"); clear_probes(); frame(cx, h); assert!(drawn("save-again"));
+    std::fs::remove_dir(&a).unwrap(); click(cx, h, "save-again"); clear_probes(); frame(cx, h); assert!(!drawn("save-again")); assert_eq!(std::fs::read_to_string(&a).unwrap(), "mine\n");
+    // Discard Changes: the saved text again, and the tab closes
+    block(); edit(cx, h, &ws, &a, "more\n"); cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&a, cx))); clear_probes(); frame(cx, h); click(cx, h, "save-discard"); frame(cx, h);
+    cx.read(|cx| assert_eq!(ws.read(cx).editors.docs[&a].state.read(cx).value().to_string(), "mine\n")); cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&a, cx))); assert_eq!(tabs(cx, &ws), ["b.txt"]);
+    // with Auto-save off quitting asks about what was not saved, and closing the project saves it
+    cx.update(|cx| ws.update(cx, |w, _| w.saved.settings.auto_save = false)); edit(cx, h, &ws, &b, "late\n");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.quit_or_ask(cx); assert!(w.quit_ask); w.quit_ask = false; assert!(w.project_close(&id, cx)); })); assert_eq!(std::fs::read_to_string(&b).unwrap(), "late\n");
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// Text just typed in a console is kept when its project closes (it is stored every few seconds otherwise).
+/// Changes made in a table's tab end with the project as a console's do, but not while another open project has the connection.
+#[gpui_kit::test]
+fn a_closed_projects_console_text_is_kept_and_its_tables_changes_end(cx: &mut TestAppContext) {
+    let st = db_state(json!([db_conn("dba", "local")])); let root = st["projects"][0]["root"].as_str().unwrap().to_string(); let id = st["projects"][0]["id"].as_str().unwrap().to_string();
+    let (h, ws) = open(cx, st); frame(cx, h); click(cx, h, "rail-db"); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let t = w.db_open_console("dba", "", None, window, cx); w.db_sync_saved(cx); let ed = w.db.tabs.iter().find(|x| x.id == t).unwrap().editor.clone().unwrap(); ed.update(cx, |s, cx| s.set_value("select 'typed just now'", window, cx));
+        w.db_open_table("dba", "shop", "orders", None, window, cx); w.db.tx.insert("dba".into(), (true, 1)); })).unwrap(); frame(cx, h);
+    // the same connection in another open project: its changes can still be committed there
+    let mut twin = cx.read(|cx| ws.read(cx).saved.projects[0].clone()); twin.id = "twin".into(); twin.sessions.clear();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.projects.push(twin); assert!(w.db_of_project(&id).is_empty()); w.saved.projects.retain(|p| p.id != "twin"); assert!(!w.project_close(&id, cx)); }));
+    assert_eq!(asked(cx, &ws).unwrap(), [row("orders", "Changes not committed")]);
+    crate::core::db::ops::LET_GO.with(|v| v.borrow_mut().clear()); clear_probes(); frame(cx, h); click(cx, h, "close-confirm"); wait_for(cx, h, "closed", |cx| names(cx, &ws).is_empty());
+    assert!(crate::core::db::ops::LET_GO.with(|v| v.borrow().contains(&(root.clone(), "dba".into()))), "let go, so its locks end"); cx.read(|cx| { let w = ws.read(cx); assert_eq!(w.db_pending(), 0); assert_eq!(w.db.store.folder(&root).consoles[0].sql, "select 'typed just now'"); });
+}
+
+/// A save that waits for a machine that is away is only in memory: closing its project names it, quitting asks also
+/// after that, and it is written when the machine is back. One the machine refuses comes back into an editor.
+#[gpui_kit::test]
+fn a_save_that_waits_for_its_machine_is_named(cx: &mut TestAppContext) {
+    use crate::core::remote; let _g = remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = remote::testkit::home("pwaits", "/usr/bin/true"); let d = home.dir.join("site"); std::fs::create_dir_all(&d).unwrap(); let there = d.join("a.txt"); std::fs::write(&there, "one\n").unwrap();
+    let mut st = state(json!([]), json!({})); let root = remote::join(&home.id, &d.to_string_lossy()); st["projects"][0]["root"] = json!(root); let f = format!("{root}/a.txt");
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let pump = |cx: &mut TestAppContext| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); };
+    let show = |cx: &mut TestAppContext| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&f, window, cx))).unwrap(); wait_for(cx, h, "the file", |cx| { pump(cx); cx.read(|cx| ws.read(cx).editors.docs.contains_key(&f)) }); };
+    show(cx); wait_for(cx, h, "online", |cx| { pump(cx); cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())) });
+    // the machine refuses to write it after its tab was closed: the text is there again, with why
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&f, cx)));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.on_remote(remote::RemoteUi::Saved { path: f.clone(), err: Some("No space left on device".into()), text: "full\n".into() }, window, cx))).unwrap();
+    wait_for(cx, h, "its text", |cx| { pump(cx); cx.read(|cx| ws.read(cx).editors.docs.get(&f).is_some_and(|d| d.state.read(cx).value() == "full\n")) });
+    clear_probes(); frame(cx, h); assert!(drawn("save-again")); cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&f, cx))); assert_eq!(tabs(cx, &ws), ["a.txt"]); assert!(said(cx, &ws).contains("No space left"));
+    click(cx, h, "save-again"); wait_for(cx, h, "written there", |cx| { pump(cx); std::fs::read_to_string(&there).unwrap() == "full\n" && cx.read(|cx| ws.read(cx).remote_unsaved(cx) == 0) });
+    // away
+    remote::disconnect(&home.id); pump(cx); edit(cx, h, &ws, &f, "typed on the train\n");
+    let id = cx.read(|cx| ws.read(cx).project().unwrap().id.clone()); assert!(!cx.update(|cx| ws.update(cx, |w, cx| w.project_close(&id, cx))));
+    assert_eq!(asked(cx, &ws).unwrap(), [row("a.txt", "Not saved there yet")]);
+    clear_probes(); frame(cx, h); click(cx, h, "close-confirm"); wait_for(cx, h, "closed", |cx| names(cx, &ws).is_empty());
+    cx.update(|cx| ws.update(cx, |w, cx| { assert_eq!(w.remote_unsaved(cx), 1, "its project is closed, the save still waits"); w.quit_or_ask(cx); assert!(w.quit_ask, "quitting asks"); w.quit_ask = false; }));
+    remote::reconnect(&home.id); wait_for(cx, h, "written when it is back", |cx| { pump(cx); std::fs::read_to_string(&there).unwrap() == "typed on the train\n" });
+    remote::drop_link(&home.id); let _ = remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
+}
