@@ -497,7 +497,7 @@ impl Workspace {
     pub fn edit_project(&mut self, edit: &Value, said: &str, window: &mut Window, cx: &mut Context<Self>, done: impl FnOnce(Result<usize, String>, &mut Self, &mut Context<Self>) + 'static) -> usize {
         // (0.9.1 review) edits made for an older text than the editor's would corrupt the file: none is applied
         if !self.lsp_edit_fits(edit, cx) { self.flash(lsp::STALE_EDIT, cx); done(Err(lsp::STALE_EDIT.into()), self, cx); return 0 }
-        let plan = lsp_edit::plan(edit); let root = self.root();
+        let plan = lsp_edit::plan(edit).there(&|f| self.editors.docs.contains_key(f)); let root = self.root();
         let (open, far): (Vec<_>, Vec<_>) = plan.texts.into_iter().partition(|(f, _)| self.editors.docs.contains_key(f));
         let mut n = 0; let mut mine: Vec<(String, String, String)> = vec![]; let text = |w: &Self, f: &str, cx: &Context<Self>| w.editors.docs.get(f).map(|d| d.state.read(cx).text().to_string()).unwrap_or_default();
         for (f, e) in open { let was = text(self, &f, cx); n += self.edit_buffer(&f, &e, window, cx); let now = text(self, &f, cx); mine.push((f, was, now)); }

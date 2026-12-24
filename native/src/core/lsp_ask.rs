@@ -211,7 +211,7 @@ pub async fn organize(engines: &[Arc<Server>], path: &str, lang_id: &str, text: 
                 let c = if a["command"].is_string() { a } else { a["command"].take() };
                 if c["command"].is_string() && now == text { return Ok(Organized::Command(s.clone(), json!({"command": c["command"], "arguments": c["arguments"]}))) } continue
             }
-            for (_, e) in super::lsp_edit::plan(&a["edit"]).texts.into_iter().filter(|(p, _)| p == path) { now = lsp_files::apply_edits(&now, &e).0; }
+            for (_, e) in super::lsp_edit::plan(&a["edit"]).there(&|p| p == path).texts.into_iter().filter(|(p, _)| p == path) { now = lsp_files::apply_edits(&now, &e).0; }
         }
         if now != text { return Ok(Organized::Text(now)) }
     }

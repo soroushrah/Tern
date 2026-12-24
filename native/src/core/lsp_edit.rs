@@ -7,8 +7,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// A file made, renamed or deleted by an edit. `skip`: nothing happens when it cannot (it is there already, it is gone).
+/// `edits`: what the engine writes into one it makes "unless it is there" (then they are changes of the file that is there).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum FileOp { Create { path: String, text: String, over: bool, skip: bool }, Rename { from: String, to: String, over: bool, skip: bool }, Delete { path: String, all: bool, skip: bool } }
+pub enum FileOp { Create { path: String, text: String, over: bool, skip: bool, #[serde(default, skip_serializing_if = "Vec::is_empty")] edits: Vec<lsp_types::TextEdit> }, Rename { from: String, to: String, over: bool, skip: bool }, Delete { path: String, all: bool, skip: bool } }
 /// A workspace edit, sorted: the texts first (each file under the name it has now), then the files in the engine's order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Plan { pub texts: Vec<(String, Vec<lsp_types::TextEdit>)>, pub files: Vec<FileOp> }
@@ -30,7 +31,7 @@ pub fn plan(edit: &Value) -> Plan {
     for d in edit["documentChanges"].as_array().into_iter().flatten() {
         let path = |k: &str| d[k].as_str().map(super::lsp::path_of); let o = |k: &str| d["options"][k] == true;
         match d["kind"].as_str() {
-            Some("create") => { if let Some(p) = path("uri") { out.files.push(FileOp::Create { path: p, text: String::new(), over: o("overwrite"), skip: o("ignoreIfExists") }); } }
+            Some("create") => { if let Some(p) = path("uri") { out.files.push(FileOp::Create { path: p, text: String::new(), over: o("overwrite"), skip: o("ignoreIfExists"), edits: vec![] }); } }
             Some("rename") => { if let (Some(f), Some(t)) = (path("oldUri"), path("newUri")) { moves.push((f.clone(), t.clone())); out.files.push(FileOp::Rename { from: f, to: t, over: o("overwrite"), skip: o("ignoreIfExists") }); } }
             Some("delete") => { if let Some(p) = path("uri") { out.files.push(FileOp::Delete { path: p, all: o("recursive"), skip: o("ignoreIfNotExists") }); } }
             _ => {
@@ -38,7 +39,7 @@ pub fn plan(edit: &Value) -> Plan {
                 // (an annotated edit is a text edit with a label; a snippet's place for the cursor is not kept)
                 let e: Vec<lsp_types::TextEdit> = d["edits"].as_array().into_iter().flatten().filter_map(|e| serde_json::from_value(json!({"range": e["range"], "newText": e["newText"]})).ok()).collect();
                 // a file this edit makes: its text; else the file under its present name
-                match out.files.iter_mut().rev().find_map(|f| match f { FileOp::Create { path, text, .. } if *path == p => Some(text), _ => None }) { Some(t) => *t = super::lsp_files::apply_edits(t, &e).0, None => { let p = before(&p, &moves); add(&mut out.texts, p, e) } }
+                match out.files.iter_mut().rev().find_map(|f| match f { FileOp::Create { path, text, edits, .. } if *path == p => Some((text, edits)), _ => None }) { Some((t, kept)) => { *t = super::lsp_files::apply_edits(t, &e).0; kept.extend(e); } None => { let p = before(&p, &moves); add(&mut out.texts, p, e) } }
             }
         }
     }
@@ -46,10 +47,16 @@ pub fn plan(edit: &Value) -> Plan {
 }
 impl Plan {
     pub fn is_empty(&self) -> bool { self.texts.is_empty() && self.files.is_empty() }
+    /// Files to make "unless they are there" (TypeScript says so of every file it changes): those that are there are only changed.
+    pub fn there(mut self, is: &dyn Fn(&str) -> bool) -> Plan {
+        let (old, new): (Vec<_>, Vec<_>) = self.files.into_iter().partition(|f| matches!(f, FileOp::Create { path, over: false, skip: true, .. } if is(path)));
+        self.files = new; for f in old { if let FileOp::Create { path, edits, .. } = f { if !edits.is_empty() { match self.texts.iter_mut().find(|x| x.0 == path) { Some(x) => x.1.extend(edits), None => self.texts.push((path, edits)) } } } }
+        self
+    }
     fn paths(&self) -> Vec<&String> { self.files.iter().flat_map(|f| match f { FileOp::Create { path, .. } | FileOp::Delete { path, .. } => vec![path], FileOp::Rename { from, to, .. } => vec![from, to] }).collect() }
     /// The same with every path changed.
     fn map(&self, f: &dyn Fn(&str) -> String) -> Plan {
-        Plan { texts: self.texts.iter().map(|(p, e)| (f(p), e.clone())).collect(), files: self.files.iter().map(|x| match x { FileOp::Create { path, text, over, skip } => FileOp::Create { path: f(path), text: text.clone(), over: *over, skip: *skip }, FileOp::Rename { from, to, over, skip } => FileOp::Rename { from: f(from), to: f(to), over: *over, skip: *skip }, FileOp::Delete { path, all, skip } => FileOp::Delete { path: f(path), all: *all, skip: *skip } }).collect() }
+        Plan { texts: self.texts.iter().map(|(p, e)| (f(p), e.clone())).collect(), files: self.files.iter().map(|x| match x { FileOp::Create { path, text, over, skip, edits } => FileOp::Create { path: f(path), text: text.clone(), over: *over, skip: *skip, edits: edits.clone() }, FileOp::Rename { from, to, over, skip } => FileOp::Rename { from: f(from), to: f(to), over: *over, skip: *skip }, FileOp::Delete { path, all, skip } => FileOp::Delete { path: f(path), all: *all, skip: *skip } }).collect() }
     }
 }
 
@@ -82,7 +89,7 @@ fn go_back(back: Vec<Back>) -> Vec<String> {
 pub fn apply_here(root: &str, plan: &Plan, guest: &str) -> Result<Applied, String> {
     let base = super::xfer::base; let pre = format!("{}/", root.trim_end_matches('/'));
     for p in plan.paths() { if !p.starts_with(&pre) || p.split('/').any(|x| x == "..") { return Err(format!("{} is outside the project: nothing was changed", base(p))) } }
-    let mut back: Vec<Back> = vec![]; let mut kept = 0usize; let mut out = Applied::default();
+    let plan = &plan.clone().there(&|p| Path::new(p).is_file()); let mut back: Vec<Back> = vec![]; let mut kept = 0usize; let mut out = Applied::default();
     let r = (|| -> Result<(), String> {
         for (p, e) in &plan.texts {
             let t = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", base(p)))?; let (s, n) = super::lsp_files::apply_edits(&t, e);
@@ -93,7 +100,7 @@ pub fn apply_here(root: &str, plan: &Plan, guest: &str) -> Result<Applied, Strin
         let clear = |p: &str, over: bool, skip: bool, back: &mut Vec<Back>| -> Result<bool, String> { if !Path::new(p).exists() { return Ok(true) } if over { back.push(Back::Untrash(super::xfer::trash(&[p.to_string()])?)); return Ok(true) } if skip { Ok(false) } else { Err(format!("{} exists already", base(p))) } };
         for f in &plan.files {
             match f {
-                FileOp::Create { path, text, over, skip } => { if !clear(path, *over, *skip, &mut back)? { continue } super::xfer::new_file(path)?; back.push(Back::Remove(path.clone())); if !text.is_empty() { super::fsx::write_file(path, text)?; } out.made.push(path.clone()); }
+                FileOp::Create { path, text, over, skip, .. } => { if !clear(path, *over, *skip, &mut back)? { continue } super::xfer::new_file(path)?; back.push(Back::Remove(path.clone())); if !text.is_empty() { super::fsx::write_file(path, text)?; } out.made.push(path.clone()); }
                 FileOp::Rename { from, to, over, skip } => { let same = from.to_lowercase() == to.to_lowercase(); if !same && !clear(to, *over, *skip, &mut back)? { continue } super::xfer::rename(from, to).map_err(|e| format!("{}: {e}", base(from)))?; back.push(Back::Rename { from: from.clone(), to: to.clone() }); out.moved.push((from.clone(), to.clone())); }
                 FileOp::Delete { path, all, skip } => {
                     let p = Path::new(path); if !p.exists() { if *skip { continue } return Err(format!("{} is not there", base(path))) }
@@ -167,6 +174,17 @@ mod tests {
         assert_eq!((a.places, a.moved.len(), a.made.len(), a.gone.len()), (2, 1, 1, 1)); assert_eq!(read("Models/Person.php").as_deref(), Some("<?php class Person {}\n")); assert_eq!(read("a.php").as_deref(), Some("<?php new Person;\n")); assert_eq!(read("new.php").as_deref(), Some("<?php\n")); assert!(read("old.php").is_none() && read("User.php").is_none());
         let (moved, left) = undo_here(a.undo.unwrap(), "").unwrap(); assert!(left.is_empty(), "{left:?}"); assert_eq!(moved, [(f("Models/Person.php"), f("User.php"))]);
         assert_eq!((read("User.php").as_deref(), read("a.php").as_deref(), read("old.php").as_deref(), read("new.php")), (Some("<?php class User {}\n"), Some("<?php new User;\n"), Some("x"), None)); assert!(undo_here(a.undo.unwrap(), "").is_err(), "once");
+        let _ = std::fs::remove_dir_all(Path::new(&r).parent().unwrap());
+    }
+    /// "Make this file unless it is there, then change it": the changes come into the file that is there.
+    #[test]
+    fn a_file_made_unless_it_is_there_is_changed_when_it_is() {
+        trash_of_tests(); let r = dir("there"); let f = |n: &str| format!("{r}/{n}"); let u = |n: &str| super::super::lsp::uri_of(&f(n)); let read = |n: &str| std::fs::read_to_string(f(n)).unwrap();
+        std::fs::write(f("a.ts"), "let a = 1 + 2;\n").unwrap(); let make = |n: &str| json!({"kind": "create", "uri": u(n), "options": {"ignoreIfExists": true}});
+        let e = json!({"documentChanges": [make("a.ts"), {"textDocument": {"uri": u("a.ts"), "version": null}, "edits": [at(0, 8, 13, "x")]}, make("b.ts"), {"textDocument": {"uri": u("b.ts"), "version": null}, "edits": [at(0, 0, 0, "new\n")]}]});
+        let p = plan(&e); assert_eq!(p.clone().there(&|p| p.ends_with("a.ts")).texts.len(), 1, "an open file: its editor's");
+        let a = apply_here(&r, &p, "").unwrap(); assert_eq!((read("a.ts").as_str(), read("b.ts").as_str(), a.places, a.made), ("let a = x;\n", "new\n", 1, vec![f("b.ts")]));
+        undo_here(a.undo.unwrap(), "").unwrap(); assert_eq!(read("a.ts"), "let a = 1 + 2;\n"); assert!(!Path::new(&f("b.ts")).exists());
         let _ = std::fs::remove_dir_all(Path::new(&r).parent().unwrap());
     }
     /// One step that cannot be done: nothing is changed, and it is said. Nothing outside the project is made, moved or deleted.

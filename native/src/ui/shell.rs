@@ -61,6 +61,8 @@ pub struct Workspace {
     pub snaps: u64,
     /// what had the keyboard when Find Action opened (its Edit commands go there)
     pub focus_before: Option<gpui_kit::FocusHandle>,
+    /// what had the keyboard when a box over the window opened: it has it again when the box goes
+    pub kb_before: Option<gpui_kit::WeakFocusHandle>,
     /// the terminal's row of keys (Esc, Tab, ^C, arrows, Paste…) is shown
     pub term_keys: bool,
     pub tree: TreeState,
@@ -344,7 +346,7 @@ impl Workspace {
         let mut w = Workspace { snaps: 0, parts: Default::default(), term_drawn: Default::default(), wins: Default::default(), opener: Default::default(), mdv: Default::default(), saver, pkg: Default::default(), dbg: Default::default(), editx: Default::default(), acts: Default::default(), sug: Default::default(), par: Default::default(), sem: Default::default(), go: Default::default(), says: Default::default(), inst: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: crate::ui::chat::logic::Live { plan_book, drafts, ..Default::default() }, claude_up: Default::default(), panes_ui: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, focus_later: None,
-            term_ask: None, terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, layers_cover: false, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, cs_stop_ask: None, team_dlg: None, dd: None, copy_ask: None, commit_files: None, commit_amend: false, task_form: None, task_trouble: None, task_gone: None, set_search: None, retheme: false, taking_back: Default::default(), sys_light, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, popup_shown: None, run_info: Default::default() };
+            term_ask: None, terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, layers_cover: false, kb_before: None, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, cs_stop_ask: None, team_dlg: None, dd: None, copy_ask: None, commit_files: None, commit_amend: false, task_form: None, task_trouble: None, task_gone: None, set_search: None, retheme: false, taking_back: Default::default(), sys_light, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, popup_shown: None, run_info: Default::default() };
         w.search_settings_changed();
         // database connections: this Mac's store
         w.db_refresh_store();
@@ -1582,6 +1584,13 @@ impl Workspace {
         // once this frame is drawn: a popup with a box of its own has the keyboard by then)
         if self.layers_cover && !was {
             cx.spawn_in(window, async move |w, cx| { let _ = w.update_in(cx, |w, window, cx| if w.layers_cover && let Some(f) = w.wins.root_focus.clone() && !f.contains_focused(window, cx) { window.focus(&f, cx); }); }).detach();
+        }
+        // it went and took the keyboard with it: back to what had it before, else to the open file
+        if was && !self.layers_cover {
+            cx.spawn_in(window, async move |w, cx| { let _ = w.update_in(cx, |w, window, cx| {
+                let before = w.kb_before.take().and_then(|f| f.upgrade()); if w.layers_cover || w.overlay.is_some() || w.wins.root_focus.as_ref().is_some_and(|f| f.contains_focused(window, cx)) { return }
+                match before { Some(f) => window.focus(&f, cx), None => w.focus_active(window, cx) }
+            }); }).detach();
         }
         v.extend(self.sug_view(&t, window, cx));
         v.extend(self.par_view(&t, window, cx));

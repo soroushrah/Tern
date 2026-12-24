@@ -1,6 +1,6 @@
 //! (0.18.2) By hand: Tern's window (off the screen) with the real engines on a real project. `TERN_REAL_WINDOW=steps.json
 //! TERN_SERVERS_DIR=… <test binary> real_engines_in_the_window --ignored`; what each step showed is in `steps.json.out`.
-//! `{root, settings?, steps: [{open: "a.php"} | {at: "text|more"} | {type: "x"} | {press: "enter"} | {list: "label"} | {accept: "label"} | {params: true} |
+//! `{root, settings?, steps: [{open: "a.php"} | {at: "text|more"} | {sel: "te|xt mo|re"} | {act: "ExtractMethod"} | {type: "x"} | {press: "enter"} | {list: "label"} | {accept: "label"} | {params: true} |
 //! {run: "GotoDeclaration"} | {rename: "new"} | {problems: true} | {hits: true} | {save: true} | {choose: ["py", "basedpyright"]} | {engines: true} | {wait: ms} | {line: true} | {text: true} | {sh: "cmd"}]}`
 use crate::ui::shell::Workspace;
 use crate::uitests::*;
@@ -28,6 +28,12 @@ impl W {
         match k.as_str() {
             "open" => { self.open(cx, word); json!(self.path(cx) == word || self.path(cx).ends_with(word)) }
             "at" => { let t = self.text(cx); let Some(i) = t.find(&word.replace('|', "")) else { return json!("text not found") }; let p = self.path(cx); caret_to(cx, self.h, &self.ws, &p, i + word.find('|').unwrap_or(word.len())); json!(true) }
+            // (selected: what stands between the two `|`)
+            "sel" => { let t = self.text(cx); let Some(i) = t.find(&word.replace('|', "")) else { return json!("text not found") }; let p = self.path(cx); let (a, b) = (word.find('|').unwrap(), word.rfind('|').unwrap() - 1); let st = cx.read(|cx| self.ws.read(cx).editors.docs[&p].state.clone()); cx.update_window(self.h, |_, window, cx| st.update(cx, |s, cx| { s.focus(window, cx); s.set_selected_range(i + a..i + b, cx); })).unwrap(); frame(cx, self.h); json!(true) }
+            // (a command that lists the engine's actions: run, its first one taken; what is new in the text)
+            "act" => { let was = self.text(cx); cx.update(|cx| self.ws.update(cx, |w, cx| { w.toast = None; w.toast_undo = None; cx.notify(); })); let id = word.to_string(); cx.update_window(self.h, |_, window, cx| self.ws.update(cx, |w, cx| w.run_keymap_action(&id, window, cx))).unwrap();
+                let ms = self.until(cx, secs, |cx| self.text(cx) != was || !self.toast(cx).is_empty() || crate::ui::codeacts::asked().is_some_and(|a| a.found())); if self.text(cx) == was && self.toast(cx).is_empty() { press(cx, self.h, "enter"); self.until(cx, 5, |cx| self.text(cx) != was || !self.toast(cx).is_empty()); }
+                for _ in 0..20 { self.tick(cx); } let now = self.text(cx); let old: std::collections::HashSet<&str> = was.lines().collect(); json!({"ms": ms, "said": self.toast(cx), "new": now.lines().filter(|l| !old.contains(l)).map(str::trim).collect::<Vec<_>>(), "lines": now.lines().count() as i64 - was.lines().count() as i64}) }
             "type" => { let t = Instant::now(); for c in word.chars() { if c == '\n' { press(cx, self.h, "enter"); } else { input(cx, self.h, &c.to_string()); } self.tick(cx); } json!(t.elapsed().as_millis() as u64) }
             "press" => { press(cx, self.h, word); json!(true) }
             "list" => { let ms = self.until(cx, secs, |cx| self.labels(cx).iter().any(|l| l == word || l.starts_with(&format!("{word}(")))); let l = self.labels(cx); json!({"ms": ms, "place": l.iter().position(|l| l == word || l.starts_with(&format!("{word}("))), "n": l.len(), "first": l.into_iter().take(5).collect::<Vec<_>>()}) }

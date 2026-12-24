@@ -544,6 +544,9 @@ fn add_conn(_p: &Arc<Proj>, live: &Arc<Live>, r: Box<dyn Read + Send>, w: Box<dy
     }).ok();
     c
 }
+/// How long a debugger may take until it is ready. Delve builds the program first (the first time with all of Go's own library, a large
+/// project for minutes): it is waited for as a build is, until the person stops it.
+fn ready_in(adapter: &str, request: &str) -> Duration { Duration::from_secs(if adapter == "go" && request == "launch" { 3600 } else { 30 }) }
 /// initialize, launch / attach, the breakpoints, configurationDone: the standard order (the debugger's `initialized`
 /// can come before or after the launch request is sent, as debugpy does).
 fn configure(p: &Arc<Proj>, live: &Arc<Live>, conn: &Arc<Conn>, request: &str, args: Value, main: bool) -> Result<(), String> {
@@ -553,7 +556,7 @@ fn configure(p: &Arc<Proj>, live: &Arc<Live>, conn: &Arc<Conn>, request: &str, a
     if main { p.sess_edit(&live.id, |s| s.caps = caps.clone()); }
     let rx = conn.ask(request, args);
     // the launch's answer can come first (an error, or a debugger that sends `initialized` after it)
-    let until = Instant::now() + Duration::from_secs(30);
+    let most = ready_in(&live.prep.adapter, request); let until = Instant::now() + most;
     let mut launched: Option<Value> = None;
     while !conn.wait_initialized(Duration::from_millis(200)) {
         if launched.is_none() { if let Ok(m) = rx.try_recv() { if !m["success"].as_bool().unwrap_or(false) { return answer(m, request).map(|_| ()) } launched = Some(m); } }
@@ -563,7 +566,7 @@ fn configure(p: &Arc<Proj>, live: &Arc<Live>, conn: &Arc<Conn>, request: &str, a
             return Err(format!("The debugger ended while starting{}", live.errs.lock().unwrap().back().map(|e| format!(": {e}")).unwrap_or_default()))
         }
         if live.stop.load(Ordering::Relaxed) { return Ok(()) }
-        if Instant::now() > until { return Err("The debugger did not get ready (no initialized event in 30 s)".into()) }
+        if Instant::now() > until { return Err(format!("The debugger did not get ready in {} seconds", most.as_secs())) }
     }
     send_all_breakpoints(p, conn);
     if conn.caps.lock().unwrap()["exceptionBreakpointFilters"].is_array() { let _ = conn.request("setExceptionBreakpoints", json!({"filters": []}), REQ_WAIT); }
@@ -1258,7 +1261,7 @@ pub(crate) mod tests {
     }
     fn until(root: &str, what: &str, f: impl Fn(&State) -> bool) -> State {
         let p = proj(root); let t0 = Instant::now(); let mut rev = 0;
-        loop { let st = p.wait(rev, Duration::from_millis(300), None); rev = st.rev; if f(&st) { return st } assert!(t0.elapsed() < Duration::from_secs(20), "never: {what}; state {:#?}", st); }
+        loop { let st = p.wait(rev, Duration::from_millis(300), None); rev = st.rev; if f(&st) { return st } assert!(t0.elapsed() < Duration::from_secs(if std::env::var("TERN_REAL_DAP").is_ok() { 90 } else { 20 }), "never: {what}; state {:#?}", st); }
     }
     fn stopped_at(root: &str, line: u32) -> State { until(root, &format!("stopped at {line}"), |s| s.stopped() && s.sess.as_ref().unwrap().read && s.sess.as_ref().unwrap().at.as_ref().is_some_and(|a| a.1 == line)) }
 
@@ -1477,6 +1480,43 @@ pub(crate) mod tests {
         assert!(st.console.iter().any(|l| l.text.contains("y=42")), "the program's output: {:?}", st.console);
         assert_eq!(st.sess.as_ref().unwrap().exit, Some(0));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_debugger_that_builds_first_is_waited_for() { assert!(ready_in("go", "launch") >= Duration::from_secs(1800)); assert_eq!((ready_in("go", "attach").as_secs(), ready_in("py", "launch").as_secs()), (30, 30)); }
+    /// The real debuggers of PHP, Python and Go (by hand: TERN_REAL_DAP=1, TERN_DEBUGGERS_DIR = where they were set up, TERN_SERVERS_DIR
+    /// for Tern's own Go): each on a program of its own, with the configuration Tern makes by itself for the open file.
+    #[test]
+    #[ignore]
+    fn real_debuggers_of_php_python_and_go() {
+        if std::env::var("TERN_REAL_DAP").ok().as_deref() != Some("1") { return }
+        let only = std::env::var("TERN_REAL_DAP_ONLY").unwrap_or_default(); let mut bad = vec![];
+        for (lang, name, text, line, a, b, sum, printed) in [
+            ("py", "main.py", "def add(a, b):\n    s = a + b\n    return s\n\ntotal = 40\nprint('y=%d' % add(total, 2))\n", 2u32, "a", "b", "a + b", "y=42"),
+            ("php", "main.php", "<?php\nfunction add($a, $b) {\n    $s = $a + $b;\n    return $s;\n}\n$total = 40;\necho 'y=' . add($total, 2) . \"\\n\";\n", 3, "$a", "$b", "$a + $b", "y=42"),
+            ("go", "main.go", "package main\n\nimport \"fmt\"\n\nfunc add(a, b int) int {\n\ts := a + b\n\treturn s\n}\n\nfunc main() {\n\ttotal := 40\n\tfmt.Printf(\"y=%d\\n\", add(total, 2))\n}\n", 6, "a", "b", "a + b", "y=42"),
+        ] {
+            if !only.is_empty() && only != lang { continue }
+            // (without its Developer Mode macOS asks for a password in a window of its own: never from a test)
+            if lang == "go" && cfg!(target_os = "macos") && !std::process::Command::new("/usr/sbin/DevToolsSecurity").arg("-status").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("enabled")) { eprintln!("go: not tried, macOS would ask for a password"); continue }
+            let d = std::env::temp_dir().join(format!("tern-dap-real-{lang}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+            let root = std::fs::canonicalize(&d).unwrap().to_string_lossy().to_string(); let file = format!("{root}/{name}"); std::fs::write(&file, text).unwrap(); if lang == "go" { std::fs::write(format!("{root}/go.mod"), "module x\n\ngo 1.22\n").unwrap(); }
+            let (cfgs, _) = ad::configs(Path::new(&root), Some(&file)); eprintln!("{lang}: {:?}", cfgs.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
+            let Some(cfg) = cfgs.iter().filter(|c| c.lang == lang).find(|c| lang != "php" || c.name == "PHP: current script").map(|c| c.name.clone()) else { bad.push(format!("{lang}: no configuration")); continue };
+            let t0 = Instant::now(); toggle(&root, &file, line); if let Err(e) = start(&root, Some(&cfg), None, Some(&file), None, None) { bad.push(format!("{lang}: {e}")); continue }
+            let st = until(&root, "stopped", |s| (s.stopped() && s.sess.as_ref().unwrap().read) || s.sess.as_ref().is_some_and(|x| matches!(x.status.as_str(), "failed" | "ended"))); let s = st.sess.clone().unwrap();
+            if s.status != "stopped" { bad.push(format!("{lang}: {} {} {:?}", s.status, s.text, st.console)); continue }
+            eprintln!("{lang}: {cfg}: stopped after {} ms at {:?}, frames {:?}", t0.elapsed().as_millis(), s.at, s.frames.iter().map(|f| f.name.clone()).collect::<Vec<_>>());
+            let has = |n: &str, v: &str| s.vars.values().flatten().any(|x| x.name == n && x.value == v); if !(has(a, "40") && has(b, "2")) { bad.push(format!("{lang}: {:?}", s.vars)); }
+            for how in ["watch", "repl"] { match evaluate(&root, sum, how) { Ok(v) if v.value == "42" => {} v => bad.push(format!("{lang} {how}: {v:?}")) } }
+            command(&root, "next", None).unwrap(); until(&root, "the next line", |s| s.stopped() && s.sess.as_ref().unwrap().read && s.sess.as_ref().unwrap().at.as_ref().is_some_and(|a| a.1 == line + 1));
+            command(&root, "stepOut", None).unwrap(); if lang == "php" { let st = until(&root, "what it returns", |s| s.stopped() && s.sess.as_ref().unwrap().read && s.sess.as_ref().unwrap().vars.values().flatten().any(|v| v.name == "$__RETURN_VALUE")); drop(st); }
+            else { until(&root, "out", |s| s.stopped() && s.sess.as_ref().unwrap().read && s.sess.as_ref().unwrap().at.as_ref().is_some_and(|a| a.1 > line + 1)); }
+            command(&root, "continue", None).unwrap(); let st = until(&root, "ended", |s| s.sess.as_ref().is_some_and(|x| x.status == "ended"));
+            if !st.console.iter().any(|l| l.text.contains(printed)) { bad.push(format!("{lang}: the program's output: {:?}", st.console)); }
+            eprintln!("{lang}: ended with {:?} after {} ms", st.sess.as_ref().unwrap().exit, t0.elapsed().as_millis()); let _ = std::fs::remove_dir_all(&d);
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     /// The debug keys of each preset: VS Code's and Zed's F5 / ⇧F5 / ⇧⌘F5 / F9 / F10 / F11 / ⇧F11, JetBrains' ⌃D / ⌘F8 /

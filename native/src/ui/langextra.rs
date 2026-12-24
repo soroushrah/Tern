@@ -54,10 +54,7 @@ impl CodeActionProvider for ExtraActions {
         let ws = self.ws.clone();
         window.spawn(cx, async move |cx| {
             let Some(srv) = srv else { return Ok(()) };
-            let mut action = action;
-            if action.edit.is_none() && action.command.is_none() { if let Ok(Ok(v)) = srv.request("codeAction/resolve", serde_json::to_value(&action).unwrap_or_default()).await { if let Ok(a) = serde_json::from_value::<CodeAction>(v) { action = a; } } }
-            if let Some(edit) = &action.edit { let e = serde_json::to_value(edit).unwrap_or_default(); cx.update(|window, cx| { let _ = ws.update(cx, |w, cx| { w.apply_workspace_edit(&e, window, cx); cx.notify(); }); })?; }
-            if let Some(c) = &action.command { let _ = srv.request("workspace/executeCommand", json!({"command": c.command, "arguments": c.arguments})).await; }
+            crate::ui::lspui::carry_out(srv, action, ws, cx).await?;
             Ok(())
         })
     }

@@ -396,7 +396,8 @@ pub fn prepare(cfg: &Value, ctx: &Ctx, path_env: &str) -> Result<Prepared, Strin
         None => return Err(format!("Tern has no debugger for \"type\": \"{ty}\" (it has: Node, Python, PHP, Go, Rust / C / C++ / Swift)")),
     };
     // (numbers and true / false in `env` are values too; null takes a variable away)
-    for v in a["env"].as_object_mut().into_iter().flat_map(|o| o.values_mut()) { if v.is_number() || v.is_boolean() { *v = json!(v.to_string()); } }
+    // (`get_mut`: an index would put `"env": null` there, which debugpy refuses)
+    for v in a.get_mut("env").and_then(Value::as_object_mut).into_iter().flat_map(|o| o.values_mut()) { if v.is_number() || v.is_boolean() { *v = json!(v.to_string()); } }
     let build = a.get("ternBuild").and_then(|b| b.as_array()).map(|b| b.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>()).filter(|b| !b.is_empty());
     let cargo = a.get("cargo").map(|c| c["args"].as_array().map(|x| x.iter().filter_map(|s| s.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_else(|| vec!["build".into()]));
     let cargo_filter = a["cargo"]["filter"].clone();
@@ -668,6 +669,7 @@ mod tests {
         for n in ["projectFolder", "workspaceFolder", "workspaceRoot"] { assert_eq!(go(base("program", json!(format!("${{{n}}}/x.js")))).unwrap().args["program"], format!("{root}/x.js"), "{n}"); }
         assert_eq!(go(base("program", json!("${HOME}/x.js"))).unwrap().args["program"], "/home/me/x.js");
         // numbers and true / false in `env` are values too
+        let p = go(json!({"type": "python", "request": "launch", "name": "Py", "program": "a.py"})).unwrap(); assert!(!p.args.as_object().unwrap().values().any(|v| v.is_null()), "nothing is sent that was not said: {}", p.args);
         let p = go(base("env", json!({"PORT": 3000, "DEBUG": true, "NAME": "x"}))).unwrap(); assert_eq!((p.args["env"]["PORT"].as_str(), p.args["env"]["DEBUG"].as_str(), p.args["env"]["NAME"].as_str()), (Some("3000"), Some("true"), Some("x")), "{}", p.args);
         // a task before it that must not be run is known as such
         std::fs::write(d.join(".tern/tasks.json"), r#"{"tasks": [{"name": "clean", "command": "rm -rf ${fileDirname}/dist"}]}"#).unwrap();

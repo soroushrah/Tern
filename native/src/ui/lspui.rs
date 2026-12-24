@@ -170,19 +170,27 @@ impl CodeActionProvider for Provider {
         let (hub, root, path, tx, ws) = (self.hub.clone(), self.root.clone(), self.path.clone(), self.tx.clone(), self.ws.clone());
         window.spawn(cx, async move |cx| {
             let srv = hub.server_soon(&root, &path, &tx);
-            let mut action = action;
-            if action.edit.is_none() && action.command.is_none() {
-                if let Some(srv) = match srv { Some(s) => s.get().await, None => None } {
-                    if let Ok(Ok(v)) = srv.request("codeAction/resolve", serde_json::to_value(&action).unwrap_or_default()).await { if let Ok(a) = serde_json::from_value::<CodeAction>(v) { action = a; } }
-                }
-            }
-            if let Some(edit) = &action.edit { let e = serde_json::to_value(edit).unwrap_or_default(); cx.update(|window, cx| { let _ = ws.update(cx, |w, cx| { w.apply_workspace_edit(&e, window, cx); cx.notify(); }); })?; }
-            if let Some(c) = &action.command {
-                if let Some(srv) = hub.server_soon(&root, &path, &tx) { if let Some(srv) = srv.get().await { let _ = srv.request("workspace/executeCommand", json!({"command": c.command, "arguments": c.arguments})).await; } }
-            }
+            if let Some(srv) = match srv { Some(s) => s.get().await, None => None } { carry_out(srv, action, ws, cx).await?; }
             Ok(())
         })
     }
+}
+/// A chosen action of an engine is done: its edit, asked for when it did not come with it (also when it has a command: TypeScript's
+/// refactorings have both), then its command. One that does nothing says so.
+pub async fn carry_out(srv: std::sync::Arc<lsp::Server>, action: CodeAction, ws: gpui_kit::WeakEntity<Workspace>, cx: &mut gpui_kit::AsyncWindowContext) -> anyhow::Result<()> {
+    let (mut action, mut err) = (action, None); let title = action.title.clone();
+    let whole = action.edit.is_none() && (action.command.is_none() || action.data.is_some());
+    if whole { match srv.request("codeAction/resolve", serde_json::to_value(&action).unwrap_or_default()).await { Ok(Ok(v)) => if let Ok(a) = serde_json::from_value::<CodeAction>(v) { action = a; }, Ok(Err(e)) => err = Some(e), Err(_) => {} } }
+    if let Some(edit) = &action.edit { let e = serde_json::to_value(edit).unwrap_or_default(); cx.update(|window, cx| { let _ = ws.update(cx, |w, cx| { w.apply_workspace_edit(&e, window, cx); cx.notify(); }); })?; }
+    // (asked of the window, not of the engine: the new name is to be typed)
+    if let Some(c) = action.command.as_ref().filter(|c| c.command == "editor.action.rename") {
+        let at = c.arguments.as_ref().and_then(|a| a.first()).map(|a| if a.is_array() { a.clone() } else { serde_json::Value::Array(c.arguments.clone().unwrap_or_default()) }).and_then(|a| Some((a[0].as_str().map(lsp::path_of)?, a[1]["line"].as_u64()? as usize, a[1]["character"].as_u64()? as u32)));
+        if let Some((f, l, ch)) = at { cx.update(|window, cx| { let _ = ws.update(cx, |w, cx| if w.project().and_then(|p| p.active.as_deref()) == Some(f.as_str()) { w.jump_in(&f, Jump::At(l + 1, ch), window, cx); w.run_keymap_action("RenameElement", window, cx); }); })?; }
+        return Ok(())
+    }
+    if let Some(c) = &action.command { if let Ok(Err(e)) = srv.request("workspace/executeCommand", json!({"command": c.command, "arguments": c.arguments})).await { err.get_or_insert(e); } }
+    if action.edit.is_none() && (action.command.is_none() || err.is_some()) { let t = err.unwrap_or_else(|| format!("{} changed nothing for “{title}”", srv.label)); cx.update(|_, cx| { let _ = ws.update(cx, |w, cx| w.flash(&t, cx)); })?; }
+    Ok(())
 }
 /// An engine's actions at a place. A family of them is asked for by its kinds first (some engines work those out only then); nothing
 /// of it: whatever it has there (others name no kinds).

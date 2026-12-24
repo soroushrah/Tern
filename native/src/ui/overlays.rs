@@ -52,6 +52,7 @@ impl Workspace {
         let (kind, tab) = match kind { "classes" | "files" | "symbols" | "text" | "actions" | "recent" => ("search", kind), k => (k, "all") };
         // (what had the keyboard: Find Action's Edit commands go there)
         if kind == "search" { self.focus_before = window.focused(cx); }
+        if self.overlay.is_none() { self.kb_before = window.focused(cx).map(|f| f.downgrade()); }
         if kind == "run" { self.task_gone = None; self.load_run_info(cx); }
         // (0.13.0) Switch Project lists Recent too: folders gone are looked for (in the background)
         if kind == "switcher" { self.recent_check_gone(cx); }

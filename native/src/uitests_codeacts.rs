@@ -66,6 +66,15 @@ fn each_command_shows_only_its_own_actions(cx: &mut TestAppContext) {
     // it has none of these: said, once
     std::fs::write(m.bin.as_ref().unwrap().with_file_name("answers.json"), json!({"textDocument/codeAction": [act("Import class", "quickfix")]}).to_string()).unwrap();
     m.at(cx, "$a = 1"); press(cx, m.h, "cmd-n"); m.is(cx, "the word", |cx| toast(cx, &m.ws) == "Nothing to generate here"); press(cx, m.h, "cmd-alt-m"); m.is(cx, "the word", |cx| toast(cx, &m.ws) == "Select the code to extract first");
+    // one with a command whose edit is only told when it is chosen (TypeScript's); one that comes to nothing says so
+    let late = |title: &str| json!({"title": title, "kind": "refactor.extract", "data": 7, "command": {"title": "", "command": "x.done", "arguments": []}}); let u = crate::core::lsp::uri_of(&m.path);
+    let whole = json!({"title": "Extract variable", "kind": "refactor.extract", "command": {"title": "", "command": "editor.action.rename", "arguments": [[u, {"line": 0, "character": 9}]]}, "edit": {"documentChanges": [{"kind": "create", "uri": u, "options": {"ignoreIfExists": true}}, {"textDocument": {"uri": u, "version": null}, "edits": [{"range": {"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 5}}, "newText": " // Extract variable"}]}]}});
+    let set = |a: serde_json::Value, r: serde_json::Value| std::fs::write(m.bin.as_ref().unwrap().with_file_name("answers.json"), json!({"textDocument/codeAction": [a], "codeAction/resolve": r}).to_string()).unwrap();
+    let take = |cx: &mut TestAppContext| { m.at(cx, "$a = 1"); press(cx, m.h, "cmd-alt-v"); for _ in 0..200 { std::thread::sleep(std::time::Duration::from_millis(10)); cx.run_until_parked(); frame(cx, m.h); if crate::ui::codeacts::asked().is_some_and(|a| a.found()) { break } } cx.run_until_parked(); frame(cx, m.h); press(cx, m.h, "enter"); };
+    set(late("Extract variable"), whole); take(cx); m.is(cx, "the late edit", |cx| m.text(cx).starts_with("<?php // Extract variable\n")); m.is(cx, "its new name", |cx| cx.read(|cx| m.ws.read(cx).overlay.as_ref().is_some_and(|o| o.kind == "rename" && o.input.as_ref().unwrap().read(cx).value() == "Extract"))); press(cx, m.h, "escape"); assert!(m.overlay(cx).is_none() && cx.read(|cx| m.ws.read(cx).overlay.is_none())); press(cx, m.h, "cmd-z"); m.is(cx, "one Undo", |cx| !m.text(cx).contains("Extract variable"));
+    // (a box closed with Esc gives the keyboard back to the file)
+    m.at(cx, "$a = 1"); press(cx, m.h, "shift-f6"); assert_eq!(cx.read(|cx| m.ws.read(cx).overlay.as_ref().map(|o| o.kind.clone())).as_deref(), Some("rename")); press(cx, m.h, "escape"); input(cx, m.h, "7"); assert!(m.text(cx).contains("$a = 17"), "{}", m.text(cx)); press(cx, m.h, "cmd-z");
+    let mut none = late("Extract variable"); none.as_object_mut().unwrap().remove("command"); set(none.clone(), none); take(cx); m.is(cx, "the word", |cx| toast(cx, &m.ws).contains("changed nothing for “Extract variable”"));
     // Move: what the engine cannot move is the file
     press(cx, m.h, "f6"); m.is(cx, "Move to…", |cx| cx.read(|cx| m.ws.read(cx).files.mover.as_ref().is_some_and(|x| x.0 == [m.path.clone()])));
 }
