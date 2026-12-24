@@ -134,6 +134,8 @@ pub fn language_of(path: &str) -> (&'static str, &'static str) {
 }
 
 /// File kinds and their badges (src/lib/editor.ts kindOf + BADGES).
+/// The start of a small text file (None: not there, or no text).
+pub fn read_head(p: &std::path::Path, most: u64) -> Option<String> { use std::io::Read; let mut s = vec![]; std::fs::File::open(p).ok()?.take(most).read_to_end(&mut s).ok()?; Some(String::from_utf8_lossy(&s).into_owned()) }
 pub fn kind_of(path: &str) -> &'static str {
     let n = path.rsplit('/').next().unwrap_or("").to_lowercase();
     if n.ends_with(".blade.php") { return "blade" }

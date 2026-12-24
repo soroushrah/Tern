@@ -10,7 +10,7 @@
 //! lldb-dap (the Mac's developer tools, or `lldb-dap` / `lldb-vscode` on a Linux server's PATH; else CodeLLDB's release).
 use crate::core::installs;
 use crate::core::jsonlist;
-use crate::core::lsp_recipes::{self, Asset, Install, Pack, Recipe, GO, NODE, PYTHON};
+use crate::core::lsp_recipes::{self, Asset, Install, Pack, Recipe, GO, GO_DELVE, NODE, PYTHON};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -48,7 +48,7 @@ pub const ADAPTERS: &[Adapter] = &[
     Adapter { id: "php", label: "PHP Debug (Xdebug)", language: "PHP", types: &["php"],
         recipe: Recipe { id: "php-debug", group: "php-debug", language: "PHP", label: "PHP Debug", bins: &[], install: Install::Download(PHP_DEBUG), runtime: Some(NODE), note: "" } },
     Adapter { id: "go", label: "Delve", language: "Go", types: &["go"],
-        recipe: Recipe { id: "delve", group: "delve", language: "Go", label: "Delve", bins: &[("dlv", &[])], install: Install::Go("github.com/go-delve/delve/cmd/dlv@v1.28.0"), runtime: Some(GO), note: "" } },
+        recipe: Recipe { id: "delve", group: "delve", language: "Go", label: "Delve", bins: &[("dlv", &[])], install: Install::Go("github.com/go-delve/delve/cmd/dlv@v1.28.0"), runtime: Some(GO_DELVE), note: "" } },
     Adapter { id: "lldb", label: "LLDB (lldb-dap)", language: "Rust / C / C++ / Swift", types: &["lldb-dap", "lldb", "codelldb", "cppdbg", "cppvsdbg", "swift", "rust"],
         recipe: Recipe { id: "codelldb", group: "codelldb", language: "Rust / C / C++", label: "CodeLLDB", bins: &[], install: Install::Download(CODELLDB), runtime: None, note: "" } },
     // (0.9.1) Java: java-debug inside the Java language helper (Eclipse JDT LS), which starts its debugger for a session

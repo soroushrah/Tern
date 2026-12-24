@@ -17,7 +17,8 @@ impl Reading {
 /// The engines that say when they read the project: until they said it is done, they are not taken for ready.
 fn tells(group: &str) -> bool { matches!(group, "php" | "go" | "rs" | "java" | "kt") }
 /// An engine that tells, and says nothing this long after its start, is taken for ready.
-const SILENT: Duration = Duration::from_secs(10);
+#[cfg(not(test))] const SILENT: Duration = Duration::from_secs(10);
+#[cfg(test)] const SILENT: Duration = Duration::from_millis(300);
 /// A reading that says nothing for this long is taken for over (its end was lost).
 const LOST: Duration = Duration::from_secs(900);
 struct Token { what: String, percent: Option<u32>, begun: bool, at: Instant }

@@ -103,13 +103,16 @@ pub fn definitions_here(root: &str, name: &str) -> Vec<Def> {
 /// column; `text` what its editor shows): the exact target first (a PHP class by Composer's rules, an import's file,
 /// core/resolve.rs), else every definition of the name in the project's symbols. Where the project is; waits.
 pub fn definitions_at(root: &str, path: &str, text: &str, line: u32, col: u32, word: &str) -> Vec<Def> {
-    let exact: Vec<Def> = match super::remote::split(root) {
+    let exact = exact_at(root, path, text, line, col); if !exact.is_empty() { return exact }
+    definitions(root, word)
+}
+/// (0.18.2) Only the exact target: nothing when only the name is known.
+pub fn exact_at(root: &str, path: &str, text: &str, line: u32, col: u32) -> Vec<Def> {
+    match super::remote::split(root) {
         Some((id, _)) => super::remote::call_as::<Vec<Def>>(root, "lsp_resolve", json!({"root": root, "path": path, "text": text, "line": line, "col": col}))
             .unwrap_or_default().into_iter().map(|d| Def { path: super::remote::join(id, &d.path), ..d }).collect(),
         None => super::resolve::at(root, path, text, line, col),
-    };
-    if !exact.is_empty() { return exact }
-    definitions(root, word)
+    }
 }
 
 /// Find Usages without a language server: the name as a whole word, case and all, in the project's files (Find in

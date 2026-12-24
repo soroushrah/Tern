@@ -67,7 +67,7 @@ pub fn from_web() -> Option<Saved> {
         projects.push(Project { own_copy: None, id: s("id").unwrap_or_else(super::store::uid), name: s("name").unwrap_or_default(), root: s("root").unwrap_or_default(), color: s("color").unwrap_or("#7aa2ff".into()),
             tabs, active: r["active"].as_str().map(String::from), expanded, sessions, active_session: s("activeSession"), terms: vec![], active_term: None,
             split: s("split").unwrap_or("1".into()), panes: p["panes"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
-            last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), editor_split: None, bookmarks: vec![], java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0, net: None, claude_key: None, gitignore_asked: vec![] });
+            last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), editor_split: None, bookmarks: vec![], go_tags: None, java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0, net: None, claude_key: None, gitignore_asked: vec![] });
     }
     let mut settings = Settings::default();
     if let Some(Ok(sv)) = m.get("tern.settings.v1").map(|t| serde_json::from_str::<Value>(t)) {

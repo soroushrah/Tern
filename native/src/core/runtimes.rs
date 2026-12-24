@@ -200,7 +200,9 @@ pub fn env_of(ch: &Choices, base_path: &str) -> Vec<(String, String)> {
     env
 }
 /// A PATH with a project's chosen runtimes first (language helpers: Node for npm-based ones).
-pub fn path_with(root: &str, base: &str) -> String { env_of(&real_choices(&chosen(root)), base).into_iter().find(|x| x.0 == "PATH").map(|x| x.1).unwrap_or_else(|| base.to_string()) }
+pub fn path_with(root: &str, base: &str) -> String { env_of(&real_choices(&chosen(root)), base).into_iter().find(|x| x.0 == "PATH").map(|x| x.1).unwrap_or_else(|| base.to_string()) + &terns_go() }
+/// (0.18.2) Tern's own Go, when the person had it set up: last, so any other Go comes first.
+fn terns_go() -> String { crate::core::lsp_recipes::go_bin().map(|d| format!(":{}", d.display())).unwrap_or_default() }
 
 /// The environment of a terminal tab, a Run task, a package command of a project folder (here): its chosen
 /// runtimes, and for builds (`build`: the JDK / Android SDK paths of Settings, or of an older Tern's project) the
@@ -470,6 +472,7 @@ fn find(kind: &str, root: &Path, pl: &Places) -> Vec<Found> {
             for b in brew { for p in starting(b, "go") { cands.push((p.join("bin/go"), "Homebrew")); } }
             for p in starting(&h.join("sdk"), "go") { cands.push((p.join("bin/go"), "go.dev")); }
             for p in dirs(&h.join(".asdf/installs/golang")) { cands.push((p.join("go/bin/go"), "asdf")); }
+            if let Some(d) = crate::core::lsp_recipes::go_bin() { cands.push((d.join("go"), "Tern")); }
             for (b, from) in cands { if b.is_file() { let v = gover(&b).or_else(|| if pl.run_versions { version_of(&b, &["version"]) } else { None }); f.add(b, v, from, true); } }
         }
         "rust" => {

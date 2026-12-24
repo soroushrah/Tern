@@ -17,7 +17,8 @@ pub struct Lang { pub lang: &'static str, pub lang_id: &'static str, pub group: 
 /// the server's name. `lang` is the group (what the other machine is asked for).
 pub fn lang_info(path: &str) -> Option<Lang> {
     let (lang_id, group) = super::lsp_recipes::lang_of(path)?;
-    let r = super::lsp_recipes::recipe(group)?;
+    // (0.18.2) named as the engine that is used there, where a language has several
+    let r = super::lsp_recipes::used_at(path, group).and_then(super::lsp_recipes::recipe_id).or_else(|| super::lsp_recipes::recipe(group))?;
     Some(Lang { lang: group, lang_id, group, label: r.label })
 }
 /// A server of another group a file is also given (Laravel LSP for PHP files in a Laravel project).
@@ -26,7 +27,7 @@ pub fn extra_info(root: &str, path: &str) -> Vec<Lang> {
     super::lsp_recipes::extra_groups(root, path).into_iter().filter_map(|g| super::lsp_recipes::recipe(g).map(|r| Lang { lang: g, lang_id: base.lang_id, group: g, label: r.label })).collect()
 }
 /// The groups whose servers run (Settings → Language servers): every recipe's.
-pub fn groups() -> impl Iterator<Item = &'static str> { super::lsp_recipes::RECIPES.iter().map(|r| r.group) }
+pub fn groups() -> impl Iterator<Item = &'static str> { super::lsp_recipes::groups() }
 /// (program, args) or Err("not-installed:<label>")
 #[allow(dead_code)]
 pub fn server_for(lang: &str, root: &str) -> Result<(PathBuf, Vec<String>), String> {
@@ -504,6 +505,9 @@ pub struct Hub { /** (0.18.2) who waits for a remote project's folder to be know
     /// (0.9.1) Settings → Editor "Rust: check with Clippy": rust-analyzer's `check.command` is `clippy` (its warnings as
     /// you save)
     pub rust_clippy: std::sync::atomic::AtomicBool,
+    /// (0.18.2) Go: hints in the text (off unless turned on), and each project's build tags
+    pub go_hints: std::sync::atomic::AtomicBool,
+    pub go_tags: Mutex<HashMap<String, String>>,
     /// the diagnostics of every file, per server (the Problems list; an editor shows all of a file's)
     pub diags: Mutex<HashMap<String, HashMap<String, Vec<lsp_types::Diagnostic>>>>,
     /// when a server was found missing or failed to start (it is looked for again after a while: installed meanwhile,
@@ -534,6 +538,15 @@ pub fn rust_clippy_on(s: &mut super::lsp_recipes::Start) {
     s.settings["rust-analyzer"]["check"] = check["check"].clone();
     match s.init.as_mut() { Some(i) if i.is_object() => { i["check"] = check["check"].clone(); } _ => s.init = Some(check) }
 }
+/// (0.18.2) gopls: hints in the text only when they are turned on (Settings), and the project's build tags: without them it reads no
+/// file behind a tag (`//go:build integration`), as Go itself does.
+pub fn go_settings(s: &mut super::lsp_recipes::Start, hints: bool, tags: &str) {
+    let mut g = json!({}); if hints { g["hints"] = json!({"parameterNames": true, "compositeLiteralFields": true}); }
+    let tags: Vec<&str> = tags.split([',', ' ']).filter(|t| !t.is_empty()).collect(); if !tags.is_empty() { g["buildFlags"] = json!([format!("-tags={}", tags.join(","))]); }
+    s.settings = json!({"gopls": g.clone()}); s.init = Some(g);
+}
+/// Which other servers a remote folder's files get, as its machine said (asked again when its engine is another one).
+static THERE: Mutex<Option<HashMap<String, Option<Vec<String>>>>> = Mutex::new(None);
 /// (0.9.1) A running helper whose runtime changed since it started: "Restart Eclipse JDT LS to use JDK 21?"
 #[derive(Clone, Debug, PartialEq)]
 pub struct RtChange { pub key: String, pub label: String, pub runtime: String, pub value: Option<String> }
@@ -612,7 +625,7 @@ impl Hub {
         #[cfg(not(test))] if self.off.load(Ordering::Relaxed) { return }
         let (me, root, tx) = (self.clone(), root.to_string(), tx.clone());
         std::thread::spawn(move || for (g, f) in super::lsp_project::langs(&root) {
-            let Some(r) = super::lsp_recipes::RECIPES.iter().find(|r| r.group == g) else { continue };
+            let Some(r) = super::lsp_recipes::recipe(&g) else { continue };
             let _ = me.start(&root, &f, Lang { lang: r.group, lang_id: r.group, group: r.group, label: r.label }, &tx, false);
         });
     }
@@ -625,11 +638,10 @@ impl Hub {
     }
     /// A project on another machine: which other servers its files get is asked there once (in the background).
     fn remote_extras(self: &Arc<Self>, root: &str, path: &str) -> Vec<Lang> {
-        static KNOWN: Mutex<Option<HashMap<String, Option<Vec<String>>>>> = Mutex::new(None);
         let Some(base) = lang_info(path) else { return vec![] };
         // (0.9.1) Laravel LSP for PHP, Ruff for Python: asked once per project and language
         if base.group != "php" && base.group != "py" { return vec![] }
-        let mut g = KNOWN.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
+        let mut g = THERE.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
         let key = format!("{root}::{}", base.group);
         match m.get(&key) {
             Some(Some(v)) => {
@@ -642,7 +654,7 @@ impl Hub {
             None => {
                 m.insert(key.clone(), None);
                 let (r, p) = (root.to_string(), path.to_string());
-                std::thread::spawn(move || { let v = super::remote::call_as::<Vec<String>>(&r, "lsp_extras", json!({"root": r, "path": p})).unwrap_or_default(); KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Some(v)); });
+                std::thread::spawn(move || { let v = super::remote::call_as::<Vec<String>>(&r, "lsp_extras", json!({"root": r, "path": p})).unwrap_or_default(); THERE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Some(v)); });
                 vec![]
             }
         }
@@ -659,7 +671,10 @@ impl Hub {
         // turned off in Settings
         if self.off_groups.lock().unwrap().contains(info.group) {
             let mut st = self.status.lock().unwrap();
-            if !matches!(st.get(&key).map(|x| &x.1), Some(Status::Off)) { st.insert(key.clone(), (info.label.to_string(), Status::Off)); drop(st); let _ = tx.unbounded_send(Event::Status(key, info.label.to_string(), Status::Off)); }
+            if !matches!(st.get(&key).map(|x| &x.1), Some(Status::Off)) { st.insert(key.clone(), (info.label.to_string(), Status::Off)); drop(st);
+                // (0.18.2) which engine it would be is known all the same: Blade files go to PHP's or to the Laravel helper by it
+                if super::lsp_recipes::has_choice(info.group) { let (me, root, folder) = (self.clone(), root.to_string(), folder.to_string()); std::thread::spawn(move || if let Ok(s) = me.look(&root, &folder, info) { me.found(&root, &folder, info.group, &s.bin); }); }
+                let _ = tx.unbounded_send(Event::Status(key, info.label.to_string(), Status::Off)); }
             return None
         }
         // missing or failed: looked for again after a while (installed meanwhile with brew or npm, the other Mac back)
@@ -676,22 +691,11 @@ impl Hub {
         // hover and completion; the open files are given to it when it runs (Status::Running)
         let (me, root, folder, tx, label) = (self.clone(), root.to_string(), folder.to_string(), tx.clone(), info.label);
         let remote = super::remote::is_remote(&root);
-        let java = self.java_home.lock().unwrap().get(&root).cloned().unwrap_or_default();
         std::thread::spawn(move || {
             let st = |s: Status| { if matches!(s, Status::Missing(_) | Status::Error(_) | Status::Off) { me.since.lock().unwrap().insert(key.clone(), std::time::Instant::now()); } me.status.lock().unwrap().insert(key.clone(), (label.to_string(), s.clone())); me.fail_waiters(&key); let _ = tx.unbounded_send(Event::Status(key.clone(), label.to_string(), s)); };
             // (stopped meanwhile: the project closed)
             let still = || matches!(me.status.lock().unwrap().get(&key).map(|x| x.1.clone()), Some(Status::Starting | Status::Installing(_)));
-            #[cfg(test)] let test_install = me.test_install.lock().unwrap().clone();
-            #[cfg(not(test))] let test_install: Option<(PathBuf, String)> = None;
-            let look = || -> Result<super::lsp_recipes::Start, String> {
-                if let Some(b) = &test_bin { return Ok(super::lsp_recipes::Start { bin: b.clone(), ..Default::default() }) }
-                if let Some((dir, path)) = &test_install { return super::lsp_recipes::find_under(info.group, &root, &folder, &java, dir, path) }
-                if !remote { return super::lsp_recipes::find_under(info.group, &root, &folder, &java, &super::lsp_recipes::servers_dir(), &super::lsp_recipes::login_path()) }
-                let v = super::remote::call(&root, "lsp_server", json!({"lang": info.lang, "root": folder, "top": root, "java_home": java}))?;
-                Ok(super::lsp_recipes::Start { bin: PathBuf::from(v[0].as_str().unwrap_or_default()), args: v[1].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(), init: Some(v[2].clone()).filter(|x| !x.is_null()), settings: v.get(3).cloned().unwrap_or(Value::Null), env: vec![],
-                    // (0.9.1; an older Tern there sends neither)
-                    note: v.get(4).and_then(|n| n.as_str()).map(str::to_string), rt: v.get(5).and_then(|r| serde_json::from_value(r.clone()).ok()) })
-            };
+            let look = || me.look(&root, &folder, info);
             let mut found = look();
             // (0.9.1) a copy passed over for its version: said (the helpers' menu, Settings)
             let note_of = |f: &Result<super::lsp_recipes::Start, String>| match f { Ok(s) => s.note.clone(), Err(e) => e.split_once(" — ").map(|x| x.1.to_string()) };
@@ -717,6 +721,9 @@ impl Hub {
                     }
                 }
             }
+            if let Ok(x) = &found { me.found(&root, &folder, info.group, &x.bin); }
+            // (0.18.2) by the name of the engine that was found, where a language has several
+            let info = Lang { label: found.as_ref().ok().filter(|_| super::lsp_recipes::has_choice(info.group) && test_bin.is_none()).and_then(|x| super::lsp_recipes::product_of(info.group, &x.bin)).map_or(info.label, |r| r.label), ..info };
             let mut start = match found {
                 Ok(x) => x,
                 Err(e) if e.starts_with("not-needed") => { st(Status::Off); return }
@@ -726,6 +733,7 @@ impl Hub {
             };
             if !still() { me.fail_waiters(&key); return }
             if info.group == "rs" && me.rust_clippy.load(Ordering::Relaxed) { rust_clippy_on(&mut start); }
+            if info.group == "go" { go_settings(&mut start, me.go_hints.load(Ordering::Relaxed), me.go_tags.lock().unwrap().get(&root).map_or("", String::as_str)); }
             match &start.rt { Some(rt) => { me.started_rt.lock().unwrap().insert(key.clone(), rt.clone()); } None => { me.started_rt.lock().unwrap().remove(&key); } }
             if remote {
                 // its group in the name: the other machine tells it about changes on its disk (`lsp-<group>-…`)
@@ -733,7 +741,7 @@ impl Hub {
                 let args: Vec<String> = start.args.clone();
                 match super::remote::proc_open(&tid, &folder, &start.bin.to_string_lossy(), &args) {
                     Ok((w, r)) => { let (id, _) = super::remote::split(&root).unwrap(); let host_root = super::remote::host_path(&folder);
-                        me.launch(key.clone(), info, Box::new(w), Box::new(r), None, Some((id.to_string(), tid)), &host_root, start.init, start.settings, &tx); }
+                        me.launch(key.clone(), info, Box::new(w), Box::new(r), None, Some((id.to_string(), tid)), &host_root, start.init, start.settings, &tx); me.start_next_to(&root, &folder, info.group, &tx); }
                     Err(e) => st(Status::Error(e)),
                 }
                 return
@@ -750,19 +758,62 @@ impl Hub {
                 loop { l.clear(); match (&mut r).take(64 << 10).read_until(b'\n', &mut l) { Ok(n) if n > 0 => {} _ => return } if let Some(me) = me.upgrade() { me.heard(&key, label, 4, &String::from_utf8_lossy(&l), vec![], None, &tx); } }
             }); }
             me.launch(key.clone(), info, Box::new(stdin), Box::new(stdout), Some(child), None, &folder, start.init, start.settings, &tx);
+            me.start_next_to(&root, &folder, info.group, &tx);
         });
         None
     }
+    /// What works next to an engine starts with it (ty next to Pyrefly, Ruff, the Laravel helper), not at the first question.
+    fn start_next_to(self: &Arc<Self>, root: &str, folder: &str, group: &str, tx: &UnboundedSender<Event>) {
+        let ext = match group { "py" => "py", "php" => "php", _ => return }; let path = format!("{folder}/_.{ext}");
+        let list = if super::remote::is_remote(root) { self.remote_extras(folder, &path) } else { extra_info(folder, &path) };
+        for i in list { let _ = self.start(root, folder, i, tx, false); }
+    }
+    /// Where a group's engine is for a folder of a project, on the project's machine. Waits.
+    fn look(&self, root: &str, folder: &str, info: Lang) -> Result<super::lsp_recipes::Start, String> {
+        use super::lsp_recipes::{find_under, login_path, servers_dir, Start};
+        let java = self.java_home.lock().unwrap().get(root).cloned().unwrap_or_default();
+        #[cfg(test)] { if let Some(b) = self.test_bin.lock().unwrap().clone() { return Ok(Start { bin: b, ..Default::default() }) }
+            if let Some((dir, path)) = self.test_install.lock().unwrap().clone() { return find_under(info.group, root, folder, &java, &dir, &path) } }
+        if !super::remote::is_remote(root) { return find_under(info.group, root, folder, &java, &servers_dir(), &login_path()) }
+        let v = super::remote::call(root, "lsp_server", json!({"lang": info.lang, "root": folder, "top": root, "java_home": java}))?;
+        Ok(Start { bin: PathBuf::from(v[0].as_str().unwrap_or_default()), args: v[1].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(), init: Some(v[2].clone()).filter(|x| !x.is_null()), settings: v.get(3).cloned().unwrap_or(Value::Null), env: vec![],
+            // (0.9.1; an older Tern there sends neither)
+            note: v.get(4).and_then(|n| n.as_str()).map(str::to_string), rt: v.get(5).and_then(|r| serde_json::from_value(r.clone()).ok()) })
+    }
+    /// (0.18.2) A tool was set up, removed, turned on or off, or another engine chosen: what runs and is no longer the one to use
+    /// stops, what is here and does not run starts. In the background.
+    pub fn tools_changed(self: &Arc<Self>, root: &str, tx: &UnboundedSender<Event>) {
+        let (me, root, tx) = (self.clone(), root.to_string(), tx.clone());
+        std::thread::spawn(move || {
+            let mut keys: Vec<String> = me.status.lock().unwrap().keys().chain(me.servers.lock().unwrap().keys()).filter(|k| super::lsp_project::parts(k).is_some_and(|p| p.0 == root)).cloned().collect(); keys.sort(); keys.dedup();
+            for key in keys {
+                let Some((_, rel, g)) = super::lsp_project::parts(&key) else { continue }; let Some(r) = super::lsp_recipes::recipe(g) else { continue };
+                let folder = if rel.is_empty() { root.clone() } else { format!("{root}/{rel}") }; let info = Lang { lang: r.group, lang_id: "", group: r.group, label: r.label };
+                let now = me.look(&root, &folder, info).ok().and_then(|s| super::lsp_recipes::product_of(g, &s.bin).map(|r| (r, s.bin)));
+                let runs = me.servers.lock().unwrap().get(&key).cloned();
+                match (&runs, &now) { (Some(s), Some((r, _))) if s.label == r.label => continue, _ => {} }
+                if now.is_none() { super::lsp_recipes::set_in_use(&folder, r.group, None); }
+                me.stop_key(&key); me.since.lock().unwrap().remove(&key); let _ = tx.unbounded_send(Event::Status(key.clone(), String::new(), Status::Stopped));
+                if now.is_some() { let _ = me.start(&root, &folder, info, &tx, false); }
+            }
+            me.open_project(&root, &tx);
+        });
+    }
+    /// (0.18.2) An engine was found for a folder: what works next to it starts too, and a file is given to the right one from now on.
+    fn found(self: &Arc<Self>, root: &str, folder: &str, group: &'static str, bin: &std::path::Path) {
+        if !super::lsp_recipes::has_choice(group) { return }
+        #[cfg(test)] if self.test_bin.lock().unwrap().is_some() { return }
+        let ty = || super::lsp_recipes::recipe("ty").is_some_and(|r| self.look(root, folder, Lang { lang: "ty", lang_id: "python", group: "ty", label: r.label }).is_ok());
+        if super::lsp_recipes::found_engine(folder, group, bin, ty) && super::remote::is_remote(root) { if let Some(m) = THERE.lock().unwrap().as_mut() { m.remove(&format!("{folder}::{group}")); } }
+    }
     /// The person's yes to a group's helper, kept on the project's machine (an older Tern there has no such list).
     fn say_yes(&self, root: &str, group: &str) {
-        let Some(id) = super::lsp_recipes::recipe(group).map(|r| r.id) else { return };
-        if super::remote::is_remote(root) { let _ = super::remote::call(root, "tools", json!({"do": "allow", "id": id})); } else { let _ = super::installs::allow(&[id]); }
+        // (that machine knows which engine the person chose there)
+        if super::remote::is_remote(root) { let _ = super::remote::call(root, "tools", json!({"do": "allow", "group": group})); } else { let _ = super::installs::allow_group(group); }
     }
     /// Whether the person said yes to a group's helper on the project's machine (an older Tern there: never by itself).
     fn said_yes(&self, root: &str, group: &str) -> bool {
-        let Some(id) = super::lsp_recipes::recipe(group).map(|r| r.id) else { return false };
-        if !super::remote::is_remote(root) { return super::installs::allowed(id) }
-        super::installs::ask(root, "list", json!({})).is_ok_and(|v| v.as_array().into_iter().flatten().any(|r| r["id"] == id && r["yes"] == true))
+        super::installs::ask(root, "allowed", json!({"group": group})).is_ok_and(|v| v == true)
     }
     /// Set a group's server up where the project is (here, or the other machine), its steps shown as the status.
     fn install_and_look(&self, root: &str, group: &str, st: &dyn Fn(Status), still: &dyn Fn() -> bool) -> Result<(), String> {
@@ -1597,6 +1648,8 @@ mod tests {
         let (tx, _rx) = futures::channel::mpsc::unbounded();
         assert!(hub.extras(&root, &a, &tx).is_empty(), "no artisan: PHP's only");
         std::fs::write(dir.join("artisan"), "").unwrap();
+        crate::core::lsp_recipes::set_in_use(&root, "php", Some("phpantom")); assert!(hub.extras(&root, &a, &tx).is_empty(), "PHPantom answers for Laravel itself");
+        crate::core::lsp_recipes::set_in_use(&root, "php", Some("intelephense"));
         let mut got = vec![];
         for _ in 0..300 { got = hub.extras(&root, &a, &tx); if !got.is_empty() { break } std::thread::sleep(std::time::Duration::from_millis(10)); }
         assert_eq!(got.iter().map(|s| s.group).collect::<Vec<_>>(), vec!["laravel"]);

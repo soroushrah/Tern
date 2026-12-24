@@ -1,0 +1,162 @@
+//! (0.18.2) One way to ask where something is: ⌘-click, ⌘B, Peek, usages, implementations and types all go through `Ask`, so they ask
+//! the same engines and say the same. Which engine of a language answers what is decided here, once (`better`).
+use super::lsp::{self, Answer, Event, Hub, Reading, Server, Soon, Text};
+use super::lsp_files;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum What { Definition, Type, Implementation, Usages }
+impl What {
+    pub fn method(self) -> &'static str { match self { What::Definition => "textDocument/definition", What::Type => "textDocument/typeDefinition", What::Implementation => "textDocument/implementation", What::Usages => "textDocument/references" } }
+    fn cap(self) -> &'static str { match self { What::Definition => "definitionProvider", What::Type => "typeDefinitionProvider", What::Implementation => "implementationProvider", What::Usages => "referencesProvider" } }
+}
+/// A place: file, line (0-based), column (UTF-16 units, as engines count).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Place { pub path: String, pub line: u32, pub col: u32 }
+/// Who found the places: an engine (or Tern's exact reading of an import or a class map), or only the same name somewhere (no
+/// engine knew: said to the person, never shown as the answer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By { Engine, Exact, Name }
+#[derive(Clone, Debug, PartialEq)]
+pub enum Found {
+    /// `part`: the engine still reads the project, there may be more
+    Places { list: Vec<Place>, by: By, part: bool },
+    /// nothing yet: the engine still reads the project ("Reading project… 38 %")
+    Reading(String),
+    Nothing,
+}
+impl Found { pub fn list(self) -> Vec<Place> { match self { Found::Places { list, .. } => list, _ => vec![] } } }
+
+/// The engine of a language that answers this better than its main one (measured on 86 questions in three projects: usages,
+/// implementations, renames and callers of Python are right more often with ty, everything else with Pyrefly).
+pub fn better(group: &str, method: &str) -> Option<&'static str> {
+    (group == "py" && matches!(method, "textDocument/references" | "textDocument/implementation" | "textDocument/rename" | "textDocument/prepareRename" | "textDocument/prepareCallHierarchy")).then_some("ty")
+}
+/// While an engine still reads the project, its answer is waited for this long.
+const PATIENCE: Duration = Duration::from_millis(1500);
+pub fn places_of(v: &Value) -> Vec<Place> {
+    let one = [v.clone()]; let list: &[Value] = match v { Value::Array(a) => a, Value::Object(_) => &one, _ => &[] };
+    let mut out: Vec<Place> = vec![]; let mut seen = std::collections::HashSet::new();
+    for l in list { let Some(uri) = l["uri"].as_str().or(l["targetUri"].as_str()) else { continue }; let r = if l["targetSelectionRange"].is_object() { &l["targetSelectionRange"] } else { &l["range"] };
+        let Some(line) = r["start"]["line"].as_u64() else { continue }; let p = Place { path: lsp::path_of(uri), line: line as u32, col: r["start"]["character"].as_u64().unwrap_or(0) as u32 }; if seen.insert(p.clone()) { out.push(p); } }
+    out
+}
+fn after(d: Duration) -> futures::channel::oneshot::Receiver<()> { let (tx, rx) = futures::channel::oneshot::channel(); std::thread::spawn(move || { std::thread::sleep(d); let _ = tx.send(()); }); rx }
+
+/// A question about a place of a file: made on the window's thread (engines that do not run yet are started, nothing is waited
+/// for), asked off it.
+pub struct Ask { root: String, path: String, lang_id: &'static str, soon: Vec<Soon>, what: What, any: bool }
+impl Ask {
+    pub fn new(hub: &Arc<Hub>, root: &str, path: &str, what: What, tx: &futures::channel::mpsc::UnboundedSender<Event>) -> Self {
+        let info = lsp::lang_info(path); let mut soon: Vec<Soon> = vec![]; let mut any = false;
+        if let Some(i) = info {
+            let main = hub.server_soon(root, path, tx); let more = hub.extras(root, path, tx); let first = better(i.group, what.method()); any = main.is_some();
+            // the better one first, then the main one, then the others (Laravel's: a view's name to its Blade file)
+            let (a, b): (Vec<_>, Vec<_>) = more.into_iter().partition(|s| Some(s.group) == first);
+            soon.extend(a.into_iter().map(Soon::Now)); soon.extend(main); soon.extend(b.into_iter().map(Soon::Now));
+        }
+        Self { root: root.into(), path: path.into(), lang_id: info.map_or("", |i| i.lang_id), soon, what, any }
+    }
+    /// `line`, `col`: 0-based, UTF-16; `word`: the name there ("": none). Waits (off the window's thread).
+    pub async fn places(self, text: &Text, line: u32, col: u32, word: &str) -> Result<Found, String> {
+        let mut p = json!({"textDocument": {"uri": lsp::uri_of(&self.path)}, "position": {"line": line, "character": col}}); if self.what == What::Usages { p["context"] = json!({"includeDeclaration": true}); }
+        let mut reading: Option<String> = None; let mut err = None; let mut knew = false;
+        for s in self.soon {
+            let Some(s) = s.get().await else { continue };
+            // (one that did not say yet what it can: asked, it answers when it runs)
+            if s.reading() != Reading::Starting && !s.can(self.what.cap()) { continue }
+            if !s.sync(&self.path, self.lang_id, text) { return Err(lsp::STALE_ASK.into()) }
+            knew = true;
+            let (r, words) = answer(&s, s.request(self.what.method(), p.clone())).await;
+            if let Some(w) = words { reading.get_or_insert(w); }
+            match r { Some(Ok(v)) => { let list = places_of(&v); if !list.is_empty() { return Ok(Found::Places { list, by: By::Engine, part: self.what == What::Usages && reading.is_some() }) } } Some(Err(e)) => { err.get_or_insert(e); } None => {} }
+        }
+        let of = |d: Vec<lsp_files::Def>| -> Vec<Place> { d.into_iter().map(|d| Place { path: d.path, line: d.line.saturating_sub(1) as u32, col: 0 }).collect() };
+        match self.what {
+            What::Definition => {
+                let list = of(lsp_files::exact_at(&self.root, &self.path, text, line, col)); if !list.is_empty() { return Ok(Found::Places { list, by: By::Exact, part: false }) }
+                if let Some(w) = reading { return Ok(Found::Reading(w)) } if let Some(e) = err { return Err(e) }
+                let list = if word.is_empty() { vec![] } else { of(lsp_files::definitions(&self.root, word)) };
+                Ok(if list.is_empty() { Found::Nothing } else { Found::Places { list, by: By::Name, part: false } })
+            }
+            What::Usages => {
+                if let Some(w) = reading { return Ok(Found::Reading(w)) } if let Some(e) = err { return Err(e) }
+                let list: Vec<Place> = if word.is_empty() { vec![] } else { lsp_files::text_usages(&self.root, word, 1000)?.into_iter().map(|h| Place { path: h.path, line: h.line.saturating_sub(1), col: h.col }).collect() };
+                Ok(if list.is_empty() { Found::Nothing } else { Found::Places { list, by: By::Name, part: false } })
+            }
+            // only an engine knows these
+            _ => match (reading, err) { (Some(w), _) => Ok(Found::Reading(w)), (_, Some(e)) => Err(e), _ if !knew => Err(if self.any { "The language helper does not know this".into() } else { "No language helper runs for this file".into() }), _ => Ok(Found::Nothing) },
+        }
+    }
+}
+/// The answer, and what to say when the engine still reads the project (it is waited for a moment only then: some answer nothing
+/// until all is read).
+async fn answer(s: &Server, a: Answer) -> (Option<Result<Value, String>>, Option<String>) {
+    let words = |s: &Server| match s.reading() { Reading::Project { .. } => s.reading().words(), _ => None };
+    let gone = |r: Result<Result<Value, String>, _>| r.unwrap_or_else(|_: futures::channel::oneshot::Canceled| Err("The language helper stopped".into()));
+    if words(s).is_none() { return (Some(gone(a.await)), words(s)) }
+    match futures::future::select(a, after(PATIENCE)).await { futures::future::Either::Left((r, _)) => (Some(gone(r)), words(s)), futures::future::Either::Right((_, a)) => { let w = words(s); if w.is_none() { return (Some(gone(a.await)), None) } (None, w) } }
+}
+impl Hub {
+    /// The engine to ask for something of a file that only one can answer (a rename, callers): the better one when it runs.
+    pub fn soon_for(self: &Arc<Self>, root: &str, path: &str, method: &str, tx: &futures::channel::mpsc::UnboundedSender<Event>) -> Option<Soon> {
+        let main = self.server_soon(root, path, tx); let Some(g) = lsp::lang_info(path).and_then(|i| better(i.group, method)) else { return main };
+        self.extras(root, path, tx).into_iter().find(|s| s.group == g).map(Soon::Now).or(main)
+    }
+    /// How far the engine of a file is with its project (None: none runs, or it is ready).
+    pub fn reading(&self, root: &str, path: &str) -> Option<Reading> { let g = lsp::lang_info(path)?.group; let s = self.servers.lock().unwrap().get(&self.key_of(root, g, path)).cloned()?; Some(s.reading()).filter(|r| *r != Reading::Ready) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn places_come_once_in_every_form() {
+        let r = |l: u32| json!({"start": {"line": l, "character": 3}, "end": {"line": l, "character": 5}});
+        assert_eq!(places_of(&json!([{"uri": "file:///a.py", "range": r(1)}, {"uri": "file:///a.py", "range": r(1)}, {"targetUri": "file:///b.py", "targetRange": r(0), "targetSelectionRange": r(2)}])), [Place { path: "/a.py".into(), line: 1, col: 3 }, Place { path: "/b.py".into(), line: 2, col: 3 }]);
+        assert_eq!(places_of(&json!({"uri": "file:///a.py", "range": r(1)})).len(), 1); assert!(places_of(&Value::Null).is_empty());
+    }
+    /// While the engine reads the project, equal names are never the answer: what Tern can tell exactly is, else that it reads.
+    /// With no engine the names are found, and said to be only that.
+    #[test]
+    fn while_the_project_is_read_no_equal_names_are_shown() {
+        use std::sync::atomic::Ordering;
+        let bin = lsp::fake::server("asking"); let dir = std::fs::canonicalize(bin.parent().unwrap()).unwrap().join("proj"); std::fs::create_dir_all(&dir).unwrap(); let root = dir.to_string_lossy().to_string(); let a = format!("{root}/a.php");
+        let t = "<?php\nfar();\n"; std::fs::write(&a, t).unwrap(); std::fs::write(dir.join("b.php"), "<?php\nfunction far() {}\n").unwrap();
+        let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let ask = |w: What| futures::executor::block_on(Ask::new(&hub, &root, &a, w, &tx).places(&Text::new(t.into()), 1, 1, "far"));
+        let Ok(Found::Places { list, by: By::Name, .. }) = ask(What::Definition) else { panic!() }; assert_eq!((list.len(), list[0].line), (1, 1)); assert!(ask(What::Implementation).is_err());
+        *hub.test_bin.lock().unwrap() = Some(bin.clone()); let s = (0..500).find_map(|_| { std::thread::sleep(Duration::from_millis(10)); hub.server(&root, &a, &tx) }).unwrap(); s.sync(&a, "php", t);
+        let say = |k: &str| s.notify("test/send", json!({"method": "$/progress", "params": {"token": "t", "value": {"kind": k, "title": "Indexing"}}})); let till = |f: &dyn Fn(&Reading) -> bool| assert!((0..500).any(|_| { std::thread::sleep(Duration::from_millis(10)); f(&s.reading()) }), "{:?}", s.reading());
+        say("begin"); till(&|r| matches!(r, Reading::Project { what, .. } if !what.is_empty())); assert_eq!(ask(What::Definition), Ok(Found::Reading("Reading project…".into()))); assert_eq!(ask(What::Usages).map(|f| matches!(f, Found::Places { part: true, by: By::Engine, .. })), Ok(true), "what it has so far, said to be a part");
+        say("end"); till(&|r| *r == Reading::Ready); assert!(matches!(ask(What::Definition), Ok(Found::Places { by: By::Name, .. })), "it is ready and does not know: the names, said so");
+        drop(s); hub.stop_root(None); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+    /// The real engines through Tern's own client (by hand: `TERN_REAL_ASK=questions.json TERN_SERVERS_DIR=… cargo test real_engines -- --ignored`):
+    /// {root, ready: {…}, ask: [{id, what | method, path, text?, line, col, word, params?}]} → the answers in `<file>.out`.
+    #[test] #[ignore = "needs the real engines and projects"]
+    fn real_engines_answer_through_terns_client() {
+        let f = std::env::var("TERN_REAL_ASK").unwrap(); let q: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap(); let root = q["root"].as_str().unwrap().to_string();
+        let hub = Arc::new(Hub::default()); let (tx, _rx) = futures::channel::mpsc::unbounded(); let t0 = std::time::Instant::now(); let mut out = vec![]; let mut n = 0u32;
+        if q["open_project"] == true { hub.open_project(&root, &tx); }
+        let mut one = |a: &Value| {
+            let path = a["path"].as_str().unwrap(); let text = a["text"].as_str().map(str::to_string).unwrap_or_else(|| std::fs::read_to_string(path).unwrap()); n += 1; let text = Text::new(text);
+            let (line, col) = (a["line"].as_u64().unwrap() as u32, a["col"].as_u64().unwrap() as u32); let t = std::time::Instant::now();
+            let r = match a["what"].as_str() {
+                Some(w) => { let w = match w { "def" => What::Definition, "type" => What::Type, "impl" => What::Implementation, _ => What::Usages };
+                    match futures::executor::block_on(Ask::new(&hub, &root, path, w, &tx).places(&text, line, col, a["word"].as_str().unwrap_or(""))) { Ok(Found::Places { list, by, part }) => json!({"by": format!("{by:?}"), "part": part, "places": list.iter().map(|p| json!([p.path, p.line, p.col])).collect::<Vec<_>>()}), Ok(Found::Reading(w)) => json!({"reading": w}), Ok(Found::Nothing) => json!({"places": []}), Err(e) => json!({"error": e}) } }
+                None => { let m = a["method"].as_str().unwrap(); let mut p = a["params"].as_object().cloned().unwrap_or_default(); if m.starts_with("textDocument/") { p.insert("textDocument".into(), json!({"uri": lsp::uri_of(path)})); p.insert("position".into(), json!({"line": line, "character": col})); }
+                    match hub.soon_for(&root, path, m, &tx).and_then(|s| futures::executor::block_on(s.get())) { None => json!({"error": "none runs"}), Some(s) => { let ask = |m: &str, p: Value| futures::executor::block_on(s.ask(path, lsp::lang_info(path).unwrap().lang_id, &text, m, p)); let mut r = ask(m, Value::Object(p));
+                        if m.ends_with("prepareCallHierarchy") { if let Some(i) = r.as_ref().ok().and_then(|v| v.get(0)).cloned() { r = ask("callHierarchy/incomingCalls", json!({"item": i})); } } json!({"by": s.label, "value": r.as_ref().ok(), "error": r.as_ref().err()}) } } }
+            };
+            json!({"id": a["id"], "ms": t.elapsed().as_millis() as u64, "at": t0.elapsed().as_millis() as u64, "r": r})
+        };
+        for a in q["ready"].as_array().into_iter().flatten() { for _ in 0..120 { let r = one(a); let ok = r["r"]["by"] == "Engine" && r["r"]["part"] != true; out.push(r); if ok { break } std::thread::sleep(Duration::from_millis(250)); } }
+        for a in q["ask"].as_array().unwrap() { out.push(one(a)); }
+        let run = hub.running(&root); let kb = lsp::memory_of(&run.iter().map(|x| x.1.clone()).collect::<Vec<_>>());
+        let engines: Vec<Value> = run.iter().zip(kb).map(|((k, s), kb)| json!([k, s.label, kb, s.reading().words()])).collect();
+        std::fs::write(format!("{f}.out"), serde_json::to_vec_pretty(&json!({"engines": engines, "status": hub.status.lock().unwrap().iter().map(|(k, v)| json!([k, v.0, format!("{:?}", v.1)])).collect::<Vec<_>>(), "answers": out})).unwrap()).unwrap(); hub.stop_root(None); std::thread::sleep(Duration::from_millis(500));
+    }
+}

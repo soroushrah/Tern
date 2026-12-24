@@ -4,6 +4,7 @@
 //! started again and every open tab works again (none keeps a dead server). Without a server, go to definition uses
 //! Tern's own symbol reader where the project is (core/lsp_files.rs).
 use crate::core::lsp::{self, Event, Hub, Status};
+use crate::core::lsp_ask::{Ask, Found, Place, What};
 use crate::core::lsp_files;
 use crate::ui::shell::Workspace;
 use gpui_component::input::{CodeActionProvider, CompletionProvider, DefinitionProvider, EditorState, HoverProvider, InlayHintProvider, Rope, RopeExt};
@@ -33,13 +34,7 @@ pub fn lsp_offset(text: &Rope, p: &lsp_types::Position) -> usize {
 }
 /// A server's position as the editor counts it (characters).
 fn editor_pos(text: &Rope, p: &lsp_types::Position) -> lsp_types::Position { text.offset_to_position(lsp_offset(text, p)) }
-fn spots(v: &Value) -> Vec<Spot> {
-    v.as_array().cloned().unwrap_or_else(|| if v.is_object() { vec![v.clone()] } else { vec![] }).iter().filter_map(|l| {
-        let uri = l["uri"].as_str().or(l["targetUri"].as_str())?; let r = if l["targetSelectionRange"].is_object() { &l["targetSelectionRange"] } else { &l["range"] };
-        Some((lsp::path_of(uri), r["start"]["line"].as_u64()? as u32, r["start"]["character"].as_u64().unwrap_or(0) as u32))
-    }).collect()
-}
-fn defs_spots(d: Vec<lsp_files::Def>) -> Vec<Spot> { d.into_iter().map(|d| (d.path, d.line.saturating_sub(1) as u32, 0)).collect() }
+pub(crate) fn as_spots(l: Vec<Place>) -> Vec<Spot> { l.into_iter().map(|p| (p.path, p.line, p.col)).collect() }
 
 /// One open editor's provider: completion, hover and definitions from its language's server (asked for each time:
 /// started again when it stopped), definitions from the symbol reader when there is none.
@@ -156,32 +151,11 @@ impl Provider {
         let many = self.many.clone();
         let link = |(p, l, c): &Spot| -> Option<LocationLink> { let uri: lsp_types::Uri = lsp::uri_of(p).parse().ok()?; let at = lsp_types::Position { line: *l, character: *c }; let r = lsp_types::Range { start: at, end: at }; Some(LocationLink { origin_selection_range: None, target_uri: uri, target_range: r, target_selection_range: r }) };
         let word = text.word_range(offset.min(text.len())).or_else(|| text.word_range(offset.saturating_sub(1))).map(|r| text.slice(r).to_string());
-        // without a server's answer: the exact target (Composer's class map, an import's file), else every definition
-        let pos = lsp_pos(text, offset);
-        let (root, path, full) = (self.root.clone(), self.path.clone(), text.to_string());
-        let fallback = move |w: &str| defs_spots(lsp_files::definitions_at(&root, &path, &full, pos.line, pos.character, w));
-        let more = self.ask_extras("textDocument/definition", text, offset, json!({}), cx);
-        if let Some(t) = self.ask("textDocument/definition", text, offset, json!({}), cx) {
-            let word = word.clone();
-            return cx.background_spawn(async move {
-                let s = match t.await {
-                    // a Location / Location[] / LocationLink[]: all as places (the jump itself is Tern's: show_document)
-                    Ok(v) => spots(&v),
-                    // the server being started did not start after all: as with none
-                    Err(e) if e.to_string() == "no language server" => vec![],
-                    Err(e) => return Err(e),
-                };
-                // nothing: the project's other servers (Laravel LSP: `view('home')` to its Blade file), then Tern's own readers
-                let s = if s.is_empty() { match more { Some(m) => m.await.iter().flat_map(spots).collect(), None => vec![] } } else { s };
-                let s = if s.is_empty() { word.as_deref().map(&fallback).unwrap_or_default() } else { s };
-                *many.lock().unwrap() = s.clone();
-                Ok(s.iter().filter_map(link).collect())
-            })
-        }
-        // no server: from where the project is (never on the window's thread)
-        let Some(word) = word else { return Task::ready(Ok(vec![])) };
+        // (0.18.2) core/lsp_ask.rs: the file's engines, then Tern's exact reading, then equal names; the same as ⌘B and Peek
+        let pos = lsp_pos(text, offset); let ask = Ask::new(&self.hub, &self.root, &self.path, What::Definition, &self.tx); let t = lsp::Text::new(text.to_string());
         cx.background_spawn(async move {
-            let s = fallback(&word); *many.lock().unwrap() = s.clone();
+            let s = ask.places(&t, pos.line, pos.character, word.as_deref().unwrap_or("")).await.map_err(|e| anyhow::anyhow!(e))?;
+            let s = as_spots(s.list()); *many.lock().unwrap() = s.clone();
             Ok(s.iter().filter_map(link).collect())
         })
     }
@@ -352,25 +326,10 @@ impl Workspace {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
         let word = text.word_range(off.min(text.len())).or_else(|| text.word_range(off.saturating_sub(1))).map(|r| text.slice(r).to_string()).unwrap_or_default();
-        let srv = lsp::lang_info(path).and_then(|i| self.lsp.server_soon(&root, path, &self.lsp_tx).map(|s| (s, i)));
-        let ask: Task<Vec<Spot>> = match srv {
-            Some((soon, info)) => {
-                let pos = lsp_pos(&text, off);
-                let (t, p, r, wd) = (lsp::Text::new(text.to_string()), path.to_string(), root.clone(), word.clone());
-                cx.background_spawn(async move {
-                    // (a server being started is waited for here; none after all: the symbol reader)
-                    let fallback = |t: &str| if wd.is_empty() { vec![] } else { defs_spots(lsp_files::definitions_at(&r, &p, t, pos.line, pos.character, &wd)) };
-                    let Some(srv) = soon.get().await else { return fallback(&t) };
-                    let s = match srv.ask(&p, info.lang_id, &t, "textDocument/definition", json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}})).await { Ok(v) => spots(&v), _ => vec![] };
-                    // nothing from the server (still indexing, or it does not know): Tern's own readers
-                    if s.is_empty() { fallback(&t) } else { s }
-                })
-            }
-            None if word.is_empty() => return,
-            None => { let (r, wd, p, t) = (root.clone(), word.clone(), path.to_string(), text.to_string()); let pos = lsp_pos(&text, off); cx.background_spawn(async move { defs_spots(lsp_files::definitions_at(&r, &p, &t, pos.line, pos.character, &wd)) }) }
-        };
+        let pos = lsp_pos(&text, off); let (ask, t, wd) = (Ask::new(&self.lsp, &root, path, What::Definition, &self.lsp_tx), lsp::Text::new(text.to_string()), word.clone());
+        let ask = cx.background_spawn(async move { ask.places(&t, pos.line, pos.character, &wd).await });
         cx.spawn_in(window, async move |w, cx| {
-            let found = ask.await;
+            let found = match ask.await { Err(e) => { let _ = w.update(cx, |w, cx| w.flash(&e, cx)); return } Ok(Found::Reading(r)) => { let _ = w.update(cx, |w, cx| w.flash(&r, cx)); return } Ok(f) => as_spots(f.list()) };
             let _ = w.update_in(cx, |w, window, cx| match found.len() {
                 0 => w.flash(&format!("No declaration found for “{word}”"), cx),
                 1 => { let (p, l, c) = found[0].clone(); w.jump_to(&p, Jump::At(l as usize + 1, c), window, cx); }

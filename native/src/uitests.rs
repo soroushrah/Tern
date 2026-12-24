@@ -9894,7 +9894,7 @@ fn a_helpers_setup_has_a_cancel_button(cx: &mut TestAppContext) {
     let toast = cx.read(|cx| ws.read(cx).toast.clone().map(|t| t.to_string()).unwrap_or_default());
     let cancelled = cx.read(|cx| ws.read(cx).lsp.was_cancelled(&root, "php"));
     let _ = std::fs::remove_dir_all(&root);
-    assert!(cancelled && toast.starts_with("Cancelled the set-up of Intelephense"), "{toast}");
+    assert!(cancelled && toast.starts_with("Cancelled the set-up of PHPantom"), "{toast}");
 }
 
 /// 0.9.1: the project's Node changes (Settings → Runtimes, or Claude's tern_runtimes) while a helper that runs on it
@@ -9914,14 +9914,16 @@ fn a_runtime_change_offers_to_restart_the_helper(cx: &mut TestAppContext) {
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&a, window, cx))).unwrap();
     wait_for(cx, h, "the helper", |_| crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/didOpen"));
     let key = format!("{root}::php");
-    // (the stand-in has no runtime of its own: as if it started on the Node found automatically)
+    // (the stand-in has no runtime of its own: as if it were an engine that runs on Node, started on the one found automatically)
+    crate::core::lsp_recipes::set_in_use(&root, "php", Some("intelephense")); cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_key(&key))); cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| { let st = w.editors.docs.get(&a).unwrap().state.clone(); w.attach_lsp(&a, &st, cx); })).unwrap();
+    wait_for(cx, h, "the engine by its name", |_| crate::core::lsp::fake::log(&bin).iter().filter(|m| m["m"] == "initialize").count() == 2);
     cx.update(|cx| ws.update(cx, |w, _| { w.lsp.started_rt.lock().unwrap().insert(key.clone(), ("node".into(), None)); }));
     crate::core::runtimes::set_any(&root, "node", Some(&node.join("node").to_string_lossy())).unwrap();
     wait_for(cx, h, "the offer to restart", |cx| { clear_probes(); frame(cx, h); drawn("lh-restart") });
     let ask = cx.read(|cx| ws.read(cx).lang.rt_ask.first().map(|c| format!("Restart {} to use {}?", c.label, c.runtime)));
     assert_eq!(ask.as_deref(), Some("Restart Intelephense to use Node 22?"));
     click(cx, h, "lh-restart-go");
-    wait_for(cx, h, "started again", |_| crate::core::lsp::fake::log(&bin).iter().filter(|m| m["m"] == "initialize").count() == 2);
+    wait_for(cx, h, "started again", |_| crate::core::lsp::fake::log(&bin).iter().filter(|m| m["m"] == "initialize").count() == 3);
     clear_probes(); frame(cx, h);
     let still = drawn("lh-restart");
     crate::core::runtimes::set(&root, "node", None).unwrap();

@@ -84,6 +84,8 @@ pub struct Project {
     /// (0.9.1) bookmarks in code (Toggle Bookmark): file and line
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub bookmarks: Vec<crate::core::editx::Bookmark>,
     /// (before 0.8.5) the project's JDK / Android SDK path: moved into its runtimes (core/runtimes.rs) where it is
+    /// (0.18.2) the project's Go build tags ("integration,linux"), for its language helper
+    #[serde(rename = "goTags", default, skip_serializing_if = "Option::is_none")] pub go_tags: Option<String>,
     #[serde(rename = "javaHome", default, skip_serializing_if = "Option::is_none")] pub java_home: Option<String>, #[serde(rename = "androidHome", default, skip_serializing_if = "Option::is_none")] pub android_home: Option<String>, #[serde(rename = "webBuild", default, skip_serializing_if = "Option::is_none")] pub web_build: Option<String>,
 }
 fn split1() -> String { "1".into() }
@@ -172,6 +174,8 @@ pub struct Settings {
     #[serde(rename = "organizeImportsOnSave", default, skip_serializing_if = "std::ops::Not::not")] pub organize_imports_on_save: bool,
     /// (0.9.1) Settings → Editor "Rust: check with Clippy": rust-analyzer runs `cargo clippy` instead of `cargo check`
     #[serde(rename = "rustClippy", default, skip_serializing_if = "std::ops::Not::not")] pub rust_clippy: bool,
+    /// (0.18.2) Go: hints in the text (parameter names, field names); off unless turned on
+    #[serde(rename = "goHints", default, skip_serializing_if = "std::ops::Not::not")] pub go_hints: bool,
     /// (0.9.1) your snippets (Settings → Snippets), per language (core/snippets.rs)
     #[serde(rename = "userSnippets", default, skip_serializing_if = "Vec::is_empty")] pub user_snippets: Vec<crate::core::snippets::UserSnippet>,
     /// (0.9.1) Settings → Files: where "Download to This Mac" puts files ("" = the Mac's Downloads folder), and whether

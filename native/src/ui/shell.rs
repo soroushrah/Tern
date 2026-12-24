@@ -1228,7 +1228,7 @@ pub fn add_project(s: &mut Saved, root: &str) {
     // (0.18.1) its chats closed with it that have text not sent
     let (back, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut s.unsent).into_iter().partition(|u| u.tab && u.root == root); s.unsent = rest;
     let sessions: Vec<store::Session> = back.into_iter().map(|u| u.session).collect(); let active_session = sessions.last().map(|x| x.id.clone());
-    s.projects.push(Project { own_copy: None, id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions, active_session, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), editor_split: None, bookmarks: vec![], java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0, net: None, claude_key: None, gitignore_asked: vec![] });
+    s.projects.push(Project { own_copy: None, go_tags: None, id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions, active_session, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), editor_split: None, bookmarks: vec![], java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0, net: None, claude_key: None, gitignore_asked: vec![] });
     s.active_id = Some(id);
 }
 

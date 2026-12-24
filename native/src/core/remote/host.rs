@@ -2143,7 +2143,7 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         // (0.8.4) language helpers set up here, Laravel LSP for this machine's Laravel projects, Settings' list
         "lsp_folder" => json!(crate::core::lsp_project::folder_here(&s("group"), &s("root"), &s("path"))),
         "lsp_langs" => json!(crate::core::lsp_project::langs_here(&s("root"))),
-        "lsp_extras" => json!(crate::core::lsp_recipes::extra_groups(&s("root"), &s("path"))),
+        "lsp_extras" => json!(crate::core::lsp_recipes::extra_groups_here(&s("root"), &s("path"))),
         // whether the project has a formatter of its own here (else Reformat Code uses the language helper)
         // (0.9.1) what a ▶ of the editor's gutter runs here (a test, a program): its command and debug configuration
         "runnable_spec" => crate::core::runnables::host_call(a)?,

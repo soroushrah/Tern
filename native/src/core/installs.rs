@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 /// Settings' categories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Kind { Language, Debugger, Formatter, Database, Browser }
+pub enum Kind { Language, Runtime, Debugger, Formatter, Database, Browser }
 /// One tool Tern can set up: which language's question it belongs to, and what the person is told before the yes.
 #[derive(Clone, Copy, Debug)]
 pub struct Part {
@@ -42,13 +42,18 @@ pub const LANGS: &[(&str, &str)] = &[("php", "PHP"), ("ts", "TypeScript / JavaSc
 use Kind::*;
 /// Everything Tern can set up. The sizes were measured on 2026-12-24 (what the servers send; an npm helper's folder).
 pub const PARTS: &[Part] = &[
+    part("phpantom", "php", Language, "PHPantom", "1.1.0", "19 MB, 61 MB on disk", "GitHub: PHPantom-dev", "MIT"),
     part("intelephense", "php", Language, "Intelephense", "1.18.5", "141 MB on disk", "npm: Ben Mewburn", "Proprietary, free to use"),
     part("laravel-lsp", "php", Language, "Laravel LSP", "0.0.32", "under 50 MB", "Composer: Laravel", "MIT"),
     part("vtsls", "ts", Language, "vtsls", "0.2.9", "51 MB on disk", "npm: vtsls and Microsoft's TypeScript", "MIT, Apache-2.0"),
     part("vue-ls", "vue", Language, "Vue language server", "2.2.12", "53 MB on disk", "npm: Vue", "MIT"),
     part("svelte-ls", "svelte", Language, "Svelte language server", "0.19.3", "57 MB on disk", "npm: Svelte", "MIT"),
+    part("pyrefly", "py", Language, "Pyrefly", "1.5.3", "16 MB, 32 MB on disk", "GitHub: pyrefly-org", "MIT"),
+    part("ty", "py", Language, "ty", "1.5.0", "15 MB, 31 MB on disk", "GitHub: Astral", "MIT"),
     part("basedpyright", "py", Language, "basedpyright", "1.40.3", "70 MB", "PyPI: basedpyright, with its own Node", "MIT"),
     part("ruff", "py", Language, "Ruff", "0.17.8", "10 MB", "PyPI: Astral", "MIT"),
+    part("django-stubs", "py", Language, "Django types", "6.1.3", "0.6 MB", "PyPI: typeddjango", "MIT"),
+    part("go-sdk", "go", Runtime, "Go", "1.27.5", "68 MB, 272 MB on disk", "go.dev: the Go project", "BSD-3-Clause"),
     part("gopls", "go", Language, "gopls", "0.25.0", "20 MB, built with Go", "The Go project", "BSD-3-Clause"),
     part("rust-analyzer", "rs", Language, "rust-analyzer", "2026-12-14", "15 MB", "GitHub: rust-lang, or your rustup", "MIT, Apache-2.0"),
     part("jdtls", "java", Language, "Eclipse JDT LS", "1.64.0", "50 MB", "Eclipse", "EPL-2.0"),
@@ -121,6 +126,14 @@ fn change<T>(f: impl FnOnce(&mut Book) -> T) -> Result<T, String> {
 pub fn allow(ids: &[&str]) -> Result<(), String> {
     change(|b| for p in ids.iter().filter_map(|i| part_of(i)) { b.yes.insert(p.id.into(), p.version.into()); b.never.remove(p.lang); b.not_now.remove(p.lang); })
 }
+/// (0.18.2) The yes to a language helper's group: the engine that is set up here for it, and what comes with it.
+pub fn allow_group(group: &str) -> Result<(), String> { allow(&group_ids(group)) }
+fn group_ids(group: &str) -> Vec<&'static str> { lsp_recipes::engine_here(lsp_recipes::group_of_lang(group)).map_or(vec![], |r| lsp_recipes::with_companions(r.id)) }
+/// Which engine a language with several uses on this machine from now on ("": the one that is here, as before).
+pub fn use_engine(id: &str) -> Result<(), String> {
+    let r = lsp_recipes::recipe_id(id).filter(|r| lsp_recipes::has_choice(r.group)).ok_or_else(|| format!("{id} is no choice"))?;
+    change(|b| { b.engine.insert(r.group.into(), r.id.into()); })
+}
 /// Whether the person said yes to this tool, in the version Tern would set up now.
 pub fn allowed(id: &str) -> bool { part_of(id).is_some_and(|p| book().yes.get(id).is_some_and(|v| v == p.version)) }
 /// "Not now": this project is not asked again for the language; another one is.
@@ -178,13 +191,22 @@ pub fn start_with(id: &str, work: Work) -> Result<InstallState, String> {
         if let Some(j) = m.get_mut(id).filter(|j| j.st.state == "running") { j.waiters += 1; return Some(j.st.clone()) }
         m.insert(id.into(), Job { st: InstallState { group: id.into(), label: label.into(), state: "running".into(), step: format!("Setting up {label}…"), error: None }, cancel: cancel.clone(), waiters: 1, said: false }); None
     }) { return Ok(now) }
+    // (0.18.2) an engine set up for the first time where a language has several is the one the person wants; a new version of one is no choice
+    let first = !ours(id);
     let key = id.to_string();
     std::thread::Builder::new().name("tern-install".into()).spawn(move || {
+        // what it is built with comes first, when that is being set up too (Go, then gopls)
+        while matches!(key.as_str(), "gopls" | "delve") && state("go-sdk").state == "running" && !cancel.load(Ordering::Relaxed) { set_job(&key, |st| st.step = "Waiting for Go…".into()); std::thread::sleep(std::time::Duration::from_millis(100)); }
         let r = work(&permit, &cancel, &|s| set_job(&key, |st| st.step = s.to_string()));
-        if r.is_ok() { let _ = change(|b| { b.have.insert(key.clone(), version.into()); }); }
+        if r.is_ok() { let _ = change(|b| { set_up_now(b, &key, version, first); }); }
         set_job(&key, |st| match r { Ok(()) => { st.state = "done".into(); st.step = format!("{} is set up", st.label); } Err(e) => { st.state = "failed".into(); st.error = Some(e); } });
     }).map_err(|e| e.to_string())?;
     Ok(state(id))
+}
+/// A tool was set up: its version is kept, and the first time an engine is the one its language uses from then on.
+fn set_up_now(b: &mut Book, id: &str, version: &str, first: bool) {
+    b.have.insert(id.into(), version.into());
+    if let Some(r) = lsp_recipes::recipe_id(id).filter(|r| first && lsp_recipes::has_choice(r.group)) { b.engine.insert(r.group.into(), r.id.into()); }
 }
 /// Where a tool's set-up stands: "none", "running" (its step), "done", "failed" (why).
 pub fn state(id: &str) -> InstallState { jobs(|m| m.get(id).map(|j| j.st.clone())).unwrap_or_else(|| InstallState { group: id.into(), label: part_of(id).map_or("", |p| p.label).into(), state: "none".into(), step: String::new(), error: None }) }
@@ -200,7 +222,7 @@ pub fn cancel(id: &str, now: bool) {
 }
 /// The recipe of a tool Tern sets up from one, and the folder it goes to.
 fn recipe(id: &str) -> Option<(&'static Recipe, PathBuf)> {
-    lsp_recipes::RECIPES.iter().chain(super::files::formatters::RECIPES).find(|r| r.id == id).map(|r| (r, lsp_recipes::servers_dir()))
+    lsp_recipes::RECIPES.iter().chain(lsp_recipes::PARTS).chain(super::files::formatters::RECIPES).find(|r| r.id == id).map(|r| (r, lsp_recipes::servers_dir()))
         .or_else(|| super::dap_adapters::ADAPTERS.iter().find(|a| a.recipe.id == id).map(|a| (&a.recipe, super::dap_adapters::dir())))
 }
 fn set_up(permit: &Permit, id: &str, root: &str, cancel: &AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
@@ -230,7 +252,9 @@ pub fn version_here(id: &str) -> Option<String> {
     let p = part_of(id)?;
     if let Some(v) = book().have.get(id) { return Some(v.clone()) }
     // a release file says where it came from
-    if let Some((r, dir)) = recipe(id) { if let Ok(from) = std::fs::read_to_string(dir.join(r.group).join(lsp_recipes::COMPLETE)) { return Some(if from.contains(p.version) { p.version.into() } else { lsp_recipes::version_in(&from) }) } }
+    if let Some((r, dir)) = recipe(id) { if let Ok(from) = std::fs::read_to_string(dir.join(lsp_recipes::own_folder(r)).join(lsp_recipes::COMPLETE)) { return Some(if from.contains(p.version) { p.version.into() } else { lsp_recipes::version_in(&from) }) } }
+    // (one a package manager set up before 0.18.2 says it itself, when it can)
+    if let Some(v) = recipe(id).and_then(|(r, dir)| lsp_recipes::version_of_copy(r, &dir)) { return Some(v) }
     Some(match id { "duckdb" => super::db::duckget::version_here().unwrap_or_default(), "browser" => super::browser::version_here().unwrap_or_default(), _ => String::new() })
 }
 /// Take a tool of Tern's off this machine. The yes goes with it, and its language is not asked for again by itself
@@ -241,7 +265,7 @@ pub fn remove(id: &str) -> Result<(), String> {
     if let Some((r, dir)) = recipe(id) { lsp_recipes::uninstall(r, &dir)?; }
     else { match id { "duckdb" => super::db::duckget::remove()?, "oracle" => super::db::ora::remove()?, "browser" => super::browser::remove()?, _ => {} } }
     jobs(|m| m.remove(id));
-    change(|b| { b.yes.remove(id); b.have.remove(id); b.never.insert(p.lang.into()); })
+    change(|b| { b.yes.remove(id); b.have.remove(id); b.engine.retain(|_, e| e != id); b.never.insert(p.lang.into()); })
 }
 
 /// A tool as the question and Settings show it.
@@ -250,7 +274,9 @@ fn row(p: &Part, b: &Book, root: &str) -> Value {
     // (a copy whose version is not known is not called old)
     let update = here.as_deref().is_some_and(|v| !v.is_empty() && v != p.version);
     json!({"id": p.id, "lang": p.lang, "language": lang_name(p.lang), "kind": p.kind, "label": p.label, "size": p.size, "from": p.from, "licence": p.licence, "version": p.version,
-        "here": here, "update": update, "yes": b.yes.get(p.id).is_some_and(|v| v == p.version), "off": b.off.get(p.id).is_some_and(|l| l.iter().any(|r| r == root)), "job": state(p.id)})
+        "here": here, "update": update, "yes": b.yes.get(p.id).is_some_and(|v| v == p.version),
+        // the language helper's group, where a language has several: whether it is the one chosen here
+        "group": lsp_recipes::recipe_id(p.id).map(|r| r.group), "chosen": b.engine.values().any(|e| e == p.id), "off": b.off.get(p.id).is_some_and(|l| l.iter().any(|r| r == root)), "job": state(p.id)})
 }
 /// Settings → Languages & Tools: every tool, with its state on this machine.
 pub fn list(root: &str) -> Value { let b = book(); Value::Array(PARTS.iter().map(|p| row(p, &b, root)).collect()) }
@@ -268,9 +294,12 @@ pub fn question(root: &str, lang: &str, again: bool) -> Value {
 /// The tools of a language this project needs and this machine does not have.
 fn needed(root: &str, lang: &str) -> Vec<&'static str> {
     let mut out = vec![];
-    for r in lsp_recipes::RECIPES.iter().filter(|r| part_of(r.id).is_some_and(|p| p.lang == lang)) {
+    for r in lsp_recipes::groups().filter_map(lsp_recipes::engine_here).filter(|r| part_of(r.id).is_some_and(|p| p.lang == lang)) {
         if lsp_recipes::wanted_in(r, root) && lsp_recipes::find(r.group, root, "").is_err_and(|e| e.starts_with("not-installed")) { out.push(r.id); }
     }
+    // (0.18.2) Go itself, when none here can run or build its helper; what Django does not say about its own models
+    if lang == "go" { let path = super::runtimes::path_with(root, &lsp_recipes::login_path()); let any = lsp_recipes::Runtime { min: (1, 21), ..lsp_recipes::GO }; if lsp_recipes::go_for(if out.is_empty() { &any } else { &lsp_recipes::GO }, "gopls", &path).is_err() { out.insert(0, "go-sdk"); } }
+    if lang == "py" && lsp_recipes::wants_django_types(root) { out.push("django-stubs"); }
     match lang { "duckdb" if !super::db::duckget::installed() => out.push("duckdb"), "oracle" if !super::db::ora::client_ready() => out.push("oracle"), "browser" if !super::browser::installed() => out.push("browser"), _ => {} }
     out
 }
@@ -299,7 +328,9 @@ pub fn host_call(a: &Value) -> Result<Value, String> {
             "never" => { never(lang)?; json!(true) }
             x => return Err(format!("\"{x}\" is no answer")),
         },
-        "allow" => { allow(&[id])?; json!(true) }
+        "allow" => { if s("group").is_empty() { allow(&[id])? } else { allow_group(s("group"))? } json!(true) }
+        "allowed" => { let l = group_ids(s("group")); json!(!l.is_empty() && l.iter().all(|i| allowed(i))) }
+        "engine" => { use_engine(id)?; json!(true) }
         // set up what the person already said yes to
         "start" => json!(start(id, root)?),
         "state" => json!(state(id)),
@@ -325,7 +356,7 @@ mod tests {
     /// it comes from, its licence, and the version Tern really sets up.
     #[test]
     fn every_tool_says_what_it_is_before_the_yes() {
-        let recipes: Vec<&Recipe> = lsp_recipes::RECIPES.iter().chain(crate::core::files::formatters::RECIPES).chain(crate::core::dap_adapters::ADAPTERS.iter().map(|a| &a.recipe)).collect();
+        let recipes: Vec<&Recipe> = lsp_recipes::RECIPES.iter().chain(lsp_recipes::PARTS).chain(crate::core::files::formatters::RECIPES).chain(crate::core::dap_adapters::ADAPTERS.iter().map(|a| &a.recipe)).collect();
         for r in &recipes {
             let p = part_of(r.id).unwrap_or_else(|| panic!("{} is not in PARTS", r.id));
             assert!(!p.size.is_empty() && !p.from.is_empty() && !p.licence.is_empty() && !p.version.is_empty(), "{}", p.id);
@@ -368,6 +399,18 @@ mod tests {
         allow(&["bash-ls"]).unwrap();
         remove("bash-ls").unwrap();
         assert!(!allowed("bash-ls") && book().never.contains("sh"), "removed: not set up again, not asked for again by itself");
+    }
+
+    /// (0.18.2) The engine set up for the first time is the one that is used from then on; a new version of one changes no choice; the
+    /// yes to a language is the yes to all that is set up for it.
+    #[test]
+    fn setting_an_engine_up_chooses_it() {
+        let mut b = Book::default(); let php = |b: &Book| b.engine.get("php").cloned();
+        set_up_now(&mut b, "phpantom", "1.1.0", true); assert_eq!(php(&b).as_deref(), Some("phpantom")); set_up_now(&mut b, "intelephense", "1.18.5", false); assert_eq!(php(&b).as_deref(), Some("phpantom"), "an update of the other one");
+        set_up_now(&mut b, "intelephense", "1.18.5", true); assert_eq!(php(&b).as_deref(), Some("intelephense")); set_up_now(&mut b, "gopls", "0.25.0", true); assert_eq!((b.engine.len(), b.have.len()), (1, 3));
+        assert_eq!(serde_json::from_str::<Book>(&serde_json::to_string(&b).unwrap()).unwrap(), b);
+        assert!(use_engine("gopls").is_err(), "Go has one"); allow_group("rs").unwrap(); assert!(allowed("rust-analyzer")); assert_eq!(group_ids("go"), ["gopls"]);
+        assert_eq!(host_call(&json!({"do": "allowed", "group": "nothing"})), Ok(json!(false)));
     }
 
     /// The question: asked once per project after Not now, in every project until then, and not after "don't ask again";

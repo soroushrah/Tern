@@ -6,11 +6,12 @@
 //! (core/outline.rs; another machine's file is outlined there), never on the window's thread.
 #[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER};
 use crate::core::lsp::{self, Status};
+use crate::core::lsp_ask::{Ask, By, Found, What};
 use crate::core::lsp_edit;
 use crate::core::outline::Item;
 use crate::theme::Theme;
 use crate::ui::kit::*;
-use crate::ui::lspui::{lsp_pos, Jump, Spot};
+use crate::ui::lspui::{as_spots, lsp_pos, Jump, Spot};
 use crate::ui::shell::{Undo, Workspace};
 use gpui_component::input::{EditorState, Input, Rope, RopeExt};
 use gpui_kit::prelude::*;
@@ -89,13 +90,15 @@ impl Workspace {
         self.lsp.auto_install.store(std::env::var("TERN_NO_ENGINE").is_err(), std::sync::atomic::Ordering::Relaxed);
         *self.lsp.off_groups.lock().unwrap() = self.saved.settings.lsp_off.iter().cloned().collect();
         crate::core::lsp_recipes::set_user_on(&self.saved.settings.lsp_on);
+        self.lsp.go_hints.store(self.saved.settings.go_hints, std::sync::atomic::Ordering::Relaxed);
+        *self.lsp.go_tags.lock().unwrap() = self.saved.projects.iter().filter_map(|p| Some((p.root.clone(), p.go_tags.clone()?))).collect();
         let global = self.saved.settings.java_home.clone();
         let mut j = self.lsp.java_home.lock().unwrap();
         for p in &self.saved.projects { j.insert(p.root.clone(), p.java_home.clone().filter(|x| !x.is_empty()).unwrap_or_else(|| global.clone())); }
     }
 
     /// The edits language servers asked for since the last frame.
-    pub fn lang_apply_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn lang_apply_pending(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         // (0.9.1) inlay hints turned on or off: every editor asks again (none when off)
         if self.lang.hints_changed {
             self.lang.hints_changed = false; self.lang.hints_on.set(self.saved.settings.inlay_hints);
@@ -481,38 +484,25 @@ impl Workspace {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
         let word = word_at(&text, off);
-        let soon = lsp::lang_info(path).and_then(|i| self.lsp.server_soon(&root, path, &self.lsp_tx).map(|s| (s, i)));
-        let pos = lsp_pos(&text, off);
-        let (t, p, r, wd) = (lsp::Text::new(text.to_string()), path.to_string(), root.clone(), word.clone());
-        let ask = cx.background_spawn(async move {
-            if let Some((soon, info)) = soon { if let Some(srv) = soon.get().await {
-                if let Ok(v) = srv.ask(&p, info.lang_id, &t, "textDocument/references", json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}, "context": {"includeDeclaration": true}})).await {
-                    let s = spots(&v); if !s.is_empty() { return Ok((false, s)) }
-                }
-            } }
-            if wd.is_empty() { return Ok((true, vec![])) }
-            crate::core::lsp_files::text_usages(&r, &wd, 1000).map(|h| (true, h.into_iter().map(|h| (h.path, h.line.saturating_sub(1), h.col)).collect()))
-        });
+        let pos = lsp_pos(&text, off); let (ask, t, wd) = (Ask::new(&self.lsp, &root, path, What::Usages, &self.lsp_tx), lsp::Text::new(text.to_string()), word.clone());
+        let ask = cx.background_spawn(async move { ask.places(&t, pos.line, pos.character, &wd).await });
         cx.spawn_in(window, async move |w, cx| {
-            let r: Result<(bool, Vec<Spot>), String> = ask.await;
+            let r = ask.await;
             let _ = w.update_in(cx, |w, window, cx| match r {
                 Err(e) => w.flash(&e, cx),
-                Ok((_, s)) if s.is_empty() => w.flash(&format!("No usages found for “{word}”"), cx),
-                Ok((text, s)) => { let what = if text { format!("Text matches for “{word}” (no language helper answered): every whole-word “{word}” in the project") } else { "usages".into() }; w.show_places(&what, s, window, cx); }
+                Ok(Found::Reading(r)) => w.flash(&r, cx),
+                Ok(Found::Nothing) => w.flash(&format!("No usages found for “{word}”"), cx),
+                Ok(Found::Places { list, by, part }) => { let what = if by == By::Name { format!("Text matches for “{word}” (no language helper answered): every whole-word “{word}” in the project") } else { "usages".into() }; w.show_places(&what, as_spots(list), window, cx); if part { w.flash("Reading project… there may be more", cx); } }
             });
         }).detach();
     }
     /// Go to Type Declaration (the language helper's `typeDefinition`).
     pub fn goto_type(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let Some(info) = lsp::lang_info(path) else { self.flash("No language helper for this file (see Settings → Language servers)", cx); return };
-        let Some(soon) = self.lsp.server_soon(&root, path, &self.lsp_tx) else { self.flash("The language helper is not running for this file (see the status bar)", cx); return };
+        if lsp::lang_info(path).is_none() { self.flash("No language helper for this file (see Settings → Language servers)", cx); return }
         let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
-        let pos = lsp_pos(&text, off); let (t, p) = (lsp::Text::new(text.to_string()), path.to_string());
-        let ask = cx.background_spawn(async move {
-            let Some(srv) = soon.get().await else { return Err("no language helper".to_string()) };
-            srv.ask(&p, info.lang_id, &t, "textDocument/typeDefinition", json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}})).await.map(|v| spots(&v))
-        });
+        let pos = lsp_pos(&text, off); let (ask, t) = (Ask::new(&self.lsp, &root, path, What::Type, &self.lsp_tx), lsp::Text::new(text.to_string()));
+        let ask = cx.background_spawn(async move { match ask.places(&t, pos.line, pos.character, "").await? { Found::Reading(r) => Err(r), f => Ok(as_spots(f.list())) } });
         cx.spawn_in(window, async move |w, cx| {
             let r = ask.await;
             let _ = w.update_in(cx, |w, window, cx| match r {
@@ -686,7 +676,7 @@ impl Workspace {
     pub fn call_hierarchy(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let Some(info) = lsp::lang_info(path) else { self.flash("No language helper for this file: no call hierarchy here (see Settings → Language servers)", cx); return };
-        let Some(soon) = self.lsp.server_soon(&root, path, &self.lsp_tx) else { self.flash("The language helper is not running for this file (see the status bar)", cx); return };
+        let Some(soon) = self.lsp.soon_for(&root, path, "textDocument/prepareCallHierarchy", &self.lsp_tx) else { self.flash("The language helper is not running for this file (see the status bar)", cx); return };
         let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
         let pos = lsp_pos(&text, off); let (t, p) = (lsp::Text::new(text.to_string()), path.to_string());
         let ask = cx.background_spawn(async move {
@@ -874,11 +864,4 @@ impl Workspace {
 /// The word at an offset (or just before it).
 pub fn word_at(text: &Rope, off: usize) -> String {
     text.word_range(off.min(text.len())).or_else(|| text.word_range(off.saturating_sub(1))).map(|r| text.slice(r).to_string()).unwrap_or_default()
-}
-/// A server's Location / Location[] / LocationLink[] as places.
-pub fn spots(v: &Value) -> Vec<Spot> {
-    v.as_array().cloned().unwrap_or_else(|| if v.is_object() { vec![v.clone()] } else { vec![] }).iter().filter_map(|l| {
-        let uri = l["uri"].as_str().or(l["targetUri"].as_str())?; let r = if l["targetSelectionRange"].is_object() { &l["targetSelectionRange"] } else { &l["range"] };
-        Some((lsp::path_of(uri), r["start"]["line"].as_u64()? as u32, r["start"]["character"].as_u64().unwrap_or(0) as u32))
-    }).collect()
 }

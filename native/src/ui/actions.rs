@@ -406,7 +406,7 @@ impl Workspace {
         let Some((path, line, ch)) = self.rename_at.take() else { return };
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let Some(info) = crate::core::lsp::lang_info(&path) else { return };
-        let Some(srv) = self.lsp.server(&root, &path, &self.lsp_tx) else { let t = self.lsp_missing_text(&root, &path); self.flash(t, cx); return };
+        let Some(crate::core::lsp::Soon::Now(srv)) = self.lsp.soon_for(&root, &path, "textDocument/rename", &self.lsp_tx) else { let t = self.lsp_missing_text(&root, &path); self.flash(t, cx); return };
         // the server knows every open file's text as shown (it computes positions on it)
         let open: Vec<(String, String)> = self.editors.docs.iter().filter(|(p, _)| crate::core::lsp::lang_info(p).is_some_and(|i| i.group == info.group)).map(|(p, d)| (p.clone(), d.state.read(cx).text().to_string())).collect();
         for (p, t) in &open { if let Some(i) = crate::core::lsp::lang_info(p) { srv.sync(p, i.lang_id, t); } }
