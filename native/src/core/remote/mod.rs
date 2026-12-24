@@ -111,6 +111,64 @@ pub enum RemoteUi {
     Changed,
 }
 
+/// (0.18.1) What the window was told of the network side: a copy it takes together with the event that says so (`look`).
+/// Drawing reads this copy (`told`), never the live values other threads change: a part of the window keeps its drawing
+/// until it is told, so what it shows must not change before that (`ui/parts.rs`).
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Told {
+    /// who works on this machine now: (name, ID)
+    pub guests: Vec<(String, String)>,
+    /// a guest's Claude is in a turn here
+    pub host_busy: bool,
+    /// machine ID → its home folder and what its Tern can do, while it is connected
+    pub online: HashMap<String, (String, Vec<String>)>,
+    /// machine ID → saves waiting for it to be back
+    pub unsent: HashMap<String, usize>,
+    /// this machine's own engine, when it is connected and runs automations
+    pub engine: Option<String>,
+    /// what each server said of this device when it got its key: (this device owns it, a company key is set there)
+    pub roles: HashMap<String, (bool, bool)>,
+    /// letting others in (Settings → Sharing), once it was asked for (`sharing`)
+    pub sharing: Option<Arc<Sharing>>,
+}
+/// Settings → Sharing as it is: this machine's ID, whether others are let in, with a password, and who.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Sharing { pub me: String, pub on: bool, pub password: bool, pub trusted: Vec<auth::Trusted> }
+fn sharing_now() -> Arc<Sharing> { let c = host_cfg(); Arc::new(Sharing { me: my_id(), on: c.enabled, password: c.pw.is_some(), trusted: c.trusted }) }
+/// Sharing as the window was told: read when first shown, then taken again with everything else (`look`).
+pub fn sharing() -> Arc<Sharing> {
+    if let Some(s) = &told().sharing { return s.clone() }
+    let s = sharing_now(); let t = Told { sharing: Some(s.clone()), ..(*told()).clone() };
+    *TOLD.lock().unwrap() = Some(Arc::new(t)); s
+}
+static ROLES: Mutex<Option<HashMap<String, (bool, bool)>>> = Mutex::new(None);
+/// A server said what this device is there.
+pub fn role_said(id: &str, v: &serde_json::Value) {
+    let r = (v["owner"] == true, v["company"] == true);
+    if ROLES.lock().unwrap().get_or_insert_with(HashMap::new).insert(id.to_string(), r) != Some(r) { changed(); }
+}
+impl Told { pub fn has(&self, id: &str, cap: &str) -> bool { self.online.get(id).is_some_and(|(_, c)| c.iter().any(|x| x == cap)) } }
+static TOLD: Mutex<Option<Arc<Told>>> = Mutex::new(None);
+/// What the window was told last.
+pub fn told() -> Arc<Told> { TOLD.lock().unwrap().get_or_insert_with(Default::default).clone() }
+/// The window takes the network side as it is now; true: something it draws changed. Only the window calls this, on its
+/// own thread, and then draws again.
+pub fn look() -> bool {
+    let links: Vec<(String, Link)> = SVC.lock().unwrap().clone().map(|s| s.links.lock().unwrap().iter().map(|(i, l)| (i.clone(), l.clone())).collect()).unwrap_or_default();
+    let online: HashMap<_, _> = links.into_iter().filter(|(i, _)| !is_disconnected(i)).filter_map(|(i, l)| match l.state() { LinkState::Online { home, .. } => Some((i, (home, l.caps()))), _ => None }).collect();
+    let mut unsent = HashMap::new();
+    if let Some(m) = PENDING.lock().unwrap().as_ref() { for k in m.keys() { if let Some((i, _)) = split(k) { *unsent.entry(i.to_string()).or_insert(0) += 1; } } }
+    let engine = localengine::id().filter(|i| online.get(i).is_some_and(|(_, c)| c.iter().any(|x| x == "agents2")));
+    let now = Told { guests: guests(), host_busy: host_busy(), online, unsent, engine, roles: ROLES.lock().unwrap().clone().unwrap_or_default(), sharing: told().sharing.as_ref().map(|_| sharing_now()) };
+    let mut texts = false;
+    if let Some(m) = TEXTS.lock().unwrap().as_mut() { for e in m.values_mut() { if e.told != e.now { e.told = e.now.clone(); texts = true; } } }
+    let mut g = TOLD.lock().unwrap();
+    if g.as_deref() == Some(&now) { return texts }
+    *g = Some(Arc::new(now)); true
+}
+/// Something the window draws changed on another thread: it takes it and draws again.
+pub fn changed() { emit(RemoteUi::Changed) }
+
 /// What the window has not taken yet; a ping wakes it (tests take them themselves: no other thread may wake a test).
 static QUEUE: Mutex<std::collections::VecDeque<RemoteUi>> = Mutex::new(std::collections::VecDeque::new());
 static UI_TX: Mutex<Vec<futures::channel::mpsc::UnboundedSender<()>>> = Mutex::new(Vec::new());
@@ -200,6 +258,7 @@ pub fn set_access(on: bool) -> Result<(), String> {
         s.ep.set_alpns(vec![]);
         if let Some(t) = s.lan.lock().unwrap().take() { t.abort(); }
     }
+    changed();
     Ok(())
 }
 /// A Tern Server: serve with no window (a device gets in only with a pairing code), `events` its log.
@@ -221,9 +280,10 @@ pub fn with_host<T>(f: impl FnOnce(&Host) -> T) -> Option<T> { let s = SVC.lock(
 pub fn update_host(f: impl FnOnce(&mut auth::HostCfg)) {
     let running = SVC.lock().unwrap().clone().and_then(|s| s.host.lock().unwrap().clone());
     match running { Some(h) => h.update(f), None => { let mut c = host_cfg(); f(&mut c); c.save_in(&dir()); } }
+    changed();
 }
 pub fn answer(ask: u64, allow: bool) { with_host(|h| h.answer(ask, allow)); }
-pub fn remove_trusted(id: &str) { let id = id.to_string(); let r = with_host(|h| h.remove(&id)); if r.is_none() { update_host(|c| c.trusted.retain(|t| t.id != id)); } }
+pub fn remove_trusted(id: &str) { let id = id.to_string(); let r = with_host(|h| h.remove(&id)); if r.is_none() { update_host(|c| c.trusted.retain(|t| t.id != id)); } changed(); }
 /// Disconnect a Mac working on this one; it must be let in again to come back.
 pub fn kick(id: &str) { remove_trusted(id); }
 /// A guest's Claude is in a turn on this Mac.
@@ -331,7 +391,7 @@ static INFLIGHT: Mutex<Option<HashMap<String, Option<(String, bool)>>>> = Mutex:
 /// Saves whose answer was lost (the link dropped): the hash of their text, so a refusal that names exactly that text
 /// is known as this Tern's own save, not someone else's change.
 static UNANSWERED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
-pub fn pending_saves(id: &str) -> usize { let pre = join(id, ""); PENDING.lock().unwrap().as_ref().map(|m| m.keys().filter(|k| k.starts_with(&pre)).count()).unwrap_or(0) }
+#[cfg(test)] pub fn pending_saves(id: &str) -> usize { let pre = join(id, ""); PENDING.lock().unwrap().as_ref().map(|m| m.keys().filter(|k| k.starts_with(&pre)).count()).unwrap_or(0) }
 /// A save of this file is on its way to the other machine or waiting for it.
 pub fn saving(path: &str) -> bool { INFLIGHT.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(path)) || PENDING.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(path)) }
 /// A save was sent and its answer is not here yet (or the window has not read it).
@@ -542,28 +602,29 @@ pub fn text_put(path: &str, text: &str) -> Result<(), String> { call(path, "text
 /// The same, only if the file is still as it was read (`base`: its hash, "none" for no file).
 fn text_put_base(path: &str, text: &str, base: &str) -> Result<(), String> { call(path, "text_put", serde_json::json!({ "path": path, "text": text, "base": base })).map(|_| ()) }
 type Text = Result<Option<String>, String>;
-static TEXTS: Mutex<Option<HashMap<String, (Option<Text>, std::time::Instant, bool)>>> = Mutex::new(None);
+struct Kept { /** as read last */ now: Option<Text>, /** as the window was told (`look`): what it draws */ told: Option<Text>, at: std::time::Instant, asking: bool }
+static TEXTS: Mutex<Option<HashMap<String, Kept>>> = Mutex::new(None);
 /// A text file of the other machine for drawing: what was last read (None until the first answer), read again in
 /// the background when older than a few seconds (the window redraws when it comes).
 pub fn text_cached(path: &str) -> Option<Text> {
     let mut g = TEXTS.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
-    let e = m.entry(path.to_string()).or_insert((None, std::time::Instant::now() - std::time::Duration::from_secs(60), false));
-    if !e.2 && e.1.elapsed() > std::time::Duration::from_secs(5) {
-        e.2 = true; let p = path.to_string();
+    let e = m.entry(path.to_string()).or_insert_with(|| Kept { now: None, told: None, at: std::time::Instant::now() - std::time::Duration::from_secs(60), asking: false });
+    if !e.asking && e.at.elapsed() > std::time::Duration::from_secs(5) {
+        e.asking = true; let p = path.to_string();
         std::thread::spawn(move || {
             // an older server: said so, never "reading" for ever
             let r = text_get(&p).map_err(|e| if e.contains("does not know") { "Update Tern on the other machine to edit its Claude settings here".to_string() } else { e });
-            if let Some(m) = TEXTS.lock().unwrap().as_mut() { if let Some(e) = m.get_mut(&p) { e.2 = false; e.1 = std::time::Instant::now(); e.0 = Some(r); } }
-            emit(RemoteUi::Changed);
+            if let Some(m) = TEXTS.lock().unwrap().as_mut() { if let Some(e) = m.get_mut(&p) { e.asking = false; e.at = std::time::Instant::now(); e.now = Some(r); } }
+            changed();
         });
     }
-    e.0.clone()
+    e.told.clone()
 }
 /// Written from here: drawn at once, sent in the background (an error is said in the window).
 pub fn text_put_async(path: &str, text: &str) {
     // what the change was made on: the machine refuses it if the file changed there meanwhile
-    let base = TEXTS.lock().unwrap().as_ref().and_then(|m| m.get(path)).and_then(|e| e.0.clone()).and_then(|r| r.ok()).map(|t| t.as_deref().map(proto::text_hash).unwrap_or("none".into()));
-    if let Some(m) = TEXTS.lock().unwrap().as_mut() { m.insert(path.to_string(), (Some(Ok(Some(text.to_string()))), std::time::Instant::now(), false)); }
+    let base = TEXTS.lock().unwrap().as_ref().and_then(|m| m.get(path)).and_then(|e| e.told.clone()).and_then(|r| r.ok()).map(|t| t.as_deref().map(proto::text_hash).unwrap_or("none".into()));
+    if let Some(m) = TEXTS.lock().unwrap().as_mut() { let t = Some(Ok(Some(text.to_string()))); m.insert(path.to_string(), Kept { now: t.clone(), told: t, at: std::time::Instant::now(), asking: false }); }
     let (p, t) = (path.to_string(), text.to_string());
     let t = (t, base.unwrap_or_default());
     // one writer, in order: a quick second change never arrives before the first
@@ -610,7 +671,7 @@ pub fn merge_patch(t: &mut serde_json::Value, p: &serde_json::Value) {
 pub fn json_patch_async(path: &str, before: &serde_json::Value, after: &serde_json::Value) {
     let patch = merge_diff(before, after);
     if patch.as_object().is_some_and(|o| o.is_empty()) { return }
-    if let Some(m) = TEXTS.lock().unwrap().as_mut() { m.insert(path.to_string(), (Some(Ok(Some(serde_json::to_string_pretty(after).unwrap_or_default()))), std::time::Instant::now() - std::time::Duration::from_secs(10), false)); }
+    if let Some(m) = TEXTS.lock().unwrap().as_mut() { let t = Some(Ok(Some(serde_json::to_string_pretty(after).unwrap_or_default()))); m.insert(path.to_string(), Kept { now: t.clone(), told: t, at: std::time::Instant::now() - std::time::Duration::from_secs(10), asking: false }); }
     let (p, t) = (path.to_string(), patch.to_string());
     let _ = TEXT_TX.get_or_init(text_writer).lock().unwrap().send((p, (t, "patch".into())));
 }
@@ -618,7 +679,8 @@ fn text_writer() -> Mutex<std::sync::mpsc::Sender<(String, (String, String))>> {
     let (tx, rx) = std::sync::mpsc::channel::<(String, (String, String))>();
     std::thread::spawn(move || { while let Ok((p, (t, base))) = rx.recv() {
         let r = if base == "patch" { call(&p, "json_patch", serde_json::json!({ "path": p, "patch": t })).map(|_| ()) } else if base.is_empty() { text_put(&p, &t) } else { text_put_base(&p, &t, &base) };
-        if let Some(m) = TEXTS.lock().unwrap().as_mut() { m.remove(&p); }
+        // read again (the window hears it with the answer below)
+        if let Some(e) = TEXTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&p)) { e.now = None; e.asking = false; e.at = std::time::Instant::now() - std::time::Duration::from_secs(60); }
         if let Err(e) = r { emit(RemoteUi::Saved { path: p, err: Some(if e.contains("changed on the other machine") { "it changed there meanwhile: read again, make the change once more".into() } else { e }), text: t }); } else { emit(RemoteUi::Changed); }
     } });
     Mutex::new(tx)
@@ -627,12 +689,7 @@ fn text_writer() -> Mutex<std::sync::mpsc::Sender<(String, (String, String))>> {
 pub const ONLY_WATCHES: &str = "viewer";
 /// (0.18.0) Whether this device may only watch on a path's machine (as it was let in; a new role counts from the next
 /// connection, and the machine itself refuses in any case). Never connects: safe while drawing.
-pub fn only_watches(path: &str) -> bool {
-    let Some((id, _)) = split(path) else { return false };
-    // (busy: being started or connected right now: not known yet, never waited for)
-    let s = SVC.try_lock().ok().and_then(|g| g.clone());
-    s.is_some_and(|s| s.links.try_lock().ok().and_then(|m| m.get(id).cloned()).is_some_and(|l| l.has(ONLY_WATCHES)))
-}
+pub fn only_watches(path: &str) -> bool { split(path).is_some_and(|(id, _)| told().has(id, ONLY_WATCHES)) }
 /// The home folder of a connected machine.
 pub fn home_of(id: &str) -> Option<String> { link(id).ok().and_then(|l| match l.state() { client::LinkState::Online { home, .. } => Some(home), _ => None }) }
 /// `call`, read as a type.

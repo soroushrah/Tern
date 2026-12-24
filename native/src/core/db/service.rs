@@ -22,7 +22,14 @@ static OPEN: Mutex<Option<HashMap<String, Arc<Open>>>> = Mutex::new(None);
 
 /// Connect (through SSH when set), then the databases are listed.
 pub async fn connect(cfg: DbConn, pass: String) -> Result<Arc<Open>, String> {
-    if let Some(o) = OPEN.lock().unwrap().as_ref().and_then(|m| m.get(&cfg.key()).cloned()) { return Ok(o) }
+    let open = get(&cfg.key());
+    if let Some(o) = open {
+        // (0.18.1) the connection was changed since (another machine, another server): opened again with it. Changes not
+        // committed yet end first, where they were made
+        let waits = o.tx.lock().unwrap().0 || !o.held.lock().unwrap().is_empty();
+        if waits || o.cfg.same_place(&cfg) { return Ok(o) }
+        disconnect(&cfg.key()).await;
+    }
     // (0.14.0) where it is reached: a file needs no network; an address (URL) is reached at its host and port
     use super::config::Form;
     let file = cfg.engine.form() == Form::File;
@@ -178,4 +185,19 @@ pub async fn cancel(o: &Arc<Open>) -> Result<(), String> {
         Canceller::Own(f) => { f(); Ok(()) }
         Canceller::None => Err("This database's requests cannot be stopped from outside: it ends by itself (reads have a 30 s limit)".into()),
     }
+}
+
+/// (0.18.1) An open session never outlives a change of its connection (another file, server, user or machine); a name or
+/// a colour changed keeps it, and so do changes that wait for Commit (they end where they were made).
+#[cfg(test)]
+#[tokio::test]
+async fn a_changed_connection_is_opened_again() {
+    let d = std::env::temp_dir().join(format!("tern-db-again-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap();
+    let cfg = |f: &str, name: &str| DbConn { engine: super::config::Engine::Sqlite, ..serde_json::from_value(serde_json::json!({ "id": "again", "name": name, "host": "", "file": d.join(f).to_string_lossy() })).unwrap() };
+    let a = connect(cfg("a.db", "A"), String::new()).await.unwrap();
+    assert!(Arc::ptr_eq(&a, &connect(cfg("a.db", "Renamed"), String::new()).await.unwrap()), "the same place: kept");
+    let b = connect(cfg("b.db", "A"), String::new()).await.unwrap(); assert!(!Arc::ptr_eq(&a, &b) && b.cfg.file.ends_with("b.db"));
+    b.tx.lock().unwrap().0 = true;
+    assert!(Arc::ptr_eq(&b, &connect(cfg("a.db", "A"), String::new()).await.unwrap()), "waiting changes are not thrown away");
+    b.tx.lock().unwrap().0 = false; disconnect("again").await; let _ = std::fs::remove_dir_all(&d);
 }

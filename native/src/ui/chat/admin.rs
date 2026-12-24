@@ -27,7 +27,7 @@ pub fn settings_path(scope: &str, root: &str) -> String {
 /// The home folder Claude uses for a project: this Mac's, or the other machine's (as a tern:// path).
 pub fn home_for(root: &str) -> String {
     match crate::core::remote::split(root) {
-        Some((id, _)) => crate::core::remote::join(id, &crate::core::remote::home_of(id).unwrap_or_else(|| "/~".into())),
+        Some((id, _)) => crate::core::remote::join(id, &crate::core::remote::told().online.get(id).map(|x| x.0.clone()).unwrap_or_else(|| "/~".into())),
         None => crate::backend::extras::claude_home(),
     }
 }
@@ -372,7 +372,7 @@ impl Workspace {
                     Err(e) => out.push(("Tools".into(), false, e, "Settings → Tools".into())),
                 }
                 let au = sh("claude auth status 2>&1 | head -4"); let bad = regex::Regex::new(r"(?i)not logged|not signed|error|ERR").unwrap().is_match(&au); out.push(("Signed in".into(), !bad && !au.is_empty(), au.replace('\n', " · ").chars().take(160).collect(), "Run /login".into()));
-                for (sc, l) in SCOPES { let f = settings_path(sc, &root); if crate::core::remote::is_remote(&f) { let _ = crate::core::remote::text_cached(&f); for _ in 0..50 { if crate::core::remote::text_cached(&f).is_some() { break } std::thread::sleep(std::time::Duration::from_millis(100)); } } let exists = settings_exists(&f); let (_, err, _) = read_settings(&f); out.push((format!("Settings · {l}"), err.is_none(), if !exists { "not present (fine)".into() } else if let Some(e) = err { e } else { "valid".into() }, "Fix the JSON in /config → Raw".into())); }
+                for (sc, l) in SCOPES { let f = settings_path(sc, &root); if crate::core::remote::is_remote(&f) { for _ in 0..50 { if crate::core::remote::text_cached(&f).is_some() { break } std::thread::sleep(std::time::Duration::from_millis(100)); } } let exists = settings_exists(&f); let (_, err, _) = read_settings(&f); out.push((format!("Settings · {l}"), err.is_none(), if !exists { "not present (fine)".into() } else if let Some(e) = err { e } else { "valid".into() }, "Fix the JSON in /config → Raw".into())); }
                 for m in mcp { let ok = m.status == "connected"; out.push((format!("MCP · {}", m.name), ok, m.status, if ok { String::new() } else { "Check the server command in your MCP config, then /reload-plugins".into() })); }
                 let total: f64 = sh("sysctl -n hw.memsize").parse().unwrap_or(0.0); let vm = sh("vm_stat");
                 let page = 16384.0; let grab = |k: &str| vm.lines().find(|l| l.starts_with(k)).and_then(|l| l.split(':').nth(1)).and_then(|x| x.trim().trim_end_matches('.').parse::<f64>().ok()).unwrap_or(0.0);

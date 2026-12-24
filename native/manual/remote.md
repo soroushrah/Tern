@@ -306,7 +306,7 @@ From the file tree (see also the files topic):
 - The password is never stored or sent in clear: the host keeps an Argon2id hash; the guest proves it with an HMAC over a fresh random challenge per connection.
 - Host files in `~/.tern/native/remote/` (`remote-N/` for window N): `key` (secret key, mode 0600) and `host.json` (access on/off, password hash, trusted Macs, wrong-password lock).
 - This Mac's state.json: `remoteServers` (n0 on/off), `remoteMacs` (known Macs), `keepAwake`.
-- Chrome profile for pages through the other Mac: `~/.tern/chrome-through-<short ID>`.
+- Chrome profiles for pages through another machine: `~/.tern/chrome-through-<short ID>` (its projects), `~/.tern/chrome-through-<short ID>-net` (projects here whose pages go through it).
 
 ## How the other machine is doing (0.7.0)
 
@@ -323,7 +323,7 @@ From the file tree (see also the files topic):
 
 ## Known limits
 
-- Pages through the other Mac need the link: while it is down, their connections are dropped; reload the page once it is back (each new connection uses the current link).
+- Pages through the other Mac need the link: a loaded page stays while it is down; one that cannot load says "<machine> is offline. This page loads through it." and loads by itself once it is back (topic web).
 - The wrong-password lock is shared by all Macs and can grow to 16 hours; a Mac already let in is not affected.
 - The host's status-bar "Disconnect" removes trust: that Mac must be let in again.
 - Saves waiting while offline live only in memory.
@@ -347,10 +347,14 @@ codespace) while all its work stays here (editor, builds, Claude Code and its to
   one line: it uses that machine's own network.
 - **Databases** choose their own way in each connection (Databases → a connection → "Connect": Directly / Through SSH
   / Through <machine>); see the databases topic.
+- (0.18.1) **A change counts at once:** open web pages load again the new way, Claude sessions restart (a busy one when
+  its turn ends), and the next database query opens its connection again when the connection itself was changed
+  (changes that wait for Commit end first where they were made). A terminal or a debugged program already running keeps
+  the network it was started with; a new one has the new network.
 - **What you see:** the project's tab shows "via <machine>" (red "via <machine>: offline" when that machine is not
   connected). The dialog shows "Last connection through it: 2 min ago (Claude / a terminal / a database)".
 - **Offline:** Claude does not start and the chat shows "<machine> is offline: this project's network goes through
-  it…" with **"Use this device's network for now"** (this device's network until Tern quits; the choice stays).
+  it…" with **"Use this device's network for now"** (until Tern quits or (0.18.1) a network is chosen again; the choice stays).
   Never quietly through this device's network otherwise. A terminal with commands going through it gets a proxy
   that fails (its TERN_NETWORK says why). (0.10.0) When the machine goes offline while a session runs, the chat says
   "<machine> is offline: Claude's connection goes through it".

@@ -190,6 +190,10 @@ pub struct DbConn {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub session: Option<String>,
 }
 impl DbConn {
+    /// (0.18.1) Reached the same way, at the same place, as the same user: an open session is good for both.
+    pub fn same_place(&self, o: &DbConn) -> bool {
+        (self.engine, &self.host, self.port(), &self.user, &self.database, &self.file, &self.ssh, &self.via) == (o.engine, &o.host, o.port(), &o.user, &o.database, &o.file, &o.ssh, &o.via)
+    }
     /// The open session this configuration uses: a console's own, or the connection's.
     pub fn key(&self) -> String { self.session.clone().unwrap_or_else(|| self.id.clone()) }
     /// What the tree's level under the connection opens by itself, and a new console works in: MariaDB's database, or

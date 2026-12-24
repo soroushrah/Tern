@@ -134,7 +134,7 @@ impl Workspace {
     /// queue there: planned, worked, checked and reviewed with no device connected.
     /// "Own worktree" for New task: on by default for a server's runs, off for this Mac's (the switch turns the default).
     pub fn task_wt_on(&self, pid: &str) -> bool {
-        let server = self.saved.projects.iter().find(|p| p.id == pid).is_some_and(|p| self.engine_root(&p.root).is_some() || crate::core::remote::split(&p.root).and_then(|(i, _)| crate::core::remote::link(i).ok()).is_some_and(|l| l.has("agents2")));
+        let server = self.saved.projects.iter().find(|p| p.id == pid).is_some_and(|p| { let t = crate::core::remote::told(); match crate::core::remote::split(&p.root) { Some((i, _)) => t.has(i, "agents2"), None => t.engine.is_some() } });
         server != self.agents.task_wt
     }
     pub fn agents_start_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {

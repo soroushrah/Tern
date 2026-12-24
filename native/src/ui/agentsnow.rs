@@ -206,7 +206,7 @@ impl Workspace {
         if !matches!(r.status.as_str(), "review" | "done" | "failed" | "stopped") || r.alert { return None }
         let auto = self.agents.machines.get(m).and_then(|x| x.automations.iter().find(|a| a.id == r.automation)).map(|a| a.name.clone()).unwrap_or_default();
         // (a machine of before 0.16.0 does not say what is merged: a run still to look at counts as not merged)
-        let old = !remote::link(m).ok().is_some_and(|l| l.has("now_clear"));
+        let old = !remote::told().has(m, "now_clear");
         let unmerged = r.open_wt || (old && r.worktree && r.status == "review" && r.template != "answer");
         // (such a machine keeps no "cleared": done there is what Clear made it)
         if old && r.status == "done" { return None }

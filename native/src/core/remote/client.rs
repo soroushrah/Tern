@@ -67,6 +67,7 @@ impl Link {
     }
     pub fn state(&self) -> LinkState { self.inner.state.borrow().clone() }
     /// The other side's Tern can do this (see proto::CAPS).
+    pub fn caps(&self) -> Vec<String> { self.inner.caps.lock().unwrap().clone() }
     pub fn has(&self, cap: &str) -> bool { self.inner.caps.lock().unwrap().iter().any(|c| c == cap) }
     pub fn watch(&self) -> watch::Receiver<LinkState> { self.inner.state.subscribe() }
     /// Try again now, with this password (after Denied or while offline).

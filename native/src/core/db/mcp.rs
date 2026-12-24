@@ -218,6 +218,11 @@ static WEB_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// Whether Claude still waits for this request (its wait ends: it is gone).
 pub fn web_waiting(n: u64) -> bool { WEB_REQS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&n)) }
 pub fn web_reply(n: u64, r: Result<String, String>) { if let Some(tx) = WEB_REQS.lock().unwrap().as_mut().and_then(|m| m.remove(&n)) { let _ = tx.send(r); } }
+/// Tests: a request as one of Claude's web tools makes it: its number, and where the window's answer comes.
+#[cfg(test)] pub fn test_request() -> (u64, tokio::sync::oneshot::Receiver<Result<String, String>>) {
+    let n = WEB_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed); let (tx, rx) = tokio::sync::oneshot::channel();
+    WEB_REQS.lock().unwrap().get_or_insert_with(Default::default).insert(n, tx); (n, rx)
+}
 /// How long a window tool may take: a run waits for its task (up to 10 minutes), the rest answer at once.
 pub fn wait_secs(tool: &str, args: &Value) -> u64 { match tool { "tern_remote" => if matches!(args["op"].as_str(), Some("install" | "copy_setup" | "codespace" | "codespace_create" | "codespace_delete" | "codespace_stop" | "browser")) { 900 } else { 45 }, "tern_debug" => args["wait_seconds"].as_u64().unwrap_or(30).min(120) + 30, "tern_run" | "tern_packages" | "tern_runtimes" => args["wait_seconds"].as_u64().unwrap_or(120).min(600) + 30, "tern_send" => args["wait_seconds"].as_u64().unwrap_or(0).min(1800) + 30, "tern_vars" if args["op"] == "request" => 960, "tern_docker_ask" => DOCKER_ASK_SECS, "tern_signin" => 960, "tern_http" => 330, _ => 30 } }
 /// A question Claude asks with no window to answer it (a Tern Server with the laptop closed): database and Docker

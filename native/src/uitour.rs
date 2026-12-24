@@ -188,6 +188,11 @@ fn steps(t: &mut Tour) {
     reset(t); t.ws(|w, _, cx| { w.open_agents(cx); w.agents.page = crate::ui::agents::Page::Auto2("m-office".into(), "a1".into()); cx.notify(); }); t.shot("agents-automation");
     reset(t); t.ws(|w, _, cx| { w.center = Center::Web; cx.notify(); }); t.shot("web-with-bookmark");
     t.ws(|w, window, cx| { w.web_open_dialog(None, None, window, cx); cx.notify(); }); t.shot("web-add-page");
+    // (0.18.1) the page's machine is offline; a page that did not load
+    reset(t); t.ws(|w, _, cx| { w.saved.settings.remote_macs.push(crate::core::store::RemoteMac { id: "m-off".into(), name: "Office server".into(), ..Default::default() }); w.remote.off.insert("m-off".into()); w.remote.states.insert("m-off".into(), crate::core::remote::client::LinkState::Offline("no answer".into()));
+        w.saved.projects[0].net = Some(crate::core::netvia::NetVia { machine: "m-off".into(), name: "Office server".into(), claude: false, web: true, ..Default::default() }); w.net_sync(); w.web_open("https://shop.example/orders", cx); }); t.shot("web-offline");
+    t.ws(|w, _, cx| { let id = w.web.tabs.last().unwrap().id.clone(); w.web_set_here(&id, true, cx); w.web_failed(&id, "", "Could not connect to the server."); w.saved.settings.theme = "light".into(); cx.notify(); }); t.shot("web-failed-light");
+    t.ws(|w, _, cx| { w.saved.projects[0].net = None; w.net_sync(); w.web.tabs.clear(); w.saved.settings.remote_macs.retain(|m| m.id != "m-off"); w.saved.settings.theme = "dark".into(); cx.notify(); });
     reset(t); t.ws(|w, cx_w, cx| { w.dbg.shown = true; let _ = cx_w; cx.notify(); }); t.shot("debug-panel");
     reset(t); t.ws(|w, window, cx| { w.pkg_dialog_open(false, window, cx); cx.notify(); }); t.shot("packages-add");
     reset(t); t.ws(|w, _, cx| { w.show_term = true; cx.notify(); }); t.shot("terminal");

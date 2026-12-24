@@ -256,7 +256,7 @@ impl Workspace {
             let mut n = 0u64;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await; n += 1;
-                let Ok(snapshot) = w.update(cx, |w, cx| { if n % 20 == 0 { w.auto_tick(cx); } if n % 5 == 0 { w.remote_sessions_tick(cx); } if n % 4 == 0 { w.agents_runs_tick(cx); } if n % 30 == 7 { w.agents2_bg_tick(cx); } if n % 60 == 1 { w.engine_tick(cx); } if n % 3 == 1 { w.vars_tick(cx); } if n % 5 == 2 { w.engine_sessions_tick(cx); } if n % 30 == 0 { w.cs_stop_tick(cx); } if n % 15 == 4 && w.terms_snapshot() { w.persist(); } if n % 30 == 0 { w.reap_idle(); } if n % 2 == 0 && w.db_refresh_store() { cx.notify(); } if n % 3 == 0 { w.db_sync_saved(cx); } if n % 15 == 0 && matches!(w.center, Center::Database | Center::Web) { w.db_ask_remote_store(false); } if w.center == Center::Docker { w.dk_refresh(false); } if w.chat.dirty { w.chat.dirty = false; Some(w.snapshot()) } else { None } }) else { break };
+                let Ok(snapshot) = w.update(cx, |w, cx| { if n % 20 == 0 { w.auto_tick(cx); } if n % 5 == 0 { w.remote_sessions_tick(cx); } if (w.upd.card || w.overlay.as_ref().is_some_and(|o| o.kind == "settings")) && crate::core::remote::look() { cx.notify(); } if n % 4 == 0 { w.agents_runs_tick(cx); } if n % 30 == 7 { w.agents2_bg_tick(cx); } if n % 60 == 1 { w.engine_tick(cx); } if n % 3 == 1 { w.vars_tick(cx); } if n % 5 == 2 { w.engine_sessions_tick(cx); } if n % 30 == 0 { w.cs_stop_tick(cx); } if n % 15 == 4 && w.terms_snapshot() { w.persist(); } if n % 30 == 0 { w.reap_idle(); } if n % 2 == 0 && w.db_refresh_store() { cx.notify(); } if n % 3 == 0 { w.db_sync_saved(cx); } if n % 15 == 0 && matches!(w.center, Center::Database | Center::Web) { w.db_ask_remote_store(false); } if w.center == Center::Docker { w.dk_refresh(false); } if w.chat.dirty { w.chat.dirty = false; Some(w.snapshot()) } else { None } }) else { break };
                 if let Some((n, s)) = snapshot {
                     let f = file.clone(); cx.background_executor().spawn(async move { f.lock().unwrap_or_else(|e| e.into_inner()).save_at(n, s) }).await;
                     if let Some(t) = store::told() { let _ = w.update(cx, |w, cx| w.flash_for(&t, 20, cx)); }
@@ -420,7 +420,7 @@ impl Workspace {
         }
     }
     /// Save unsaved editor files (Claude must see what is on screen).
-    pub fn flush_saves(&mut self, cx: &mut Context<Self>) { self.editors.save_all(cx); if !self.editors.unsaved.is_empty() { self.redraw(CENTER, cx); } self.refresh_git(); self.web_on_save(); }
+    pub fn flush_saves(&mut self, cx: &mut Context<Self>) { self.editors.save_all(cx); if !self.editors.unsaved.is_empty() { self.redraw(CENTER, cx); } self.refresh_git(); self.web_on_save(cx); }
     /// Reload open files that changed on disk and have no unsaved edits (done at the next frame, where the window is at hand).
     pub fn reload_clean(&mut self, cx: &mut Context<Self>) { self.reload_pending = true; self.redraw(OVER.and(CENTER), cx); }
     /// Load the open folders of the active project and its git status.
@@ -638,7 +638,7 @@ impl Workspace {
         // and a file Tern has no formatter for (Go, C, Java…) is formatted by its language helper and saved again
         if explicit && crate::ui::runui::after_save_here(path, self.saved.settings.organize_imports_on_save, self.saved.settings.format_on_save) { self.runx.organize.push(path.to_string()); }
         else if explicit && self.saved.settings.format_on_save { self.reformat_path(path.to_string(), cx); }
-        self.web_on_save();
+        self.web_on_save(cx);
     }
     pub fn refresh_git(&mut self) {
         // (0.9.1) the editor's change bars are compared with HEAD again
@@ -743,8 +743,8 @@ impl Workspace {
                 .when_some(self.remote_badge(&p.root, t), |d, (c, _)| d.child(icon("globe", 13., c)))
                 .when(ren.is_none(), |d| d.child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(p.name.clone())))
                 // (0.9.6, 0.9.9) its network goes through a machine: said on the tab (red when that machine is offline); a tap opens Network…
-                .when_some(self.net_of(p).1.filter(|_| ren.is_none()), |d, mid| { let off = !self.remote.states.get(&mid).is_some_and(|s| s.online()); let name = self.machine_name(&format!("{mid}:/")); let pn = p.id.clone();
-                    d.child(div().id(SharedString::from(format!("pnet-{}", p.id))).relative().child(probe(format!("pnet-{}", p.id))).on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).cursor_pointer().flex().items_center().gap(px(3.)).text_size(px(11.5)).text_color(if off { t.red } else { t.fa }).child(icon("globe", 11., if off { t.red } else { t.fa })).child(format!("via {name}{}", if off { ": offline" } else { "" }))
+                .when_some(self.net_label(p).filter(|_| ren.is_none()), |d, (label, off)| { let pn = p.id.clone();
+                    d.child(div().id(SharedString::from(format!("pnet-{}", p.id))).relative().child(probe(format!("pnet-{}", p.id))).on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).cursor_pointer().flex().items_center().gap(px(3.)).text_size(px(11.5)).text_color(if off { t.red } else { t.fa }).child(icon("globe", 11., if off { t.red } else { t.fa })).child(label)
                         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if off { "This project's network goes through this machine, which is offline: tap to choose" } else { "This project's network goes through this machine: tap to change" }).build(window, cx))
                         .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.open_net_dlg(&pn, cx); }))) })
                 .when_some(ren.clone(), |d, inp| d.child(div().w(px(160.)).child(gpui_component::Sizable::xsmall(gpui_component::input::Input::new(&inp)).appearance(false))))

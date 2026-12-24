@@ -1,8 +1,9 @@
 //! The web panel: bookmarks on the left (kept per folder or for every project, like database connections), pages on the
 //! right in macOS's own WebKit (a native WKWebView placed over the page area). Open in Chrome, in the default browser,
-//! or copy the link. In a remote project pages load through the other Mac (a SOCKS proxy over Tern's link), so its
-//! localhost and its network are what you see. Claude can open pages, read them, see console errors and take a
-//! screenshot (core::db::mcp, web_* tools).
+//! or copy the link. In a remote project pages load through the other Mac (a proxy over Tern's link), so its
+//! localhost and its network are what you see. (0.18.1) WebKit keeps a proxy on the data store its pages share (cookies,
+//! sign-ins), so each way has a store of its own (`store_of`): this device's never has a proxy. Claude can open pages,
+//! read them, see console errors and take a screenshot (core::db::mcp, web_* tools).
 #[allow(unused_imports)] use crate::ui::parts::{OVER, VIEW};
 use crate::core::db::store::Bookmark;
 use crate::theme::{Theme, MONO};
@@ -27,8 +28,8 @@ pub struct WebState {
     pub active: Option<String>,
     /// the live pages, by tab (shared with the page area's paint, which places them)
     pub views: Rc<RefCell<HashMap<String, wry::WebView>>>,
-    /// tab id → (via proxy port) the page was made with
-    pub made: HashMap<String, Option<u16>>,
+    /// tab id → the way its page was made with: the machine it loads through (None: this device)
+    pub made: HashMap<String, Option<String>>,
     pub search: Option<Entity<InputState>>,
     pub urlbox: Option<Entity<InputState>>,
     pub urlbox_for: Option<String>,
@@ -54,7 +55,12 @@ pub struct WebState {
     /// (0.12.0) the page each window shows (the main window and windows of their own): a page is visible while one shows it
     pub shown_by: HashMap<u64, Option<String>>,
 }
-pub struct WebTab { pub id: String, pub project: String, pub title: String, pub url: String, pub via_other: bool, pub loading: bool, /** reload when a file of the project is saved */ pub on_save: bool }
+pub struct WebTab { pub id: String, pub project: String, pub title: String, pub url: String, /** chosen by hand for this page: this device, whatever the project's network is */ pub here: bool,
+    pub loading: bool, /** reload when a file of the project is saved */ pub on_save: bool, /** why its page did not load */ pub failed: Option<String> }
+impl WebTab { fn new(project: String, title: String, url: String) -> WebTab { let loading = !url.is_empty(); WebTab { id: format!("wt{}", crate::core::store::uid()), project, title, url, here: false, loading, on_save: false, failed: None } } }
+/// What is in a page's place while there is no page: the words, a line below them, and what the person can do.
+#[derive(Debug, PartialEq)]
+pub struct NoPage { pub title: String, pub note: String, pub again: bool, pub here: bool }
 pub struct BmDlg { pub editing: Option<String>, pub name: Entity<InputState>, pub url: Entity<InputState>, pub global: bool }
 
 /// The browser commands of the menu bar.
@@ -134,8 +140,57 @@ impl Workspace {
     /// (0.10.0) Whether a tab belongs to a project on another machine.
     fn tab_remote(&self, tab_project: &str) -> bool { self.saved.projects.iter().find(|p| p.id == tab_project).is_some_and(|p| crate::core::remote::is_remote(&p.root)) }
     fn web_mac(&self) -> Option<String> { self.project().and_then(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())) }
-    /// The machine pages load through: a remote project's, or (0.9.6) the one a local project's network goes through.
-    fn web_via(&self) -> Option<String> { self.web_mac().or_else(|| self.project().and_then(|p| crate::core::netvia::web_machine(&p.root))) }
+    /// The machine a project's pages load through: a remote project's, or (0.9.6) the one a local project's network goes
+    /// through; None: this device.
+    fn web_via_of(&self, pid: &str) -> Option<String> { let p = self.saved.projects.iter().find(|p| p.id == pid)?; crate::core::remote::split(&p.root).map(|x| x.0.to_string()).or_else(|| crate::core::netvia::web_machine(&p.root)) }
+    fn web_via(&self) -> Option<String> { self.web_via_of(self.saved.active_id.as_deref()?) }
+    /// (0.18.1) The way a page goes now: its project's, asked each time and never kept with the tab (it stayed on the
+    /// old one when the project's network changed), unless this device was chosen for it by hand.
+    pub fn web_route(&self, t: &WebTab) -> Option<String> { if t.here { None } else { self.web_via_of(&t.project) } }
+    fn web_route_id(&self, id: &str) -> Option<String> { self.web.tabs.iter().find(|t| t.id == id).and_then(|t| self.web_route(t)) }
+    /// A project's network changed: pages made for another way go at once, also those not shown now (the one shown is made
+    /// again when it is drawn, the others when they are shown).
+    pub fn web_follow(&mut self) {
+        let old: Vec<String> = self.web.made.iter().filter(|(id, m)| self.web_route_id(id) != **m).map(|x| x.0.clone()).collect();
+        for id in old { self.web_unmake(&id); if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.failed = None; t.loading = true; } }
+    }
+    fn web_unmake(&mut self, id: &str) { self.web.views.borrow_mut().remove(id); self.web.made.remove(id); }
+    fn web_live(&self, id: &str) -> bool { self.web.made.get(id).is_some_and(|m| *m == self.web_route_id(id)) }
+    /// (0.18.1) What is in the page's place while there is none: its machine is offline, or it did not load. Never a
+    /// blank page, and never another network without a word. A page that is loaded stays while its machine is away.
+    pub fn web_no_page(&self, id: &str) -> Option<NoPage> {
+        let t = self.web.tabs.iter().find(|t| t.id == id).filter(|t| !t.url.is_empty())?;
+        let m = self.web_route(t);
+        if let Some(m) = &m {
+            let name = self.machine_label(m);
+            if !separate_stores() { return Some(NoPage { title: format!("Pages through {name} need macOS 14 or later."), note: String::new(), again: false, here: true }) }
+            if !self.remote.states.get(m).is_some_and(|s| s.online()) && (t.failed.is_some() || !self.web_live(id)) {
+                return Some(if self.remote.off.contains(m) { NoPage { title: format!("{name} is offline. This page loads through it."), note: String::new(), again: true, here: true } }
+                    else { NoPage { title: format!("Connecting to {name}…"), note: "This page loads through it.".into(), again: false, here: true } })
+            }
+        }
+        t.failed.as_ref().map(|e| NoPage { title: "This page did not load".into(), note: e.clone(), again: true, here: m.is_some() })
+    }
+    /// Try Again, Reload, and its machine is back: the page is loaded (made if there is none).
+    pub fn web_retry(&mut self, id: &str, cx: &mut Context<Self>) {
+        let m = self.web_route_id(id);
+        if let Some(m) = m.as_ref().filter(|m| !self.remote.states.get(*m).is_some_and(|s| s.online())) { self.machine_connect(&m.clone(), cx); }
+        let failed = self.web.tabs.iter_mut().find(|t| t.id == id).is_some_and(|t| { t.loading = !t.url.is_empty(); t.failed.take().is_some() });
+        // a page that did not load has nothing to reload: its address again (Back still knows the pages before it)
+        let to = self.web.tabs.iter().find(|t| t.id == id).map(|t| load_url(&t.url, m.is_some(), self.tab_remote(&t.project))).unwrap_or_default();
+        if !self.web_live(id) { self.web_unmake(id); } else if let Some(v) = self.web.views.borrow().get(id) { let _ = if failed { v.load_url(&to) } else { v.reload() }; }
+        self.redraw(VIEW, cx);
+    }
+    /// A machine is connected again: the pages that failed through it load.
+    pub fn web_back_online(&mut self, m: &str, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.web.tabs.iter().filter(|t| t.failed.is_some() && self.web_route(t).as_deref() == Some(m)).map(|t| t.id.clone()).collect();
+        for id in ids { self.web_retry(&id, cx); }
+    }
+    /// Load on This Device, and the page bar's "Through <machine>" / "This device": this page only, by hand.
+    pub fn web_set_here(&mut self, id: &str, here: bool, cx: &mut Context<Self>) {
+        if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.here = here; t.failed = None; t.loading = !t.url.is_empty(); }
+        self.web_follow(); self.redraw(VIEW, cx);
+    }
     /// The bookmarks of the active project: its folder's, then every project's (for a remote project kept on the other
     /// Mac, plus this Mac's every-project ones).
     pub fn web_bookmarks(&self) -> Vec<(Bookmark, bool)> {
@@ -156,27 +211,28 @@ impl Workspace {
     pub fn web_mid_empty(&self) -> bool { self.web.hide_tabs || self.web_visible().is_empty() }
     /// Open a page in a tab (the tab of that address if it is open already).
     pub fn web_open(&mut self, url: &str, cx: &mut Context<Self>) -> String {
-        let url = normalize(url);
-        let project = self.saved.active_id.clone().unwrap_or_default();
-        self.center = crate::ui::shell::Center::Web; self.web.hide_tabs = false;
-        if let Some(t) = self.web.tabs.iter().find(|t| t.project == project && t.url == url) { let id = t.id.clone(); self.web.active = Some(id.clone()); cx.notify(); return id }
-        let id = format!("wt{}", crate::core::store::uid());
-        let via = self.web_via().is_some();
-        self.web.tabs.push(WebTab { id: id.clone(), project, title: host_of(&url), url, via_other: via, loading: true, on_save: false });
-        self.web.active = Some(id.clone());
+        let id = self.web_tab_in(&self.saved.active_id.clone().unwrap_or_default(), url);
+        self.center = crate::ui::shell::Center::Web; self.web.hide_tabs = false; self.web.active = Some(id.clone());
         cx.notify();
         id
     }
-    /// A page asked for a new tab (a link with target=_blank, window.open): opened beside it, loaded the same way (through
-    /// the other Mac when it was), the address bar showing it as it is.
+    /// A project's tab with this address: the one open already, or a new one.
+    fn web_tab_in(&mut self, pid: &str, url: &str) -> String {
+        let url = normalize(url);
+        if let Some(t) = self.web.tabs.iter().find(|t| t.project == pid && t.url == url) { return t.id.clone() }
+        let t = WebTab::new(pid.to_string(), host_of(&url), url); let id = t.id.clone();
+        self.web.tabs.push(t); id
+    }
+    /// A page asked for a new tab (a link with target=_blank, window.open): opened beside it, loaded the same way (on this
+    /// device when that was chosen for it by hand), the address bar showing it as it is.
     fn web_open_from(&mut self, from: &str, url: &str, cx: &mut Context<Self>) {
-        let via = self.web.tabs.iter().find(|t| t.id == from).map(|t| t.via_other);
-        let remote = self.web.tabs.iter().find(|t| t.id == from).is_some_and(|t| self.tab_remote(&t.project));
-        let url = bar_url(url, remote);
+        let Some((here, project)) = self.web.tabs.iter().find(|t| t.id == from).map(|t| (t.here, t.project.clone())) else { return };
+        let url = bar_url(url, self.tab_remote(&project));
         if url.is_empty() || url == "about:blank" { return }
-        let id = self.web_open(&url, cx);
-        if let (Some(v), Some(t)) = (via, self.web.tabs.iter_mut().find(|t| t.id == id)) { t.via_other = v; }
-        self.web.url_force = true;
+        // (a page of a project not shown now: its tab waits there)
+        let id = if self.saved.active_id.as_deref() == Some(project.as_str()) { self.web_open(&url, cx) } else { self.web_tab_in(&project, &url) };
+        if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.here = here; }
+        self.web_follow(); self.web.url_force = true;
     }
     /// A click on Tern itself: the keyboard comes back from the page (a native page keeps it after you click in it, so
     /// the address bar and every other box of Tern would otherwise not get your typing).
@@ -205,16 +261,15 @@ impl Workspace {
     /// A port of a Docker container: this Mac's localhost, or (the other Mac's) through it.
     pub fn web_open_for_place(&mut self, place: &str, url: &str, _window: &mut Window, cx: &mut Context<Self>) {
         let id = self.web_open(url, cx);
-        if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.via_other = place == "mac"; }
+        self.web_set_here(&id, place != "mac", cx);
         if place != "here" && place != "mac" { self.flash("A server's port opens if the server publishes it to your network", cx); }
     }
     /// A new empty tab (⌘T, the + after the tabs): the address bar takes the keyboard; words search the web.
     pub fn web_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let project = self.saved.active_id.clone().unwrap_or_default();
         self.center = crate::ui::shell::Center::Web; self.web.hide_tabs = false;
-        let id = format!("wt{}", crate::core::store::uid());
-        let via = self.web_via().is_some();
-        self.web.tabs.push(WebTab { id: id.clone(), project, title: "New Tab".into(), url: String::new(), via_other: via, loading: false, on_save: false });
+        let t = WebTab::new(project, "New Tab".into(), String::new()); let id = t.id.clone();
+        self.web.tabs.push(t);
         self.web.active = Some(id); self.web.url_force = true;
         self.web_focus_address(window, cx);
         cx.notify();
@@ -286,15 +341,15 @@ impl Workspace {
             WebCmd::NewTab => self.web_new_tab(window, cx),
             _ if !in_web => return,
             WebCmd::OpenLocation => self.web_focus_address(window, cx),
-            WebCmd::Reload => { let Some(id) = id else { return }; if let Some(v) = self.web.views.borrow().get(&id) { let _ = v.reload(); } }
-            WebCmd::Back => { let Some(id) = id else { return }; self.web_run(&id, "history.back()"); }
+            WebCmd::Reload => { let Some(id) = id else { return }; self.web_retry(&id, cx); }
+            WebCmd::Back => { let Some(id) = id else { return }; self.web_back(&id); }
             WebCmd::Forward => { let Some(id) = id else { return }; self.web_run(&id, "history.forward()"); }
             WebCmd::Bookmark => { let Some(id) = id else { return }; self.web_bookmark_tab(&id, window, cx); }
         }
         self.redraw(VIEW, cx);
     }
     pub fn web_close(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.web.views.borrow_mut().remove(id); self.web.made.remove(id); self.web.console.remove(id);
+        self.web_unmake(id); self.web.console.remove(id);
         self.web.tabs.retain(|t| t.id != id);
         if self.web.active.as_deref() == Some(id) { self.web.active = self.web_visible().last().map(|t| t.id.clone()); }
         cx.notify();
@@ -314,7 +369,7 @@ impl Workspace {
         // (0.13.0) a project window shows its pages as the main window does
         let full = self.wins.is_whole(win);
         let mine = full || self.wins.cur_piece().is_some_and(|p| p.kind == "web" || (p.kind == "view" && p.id == "web"));
-        let show = (mine && self.center == crate::ui::shell::Center::Web && (!full || !self.web.hide_tabs) && !over).then(|| self.web_shown()).flatten();
+        let show = (mine && self.center == crate::ui::shell::Center::Web && (!full || !self.web.hide_tabs) && !over).then(|| self.web_shown()).flatten().filter(|id| self.web_no_page(id).is_none());
         let before: HashSet<String> = self.web.shown_by.values().flatten().cloned().collect();
         self.web.shown_by.retain(|w, _| *w == crate::ui::wins::MAIN || self.wins.get(*w).is_some());
         self.web.shown_by.insert(win, show.clone());
@@ -330,30 +385,34 @@ impl Workspace {
         for s in &all { if !self.web.order.contains(s) { self.web.order.insert(0, s.clone()); } }
         if self.web.views.borrow().len() > LIVE { let keep: HashSet<String> = self.web.order.iter().take(LIVE.max(all.len())).cloned().chain(all.iter().cloned()).collect(); self.web.views.borrow_mut().retain(|id, _| keep.contains(id)); self.web.made.retain(|id, _| keep.contains(id)); }
     }
-    /// The page of a tab, made when first shown (with the proxy through the other Mac when it loads through it).
+    /// The page of a tab, made when first shown, in the data store of its way (through a machine: with Tern's proxy).
     fn web_ensure(&mut self, id: &str, window: &mut Window) -> Result<(), String> {
-        // UI tests: a test window cannot hold a native page
-        if cfg!(test) { return Ok(()) }
         let Some(t) = self.web.tabs.iter().find(|t| t.id == id) else { return Ok(()) };
         // a new tab: no page until an address is typed
-        if t.url.is_empty() { self.web.views.borrow_mut().remove(id); self.web.made.remove(id); return Ok(()) }
-        let port = if t.via_other { let mac = self.web_via().ok_or("not a remote project")?; Some(crate::core::remote::socks::port_for(&mac)?) } else { None };
-        if self.web.views.borrow().contains_key(id) && self.web.made.get(id) == Some(&port) { return Ok(()) }
+        if t.url.is_empty() { self.web_unmake(id); return Ok(()) }
+        let through = self.web_route(t);
+        // UI tests: a test window cannot hold a native page
+        if cfg!(test) { self.web.made.insert(id.to_string(), through); return Ok(()) }
+        if self.web.views.borrow().contains_key(id) && self.web.made.get(id) == Some(&through) { return Ok(()) }
+        let port = match &through { Some(m) => Some(crate::core::remote::socks::port_for(m)?), None => None };
         self.web.views.borrow_mut().remove(id);
         let (tid, tid2) = (id.to_string(), id.to_string());
-        let load = load_url(&t.url, port.is_some(), self.tab_remote(&t.project));
-        let mut b = wry::WebViewBuilder::new().with_url(&load).with_devtools(true).with_user_agent(&user_agent()).with_initialization_script(HOOK)
+        let load = load_url(&t.url, through.is_some(), self.tab_remote(&t.project));
+        let mut b = wry::WebViewBuilder::new().with_devtools(true).with_user_agent(&user_agent()).with_initialization_script(HOOK)
             .with_bounds(wry::Rect { position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(), size: wry::dpi::LogicalSize::new(10.0, 10.0).into() })
             .with_document_title_changed_handler(move |title| crate::core::remote::emit_db(format!("web\u{1}title\u{1}{tid}"), Ok(json!(title))))
             .with_on_page_load_handler(move |ev, url| crate::core::remote::emit_db(format!("web\u{1}load\u{1}{tid2}"), Ok(json!({"url": url, "done": matches!(ev, wry::PageLoadEvent::Finished)}))))
             .with_ipc_handler({ let t3 = id.to_string(); move |req: wry::http::Request<String>| crate::core::remote::emit_db(format!("web\u{1}console\u{1}{t3}"), Ok(serde_json::from_str(req.body()).unwrap_or(Value::Null))) })
             // a link that opens a new window opens a new tab here
             .with_new_window_req_handler({ let t4 = id.to_string(); move |url, _| { crate::core::remote::emit_db(format!("web\u{1}newtab\u{1}{t4}"), Ok(json!(url))); wry::NewWindowResponse::Deny } });
-        // developer check: every page through a given proxy (TERN_WEB_PROXY_TEST=port)
-        let port = std::env::var("TERN_WEB_PROXY_TEST").ok().and_then(|p| p.parse().ok()).or(port);
-        // WebKit loads plain http through an HTTP proxy (not through SOCKS)
-        if let Some(p) = port { b = b.with_proxy_config(wry::ProxyConfig::Http(wry::ProxyEndpoint { host: "127.0.0.1".into(), port: p.to_string() })); }
+        if let (Some(m), Some(p)) = (&through, port) {
+            use wry::WebViewBuilderExtDarwin;
+            // WebKit loads plain http through an HTTP proxy (not through SOCKS)
+            b = b.with_data_store_identifier(store_of(m)).with_proxy_config(wry::ProxyConfig::Http(wry::ProxyEndpoint { host: "127.0.0.1".into(), port: p.to_string() }));
+        }
         let v = b.build_as_child(window).map_err(|e| e.to_string())?;
+        // nothing is loaded before its way is sure: never quietly another network than the one said
+        if proxies_of(&v) != through.is_some() as usize { return Err("Its network could not be set".into()) }
         crate::core::webtrust::watch_page_keys();
         let _ = v.set_visible(false);
         // certificates: your own machines load with a self-signed one; other sites with a bad one are asked about
@@ -362,10 +421,11 @@ impl Workspace {
             // WebKit looks at which delegate methods exist when the delegate is set: set it again so it sees the new one
             unsafe { wk.setNavigationDelegate(Some(&d)); }
         } }
+        v.load_url(&load).map_err(|e| e.to_string())?;
         self.web.views.borrow_mut().insert(id.to_string(), v);
         // a new page does not take the keyboard by itself (it gets it when you click in it)
         self.web_take_keyboard();
-        self.web.made.insert(id.to_string(), port);
+        self.web.made.insert(id.to_string(), through);
         self.web.shown = None; let w = self.wins.cur_id(); self.web.shown_by.remove(&w);
         Ok(())
     }
@@ -375,32 +435,55 @@ impl Workspace {
             ["title", id] => { if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == *id) { if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) { t.title = s.chars().take(80).collect(); } } }
             ["load", id] => { let mut moved = false;
                 let remote = self.web.tabs.iter().find(|t| t.id == *id).is_some_and(|t| self.tab_remote(&t.project));
-                if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == *id) { if let Some(u) = v["url"].as_str() { let u = bar_url(u, remote); moved = u != t.url; t.url = u; } t.loading = !v["done"].as_bool().unwrap_or(false); }
+                if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == *id) { if let Some(u) = v["url"].as_str() { let u = bar_url(u, remote); moved = u != t.url; t.url = u; } t.failed = None; t.loading = !v["done"].as_bool().unwrap_or(false); }
                 // the page went somewhere (a link, a form, a redirect): the address bar follows
                 if self.web.urlbox_for.as_deref() == Some(*id) { self.web.urlbox_for = None; if moved { self.web.url_force = true; } } }
             ["console", id] if v["k"] == "nav" => { let remote = self.web.tabs.iter().find(|t| t.id == *id).is_some_and(|t| self.tab_remote(&t.project)); if let (Some(u), Some(t)) = (v["m"].as_str(), self.web.tabs.iter_mut().find(|t| t.id == *id)) { let u = bar_url(u, remote); if u != t.url { t.url = u; if self.web.urlbox_for.as_deref() == Some(*id) { self.web.url_force = true; } } } }
+            // it stopped with something shown, or became a download: no page to wait for
+            ["stopped", view] => { if let Some(id) = self.web_view_of(view) { if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.loading = false; } } }
+            // it did not load (its place says why); the address is the one it failed at, as in any browser
+            ["fail", view] => {
+                if let Some(id) = self.web_view_of(view) { self.web_failed(&id, v["url"].as_str().unwrap_or(""), v["why"].as_str().unwrap_or("")); } }
             ["found"] => { self.web.find_count = v.as_u64().map(|n| n as usize); }
             ["console", id] if v["k"] == "open" => { if let Some(u) = v["m"].as_str() { let u = u.to_string(); self.web_open_from(id, &u, cx); } }
             ["console", id] => { if let (Some(k), Some(m)) = (v["k"].as_str(), v["m"].as_str()) { let l = self.web.console.entry(id.to_string()).or_default(); l.push(format!("{k}: {m}")); if l.len() > 200 { l.remove(0); } } }
             ["newtab", id] => { if let Some(u) = v.as_str() { let u = u.to_string(); self.web_open_from(id, &u, cx); } }
-            ["req", n] => { if let Ok(n) = n.parse() { self.web_request(n, v, cx); } }
             _ => {}
         }
         self.redraw(VIEW, cx);
     }
+    /// The tab of a page, by the page's own address in memory (as WebKit's delegate names it).
+    fn web_view_of(&self, view: &str) -> Option<String> { use wry::WebViewExtMacOS; self.web.views.borrow().iter().find(|(_, v)| format!("{:p}", objc2::rc::Retained::as_ptr(&v.webview())) == view).map(|x| x.0.clone()) }
+    pub fn web_failed(&mut self, id: &str, url: &str, why: &str) {
+        let remote = self.web.tabs.iter().find(|t| t.id == id).is_some_and(|t| self.tab_remote(&t.project));
+        // (through a machine WebKit only knows that it got no page: Tern's proxy knows why)
+        let at = if url.is_empty() { self.web.tabs.iter().find(|t| t.id == id).map(|t| load_url(&t.url, true, remote)).unwrap_or_default() } else { url.to_string() };
+        let m = self.web_route_id(id); let known = m.as_ref().and_then(|m| Some(format!("{} could not reach it: {}", self.machine_label(m), crate::core::remote::socks::why(m, &at)?)));
+        let why = known.as_deref().unwrap_or(why);
+        let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) else { return };
+        t.loading = false; t.failed = Some(if why.is_empty() { "No answer".into() } else { why.to_string() });
+        let u = bar_url(url, remote); if !u.is_empty() && u != t.url { t.url = u; if self.web.urlbox_for.as_deref() == Some(id) { self.web.url_force = true; } }
+    }
+    /// Back: from a page that did not load to the one before it, which is still there.
+    fn web_back(&mut self, id: &str) {
+        let before = self.web.views.borrow().get(id).and_then(|v| v.url().ok()).filter(|u| !u.is_empty() && u != "about:blank");
+        let remote = self.web.tabs.iter().find(|t| t.id == id).is_some_and(|t| self.tab_remote(&t.project));
+        if let (Some(u), Some(t)) = (before, self.web.tabs.iter_mut().find(|t| t.id == id && t.failed.is_some())) { t.failed = None; t.url = bar_url(&u, remote); self.web.url_force = true; return }
+        self.web_run(id, "history.back()");
+    }
     /// A file was saved: reload this project's pages set to reload on save (dev servers without hot reload).
-    pub fn web_on_save(&mut self) {
+    pub fn web_on_save(&mut self, cx: &mut Context<Self>) {
         let p = self.saved.active_id.clone().unwrap_or_default();
         let ids: Vec<String> = self.web.tabs.iter().filter(|t| t.project == p && t.on_save).map(|t| t.id.clone()).collect();
-        for id in ids { if let Some(v) = self.web.views.borrow().get(&id) { let _ = v.reload(); } }
+        for id in ids { self.web_retry(&id, cx); }
     }
     fn web_run(&self, id: &str, js: &str) { if let Some(v) = self.web.views.borrow().get(id) { let _ = v.evaluate_script(js); } }
     fn web_load(&mut self, id: &str, url: &str, cx: &mut Context<Self>) {
         let url = normalize(url);
-        let via = self.web.made.get(id).copied().flatten().is_some();
+        let (live, via) = (self.web_live(id), self.web_route_id(id).is_some());
         let remote = self.web.tabs.iter().find(|t| t.id == id).is_some_and(|t| self.tab_remote(&t.project));
-        if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.url = url.clone(); t.loading = true; }
-        if let Some(v) = self.web.views.borrow().get(id) { let _ = v.load_url(&load_url(&url, via, remote)); }
+        if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.url = url.clone(); t.loading = true; t.failed = None; }
+        if let Some(v) = self.web.views.borrow().get(id).filter(|_| live) { let _ = v.load_url(&load_url(&url, via, remote)); }
         // the bar shows the full address (http://… added)
         self.web.url_force = true;
         self.redraw(VIEW, cx);
@@ -412,21 +495,20 @@ impl Workspace {
         let chrome = ["/Applications/Google Chrome.app", &format!("{}/Applications/Google Chrome.app", std::env::var("HOME").unwrap_or_default())].into_iter().map(std::path::PathBuf::from).find(|p| p.exists());
         let url = t.url.clone();
         let Some(app) = chrome else { let _ = std::process::Command::new("/usr/bin/open").arg(&url).status(); self.flash("Chrome is not installed: opened in your default browser", cx); return };
-        if t.via_other {
-            // (0.10.0) a local project's pages through a machine too (its network), never "nothing happens"
-            let Some(mac) = self.web_via() else { let _ = std::process::Command::new("/usr/bin/open").arg("-a").arg(&app).arg(&url).status(); return };
-            let remote = self.tab_remote(&t.project);
-            match crate::core::remote::socks::port_for(&mac) {
-                Ok(p) => { let prof = format!("{}/.tern/chrome-through-{}", std::env::var("HOME").unwrap_or_default(), crate::core::remote::short(&mac));
-                    let mut args = vec![format!("--user-data-dir={prof}"), format!("--proxy-server=socks5://127.0.0.1:{p}")];
-                    // a remote project: localhost is the machine's; a local one: this computer's (the browser's default)
-                    if remote { args.push("--proxy-bypass-list=<-loopback>".into()); }
-                    args.push(url.clone());
-                    let _ = std::process::Command::new("/usr/bin/open").args(["-na"]).arg(&app).arg("--args").args(&args).status();
-                    self.flash(&format!("Opened in Chrome through {} (its own Chrome profile)", self.machine_name(&crate::core::remote::join(&mac, "/"))), cx); }
-                Err(e) => self.flash(&e, cx),
-            }
-        } else { let _ = std::process::Command::new("/usr/bin/open").arg("-a").arg(&app).arg(&url).status(); }
+        let Some(mac) = self.web_route(t) else { let _ = std::process::Command::new("/usr/bin/open").arg("-a").arg(&app).arg(&url).status(); return };
+        // (0.10.0) a local project's pages through a machine too (its network), never "nothing happens"
+        let (name, remote) = (self.machine_label(&mac), self.tab_remote(&t.project));
+        if !self.remote.states.get(&mac).is_some_and(|s| s.online()) { self.flash(&format!("{name} is offline. This page loads through it."), cx); return }
+        let port = match crate::core::remote::socks::steady_port_for(&mac) { Ok(p) => p, Err(e) => { self.flash(&e, cx); return } };
+        // (0.18.1) a remote project's localhost is the machine's, a local one's this device's: a Chrome that runs keeps
+        // what it was started with, so each has its own profile
+        let prof = format!("{}/.tern/chrome-through-{}{}", std::env::var("HOME").unwrap_or_default(), crate::core::remote::short(&mac), if remote { "" } else { "-net" });
+        if chrome_port(&prof).is_some_and(|p| p != port) { self.flash(&format!("Chrome is still open from before Tern restarted. Close its window through {name}, then try again."), cx); return }
+        let mut args = vec![format!("--user-data-dir={prof}"), format!("--proxy-server=socks5://127.0.0.1:{port}")];
+        if remote { args.push("--proxy-bypass-list=<-loopback>".into()); }
+        args.push(url.clone());
+        let _ = std::process::Command::new("/usr/bin/open").args(["-na"]).arg(&app).arg("--args").args(&args).status();
+        self.flash(&format!("Opened in Chrome through {name} (its own Chrome profile)"), cx);
     }
 
     // ---------------------------------------------------------------- bookmarks
@@ -539,21 +621,42 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// In the page's place: why there is no page, and what to do.
+    fn web_no_page_card(&self, t: &Theme, id: &str, n: NoPage, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let (a, b) = (id.to_string(), id.to_string());
+        div().absolute().inset_0().flex().flex_col().items_center().justify_center().gap(px(12.)).p(px(20.)).text_center().child(probe("web-nopage"))
+            .child(div().max_w(px(460.)).text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(n.title))
+            .when(!n.note.is_empty(), |d| d.child(div().max_w(px(460.)).text_size(px(13.)).text_color(t.mu).child(n.note)))
+            .child(div().flex().flex_wrap().justify_center().gap(px(8.))
+                .when(n.again, |d| d.child(primary(t).id("web-again").relative().child(probe("web-again")).child("Try Again").on_click(cx.listener(move |w, _, _, cx| w.web_retry(&a, cx)))))
+                .when(n.here, |d| d.child(ghost(t).id("web-here").relative().child(probe("web-here")).child("Load on This Device").on_click(cx.listener(move |w, _, _, cx| w.web_set_here(&b, true, cx))))))
+    }
+    fn web_reach(&mut self, m: &str, cx: &mut Context<Self>) {
+        use crate::core::remote::client::LinkState;
+        if self.remote.states.contains_key(m) { return }
+        let st = match crate::core::remote::link(m) { Ok(l) => l.state(), Err(e) => { self.remote.off.insert(m.to_string()); LinkState::Offline(e) } };
+        self.remote.states.insert(m.to_string(), st); cx.notify();
+    }
+
     pub fn web_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let desk = self.wins.desk.clone();
         let gw = self.wins.cur_id();
         let Some(id) = self.web_shown() else {
             return div().flex_1().flex().flex_col().items_center().justify_center().gap(px(10.)).rounded(px(14.)).bg(t.island).border_1().border_color(t.bd).text_color(t.mu).text_size(px(13.5)).child(div().max_w(px(440.)).text_center().child("Open a page from the list, or type an address in its search box. Claude can open pages here, read them and see their errors.")).into_any_element()
         };
-        if let Err(e) = self.web_ensure(&id, window) { self.flash(&e, cx); }
-        let tab = self.web.tabs.iter().find(|x| x.id == id).map(|x| (x.url.clone(), x.loading, x.via_other));
+        let machine = self.web.tabs.iter().find(|x| x.id == id).and_then(|x| self.web_via_of(&x.project));
+        // a machine nothing has connected to yet (it says how that goes by itself)
+        if let Some(m) = self.web_route_id(&id).filter(|m| !self.remote.states.contains_key(m)) { cx.spawn(async move |w, cx| { let _ = w.update(cx, |w, cx| w.web_reach(&m, cx)); }).detach(); }
+        let mut none = self.web_no_page(&id);
+        if none.is_none() { if let Err(e) = self.web_ensure(&id, window) { self.web_unmake(&id); self.web_failed(&id, "", &e); none = self.web_no_page(&id); } }
+        let tab = self.web.tabs.iter().find(|x| x.id == id).map(|x| (x.url.clone(), x.loading && none.is_none(), self.web_route(x).is_some()));
         let (url, loading, via) = tab.unwrap_or_default();
         if self.web.urlbox.is_none() { self.web.urlbox = Some(cx.new(|cx| InputState::new(window, cx).placeholder("Search or enter website name"))); }
         let ub = self.web.urlbox.clone().unwrap();
         if self.web.url_force || (self.web.urlbox_for.as_deref() != Some(id.as_str()) && !gpui_kit::Focusable::focus_handle(ub.read(cx), cx).is_focused(window)) { ub.update(cx, |s, cx| s.set_value(url.clone(), window, cx)); self.web.urlbox_for = Some(id.clone()); self.web.url_force = false; }
         let ib = |idn: &str, ic: &str| div().id(SharedString::from(idn.to_string())).relative().child(probe(idn.to_string())).flex_none().cursor_pointer().size(px(28.)).flex().items_center().justify_center().rounded(px(7.)).hover(|s| s.bg(t.hover)).child(icon(ic, 14., t.mu));
         let (i1, i2, i3, i4, i5, i6, i7) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
-        let mac_name = self.web_via().map(|m| match self.remote.states.get(&m) { Some(crate::core::remote::client::LinkState::Online { host, .. }) => host.clone(), _ => crate::core::remote::short(&m) });
+        let mac_name = machine.map(|m| if self.remote.off.contains(&m) { format!("{} (offline)", self.machine_label(&m)) } else { self.machine_label(&m) });
         let width = if self.web.width.is_empty() { "desktop" } else { self.web.width };
         let wseg = |v: &'static str, l: &str| { let on = width == v; div().id(SharedString::from(format!("webw-{v}"))).relative().child(probe(format!("webw-{v}"))).cursor_pointer().h(px(22.)).px(px(8.)).flex().items_center().rounded(px(6.)).text_size(px(11.5)).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l.to_string()).on_click(cx.listener(move |w, _, _, cx| { w.web.width = v; w.redraw(VIEW, cx); })) };
         let errs = self.web.console.get(&id).map(|l| l.iter().filter(|x| x.starts_with("error")).count()).unwrap_or(0);
@@ -565,7 +668,7 @@ impl Workspace {
                 let (drag_id, menu_id, pid) = (x.id.clone(), x.id.clone(), x.project.clone());
                 self.bar_tab(div().id(SharedString::from(format!("webtab-{}", x.id))).relative().child(probe(format!("webtab-{}", x.id))).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(8.)).text_size(px(12.5))
                     .when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
-                    .child(div().flex_none().child(if x.loading { spin(11., t.mu).into_any_element() } else { icon("web", 11., t.mu).into_any_element() })).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone()))
+                    .child(div().flex_none().child(if x.loading && self.web_no_page(&x.id).is_none_or(|n| !n.again) { spin(11., t.mu).into_any_element() } else { icon("web", 11., t.mu).into_any_element() })).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone()))
                     .child(div().id(SharedString::from(format!("webtabx-{}", x.id))).relative().child(probe(format!("webtabx-{}", x.id))).flex_none().rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 10., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.web_close(&c, cx); })))
                     .on_click(cx.listener(move |w, _, _, cx| { w.web.active = Some(a.clone()); w.web.url_force = true; w.redraw(VIEW, cx); }))
                     // (0.12.0) drag onto another tab to put it there; out of the bar, into a window of its own; a right-click: its menu
@@ -579,13 +682,13 @@ impl Workspace {
                     .on_click(cx.listener(|w, _, window, cx| w.web_new_tab(window, cx))).into_any_element()], false))
             .child(div().flex_1());
         let bar = div().flex_none().flex().flex_wrap().items_center().gap(px(6.)).px(px(8.)).py(px(6.)).border_b_1().border_color(t.bd)
-            .child(ib("web-back", "back").on_click(cx.listener(move |w, _, _, _| w.web_run(&i1, "history.back()"))))
+            .child(ib("web-back", "back").on_click(cx.listener(move |w, _, _, cx| { w.web_back(&i1); w.redraw(VIEW, cx); })))
             .child(ib("web-fwd", "fwd").on_click(cx.listener(move |w, _, _, _| w.web_run(&i2, "history.forward()"))))
-            .child(ib("web-reload", "reload").on_click(cx.listener(move |w, _, _, cx| { if let Some(v) = w.web.views.borrow().get(&i3) { let _ = v.reload(); } if let Some(t) = w.web.tabs.iter_mut().find(|t| t.id == i3) { t.loading = true; } w.redraw(VIEW, cx); })))
+            .child(ib("web-reload", "reload").on_click(cx.listener(move |w, _, _, cx| w.web_retry(&i3, cx))))
             .child(div().flex_1().min_w(px(180.)).on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "enter" { let u = w.web.urlbox.as_ref().map(|b| b.read(cx).value().to_string()).unwrap_or_default(); w.web_load(&i4, &u, cx); } })).child(Input::new(&ub).small()))
             .when_some(mac_name, |d, m| d.child(div().id("web-via").relative().child(probe("web-via")).flex_none().cursor_pointer().h(px(26.)).px(px(8.)).flex().items_center().gap(px(5.)).rounded(px(7.)).bg(if via { t.blue.opacity(0.15) } else { t.chip }).text_color(if via { t.blue } else { t.mu }).text_size(px(12.)).child(icon("globe", 12., if via { t.blue } else { t.mu })).child(if via { format!("Through {m}") } else { "This device".to_string() })
                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Load this page through the other machine (its localhost and network), or from this device").build(window, cx))
-                .on_click(cx.listener(move |w, _, _, cx| { if let Some(t) = w.web.tabs.iter_mut().find(|t| t.id == i5) { t.via_other = !t.via_other; } w.redraw(VIEW, cx); }))))
+                .on_click(cx.listener(move |w, _, _, cx| w.web_set_here(&i5, via, cx)))))
             .child({ let on = self.web.tabs.iter().find(|x| x.id == id).is_some_and(|x| x.on_save); let i8 = id.clone();
                 div().id("web-onsave").relative().child(probe("web-onsave")).flex_none().cursor_pointer().h(px(26.)).px(px(8.)).flex().items_center().gap(px(5.)).rounded(px(7.)).bg(if on { t.green.opacity(0.15) } else { t.chip }).text_color(if on { t.green } else { t.mu }).text_size(px(12.)).child(icon("reload", 11., if on { t.green } else { t.mu })).child("on save")
                     .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Reload this page whenever you save a file").build(window, cx))
@@ -620,7 +723,8 @@ impl Workspace {
                     }
                 }).absolute().inset_0())
                 // the native page is hidden while something is drawn over it: say so instead of a blank area
-                .when(self.web.shown.as_deref() != Some(id.as_str()), |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().text_size(px(13.)).text_color(t.mu).child("The page is hidden while a card or popup is open")))
+                .when(none.is_none() && self.web.shown.as_deref() != Some(id.as_str()), |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().text_size(px(13.)).text_color(t.mu).child("The page is hidden while a card or popup is open")))
+                .when_some(none, |d, n| d.child(self.web_no_page_card(t, &id, n, cx)))
                 .when(loading, |d| d.child(div().absolute().top(px(8.)).right(px(12.)).flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.mu).child(spin(12., t.mu)).child("Loading…"))));
         let _ = MONO;
         let findbar = self.web.find.clone().map(|f| { let n = self.web.find_count;
@@ -690,37 +794,64 @@ fn snapshot(view: &wry::WebView, done: impl FnOnce(Result<Vec<u8>, String>) + 's
 }
 
 impl Workspace {
+    /// The page one of Claude's tools means: the tab it named, else the one shown last in its own project (the project the
+    /// person looks at may be another one, and the page may be in a window of its own). Err: why there is none.
+    pub fn web_pick(&self, tab: Option<&str>, p: Option<&crate::core::store::Project>) -> Result<String, String> {
+        if let Some(t) = tab.filter(|t| !t.is_empty()) { return if self.web.tabs.iter().any(|x| x.id == t) { Ok(t.to_string()) } else { Err(format!("No open page has the tab id {t} (web_pages lists them)")) } }
+        let Some(p) = p else { return self.web_shown().ok_or("No page is open: use web_open first".into()) };
+        let mine: Vec<&WebTab> = self.web.tabs.iter().filter(|t| t.project == p.id).collect();
+        if let Some(t) = mine.iter().find(|t| self.web.active.as_deref() == Some(&t.id) || self.web.shown_by.values().any(|s| s.as_deref() == Some(&t.id))).or(mine.last()) { return Ok(t.id.clone()) }
+        Err(match self.web.tabs.len() { 0 => "No page is open: use web_open first".into(), n => format!("No page of the project {} is open: use web_open first, or give the tab of one of the {n} pages open in other projects (web_pages lists them)", p.name) })
+    }
+    /// Why a page cannot be read, in the words its place shows.
+    fn web_why_none(&self, id: &str) -> Option<String> { self.web_no_page(id).map(|n| if n.note.is_empty() { n.title } else { format!("{}: {}", n.title, n.note) }) }
     /// Claude's web tools ask here (the pages are in this window): list, open, read, console, screenshot, reload.
-    pub fn web_request(&mut self, n: u64, req: Value, cx: &mut Context<Self>) {
+    pub fn web_request(&mut self, n: u64, req: Value, window: &mut Window, cx: &mut Context<Self>) {
         let reply = move |r: Result<String, String>| crate::core::db::mcp::web_reply(n, r);
         let tool = req["tool"].as_str().unwrap_or("");
         let a = &req["args"];
-        let pick = |w: &Workspace| -> Option<String> { a["tab"].as_str().filter(|t| w.web.tabs.iter().any(|x| x.id == *t)).map(str::to_string).or_else(|| w.web_shown()) };
+        let p = self.tool_project(a["_sid"].as_str().unwrap_or(""), a["_cwd"].as_str().unwrap_or(""));
+        let shown = p.as_ref().is_none_or(|p| self.saved.active_id.as_deref() == Some(&p.id));
+        let page = |w: &Workspace| w.web_pick(a["tab"].as_str(), p.as_ref());
         match tool {
             "web_pages" => {
-                let tabs: Vec<String> = self.web.tabs.iter().map(|t| format!("tab {} · {} · {}{}", t.id, t.title, t.url, match self.web.console.get(&t.id).map(|l| l.iter().filter(|x| x.starts_with("error")).count()).unwrap_or(0) { 0 => String::new(), n => format!(" · {n} console errors") })).collect();
+                let line = |t: &WebTab| format!("tab {} · {} · {}{}{}", t.id, t.title, t.url, match p.as_ref().filter(|p| p.id != t.project).and_then(|_| self.saved.projects.iter().find(|x| x.id == t.project)) { Some(x) => format!(" · project {}", x.name), None => String::new() }, match self.web.console.get(&t.id).map(|l| l.iter().filter(|x| x.starts_with("error")).count()).unwrap_or(0) { 0 => String::new(), n => format!(" · {n} console errors") });
+                let tabs: Vec<String> = self.web.tabs.iter().map(line).collect();
                 let bms: Vec<String> = self.web_bookmarks().into_iter().map(|(b, g)| format!("{} · {}{}", b.name, b.url, if g { " (every project)" } else { "" })).collect();
                 reply(Ok(format!("Open pages:\n{}\n\nSaved pages:\n{}", if tabs.is_empty() { "(none)".into() } else { tabs.join("\n") }, if bms.is_empty() { "(none)".into() } else { bms.join("\n") })));
             }
-            "web_open" => { let u = a["url"].as_str().unwrap_or("").to_string(); if u.is_empty() { return reply(Err("Give a url".into())) } let id = self.web_open(&u, cx); reply(Ok(format!("Opened in Tern's web panel as tab {id}. It loads in a moment: use web_read or web_screenshot with this tab."))); }
-            "web_reload" => { let Some(id) = pick(self) else { return reply(Err("No page is open".into())) }; if let Some(v) = self.web.views.borrow().get(&id) { let _ = v.reload(); } reply(Ok(format!("Reloading tab {id}"))); }
-            "web_console" => { let Some(id) = pick(self) else { return reply(Err("No page is open".into())) }; let l = self.web.console.get(&id).cloned().unwrap_or_default(); reply(Ok(if l.is_empty() { "No errors or warnings in its console".into() } else { l.join("\n") })); }
+            "web_open" => {
+                let u = a["url"].as_str().unwrap_or("").to_string(); if u.is_empty() { return reply(Err("Give a url".into())) }
+                // (0.18.1) in the project that asks (its network, its tabs), also while the person looks at another one
+                let id = match &p { Some(p) if !shown => { let id = self.web_tab_in(&p.id, &u); self.redraw(VIEW, cx); id } _ => self.web_open(&u, cx) };
+                let made = self.web_make(&id, window, cx);
+                let at = match &p { Some(p) if !shown => format!(" of the project {} (the user is looking at another project now)", p.name), _ => String::new() };
+                reply(match made { Ok(()) => Ok(format!("Opened in Tern's web panel{at} as tab {id}. It loads in a moment: use web_read or web_screenshot with this tab.")), Err(e) => Err(format!("Opened as tab {id}{at}, but there is no page yet. {e}")) });
+            }
+            "web_reload" => { let id = match page(self) { Ok(id) => id, Err(e) => return reply(Err(e)) }; self.web_retry(&id, cx); reply(self.web_make(&id, window, cx).map(|_| format!("Reloading tab {id}"))); }
+            "web_console" => { let id = match page(self) { Ok(id) => id, Err(e) => return reply(Err(e)) }; let l = self.web.console.get(&id).cloned().unwrap_or_default(); reply(match self.web_why_none(&id) { Some(e) if l.is_empty() => Err(e), _ if l.is_empty() => Ok("No errors or warnings in its console".into()), _ => Ok(l.join("\n")) }); }
             "web_read" | "web_screenshot" => {
-                let Some(id) = pick(self) else { return reply(Err("No page is open: use web_open first".into())) };
-                // the page must be made: show it
-                self.center = crate::ui::shell::Center::Web; self.web.active = Some(id.clone()); self.web.hide_tabs = false; cx.notify();
+                let id = match page(self) { Ok(id) => id, Err(e) => return reply(Err(e)) };
+                // the page must be made: shown when it is of the project the person looks at, else made where it is
+                if self.web_visible().iter().any(|t| t.id == id) { self.center = crate::ui::shell::Center::Web; self.web.active = Some(id.clone()); self.web.hide_tabs = false; cx.notify(); }
+                let fresh = !self.web.views.borrow().contains_key(&id);
+                if let Err(e) = self.web_make(&id, window, cx) { return reply(Err(e)) }
                 let views = self.web.views.clone();
                 let shot = tool == "web_screenshot";
                 // screenshots go in the project (Claude may read them without asking), never in its git
                 // a remote project's Claude runs on the other Mac: the picture is made here, then sent there
-                let remote_root = self.project().map(|p| p.root.clone()).filter(|r| crate::core::remote::is_remote(r));
-                let root = self.project().map(|p| p.root.clone()).filter(|r| !crate::core::remote::is_remote(r)).unwrap_or_else(|| std::env::temp_dir().to_string_lossy().to_string());
+                let at = p.clone().or_else(|| self.project().cloned());
+                let remote_root = at.as_ref().map(|p| p.root.clone()).filter(|r| crate::core::remote::is_remote(r));
+                let root = at.as_ref().map(|p| p.root.clone()).filter(|r| !crate::core::remote::is_remote(r)).unwrap_or_else(|| std::env::temp_dir().to_string_lossy().to_string());
                 let shot_path = std::path::Path::new(&root).join(".tern/screenshots");
                 // (first of all: a picture is never there without it)
                 if shot { if let Err(e) = crate::core::fsx::own_private(&root, "screenshots") { return reply(Err(format!("No screenshot: {e}"))) } }
                 // a moment for it to be made and drawn, then read it
-                cx.spawn(async move |_, cx| {
+                cx.spawn(async move |w, cx| {
                     for _ in 0..40 { if views.borrow().contains_key(&id) { break } cx.background_executor().timer(std::time::Duration::from_millis(100)).await; }
+                    // (once it has loaded: a page made for this may take its time)
+                    { for _ in 0..if fresh { 100 } else { 30 } { if !w.read_with(cx, |w, _| w.web.tabs.iter().any(|t| t.id == id && t.loading)).unwrap_or(false) { break } cx.background_executor().timer(std::time::Duration::from_millis(100)).await; } }
+                    if let Ok(Some(e)) = w.read_with(cx, |w, _| w.web_why_none(&id)) { return reply(Err(e)) }
                     let _ = cx.update(|_| {
                         let Some(v) = views.borrow().get(&id).map(|v| v as *const wry::WebView) else { return reply(Err("The page is not shown (is Tern's window open?)".into())) };
                         let v = unsafe { &*v };
@@ -750,6 +881,44 @@ impl Workspace {
             _ => reply(Err(format!("Unknown tool {tool}"))),
         }
     }
+    /// The tab's page, made now if there is none (hidden, as large as a window, until it is shown). Err: why not.
+    fn web_make(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        if let Some(m) = self.web_route_id(id) { self.web_reach(&m, cx); }
+        if let Some(e) = self.web_why_none(id) { return Err(e) }
+        let had = self.web.views.borrow().contains_key(id);
+        if let Err(e) = self.web_ensure(id, window) { self.web_unmake(id); self.web_failed(id, "", &e); self.redraw(VIEW, cx); return Err(e) }
+        if !had { if let Some(v) = self.web.views.borrow().get(id) { let _ = v.set_bounds(wry::Rect { position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(), size: wry::dpi::LogicalSize::new(1280.0, 800.0).into() }); } self.web.order.retain(|x| x != id); self.web.order.insert(0, id.to_string()); }
+        Ok(())
+    }
+}
+
+/// (0.18.1) The data store (cookies, sign-ins, cache) of the pages that go through a machine: one per machine, kept
+/// between starts, named from the machine's id (as a UUID of version 8). The default store is this device's and never
+/// has a proxy: WebKit keeps a proxy on the store for every page that shares it, until Tern quits.
+pub fn store_of(machine: &str) -> [u8; 16] {
+    use sha2::Digest;
+    let mut b: [u8; 16] = sha2::Sha256::digest(format!("tern web pages through {machine}").as_bytes())[..16].try_into().unwrap();
+    b[6] = (b[6] & 0x0f) | 0x80; b[8] = (b[8] & 0x3f) | 0x80; b
+}
+/// WebKit can keep pages in stores of their own, each with its proxy (macOS 14).
+fn separate_stores() -> bool { objc2::runtime::AnyClass::get(c"WKWebsiteDataStore").is_none_or(|c| c.class_method(objc2::sel!(dataStoreForIdentifier:)).is_some()) }
+/// How many proxies the page's data store has.
+fn proxies_of(v: &wry::WebView) -> usize {
+    use objc2::{msg_send, runtime::AnyObject}; use wry::WebViewExtMacOS;
+    if !separate_stores() { return 0 }
+    let wk = v.webview(); let key = objc2_foundation::NSString::from_str("proxyConfigurations");
+    unsafe { let cfg: *mut AnyObject = msg_send![&*wk, configuration]; let store: *mut AnyObject = msg_send![cfg, websiteDataStore]; let list: *mut AnyObject = msg_send![store, valueForKey: &*key]; if list.is_null() { 0 } else { msg_send![list, count] } }
+}
+/// The proxy port the Chrome that has this profile open was started with (None: none runs with it).
+fn chrome_port(prof: &str) -> Option<u16> {
+    let lock = std::fs::read_link(format!("{prof}/SingletonLock")).ok()?; let pid = lock.to_string_lossy().rsplit('-').next()?.to_string();
+    let o = std::process::Command::new("/bin/ps").args(["-ww", "-o", "command=", "-p", &pid]).output().ok()?;
+    port_in(&String::from_utf8_lossy(&o.stdout), prof)
+}
+fn port_in(cmd: &str, prof: &str) -> Option<u16> {
+    let words: Vec<&str> = cmd.split_whitespace().collect();
+    if !words.contains(&format!("--user-data-dir={prof}").as_str()) { return None }
+    words.iter().find_map(|w| w.strip_prefix("--proxy-server=socks5://127.0.0.1:")).and_then(|p| p.parse().ok())
 }
 
 /// The page's browser name: that of the Mac's own browser, for the Safari on this Mac (the same WebKit). WebKit's own name has no
@@ -780,8 +949,7 @@ impl Workspace {
                         crate::core::webtrust::allow(&h2); w.web.cert = None;
                         // the pages of that site load again
                         let ids: Vec<String> = w.web.tabs.iter().filter(|t| url_host(&t.url).eq_ignore_ascii_case(&h2) || url_host(&via_url(&t.url)).eq_ignore_ascii_case(&h2)).map(|t| t.id.clone()).collect();
-                        for id in ids { if let Some(v) = w.web.views.borrow().get(&id) { let _ = v.reload(); } }
-                        w.redraw(VIEW, cx);
+                        for id in ids { w.web_retry(&id, cx); }
                     })))))
             .into_any_element()]
     }
@@ -814,6 +982,28 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod way_tests {
+    /// Each machine's pages have a store of their own, the same after a restart: a UUID made from the machine's id.
+    #[test]
+    fn a_machine_has_one_store_and_it_stays() {
+        let (a, b) = (super::store_of("machine-a"), super::store_of("machine-b"));
+        assert_ne!(a, b); assert_eq!(a, super::store_of("machine-a")); assert_ne!(a, [0; 16]);
+        assert_eq!((a[6] >> 4, a[8] >> 6), (8, 2), "a UUID (version 8)");
+        // never changed by a release: the sign-ins kept in it would be gone
+        assert_eq!(hex::encode(a), "498b26c4347e8a1b844b7965dcf324bb");
+    }
+    /// A Chrome still open from before is known by its profile and the port it was started with.
+    #[test]
+    fn the_port_of_an_open_chrome() {
+        let cmd = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/h/.tern/chrome-through-ab --proxy-server=socks5://127.0.0.1:21234 http://x/";
+        assert_eq!(super::port_in(cmd, "/h/.tern/chrome-through-ab"), Some(21234));
+        assert_eq!(super::port_in(cmd, "/h/.tern/chrome-through-ab-net"), None, "another profile");
+        assert_eq!(super::port_in("/bin/zsh -l", "/h/.tern/chrome-through-ab"), None, "its number given to another program");
+        let p = crate::core::remote::socks::steady("machine-a");
+        assert!((20_000..32_000).contains(&p) && p == crate::core::remote::socks::steady("machine-a") && p != crate::core::remote::socks::steady("machine-b"));
+    }
+}
 #[cfg(test)]
 mod address_tests {
     use super::*;

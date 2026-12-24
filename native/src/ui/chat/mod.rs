@@ -1064,7 +1064,7 @@ impl Workspace {
         if !status_line.is_empty() { d = d.child(wrap(div().px(px(10.)).pb(px(2.)).font_family(MONO).text_size(px(12.)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(status_line).into_any_element())); }
         if !multi || focused { if let Some(card) = self.health_card(t, cx) { d = d.child(wrap(card)); } }
         // (0.8.1) a value, a sign-in or an approval Claude waits for, on this project's machine
-        if !multi || focused { let mid = crate::core::remote::split(&p.root).map(|x| x.0.to_string()).or_else(|| self.engine_online()); if let Some(c) = mid.and_then(|m| self.vars_cards(t, &sid, &m, window, cx)) { d = d.child(wrap(c)); } }
+        if !multi || focused { let mid = crate::core::remote::split(&p.root).map(|x| x.0.to_string()).or_else(|| self.engine_told()); if let Some(c) = mid.and_then(|m| self.vars_cards(t, &sid, &m, window, cx)) { d = d.child(wrap(c)); } }
         // (0.11.0) another person's session on a Tern Server: watched; the box is one line with Ask to join and Fork
         if let Some(who) = self.watch_only(&sid) {
             let (s1, s2) = (sid.clone(), sid.clone());

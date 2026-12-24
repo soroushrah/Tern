@@ -25,7 +25,7 @@ pub enum St {
 }
 
 #[derive(Default)]
-pub struct Upd { pub st: St, pub card: bool, /** update as soon as found (asked from another Mac) */ pub auto: bool, /** the first-launch offer of the `tern` command is showing */ pub cli_card: bool }
+pub struct Upd { pub st: St, /** how far the download is, as drawn (taken from its thread twice a second) */ pub got: Option<update::Progress>, pub card: bool, /** update as soon as found (asked from another Mac) */ pub auto: bool, /** the first-launch offer of the `tern` command is showing */ pub cli_card: bool }
 
 gpui_kit::actions!(tern, [CheckUpdates, AboutTern, InstallCli, ToggleAwake, NewWindow, NewInstance, MinimizeWindow, ZoomWindow, HelpAsk, HelpNews]);
 
@@ -77,8 +77,9 @@ impl Workspace {
 
     fn any_claude_busy(&self) -> usize {
         // also Claude working here for another Mac (remote access)
-        self.saved.projects.iter().flat_map(|p| p.sessions.iter()).filter(|s| crate::ui::chat::logic::is_busy(s)).count() + crate::core::remote::host_busy() as usize
+        self.claude_busy_here() + crate::core::remote::host_busy() as usize
     }
+    fn claude_busy_here(&self) -> usize { self.saved.projects.iter().flat_map(|p| p.sessions.iter()).filter(|s| crate::ui::chat::logic::is_busy(s)).count() }
 
     /// "Restart & update": wait for Claude, download, check, swap after quitting, reopen.
     pub fn update_now(&mut self, cx: &mut Context<Self>) {
@@ -93,11 +94,11 @@ impl Workspace {
             return;
         }
         let Some(app) = update::running_app() else { self.upd.st = St::Failed(Some(l), "Tern is not running from an installed app (a development build)".into()); cx.notify(); return };
-        self.upd.st = St::Downloading(l.clone()); self.upd.card = true; cx.notify();
+        self.upd.st = St::Downloading(l.clone()); self.upd.got = None; self.upd.card = true; cx.notify();
         // the card and the chip show the progress while it downloads
         cx.spawn(async move |w, cx| loop {
             cx.background_executor().timer(Duration::from_millis(500)).await;
-            match w.update(cx, |w, cx| { let on = matches!(w.upd.st, St::Downloading(_)); if on { w.redraw(OVER.and(BARS), cx); } on }) { Ok(true) => {} _ => return }
+            match w.update(cx, |w, cx| { let on = matches!(w.upd.st, St::Downloading(_)); if on { w.upd.got = *update::PROGRESS.lock().unwrap(); w.redraw(OVER.and(BARS), cx); } on }) { Ok(true) => {} _ => return }
         }).detach();
         cx.spawn(async move |w, cx| {
             let l2 = l.clone(); let app2 = app.clone();
@@ -143,7 +144,7 @@ impl Workspace {
     }
     /// The status bar's reminder (after "Later").
     pub fn update_chip(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let label = match &self.upd.st { St::Available(l) => format!("Update to {}", l.version), St::Waiting(_) => "Update waiting for Claude".into(), St::Downloading(_) => match *update::PROGRESS.lock().unwrap() { Some(update::Progress { got, total: Some(t), .. }) if t > 0 => format!("Downloading update {}%", got * 100 / t), _ => "Downloading update…".into() }, _ => return None };
+        let label = match &self.upd.st { St::Available(l) => format!("Update to {}", l.version), St::Waiting(_) => "Update waiting for Claude".into(), St::Downloading(_) => match self.upd.got { Some(update::Progress { got, total: Some(t), .. }) if t > 0 => format!("Downloading update {}%", got * 100 / t), _ => "Downloading update…".into() }, _ => return None };
         Some(div().id("st-update").relative().child(probe("st-update")).flex().items_center().gap(px(6.)).text_color(t.clay).hover(|s| s.text_color(t.tx)).child(icon("up", 12., t.clay)).child(label)
             .on_click(cx.listener(|w, _, _, cx| { w.upd.card = true; cx.notify(); })).into_any_element())
     }
@@ -158,7 +159,7 @@ impl Workspace {
         let later = btn("upd-later", "Later", false).on_click(cx.listener(|w, _, _, cx| { w.update_later(); cx.notify(); }));
         let (title, body, actions): (String, Vec<AnyElement>, Vec<AnyElement>) = match &self.upd.st {
             St::Available(l) => {
-                let busy = self.any_claude_busy();
+                let busy = self.claude_busy_here() + crate::core::remote::told().host_busy as usize;
                 let bg = self.chat.live.iter().filter(|sid| self.bg_work(sid)).count();
                 let mut body = notes(t, l);
                 if bg > 0 { body.push(line(t, &format!("Claude has background work running in {bg} session{}; it stops when Tern restarts. Update when it is done.", if bg == 1 { "" } else { "s" }))); }
@@ -167,7 +168,7 @@ impl Workspace {
             }
             St::Waiting(l) => (format!("Tern {} is ready to install", l.version), vec![line(t, "Waiting for Claude to finish its turn — then Tern restarts by itself. Your sessions stay.")],
                 vec![btn("upd-cancel", "Cancel", false).on_click(cx.listener(|w, _, _, cx| { if let St::Waiting(l) = w.upd.st.clone() { w.upd.st = St::Available(l); } cx.notify(); })).into_any_element()]),
-            St::Downloading(l) => (format!("Downloading Tern {}…", l.version), vec![progress_view(t)],
+            St::Downloading(l) => (format!("Downloading Tern {}…", l.version), vec![progress_view(t, self.upd.got)],
                 vec![btn("upd-cancel-dl", "Cancel", false).on_click(cx.listener(|w, _, _, cx| { update::cancel(); if let St::Downloading(l) = w.upd.st.clone() { w.upd.st = St::Available(l); } cx.notify(); })).into_any_element()]),
             St::Installing(l) => (format!("Installing Tern {}…", l.version), vec![line(t, "Tern restarts in a moment.")], vec![]),
             St::Failed(l, e) => ("Update failed".into(), vec![line(t, e), line(t, "You can download it from the releases page instead.")],
@@ -217,8 +218,8 @@ impl Workspace {
 
 fn mb(n: u64) -> String { format!("{:.1} MB", n as f64 / 1_048_576.0) }
 /// "6.5 of 17.3 MB · 12 KB/s · about 14 min left", with a bar.
-fn progress_view(t: &Theme) -> AnyElement {
-    let p = update::PROGRESS.lock().unwrap().unwrap_or_default();
+fn progress_view(t: &Theme, got: Option<update::Progress>) -> AnyElement {
+    let p = got.unwrap_or_default();
     let frac = p.total.filter(|t| *t > 0).map(|t| (p.got as f64 / t as f64).min(1.0));
     let mut text = match p.total { Some(tot) => format!("{} of {}", mb(p.got), mb(tot)), None => format!("{} so far", mb(p.got)) };
     if p.rate > 1.0 {

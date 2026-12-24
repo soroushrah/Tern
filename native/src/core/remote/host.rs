@@ -307,8 +307,8 @@ impl Host {
     pub fn update(&self, f: impl FnOnce(&mut HostCfg)) { let fresh = HostCfg::edit_in(&self.inner.dir, f); apply_cfg(&self.inner, fresh); }
     /// Answer a Mac that asked to come in.
     pub fn answer(&self, ask: u64, allow: bool) { if let Some(tx) = self.inner.asks.lock().unwrap().remove(&ask) { let _ = tx.send(allow); } }
-    /// Who is connected now: (name, ID).
-    pub fn guests(&self) -> Vec<(String, String)> { self.inner.guests.lock().unwrap().values().map(|(n, i, _)| (n.clone(), i.clone())).collect() }
+    /// Who is connected now, in the order they came: (name, ID).
+    pub fn guests(&self) -> Vec<(String, String)> { let g = self.inner.guests.lock().unwrap(); let mut v: Vec<_> = g.iter().collect(); v.sort_by_key(|x| *x.0); v.into_iter().map(|(_, (n, i, _))| (n.clone(), i.clone())).collect() }
     /// Remove a trusted Mac and disconnect it now.
     pub fn remove(&self, id: &str) {
         self.update(|c| c.trusted.retain(|t| t.id != id));

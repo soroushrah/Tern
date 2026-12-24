@@ -60,7 +60,25 @@ unsafe extern "C-unwind" fn challenge(_this: *mut AnyObject, _cmd: Sel, _webview
     }
 }
 
-/// Teach the class of this page's navigation delegate to answer certificate questions (once per class).
+/// webView:didFailProvisionalNavigation:withError: — (0.18.1) the page did not load: the panel says so in its place (wry
+/// does not tell). Not a load stopped by another one (-999), nor one that became a download (102).
+unsafe extern "C-unwind" fn failed(_this: *mut AnyObject, _cmd: Sel, webview: *mut AnyObject, _nav: *mut AnyObject, err: *mut objc2_foundation::NSError) {
+    if err.is_null() { return }
+    let (code, why, url) = unsafe { let e = &*err;
+        let info: *mut AnyObject = msg_send![e, userInfo]; let key = objc2_foundation::NSString::from_str("NSErrorFailingURLStringKey");
+        let u: *mut objc2_foundation::NSString = if info.is_null() { std::ptr::null_mut() } else { msg_send![info, objectForKey: &*key] };
+        (e.code(), e.localizedDescription().to_string(), if u.is_null() { String::new() } else { (*u).to_string() }) };
+    if code == -999 { return }
+    if matches!(code, 102 | 204) { return stopped(_this, _cmd, webview, _nav, err) }
+    crate::core::remote::emit_db(format!("web\u{1}fail\u{1}{webview:p}"), Ok(serde_json::json!({ "why": why, "url": url })));
+}
+/// webView:didFailNavigation:withError: — it stopped while part of it is shown: that part stays, nothing more loads.
+extern "C-unwind" fn stopped(_this: *mut AnyObject, _cmd: Sel, webview: *mut AnyObject, _nav: *mut AnyObject, _err: *mut objc2_foundation::NSError) {
+    crate::core::remote::emit_db(format!("web\u{1}stopped\u{1}{webview:p}"), Ok(serde_json::Value::Null));
+}
+
+/// Teach the class of this page's navigation delegate to answer certificate questions and to say what did not load (once
+/// per class).
 pub fn install(nav_delegate: &AnyObject) {
     static DONE: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
     unsafe {
@@ -70,6 +88,10 @@ pub fn install(nav_delegate: &AnyObject) {
         if !d.get_or_insert_with(HashSet::new).insert(cls as usize) { return }
         let imp: objc2::runtime::Imp = std::mem::transmute(challenge as unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut block2::Block<dyn Fn(isize, *mut AnyObject)>));
         objc2::ffi::class_addMethod(cls, sel!(webView:didReceiveAuthenticationChallenge:completionHandler:), imp, c"v@:@@@?".as_ptr());
+        let imp: objc2::runtime::Imp = std::mem::transmute(failed as unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut objc2_foundation::NSError));
+        objc2::ffi::class_addMethod(cls, sel!(webView:didFailProvisionalNavigation:withError:), imp, c"v@:@@@".as_ptr());
+        let imp: objc2::runtime::Imp = std::mem::transmute(stopped as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut objc2_foundation::NSError));
+        objc2::ffi::class_addMethod(cls, sel!(webView:didFailNavigation:withError:), imp, c"v@:@@@".as_ptr());
     }
 }
 

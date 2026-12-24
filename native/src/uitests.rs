@@ -1164,13 +1164,12 @@ fn a_slow_update_shows_its_progress_and_can_be_cancelled(cx: &mut TestAppContext
     use crate::ui::update::St;
     let (h, ws) = open(cx, state(json!([]), json!({})));
     let l = crate::core::update::Latest { version: "9.9.9".into(), notes: String::new(), zip: "file:///nonexistent.zip".into(), sha256: "x".into(), pkg: None, date: None, size: Some(17_000_000) };
-    *crate::core::update::PROGRESS.lock().unwrap() = Some(crate::core::update::Progress { got: 6_500_000, total: Some(17_000_000), rate: 12_000.0 });
-    cx.update(|cx| ws.update(cx, |w, cx| { w.upd.st = St::Downloading(l.clone()); w.upd.card = true; cx.notify(); }));
+    let got = Some(crate::core::update::Progress { got: 6_500_000, total: Some(17_000_000), rate: 12_000.0 });
+    cx.update(|cx| ws.update(cx, |w, cx| { w.upd.got = got; w.upd.st = St::Downloading(l.clone()); w.upd.card = true; cx.notify(); }));
     crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
     assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("upd-progress")), "the card shows the progress");
     click(cx, h, "upd-cancel-dl");
     assert_eq!(cx.read(|cx| ws.read(cx).upd.st.clone()), St::Available(l), "Cancel goes back to the offer (the next try continues the download)");
-    *crate::core::update::PROGRESS.lock().unwrap() = None;
 }
 
 /// The text of every user message that would have gone to Claude.
@@ -2731,6 +2730,11 @@ fn a_mac_asking_to_come_in_is_shown_and_can_be_allowed(cx: &mut TestAppContext) 
     click(cx, h, "ra-allow");
     for _ in 0..200 { if l.state().online() { break } std::thread::sleep(std::time::Duration::from_millis(25)); }
     assert!(l.state().online(), "let in: {:?}", l.state());
+    // (0.18.1) let in on the network's thread, not told to the window yet: no part shows it before (the status bar read
+    // the list itself, and a kept drawing of it was behind until the event came)
+    for _ in 0..200 { if !crate::core::remote::guests().is_empty() { break } std::thread::sleep(std::time::Duration::from_millis(10)); }
+    assert!(!crate::core::remote::guests().is_empty()); frame(cx, h);
+    assert!(!crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("rm-kick")), "drawn once the window is told, not before");
     // someone works on this Mac: it is kept awake, and the status bar says who is connected
     wait_for(cx, h, "kept awake while connected", |cx| cx.read(|cx| ws.read(cx).remote.awake_auto));
     assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("rm-kick")), "Disconnect is offered here");

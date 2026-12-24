@@ -1258,3 +1258,22 @@ When a new bug is reported and fixed, add it here in the same change.
     answer; nothing else calls `editors.close` for a file with edits. Tests: `uitests_projclose`
     (`a_file_that_cannot_be_saved_never_closes`, `a_save_that_waits_for_its_machine_is_named`,
     `a_closed_projects_console_text_is_kept_and_its_tables_changes_end`), `a_save_that_fails_leaves_the_file_as_it_was`.
+284. **A page goes the way its project says now, and no other** (0.18.1): with projects on this device, no web page opened at
+    all: WebKit keeps a proxy on the data store, and every page shared one, so after one page through a machine all pages of
+    all projects went through it until Tern quit (with two machines, the last one's). This device's
+    store never gets a proxy; each machine's pages have a store of their own (`webpanel::store_of`), and nothing loads
+    before the store's proxy is checked. The way is asked from the project each time (`web_route`), never kept with the
+    tab. A machine that is off is said in the page's place, never a blank page or another network. The same for whatever
+    else outlives its setting: a changed database connection is opened again, "this device for now" ends when a network is
+    chosen, a Chrome through a machine keeps its proxy's port. And the project's tab names that machine (it said "via this
+    device": the name was asked with a path that names no machine; `net_label`). Tests: `a_page_goes_its_projects_way_and_an_offline_machine_is_said`,
+    `a_machine_has_one_store_and_it_stays`, `a_changed_connection_is_opened_again`, `the_port_of_an_open_chrome`; by hand
+    in the real app (a test cannot hold a native page): through a machine, then this device, then another project.
+285. **The window draws only what it was told** (0.18.1): the status bar read the list of connected guests while drawing;
+    the network's thread changes it before it says so, and a kept part missed Disconnect until the next change (seen in CI).
+    What other threads change is copied into the window's own `remote::told()` together with the event (`remote::look`), and
+    parts read only that copy: guests, a guest's busy Claude, links and what they can do, waiting saves, files read from
+    another machine, Sharing, server roles, a download's progress. Test: `a_mac_asking_to_come_in_is_shown_and_can_be_allowed`.
+286. **Claude's web tools mean the project they are asked from** (0.18.1): web_read said "No page is open" while web_pages
+    listed two: without a tab id it looked only at the project the person had in front, and web_open opened there too (through
+    that project's network). Every answer gives the real reason. Test: `claudes_web_tools_mean_their_own_projects_pages`.

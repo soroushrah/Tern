@@ -526,7 +526,7 @@ impl Workspace {
         // Tern's tools for Claude come the way the web panel's do (web/req/<n>)
         // a click in a web page: it has the keyboard now, so Tern's own text boxes let go (⌘A, ⌘C… act in the page)
         if let (["web", "console", _], Ok(v)) = (parts.as_slice(), &r) { if v["k"] == "focus" { window.blur(cx); return } }
-        if let (["web", "req", n], Ok(v)) = (parts.as_slice(), &r) { if v["tool"].as_str().is_some_and(|t| t.starts_with("tern_")) { if let Ok(n) = n.parse() { self.tern_request(n, v.clone(), window, cx); } return } }
+        if let (["web", "req", n], Ok(v)) = (parts.as_slice(), &r) { if v["tool"].as_str().is_some_and(|t| t.starts_with("tern_")) { if let Ok(n) = n.parse() { self.tern_request(n, v.clone(), window, cx); } return } if let Ok(n) = n.parse() { self.web_request(n, v.clone(), window, cx); } return }
         if parts.first() == Some(&"web") { self.on_web(&parts[1..], r, cx); return }
         if parts.first() == Some(&"files") { self.on_files(&parts[1..], r, cx); return }
         // (0.14.0) completion's names

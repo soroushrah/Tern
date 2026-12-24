@@ -74,6 +74,8 @@ pub struct RemoteState {
     pub confirm_new: bool,
     /// a Mac is connected to this one: kept awake meanwhile (unless you turned it off then)
     pub awake_auto: bool,
+    /// machines that did not answer last time (a new try does not say "online" yet)
+    pub off: HashSet<String>,
     pub awake_declined: bool,
     /// language servers of remote projects: project root → (language → None installed / Some(what to install)); None while asking
     pub lsp: HashMap<String, Option<HashMap<String, Option<String>>>>,
@@ -790,7 +792,7 @@ impl Workspace {
     }
     /// The Mac being worked on: who is connected now, and Disconnect (it must be let in again).
     pub fn remote_guests_chip(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let g = remote::guests();
+        let g = &remote::told().guests;
         let (name, id) = g.first().cloned()?;
         let more = g.len().saturating_sub(1);
         Some(div().flex().items_center().gap(px(6.)).text_color(t.green).child(icon("globe", 13., t.green)).child(format!("{name}{} connected", if more > 0 { format!(" +{more}") } else { String::new() }))
@@ -831,6 +833,8 @@ impl Workspace {
     pub fn pump_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) { for ev in remote::take_ui() { self.on_remote(ev, window, cx); } }
     /// What came back from the other Mac (or from a Mac asking to come in).
     pub fn on_remote(&mut self, ev: RemoteUi, window: &mut Window, cx: &mut Context<Self>) {
+        // (0.18.1) what the window draws of the network side is taken here, with the event that tells of it
+        if matches!(ev, RemoteUi::State { .. } | RemoteUi::Host(_) | RemoteUi::Saved { .. } | RemoteUi::Changed) && remote::look() { cx.notify(); }
         match ev {
             RemoteUi::Dir { path, entries } => { self.tree.dirs.insert(path, entries); }
             RemoteUi::Git { root, status, branch } => { if let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == root) { p.git = std::sync::Arc::new(crate::core::gitstat::map_of(status, crate::core::gitstat::limit())); p.branch = branch; } }
@@ -916,6 +920,8 @@ impl Workspace {
                 }
                 let back = state.online() && !self.remote.states.get(&id).is_some_and(|s| s.online());
                 self.remote.states.insert(id.clone(), state.clone());
+                match &state { LinkState::Online { .. } => { self.remote.off.remove(&id); } LinkState::Offline(_) | LinkState::Denied(_) => { self.remote.off.insert(id.clone()); } _ => {} }
+                if back { self.web_back_online(&id, cx); }
                 // back: the sessions of every project on that machine (running ones are joined again, ones that went on
                 // meanwhile are read again)
                 // this person's own Claude key, for the server's sessions started from here
@@ -963,7 +969,7 @@ impl Workspace {
                     self.flash(&format!("{name} connected{}", if self.remote.awake_auto { " · kept awake while it is connected" } else { "" }), cx);
                 }
                 HostEv::Left { name, .. } => {
-                    if remote::guests().is_empty() { self.remote.awake_declined = false; if self.remote.awake_auto { self.remote.awake_auto = false; self.apply_awake(); } }
+                    if remote::told().guests.is_empty() { self.remote.awake_declined = false; if self.remote.awake_auto { self.remote.awake_auto = false; self.apply_awake(); } }
                     self.flash(&format!("{name} disconnected"), cx);
                 }
                 HostEv::WrongPassword { name, locked_min } => {
@@ -1329,7 +1335,7 @@ impl Workspace {
         // (0.9.10) every machine: Tern Servers and other Macs running Tern alike
         if crate::core::claude_keys::macs_keep_own(&mut self.saved.settings) { self.persist(); }
         let servers_list: Vec<crate::core::store::RemoteMac> = self.saved.settings.remote_macs.clone();
-        let roles = SERVER_ROLE.lock().unwrap().clone();
+        let roles = remote::told().roles.clone();
         let chipb = |id: String, label: String, sel: bool| div().id(SharedString::from(id.clone())).cursor_pointer().relative().child(probe(id)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(13.)).max_w(px(200.)).overflow_hidden().whitespace_nowrap().text_ellipsis().when(sel, |d| d.bg(t.sel_soft).text_color(t.tx)).when(!sel, |d| d.bg(t.chip).text_color(t.mu)).child(label);
 
         // sessions running on the account before the change: restart them on the new one? (what they do now stops)
@@ -1377,14 +1383,14 @@ impl Workspace {
         if !crate::core::instance::is_main() {
             return vec![div().py(px(10.)).text_size(px(13.5)).text_color(t.mu).child(format!("This is Tern window {}. Remote access is served by your first Tern window: turn it on and copy the ID there. This window can still connect to other machines (the globe), with an ID of its own: each asks to allow it once.", crate::core::instance::n())).into_any_element()]
         }
-        let cfg = remote::host_cfg();
-        let me = remote::my_id();
+        let cfg = remote::sharing();
+        let me = cfg.me.clone();
         let pw = self.remote.pw_input.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("New password").masked(true))).clone();
         let row = |label: &str, hint: &str, ctl: AnyElement| div().flex().flex_col().gap(px(3.)).border_b_1().border_color(t.bd).py(px(8.))
             .child(div().min_h(px(30.)).flex().items_center().gap(px(14.)).child(div().flex_1().min_w_0().child(label.to_string())).child(div().flex_none().max_w_full().child(ctl)))
             .when(!hint.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child(hint.to_string())));
         let b = |id: &str, label: &str| div().id(SharedString::from(id.to_string())).cursor_pointer().relative().child(probe(id.to_string())).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(label.to_string());
-        let on = cfg.enabled;
+        let on = cfg.on;
         let seg = |id: &str, label: &str, sel: bool| div().id(SharedString::from(id.to_string())).cursor_pointer().relative().child(probe(id.to_string())).h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(sel, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!sel, |d| d.text_color(t.mu)).child(label.to_string());
         let me2 = me.clone();
         let mut out = vec![
@@ -1398,10 +1404,10 @@ impl Workspace {
             row("Let others in", "", div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2)
                 .child(seg("rm-on", "On", on).on_click(cx.listener(|w, _, _, cx| { if let Err(e) = remote::set_access(true) { w.flash(&e, cx); } cx.notify(); })))
                 .child(seg("rm-off", "Off", !on).on_click(cx.listener(|_, _, _, cx| { let _ = remote::set_access(false); cx.notify(); }))).into_any_element()).into_any_element(),
-            row("Password", if cfg.pw.is_some() { "The ID and the password let a device in." } else { "None: you are asked each time." }, div().flex().items_center().gap(px(6.))
+            row("Password", if cfg.password { "The ID and the password let a device in." } else { "None: you are asked each time." }, div().flex().items_center().gap(px(6.))
                 .child(div().w(px(180.)).child(Input::new(&pw).small()))
-                .child(b("rm-setpw", if cfg.pw.is_some() { "Change" } else { "Set" }).on_click(cx.listener(move |w, _, window, cx| { let v = pw.read(cx).value().to_string(); if v.chars().count() < 6 { w.flash("Use at least 6 characters", cx); return } remote::update_host(|c| c.set_password(Some(&v))); pw.update(cx, |s, cx| s.set_value("", window, cx)); w.flash("Password set", cx); cx.notify(); })))
-                .when(cfg.pw.is_some(), |d| d.child(b("rm-nopw", "Remove").on_click(cx.listener(|w, _, _, cx| { remote::update_host(|c| c.set_password(None)); w.flash("No password: you are asked about each new device", cx); cx.notify(); })))).into_any_element()).into_any_element(),
+                .child(b("rm-setpw", if cfg.password { "Change" } else { "Set" }).on_click(cx.listener(move |w, _, window, cx| { let v = pw.read(cx).value().to_string(); if v.chars().count() < 6 { w.flash("Use at least 6 characters", cx); return } remote::update_host(|c| c.set_password(Some(&v))); pw.update(cx, |s, cx| s.set_value("", window, cx)); w.flash("Password set", cx); cx.notify(); })))
+                .when(cfg.password, |d| d.child(b("rm-nopw", "Remove").on_click(cx.listener(|w, _, _, cx| { remote::update_host(|c| c.set_password(None)); w.flash("No password: you are asked about each new device", cx); cx.notify(); })))).into_any_element()).into_any_element(),
         ];
         if machines { out.clear(); }
         if crate::core::claude_keys::move_old(&mut self.saved.settings) { self.persist(); }
@@ -1428,7 +1434,7 @@ impl Workspace {
             div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2)
                 .child(seg("rm-n0-on", "On", servers).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.remote_servers = true; w.persist(); cx.notify(); })))
                 .child(seg("rm-n0-off", "Off", !servers).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.remote_servers = false; w.persist(); cx.notify(); }))).into_any_element()).into_any_element());
-        let guests = remote::guests();
+        let guests = remote::told().guests.clone();
         if cfg.trusted.is_empty() { out.push(row("Allowed", "None yet", div().into_any_element()).into_any_element()); }
         for (i, tr) in cfg.trusted.iter().enumerate() {
             let now_in = guests.iter().any(|g| g.1 == tr.id);
@@ -1467,7 +1473,7 @@ impl Workspace {
             LinkState::Offline(w) => (format!("Not connected, trying again by itself: {w}. Keep working: saves and messages wait and are sent when it is back."), t.amber, true),
             LinkState::Denied(w) => (w.clone(), t.red, true),
         };
-        let waiting = remote::pending_saves(&id);
+        let waiting = remote::told().unsent.get(&id).copied().unwrap_or(0);
         let text = if waiting > 0 { format!("{text} · {waiting} saved file{} waiting", if waiting == 1 { "" } else { "s" }) } else { text };
         let (i1, i2) = (id.clone(), id.clone());
         let btn = |idn: &str, l: &str| div().id(SharedString::from(idn.to_string())).relative().child(probe(idn.to_string())).cursor_pointer().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(l.to_string());
@@ -1677,8 +1683,6 @@ impl Workspace {
     }
 }
 
-/// What each server said of this device when it got its key: (this device owns it, a company key is set there).
-pub static SERVER_ROLE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (bool, bool)>>> = std::sync::LazyLock::new(Default::default);
 pub fn send_my_key_keep(list: Vec<(String, Option<(String, String)>, bool)>) {
     if list.is_empty() { return }
     std::thread::spawn(move || { for (id, key, keep) in list {
@@ -1690,7 +1694,7 @@ pub fn send_my_key_keep(list: Vec<(String, Option<(String, String)>, bool)>) {
         let (label, k) = key.unwrap_or_default();
         let root = remote::join(&id, "/");
         if let Ok(v) = remote::call(&root, "my_key", serde_json::json!({ "key": k, "label": label, "keep": keep })) {
-            if v.is_object() { SERVER_ROLE.lock().unwrap().insert(id.clone(), (v["owner"] == true, v["company"] == true)); }
+            if v.is_object() { remote::role_said(&id, &v); }
         }
     } });
 }
@@ -1720,7 +1724,7 @@ impl Workspace {
                     let (label, k) = key.unwrap_or_default();
                     let root = remote::join(&id, "/");
                     let keep = keeps.get(&id).copied().unwrap_or(false);
-                    if let Ok(v) = remote::call(&root, "my_key", serde_json::json!({ "key": k, "label": label, "keep": keep })) { if v.is_object() { SERVER_ROLE.lock().unwrap().insert(id.clone(), (v["owner"] == true, v["company"] == true)); } }
+                    if let Ok(v) = remote::call(&root, "my_key", serde_json::json!({ "key": k, "label": label, "keep": keep })) { if v.is_object() { remote::role_said(&id, &v); } }
                     let n = remote::call(&root, "my_restart", serde_json::json!({ "dry": true })).ok().and_then(|v| v["count"].as_u64()).unwrap_or(0);
                     if n > 0 { asks.push((id, name, if label.is_empty() { "its own sign-in".to_string() } else { format!("your key \"{label}\"") }, n)); }
                 }

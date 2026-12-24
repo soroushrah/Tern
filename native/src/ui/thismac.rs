@@ -99,6 +99,8 @@ impl Workspace {
         if remote::is_disconnected(&id) { return None }
         remote::link(&id).ok().filter(|l| l.state().online() && l.has("agents2")).map(|_| id)
     }
+    /// The same as the window was told: for drawing, and for what must mean what the screen shows.
+    pub fn engine_told(&self) -> Option<String> { remote::told().engine.clone() }
     /// A project of this Mac, as its engine names it (`tern://<engine>/<folder>`).
     pub fn engine_root(&self, root: &str) -> Option<String> {
         if remote::is_remote(root) { return None }
