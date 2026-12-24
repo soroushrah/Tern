@@ -7215,8 +7215,9 @@ mod lsp_there_tests {
         let col = ctl.lines().nth(li as usize).unwrap().find("User()").unwrap() as u32 + 1;
         let defs = lsp_files::definitions_at(&root, &format!("{root}/app/Http/Home.php"), ctl, li, col, "User");
         assert_eq!(defs.iter().map(|x| (x.path.clone(), x.line)).collect::<Vec<_>>(), vec![(user.clone(), 4)]);
-        // Laravel LSP for this Laravel project, decided there; Settings' list from there
-        assert_eq!(super::call_as::<Vec<String>>(&root, "lsp_extras", serde_json::json!({"root": root, "path": format!("{root}/app/Http/Home.php")})).unwrap(), vec!["laravel"]);
+        // Laravel LSP for this Laravel project, decided there (PHPantom knows Laravel itself; Intelephense does not); Settings' list from there
+        let extras = || super::call_as::<Vec<String>>(&root, "lsp_extras", serde_json::json!({"root": root, "path": format!("{root}/app/Http/Home.php")})).unwrap();
+        assert!(extras().is_empty()); crate::core::lsp_recipes::set_in_use(&hp, "php", Some("intelephense")); assert_eq!(extras(), vec!["laravel"]);
         let rep = crate::core::lsp_recipes::report_any(&root, "");
         assert!(rep.as_array().is_some_and(|a| a.iter().any(|r| r["group"] == "laravel") && a.iter().any(|r| r["group"] == "go")), "{rep}");
         assert_eq!(super::call_as::<crate::core::lsp_recipes::InstallState>(&root, "lsp_install_state", serde_json::json!({"group": "go"})).unwrap().state, "none");

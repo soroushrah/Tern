@@ -122,7 +122,7 @@ pub fn run(dir: Option<&str>) {
     cx.run_until_parked();
     let mut t = Tour { cx, h: h.into(), ws: ws.unwrap(), dir, n: 0 };
     // TERN_TOUR_HELPERS=<a folder with a language engine>: the language helpers' screens, with that engine
-    if std::env::var("TERN_TOUR_HELPERS").is_ok() { helpers(&mut t, &home) } else { steps(&mut t) }
+    if std::env::var("TERN_TOUR_HELPERS").is_ok() { helpers(&mut t, &home) } else if std::env::var("TERN_TOUR_FILES").is_ok() { files(&mut t, &home) } else { steps(&mut t) }
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -317,5 +317,34 @@ fn helpers(t: &mut Tour, home: &std::path::Path) {
         t.ws(|w, window, cx| if let Some((i, _)) = w.inst.search.as_ref() { i.clone().update(cx, |i, cx| i.set_value("python", window, cx)); }); t.shot(&format!("languages-and-tools-found-{theme}"));
         t.ws(|w, window, cx| if let Some((i, _)) = w.inst.search.as_ref() { i.clone().update(cx, |i, cx| i.set_value("", window, cx)); });
         t.ws(|w, _, cx| { w.overlay = None; w.show_claude = true; let s = w.sess_mut("s").unwrap(); s.convo.status = crate::core::session::Status::Working; s.convo.queued = ["Use the shop's own currency", "And add a test for an empty cart"].iter().map(|x| crate::core::session::Queued { text: x.to_string(), images: vec![], uuid: x.to_string() }).collect(); cx.notify(); }); t.shot(&format!("queued-{theme}"));
+    }
+}
+/// (0.18.2) TERN_TOUR_FILES=1: large files, the preview's search, dropped files, chips, the Structure panel, Safe Delete, Review, in both themes.
+fn files(t: &mut Tour, home: &std::path::Path) {
+    let root = home.join("Projects/shop"); let at = |n: &str| root.join(n).to_string_lossy().to_string();
+    let line = |i: usize| format!("2026-12-25 04:{:02}:{:02} INFO  [worker-{}] request {i:07} finished in {} ms: GET /api/orders/{}\n", i / 60 % 60, i % 60, i % 8, i % 450, i * 7);
+    let (large, read, md, php) = (at("export.log"), at("server.log"), at("GUIDE.md"), at("Cart.php"));
+    std::fs::write(&large, (0..80_000).map(line).collect::<String>()).unwrap(); std::fs::write(&read, (0..330_000).map(line).collect::<String>()).unwrap();
+    std::fs::write(&md, "# Shop guide\n\nHow the **shop** works, for people new to it.\n\n## Orders\n\nAn order has lines; the shop adds the tax.\n\n| Step | Who |\n|---|---|\n| Pay | the shop |\n| Send | the store |\n\n```sh\nnpm run shop\n```\n").unwrap();
+    std::fs::write(&php, "<?php\n\nclass Cart\n{\n    private array $lines = [];\n\n    public function add(string $name, float $price): void\n    {\n        $this->lines[] = [$name, $price];\n    }\n\n    public function total(): float\n    {\n        return array_sum(array_column($this->lines, 1));\n    }\n}\n").unwrap();
+    std::fs::write(at("order.php"), "<?php\n\n$cart = new Cart();\n$cart->add('Tea', 4.5);\necho $cart->total();\n").unwrap(); std::fs::write(at("notes.pdf"), "%PDF-1.4\n").unwrap(); std::fs::write(at("data.csv"), "a,b\n1,2\n").unwrap();
+    let git = |a: &[&str]| { let _ = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-C"]).arg(&root).args(a).output(); };
+    let rows = |k: usize| (0..60_000).map(|i| format!("{i:07},{}\n", i * k)).collect::<String>(); std::fs::write(at("prices.csv"), rows(3)).unwrap(); git(&["init", "-q"]); git(&["add", "."]); git(&["commit", "-qm", "one"]); std::fs::write(at("prices.csv"), rows(7)).unwrap();
+    let key = |t: &mut Tour, k: &'static str| { let _ = t.cx.update_window(t.h, |_, window, cx| { window.dispatch_keystroke(gpui_kit::Keystroke::parse(k).unwrap(), cx); }); t.cx.run_until_parked(); };
+    let typed = |t: &mut Tour, text: &str| for c in text.chars() { let _ = t.cx.update_window(t.h, |_, window, cx| { window.dispatch_keystroke(gpui_kit::Keystroke { key: c.to_string(), key_char: Some(c.to_string()), ..Default::default() }, cx); }); t.cx.run_until_parked(); };
+    let wait = |t: &mut Tour, ms: u64| for _ in 0..ms / 50 { t.cx.run_until_parked(); std::thread::sleep(std::time::Duration::from_millis(50)); t.cx.advance_clock(std::time::Duration::from_millis(50)); let _ = t.cx.update_window(t.h, |_, window, _| window.refresh()); };
+    for theme in ["dark", "light"] {
+        t.ws(|w, window, cx| { w.saved.settings.theme = theme.into(); w.retheme = true; w.overlay = None; w.center = Center::Editor; w.show_claude = false; w.saved.show_tree = true; w.open_file(&large, window, cx); cx.notify(); });
+        soon(t, "the large file", |w| w.editors.docs.contains_key(&large)); wait(t, 300); t.shot(&format!("large-file-{theme}"));
+        t.ws(|w, window, cx| { w.open_file(&read, window, cx); w.big_focus(&read, window, cx); }); wait(t, 600); key(t, "cmd-f"); key(t, "cmd-a"); typed(t, "0329"); wait(t, 900); t.shot(&format!("read-only-search-{theme}"));
+        t.ws(|w, window, cx| w.open_file(&md, window, cx)); wait(t, 300); t.ws(|w, _, cx| w.set_md_mode(&md, crate::ui::mdview::Mode::Preview, cx)); wait(t, 300); key(t, "cmd-f"); key(t, "cmd-a"); typed(t, "shop"); wait(t, 500); t.shot(&format!("preview-search-{theme}")); key(t, "escape");
+        t.ws(|w, window, cx| w.open_file(&php, window, cx)); wait(t, 300); t.ws(|w, window, cx| w.run_keymap_action("ActivateStructureToolWindow", window, cx)); wait(t, 800); t.shot(&format!("structure-panel-{theme}"));
+        t.ws(|w, window, cx| if let Some(st) = w.editors.docs.get(&php).map(|d| d.state.clone()) { st.update(cx, |s, cx| { let o = s.text().to_string().find("function total").unwrap() + 11; s.set_selected_range(o..o, cx); s.focus(window, cx); }); }); wait(t, 300);
+        t.ws(|w, window, cx| w.run_keymap_action("SafeDelete", window, cx)); soon(t, "the usages", |w| w.overlay.is_some()); wait(t, 300); t.shot(&format!("safe-delete-{theme}"));
+        t.ws(|w, window, cx| { w.overlay = None; w.run_keymap_action("ActivateStructureToolWindow", window, cx); w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "keymap".into(); } cx.notify(); }); wait(t, 300); t.shot(&format!("shortcuts-{theme}"));
+        t.ws(|w, _, cx| { w.overlay = None; w.show_claude = true; w.attach("s", vec![at("notes.pdf"), at("data.csv"), at("src")], cx); cx.notify(); }); wait(t, 400);
+        let drag = |t: &mut Tour, e: gpui_kit::FileDropEvent| { let _ = t.cx.update_window(t.h, |_, window, cx| window.dispatch_event(gpui_kit::PlatformInput::FileDrop(e), cx)); t.cx.run_until_parked(); };
+        let over = point(px(1100.), px(500.)); drag(t, gpui_kit::FileDropEvent::Entered { position: over, paths: gpui_kit::ExternalPaths(vec![at("order.php").into()].into()) }); drag(t, gpui_kit::FileDropEvent::Pending { position: over }); t.shot(&format!("chips-and-drop-{theme}")); drag(t, gpui_kit::FileDropEvent::Exited);
+        t.ws(|w, _, cx| { let ids: Vec<u64> = w.panes_ui.get("s").map(|l| l.files.iter().map(|f| f.id).collect()).unwrap_or_default(); for id in ids { w.detach_file("s", id, cx); } w.show_claude = false; w.refresh_git(); w.center = Center::Review; cx.notify(); }); soon(t, "Review", |w| w.review_ui.as_ref().is_some_and(|u| !u.files.is_empty())); wait(t, 500); t.shot(&format!("review-large-change-{theme}"));
     }
 }
