@@ -14,9 +14,11 @@
 //! host op `installs`). The window only shows `question`, `list` and `state`, and passes the person's answer on.
 use super::lsp_recipes::{self, InstallState, Recipe};
 use serde::{Deserialize, Serialize};
+use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -209,6 +211,8 @@ pub fn start_with(id: &str, work: Work) -> Result<InstallState, String> {
         // what it is built with comes first, when that is being set up too (Go, then gopls)
         while matches!(key.as_str(), "gopls" | "delve") && state("go-sdk").state == "running" && !cancel.load(Ordering::Relaxed) { set_job(&key, |st| st.step = "Waiting for Go…".into()); std::thread::sleep(std::time::Duration::from_millis(100)); }
         let r = work(&permit, &cancel, &|s| set_job(&key, |st| st.step = s.to_string()));
+        // (stopped is stopped, whatever the program or the download said about it)
+        let r = r.map_err(|e| if cancel.load(Ordering::Relaxed) { "Cancelled".into() } else { in_plain_words(part_of(&key).map_or(key.as_str(), |p| p.label), e) });
         if r.is_ok() { let _ = change(|b| { set_up_now(b, &key, version, first); }); }
         set_job(&key, |st| match r { Ok(()) => { st.state = "done".into(); st.step = format!("{} is set up", st.label); } Err(e) => { st.state = "failed".into(); st.error = Some(e); } });
     }).map_err(|e| e.to_string())?;
@@ -263,12 +267,25 @@ pub fn state(id: &str) -> InstallState { jobs(|m| m.get(id).map(|j| j.st.clone()
 /// Whether a failed set-up was said already; it is from now on (the next ask starts it again).
 pub fn said(id: &str) -> bool { jobs(|m| m.get_mut(id).is_none_or(|j| std::mem::replace(&mut j.said, true))) }
 /// One who waited stops waiting (its project closed); `now`: Cancel, for everyone who waits. What was set up so far
-/// never counts as installed.
+/// never counts as installed. Cancel takes the yes back too: it is asked again, never set up by itself after a restart.
 pub fn cancel(id: &str, now: bool) {
+    if now && state(id).state == "running" && book().yes.contains_key(id) { let _ = change(|b| b.yes.remove(id)); }
     jobs(|m| if let Some(j) = m.get_mut(id).filter(|j| j.st.state == "running") {
         j.waiters = if now { 0 } else { j.waiters.saturating_sub(1) };
         if j.waiters == 0 { j.cancel.store(true, Ordering::Relaxed); if now { j.st.step = format!("Cancelling the set-up of {}…", j.st.label); } }
     })
+}
+/// Why a set-up failed, for the person: without a network the reason and what to do, not a program's own pages of it.
+fn in_plain_words(label: &str, e: String) -> String {
+    static HOST: OnceLock<Regex> = OnceLock::new();
+    if !no_network(&e) { return e }
+    let host = HOST.get_or_init(|| Regex::new(r#"(?:https?://|ENOTFOUND |EAI_AGAIN |host='|lookup )([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)"#).unwrap()).captures(&e).map_or("the network", |c| c.get(1).unwrap().as_str());
+    format!("{label} could not be downloaded: no connection to {host}. Check the network, then try again")
+}
+/// Whether a program (npm, pip, go, Composer) or Tern's own HTTPS says that there is no connection.
+pub(in crate::core) fn no_network(e: &str) -> bool {
+    static NO_NET: OnceLock<Regex> = OnceLock::new();
+    NO_NET.get_or_init(|| Regex::new(r"ENOTCACHED|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|NameResolutionError|NewConnectionError|(?i:dns error|no such host|could not resolve host|failed to resolve|network is unreachable|bad network settings)").unwrap()).is_match(e)
 }
 /// The recipe of a tool Tern sets up from one, and the folder it goes to.
 fn recipe(id: &str) -> Option<(&'static Recipe, PathBuf)> {
@@ -677,5 +694,47 @@ mod tests {
             for (n, l) in code.lines().enumerate() { if !l.trim_start().starts_with("//") { if let Some(w) = WAYS.iter().find(|w| l.contains(**w)) { bad.push(format!("src/{rel}:{}: {w}", n + 1)); } } }
         }
         assert!(bad.is_empty(), "these install or download a tool past core/installs.rs:\n{}", bad.join("\n"));
+    }
+    /// Cancel is Cancel, whatever the download says about it, and takes the yes back (after a restart it is asked, not set
+    /// up by itself); a project that closed does not. Without a network the person reads why, not a program's own pages.
+    #[test]
+    fn cancel_takes_the_yes_back_and_no_network_is_said_plainly() {
+        let slow = || -> Work { Box::new(|_, c, _| { while !c.load(Ordering::Relaxed) { std::thread::sleep(std::time::Duration::from_millis(5)); } Err("Could not download PHPantom: cancelled".into()) }) };
+        let ended = |id: &str| { while state(id).state == "running" { std::thread::sleep(std::time::Duration::from_millis(5)); } state(id).error.unwrap_or_default() };
+        allow(&["phpantom", "pyrefly"]).unwrap();
+        start_with("phpantom", slow()).unwrap(); cancel("phpantom", true); assert_eq!(ended("phpantom"), "Cancelled"); assert!(!allowed("phpantom"));
+        start_with("pyrefly", slow()).unwrap(); cancel("pyrefly", false); assert_eq!(ended("pyrefly"), "Cancelled"); assert!(allowed("pyrefly"));
+        for (e, host) in [("npm install: code ENOTFOUND\nrequest to https://registry.npmjs.org/intelephense failed, reason: getaddrinfo ENOTFOUND registry.npmjs.org", "registry.npmjs.org"),
+            ("python -m pip install: NameResolutionError(\"HTTPSConnection(host='pypi.org', port=443): Failed to resolve 'pypi.org'\")", "pypi.org"),
+            ("go install: golang.org/x/tools/gopls@v0.25.0: Get \"https://proxy.golang.org/x\": dial tcp: lookup proxy.golang.org: no such host", "proxy.golang.org"),
+            ("Could not download PHPantom: error sending request for url (https://github.com/a/b.tar.gz): client error (Connect): dns error: failed to lookup address information", "github.com")] {
+            assert_eq!(in_plain_words("X", e.into()), format!("X could not be downloaded: no connection to {host}. Check the network, then try again"));
+        }
+        assert_eq!(in_plain_words("X", "npm install: code EACCES".into()), "npm install: code EACCES");
+    }
+    /// By hand: the real installs, step by step, as the window asks for them (`host_call`), into a home of the run:
+    /// `HOME=… TERN_SERVERS_DIR=… TERN_INSTALLS_FILE=… TERN_REAL_INSTALLS=steps.json cargo test -- --ignored real_installs`.
+    /// More steps: `wait` (id, until it is not running), `sleep` (ms), `bring` (what comes by itself; `path`: programs' folders).
+    #[test] #[ignore]
+    fn real_installs_step_by_step() {
+        let Ok(f) = std::env::var("TERN_REAL_INSTALLS") else { return };
+        assert!(std::env::var_os("TERN_INSTALLS_FILE").is_some() && std::env::var_os("TERN_SERVERS_DIR").is_some(), "never the person's own folder");
+        let steps: Vec<Value> = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap(); let mut out = vec![];
+        let waited = |id: &str| { let (mut s, mut steps) = (state(id), Vec::<String>::new()); while s.state == "running" { if steps.last() != Some(&s.step) { steps.push(s.step.clone()); } std::thread::sleep(std::time::Duration::from_millis(50)); s = state(id); } let n = steps.len(); if n > 6 { steps.drain(3..n - 3); } json!({"state": s, "steps": steps}) };
+        for a in steps {
+            let at = std::time::Instant::now();
+            let r = match a["do"].as_str().unwrap_or("") {
+                "wait" => waited(a["id"].as_str().unwrap()),
+                "sleep" => { std::thread::sleep(std::time::Duration::from_millis(a["ms"].as_u64().unwrap())); Value::Null }
+                "bring" => {
+                    let path = a["path"].as_str().map_or_else(lsp_recipes::login_path, str::to_string);
+                    let due = general_due(&book(), &[], &path, &version_here); let mut cancelled = BTreeSet::new(); let said = std::cell::RefCell::new(vec![]);
+                    let next = bring_round(&due, lsp_recipes::runtime_ok(&lsp_recipes::NODE, "", &path).is_ok(), &mut cancelled, &|id| { let mut s = start(id, "")?; while s.state == "running" { std::thread::sleep(std::time::Duration::from_millis(50)); s = state(id); } said.borrow_mut().push(json!(s)); s.error.map_or(Ok(()), Err) });
+                    json!({"due": due, "again_in": next.map(|d| d.as_secs()), "set_up": said.into_inner()})
+                }
+                _ => host_call(&a).unwrap_or_else(|e| json!({"error": e})),
+            };
+            out.push(json!({"step": a, "ms": at.elapsed().as_millis() as u64, "answer": r})); std::fs::write(format!("{f}.out"), serde_json::to_vec_pretty(&out).unwrap()).unwrap();
+        }
     }
 }

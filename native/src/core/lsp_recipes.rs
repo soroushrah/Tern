@@ -724,7 +724,12 @@ pub(in crate::core) fn run(cmd: &str, args: &[&str], cwd: &Path, env: &[(&str, S
         match child.try_wait() { Ok(Some(s)) => break s, Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)), Err(e) => return Err(e.to_string()) }
     };
     let (o, e) = t.join().unwrap_or_default();
-    if status.success() { Ok(o) } else { Err(format!("{cmd} {}: {}", args.join(" "), tail(&format!("{o}\n{e}"), 400))) }
+    if status.success() { Ok(o) } else {
+        // (the program and what it was to do, then its last whole lines)
+        let all = format!("{o}\n{e}"); let all: Vec<&str> = all.lines().filter(|l| !l.contains("A complete log of this run")).map(|l| l.trim_start_matches("npm error").trim()).filter(|l| !l.is_empty()).collect();
+        let (mut n, mut from) = (0, all.len()); while from > 0 && (from == all.len() || n + all[from - 1].len() < 700) { from -= 1; n += all[from].len(); }
+        Err(format!("{} {}: {}", Path::new(cmd).file_name().unwrap_or_default().to_string_lossy(), args.iter().take_while(|a| !a.starts_with("--") && !a.starts_with('/')).copied().collect::<Vec<_>>().join(" "), tail(&all[from..].join("\n"), 1000)))
+    }
 }
 fn tail(s: &str, n: usize) -> String { let t = s.trim(); let k = t.char_indices().rev().nth(n).map(|x| x.0).unwrap_or(0); t[k..].to_string() }
 /// This system, as release files name it.
@@ -740,7 +745,7 @@ pub fn install(permit: &Permit, r: &Recipe, dir: &Path, path_env: &str, cancel: 
     let _one = match lock.try_lock() { Ok(g) => g, Err(_) => { step(&format!("Waiting for another helper's set-up to finish before {}…", r.label)); lock.lock().unwrap_or_else(|e| e.into_inner()) } };
     // (also one of another Tern on this machine: a second window, its background engine, a Tern Server)
     let theirs = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".lock")).map_err(|e| format!("{}: {e}", dir.display()))?;
-    while let Err(std::fs::TryLockError::WouldBlock) = theirs.try_lock() { if cancel.load(std::sync::atomic::Ordering::Relaxed) { break } step(&format!("Waiting for another Tern's set-up to finish before {}…", r.label)); std::thread::sleep(std::time::Duration::from_millis(300)); }
+    while let Err(std::fs::TryLockError::WouldBlock) = theirs.try_lock() { if cancel.load(std::sync::atomic::Ordering::Relaxed) { break } step(&format!("Waiting for another set-up to finish before {}…", r.label)); std::thread::sleep(std::time::Duration::from_millis(300)); }
     if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("Cancelled".into()) }
     let env = [("PATH", path_env.to_string())];
     let found = |dir: &Path| tern_copy(r, dir);
@@ -750,14 +755,18 @@ pub fn install(permit: &Permit, r: &Recipe, dir: &Path, path_env: &str, cancel: 
             let npm = on_path(path_env, "npm").ok_or_else(|| format!("npm is needed for {} — Install Node ({})", r.label, NODE.url))?;
             let d = dir.to_string_lossy().to_string();
             let mut args = vec!["install", "--prefix", d.as_str(), "--no-audit", "--no-fund", "--loglevel=error"]; args.extend(pkgs.iter().copied());
+            // (without a connection npm waits for package after package, minutes: then it is only asked for what it has in its cache)
+            if run(&npm.to_string_lossy(), &["ping", "--loglevel=error", "--fetch-retries=1", "--fetch-retry-mintimeout=1000"], dir, &env, cancel).is_err_and(|e| installs::no_network(&e)) { args.push("--offline"); }
             run(&npm.to_string_lossy(), &args, dir, &env, cancel)?;
         }
         Install::Pip(pkg) => {
             step(&format!("Installing {} with pip…", r.label));
             let venv = dir.join("py").join(r.group);
             let py = on_path(path_env, "python3").filter(|p| !mac_stub(p)).ok_or_else(|| format!("Python 3 is needed for {} — Install Python ({})", r.label, PYTHON.url))?;
-            run(&py.to_string_lossy(), &["-m", "venv", &venv.to_string_lossy()], dir, &env, cancel)?;
-            run(&venv.join("bin/python").to_string_lossy(), &["-m", "pip", "install", "--disable-pip-version-check", "-q", "--upgrade", pkg], dir, &env, cancel)?;
+            let done = run(&py.to_string_lossy(), &["-m", "venv", &venv.to_string_lossy()], dir, &env, cancel)
+                .and_then(|_| run(&venv.join("bin/python").to_string_lossy(), &["-m", "pip", "install", "--disable-pip-version-check", "-q", "--upgrade", pkg], dir, &env, cancel));
+            // (half an environment is not left behind; one that worked before stays)
+            if done.is_err() && found(dir).is_none() { let _ = std::fs::remove_dir_all(&venv); } done?;
         }
         Install::Go(module) => {
             step(&format!("Installing {} with go install…", r.label));
