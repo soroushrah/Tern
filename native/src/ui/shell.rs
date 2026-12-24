@@ -176,6 +176,8 @@ pub struct Workspace {
     pub dbg: crate::ui::debugui::DebugUi,
     /// (0.9.1) closed tabs, the tab switcher, Peek Definition, the split editor, zen, bookmarks (ui/editx.rs)
     pub editx: crate::ui::editx::EditX,
+    /// (0.18.2) edits that are one act (ui/edits.rs), and the suggestion list (ui/suggestui.rs)
+    pub acts: crate::ui::edits::Acts, pub sug: crate::ui::suggestui::SugUi,
     /// (0.9.1) git in the editor (change bars, blame), Local History, snippets (ui/gitgutter.rs, ui/snippetsui.rs)
     pub gx: crate::ui::gitgutter::GitxUi,
     /// (0.9.1) the ▶ of tests and programs in the gutter, their results, organize imports on save (ui/runui.rs)
@@ -339,7 +341,7 @@ impl Workspace {
         let mut saved = saved; let migrated = crate::core::runtimes::migrate_local(&mut saved);
         // (0.13.0) the projects open now are known to Recent (an older Tern kept no list)
         for (r, n, m) in saved.projects.iter().map(|p| (p.root.clone(), p.name.clone(), crate::core::remote::split(&p.root).and_then(|(id, _)| saved.settings.remote_macs.iter().find(|m| m.id == id).map(|m| m.name.clone())).unwrap_or_default())).collect::<Vec<_>>() { crate::core::recent::known(&mut saved.recent, &r, &n, &m, 0); }
-        let mut w = Workspace { snaps: 0, parts: Default::default(), term_drawn: Default::default(), wins: Default::default(), opener: Default::default(), mdv: Default::default(), saver, pkg: Default::default(), dbg: Default::default(), editx: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
+        let mut w = Workspace { snaps: 0, parts: Default::default(), term_drawn: Default::default(), wins: Default::default(), opener: Default::default(), mdv: Default::default(), saver, pkg: Default::default(), dbg: Default::default(), editx: Default::default(), acts: Default::default(), sug: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: crate::ui::chat::logic::Live { plan_book, drafts, ..Default::default() }, claude_up: Default::default(), panes_ui: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, focus_later: None,
             term_ask: None, terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, layers_cover: false, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, cs_stop_ask: None, team_dlg: None, dd: None, copy_ask: None, commit_files: None, commit_amend: false, task_form: None, task_trouble: None, task_gone: None, set_search: None, retheme: false, taking_back: Default::default(), sys_light, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, popup_shown: None, run_info: Default::default() };
@@ -1406,6 +1408,9 @@ impl Workspace {
             .on_action(cx.listener(|w, _: &crate::ui::webpanel::Back, window, cx| { w.act_in(window, cx); w.web_menu(&crate::ui::webpanel::WebCmd::Back, window, cx); }))
             .on_action(cx.listener(|w, _: &crate::ui::webpanel::Forward, window, cx| { w.act_in(window, cx); w.web_menu(&crate::ui::webpanel::WebCmd::Forward, window, cx); }))
             .on_action(cx.listener(|w, _: &crate::ui::webpanel::AddBookmark, window, cx| { w.act_in(window, cx); w.web_menu(&crate::ui::webpanel::WebCmd::Bookmark, window, cx); }))
+            // (0.18.2) what was one act is taken back as one (ui/edits.rs)
+            .capture_action(cx.listener(|w, _: &gpui_component::input::Undo, window, cx| w.act_follow(true, window, cx)))
+            .capture_action(cx.listener(|w, _: &gpui_component::input::Redo, window, cx| w.act_follow(false, window, cx)))
             // Undo / Redo that no text box took: the web page's (when it has the keyboard)
             .on_action(cx.listener(|w, _: &gpui_component::input::Undo, window, cx| { w.act_in(window, cx); { if w.center == Center::Web { w.web_page_edit(false); } }; }))
             .on_action(cx.listener(|w, _: &gpui_component::input::Redo, window, cx| { w.act_in(window, cx); { if w.center == Center::Web { w.web_page_edit(true); } }; }))
@@ -1528,6 +1533,7 @@ impl Workspace {
         if self.layers_cover && !was {
             cx.spawn_in(window, async move |w, cx| { let _ = w.update_in(cx, |w, window, cx| if w.layers_cover && let Some(f) = w.wins.root_focus.clone() && !f.contains_focused(window, cx) { window.focus(&f, cx); }); }).detach();
         }
+        v.extend(self.sug_view(&t, window, cx));
         v.extend(self.link_tip_view());
         v.extend(self.chord_hint(&t).into_iter().map(|e| e.into_any_element()));
         v.extend(self.zen_button(&t, cx));

@@ -1,0 +1,274 @@
+//! (0.18.2) The suggestion list, without the window: what an engine's answer offers, which of it fits what is typed and
+//! in which order, and what accepting a row replaces **in the text of now**. An engine answers for the text of the
+//! question; keys go on meanwhile. So an answer is kept with the place it was asked for (`Batch`), a row is matched
+//! against what stands there now, and its edit is counted from that place, never taken as positions of the old text
+//! (which ate `os.` when `path` was accepted after `os.pa`). The window's side is ui/suggestui.rs.
+use serde_json::Value;
+use std::ops::Range;
+
+/// One row an engine offers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Item {
+    pub label: String,
+    /// shown at the row's right: the module, the type, the signature
+    pub detail: String,
+    /// LSP's CompletionItemKind (0: none)
+    pub kind: u8,
+    /// what the typed text is compared with, and the same in lower case
+    pub filter: String,
+    low: String,
+    sort: String,
+    /// what is put in; `snippet`: with places to fill in (`$1`, `${2:name}`)
+    pub text: String,
+    pub snippet: bool,
+    /// how many bytes before and after the question's place it replaces (None: the word that is typed)
+    pub range: Option<(usize, usize)>,
+    /// other changes that come with it (an import)
+    pub extra: Vec<lsp_types::TextEdit>,
+    pub doc: String,
+    pub old: bool,
+    pub first: bool,
+    /// the engine's own item, sent back to it for what it left out
+    pub raw: Value,
+}
+/// What one engine (or Tern's snippets) answered to one question.
+#[derive(Clone, Debug, Default)]
+pub struct Batch {
+    /// who (the file's engine 0, the others after it): its rows come first among equals
+    pub from: usize,
+    /// the byte offset asked for, and the text of its line before it
+    pub at: usize, pub lead: String,
+    pub items: Vec<Item>,
+    /// the engine left some out: asked again with the next key
+    pub incomplete: bool,
+    /// chosen and put in order already for what is typed (the database's names)
+    pub whole: bool,
+}
+/// The most rows kept of one answer (the engine's first ones).
+pub const MOST: usize = 20_000;
+
+/// A character of a name in a file of this kind (`-` in CSS and HTML, `$` in PHP and JavaScript).
+pub fn word_char(c: char, ext: &str) -> bool {
+    c.is_alphanumeric() || c == '_' || match c { '$' => matches!(ext, "php" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte" | "sh" | "bash" | "scss"), '-' => matches!(ext, "css" | "scss" | "less" | "html"), '@' => matches!(ext, "css" | "scss" | "less"), _ => false }
+}
+/// Where the word that ends at the end of `before` starts.
+pub fn word_start(before: &str, ext: &str) -> usize { before.char_indices().rev().take_while(|(_, c)| word_char(*c, ext)).last().map_or(before.len(), |(i, _)| i) }
+
+/// A UTF-16 column of a line as a byte offset in it.
+fn byte_at(line: &str, col: u64) -> usize { let mut n = 0; for (i, c) in line.char_indices() { if n >= col { return i } n += c.len_utf16() as u64; } line.len() }
+
+/// An engine's answer. `line`: the whole line asked in, `at`: the place in it (bytes), `row`: its number.
+pub fn read(v: Value, from: usize, offset: usize, line: &str, at: usize, row: u32) -> Batch {
+    let (list, incomplete, defaults) = match v {
+        Value::Array(a) => (a, false, Value::Null),
+        Value::Object(mut o) => (match o.remove("items") { Some(Value::Array(a)) => a, _ => vec![] }, o.get("isIncomplete").and_then(Value::as_bool).unwrap_or(false), o.remove("itemDefaults").unwrap_or(Value::Null)),
+        _ => (vec![], false, Value::Null),
+    };
+    let range = |r: &Value, end: &Value| -> Option<(usize, usize)> {
+        let (s, e) = (&r["start"], &end["end"]);
+        if s["line"] != row || e["line"] != row { return None }
+        let (a, b) = (byte_at(line, s["character"].as_u64()?), byte_at(line, e["character"].as_u64()?));
+        Some((at.saturating_sub(a), b.saturating_sub(at)))
+    };
+    let over = list.len() > MOST;
+    let mut items: Vec<Item> = list.into_iter().take(MOST).filter_map(|raw| {
+        let s = |k: &str| raw[k].as_str().map(str::to_string);
+        let label = s("label")?;
+        let edit = &raw["textEdit"];
+        // (an edit with an insert and a replace range: the insert one; Tab takes the rest of the word itself)
+        let r = if edit.is_object() { let r = if edit["insert"].is_object() { &edit["insert"] } else { &edit["range"] }; range(r, r) } else { let r = &defaults["editRange"]; let r = if r["insert"].is_object() { &r["insert"] } else { r }; if r["start"].is_object() { range(r, r) } else { None } };
+        let text = edit["newText"].as_str().map(str::to_string).or_else(|| s("textEditText").filter(|_| r.is_some())).or_else(|| s("insertText")).unwrap_or_else(|| label.clone());
+        let filter = s("filterText").unwrap_or_else(|| label.clone());
+        let ld = &raw["labelDetails"];
+        let detail = [ld["detail"].as_str().unwrap_or("").trim(), ld["description"].as_str().unwrap_or("").trim()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join("  ");
+        let detail = if detail.is_empty() { s("detail").unwrap_or_default() } else { detail };
+        let snippet = raw["insertTextFormat"].as_u64().or_else(|| defaults["insertTextFormat"].as_u64()) == Some(2);
+        let extra = serde_json::from_value(raw["additionalTextEdits"].clone()).unwrap_or_default();
+        Some(Item { detail: detail.lines().next().unwrap_or("").chars().take(200).collect(), kind: raw["kind"].as_u64().unwrap_or(0) as u8, low: filter.to_lowercase(), filter, sort: s("sortText").unwrap_or_else(|| label.clone()), text, snippet, range: r, extra, doc: doc_of(&raw["documentation"]),
+            old: raw["deprecated"] == true || raw["tags"].as_array().is_some_and(|t| t.iter().any(|x| x == 1)), first: raw["preselect"] == true, label, raw })
+    }).collect();
+    if let Some(d) = defaults.get("data").filter(|d| !d.is_null()) { for i in items.iter_mut() { if i.raw["data"].is_null() { i.raw["data"] = d.clone(); } } }
+    // the engine's order, once: what fits what is typed keeps it
+    items.sort_by(|a, b| a.sort.cmp(&b.sort).then_with(|| a.label.cmp(&b.label)));
+    Batch { from, at: offset, lead: line[..at].to_string(), items, incomplete: incomplete || over, whole: false }
+}
+/// Documentation (a text, or marked text) as text.
+pub fn doc_of(v: &Value) -> String { v.as_str().or(v["value"].as_str()).unwrap_or("").chars().take(6000).collect() }
+/// A row of Tern's own (a snippet, a name of the database), in the order it is given.
+pub fn own(label: &str, detail: &str, kind: u8, text: &str, snippet: bool, before: usize, n: usize) -> Item {
+    Item { label: label.into(), detail: detail.into(), kind, filter: label.into(), low: label.to_lowercase(), sort: format!("{n:06}"), text: text.into(), snippet, range: Some((before, 0)), ..Default::default() }
+}
+
+/// How well a name fits what is typed: 0 the best, None: not at all. `low` is the name in lower case.
+fn tier(name: &str, low: &str, typed: &str, typed_low: &str) -> Option<u8> {
+    if typed.is_empty() { return Some(3) }
+    if name == typed { return Some(0) }
+    if low == typed_low { return Some(1) }
+    if name.starts_with(typed) { return Some(2) }
+    if low.starts_with(typed_low) { return Some(3) }
+    let hits = hits(name, typed)?;
+    // whole beginnings of its words (`gUN`, `get_user_n`) before a piece in the middle, before letters here and there
+    let starts = |i: usize| i == 0 || { let c: Vec<char> = name.chars().collect(); !c[i - 1].is_alphanumeric() || (c[i].is_uppercase() && !c[i - 1].is_uppercase()) };
+    let runs = hits.iter().enumerate().filter(|(k, i)| *k == 0 || hits[k - 1] + 1 != **i).map(|x| *x.1).collect::<Vec<_>>();
+    if runs.iter().all(|i| starts(*i)) { Some(4) } else if low.contains(typed_low) { Some(5) } else { Some(6) }
+}
+/// The characters of a name that what is typed stands for (by their number); None: it does not fit. The first one
+/// must begin a word of the name, or all stand together: letters found anywhere would fit nearly everything.
+pub fn hits(name: &str, typed: &str) -> Option<Vec<usize>> {
+    let low = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let n: Vec<char> = name.chars().collect(); let t: Vec<char> = typed.chars().map(low).collect();
+    if t.is_empty() { return Some(vec![]) }
+    if t.len() > n.len() { return None }
+    let starts = |i: usize| i == 0 || !n[i - 1].is_alphanumeric() || (n[i].is_uppercase() && !n[i - 1].is_uppercase());
+    // together
+    if let Some(s) = (0..=n.len() - t.len()).filter(|s| t.iter().enumerate().all(|(k, c)| low(n[s + k]) == *c)).min_by_key(|s| (!starts(*s), *s)) { return Some((s..s + t.len()).collect()) }
+    // the beginnings of words first, going on in a word while it fits
+    fn go(k: usize, from: usize, prev: Option<usize>, n: &[char], t: &[char], starts: &dyn Fn(usize) -> bool, low: &dyn Fn(char) -> char, left: &mut u32) -> Option<Vec<usize>> {
+        if k == t.len() { return Some(vec![]) }
+        if *left == 0 { return None } *left -= 1;
+        if let Some(p) = prev { if p + 1 < n.len() && low(n[p + 1]) == t[k] { if let Some(mut r) = go(k + 1, p + 2, Some(p + 1), n, t, starts, low, left) { r.insert(0, p + 1); return Some(r) } } }
+        for i in from..n.len() { if starts(i) && low(n[i]) == t[k] { if let Some(mut r) = go(k + 1, i + 1, Some(i), n, t, starts, low, left) { r.insert(0, i); return Some(r) } } }
+        None
+    }
+    let mut left = 400;
+    if let Some(r) = go(0, 0, None, &n, &t, &starts, &low, &mut left) { return Some(r) }
+    // letters in this order, from the beginning of a word on
+    let first = (0..n.len()).find(|i| starts(*i) && low(n[*i]) == t[0])?;
+    let mut out = vec![first]; let mut i = first + 1;
+    for c in &t[1..] { while i < n.len() && low(n[i]) != *c { i += 1; } if i == n.len() { return None } out.push(i); i += 1; }
+    Some(out)
+}
+
+impl Batch {
+    /// What stands now where the item goes in, up to the cursor (`before`: the text of now before the cursor, `base`: its
+    /// offset). None: the text before the question's place is another one, the answer is not for here any more.
+    fn typed<'a>(&self, i: &Item, before: &'a str, base: usize, word: usize) -> Option<&'a str> {
+        let at = self.at.checked_sub(base)?;
+        let start = match i.range { Some((b, _)) if at <= before.len() => at.saturating_sub(b), _ => word };
+        before.get(start..)
+    }
+    /// Whether this answer is still for the line as it is: what stood before the word that is typed did not change.
+    pub fn fits(&self, before: &str, base: usize, word: usize) -> bool { self.at >= base && word <= self.lead.len() && self.at - base == self.lead.len() && before.get(..word) == self.lead.get(..word) }
+}
+/// The rows that fit, best first: (batch, item). `before`: the line's text up to the cursor, which starts at `base`;
+/// `word`: where in it the typed word starts.
+pub fn rank(all: &[Batch], before: &str, base: usize, word: usize) -> Vec<(u16, u32)> {
+    let mut tiers: [Vec<(u16, u32)>; 7] = Default::default(); let mut seen = std::collections::HashSet::new();
+    let mut order: Vec<usize> = (0..all.len()).collect(); order.sort_by_key(|b| all[*b].from);
+    let typed_word = &before[word..]; let word_low = typed_word.to_lowercase();
+    for b in order {
+        let batch = &all[b]; if !batch.fits(before, base, word) { continue }
+        if batch.whole { tiers[0].extend((0..batch.items.len()).map(|k| (b as u16, k as u32))); continue }
+        let mut last: Option<(&str, String)> = None;
+        for (k, i) in batch.items.iter().enumerate() {
+            let Some(typed) = batch.typed(i, before, base, word) else { continue };
+            if last.as_ref().is_none_or(|l| l.0 != typed) { last = Some((typed, typed.to_lowercase())); }
+            let low = &last.as_ref().unwrap().1;
+            // (an edit from further left whose name does not say so: compared with the word alone)
+            let fit = tier(&i.filter, &i.low, typed, low).or_else(|| (typed.len() != typed_word.len()).then(|| tier(&i.filter, &i.low, typed_word, &word_low)).flatten());
+            let Some(t) = fit else { continue };
+            // (two engines that say the same: once)
+            if batch.from > 0 && !i.label.is_empty() && seen.contains(&(i.label.as_str(), i.kind)) { continue }
+            if all.len() > 1 { seen.insert((i.label.as_str(), i.kind)); }
+            tiers[t as usize].push((b as u16, k as u32));
+        }
+    }
+    tiers.concat()
+}
+/// The row a list with nothing typed starts on: the one its engine marked.
+pub fn start_row(all: &[Batch], rows: &[(u16, u32)], typed: bool) -> usize { if typed { 0 } else { rows.iter().position(|(b, i)| all[*b as usize].items[*i as usize].first).unwrap_or(0) } }
+
+/// What accepting a row replaces at each cursor, in the text of now (byte ranges, in the order of the cursors given).
+/// `cursors`: the one with the list first. `rest`: also the rest of the word after the cursor (Tab).
+pub fn ranges(batch: &Batch, item: &Item, line_of: &dyn Fn(usize) -> (usize, String), cursors: &[usize], rest: bool, ext: &str) -> Vec<Range<usize>> {
+    let Some(&main) = cursors.first() else { return vec![] };
+    let (base, line) = line_of(main); let at = main - base; let word = word_start(&line[..at], ext);
+    // (an answer that is not for this place: only the word goes)
+    let start = match item.range { Some((b, _)) if batch.fits(&line[..at], base, word.min(batch.lead.len())) => (batch.at - base).saturating_sub(b), _ => word };
+    let tail = |line: &str, at: usize| line[at..].chars().take_while(|c| word_char(*c, ext)).map(char::len_utf8).sum::<usize>();
+    let after = if rest { tail(&line, at).max(item.range.map_or(0, |r| r.1)) } else { item.range.map_or(0, |r| r.1) }.min(line.trim_end_matches(['\n', '\r']).len() - at);
+    let (gone, next) = (line[start..at].to_string(), line[at..at + after].to_string());
+    cursors.iter().map(|c| {
+        if *c == main { return base + start..main + after }
+        let (b, l) = line_of(*c); let p = c - b;
+        let s = if l[..p].ends_with(&gone) { p - gone.len() } else { word_start(&l[..p], ext) };
+        b + s..c + if l[p..].starts_with(&next) { next.len() } else if rest { tail(&l, p) } else { 0 }
+    }).collect()
+}
+/// The text a row puts in where a call's brackets are there already: without its own (`name|(…)`).
+pub fn without_call(item: &Item, next: Option<char>) -> String {
+    let name = item.text.find('(').filter(|i| *i > 0 && next == Some('(') && item.text[..*i].chars().all(|c| c.is_alphanumeric() || "_$.:\\!?".contains(c)));
+    match name { Some(i) => item.text[..i].to_string(), None => item.text.clone() }
+}
+/// An edit's new text with the line's indentation after each new line (a snippet gets it when it is expanded).
+pub fn indented(text: &str, indent: &str) -> String { if indent.is_empty() || !text.contains('\n') { text.to_string() } else { text.replace('\n', &format!("\n{indent}")) } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn labels(all: &[Batch], before: &str) -> Vec<String> { rank(all, before, 0, word_start(before, "py")).iter().map(|(b, i)| all[*b as usize].items[*i as usize].label.clone()).collect() }
+    fn accept(b: &Batch, label: &str, text: &str, cursors: &[usize], rest: bool) -> String {
+        let i = b.items.iter().find(|i| i.label == label).unwrap(); let mut out = text.to_string();
+        let line = |o: usize| { let s = text[..o].rfind('\n').map_or(0, |x| x + 1); let e = text[s..].find('\n').map_or(text.len(), |x| s + x); (s, text[s..e].to_string()) };
+        let mut r = ranges(b, i, &line, cursors, rest, "py"); r.sort_by_key(|r| std::cmp::Reverse(r.start)); for r in r { out.replace_range(r, &i.text); } out
+    }
+    /// The failure this file was written for: asked after `os.`, answered with an edit for that place, `pa` typed since.
+    #[test]
+    fn accepting_replaces_what_stands_there_now() {
+        let e = |a: u32, b: u32, t: &str| json!({"range": {"start": {"line": 0, "character": a}, "end": {"line": 0, "character": b}}, "newText": t});
+        // the edit is empty at the question's place, or replaces what was typed then, or goes further back
+        let b = read(json!([{"label": "path", "textEdit": e(3, 3, "path")}, {"label": "plain"}, {"label": "whole", "filterText": "os.whole", "textEdit": e(0, 3, "shutil.whole")}]), 0, 3, "os.", 3, 0);
+        assert_eq!(accept(&b, "path", "os.pa", &[5], false), "os.path");
+        assert_eq!(accept(&b, "path", "os.", &[3], false), "os.path");
+        assert_eq!(accept(&b, "plain", "os.pl", &[5], false), "os.plain");
+        assert_eq!(accept(&b, "whole", "os.wh", &[5], false), "shutil.whole");
+        let b = read(json!([{"label": "path", "textEdit": e(3, 5, "path")}]), 0, 5, "os.pa", 5, 0);
+        assert_eq!((accept(&b, "path", "os.pat", &[6], false), accept(&b, "path", "os.p", &[4], false)), ("os.path".into(), "os.path".into()), "typed on, and taken back");
+        // the rest of the word: only with Tab; an engine that asks for it: always
+        assert_eq!((accept(&b, "path", "os.pa_old + 1", &[5], false), accept(&b, "path", "os.pa_old + 1", &[5], true)), ("os.path_old + 1".into(), "os.path + 1".into()));
+        // an answer for another line never edits by its old places
+        assert_eq!(accept(&b, "path", "import sys\nsys.pa", &[17], false), "import sys\nsys.path");
+    }
+    #[test]
+    fn every_cursor_gets_it() {
+        let b = read(json!([{"label": "path", "textEdit": {"range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 3}}, "newText": "path"}}]), 0, 3, "os.", 3, 0);
+        assert_eq!(accept(&b, "path", "os.pa\nx = os.pa\nother", &[5, 15], false), "os.path\nx = os.path\nother");
+        assert_eq!(accept(&b, "path", "os.pa\nzz", &[5, 8], false), "os.path\npath", "another word there: that word");
+    }
+    /// The engine's order among what fits equally well; the exact name first, then beginnings, then words of the name.
+    #[test]
+    fn what_is_typed_decides_then_the_engines_order() {
+        let b = read(json!([{"label": "Path", "sortText": "1"}, {"label": "pathlib", "sortText": "0"}, {"label": "path", "sortText": "9"}, {"label": "get_path", "sortText": "0"}, {"label": "isPath", "sortText": "0"}, {"label": "xpathy", "sortText": "0"}, {"label": "platform", "sortText": "0"}, {"label": "other", "sortText": "0"}]), 0, 0, "", 0, 0);
+        assert_eq!(labels(&[b.clone()], "path"), ["path", "Path", "pathlib", "get_path", "isPath", "xpathy"]);
+        assert_eq!(labels(&[b.clone()], ""), ["get_path", "isPath", "other", "pathlib", "platform", "xpathy", "Path", "path"], "nothing typed: as the engine says");
+        assert_eq!(labels(&[b], "zz"), Vec::<String>::new());
+        assert_eq!((hits("getUserName", "gun"), hits("get_user_name", "usna"), hits("wallet", "all"), hits("banana", "nn")), (Some(vec![0, 3, 7]), Some(vec![4, 5, 9, 10]), Some(vec![1, 2, 3]), None));
+        assert_eq!(hits("überName", "übn"), Some(vec![0, 1, 4]));
+    }
+    #[test]
+    fn the_first_engines_answer_stays_first_and_nothing_is_said_twice() {
+        let a = read(json!([{"label": "route", "kind": 3}, {"label": "router", "kind": 3}]), 0, 0, "", 0, 0);
+        let b = read(json!({"isIncomplete": true, "items": [{"label": "routes", "kind": 3, "sortText": "!"}, {"label": "route", "kind": 3}]}), 1, 0, "", 0, 0);
+        assert!(b.incomplete && !a.incomplete);
+        assert_eq!(labels(&[b, a], "rout"), ["route", "router", "routes"]);
+    }
+    /// Defaults for the whole list, an edit with two ranges, signs outside the basic plane before the word.
+    #[test]
+    fn answers_are_read_as_they_come() {
+        let b = read(json!({"itemDefaults": {"editRange": {"insert": {"start": {"line": 4, "character": 5}, "end": {"line": 4, "character": 6}}, "replace": {}}, "insertTextFormat": 2, "data": 7}, "items": [{"label": "abc", "textEditText": "abc($0)", "tags": [1]}]}), 0, 100, "😀 = a", 8, 4);
+        let i = &b.items[0]; assert_eq!((i.text.as_str(), i.snippet, i.range, i.old, &i.raw["data"]), ("abc($0)", true, Some((1, 0)), true, &json!(7)));
+        assert_eq!((without_call(i, Some('(')), without_call(i, Some(' '))), ("abc".into(), "abc($0)".into()));
+        assert_eq!(indented("a\n  b", "  "), "a\n    b");
+        assert_eq!((word_start("a.b-c", "css"), word_start("a.b-c", "py"), word_start("$foo", "php"), word_start("$foo", "py")), (2, 4, 0, 1));
+        assert!(read(Value::Null, 0, 0, "", 0, 0).items.is_empty());
+    }
+    /// Ranking a very long list stays far below a frame.
+    #[test]
+    fn a_long_list_is_ranked_fast() {
+        let l: Vec<Value> = (0..MOST).map(|i| json!({"label": format!("module{i}_getUserName"), "sortText": format!("{i:05}")})).collect();
+        let b = [read(json!(l), 0, 0, "", 0, 0)]; let t = std::time::Instant::now();
+        for w in ["m", "mo", "mod", "gun", "zq"] { std::hint::black_box(rank(&b, w, 0, 0)); }
+        let ms = t.elapsed().as_millis() / 5; println!("{ms} ms a key for {MOST} rows (debug build)"); assert!(ms < 400);
+    }
+}

@@ -58,6 +58,8 @@ pub mod thismac;
 pub mod recentui;
 pub mod varsui;
 pub mod editx;
+pub mod edits;
+pub mod suggestui;
 pub mod wins;
 pub mod desk;
 pub mod drag;

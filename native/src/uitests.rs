@@ -445,7 +445,7 @@ fn open_editor_with(cx: &mut TestAppContext, text: &str) -> (AnyWindowHandle, En
     frame(cx, h);
     (h, ws, path)
 }
-fn ed(cx: &mut TestAppContext, ws: &Entity<Workspace>, path: &str) -> String { cx.read(|cx| ws.read(cx).editors.docs[path].state.read(cx).value().to_string()) }
+pub(crate) fn ed(cx: &mut TestAppContext, ws: &Entity<Workspace>, path: &str) -> String { cx.read(|cx| ws.read(cx).editors.docs[path].state.read(cx).value().to_string()) }
 
 #[gpui_kit::test]
 fn jetbrains_editor_shortcuts_edit_the_code(cx: &mut TestAppContext) {
@@ -3104,7 +3104,7 @@ fn the_sql_console_completes_tables_and_columns(cx: &mut TestAppContext) {
     cx.update_window(h, |_, window, cx| ed.update(cx, |s, cx| s.focus(window, cx))).unwrap();
     let text = |cx: &mut TestAppContext| cx.read(|cx| ed.read(cx).value().to_string());
     let settle = |cx: &mut TestAppContext| for _ in 0..6 { cx.executor().advance_clock(std::time::Duration::from_millis(60)); cx.run_until_parked(); frame(cx, h); };
-    let menu = |cx: &mut TestAppContext| cx.read(|cx| { let s = ed.read(cx).completion_menu_state(); (s.open, s.items.iter().map(|i| (i.label.clone(), i.detail.clone().unwrap_or_default())).collect::<Vec<_>>()) });
+    let menu = |cx: &mut TestAppContext| cx.read(|cx| { let l = ws.read(cx).sug.list.as_ref(); (l.is_some_and(|l| l.shown()), l.map(|l| l.told()).unwrap_or_default()) });
     input(cx, h, "select * from "); input(cx, h, "u"); settle(cx);
     let (open, items) = menu(cx);
     assert!(open, "opens by itself as you type");
@@ -8522,7 +8522,7 @@ fn a_form_for_a_variable_sends_its_value_to_the_machine_only(cx: &mut TestAppCon
 
 // ---------------------------------------------------------------------- 0.8.2: language features (plans/ide-audit.md §3)
 
-fn lsp_proj(name: &str, files: &[(&str, &str)]) -> (serde_json::Value, String) {
+pub(crate) fn lsp_proj(name: &str, files: &[(&str, &str)]) -> (serde_json::Value, String) {
     let dir = std::env::temp_dir().join(format!("tern-ui-lsp-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
     let root = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string();
@@ -8531,14 +8531,14 @@ fn lsp_proj(name: &str, files: &[(&str, &str)]) -> (serde_json::Value, String) {
     (st, root)
 }
 /// The stand-in language server for every language of this window (UI tests start no real one).
-fn with_fake_lsp(cx: &mut TestAppContext, ws: &Entity<Workspace>, name: &str) -> std::path::PathBuf {
+pub(crate) fn with_fake_lsp(cx: &mut TestAppContext, ws: &Entity<Workspace>, name: &str) -> std::path::PathBuf {
     let bin = crate::core::lsp::fake::server(name);
     // its answers come from the reader threads of a real process
     cx.executor().allow_parking();
     cx.update(|cx| ws.update(cx, |w, _| *w.lsp.test_bin.lock().unwrap() = Some(bin.clone())));
     bin
 }
-fn caret_to(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, path: &str, o: usize) {
+pub(crate) fn caret_to(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, path: &str, o: usize) {
     let path = path.to_string();
     cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(o..o, cx); }); }).unwrap();
     frame(cx, h);
@@ -10560,7 +10560,7 @@ fn enter_in_the_completion_list_only_chooses(cx: &mut TestAppContext) {
     gx_settle(cx, h);
     input(cx, h, "foro");
     for _ in 0..10 { cx.executor().advance_clock(std::time::Duration::from_millis(100)); cx.run_until_parked(); frame(cx, h); }
-    assert!(cx.read(|cx| ws.read(cx).editors.docs[&path].state.read(cx).completion_menu_state().open), "the list is open");
+    assert!(cx.read(|cx| ws.read(cx).sug.list.as_ref().is_some_and(|l| l.shown())), "the list is open");
     press(cx, h, "enter");
     gx_settle(cx, h);
     assert_eq!(ed(cx, &ws, &path), "for (const item of items) {\n    \n}", "the snippet, no extra line");
@@ -10607,7 +10607,7 @@ fn list_snippets(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Worksp
 /// Type, wait for the suggestion list, and say what it offers.
 fn list_typed(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, path: &str, t: &str) -> Vec<String> {
     input(cx, h, t); gx_settle(cx, h);
-    cx.read(|cx| { let s = ws.read(cx).editors.docs[path].state.read(cx).completion_menu_state(); assert!(s.open, "the list is open"); s.items.iter().map(|i| i.label.clone()).collect() })
+    cx.read(|cx| { let _ = path; let l = ws.read(cx).sug.list.as_ref().expect("the list is open"); assert!(l.shown(), "the list is open"); l.labels() })
 }
 
 /// (0.18.2) Tab accepts a suggestion as Enter does. In a snippet, Tab goes to the next field only when the list is

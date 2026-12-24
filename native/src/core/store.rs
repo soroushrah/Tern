@@ -174,6 +174,9 @@ pub struct Settings {
     #[serde(rename = "organizeImportsOnSave", default, skip_serializing_if = "std::ops::Not::not")] pub organize_imports_on_save: bool,
     /// (0.9.1) Settings → Editor "Rust: check with Clippy": rust-analyzer runs `cargo clippy` instead of `cargo check`
     #[serde(rename = "rustClippy", default, skip_serializing_if = "std::ops::Not::not")] pub rust_clippy: bool,
+    /// (0.18.2) Settings → Editor: suggestions while typing (⌃Space asks for them always), and a call's parameters shown after `(`
+    #[serde(rename = "suggestTyping", default = "yes")] pub suggest_typing: bool,
+    #[serde(rename = "paramHelp", default = "yes")] pub param_help: bool,
     /// (0.18.2) Go: hints in the text (parameter names, field names); off unless turned on
     #[serde(rename = "goHints", default, skip_serializing_if = "std::ops::Not::not")] pub go_hints: bool,
     /// (0.9.1) your snippets (Settings → Snippets), per language (core/snippets.rs)

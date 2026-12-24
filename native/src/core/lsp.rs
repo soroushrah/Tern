@@ -1178,10 +1178,10 @@ pub fn memory_of(list: &[Arc<Server>]) -> Vec<Option<u64>> {
 #[cfg(test)]
 pub mod fake {
     pub const SCRIPT: &str = r#"#!/usr/bin/python3
-import sys, json, os, re
+import sys, json, os, re, time
 from urllib.parse import quote, unquote
 LOG = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), 'log')
-docs = {}; root = '/'
+docs = {}; root = '/'; ASKED = {}
 def read():
     n = 0
     while True:
@@ -1241,10 +1241,17 @@ while True:
     if meth is None: continue
     if meth == 'test/send': send(p); continue
     if meth == 'test/never': continue
+    # what a test says it answers (answers.json next to it): {method: value}; {'in': [..]} one after another, 'wait': seconds first
+    AF = os.path.join(os.path.dirname(LOG), 'answers.json'); A = json.load(open(AF)) if os.path.exists(AF) else {}
+    if meth in A and 'id' in m:
+        v = A[meth]; log({'m': 'ask:' + meth, 'params': p, 'doc': docs.get(td.get('uri'))}); ASKED[meth] = ASKED.get(meth, 0) + 1
+        if isinstance(v, dict) and 'in' in v: v = v['in'][min(ASKED[meth], len(v['in'])) - 1]
+        if isinstance(v, dict) and 'wait' in v: time.sleep(v['wait']); v = v['value']
+        send({'jsonrpc': '2.0', 'id': m['id'], 'result': v}); continue
     if meth == 'initialize':
         sync = 1 if os.path.exists(os.path.join(os.path.dirname(LOG), 'sync-full')) else 2
         TS = os.path.exists(os.path.join(os.path.dirname(LOG), 'ts-moves'))
-        root = path(p['rootUri']); send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'capabilities': {'textDocumentSync': {'openClose': True, 'change': sync}, 'definitionProvider': True, 'renameProvider': True, 'referencesProvider': True, 'codeActionProvider': True, 'documentFormattingProvider': True, 'typeDefinitionProvider': True, 'callHierarchyProvider': True, 'inlayHintProvider': True, **({'diagnosticProvider': {'interFileDependencies': True, 'workspaceDiagnostics': False}} if os.path.exists(os.path.join(os.path.dirname(LOG), 'pull')) else {}), 'workspace': {'fileOperations': {k: {'filters': [{'scheme': 'file', 'pattern': {'glob': '**/*.{php,inc}', 'matches': 'file'}}]} for k in (('didRename',) if TS else ('willRename', 'didRename'))}}, **({'executeCommandProvider': {'commands': ['typescript.tsserverRequest']}} if TS else {})}}})
+        root = path(p['rootUri']); send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'capabilities': {'textDocumentSync': {'openClose': True, 'change': sync}, 'definitionProvider': True, 'renameProvider': True, 'referencesProvider': True, 'codeActionProvider': True, 'documentFormattingProvider': True, 'typeDefinitionProvider': True, 'callHierarchyProvider': True, 'inlayHintProvider': True, **({'diagnosticProvider': {'interFileDependencies': True, 'workspaceDiagnostics': False}} if os.path.exists(os.path.join(os.path.dirname(LOG), 'pull')) else {}), 'workspace': {'fileOperations': {k: {'filters': [{'scheme': 'file', 'pattern': {'glob': '**/*.{php,inc}', 'matches': 'file'}}]} for k in (('didRename',) if TS else ('willRename', 'didRename'))}}, **({'executeCommandProvider': {'commands': ['typescript.tsserverRequest']}} if TS else {}), **A.get('caps', {})}}})
     elif meth == 'textDocument/didOpen':
         docs[td['uri']] = td['text']
         send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {'uri': uri(path(td['uri'])), 'diagnostics': [{'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 1}}, 'message': 'seen'}]}})

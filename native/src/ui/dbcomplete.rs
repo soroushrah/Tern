@@ -1,5 +1,5 @@
-//! (0.14.0) The SQL console's autocompletion (core/db/complete.rs decides what fits where the cursor is): the editor's
-//! own popup, opened as you type and by the Basic Completion key (⌃Space); Enter or Tab accepts; by hand, a single
+//! (0.14.0) The SQL console's autocompletion (core/db/complete.rs decides what fits where the cursor is): Tern's
+//! suggestion list (ui/suggestui.rs), opened as you type and by the Basic Completion key (⌃Space); Enter or Tab accepts; by hand, a single
 //! proposal is put in at once. Names come from what the tree knows, columns and
 //! the database's own routines are read once in the background (on the connection's machine, through its SSH or Tern
 //! machine) and kept per connection and database until ↻ or a schema change Tern runs.
@@ -9,8 +9,8 @@ use crate::core::db::driver::{Describe, TableInfo};
 use crate::core::db::ops::DbOp;
 use crate::ui::db::TabKind;
 use crate::ui::shell::Workspace;
-use gpui_component::input::{CompletionProvider, Rope, RopeExt};
-use gpui_kit::{App, Context, Entity, Task, WeakEntity, Window};
+use gpui_component::input::CompletionProvider;
+use gpui_kit::{Context, Entity, Window};
 use std::time::{Duration, Instant};
 
 /// "conn\u{1}db" and "conn\u{1}db\u{1}table": the keys of the caches.
@@ -31,50 +31,18 @@ impl Catalog for WsCat<'_> {
     fn routines(&self, schema: &str) -> Option<Vec<(String, String)>> { self.st.ac_routines.get(&k2(self.conn, schema)).cloned() }
 }
 
-/// The console editor's provider.
-pub struct SqlCompletion { pub ws: WeakEntity<Workspace>, pub tab: String }
-
-fn lsp_item(i: &Item, n: usize, text: &Rope, start: usize, end: usize) -> lsp_types::CompletionItem {
-    use lsp_types::CompletionItemKind as K;
-    let kind = match i.kind { ItemKind::Schema => K::MODULE, ItemKind::Table => K::STRUCT, ItemKind::View => K::INTERFACE, ItemKind::Column => K::FIELD,
-        ItemKind::Function => K::FUNCTION, ItemKind::Procedure => K::METHOD, ItemKind::Keyword => K::KEYWORD, ItemKind::Join | ItemKind::ColumnList => K::SNIPPET };
+/// A name as a row of the list (ui/suggestui.rs): it replaces the `before` bytes before the cursor.
+pub(crate) fn row_of(i: &Item, before: usize, n: usize) -> crate::core::suggest::Item {
+    // (the numbers of LSP's CompletionItemKind)
+    let kind = match i.kind { ItemKind::Schema => 9, ItemKind::Table => 22, ItemKind::View => 8, ItemKind::Column => 5, ItemKind::Function => 3, ItemKind::Procedure => 2, ItemKind::Keyword => 14, ItemKind::Join | ItemKind::ColumnList => 15 };
     let detail = match i.kind { ItemKind::Column => format!("column · {}", i.detail), ItemKind::Join => "join · foreign key".into(), _ => i.detail.clone() };
-    lsp_types::CompletionItem { label: i.label.clone(), kind: Some(kind), detail: Some(detail), filter_text: Some(i.label.clone()), sort_text: Some(format!("{n:05}")),
-        text_edit: Some(lsp_types::CompletionTextEdit::Edit(lsp_types::TextEdit { range: lsp_types::Range { start: text.offset_to_position(start), end: text.offset_to_position(end) }, new_text: i.insert.clone() })), ..Default::default() }
-}
-
-impl CompletionProvider for SqlCompletion {
-    fn completions(&self, text: &Rope, offset: usize, _trigger: lsp_types::CompletionContext, _window: &mut Window, cx: &mut App) -> Task<anyhow::Result<lsp_types::CompletionResponse>> {
-        let none = || Task::ready(Ok(lsp_types::CompletionResponse::Array(vec![])));
-        let Some(ws) = self.ws.upgrade() else { return none() };
-        let (rope, s, tab) = (text.clone(), text.to_string(), self.tab.clone());
-        let Some((start, items, pending)) = ws.update(cx, |w, cx| w.db_complete(&tab, &s, offset, cx)) else { return none() };
-        let to_lsp = move |start: usize, items: Vec<Item>| lsp_types::CompletionResponse::Array(items.iter().enumerate().map(|(n, i)| lsp_item(i, n, &rope, start, offset)).collect());
-        if !pending { return Task::ready(Ok(to_lsp(start, items))) }
-        // what is missing is loading (columns, a schema's tables, routines): asked again as it comes, at most 3 s, off
-        // the window's thread (the editor drops the answer if the text or the cursor moved meanwhile)
-        let weak = self.ws.clone();
-        cx.spawn(async move |cx| {
-            let t0 = Instant::now(); let mut last = (start, items);
-            while t0.elapsed() < Duration::from_secs(3) {
-                cx.background_executor().timer(Duration::from_millis(40)).await;
-                let Ok(Some((st, it, pend))) = weak.update(cx, |w, cx| w.db_complete(&tab, &s, offset, cx)) else { break };
-                last = (st, it);
-                if !pend { break }
-            }
-            Ok(to_lsp(last.0, last.1))
-        })
-    }
-    fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
-        // a letter, a digit, _ or a dot (the list opens by itself), and the quotes that open a name
-        new_text.chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '"' || c == '`' || c == '[' || c == '$' || c == ':')
-    }
+    crate::core::suggest::own(&i.label, &detail, kind, &i.insert, false, before, n)
 }
 
 impl Workspace {
     /// A console's editor gets its completion (once, when the console is made).
     pub fn db_attach_completion(&mut self, tab: &str, ed: &Entity<gpui_component::input::EditorState>, cx: &mut Context<Self>) {
-        let p: std::rc::Rc<dyn CompletionProvider> = std::rc::Rc::new(SqlCompletion { ws: cx.weak_entity(), tab: tab.to_string() });
+        let p: std::rc::Rc<dyn CompletionProvider> = std::rc::Rc::new(crate::ui::suggestui::Typed { ws: cx.weak_entity(), src: crate::ui::suggestui::Src::Console(tab.to_string()), st: ed.downgrade() });
         ed.update(cx, |s, _| s.lsp_mut().completion_provider = Some(p));
     }
 
@@ -134,25 +102,7 @@ impl Workspace {
     pub fn db_complete_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.db_shown() else { return };
         let Some(ed) = self.db.tabs.iter().find(|t| t.id == id).and_then(|t| t.editor.clone()) else { return };
-        let (text, cur) = { let s = ed.read(cx); (s.value().to_string(), s.cursor()) };
-        if let Some((start, items, false)) = self.db_complete(&id, &text, cur, cx) {
-            if let [one] = items.as_slice() {
-                let ins = one.insert.clone();
-                ed.update(cx, |s, cx| { s.set_selected_range(start..cur, cx); s.replace(ins, window, cx); });
-                return
-            }
-        }
-        // the editor asks its provider (this view) itself: after this update
-        window.defer(cx, move |window, cx| { ed.update(cx, |s, cx| { s.focus(window, cx); s.show_completions(window, cx); }); });
-    }
-
-    /// Tab or Enter while the shown console's list is open: the list's choice (true: the key is taken).
-    pub fn db_list_open(&self, window: &Window, cx: &App) -> bool {
-        let Some(id) = self.db_shown() else { return false };
-        if self.center != crate::ui::shell::Center::Database { return false }
-        self.db.tabs.iter().find(|t| t.id == id).and_then(|t| t.editor.clone()).is_some_and(|ed| {
-            let s = ed.read(cx);
-            gpui_kit::Focusable::focus_handle(s, cx).is_focused(window) && s.completion_menu_state().open
-        })
+        ed.update(cx, |s, cx| s.focus(window, cx));
+        self.sug_now(crate::ui::suggestui::Src::Console(id), &ed, window, cx);
     }
 }

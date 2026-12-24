@@ -1,0 +1,145 @@
+//! (0.18.2) The suggestion list, parameter help and what an engine draws in the editor, with real keys and a stand-in
+//! engine that answers what each test says (core/lsp.rs `fake`, answers.json).
+use crate::ui::shell::Workspace;
+use crate::uitests::*;
+use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext};
+use serde_json::{json, Value};
+
+pub(crate) struct Ed { pub h: AnyWindowHandle, pub ws: Entity<Workspace>, pub path: String, pub dir: std::path::PathBuf, pub root: String }
+pub(crate) fn edit_at(a: u32, b: u32, t: &str) -> Value { json!({"range": {"start": {"line": 0, "character": a}, "end": {"line": 0, "character": b}}, "newText": t}) }
+/// A project with one open file and the stand-in engine, which answers `answers`; `caps`: what it says it can do.
+pub(crate) fn ed_with(cx: &mut TestAppContext, name: &str, file: &str, text: &str, caps: Value, answers: Value) -> Ed {
+    let (mut st, root) = lsp_proj(&format!("sg-{name}"), &[(file, text)]); st["settings"]["autoSave"] = json!(false);
+    let (h, ws) = open(cx, st); let bin = with_fake_lsp(cx, &ws, &format!("sg-{name}")); let dir = bin.parent().unwrap().to_path_buf();
+    let mut a = answers; a["caps"] = caps; std::fs::write(dir.join("answers.json"), a.to_string()).unwrap();
+    let path = format!("{root}/{file}");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&path, window, cx))).unwrap(); frame(cx, h);
+    let e = Ed { h, ws, path, dir, root };
+    e.wait(cx, "the engine has the file", |e, _| e.log("textDocument/didOpen") > 0); caret_to(cx, h, &e.ws, &e.path, text.len()); e
+}
+impl Ed {
+    pub fn log(&self, m: &str) -> usize { self.asked(m).len() }
+    /// What the engine was sent of one kind.
+    pub fn asked(&self, m: &str) -> Vec<Value> { std::fs::read_to_string(self.dir.join("log")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v["m"] == m).collect() }
+    pub fn wait(&self, cx: &mut TestAppContext, what: &str, f: impl Fn(&Ed, &mut TestAppContext) -> bool) {
+        let t = std::time::Instant::now();
+        while !f(self, cx) { assert!(t.elapsed().as_secs() < 20, "{what}: not in 20 s; the text is {:?}", self.text(cx)); std::thread::sleep(std::time::Duration::from_millis(10)); cx.executor().advance_clock(std::time::Duration::from_millis(50)); cx.run_until_parked(); frame(cx, self.h); }
+    }
+    pub fn text(&self, cx: &mut TestAppContext) -> String { ed(cx, &self.ws, &self.path) }
+    pub fn typed(&self, cx: &mut TestAppContext, t: &str) { for c in t.chars() { input(cx, self.h, &c.to_string()); frame(cx, self.h); } }
+    pub fn press(&self, cx: &mut TestAppContext, k: &str) { press(cx, self.h, k); }
+    pub fn open(&self, cx: &mut TestAppContext) -> bool { cx.read(|cx| self.ws.read(cx).sug.list.as_ref().is_some_and(|l| l.shown())) }
+}
+const COMP: &str = "textDocument/completion";
+fn caps() -> Value { json!({"completionProvider": {"triggerCharacters": [".", "("], "resolveProvider": true}}) }
+
+/// The failure this list was made for: asked after `os.`, `pa` typed since, and accepting ate `os.` or added a second word.
+#[gpui_kit::test]
+fn accepting_path_after_os_pa_gives_os_path(cx: &mut TestAppContext) {
+    let e = ed_with(cx, "ospa", "a.py", "import os\n", caps(), json!({COMP: [{"label": "path", "sortText": "1", "textEdit": {"range": {"start": {"line": 1, "character": 3}, "end": {"line": 1, "character": 3}}, "newText": "path"}}, {"label": "pardir", "sortText": "2"}, {"label": "getcwd", "sortText": "3"}]}));
+    e.typed(cx, "os."); e.wait(cx, "the list", |e, cx| e.open(cx)); e.typed(cx, "pa"); e.press(cx, "enter");
+    assert_eq!(e.text(cx), "import os\nos.path");
+    e.typed(cx, "\nos."); e.wait(cx, "the list again", |e, cx| e.open(cx)); e.typed(cx, "par"); e.press(cx, "tab");
+    assert_eq!(e.text(cx), "import os\nos.path\nos.pardir");
+}
+/// A slow engine's answer for `os.p` comes when `os.pat` stands there; and one for another word is never accepted.
+#[gpui_kit::test]
+fn an_old_list_never_puts_an_old_edit_in(cx: &mut TestAppContext) {
+    let e = ed_with(cx, "old", "a.py", "import os\n", caps(), json!({COMP: {"wait": 0.6, "value": [{"label": "path", "textEdit": {"range": {"start": {"line": 1, "character": 3}, "end": {"line": 1, "character": 3}}, "newText": "path"}}]}}));
+    e.typed(cx, "os."); e.typed(cx, "pat"); e.wait(cx, "the list", |e, cx| e.open(cx)); e.press(cx, "enter");
+    assert_eq!(e.text(cx), "import os\nos.path");
+    // the answer for `os.` comes after the line went on: nothing opens for it, Enter is a new line
+    e.typed(cx, "\nos."); let n = e.log(&format!("ask:{COMP}")); e.wait(cx, "asked", |e, _| e.log(&format!("ask:{COMP}")) > n || n > 1); e.typed(cx, "x = 1"); std::thread::sleep(std::time::Duration::from_millis(900)); for _ in 0..4 { cx.executor().advance_clock(std::time::Duration::from_millis(200)); cx.run_until_parked(); frame(cx, e.h); }
+    e.press(cx, "enter"); assert_eq!(e.text(cx), "import os\nos.path\nos.x = 1\n");
+}
+
+impl Ed {
+    fn list<R>(&self, cx: &mut TestAppContext, f: impl FnOnce(&crate::ui::suggestui::List) -> R) -> R { cx.read(|cx| f(self.ws.read(cx).sug.list.as_ref().expect("a list"))) }
+    fn cursors(&self, cx: &mut TestAppContext) -> Vec<std::ops::Range<usize>> { cx.read(|cx| self.ws.read(cx).editors.docs[&self.path].state.read(cx).selections().into_iter().map(|x| x.0).collect()) }
+    fn put_cursors(&self, cx: &mut TestAppContext, at: &[usize]) { let at: Vec<_> = at.iter().map(|o| (*o..*o, false)).collect(); let st = cx.read(|cx| self.ws.read(cx).editors.docs[&self.path].state.clone()); cx.update_window(self.h, |_, _, cx| st.update(cx, |s, cx| s.set_selections(at, cx))).unwrap(); frame(cx, self.h); }
+    fn asked_n(&self) -> usize { self.log(&format!("ask:{COMP}")) }
+    fn idle(&self, cx: &mut TestAppContext, ms: u64) { let t = std::time::Instant::now(); while t.elapsed().as_millis() < ms as u128 { std::thread::sleep(std::time::Duration::from_millis(10)); cx.executor().advance_clock(std::time::Duration::from_millis(20)); cx.run_until_parked(); } frame(cx, self.h); }
+}
+fn import() -> Value { json!([edit_at(0, 0, "from os import path\n")]) }
+
+/// A suggestion with its import and a call's fields: all in with one key, all back with one ⌘Z, all in again with ⌘⇧Z.
+#[gpui_kit::test]
+fn one_undo_takes_back_a_suggestion_with_its_import(cx: &mut TestAppContext) {
+    let e = ed_with(cx, "undo", "a.py", "x = 1\n", caps(), json!({COMP: [{"label": "joinpath", "kind": 3, "insertTextFormat": 2, "insertText": "joinpath(${1:a}, ${2:b})$0", "additionalTextEdits": import()}]}));
+    e.typed(cx, "joi"); e.wait(cx, "the list", |e, cx| e.open(cx)); e.press(cx, "enter");
+    let whole = "from os import path\nx = 1\njoinpath(a, b)"; let at = whole.find("a, b").unwrap();
+    assert_eq!((e.text(cx).as_str(), e.cursors(cx)), (whole, vec![at..at + 1]), "the first field is chosen");
+    e.press(cx, "cmd-z"); assert_eq!((e.text(cx).as_str(), e.cursors(cx)), ("x = 1\njoi", vec![9..9]), "one undo: the text and the cursor as before");
+    e.press(cx, "cmd-shift-z"); assert_eq!(e.text(cx), whole, "one redo");
+    e.press(cx, "cmd-z"); e.press(cx, "cmd-z"); assert_eq!(e.text(cx), "x = 1\n", "what was typed before it is its own step");
+    // a field typed over: the typing is taken back first, then all of it
+    for _ in 0..2 { e.press(cx, "cmd-shift-z"); } let at = whole.find("a, b").unwrap(); let st = cx.read(|cx| e.ws.read(cx).editors.docs[&e.path].state.clone()); cx.update_window(e.h, |_, _, cx| st.update(cx, |s, cx| s.set_selected_range(at..at + 1, cx))).unwrap(); e.typed(cx, "one"); assert!(e.text(cx).ends_with("joinpath(one, b)"));
+    for _ in 0..2 { e.press(cx, "cmd-z"); } assert_eq!(e.text(cx), whole); e.press(cx, "cmd-z"); assert_eq!(e.text(cx), "x = 1\njoi");
+}
+/// Several cursors: each gets the row in place of its own word, one import, one undo.
+#[gpui_kit::test]
+fn every_cursor_gets_the_suggestion(cx: &mut TestAppContext) {
+    let e = ed_with(cx, "cursors", "a.py", "a = \nb = \n", caps(), json!({COMP: [{"label": "path", "insertTextFormat": 2, "insertText": "path($1)$0", "additionalTextEdits": import()}]}));
+    e.put_cursors(cx, &[4, 9]); e.typed(cx, "pa"); e.wait(cx, "the list", |e, cx| e.open(cx)); e.press(cx, "enter");
+    assert_eq!(e.text(cx), "from os import path\na = path()\nb = path()\n");
+    assert_eq!(e.cursors(cx), [29..29, 40..40], "in the brackets of both"); e.typed(cx, "7");
+    assert_eq!(e.text(cx), "from os import path\na = path(7)\nb = path(7)\n");
+    e.press(cx, "cmd-z"); e.press(cx, "cmd-z"); assert_eq!((e.text(cx).as_str(), e.cursors(cx)), ("a = pa\nb = pa\n", vec![6..6, 13..13]));
+}
+/// A complete answer is filtered here; an incomplete one, and a new word, are asked for again.
+#[gpui_kit::test]
+fn an_engine_is_asked_again_only_when_it_left_some_out(cx: &mut TestAppContext) {
+    let e = ed_with(cx, "again", "a.py", "\n", caps(), json!({COMP: {"in": [[{"label": "alpha"}, {"label": "alert"}], {"isIncomplete": true, "items": [{"label": "beta"}]}, {"isIncomplete": true, "items": [{"label": "bed"}]}, [{"label": "beer"}]]}}));
+    e.typed(cx, "a"); e.wait(cx, "the list", |e, cx| e.open(cx)); e.typed(cx, "lp"); assert_eq!((e.list(cx, |l| l.labels()), e.asked_n()), (vec!["alpha".to_string()], 1));
+    e.press(cx, "backspace"); assert_eq!((e.list(cx, |l| l.labels()), e.asked_n()), (vec!["alert".to_string(), "alpha".to_string()], 1), "taken back: filtered again");
+    e.press(cx, "escape"); assert!(!e.open(cx)); e.typed(cx, "p"); e.idle(cx, 150); assert!(!e.open(cx) && e.asked_n() == 1, "closed by Esc: not for this word again");
+    e.typed(cx, " b"); e.wait(cx, "a new word", |e, cx| e.open(cx) && e.list(cx, |l| l.labels()) == ["beta"]); e.typed(cx, "e"); e.wait(cx, "asked again", |e, cx| e.asked_n() == 3 && e.list(cx, |l| l.labels()) == ["bed"]);
+    let last = e.asked(&format!("ask:{COMP}")); assert_eq!((&last[1]["params"]["context"]["triggerKind"], &last[2]["params"]["context"]["triggerKind"]), (&json!(1), &json!(3)));
+    e.typed(cx, "e"); e.wait(cx, "and again", |e, cx| e.asked_n() == 4 && e.list(cx, |l| l.labels()) == ["beer"]);
+    // the cursor goes elsewhere: closed
+    e.press(cx, "home"); assert!(!e.open(cx));
+}
+/// What an engine tells only when asked (its text, its import): beside the row, and put in with it, also when it comes later.
+#[gpui_kit::test]
+fn a_late_import_goes_in_with_its_suggestion(cx: &mut TestAppContext) {
+    let e = ed_with(cx, "late", "a.py", "\n", caps(), json!({COMP: [{"label": "path", "data": 5}], "completionItem/resolve": {"wait": 0.4, "value": {"label": "path", "documentation": {"kind": "markdown", "value": "Joins **names**."}, "additionalTextEdits": import()}}}));
+    e.typed(cx, "pa"); e.wait(cx, "the list", |e, cx| e.open(cx)); e.press(cx, "enter"); assert_eq!(e.text(cx), "\npath", "never waits for it");
+    e.wait(cx, "the import", |e, cx| e.text(cx) == "from os import path\n\npath"); assert_eq!(e.cursors(cx), [25..25]);
+    e.press(cx, "cmd-z"); assert_eq!(e.text(cx), "\npa", "still one act");
+    e.press(cx, "cmd-a"); e.typed(cx, "p"); e.wait(cx, "its text", |_, _| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("sg-doc")));
+    e.press(cx, "enter"); assert_eq!(e.text(cx), "from os import path\npath", "known by now: at once");
+    assert!(e.asked("ask:completionItem/resolve").iter().all(|x| x["params"]["data"] == 5), "its own item goes back to it");
+}
+/// Thousands of rows: only those in view are built, the arrows reach the last one, a tap accepts; and a narrow window has all of it inside.
+#[gpui_kit::test]
+fn a_long_list_builds_its_view_and_works_by_touch(cx: &mut TestAppContext) {
+    let all: Vec<Value> = (0..5000).map(|i| json!({"label": format!("name{i:04}"), "detail": "some_module.with_a_name"})).collect();
+    let e = ed_with(cx, "long", "a.py", &"\n".repeat(80), caps(), json!({COMP: all}));
+    e.typed(cx, "n"); e.wait(cx, "the list", |e, cx| e.open(cx)); assert_eq!(e.list(cx, |l| l.rows.len()), 5000);
+    clear_probes(); crate::ui::kit::LONG_ROWS.with(|c| c.set(0)); frame(cx, e.h);
+    let built = crate::ui::kit::LONG_ROWS.with(|c| c.get()); assert!(built > 0 && built < 100, "{built} rows built for some frames of 10");
+    e.press(cx, "up"); assert_eq!(e.list(cx, |l| l.sel), 4999); e.press(cx, "down"); e.press(cx, "pagedown"); assert_eq!(e.list(cx, |l| l.sel), 9); e.press(cx, "down"); e.press(cx, "down");
+    clear_probes(); frame(cx, e.h); let at = |n: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(n).copied());
+    assert!(at("sg-11").is_some() && at("sg-0").is_none(), "scrolled to the chosen row");
+    cx.simulate_window_resize(e.h, gpui_kit::size(gpui_kit::px(800.), gpui_kit::px(700.))); frame(cx, e.h); clear_probes(); frame(cx, e.h);
+    let b = at("sg-10").expect("in a narrow window too"); assert!(b.left() >= gpui_kit::px(0.) && b.right() <= gpui_kit::px(800.) && b.top() >= gpui_kit::px(0.) && b.bottom() <= gpui_kit::px(700.), "{b:?}");
+    click(cx, e.h, "sg-10"); assert_eq!(e.text(cx).trim_start(), "name0010");
+}
+/// Settings: nothing opens while typing; ⌃Space opens it always, and says when there is nothing.
+#[gpui_kit::test]
+fn suggestions_while_typing_can_be_off(cx: &mut TestAppContext) {
+    let e = ed_with(cx, "off", "a.py", "\n", caps(), json!({COMP: {"in": [[{"label": "alpha"}], []]}}));
+    cx.update(|cx| e.ws.update(cx, |w, _| w.saved.settings.suggest_typing = false));
+    e.typed(cx, "a"); e.idle(cx, 200); assert!(!e.open(cx) && e.asked_n() == 0);
+    let ask = |cx: &mut TestAppContext| { cx.update_window(e.h, |_, window, cx| e.ws.update(cx, |w, cx| w.run_keymap_action("CodeCompletion", window, cx))).unwrap(); frame(cx, e.h); };
+    ask(cx); e.wait(cx, "by hand", |e, cx| e.open(cx)); e.press(cx, "enter"); assert_eq!(e.text(cx), "\nalpha");
+    e.typed(cx, " "); ask(cx); e.wait(cx, "said", |e, cx| cx.read(|cx| e.ws.read(cx).toast.clone()).is_some_and(|t| t.contains("No suggestions"))); assert!(cx.read(|cx| e.ws.read(cx).sug.list.is_none()));
+}
+/// A call accepted in a field of a call: Tab goes through its fields, then on in the one around it.
+#[gpui_kit::test]
+fn a_snippet_in_a_snippet_comes_back_to_it(cx: &mut TestAppContext) {
+    let e = ed_with(cx, "nested", "a.py", "\n", caps(), json!({COMP: [{"label": "outer", "insertTextFormat": 2, "insertText": "outer(${1:a}, ${2:b})$0"}, {"label": "inner", "insertTextFormat": 2, "insertText": "inner(${1:c}, ${2:d})$0"}]}));
+    e.typed(cx, "out"); e.wait(cx, "the list", |e, cx| e.open(cx)); e.press(cx, "tab"); e.typed(cx, "inn"); e.wait(cx, "the list in it", |e, cx| e.open(cx)); e.press(cx, "tab"); assert_eq!(e.text(cx), "\nouter(inner(c, d), b)");
+    e.typed(cx, "1"); e.press(cx, "tab"); e.typed(cx, "2"); e.press(cx, "tab"); e.press(cx, "tab"); e.typed(cx, "3"); assert_eq!(e.text(cx), "\nouter(inner(1, 2), 3)");
+    e.press(cx, "tab"); e.typed(cx, ";"); assert_eq!(e.text(cx), "\nouter(inner(1, 2), 3);"); assert!(cx.read(|cx| e.ws.read(cx).gx.snip.session.is_none()));
+}

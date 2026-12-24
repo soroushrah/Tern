@@ -7,9 +7,9 @@ use crate::core::lsp::{self, Event, Hub, Status};
 use crate::core::lsp_ask::{Ask, By, Found, Place, What};
 use crate::core::lsp_files;
 use crate::ui::shell::Workspace;
-use gpui_component::input::{CodeActionProvider, CompletionProvider, DefinitionProvider, EditorState, HoverProvider, InlayHintProvider, Rope, RopeExt};
+use gpui_component::input::{CodeActionProvider, DefinitionProvider, EditorState, HoverProvider, InlayHintProvider, Rope, RopeExt};
 use gpui_kit::{App, AppContext, Context, Entity, SharedString, Task, WeakEntity, Window};
-use lsp_types::{CodeAction, CompletionContext, CompletionResponse, Hover, LocationLink};
+use lsp_types::{CodeAction, Hover, LocationLink};
 use serde_json::{json, Value};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -70,40 +70,6 @@ impl Provider {
             let srv = soon.get().await.ok_or_else(|| anyhow::anyhow!("no language server"))?;
             srv.ask(&path, lang_id, &text, &method, p).await.map_err(|e| anyhow::anyhow!(e))
         }))
-    }
-}
-impl Provider {
-    /// The project's other servers for this file (Laravel LSP), running; each asked the same question, told the text.
-    fn ask_extras(&self, method: &str, text: &Rope, offset: usize, extra: Value, cx: &mut App) -> Option<Task<Vec<Value>>> {
-        let lang_id = self.lang_id?;
-        let list: Vec<_> = self.hub.extras(&self.root, &self.path, &self.tx).into_iter().filter(|s| crate::core::lsp_ask::helps(s.group, method)).collect();
-        if list.is_empty() { return None }
-        let pos = lsp_pos(text, offset);
-        let mut p = json!({"textDocument": {"uri": lsp::uri_of(&self.path)}, "position": {"line": pos.line, "character": pos.character}});
-        if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
-        let (text, path, method) = (lsp::Text::new(text.to_string()), self.path.clone(), method.to_string());
-        Some(cx.background_spawn(async move {
-            let mut out = vec![];
-            for r in futures::future::join_all(list.iter().map(|s| s.ask(&path, lang_id, &text, &method, p.clone()))).await { if let Ok(v) = r { out.push(v); } }
-            out
-        }))
-    }
-}
-fn completion_items(v: Value) -> Vec<lsp_types::CompletionItem> { match serde_json::from_value::<Option<CompletionResponse>>(v).ok().flatten() { Some(CompletionResponse::Array(a)) => a, Some(CompletionResponse::List(l)) => l.items, None => vec![] } }
-impl CompletionProvider for Provider {
-    fn completions(&self, text: &Rope, offset: usize, trigger: CompletionContext, _: &mut Window, cx: &mut App) -> Task<anyhow::Result<CompletionResponse>> {
-        let t = self.ask("textDocument/completion", text, offset, json!({"context": trigger}), cx);
-        // Laravel LSP's too (routes, views, config keys), after the PHP server's
-        let more = self.ask_extras("textDocument/completion", text, offset, json!({"context": trigger}), cx);
-        if t.is_none() && more.is_none() { return Task::ready(Ok(CompletionResponse::Array(vec![]))) }
-        cx.background_spawn(async move {
-            let mut items = match t { Some(t) => completion_items(t.await.unwrap_or(Value::Null)), None => vec![] };
-            if let Some(m) = more { for v in m.await { items.extend(completion_items(v)); } }
-            Ok(CompletionResponse::Array(items))
-        })
-    }
-    fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
-        self.lang_id.is_some() && new_text.chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '$' || c == '>' || c == ':' || c == '\\' || c == '/')
     }
 }
 impl HoverProvider for Provider {
@@ -258,9 +224,12 @@ impl Workspace {
             hints: self.lang.hints_on.clone(), state: state.downgrade(), hint_rows: Default::default() });
         if info.is_some() { self.lang.hint_rows.insert(path.to_string(), p.hint_rows.clone()); }
         let (ws, many, here) = (cx.weak_entity(), p.many.clone(), path.to_string());
+        // (0.18.2) what is typed opens Tern's suggestion list, in every file (snippets need no engine)
+        let typed = Rc::new(crate::ui::suggestui::Typed { ws: cx.weak_entity(), src: crate::ui::suggestui::Src::File(path.to_string()), st: state.downgrade() });
         state.update(cx, |s, _| {
             let l = s.lsp_mut();
-            if info.is_some() { l.completion_provider = Some(p.clone()); l.hover_provider = Some(p.clone()); l.inlay_hint_provider = Some(p.clone()); if l.code_action_providers.is_empty() { l.code_action_providers.push(p.clone()); } crate::ui::langextra::add_to(l, p.hub.clone(), p.tx.clone(), p.root.clone(), p.path.clone(), p.lang_id, p.ws.clone()); }
+            l.completion_provider = Some(typed);
+            if info.is_some() { l.hover_provider = Some(p.clone()); l.inlay_hint_provider = Some(p.clone()); if l.code_action_providers.is_empty() { l.code_action_providers.push(p.clone()); } crate::ui::langextra::add_to(l, p.hub.clone(), p.tx.clone(), p.root.clone(), p.path.clone(), p.lang_id, p.ws.clone()); }
             l.definition_provider = Some(p.clone());
             l.show_document = Some(Rc::new(move |params: &lsp_types::ShowDocumentParams, window: &mut Window, cx: &mut App| {
                 if let Some(l) = params.uri.as_str().strip_prefix(crate::ui::opener::EDITOR_LINK) {

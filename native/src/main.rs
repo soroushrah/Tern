@@ -12,6 +12,7 @@ mod core;
 #[cfg(all(test, feature = "ui"))] mod uitests_open;
 #[cfg(all(test, feature = "ui"))] mod uitests_parts;
 #[cfg(all(test, feature = "ui"))] mod uitests_lists;
+#[cfg(all(test, feature = "ui"))] mod uitests_suggest;
 #[cfg(all(test, feature = "ui"))] mod uitests_termclose;
 #[cfg(all(test, feature = "ui"))] mod uitests_projclose;
 #[cfg(all(test, feature = "ui"))] mod uitests_light;
