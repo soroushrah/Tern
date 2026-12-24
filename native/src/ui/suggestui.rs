@@ -95,6 +95,8 @@ impl List {
         // (rows are told by their place in `batches`: an engine keeps its own)
         match (self.batches.iter().position(|x| x.from == from), b) { (Some(i), Some(b)) => self.batches[i] = b, (Some(i), None) => { self.batches[i].items.clear(); self.batches[i].incomplete = false; } (None, Some(b)) => self.batches.push(b), _ => {} }
     }
+    /// Under its line (or over it, when there is no room), and how high.
+    fn under(&self, view: gpui_kit::Size<gpui_kit::Pixels>, line: gpui_kit::Bounds<gpui_kit::Pixels>) -> (bool, gpui_kit::Pixels) { let h = px(self.rows.len().min(SHOWN) as f32 * ROW + 8.); let (under, over) = (view.height - line.bottom() - px(8.), line.top() - px(8.)); (under >= h || under >= over, h) }
     pub fn shown(&self) -> bool { !self.rows.is_empty() }
     #[cfg(test)] pub fn labels(&self) -> Vec<String> { self.rows.iter().map(|r| self.item(*r).label.clone()).collect() }
     #[cfg(test)] pub fn told(&self) -> Vec<(String, String)> { self.rows.iter().map(|r| { let i = self.item(*r); (i.label.clone(), i.detail.clone()) }).collect() }
@@ -118,7 +120,7 @@ impl Workspace {
     }
     /// A key typed something in an editor.
     pub(crate) fn sug_typed(&mut self, src: Src, st: &Entity<EditorState>, new: &str, cx: &mut Context<Self>) {
-        self.sug_sync(cx);
+        self.sug_sync(cx); self.par_typed(&src, st, new, cx);
         if self.sug.list.as_ref().is_some_and(|l| l.src == src) || !self.saved.settings.suggest_typing { return }
         let (Some(ch), false) = (new.chars().last(), new.contains(['\n', '\r'])) else { return };
         let (cur, text) = { let s = st.read(cx); if s.is_composing() { return } (s.cursor(), s.text().clone()) };
@@ -171,7 +173,7 @@ impl Workspace {
         for (from, soon) in first.into_iter().chain(rest) {
             if only.as_ref().is_some_and(|o| !o.contains(&from)) { continue }
             if let lsp::Soon::Now(s) = &soon { if !crate::core::lsp_ask::helps(s.group, "textDocument/completion") || !s.can("completionProvider") || (kind == 2 && !signs(&s.caps.lock().unwrap()).contains(&sign)) { continue } }
-            let t = text.get_or_insert_with(|| std::sync::Arc::new(lsp::Text::new(rope.to_string()))).clone();
+            let t = text.get_or_insert_with(|| std::sync::Arc::new(crate::ui::lspui::text_now(&rope))).clone();
             let (p, path, all, n) = (p.clone(), path.clone(), all.clone(), before.len());
             let task = cx.spawn(async move |w, cx| {
                 let got = cx.background_executor().spawn(async move {
@@ -333,6 +335,8 @@ impl Workspace {
         // an import its engine had not told yet
         if item.extra.is_empty() && more.is_none() && key.0 != SNIPS { self.sug_late(&path, &st, key.0, item.raw.clone(), text.slice(0..line).to_string(), window, cx); }
         self.sug_after(&path, &st, key.0, &item, window, cx);
+        // (a call: what it takes)
+        if e.text.contains('(') && !(item.snippet && key.0 == SNIPS) { self.par_after(&path, &st, cx); }
     }
     /// The accepted row's import comes later: put in when what is above its line is still the same.
     #[allow(clippy::too_many_arguments)]
@@ -357,11 +361,14 @@ impl Workspace {
     #[allow(clippy::too_many_arguments)]
     fn sug_after(&mut self, path: &str, st: &Entity<EditorState>, from: usize, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
         let c = &item.raw["command"]; let Some(name) = c["command"].as_str() else { return };
+        if name.ends_with("triggerParameterHints") { self.par_after(path, st, cx); return }
         if name.ends_with("triggerSuggest") { let (ws, src, st) = (cx.weak_entity(), Src::File(path.to_string()), st.clone()); window.defer(cx, move |_, cx| { let _ = ws.update(cx, |w, cx| w.sug_start(src, &st, false, cx)); }); return }
         let Some(srv) = (if from == 0 { self.lsp.server_of(path) } else { self.project().map(|p| p.root.clone()).and_then(|root| self.lsp.extras(&root, path, &self.lsp_tx).into_iter().nth(from - 1)) }) else { return };
         let has = srv.caps.lock().unwrap()["executeCommandProvider"]["commands"].as_array().is_some_and(|a| a.iter().any(|x| x == name));
         if has { let p = json!({"command": name, "arguments": c["arguments"]}); cx.background_spawn(async move { let _ = srv.request("workspace/executeCommand", p).await; }).detach(); }
     }
+    /// Whether the list is over its line now (there is no room under it): parameter help goes to the other side.
+    pub(crate) fn sug_over_line(&self, view: gpui_kit::Size<gpui_kit::Pixels>, line: gpui_kit::Bounds<gpui_kit::Pixels>) -> bool { self.sug.list.as_ref().is_some_and(|l| l.shown() && !l.under(view, line).0) }
     /// The list at the word, over the window.
     pub(crate) fn sug_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.sug.list.is_none() { return None }
@@ -375,9 +382,9 @@ impl Workspace {
         let (st2, me) = (st.downgrade(), cx.weak_entity());
         let follow = gpui_kit::canvas(|_, _, _| {}, move |_, _, window, cx| { let now = st2.upgrade().and_then(|s| s.read(cx).range_to_bounds(&(word..word))); if now != Some(place) { let me = me.clone(); window.on_next_frame(move |_, cx| { let _ = me.update(cx, |w, cx| w.redraw(OVER, cx)); }); } }).absolute().size_0();
         let wide = l.rows.iter().take(60).map(|r| { let i = l.item(*r); i.label.chars().count() + i.detail.chars().count().min(36) }).max().unwrap_or(0);
-        let gap = gpui_kit::px(8.); let w = px(wide as f32 * 7.7 + 60.).clamp(px(240.), px(560.)).min(view.width - gap * 2.); let rows = l.rows.len().min(SHOWN); let h = px(rows as f32 * ROW + 8.);
+        let gap = gpui_kit::px(8.); let w = px(wide as f32 * 7.7 + 60.).clamp(px(240.), px(560.)).min(view.width - gap * 2.); let rows = l.rows.len().min(SHOWN);
         let left = (place.origin.x - px(30.)).min(view.width - w - gap).max(gap);
-        let (under, over) = (view.height - place.bottom() - gap, place.top() - gap); let below = under >= h || under >= over;
+        let (below, _) = l.under(view, place);
         // what is known of the chosen row: beside the list, or under it when there is no room beside
         let r = l.rows[l.sel.min(l.rows.len() - 1)]; let item = l.item(r); let more = l.more.get(&l.key(r));
         let full = more.map(|m| m.detail.clone()).filter(|d| !d.is_empty()).or_else(|| item.raw["detail"].as_str().map(str::to_string)).map(|d| d.trim().chars().take(600).collect::<String>()).filter(|d| *d != item.label && (*d != item.detail || d.len() > 36)).unwrap_or_default();

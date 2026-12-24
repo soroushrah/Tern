@@ -30,7 +30,7 @@ impl CodeActionProvider for ExtraActions {
         let text = state.read(cx).text().clone();
         let (a, b) = (lsp_pos(&text, range.start), lsp_pos(&text, range.end));
         let diags: Vec<lsp_types::Diagnostic> = self.hub.file_diags(&self.path).into_iter().filter(|d| d.range.start.line <= b.line && d.range.end.line >= a.line).collect();
-        let (path, t, lang_id, from) = (self.path.clone(), lsp::Text::new(text.to_string()), self.lang_id, self.from.clone());
+        let (path, t, lang_id, from) = (self.path.clone(), crate::ui::lspui::text_now(&text), self.lang_id, self.from.clone());
         let _ = &self.ws;
         window.spawn(cx, async move |cx| {
             cx.background_executor().spawn(async move {

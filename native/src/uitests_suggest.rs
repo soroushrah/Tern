@@ -153,3 +153,48 @@ fn a_calls_brackets_are_never_doubled(cx: &mut TestAppContext) {
     // the brackets are there already: only the name
     e.press(cx, "home"); e.typed(cx, "x(2)"); for _ in 0..3 { e.press(cx, "left"); } e.press(cx, "backspace"); e.typed(cx, "jo"); e.wait(cx, "again", |e, cx| e.open(cx)); e.idle(cx, 150); e.press(cx, "enter"); assert_eq!(e.text(cx), "\njoin_all(2)join_all(1);");
 }
+
+const SIG: &str = "textDocument/signatureHelp";
+impl Ed {
+    /// What parameter help shows: the call and its marked argument.
+    fn par(&self, cx: &mut TestAppContext) -> Option<(String, Option<String>)> { cx.read(|cx| self.ws.read(cx).par.now.as_ref().and_then(|p| p.said())) }
+    fn par_is(&self, cx: &mut TestAppContext, arg: Option<&str>) { self.wait(cx, &format!("the argument {arg:?}"), |e, cx| e.par(cx).is_some_and(|p| p.1.as_deref() == arg)); }
+}
+fn at(n: &str) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> { crate::ui::kit::PROBES.with(|p| p.borrow().get(n).copied()) }
+fn sig(arg: usize) -> Value { json!({"signatures": [{"label": "join(a: str, *more: str) -> str", "documentation": "Joins names.", "parameters": [{"label": "a: str", "documentation": "The first."}, {"label": "*more: str"}]}], "activeSignature": 0, "activeParameter": arg}) }
+/// Opens after `(`, marks the argument you are at, is over the line, and goes when the call ends. Letters ask nothing.
+#[gpui_kit::test]
+fn parameter_help_opens_by_itself_and_follows_the_argument(cx: &mut TestAppContext) {
+    let e = ed_with(cx, "par", "a.py", &"\n".repeat(12), json!({"signatureHelpProvider": {"triggerCharacters": ["(", ","]}}), json!({SIG: {"in": [sig(0), sig(1), sig(0)]}}));
+    e.typed(cx, "join("); e.par_is(cx, Some("a: str")); let n = || e.log(&format!("ask:{SIG}"));
+    let ask = &e.asked(&format!("ask:{SIG}"))[0]; assert_eq!((&ask["params"]["context"]["triggerKind"], &ask["params"]["context"]["triggerCharacter"]), (&json!(2), &json!("(")));
+    clear_probes(); frame(cx, e.h); let (b, line) = (at("par").expect("on screen"), cx.read(|cx| { let s = e.ws.read(cx).editors.docs[&e.path].state.read(cx); s.range_to_bounds(&(s.cursor()..s.cursor())).unwrap() })); assert!(b.bottom() <= line.top() && b.bottom() > line.top() - gpui_kit::px(8.), "over the line: {b:?} {line:?}");
+    e.typed(cx, "ab"); e.idle(cx, 150); assert_eq!(n(), 1, "letters ask nothing"); e.typed(cx, ","); e.par_is(cx, Some("*more: str")); assert_eq!(n(), 2);
+    // back to the first argument with the arrows: asked once they rest
+    for _ in 0..2 { e.press(cx, "left"); } e.wait(cx, "asked again", |_, _| n() >= 3); e.par_is(cx, Some("a: str"));
+    e.press(cx, "end"); e.typed(cx, ")"); assert!(e.par(cx).is_none(), "the call is written: {}", e.text(cx));
+    // Esc closes it, and it stays closed for that call's letters; by hand it opens again
+    e.typed(cx, "\njoin("); e.wait(cx, "again", |e, cx| e.par(cx).is_some()); e.press(cx, "escape"); assert!(e.par(cx).is_none()); e.typed(cx, "a"); e.idle(cx, 150); assert!(e.par(cx).is_none());
+    cx.update_window(e.h, |_, window, cx| e.ws.update(cx, |w, cx| w.run_keymap_action("ParameterInfo", window, cx))).unwrap(); e.wait(cx, "by hand", |e, cx| e.par(cx).is_some());
+}
+/// Off in Settings: only by hand. A sign that is no call asks nothing.
+#[gpui_kit::test]
+fn parameter_help_can_be_off(cx: &mut TestAppContext) {
+    let e = ed_with(cx, "paroff", "a.py", "\n", json!({"signatureHelpProvider": {"triggerCharacters": ["("]}, "hoverProvider": true}), json!({SIG: {"in": [sig(0), null]}, "textDocument/hover": {"contents": {"kind": "markdown", "value": "**join** joins"}}}));
+    cx.update(|cx| e.ws.update(cx, |w, _| w.saved.settings.param_help = false)); e.typed(cx, "join(a"); e.idle(cx, 150); assert!(e.par(cx).is_none() && e.log(&format!("ask:{SIG}")) == 0);
+    let run = |cx: &mut TestAppContext, id: &str| { cx.update_window(e.h, |_, window, cx| e.ws.update(cx, |w, cx| w.run_keymap_action(id, window, cx))).unwrap(); frame(cx, e.h); };
+    run(cx, "ParameterInfo"); e.wait(cx, "by hand", |e, cx| e.par(cx).is_some()); e.press(cx, "escape");
+    run(cx, "ParameterInfo"); e.wait(cx, "said", |e, cx| cx.read(|cx| e.ws.read(cx).toast.clone()).is_some_and(|t| t.contains("No call here")));
+    // a name's documentation, in the same box: gone with the next key
+    run(cx, "QuickJavaDoc"); e.wait(cx, "its text", |e, cx| e.par(cx).is_some_and(|p| p.0 == "**join** joins")); e.typed(cx, "x"); assert!(e.par(cx).is_none());
+}
+/// A call from the list says what it takes at once; several forms are gone through by touch, and the chosen one stays.
+#[gpui_kit::test]
+fn an_accepted_call_shows_its_forms(cx: &mut TestAppContext) {
+    let two = |a: usize| json!({"signatures": [{"label": "f(a)", "parameters": [{"label": "a"}]}, {"label": "f(b, c)", "parameters": [{"label": "b"}, {"label": "c"}]}], "activeSignature": 0, "activeParameter": a});
+    let e = ed_with(cx, "forms", "a.py", &"\n".repeat(12), json!({"signatureHelpProvider": {"triggerCharacters": ["(", ","]}, "completionProvider": {"triggerCharacters": ["."]}}), json!({SIG: {"in": [two(0), two(1)]}, COMP: [{"label": "f", "kind": 3, "insertTextFormat": 2, "insertText": "f($1)$0"}]}));
+    e.typed(cx, "f"); e.wait(cx, "the list", |e, cx| e.open(cx)); e.press(cx, "enter"); e.wait(cx, "the call", |e, cx| e.par(cx).is_some_and(|p| p.0 == "f(a)"));
+    frame(cx, e.h); click(cx, e.h, "par-next"); assert_eq!(e.par(cx).unwrap(), ("f(b, c)".to_string(), Some("b".to_string()))); assert_eq!(e.text(cx).trim(), "f()");
+    e.typed(cx, "1,"); e.par_is(cx, Some("c")); assert_eq!(e.par(cx).unwrap().0, "f(b, c)", "the chosen form stays");
+    e.typed(cx, ")"); assert!(e.par(cx).is_none() && e.text(cx).trim() == "f(1,)", "over the bracket that came with it");
+}

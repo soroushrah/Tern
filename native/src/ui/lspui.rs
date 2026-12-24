@@ -26,6 +26,8 @@ pub fn lsp_pos(text: &Rope, offset: usize) -> lsp_types::Position {
     let row = text.offset_to_point(offset).row; let ls = text.line_start_offset(row);
     lsp_types::Position { line: row as u32, character: (text.offset_to_offset_utf16(offset) - text.offset_to_offset_utf16(ls)) as u32 }
 }
+/// The editor's text of now, for its engines (the copy is made off the window's thread).
+pub fn text_now(text: &Rope) -> lsp::Text { let t = text.clone(); lsp::Text::later(move || t.to_string()) }
 /// The byte offset of a server's position (UTF-16 columns); past a line's end: its end.
 pub fn lsp_offset(text: &Rope, p: &lsp_types::Position) -> usize {
     if p.line as usize >= text.lines_len() { return text.len() }
@@ -65,7 +67,7 @@ impl Provider {
         let pos = lsp_pos(text, offset);
         let mut p = json!({"textDocument": {"uri": lsp::uri_of(&self.path)}, "position": {"line": pos.line, "character": pos.character}});
         if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
-        let (text, path, method) = (lsp::Text::new(text.to_string()), self.path.clone(), method.to_string());
+        let (text, path, method) = (text_now(&text), self.path.clone(), method.to_string());
         Some(cx.background_spawn(async move {
             let srv = soon.get().await.ok_or_else(|| anyhow::anyhow!("no language server"))?;
             srv.ask(&path, lang_id, &text, &method, p).await.map_err(|e| anyhow::anyhow!(e))
@@ -118,7 +120,7 @@ impl Provider {
         let link = |(p, l, c): &Spot| -> Option<LocationLink> { let uri: lsp_types::Uri = lsp::uri_of(p).parse().ok()?; let at = lsp_types::Position { line: *l, character: *c }; let r = lsp_types::Range { start: at, end: at }; Some(LocationLink { origin_selection_range: None, target_uri: uri, target_range: r, target_selection_range: r }) };
         let word = text.word_range(offset.min(text.len())).or_else(|| text.word_range(offset.saturating_sub(1))).map(|r| text.slice(r).to_string());
         // (0.18.2) core/lsp_ask.rs: the file's engines, then Tern's exact reading, then equal names; the same as ⌘B and Peek
-        let pos = lsp_pos(text, offset); let ask = Ask::new(&self.hub, &self.root, &self.path, What::Definition, &self.tx); let t = lsp::Text::new(text.to_string());
+        let pos = lsp_pos(text, offset); let ask = Ask::new(&self.hub, &self.root, &self.path, What::Definition, &self.tx); let t = text_now(&text);
         cx.background_spawn(async move {
             let s = ask.places(&t, pos.line, pos.character, word.as_deref().unwrap_or("")).await.map_err(|e| anyhow::anyhow!(e))?;
             let s = as_spots(s.list()); *many.lock().unwrap() = s.clone();
@@ -140,7 +142,7 @@ impl InlayHintProvider for Provider {
         let win = hint_window(text.lines_len(), shown);
         self.hint_rows.set(Some(win.unwrap_or((0, text.lines_len()))));
         let (a, b) = match win { Some((r0, r1)) => (lsp_types::Position { line: r0 as u32, character: 0 }, lsp_pos(text, text.line_end_offset(r1.saturating_sub(1).min(text.lines_len().saturating_sub(1))))), None => (lsp_pos(text, range.start), lsp_pos(text, range.end)) };
-        let (t, path, rope) = (lsp::Text::new(text.to_string()), self.path.clone(), text.clone());
+        let (t, path, rope) = (text_now(&text), self.path.clone(), text.clone());
         cx.background_spawn(async move {
             let Some(srv) = soon.get().await else { return Ok(vec![]) };
             if !srv.can("inlayHintProvider") { return Ok(vec![]) }
@@ -161,7 +163,7 @@ impl CodeActionProvider for Provider {
         let (a, b) = (lsp_pos(&text, range.start), lsp_pos(&text, range.end));
         // the problems on those lines go with the question (a server offers fixes for them)
         let diags: Vec<lsp_types::Diagnostic> = self.hub.file_diags(&self.path).into_iter().filter(|d| d.range.start.line <= b.line && d.range.end.line >= a.line).collect();
-        let (path, t, ws) = (self.path.clone(), lsp::Text::new(text.to_string()), self.ws.clone());
+        let (path, t, ws) = (self.path.clone(), text_now(&text), self.ws.clone());
         // (0.9.1) the file's other helpers (Ruff) answer too (ui/langextra.rs): "No quick fixes" only when none of them does
         let extras = !self.hub.extras(&self.root, &self.path, &self.tx).is_empty();
         window.spawn(cx, async move |cx| {
@@ -295,7 +297,7 @@ impl Workspace {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
         let word = text.word_range(off.min(text.len())).or_else(|| text.word_range(off.saturating_sub(1))).map(|r| text.slice(r).to_string()).unwrap_or_default();
-        let pos = lsp_pos(&text, off); let (ask, t, wd) = (Ask::new(&self.lsp, &root, path, What::Definition, &self.lsp_tx), lsp::Text::new(text.to_string()), word.clone());
+        let pos = lsp_pos(&text, off); let (ask, t, wd) = (Ask::new(&self.lsp, &root, path, What::Definition, &self.lsp_tx), text_now(&text), word.clone());
         let ask = cx.background_spawn(async move { ask.places(&t, pos.line, pos.character, &wd).await });
         cx.spawn_in(window, async move |w, cx| {
             let found = match ask.await { Err(e) => { let _ = w.update(cx, |w, cx| w.flash(&e, cx)); return } Ok(Found::Reading(r)) => { let _ = w.update(cx, |w, cx| w.flash(&r, cx)); return } Ok(f) => { if matches!(f, Found::Places { by: By::Name, .. }) { let _ = w.update(cx, |w, cx| w.flash("Found by its name only", cx)); } as_spots(f.list()) } };

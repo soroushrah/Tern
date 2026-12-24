@@ -105,15 +105,21 @@ pub use super::lsp_state::{Reading, Reply};
 /// (0.18.2) A text as an editor showed it at one moment. Made where the text is read (the window's thread): a server gets texts
 /// from several threads, and an older one never takes the place of a newer one.
 #[derive(Clone)]
-pub struct Text { s: String, n: u64 }
+pub struct Text { s: Arc<Late>, n: u64 }
+/// The text itself, made when it is first read: the window hands over its editor's (which costs nothing to keep), and whoever sends
+/// or compares it, off the window's thread, makes the copy.
+struct Late { s: std::sync::OnceLock<String>, make: Mutex<Option<Box<dyn FnOnce() -> String + Send>>> }
 static MOMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-impl Text { pub fn new(s: String) -> Self { Self { s, n: MOMENT.fetch_add(1, Ordering::Relaxed) } } }
-impl std::ops::Deref for Text { type Target = str; fn deref(&self) -> &str { &self.s } }
+impl Text {
+    pub fn new(s: String) -> Self { Self { s: Arc::new(Late { s: s.into(), make: Mutex::new(None) }), n: MOMENT.fetch_add(1, Ordering::Relaxed) } }
+    pub fn later(make: impl FnOnce() -> String + Send + 'static) -> Self { Self { s: Arc::new(Late { s: Default::default(), make: Mutex::new(Some(Box::new(make))) }), n: MOMENT.fetch_add(1, Ordering::Relaxed) } }
+}
+impl std::ops::Deref for Text { type Target = str; fn deref(&self) -> &str { self.s.s.get_or_init(|| self.s.make.lock().unwrap().take().map(|f| f()).unwrap_or_default()) } }
 /// What `sync` takes: a text of now, or one of a moment (`Text`).
 pub trait Told { fn told(&self) -> (&str, u64); }
 impl Told for str { fn told(&self) -> (&str, u64) { (self, MOMENT.fetch_add(1, Ordering::Relaxed)) } }
 impl Told for String { fn told(&self) -> (&str, u64) { (self, MOMENT.fetch_add(1, Ordering::Relaxed)) } }
-impl Told for Text { fn told(&self) -> (&str, u64) { (&self.s, self.n) } }
+impl Told for Text { fn told(&self) -> (&str, u64) { (self, self.n) } }
 
 /// (0.18.2) An answer on its way. Dropped before it came (the next key, a closed box), the server is told that nobody waits
 /// (`$/cancelRequest`), or never asked when the question had not gone out yet.

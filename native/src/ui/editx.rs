@@ -367,7 +367,7 @@ impl Workspace {
         let word = text.word_range(off.min(text.len())).or_else(|| text.word_range(off.saturating_sub(1))).map(|r| text.slice(r).to_string()).unwrap_or_default();
         let pos = crate::ui::lspui::lsp_pos(&text, off);
         use crate::core::lsp_ask::{Ask, Found, What};
-        let (ask, t, wd) = (Ask::new(&self.lsp, &root, path, What::Definition, &self.lsp_tx), crate::core::lsp::Text::new(text.to_string()), word.clone());
+        let (ask, t, wd) = (Ask::new(&self.lsp, &root, path, What::Definition, &self.lsp_tx), crate::ui::lspui::text_now(&text), word.clone());
         let open: std::collections::HashSet<String> = self.editors.docs.keys().cloned().collect();
         cx.spawn_in(window, async move |w, cx| {
             let found = cx.background_executor().spawn(async move {

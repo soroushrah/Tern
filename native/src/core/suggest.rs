@@ -204,6 +204,52 @@ pub fn without_call(item: &Item, next: Option<char>) -> String {
 /// An edit's new text with the line's indentation after each new line (a snippet gets it when it is expanded).
 pub fn indented(text: &str, indent: &str) -> String { if indent.is_empty() || !text.contains('\n') { text.to_string() } else { text.replace('\n', &format!("\n{indent}")) } }
 
+/// (0.18.2) A call as its engine tells it: how it is written, each argument's place in that and what is said about it.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Call { pub label: String, pub args: Vec<(Range<usize>, String)>, pub doc: String,
+    /// the argument at the cursor (None: none, `f()`)
+    pub arg: Option<usize> }
+/// The calls of a `textDocument/signatureHelp` answer (one name can have several forms) and the one that fits. None: no call here.
+pub fn calls(v: &Value) -> Option<(Vec<Call>, usize)> {
+    let list: Vec<Call> = v["signatures"].as_array()?.iter().take(50).filter_map(|s| {
+        let label: String = s["label"].as_str()?.chars().take(2000).collect(); let mut from = label.find('(').map_or(0, |i| i + 1);
+        let args = s["parameters"].as_array().into_iter().flatten().map(|p| {
+            let r = match &p["label"] {
+                Value::Array(a) => { let u = |i: usize| { let n = a.get(i).and_then(Value::as_u64).unwrap_or(0) as usize; let mut k = 0; label.char_indices().find(|(_, c)| { let at = k; k += c.len_utf16(); at >= n }).map_or(label.len(), |x| x.0) }; let (a, b) = (u(0), u(1)); a..b.max(a) }
+                l => { let l = l.as_str().unwrap_or(""); label.get(from..).and_then(|x| x.find(l)).map_or(0..0, |i| from + i..from + i + l.len()) }
+            };
+            from = from.max(r.end); (r, doc_of(&p["documentation"]))
+        }).collect::<Vec<_>>();
+        // (a form may tell its own argument; one past the last is none)
+        let arg = s.get("activeParameter").or(v.get("activeParameter")).map_or(Some(0), Value::as_u64).map(|x| x as usize).filter(|i| *i < args.len());
+        Some(Call { label, args, doc: doc_of(&s["documentation"]), arg })
+    }).collect();
+    (!list.is_empty()).then(|| { let on = (v["activeSignature"].as_u64().unwrap_or(0) as usize).min(list.len() - 1); (list, on) })
+}
+/// Where the bracket of the call around the end of `text` is (what stands before the cursor). Brackets in quotes do not count.
+pub fn open_call(text: &str) -> Option<usize> {
+    // (the cursor is in quotes: from where they open; a lone apostrophe opens none)
+    let line = text.rfind('\n').map_or(0, |i| i + 1); let (mut quote, mut skip) = (None, false);
+    for (i, c) in text[line..].char_indices() { if std::mem::take(&mut skip) { continue } match (c, quote) { ('\\', _) => skip = true, ('"' | '\'' | '`', None) => quote = Some((c, line + i)), (c, Some((q, _))) if c == q => quote = None, _ => {} } }
+    quote.and_then(|(_, i)| bracket(&text[..i])).or_else(|| bracket(text))
+}
+fn bracket(text: &str) -> Option<usize> {
+    let (mut deep, mut end) = (0usize, text.len());
+    while let Some((i, c)) = text[..end].char_indices().next_back() {
+        end = i;
+        match c {
+            ')' | ']' | '}' => deep += 1,
+            '(' if deep == 0 => return Some(i),
+            '(' | '[' | '{' => deep = deep.saturating_sub(1),
+            // a text on this line: over it
+            '"' | '\'' | '`' => { let line = text[..i].rfind('\n').map_or(0, |x| x + 1); if let Some(q) = text[line..i].rfind(c) { end = line + q; } }
+            ';' if deep == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +321,17 @@ mod tests {
         let b = [read(json!(l), 0, 0, "", 0, 0)]; let t = std::time::Instant::now();
         for w in ["m", "mo", "mod", "gun", "zq"] { std::hint::black_box(rank(&b, w, 0, 0)); }
         let ms = t.elapsed().as_millis() / 5; println!("{ms} ms a key for {MOST} rows (debug build)"); assert!(ms < 400);
+    }
+    #[test]
+    fn a_call_and_its_argument_are_read_as_engines_say_them() {
+        let (l, on) = calls(&json!({"signatures": [{"label": "f(a, b: a)", "parameters": [{"label": "a"}, {"label": "b: a", "documentation": "the **b**"}]}, {"label": "f(ü😀, x)", "activeParameter": 1, "parameters": [{"label": [2, 5]}, {"label": [7, 8]}]}], "activeSignature": 7, "activeParameter": 1})).unwrap();
+        assert_eq!((on, l[0].args[0].0.clone(), l[0].args[1].clone(), l[0].arg), (1, 2..3, (5..9, "the **b**".to_string()), Some(1)));
+        assert_eq!((&l[1].label[l[1].args[0].0.clone()], &l[1].label[l[1].args[1].0.clone()]), ("ü😀", "x"));
+        let one = |v: Value| calls(&json!({"signatures": [v]})).unwrap().0.remove(0).arg; assert_eq!((one(json!({"label": "f()"})), one(json!({"label": "f(a)", "parameters": [{"label": "a"}]})), one(json!({"label": "f(a)", "activeParameter": 3, "parameters": [{"label": "a"}]}))), (None, Some(0), None));
+        assert!(calls(&Value::Null).is_none() && calls(&json!({"signatures": []})).is_none());
+    }
+    #[test]
+    fn the_bracket_of_the_call_around_the_cursor() {
+        for (t, at) in [("f(", Some(1)), ("f(a, g(b), ", Some(1)), ("f(a, g(b", Some(6)), ("f(a)", None), ("f(\")\", ", Some(1)), ("f(\"it (is", Some(1)), ("f(\"it is)", Some(1)), ("f(\n  [1, 2],\n  {a: (1)}, ", Some(1)), ("f(a; b", None), ("it's f(", Some(6)), ("ü(ö", Some(2))] { assert_eq!(open_call(t), at, "{t}"); }
     }
 }

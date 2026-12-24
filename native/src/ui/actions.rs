@@ -366,7 +366,7 @@ impl Workspace {
         st.update(cx, |s, cx| s.focus(window, cx));
     }
     /// What to say when a language feature has no server yet: starting (here or on the other machine), or none.
-    fn lsp_missing_text(&self, root: &str, path: &str) -> &'static str {
+    pub(crate) fn lsp_missing_text(&self, root: &str, path: &str) -> &'static str {
         if !self.lsp.starting(root, path) { "No language server for this file (see Settings ⌘,)" }
         else if crate::core::remote::is_remote(root) { "The language server is starting on the other machine…" }
         else { "The language server is starting… try again in a moment" }
@@ -374,28 +374,14 @@ impl Workspace {
     fn lsp_cmd(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let Some(info) = crate::core::lsp::lang_info(path) else { self.flash("No language server for this file (see Settings ⌘,)", cx); return };
+        // (ui/paramsui.rs: what the call at the cursor takes, or the name's documentation)
+        if id != "RenameElement" { self.par_ask(path.to_string(), st, id == "ParameterInfo", true, None, cx); return }
         // asked for now: one stopped when idle (or after a crash) starts again
         let Some(srv) = self.lsp.server(&root, path, &self.lsp_tx) else { let t = self.lsp_missing_text(&root, path); self.flash(t, cx); return };
-        let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
-        srv.sync(path, info.lang_id, &text.to_string());
         // servers count columns in UTF-16 units
-        let pos = crate::ui::lspui::lsp_pos(&text, off); let uri = crate::core::lsp::uri_of(path);
-        let base = json!({"textDocument": {"uri": uri}, "position": {"line": pos.line, "character": pos.character}});
-        if id == "RenameElement" { self.rename_at = Some((path.to_string(), pos.line, pos.character)); self.open_overlay("rename", window, cx); return }
-        let (method, params) = match id { "QuickJavaDoc" => ("textDocument/hover", base), _ => ("textDocument/signatureHelp", base) };
-        let rx = srv.request(method, params); let id = id.to_string();
-        cx.spawn_in(window, async move |w, cx| {
-            let r = rx.await;
-            let _ = w.update_in(cx, |w, _, cx| {
-                let v = match r { Ok(Ok(v)) => v, Ok(Err(e)) => { w.flash(&e, cx); return } Err(_) => return };
-                match id.as_str() {
-                    // what a mouse hover shows, by a tap (Find Action) or ⌃J: the symbol's documentation
-                    "QuickJavaDoc" => { let c = &v["contents"]; let text = match c { serde_json::Value::String(s) => s.clone(), serde_json::Value::Array(a) => a.iter().map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x["value"].as_str().unwrap_or("").to_string())).collect::<Vec<_>>().join("\n\n"), _ => c["value"].as_str().unwrap_or("").to_string() };
-                        if text.trim().is_empty() { w.flash("No documentation here", cx); } else { w.param_info = Some(text.trim().chars().take(1500).collect()); cx.notify(); } }
-                    _ => { let sig = v["signatures"][v["activeSignature"].as_u64().unwrap_or(0) as usize]["label"].as_str().unwrap_or("").to_string(); if sig.is_empty() { w.flash("No parameter info here", cx); } else { w.param_info = Some(sig); cx.notify(); } }
-                }
-            });
-        }).detach();
+        let (pos, text) = { let s = st.read(cx); (crate::ui::lspui::lsp_pos(s.text(), s.cursor()), crate::ui::lspui::text_now(s.text())) };
+        let p = path.to_string(); cx.background_executor().spawn(async move { srv.sync(&p, info.lang_id, &text); }).detach();
+        self.rename_at = Some((path.to_string(), pos.line, pos.character)); self.open_overlay("rename", window, cx);
     }
     /// Rename (⇧F6): the language server computes the edits on what the editors show (unsaved edits included); open
     /// files are changed in their editor (saved like any edit), the others on disk where the project is.

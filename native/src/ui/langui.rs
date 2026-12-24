@@ -486,7 +486,7 @@ impl Workspace {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
         let word = word_at(&text, off);
-        let pos = lsp_pos(&text, off); let (ask, t, wd) = (Ask::new(&self.lsp, &root, path, What::Usages, &self.lsp_tx), lsp::Text::new(text.to_string()), word.clone());
+        let pos = lsp_pos(&text, off); let (ask, t, wd) = (Ask::new(&self.lsp, &root, path, What::Usages, &self.lsp_tx), crate::ui::lspui::text_now(&text), word.clone());
         let ask = cx.background_spawn(async move { ask.places(&t, pos.line, pos.character, &wd).await });
         cx.spawn_in(window, async move |w, cx| {
             let r = ask.await;
@@ -507,7 +507,7 @@ impl Workspace {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         if lsp::lang_info(path).is_none() { self.flash("No language helper for this file (see Settings → Language servers)", cx); return }
         let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
-        let pos = lsp_pos(&text, off); let (ask, t) = (Ask::new(&self.lsp, &root, path, what, &self.lsp_tx), lsp::Text::new(text.to_string()));
+        let pos = lsp_pos(&text, off); let (ask, t) = (Ask::new(&self.lsp, &root, path, what, &self.lsp_tx), crate::ui::lspui::text_now(&text));
         let ask = cx.background_spawn(async move { match ask.places(&t, pos.line, pos.character, "").await? { Found::Reading(r) => Err(r), f => Ok(as_spots(f.list())) } });
         cx.spawn_in(window, async move |w, cx| {
             let r = ask.await;
@@ -684,7 +684,7 @@ impl Workspace {
         let Some(info) = lsp::lang_info(path) else { self.flash("No language helper for this file: no call hierarchy here (see Settings → Language servers)", cx); return };
         let Some(soon) = self.lsp.soon_for(&root, path, "textDocument/prepareCallHierarchy", &self.lsp_tx) else { self.flash("The language helper is not running for this file (see the status bar)", cx); return };
         let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
-        let pos = lsp_pos(&text, off); let (t, p) = (lsp::Text::new(text.to_string()), path.to_string());
+        let pos = lsp_pos(&text, off); let (t, p) = (crate::ui::lspui::text_now(&text), path.to_string());
         let ask = cx.background_spawn(async move {
             let Some(srv) = soon.get().await else { return Err("The language helper did not start".to_string()) };
             if !srv.can("callHierarchyProvider") { return Err(format!("{} has no call hierarchy", srv.label)) }
