@@ -556,7 +556,7 @@ pub fn rust_clippy_on(s: &mut super::lsp_recipes::Start) {
 /// file behind a tag (`//go:build integration`), as Go itself does.
 pub fn go_settings(s: &mut super::lsp_recipes::Start, hints: bool, tags: &str) {
     // (an accepted call has its arguments as places to fill in)
-    let mut g = json!({"usePlaceholders": true}); if hints { g["hints"] = json!({"parameterNames": true, "compositeLiteralFields": true}); }
+    let mut g = json!({"usePlaceholders": true, "semanticTokens": true}); if hints { g["hints"] = json!({"parameterNames": true, "compositeLiteralFields": true}); }
     let tags: Vec<&str> = tags.split([',', ' ']).filter(|t| !t.is_empty()).collect(); if !tags.is_empty() { g["buildFlags"] = json!([format!("-tags={}", tags.join(","))]); }
     s.settings = json!({"gopls": g.clone()}); s.init = Some(g);
 }

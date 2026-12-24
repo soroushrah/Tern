@@ -367,9 +367,10 @@ impl Workspace {
                             if lsp::lang_info(p).is_some_and(|i| i.group == group) { d.state.update(cx, |s, cx| s.refresh(cx)); } } }
                     }
                 }
-                if st == Status::Stopped { self.lsp_status.remove(&key); } else { self.lsp_status.insert(key, (label, st)); }
+                let runs = st == Status::Running; if st == Status::Stopped { self.lsp_status.remove(&key); } else { self.lsp_status.insert(key, (label, st)); }
                 // Settings' list shows the change
                 self.lang.report = None;
+                if runs { self.sem_again(None, cx); }
             }
             // a server asks the editor to change files (a quick fix's command)
             Event::ApplyEdit(edit, reply) => { self.lang.edits.push(crate::ui::langui::HelperEdit { edit, said: "", then: Box::new(move |r, _, _| reply.applied(r.err().as_deref())) }); Self::helpers_soon(cx); }
@@ -380,7 +381,8 @@ impl Workspace {
             Event::Said(id) => { self.lsp.answer(id, None); return }
             Event::Reading(_) => { self.redraw(crate::ui::parts::STATUS, cx); return }
             Event::Refresh(key, what) => {
-                if what == "inlayHint" { let g = self.lsp.servers.lock().unwrap().get(&key).cloned(); if let Some(s) = g { for (p, d) in self.editors.docs.iter() { if s.has(p) { d.state.update(cx, |s, cx| s.refresh(cx)); } } } }
+                let g = self.lsp.servers.lock().unwrap().get(&key).cloned();
+                if let Some(s) = g { if what == "inlayHint" { for (p, d) in self.editors.docs.iter() { if s.has(p) { d.state.update(cx, |s, cx| s.refresh(cx)); } } } else { self.sem_again(Some(&s), cx); } }
                 return
             }
         }

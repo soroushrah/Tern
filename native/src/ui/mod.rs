@@ -61,6 +61,7 @@ pub mod editx;
 pub mod edits;
 pub mod suggestui;
 pub mod paramsui;
+pub mod semui;
 pub mod wins;
 pub mod desk;
 pub mod drag;

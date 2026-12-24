@@ -107,7 +107,7 @@ impl Workspace {
             let all: Vec<Entity<EditorState>> = self.editors.docs.values().map(|d| d.state.clone()).collect();
             for st in all { st.update(cx, |s, cx| s.refresh(cx)); }
         }
-        self.hints_follow_scroll(cx);
+        self.hints_follow_scroll(cx); self.sem_frame(cx);
         self.rt_check(cx);
     }
     /// What the helpers ask the window to do, now (also while it is hidden: nothing here waits for a drawing).

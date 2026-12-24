@@ -198,3 +198,28 @@ fn an_accepted_call_shows_its_forms(cx: &mut TestAppContext) {
     e.typed(cx, "1,"); e.par_is(cx, Some("c")); assert_eq!(e.par(cx).unwrap().0, "f(b, c)", "the chosen form stays");
     e.typed(cx, ")"); assert!(e.par(cx).is_none() && e.text(cx).trim() == "f(1,)", "over the bracket that came with it");
 }
+
+impl Ed {
+    /// The coloured names, and the marked ones (true: written there).
+    fn sem(&self, cx: &mut TestAppContext) -> (Vec<(String, crate::core::semantic::Kind)>, Vec<(std::ops::Range<usize>, bool)>) { let t = self.text(cx); let (c, s) = cx.read(|cx| self.ws.read(cx).sem_now(&self.path, cx)); (c.into_iter().map(|(r, k)| (t[r].to_string(), k)).collect(), s) }
+}
+/// Names get their colours by meaning; while you type they move with the text, and are asked for once, when you pause.
+#[gpui_kit::test]
+fn names_are_coloured_by_what_they_are(cx: &mut TestAppContext) {
+    use crate::core::semantic::Kind; const M: &str = "textDocument/semanticTokens/full";
+    let legend = json!({"tokenTypes": ["class", "method", "variable"], "tokenModifiers": []});
+    let e = ed_with(cx, "sem", "a.py", "x = 1\nA.go(x)\n", json!({"semanticTokensProvider": {"legend": legend, "full": true}}), json!({M: {"in": [{"data": [0, 0, 1, 2, 0, 1, 0, 1, 0, 0, 0, 2, 2, 1, 0]}, {"data": [1, 0, 1, 2, 0, 1, 0, 1, 0, 0, 0, 2, 2, 1, 0]}]}}));
+    let want = |k: &[(&str, Kind)]| k.iter().map(|x| (x.0.to_string(), x.1)).collect::<Vec<_>>(); let all = want(&[("x", Kind::Plain), ("A", Kind::Type), ("go", Kind::Function)]);
+    e.wait(cx, "the colours", |e, cx| e.sem(cx).0 == all); let n = || e.log(&format!("ask:{M}")); let before = n();
+    caret_to(cx, e.h, &e.ws, &e.path, 0); e.typed(cx, "abc"); e.press(cx, "enter"); assert_eq!((e.sem(cx).0, n()), (all.clone(), before), "they moved with the text, nothing asked while typing");
+    e.wait(cx, "asked once more", |_, _| n() == before + 1); e.idle(cx, 300); assert_eq!((e.sem(cx).0, n()), (all, before + 1));
+}
+/// The name the cursor rests on is marked everywhere in the file, writes apart; gone when the cursor leaves or the text changes.
+#[gpui_kit::test]
+fn the_same_name_is_marked_where_the_cursor_rests(cx: &mut TestAppContext) {
+    const M: &str = "textDocument/documentHighlight"; let r = |l: u32, a: u32, k: u32| json!({"range": {"start": {"line": l, "character": a}, "end": {"line": l, "character": a + 2}}, "kind": k});
+    let e = ed_with(cx, "same", "a.py", "ab = 1\nf(ab)\n\n", json!({"documentHighlightProvider": true}), json!({M: [r(1, 2, 2), r(0, 0, 3)]}));
+    caret_to(cx, e.h, &e.ws, &e.path, 1); let marks = vec![(0..2, true), (9..11, false)]; e.wait(cx, "the marks", |e, cx| e.sem(cx).1 == marks); let n = || e.log(&format!("ask:{M}")); assert_eq!(n(), 1);
+    e.press(cx, "right"); e.idle(cx, 300); assert_eq!((e.sem(cx).1, n()), (marks.clone(), 1), "still on it"); e.press(cx, "right"); assert!(e.sem(cx).1.is_empty(), "left it");
+    caret_to(cx, e.h, &e.ws, &e.path, 10); e.wait(cx, "marked again", |e, cx| e.sem(cx).1 == marks); e.typed(cx, "c"); assert!(e.sem(cx).1.is_empty(), "another name now");
+}

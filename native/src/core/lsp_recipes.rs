@@ -1060,7 +1060,7 @@ mod tests {
     }
     #[test]
     fn go_settings_follow_the_person() {
-        let mut s = Start::default(); crate::core::lsp::go_settings(&mut s, false, ""); assert_eq!(s.settings, json!({"gopls": {"usePlaceholders": true}}));
+        let mut s = Start::default(); crate::core::lsp::go_settings(&mut s, false, ""); assert_eq!(s.settings, json!({"gopls": {"usePlaceholders": true, "semanticTokens": true}}));
         crate::core::lsp::go_settings(&mut s, true, "integration, linux"); assert_eq!((&s.settings["gopls"]["buildFlags"], &s.init.unwrap()["hints"]["parameterNames"]), (&json!(["-tags=integration,linux"]), &json!(true)));
     }
     /// (0.9.1 review) Ruff starts by itself only in projects that configure it (it was set up with pip and started for

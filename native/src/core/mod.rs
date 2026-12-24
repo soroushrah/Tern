@@ -76,6 +76,7 @@ pub mod gitstat;
 pub mod localhistory;
 pub mod snippets;
 pub mod suggest;
+pub mod semantic;
 pub mod server;
 pub mod server_svc;
 pub mod serversetup;
