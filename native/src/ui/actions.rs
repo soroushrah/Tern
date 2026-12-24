@@ -413,23 +413,11 @@ impl Workspace {
         let rx = srv.request("textDocument/rename", json!({"textDocument": {"uri": crate::core::lsp::uri_of(&path)}, "position": {"line": line, "character": ch}, "newName": new_name}));
         cx.spawn_in(window, async move |w, cx| {
             let r = rx.await;
-            let Ok(Some(far)) = w.update_in(cx, |w, window, cx| {
-                let v = match r { Ok(Ok(v)) => v, Ok(Err(e)) => { w.flash(&e, cx); return None } Err(_) => return None };
-                // (0.9.1 review) made for an older text than the editor's: never applied (it would corrupt the file)
-                if !w.lsp_edit_fits(&v, cx) { w.flash(crate::core::lsp::STALE_EDIT, cx); return None }
-                let mut files: std::collections::HashMap<String, Vec<lsp_types::TextEdit>> = Default::default();
-                if let Some(ch) = v["changes"].as_object() { for (u, e) in ch { files.entry(crate::core::lsp::path_of(u)).or_default().extend(serde_json::from_value::<Vec<lsp_types::TextEdit>>(e.clone()).unwrap_or_default()); } }
-                for d in v["documentChanges"].as_array().cloned().unwrap_or_default() { if let Some(u) = d["textDocument"]["uri"].as_str() { files.entry(crate::core::lsp::path_of(u)).or_default().extend(serde_json::from_value::<Vec<lsp_types::TextEdit>>(d["edits"].clone()).unwrap_or_default()); } }
-                let mut n = 0; let mut far = vec![];
-                for (f, edits) in files { if w.editors.docs.contains_key(&f) { n += w.edit_buffer(&f, &edits, window, cx); } else { far.push((f, edits)); } }
-                if far.is_empty() { w.flash(&format!("Renamed ({n} place{})", if n == 1 { "" } else { "s" }), cx); return None }
-                Some((n, far))
-            }) else { return };
-            // files no editor shows: changed on disk where they are (this Mac or the project's machine), off the window's thread
-            let (n0, far) = far;
-            let r = cx.background_executor().spawn(async move { let mut n = 0; let mut err = None; for (f, e) in far { match crate::core::lsp_files::edit_file(&f, &e) { Ok(k) => n += k, Err(x) => err = Some(x) } } (n, err) }).await;
-            let _ = w.update(cx, |w, cx| { let n = n0 + r.0; w.reload_clean(cx); w.refresh_git();
-                match r.1 { Some(e) => w.flash(&format!("Renamed ({n} places); some files could not be changed: {}", e.chars().take(120).collect::<String>()), cx), None => w.flash(&format!("Renamed ({n} place{})", if n == 1 { "" } else { "s" }), cx) } });
+            let _ = w.update_in(cx, |w, window, cx| {
+                let v = match r { Ok(Ok(v)) => v, Ok(Err(e)) => { w.flash(&e, cx); return } Err(_) => return };
+                // open files in their editors, the others (and the files it renames) where the project is: one Undo for all
+                w.edit_project(&v, "Renamed", window, cx, |_, _, _| {});
+            });
         }).detach();
     }
 }

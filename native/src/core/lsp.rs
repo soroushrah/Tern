@@ -90,7 +90,42 @@ pub enum Status { Starting, Running, Missing(String), Error(String), Stopped,
     Off }
 
 /// (uri, diagnostics) / (key, label, status) / a workspace edit a server asks the editor to make (`workspace/applyEdit`)
-pub enum Event { Diagnostics(String, Vec<lsp_types::Diagnostic>), Status(String, String, Status), ApplyEdit(Value) }
+pub enum Event { Diagnostics(String, Vec<lsp_types::Diagnostic>), Status(String, String, Status), ApplyEdit(Value, Reply),
+    /// (0.18.2) a page or a file a server asks to show (`window/showDocument`'s params)
+    Show(Value, Reply),
+    /// how far it is with the project changed (key; `Hub::reading`)
+    Reading(String),
+    /// it said something (`Hub::message`)
+    Said(u64),
+    /// its answers changed: inlay hints (`inlayHint`), colours (`semanticTokens`) are to be asked for again (key, which)
+    Refresh(String, String) }
+pub use super::lsp_state::{Reading, Reply};
+
+/// (0.18.2) A text as an editor showed it at one moment. Made where the text is read (the window's thread): a server gets texts
+/// from several threads, and an older one never takes the place of a newer one.
+#[derive(Clone)]
+pub struct Text { s: String, n: u64 }
+static MOMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+impl Text { pub fn new(s: String) -> Self { Self { s, n: MOMENT.fetch_add(1, Ordering::Relaxed) } } }
+impl std::ops::Deref for Text { type Target = str; fn deref(&self) -> &str { &self.s } }
+/// What `sync` takes: a text of now, or one of a moment (`Text`).
+pub trait Told { fn told(&self) -> (&str, u64); }
+impl Told for str { fn told(&self) -> (&str, u64) { (self, MOMENT.fetch_add(1, Ordering::Relaxed)) } }
+impl Told for String { fn told(&self) -> (&str, u64) { (self, MOMENT.fetch_add(1, Ordering::Relaxed)) } }
+impl Told for Text { fn told(&self) -> (&str, u64) { (&self.s, self.n) } }
+
+/// (0.18.2) An answer on its way. Dropped before it came (the next key, a closed box), the server is told that nobody waits
+/// (`$/cancelRequest`), or never asked when the question had not gone out yet.
+pub struct Answer { rx: oneshot::Receiver<Result<Value, String>>, srv: std::sync::Weak<Server>, id: i64 }
+impl Answer {
+    /// The answer if it is there (None: not yet).
+    pub fn try_recv(&mut self) -> Result<Option<Result<Value, String>>, oneshot::Canceled> { self.rx.try_recv() }
+}
+impl std::future::Future for Answer {
+    type Output = Result<Result<Value, String>, oneshot::Canceled>;
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> { std::pin::Pin::new(&mut self.rx).poll(cx) }
+}
+impl Drop for Answer { fn drop(&mut self) { if let Some(s) = self.srv.upgrade() { s.cancel(self.id); } } }
 
 pub struct Server {
     /// what goes to it, in order: a thread of its own writes it (0.18.1). A server that does not read yet (starting, or
@@ -123,6 +158,10 @@ pub struct Server {
     pub caps: Mutex<Value>,
     /// its settings (answers to `workspace/configuration`)
     settings: Value,
+    /// itself (what is given out holds it only weakly)
+    me: std::sync::Weak<Server>,
+    /// (0.18.2) how far it is with reading the project; its folder; the problems it is asked for
+    progress: Mutex<super::lsp_state::Progress>, folder: String, pull: Arc<super::lsp_state::Pull>,
 }
 /// What waits to be written to a server (0.18.1). It stays small whatever the server does: a whole text of a file takes the
 /// place of an older one that nothing asked about, and a server that lets more than `most` pile up hangs: it is ended
@@ -170,12 +209,18 @@ impl Queue {
         loop { if let Some((m, n)) = q.msgs.pop_front() { q.bytes -= n; return Some(m) } if q.ended { return None } q = self.more.wait(q).unwrap(); }
     }
     fn over(&self) -> bool { self.list.lock().unwrap().ended }
+    /// A request that did not go out yet is taken back.
+    fn take_back(&self, id: i64) -> bool {
+        let mut q = self.list.lock().unwrap();
+        let Some(i) = q.msgs.iter().position(|m| m.0["id"].as_i64() == Some(id) && m.0.get("method").is_some()) else { return false };
+        if let Some((_, n)) = q.msgs.remove(i) { q.bytes -= n; } true
+    }
     /// Nothing more comes (what is there is still written).
     fn end(&self) { self.list.lock().unwrap().ended = true; self.more.notify_one(); }
     /// Nothing can be written any more: nothing is kept.
     fn stop(&self) { *self.list.lock().unwrap() = Queued { ended: true, ..Default::default() }; self.more.notify_one(); }
 }
-impl Drop for Server { fn drop(&mut self) { self.out.end(); } }
+impl Drop for Server { fn drop(&mut self) { self.out.end(); self.pull.end(); } }
 /// Change every value that is a file URI (a whole string), wherever it is in a message.
 fn map_uris(v: Value, f: &dyn Fn(&str) -> Option<String>) -> Value {
     match v {
@@ -186,7 +231,7 @@ fn map_uris(v: Value, f: &dyn Fn(&str) -> Option<String>) -> Value {
     }
 }
 /// What a server was told about one open file.
-struct Doc { version: i32, text: String, lang: String,
+struct Doc { version: i32, text: String, lang: String, /** the moment of its text (`Text`) */ n: u64,
     /// ranged edits sent since the whole text last went (to a server on another machine: the whole text again now
     /// and then, so a copy that went wrong somehow is put right)
     ranged: u32, full_at: std::time::Instant }
@@ -197,6 +242,7 @@ const FULL_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
 /// The requests whose answers are edits computed on the file's text (applied only to the text they were made for).
 const EDIT_REQUESTS: &[&str] = &["textDocument/formatting", "textDocument/rangeFormatting", "textDocument/onTypeFormatting", "textDocument/rename", "textDocument/codeAction"];
 /// What the editor says when a helper's edits came for an older text (never applied: they would corrupt the file).
+pub const STALE_ASK: &str = "The file changed meanwhile";
 pub const STALE_EDIT: &str = "The file changed while the language helper worked: nothing was changed, try again";
 pub(crate) fn frame(msg: &Value) -> Vec<u8> { let b = msg.to_string(); format!("Content-Length: {}\r\n\r\n{b}", b.len()).into_bytes() }
 
@@ -279,7 +325,7 @@ type Waiting = Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>;
 // is held: the window's thread (`sync`) and the one that reads the server would wait for each other for ever.
 impl Server {
     /// Sent now (its turn in the queue), also before it answered `initialize`.
-    fn send(&self, msg: Value) { self.out.put(msg, |id| self.pending.lock().unwrap().get(&id).is_some_and(|w| !w.is_canceled())); }
+    pub(super) fn send(&self, msg: Value) { self.out.put(msg, |id| self.pending.lock().unwrap().get(&id).is_some_and(|w| !w.is_canceled())); }
     /// Sent when it takes messages: at once, or after its answer to `initialize`.
     fn say(&self, msg: Value) { if self.out.over() { return } let mut h = self.held.lock().unwrap(); match h.as_mut() {
         Some(v) => { if v.len() >= 256 { let p = self.pending.lock().unwrap(); v.retain(|m| m["id"].as_i64().is_none_or(|i| p.get(&i).is_some_and(|w| !w.is_canceled()))); } v.push(msg) }
@@ -304,11 +350,24 @@ impl Server {
             note("initialized", json!({}));
             if !self.settings.is_null() { note("workspace/didChangeConfiguration", json!({"settings": self.settings})); }
         }
-        for (u, doc) in d.iter() { note("textDocument/didOpen", json!({"textDocument": {"uri": u, "languageId": doc.lang, "version": doc.version, "text": doc.text}})); }
+        for (u, doc) in d.iter() { note("textDocument/didOpen", json!({"textDocument": {"uri": u, "languageId": doc.lang, "version": doc.version, "text": doc.text}})); self.pull.due(u); }
         for m in waited { self.send(m); }
     }
     pub fn notify(&self, method: &str, params: Value) { self.say(json!({"jsonrpc": "2.0", "method": method, "params": params})); }
-    pub fn request(&self, method: &str, params: Value) -> oneshot::Receiver<Result<Value, String>> {
+    pub fn request(&self, method: &str, params: Value) -> Answer { let (id, rx) = self.put(method, params); Answer { rx, srv: self.me.clone(), id } }
+    /// Ask about a file as it was when `text` was read: the server is told that text first. A newer one is with it already: the
+    /// answer would be for another text, nothing is asked.
+    pub async fn ask(&self, path: &str, lang_id: &str, text: &Text, method: &str, params: Value) -> Result<Value, String> {
+        if !self.sync(path, lang_id, text) { return Err(STALE_ASK.into()) }
+        self.request(method, params).await.unwrap_or_else(|_| Err("The language helper stopped".into()))
+    }
+    /// Nobody waits for this answer any more.
+    fn cancel(&self, id: i64) {
+        let w = self.pending.lock().unwrap().remove(&id); if w.is_none() { return } drop(w); self.asked.lock().unwrap().remove(&id);
+        let unsent = { let mut h = self.held.lock().unwrap(); h.as_mut().is_some_and(|v| { let n = v.len(); v.retain(|m| m["id"].as_i64() != Some(id)); v.len() != n }) };
+        if !unsent && !self.out.take_back(id) { self.notify("$/cancelRequest", json!({"id": id})); }
+    }
+    fn put(&self, method: &str, params: Value) -> (i64, oneshot::Receiver<Result<Value, String>>) {
         let id = self.next.fetch_add(1, Ordering::Relaxed); let (tx, rx) = oneshot::channel();
         if let (Some(m), Some(u)) = (EDIT_REQUESTS.iter().find(|m| **m == method), params["textDocument"]["uri"].as_str()) {
             let v = self.docs.lock().unwrap().get(u).map(|d| d.version);
@@ -322,12 +381,12 @@ impl Server {
         if method == "initialize" { self.send(m); } else { self.say(m); }
         // (0.18.1) it ended or was stopped: who asks hears it now (looked at after it waits: an end meanwhile clears it)
         if self.out.over() || self.stopping.load(Ordering::Relaxed) { self.forget(id); }
-        rx
+        (id, rx)
     }
     fn forget(&self, id: i64) { let w = self.pending.lock().unwrap().remove(&id); drop(w); self.asked.lock().unwrap().remove(&id); }
     /// (0.18.1) It ended: nothing waits for it any more, and what was to be sent goes.
     fn let_go(&self) {
-        self.out.stop(); if let Some(v) = self.held.lock().unwrap().as_mut() { v.clear(); }
+        self.pull.end(); self.out.stop(); if let Some(v) = self.held.lock().unwrap().as_mut() { v.clear(); }
         self.nobody_waits();
     }
     fn nobody_waits(&self) { let w = std::mem::take(&mut *self.pending.lock().unwrap()); drop(w); self.asked.lock().unwrap().clear(); }
@@ -343,19 +402,20 @@ impl Server {
     /// Tell the server about a file's current text (open it the first time; on a change, the range that changed when
     /// it takes ranges, else the whole text). Sent in order: the documents' lock is held while it is put in the queue (two
     /// edits never reach it the other way round, which would leave its copy wrong). Before it answered `initialize` the
-    /// text is only kept: `begin` opens the file with it.
-    pub fn sync(&self, path: &str, lang_id: &str, text: &str) {
-        let uri = uri_of(path);
+    /// text is only kept: `begin` opens the file with it. False: it has a newer text already, this one is not sent (`Text`).
+    pub fn sync<T: Told + ?Sized>(&self, path: &str, lang_id: &str, text: &T) -> bool {
+        let uri = uri_of(path); let (text, n) = text.told();
         let mut d = self.docs.lock().unwrap();
+        if let Some(doc) = d.get_mut(&uri) { if doc.text == text { doc.n = doc.n.max(n); } else if doc.n > n { return false } else { doc.n = n; } }
         if self.held.lock().unwrap().is_some() {
             let now = std::time::Instant::now();
             match d.get_mut(&uri) {
-                None => { d.insert(uri, Doc { version: 1, text: text.to_string(), lang: lang_id.to_string(), ranged: 0, full_at: now }); }
+                None => { d.insert(uri, Doc { version: 1, text: text.to_string(), lang: lang_id.to_string(), n, ranged: 0, full_at: now }); }
                 // (a new version: an answer asked for the older text is not taken for this one)
                 Some(doc) if doc.text != text => { doc.version += 1; doc.text = text.to_string(); doc.full_at = now; }
                 _ => {}
             }
-            return
+            return true
         }
         // (0.9.1 review) a send to a server on another machine was lost (the connection dropped): its copies may be
         // wrong, so each open file is opened again with its whole text (a lost didOpen or didClose is put right too)
@@ -370,7 +430,7 @@ impl Server {
             }
         }
         match d.get_mut(&uri) {
-            None => { d.insert(uri.clone(), Doc { version: 1, text: text.to_string(), lang: lang_id.to_string(), ranged: 0, full_at: std::time::Instant::now() }); self.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": lang_id, "version": 1, "text": text}})); }
+            None => { d.insert(uri.clone(), Doc { version: 1, text: text.to_string(), lang: lang_id.to_string(), n, ranged: 0, full_at: std::time::Instant::now() }); self.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": lang_id, "version": 1, "text": text}})); self.pull.due(&uri); }
             Some(doc) if doc.text != text => {
                 let full_due = self.remote.is_some() && (doc.ranged >= FULL_EVERY || doc.full_at.elapsed() >= FULL_AFTER);
                 let change = if self.incremental() && !full_due { text_change(&doc.text, text) } else { None };
@@ -378,12 +438,15 @@ impl Server {
                 if change.is_some() { doc.ranged += 1; } else { doc.ranged = 0; doc.full_at = std::time::Instant::now(); }
                 let changes = match change { Some(c) => json!([c]), None => json!([{"text": text}]) };
                 self.notify("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": nv}, "contentChanges": changes}));
+                self.pull.due(&uri);
             }
             _ => {}
         }
+        true
     }
     /// The version this file has now with the server (None: not open there).
-    pub fn version_of(&self, path: &str) -> Option<i32> { self.docs.lock().unwrap().get(&uri_of(path)).map(|d| d.version) }
+    pub fn version_of(&self, path: &str) -> Option<i32> { self.version_of_uri(&uri_of(path)) }
+    pub fn version_of_uri(&self, uri: &str) -> Option<i32> { self.docs.lock().unwrap().get(uri).map(|d| d.version) }
     /// (0.9.1 review) Whether edits this server made for a file apply to the editor's `text`: its copy is `text` and,
     /// when the edits name the version they were made for, that is the current one. A file the server does not have
     /// open: true (it read the disk).
@@ -397,15 +460,19 @@ impl Server {
     pub fn incremental(&self) -> bool { let c = self.caps.lock().unwrap(); let t = &c["textDocumentSync"]; t.as_u64() == Some(2) || t["change"].as_u64() == Some(2) }
     /// The server has this file open (it was told its text).
     pub fn has(&self, path: &str) -> bool { self.docs.lock().unwrap().contains_key(&uri_of(path)) }
-    pub fn close(&self, path: &str) { let uri = uri_of(path); let mut d = self.docs.lock().unwrap(); if d.remove(&uri).is_some() && self.held.lock().unwrap().is_none() { self.notify("textDocument/didClose", json!({"textDocument": {"uri": uri}})); } }
-    pub fn saved(&self, path: &str) { let uri = uri_of(path); let d = self.docs.lock().unwrap(); if d.contains_key(&uri) && self.held.lock().unwrap().is_none() { self.notify("textDocument/didSave", json!({"textDocument": {"uri": uri}})); } }
+    pub fn close(&self, path: &str) { let uri = uri_of(path); let mut d = self.docs.lock().unwrap(); if d.remove(&uri).is_some() && self.held.lock().unwrap().is_none() { self.notify("textDocument/didClose", json!({"textDocument": {"uri": uri}})); self.pull.closed(&uri); } }
+    pub fn saved(&self, path: &str) { let uri = uri_of(path); let d = self.docs.lock().unwrap(); if d.contains_key(&uri) && self.held.lock().unwrap().is_none() { self.notify("textDocument/didSave", json!({"textDocument": {"uri": uri}})); for u in d.keys() { self.pull.due(u); } } }
     /// Whether it said it can do something (`documentFormattingProvider`, `codeActionProvider`…).
     pub fn can(&self, cap: &str) -> bool { let c = self.caps.lock().unwrap(); !c[cap].is_null() && c[cap] != false }
+    /// (0.18.2) How far it is with the project.
+    pub fn reading(&self) -> Reading { if self.held.lock().unwrap().is_some() { return Reading::Starting } self.progress.lock().unwrap().state() }
+    /// The folder it works in (a path of its machine).
+    pub fn folder(&self) -> &str { &self.folder }
     /// A server on another machine: (its machine's ID, Tern's process id for it there).
     pub fn remote(&self) -> Option<&(String, String)> { self.remote.as_ref() }
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::Relaxed);
-        let _ = self.request("shutdown", Value::Null); self.notify("exit", Value::Null);
+        self.pull.end(); let _ = self.put("shutdown", Value::Null); self.notify("exit", Value::Null);
         self.kill();
         // (0.18.1) a program behind a script goes on when it hangs, and its output stays open: its end may never come. What is in
         // the queue still goes out (`shutdown`, `exit`)
@@ -418,7 +485,10 @@ impl Server {
 }
 
 #[derive(Default)]
-pub struct Hub { pub servers: Mutex<HashMap<String, Arc<Server>>>, pub status: Mutex<HashMap<String, (String, Status)>>, pub off: std::sync::atomic::AtomicBool,
+pub struct Hub { /** (0.18.2) what the engines said, for the window */ pub(super) messages: Mutex<super::lsp_state::Messages>,
+    /// the window draws suggestions with snippets and semantic colours itself (`lsp_state::capabilities`): engines are told so
+    pub own_list: std::sync::atomic::AtomicBool,
+    pub servers: Mutex<HashMap<String, Arc<Server>>>, pub status: Mutex<HashMap<String, (String, Status)>>, pub off: std::sync::atomic::AtomicBool,
     /// groups turned off in Settings → Language servers
     pub off_groups: Mutex<std::collections::HashSet<String>>,
     /// set a missing server up by itself, the first time a file of its language opens (the app: on; tests: off)
@@ -489,6 +559,8 @@ fn may_auto_install(installs: &mut HashMap<String, Option<std::time::Instant>>, 
         _ => false,
     }
 }
+/// The problems a server was asked for are kept beside the ones it sends by itself (rust-analyzer does both).
+fn asked_key(key: &str) -> String { format!("{key}#asked") }
 /// A server's (errors, warnings) in a list of diagnostics (no severity counts as an error, as the Problems list sorts).
 fn sev_counts(v: &[lsp_types::Diagnostic]) -> (usize, usize) {
     v.iter().fold((0, 0), |(e, w), d| match d.severity { Some(lsp_types::DiagnosticSeverity::WARNING) => (e, w + 1), Some(lsp_types::DiagnosticSeverity::INFORMATION) | Some(lsp_types::DiagnosticSeverity::HINT) => (e, w), _ => (e + 1, w) })
@@ -619,12 +691,17 @@ impl Hub {
                 }
                 return
             }
-            let mut cmd = Command::new(&start.bin); cmd.args(&start.args).current_dir(&root).env("PATH", super::lsp_recipes::login_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            let mut cmd = Command::new(&start.bin); cmd.args(&start.args).current_dir(&root).env("PATH", super::lsp_recipes::login_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
             for (k, v) in &start.env { cmd.env(k, v); }
             let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => { st(Status::Error(e.to_string())); return } };
             let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { let _ = child.kill(); st(Status::Error("no pipes to the server".into())); return };
             // stopped (the project closed) while it was being looked for: not started after all
             if !still() { let _ = child.kill(); me.fail_waiters(&key); return }
+            // (0.18.2) what it writes as errors is kept with its log (the reason of a crash)
+            if let Some(e) = child.stderr.take() { let (me, key, tx) = (Arc::downgrade(&me), key.clone(), tx.clone()); std::thread::spawn(move || {
+                let mut r = BufReader::new(e); let mut l = vec![];
+                loop { l.clear(); match (&mut r).take(64 << 10).read_until(b'\n', &mut l) { Ok(n) if n > 0 => {} _ => return } if let Some(me) = me.upgrade() { me.heard(&key, label, 4, &String::from_utf8_lossy(&l), vec![], None, &tx); } }
+            }); }
             me.launch(key.clone(), info, Box::new(stdin), Box::new(stdout), Some(child), None, &root, start.init, start.settings, &tx);
         });
         None
@@ -725,7 +802,8 @@ impl Hub {
         #[cfg(test)] let most = self.test_most.load(Ordering::Relaxed);
         #[cfg(not(test))] let most = 0;
         let out = Queue::new(if most > 0 { most } else { QUEUE_MOST }); Server::writer(out.clone(), stdin, rid.clone());
-        let srv = Arc::new(Server { out: out.clone(), held: Mutex::new(Some(vec![])), child: Mutex::new(child), remote, next: AtomicI64::new(1), pending: pending.clone(), docs: Default::default(), lost_seen: Default::default(), asked: Default::default(), label: info.label, stopping: Default::default(), group: info.group, pid, caps: Mutex::new(Value::Null), settings });
+        let folder = root.trim_end_matches('/').to_string();
+        let srv = Arc::new_cyclic(|me| Server { me: me.clone(), progress: Default::default(), folder, pull: Default::default(), out: out.clone(), held: Mutex::new(Some(vec![])), child: Mutex::new(child), remote, next: AtomicI64::new(1), pending: pending.clone(), docs: Default::default(), lost_seen: Default::default(), asked: Default::default(), label: info.label, stopping: Default::default(), group: info.group, pid, caps: Mutex::new(Value::Null), settings });
         // its end is taken in once: its output closed, or it hung (then not on the thread that found out: it holds locks)
         let end: Arc<dyn Fn() + Send + Sync> = { let (me, s, key, tx, once) = (Arc::downgrade(self), Arc::downgrade(&srv), key.clone(), tx.clone(), std::sync::atomic::AtomicBool::new(false)); let label = info.label;
             // (forgotten first: who hears that it ended and asks again gets another one)
@@ -749,53 +827,36 @@ impl Hub {
                 if let (Some(id), "") = (m["id"].as_i64(), method) { // a response
                     Server::answered(&s2, &pending, &asked, id, &m); continue
                 }
+                if m.get("id").is_none() && method != "textDocument/publishDiagnostics" { let Some(s) = s2.upgrade() else { return }; me.noted(&s, &key2, method, &m["params"], &tx2); continue }
                 if method == "textDocument/publishDiagnostics" { if let Ok(p) = serde_json::from_value::<lsp_types::PublishDiagnosticsParams>(m["params"].clone()) {
+                    // (0.18.2) found in an older text than the server has by now: not used, the newer ones come
+                    if p.version.is_some_and(|v| s2.upgrade().and_then(|s| s.version_of(&path_of(p.uri.as_str()))).is_some_and(|now| v < now)) { continue }
                     // kept per server (the Problems list; a file with two servers shows both's)
                     me.set_diags(&path_of(p.uri.as_str()), &key2, p.diagnostics.clone());
                     let _ = tx2.unbounded_send(Event::Diagnostics(p.uri.to_string(), p.diagnostics)); } continue }
                 if m.get("id").is_some() { // a request from the server: answer what a simple client answers
                     let Some(s) = s2.upgrade() else { return };
-                    let result = match method {
-                        // its settings, section by section (basedpyright asks for "python" and gets the virtualenv)
-                        "workspace/configuration" => json!(m["params"]["items"].as_array().map(|a| a.iter().map(|it| section(&s.settings, it["section"].as_str())).collect::<Vec<_>>()).unwrap_or_default()),
-                        // a code action's command asks the editor to change files (applied there, like a rename's edits)
-                        "workspace/applyEdit" => { let _ = tx2.unbounded_send(Event::ApplyEdit(m["params"]["edit"].clone())); json!({"applied": true}) }
-                        _ => Value::Null };
-                    s.send(json!({"jsonrpc": "2.0", "id": m["id"], "result": result}));
+                    me.asked(&s, &key2, method, &m, &tx2);
                 }
             }
         });
         let root_uri = format!("file://{}", enc(root));
-        let caps = json!({
-            "textDocument": {
-                "synchronization": {"didSave": true, "dynamicRegistration": false},
-                "completion": {"completionItem": {"snippetSupport": false, "documentationFormat": ["markdown", "plaintext"], "insertReplaceSupport": false}, "contextSupport": true},
-                "hover": {"contentFormat": ["markdown", "plaintext"]},
-                "definition": {"linkSupport": true},
-                "typeDefinition": {"linkSupport": true},
-                "formatting": {"dynamicRegistration": false},
-                // (0.9.1) Call Hierarchy and inlay hints (type and parameter names drawn in the text)
-                "callHierarchy": {"dynamicRegistration": false},
-                "inlayHint": {"dynamicRegistration": false},
-                "codeAction": {"codeActionLiteralSupport": {"codeActionKind": {"valueSet": ["", "quickfix", "refactor", "refactor.extract", "refactor.inline", "refactor.rewrite", "source", "source.organizeImports", "source.fixAll"]}}, "resolveSupport": {"properties": ["edit"]}, "dataSupport": true, "isPreferredSupport": true},
-                "publishDiagnostics": {"relatedInformation": false},
-            },
-            // Tern tells the server about files changed on disk (Claude, git, a terminal): see lsp_files::watch_for_server
-            "workspace": {"workspaceFolders": true, "configuration": true, "applyEdit": true, "workspaceEdit": {"documentChanges": true}, "didChangeWatchedFiles": {"dynamicRegistration": true}},
-            "window": {"workDoneProgress": false, "showDocument": {"support": true}},
-            "general": {"positionEncodings": ["utf-16"]},
-        });
+        let caps = super::lsp_state::capabilities(self.own_list.load(Ordering::Relaxed));
         let rx = srv.request("initialize", json!({"processId": if srv.remote.is_some() { Value::Null } else { json!(std::process::id()) }, "rootUri": root_uri, "rootPath": root, "workspaceFolders": [{"uri": root_uri, "name": root.rsplit('/').next().unwrap_or("")}], "capabilities": caps, "initializationOptions": init}));
-        let (s3, tx3, key3, label, root3, group) = (Arc::downgrade(&srv), tx.clone(), key.clone(), info.label.to_string(), root.to_string(), info.group);
+        let (me, s3, tx3, key3, label, root3, group) = (self.clone(), Arc::downgrade(&srv), tx.clone(), key.clone(), info.label.to_string(), root.to_string(), info.group);
         std::thread::spawn(move || {
             match futures::executor::block_on(rx) {
                 Ok(Ok(v)) => { let Some(s) = s3.upgrade() else { return };
                     *s.caps.lock().unwrap() = v["capabilities"].clone();
-                    s.begin(true);
+                    if s.can("diagnosticProvider") { me.pull(&s, &key3, &tx3); }
+                    s.progress.lock().unwrap().started(group); s.begin(true);
                     // a server here hears about changes on this disk; one on another machine from that machine (host.rs)
                     if s.remote.is_none() { let (a, b) = (s3.clone(), s3.clone()); super::lsp_files::watch_for_server(root3, group, move || a.upgrade().is_some_and(|s| !s.stopping.load(Ordering::Relaxed)), move |p| { if let Some(s) = b.upgrade() { s.notify("workspace/didChangeWatchedFiles", p); } }); }
+                    let _ = tx3.unbounded_send(Event::Status(key3.clone(), label, Status::Running));
                     drop(s);
-                    let _ = tx3.unbounded_send(Event::Status(key3, label, Status::Running)); }
+                    // until the project is read once: what changes by the time alone (an engine that never said it) is said too
+                    loop { let Some(s) = s3.upgrade().filter(|s| !s.stopping.load(Ordering::Relaxed)) else { return }; let (news, ready) = { let mut p = s.progress.lock().unwrap(); (p.news(), p.state() == Reading::Ready) }; drop(s);
+                        if news { let _ = tx3.unbounded_send(Event::Reading(key3.clone())); } if ready { return } std::thread::sleep(std::time::Duration::from_millis(200)); } }
                 Ok(Err(e)) => { if let Some(s) = s3.upgrade() { s.begin(false); } let _ = tx3.unbounded_send(Event::Status(key3, label, Status::Error(e))); }
                 Err(_) => {}
             }
@@ -804,6 +865,44 @@ impl Hub {
         // the requests that waited for it
         for w in self.waiting.lock().unwrap().remove(&key).unwrap_or_default() { let _ = w.send(srv.clone()); }
         srv
+    }
+    /// Ask for a server's problems from now on (it does not send them by itself).
+    fn pull(self: &Arc<Self>, s: &Arc<Server>, key: &str, tx: &UnboundedSender<Event>) { let open = s.docs.lock().unwrap().keys().cloned().collect(); s.pull.start(Arc::downgrade(s), Arc::downgrade(self), asked_key(key), tx.clone(), open); }
+    /// (0.18.2) What a server tells without a question: how far it is with the project, its messages.
+    fn noted(&self, s: &Arc<Server>, key: &str, method: &str, p: &Value, tx: &UnboundedSender<Event>) {
+        let mut g = s.progress.lock().unwrap();
+        match method {
+            "$/progress" => g.told(&p["token"], &p["value"]),
+            "indexingStarted" | "intelephense/indexingStarted" => g.own("own", true),
+            "indexingEnded" | "intelephense/indexingEnded" => g.own("own", false),
+            "experimental/serverStatus" => { if let Some(q) = p["quiescent"].as_bool() { g.own("own", !q); } drop(g); if p["health"] == "error" { if let Some(t) = p["message"].as_str() { self.heard(key, s.label, 1, t, vec![], None, tx); } } return self.told_reading(s, key, tx) }
+            "language/status" => match p["type"].as_str() { Some("Starting") => g.own("own", true), Some("ServiceReady" | "Started") => g.own("own", false), Some("Error") => { drop(g); return self.heard(key, s.label, 1, p["message"].as_str().unwrap_or(""), vec![], None, tx) } _ => {} },
+            "window/showMessage" => { drop(g); return self.heard(key, s.label, p["type"].as_u64().unwrap_or(3).clamp(1, 4) as u8, p["message"].as_str().unwrap_or(""), vec![], None, tx) }
+            "window/logMessage" => { drop(g); return self.heard(key, s.label, 4, p["message"].as_str().unwrap_or(""), vec![], None, tx) }
+            _ => return,
+        }
+        drop(g); self.told_reading(s, key, tx);
+    }
+    fn told_reading(&self, s: &Server, key: &str, tx: &UnboundedSender<Event>) { let news = s.progress.lock().unwrap().news(); if news { let _ = tx.unbounded_send(Event::Reading(key.to_string())); } }
+    /// (0.18.2) A server's question to the editor. One Tern does not know gets the protocol's error, never an empty answer.
+    fn asked(self: &Arc<Self>, s: &Arc<Server>, key: &str, method: &str, m: &Value, tx: &UnboundedSender<Event>) {
+        let p = &m["params"]; let reply = |none: Value| Reply::new(Arc::downgrade(s), m["id"].clone(), none);
+        let result = match method {
+            // its settings, section by section (basedpyright asks for "python" and gets the virtualenv)
+            "workspace/configuration" => json!(p["items"].as_array().map(|a| a.iter().map(|it| section(&s.settings, it["section"].as_str())).collect::<Vec<_>>()).unwrap_or_default()),
+            // a code action's command asks the editor to change files (applied there, like a rename's edits; the answer is what became of it)
+            "workspace/applyEdit" => { let _ = tx.unbounded_send(Event::ApplyEdit(p["edit"].clone(), reply(json!({"applied": false, "failureReason": "The editor did not apply it"})))); return }
+            "window/showDocument" => { let _ = tx.unbounded_send(Event::Show(p.clone(), reply(json!({"success": false})))); return }
+            "window/showMessageRequest" => { let c: Vec<String> = p["actions"].as_array().into_iter().flatten().filter_map(|a| a["title"].as_str().map(str::to_string)).take(8).collect(); return self.heard(key, s.label, p["type"].as_u64().unwrap_or(3).clamp(1, 3) as u8, p["message"].as_str().unwrap_or(""), c, Some(reply(Value::Null)), tx) }
+            "window/workDoneProgress/create" => { s.progress.lock().unwrap().announced(&p["token"]); Value::Null }
+            "client/registerCapability" | "client/unregisterCapability" => { super::lsp_state::registered(&mut s.caps.lock().unwrap(), p, method == "client/registerCapability"); if s.can("diagnosticProvider") { self.pull(s, key, tx); } Value::Null }
+            "workspace/workspaceFolders" => { let u = format!("file://{}", enc(&s.folder)); json!([{"uri": u, "name": s.folder.rsplit('/').next().unwrap_or("")}]) }
+            "workspace/diagnostic/refresh" => { let d: Vec<String> = s.docs.lock().unwrap().keys().cloned().collect(); for u in d { s.pull.due(&u); } Value::Null }
+            "workspace/inlayHint/refresh" | "workspace/semanticTokens/refresh" => { let _ = tx.unbounded_send(Event::Refresh(key.to_string(), method.split('/').nth(1).unwrap_or("").to_string())); Value::Null }
+            "workspace/codeLens/refresh" | "workspace/foldingRange/refresh" | "workspace/inlineValue/refresh" => Value::Null,
+            _ => return s.send(json!({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": format!("{method} is not supported")}})),
+        };
+        s.send(json!({"jsonrpc": "2.0", "id": m["id"], "result": result}));
     }
     /// A server's output ended: it is forgotten (only this one: a newer one may run under its name already). Ended by
     /// itself (a crash) it starts again on the next request, unless it ended 3 times within 3 minutes.
@@ -839,7 +938,7 @@ impl Hub {
     /// A file's tab closed: every server that has it open is told (didClose); it reads the file from disk again.
     pub fn closed(&self, path: &str) { let all: Vec<Arc<Server>> = self.servers.lock().unwrap().values().cloned().collect(); for s in all { s.close(path); } }
     /// A server's problems leave the list with it.
-    fn forget_diags(&self, key: &str) { let mut d = self.diags.lock().unwrap(); d.retain(|_, f| { f.remove(key); !f.is_empty() }); self.counts.lock().unwrap().remove(key); }
+    fn forget_diags(&self, key: &str) { let also = asked_key(key); let mut d = self.diags.lock().unwrap(); d.retain(|_, f| { f.remove(key); f.remove(&also); !f.is_empty() }); let mut c = self.counts.lock().unwrap(); c.remove(key); c.remove(&also); }
     /// A file's diagnostics from one server (`key`: "<root>::<group>"), and that server's counts kept with them (only
     /// files in its project count, as in the Problems list).
     pub fn set_diags(&self, path: &str, key: &str, diags: Vec<lsp_types::Diagnostic>) {
@@ -971,10 +1070,13 @@ def caller_at(t, n):
 while True:
     m = read(); meth = m.get('method'); p = m.get('params') or {}
     td = p.get('textDocument') or {}
-    log({'m': meth, 'uri': td.get('uri'), 'changes': p.get('changes') if meth == 'workspace/didChangeWatchedFiles' else None, 'text': td.get('text')})
+    log({'m': meth, 'uri': td.get('uri'), 'changes': p.get('changes') if meth == 'workspace/didChangeWatchedFiles' else None, 'text': td.get('text'), 'id': m.get('id') if meth else None, 'cancel': p.get('id') if meth == '$/cancelRequest' else None, 'reply': None if meth else m})
+    if meth is None: continue
+    if meth == 'test/send': send(p); continue
+    if meth == 'test/never': continue
     if meth == 'initialize':
         sync = 1 if os.path.exists(os.path.join(os.path.dirname(LOG), 'sync-full')) else 2
-        root = path(p['rootUri']); send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'capabilities': {'textDocumentSync': {'openClose': True, 'change': sync}, 'definitionProvider': True, 'renameProvider': True, 'referencesProvider': True, 'codeActionProvider': True, 'documentFormattingProvider': True, 'typeDefinitionProvider': True, 'callHierarchyProvider': True, 'inlayHintProvider': True}}})
+        root = path(p['rootUri']); send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'capabilities': {'textDocumentSync': {'openClose': True, 'change': sync}, 'definitionProvider': True, 'renameProvider': True, 'referencesProvider': True, 'codeActionProvider': True, 'documentFormattingProvider': True, 'typeDefinitionProvider': True, 'callHierarchyProvider': True, 'inlayHintProvider': True, **({'diagnosticProvider': {'interFileDependencies': True, 'workspaceDiagnostics': False}} if os.path.exists(os.path.join(os.path.dirname(LOG), 'pull')) else {})}}})
     elif meth == 'textDocument/didOpen':
         docs[td['uri']] = td['text']
         send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {'uri': uri(path(td['uri'])), 'diagnostics': [{'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 1}}, 'message': 'seen'}]}})
@@ -1016,6 +1118,8 @@ while True:
             for mm in re.finditer(r'\w+\((\d+)', l): res.append({'position': {'line': n, 'character': u16(l[:mm.start(1)])}, 'label': 'n:', 'kind': 2, 'paddingRight': True})
             for mm in re.finditer(r'\$(\w+) = \d', l): res.append({'position': {'line': n, 'character': u16(l[:mm.end(1)])}, 'label': ': int', 'kind': 1})
         send({'jsonrpc': '2.0', 'id': m['id'], 'result': res})
+    elif meth == 'textDocument/diagnostic':
+        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'kind': 'full', 'items': [{'range': r, 'message': 'wrong'} for r in occ(docs.get(td['uri'], ''), 'wrong')]}})
     elif meth == 'textDocument/didClose': docs.pop(td['uri'], None)
     elif meth == 'test/crash': sys.exit(3)
     elif meth == 'exit': sys.exit(0)
@@ -1266,6 +1370,58 @@ mod tests {
         drop(docs); t.join().unwrap(); assert!(futures::executor::block_on(srx).unwrap().is_ok());
         hub.stop_root(None); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
+    /// A stand-in with one open file, running: (its program, the project, the file, the hub, the server, what it tells).
+    fn stand_in(name: &str, pull: bool) -> (PathBuf, String, String, Arc<Hub>, Arc<Server>, futures::channel::mpsc::UnboundedReceiver<Event>) {
+        let bin = fake::server(name); if pull { std::fs::write(bin.with_file_name("pull"), "").unwrap(); }
+        let dir = std::fs::canonicalize(bin.parent().unwrap()).unwrap().join("proj"); std::fs::create_dir_all(&dir).unwrap(); let root = dir.to_string_lossy().to_string(); let a = format!("{root}/a.php");
+        let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(bin.clone()); let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let srv = started(&hub, &root, &a, &tx).expect("started"); srv.sync(&a, "php", "<?php\n"); assert!(event(&mut rx, |e| matches!(e, Event::Status(_, _, Status::Running))).is_some()); (bin, root, a, hub, srv, rx)
+    }
+    /// The next event that is this one (the others are passed over).
+    fn event(rx: &mut futures::channel::mpsc::UnboundedReceiver<Event>, f: impl Fn(&Event) -> bool) -> Option<Event> { for _ in 0..500 { while let Ok(Some(e)) = rx.try_next() { if f(&e) { return Some(e) } } std::thread::sleep(std::time::Duration::from_millis(10)); } None }
+    /// (0.18.2) Nobody waits for an answer any more (the next key): the server is told, or never asked when the question had not
+    /// gone out. And an older text, sent late by another thread, never takes the place of a newer one.
+    #[test]
+    fn what_nobody_waits_for_is_cancelled_and_an_older_text_is_not_sent() {
+        let (bin, _root, a, hub, srv, _rx) = stand_in("cancel", false);
+        let ask = srv.request("test/never", json!({})); fake::wait(&bin, "the question", |l| l.iter().any(|m| m["m"] == "test/never")); let id = ask.id; drop(ask);
+        fake::wait(&bin, "that nobody waits", |l| l.iter().any(|m| m["m"] == "$/cancelRequest" && m["cancel"] == id)); assert!(srv.pending.lock().unwrap().is_empty());
+        let old = Text::new("<?php old\n".into()); assert!(srv.sync(&a, "php", "<?php new\n")); let v = srv.version_of(&a);
+        assert_eq!(futures::executor::block_on(srv.ask(&a, "php", &old, "textDocument/hover", json!({}))), Err(STALE_ASK.to_string())); assert_eq!(srv.version_of(&a), v, "the newer text stays");
+        let now = Text::new("<?php new\n".into()); assert!(srv.sync(&a, "php", "<?php new\n") && srv.sync(&a, "php", &now), "the same text is no older one");
+        drop(srv); hub.stop_root(None); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+        // before it answered `initialize`: never asked
+        let q = Queue::new(QUEUE_MOST); q.put(json!({"id": 7, "method": "x"}), |_| true); assert!(q.take_back(7) && !q.take_back(7) && q.list.lock().unwrap().bytes == 0);
+    }
+    /// (0.18.2) What a server asks the editor gets a true answer: an edit says what became of it, a question Tern does not know gets
+    /// the protocol's error, and one the window drops is not taken for done. Its messages are kept; how far it is, is known.
+    #[test]
+    fn a_servers_questions_get_true_answers() {
+        let (bin, root, _a, hub, srv, mut rx) = stand_in("asks", false); let say = |m: Value| srv.notify("test/send", m);
+        let reply = |id: i64| fake::wait(&bin, "the answer", |l| l.iter().any(|m| m["reply"]["id"] == id)).iter().find(|m| m["reply"]["id"] == id).unwrap()["reply"].clone();
+        say(json!({"id": 501, "method": "workspace/applyEdit", "params": {"edit": {"changes": {}}}})); let Some(Event::ApplyEdit(_, r)) = event(&mut rx, |e| matches!(e, Event::ApplyEdit(..))) else { panic!() }; r.applied(Some("no")); assert_eq!(reply(501)["result"], json!({"applied": false, "failureReason": "no"}));
+        say(json!({"id": 502, "method": "workspace/applyEdit", "params": {"edit": {"changes": {}}}})); drop(event(&mut rx, |e| matches!(e, Event::ApplyEdit(..)))); assert_eq!(reply(502)["result"]["applied"], false, "dropped is not done");
+        say(json!({"id": 503, "method": "workspace/notKnown", "params": {}})); let r = reply(503); assert!(r["error"]["code"] == -32601 && r.get("result").is_none(), "{r}");
+        say(json!({"id": 504, "method": "workspace/workspaceFolders"})); assert_eq!(reply(504)["result"][0]["uri"], uri_of(&root));
+        say(json!({"id": 505, "method": "window/showMessageRequest", "params": {"type": 2, "message": "Import the project?", "actions": [{"title": "Yes"}, {"title": "No"}]}}));
+        let Some(Event::Said(id)) = event(&mut rx, |e| matches!(e, Event::Said(_))) else { panic!() }; let m = hub.message(id).unwrap(); assert_eq!((m.level, m.text.as_str(), m.choices.len()), (2, "Import the project?", 2)); hub.answer(id, Some("Yes")); assert_eq!(reply(505)["result"], json!({"title": "Yes"}));
+        say(json!({"method": "window/logMessage", "params": {"type": 1, "message": "a detail"}})); say(json!({"method": "$/progress", "params": {"token": "t", "value": {"kind": "begin", "title": "Indexing", "percentage": 12}}}));
+        assert!((0..300).any(|_| { std::thread::sleep(std::time::Duration::from_millis(10)); srv.reading().words().as_deref() == Some("Reading project… 12 %") }), "{:?}", srv.reading()); assert!(event(&mut rx, |e| matches!(e, Event::Reading(_))).is_some());
+        assert_eq!((hub.said(&root, 3).len(), hub.said(&root, 4).iter().filter(|m| m.text == "a detail").count()), (1, 1), "a log is only shown when asked for");
+        say(json!({"method": "$/progress", "params": {"token": "t", "value": {"kind": "end"}}})); assert!((0..300).any(|_| { std::thread::sleep(std::time::Duration::from_millis(10)); srv.reading() == Reading::Ready }));
+        drop(srv); hub.stop_root(None); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+    /// (0.18.2) A server that is asked for its problems (it never sent any to Tern before), and problems of an older text.
+    #[test]
+    fn problems_are_asked_for_and_old_ones_are_not_used() {
+        let (bin, _root, a, hub, srv, mut rx) = stand_in("pulls", true); let n = |hub: &Hub, what: &str| hub.file_diags(&a).iter().filter(|d| d.message == what).count();
+        srv.sync(&a, "php", "<?php wrong wrong\n"); assert!((0..500).any(|_| { std::thread::sleep(std::time::Duration::from_millis(10)); n(&hub, "wrong") == 2 }), "{:?}", hub.file_diags(&a));
+        srv.sync(&a, "php", "<?php wrong\n"); assert!((0..500).any(|_| { std::thread::sleep(std::time::Duration::from_millis(10)); n(&hub, "wrong") == 1 })); assert_eq!(n(&hub, "seen"), 1, "and the ones it sends by itself");
+        let v = srv.version_of(&a).unwrap(); let send = |v: i32, m: &str| srv.notify("test/send", json!({"method": "textDocument/publishDiagnostics", "params": {"uri": uri_of(&a), "version": v, "diagnostics": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "message": m}]}}));
+        while let Ok(Some(_)) = rx.try_next() {} send(v - 1, "old"); send(v, "new"); assert!(event(&mut rx, |e| matches!(e, Event::Diagnostics(_, d) if d.iter().any(|d| d.message == "new" || d.message == "old"))).is_some()); assert_eq!((n(&hub, "old"), n(&hub, "new")), (0, 1));
+        srv.close(&a); assert!((0..500).any(|_| { std::thread::sleep(std::time::Duration::from_millis(10)); n(&hub, "wrong") == 0 }), "a closed file's go");
+        drop(srv); hub.stop_root(None); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
     /// (0.18.1) A server that ends by itself: who waits for an answer hears it, and so does who asks it later.
     #[test]
     fn who_waits_for_a_server_that_ended_hears_it() {
@@ -1274,11 +1430,12 @@ mod tests {
         let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(bin.clone()); let (tx, _rx) = futures::channel::mpsc::unbounded();
         let srv = started(&hub, &root, &a, &tx).expect("started"); srv.sync(&a, "php", "<?php\n");
         // (one it never answers)
-        let heard = |mut rx: oneshot::Receiver<Result<Value, String>>| { for _ in 0..1000 { match rx.try_recv() { Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)), r => return r.is_err() } } false };
-        let (stx, srx) = oneshot::channel(); srv.pending.lock().unwrap().insert(999, stx); srv.notify("test/crash", Value::Null);
-        assert!(heard(srx)); assert!(hub.servers.lock().unwrap().is_empty(), "forgotten before it is said");
+        type Look<'a> = &'a mut dyn FnMut() -> Result<Option<Result<Value, String>>, oneshot::Canceled>;
+        let heard = |look: Look| { for _ in 0..1000 { match look() { Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)), r => return r.is_err() } } false };
+        let (stx, mut srx) = oneshot::channel(); srv.pending.lock().unwrap().insert(999, stx); srv.notify("test/crash", Value::Null);
+        assert!(heard(&mut || srx.try_recv())); assert!(hub.servers.lock().unwrap().is_empty(), "forgotten before it is said");
         for _ in 0..500 { if srv.out.over() { break } std::thread::sleep(std::time::Duration::from_millis(5)); }
-        assert!(heard(srv.request("textDocument/hover", json!({"textDocument": {"uri": uri_of(&a)}}))), "asked later"); srv.notify("x", json!({"y": 1}));
+        let mut later = srv.request("textDocument/hover", json!({"textDocument": {"uri": uri_of(&a)}})); assert!(heard(&mut || later.try_recv()), "asked later"); srv.notify("x", json!({"y": 1}));
         assert!(srv.pending.lock().unwrap().is_empty() && srv.asked.lock().unwrap().is_empty() && srv.out.list.lock().unwrap().msgs.is_empty());
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }

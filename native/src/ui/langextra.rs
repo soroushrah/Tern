@@ -30,15 +30,14 @@ impl CodeActionProvider for ExtraActions {
         let text = state.read(cx).text().clone();
         let (a, b) = (lsp_pos(&text, range.start), lsp_pos(&text, range.end));
         let diags: Vec<lsp_types::Diagnostic> = self.hub.file_diags(&self.path).into_iter().filter(|d| d.range.start.line <= b.line && d.range.end.line >= a.line).collect();
-        let (path, t, lang_id, from) = (self.path.clone(), text.to_string(), self.lang_id, self.from.clone());
+        let (path, t, lang_id, from) = (self.path.clone(), lsp::Text::new(text.to_string()), self.lang_id, self.from.clone());
         let _ = &self.ws;
         window.spawn(cx, async move |cx| {
             cx.background_executor().spawn(async move {
                 let mut out = vec![]; let mut by = vec![];
                 for s in list {
                     if !s.can("codeActionProvider") { continue }
-                    s.sync(&path, lang_id, &t);
-                    let Ok(Ok(v)) = s.request("textDocument/codeAction", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "range": {"start": a, "end": b}, "context": {"diagnostics": diags, "triggerKind": 1}})).await else { continue };
+                    let Ok(v) = s.ask(&path, lang_id, &t, "textDocument/codeAction", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "range": {"start": a, "end": b}, "context": {"diagnostics": diags, "triggerKind": 1}})).await else { continue };
                     for x in code_actions_of(&v) { by.push((x.title.clone(), s.clone())); out.push(x); }
                 }
                 *from.lock().unwrap() = by;

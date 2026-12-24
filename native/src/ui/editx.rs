@@ -367,15 +367,14 @@ impl Workspace {
         let word = text.word_range(off.min(text.len())).or_else(|| text.word_range(off.saturating_sub(1))).map(|r| text.slice(r).to_string()).unwrap_or_default();
         let pos = crate::ui::lspui::lsp_pos(&text, off);
         let soon = crate::core::lsp::lang_info(path).and_then(|i| self.lsp.server_soon(&root, path, &self.lsp_tx).map(|s| (s, i)));
-        let (t, p, r, wd) = (text.to_string(), path.to_string(), root.clone(), word.clone());
+        let (t, p, r, wd) = (crate::core::lsp::Text::new(text.to_string()), path.to_string(), root.clone(), word.clone());
         let open: std::collections::HashSet<String> = self.editors.docs.keys().cloned().collect();
         cx.spawn_in(window, async move |w, cx| {
             let found = cx.background_executor().spawn(async move {
                 let fallback = |t: &str| if wd.is_empty() { None } else { crate::core::lsp_files::definitions_at(&r, &p, t, pos.line, pos.character, &wd).into_iter().next().map(|d| (d.path, d.line.saturating_sub(1))) };
                 let spot = match soon {
                     Some((soon, info)) => match soon.get().await {
-                        Some(srv) => { srv.sync(&p, info.lang_id, &t);
-                            let v = match srv.request("textDocument/definition", json!({"textDocument": {"uri": crate::core::lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}})).await { Ok(Ok(v)) => v, _ => serde_json::Value::Null };
+                        Some(srv) => { let v = srv.ask(&p, info.lang_id, &t, "textDocument/definition", json!({"textDocument": {"uri": crate::core::lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}})).await.unwrap_or_default();
                             let first = v.as_array().and_then(|a| a.first().cloned()).or_else(|| v.is_object().then(|| v.clone()));
                             first.and_then(|l| { let uri = l["uri"].as_str().or(l["targetUri"].as_str())?; let rg = if l["targetSelectionRange"].is_object() { &l["targetSelectionRange"] } else { &l["range"] }; Some((crate::core::lsp::path_of(uri), rg["start"]["line"].as_u64()? as usize)) }).or_else(|| fallback(&t)) }
                         None => fallback(&t),

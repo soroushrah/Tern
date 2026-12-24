@@ -61,6 +61,8 @@ pub mod symscan;
 pub mod outline;
 pub mod resolve;
 pub mod lsp_recipes;
+pub mod lsp_state;
+pub mod lsp_edit;
 pub mod installs;
 pub mod textfind;
 pub mod indent;

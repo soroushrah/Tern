@@ -26,7 +26,7 @@ impl gpui_kit::Global for WsHandle {}
 /// What a message's Undo puts back.
 #[derive(Clone, Debug, PartialEq)]
 /// (Replace: a Replace in Files where the project is: its folder and the token to put the files back)
-pub enum Undo { Trash, Restore(String, String), Draft(String, String), Replace(String, u64),
+pub enum Undo { Trash, /** (0.18.2) a helper's changes in several files (`edit_project`): what is undone where the project is, and the open editors' texts (path, before, after) */ Edit { root: String, token: Option<u64>, open: Vec<(String, String, String)> }, Restore(String, String), Draft(String, String), Replace(String, u64),
     /// (0.9.1) a download is there (this file or folder): the message offers Show in Finder and Open instead of Undo
     Downloaded(String) }
 pub fn with_ws(cx: &mut App, f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) {
@@ -958,6 +958,7 @@ impl Workspace {
                     Some(Undo::Restore(path, text)) => { match std::fs::write(&path, &text).map_err(|e| e.to_string()) { Ok(()) => { w.refresh_git(); w.reload_clean(cx); w.review_nonce += 1; w.flash("Put back", cx); } Err(e) => w.flash(&e, cx) } }
                     Some(Undo::Draft(sid, text)) => { w.set_text(&sid, &text, window, cx); }
                     Some(Undo::Replace(root, token)) => w.find_undo(root, token, window, cx),
+                    Some(Undo::Edit { root, token, open }) => w.edit_undo(root, token, open, window, cx),
                     Some(Undo::Downloaded(_)) | None => {}
                 } }))))
             .into_any_element()

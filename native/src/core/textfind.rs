@@ -316,7 +316,7 @@ static LATEST: Mutex<Option<HashMap<(String, String), (u64, Instant)>>> = Mutex:
 /// side: an older start arriving late must never stop a newer one).
 pub fn next_seq() -> u64 { static N: AtomicU64 = AtomicU64::new(1); N.fetch_add(1, Relaxed) }
 /// A number no one can guess (search ids, undo tokens), exact in JSON (53 bits).
-fn secret() -> u64 { loop { let n = rand::random::<u64>() & ((1 << 53) - 1); if n != 0 { return n } } }
+pub(super) fn secret() -> u64 { loop { let n = rand::random::<u64>() & ((1 << 53) - 1); if n != 0 { return n } } }
 
 fn sweep_searches(m: &mut HashMap<u64, Arc<Search>>) { m.retain(|_, s| { let keep = s.read.lock().unwrap().elapsed() < UNREAD; if !keep { s.cancel.store(true, Release); } keep }); }
 fn new_search(guest: &str, owner: &str, seq: u64, note: Option<String>) -> Result<(u64, Arc<Search>), String> {
@@ -483,7 +483,7 @@ fn trim_undo(u: &mut Vec<Undo>) {
 pub fn sweep() {
     if let Some(m) = SEARCHES.lock().unwrap().as_mut() { sweep_searches(m); }
     if let Some(l) = LATEST.lock().unwrap().as_mut() { l.retain(|_, x| x.1.elapsed() < Duration::from_secs(600)); }
-    trim_undo(&mut UNDO.lock().unwrap());
+    trim_undo(&mut UNDO.lock().unwrap()); super::lsp_edit::sweep();
 }
 
 /// A path to replace in, inside the project `root` (no `..`; a link inside it that leads out does not count).

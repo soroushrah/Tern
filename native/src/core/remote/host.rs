@@ -995,6 +995,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             (inner.ui)(HostEv::UpdateWanted { name }); json!("started")
         }
         // (0.8.2) Find / Replace in Files: a device's searches and undos are its own
+        Op::Call { f, args } if crate::core::lsp_edit::HOST_CALLS.contains(&f.as_str()) => { let g = guest.to_string(); blocking(move || crate::core::lsp_edit::host_call(&g, &f, &args)).await? }
         Op::Call { f, args } if crate::core::textfind::HOST_CALLS.contains(&f.as_str()) => { let g = guest.to_string(); blocking(move || crate::core::textfind::host_call(&g, &f, &args)).await? }
         // (0.8.4) the memory of a device's language servers here (`ps` of each process)
         Op::Call { f, args } if f == "proc_rss" => {
@@ -2191,6 +2192,7 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
             let ask: crate::core::findex::Ask = serde_json::from_value(a["ask"].clone()).unwrap_or_default(); crate::core::findex::rank(&root, crate::core::findex::Scope::from_args(a), &ask) }
         // (0.8.2) Find / Replace in Files run here, read page by page
         // (this machine's own callers; a device's calls are answered in `handle`, as that device)
+        f if crate::core::lsp_edit::HOST_CALLS.contains(&f) => crate::core::lsp_edit::host_call("", f, a)?,
         f if crate::core::textfind::HOST_CALLS.contains(&f) => crate::core::textfind::host_call("", f, a)?,
         // (0.9.1) the editor's change bars, staging a change, blame; Local History; the project's snippets (done here)
         f if crate::core::gitlines::HOST_CALLS.contains(&f) => crate::core::gitlines::host_call(a)?,

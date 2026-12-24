@@ -6,11 +6,12 @@
 //! (core/outline.rs; another machine's file is outlined there), never on the window's thread.
 #[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER};
 use crate::core::lsp::{self, Status};
+use crate::core::lsp_edit;
 use crate::core::outline::Item;
 use crate::theme::Theme;
 use crate::ui::kit::*;
 use crate::ui::lspui::{lsp_pos, Jump, Spot};
-use crate::ui::shell::Workspace;
+use crate::ui::shell::{Undo, Workspace};
 use gpui_component::input::{EditorState, Input, Rope, RopeExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, SharedString, Window};
@@ -38,7 +39,9 @@ pub struct LangUi {
     mem_at: Option<std::time::Instant>,
     mem_pending: bool,
     /// edits a language server asked for (`workspace/applyEdit`), made at the next frame (the editors need the window)
-    pub edits: Vec<Value>,
+    pub edits: Vec<(Value, lsp::Reply)>,
+    /// (0.18.2) pages and files a helper asks to show
+    pub shows: Vec<(Value, lsp::Reply)>,
     /// (0.9.1) Settings → Editor "Inlay hints" (the editors' providers read it), changed in Settings since the last frame
     pub hints_on: std::rc::Rc<std::cell::Cell<bool>>, pub hints_changed: bool,
     /// the rows each editor last asked hints for (a big file: asked again when you scroll past them)
@@ -97,8 +100,9 @@ impl Workspace {
         }
         self.hints_follow_scroll(cx);
         self.rt_check(cx);
+        for (p, reply) in std::mem::take(&mut self.lang.shows) { let ok = self.show_for_helper(&p, window, cx); reply.send(json!({"success": ok})); }
         if self.lang.edits.is_empty() { return }
-        for e in std::mem::take(&mut self.lang.edits) { self.apply_workspace_edit(&e, window, cx); }
+        for (e, reply) in std::mem::take(&mut self.lang.edits) { self.edit_project(&e, "", window, cx, move |r, _, _| reply.applied(r.err().as_deref())); }
     }
 
     // ------------------------------------------------------------------------------------------- structure
@@ -472,11 +476,10 @@ impl Workspace {
         let word = word_at(&text, off);
         let soon = lsp::lang_info(path).and_then(|i| self.lsp.server_soon(&root, path, &self.lsp_tx).map(|s| (s, i)));
         let pos = lsp_pos(&text, off);
-        let (t, p, r, wd) = (text.to_string(), path.to_string(), root.clone(), word.clone());
+        let (t, p, r, wd) = (lsp::Text::new(text.to_string()), path.to_string(), root.clone(), word.clone());
         let ask = cx.background_spawn(async move {
             if let Some((soon, info)) = soon { if let Some(srv) = soon.get().await {
-                srv.sync(&p, info.lang_id, &t);
-                if let Ok(Ok(v)) = srv.request("textDocument/references", json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}, "context": {"includeDeclaration": true}})).await {
+                if let Ok(v) = srv.ask(&p, info.lang_id, &t, "textDocument/references", json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}, "context": {"includeDeclaration": true}})).await {
                     let s = spots(&v); if !s.is_empty() { return Ok((false, s)) }
                 }
             } }
@@ -498,11 +501,10 @@ impl Workspace {
         let Some(info) = lsp::lang_info(path) else { self.flash("No language helper for this file (see Settings → Language servers)", cx); return };
         let Some(soon) = self.lsp.server_soon(&root, path, &self.lsp_tx) else { self.flash("The language helper is not running for this file (see the status bar)", cx); return };
         let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
-        let pos = lsp_pos(&text, off); let (t, p) = (text.to_string(), path.to_string());
+        let pos = lsp_pos(&text, off); let (t, p) = (lsp::Text::new(text.to_string()), path.to_string());
         let ask = cx.background_spawn(async move {
             let Some(srv) = soon.get().await else { return Err("no language helper".to_string()) };
-            srv.sync(&p, info.lang_id, &t);
-            match srv.request("textDocument/typeDefinition", json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}})).await { Ok(Ok(v)) => Ok(spots(&v)), Ok(Err(e)) => Err(e), Err(_) => Err("the language helper stopped".into()) }
+            srv.ask(&p, info.lang_id, &t, "textDocument/typeDefinition", json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}})).await.map(|v| spots(&v))
         });
         cx.spawn_in(window, async move |w, cx| {
             let r = ask.await;
@@ -570,20 +572,82 @@ impl Workspace {
     pub fn lsp_edit_fits(&self, edit: &Value, cx: &gpui_kit::App) -> bool {
         lsp::edit_versions(edit).into_iter().all(|(f, v)| match self.editors.docs.get(&f) { Some(d) => self.lsp.edit_fits(&f, &d.state.read(cx).text().to_string(), v), None => true })
     }
-    /// A workspace edit (a quick fix, a helper's `workspace/applyEdit`): open files changed in their editor (one undo
-    /// each, unsaved edits kept), the others where they are. How many places changed.
-    pub fn apply_workspace_edit(&mut self, edit: &Value, window: &mut Window, cx: &mut Context<Self>) -> usize {
+    /// A workspace edit (a quick fix): how many places of open files changed at once (`edit_project`).
+    pub fn apply_workspace_edit(&mut self, edit: &Value, window: &mut Window, cx: &mut Context<Self>) -> usize { self.edit_project(edit, "", window, cx, |_, _, _| {}) }
+    /// A helper's changes in the project (a rename, a quick fix, `workspace/applyEdit`, a moved file's imports): open files in
+    /// their editor (unsaved edits kept), the others and the files made, renamed or deleted where the project is
+    /// (core/lsp_edit.rs). All of it or nothing, and one Undo for all of it. `done` hears what really became of it.
+    pub fn edit_project(&mut self, edit: &Value, said: &str, window: &mut Window, cx: &mut Context<Self>, done: impl FnOnce(Result<usize, String>, &mut Self, &mut Context<Self>) + 'static) -> usize {
         // (0.9.1 review) edits made for an older text than the editor's would corrupt the file: none is applied
-        if !self.lsp_edit_fits(edit, cx) { self.flash(lsp::STALE_EDIT, cx); return 0 }
-        let mut n = 0; let mut far = vec![];
-        for (f, edits) in crate::core::lsp_files::edit_files(edit) { if self.editors.docs.contains_key(&f) { n += self.edit_buffer(&f, &edits, window, cx); } else { far.push((f, edits)); } }
-        if !far.is_empty() {
-            cx.spawn(async move |w, cx| {
-                let r = cx.background_executor().spawn(async move { for (f, e) in far { let _ = crate::core::lsp_files::edit_file(&f, &e); } }).await;
-                let _ = r; let _ = w.update(cx, |w, cx| { w.refresh_git(); cx.notify(); });
-            }).detach();
+        if !self.lsp_edit_fits(edit, cx) { self.flash(lsp::STALE_EDIT, cx); done(Err(lsp::STALE_EDIT.into()), self, cx); return 0 }
+        let plan = lsp_edit::plan(edit); let root = self.root();
+        let (open, far): (Vec<_>, Vec<_>) = plan.texts.into_iter().partition(|(f, _)| self.editors.docs.contains_key(f));
+        let mut n = 0; let mut mine: Vec<(String, String, String)> = vec![]; let text = |w: &Self, f: &str, cx: &Context<Self>| w.editors.docs.get(f).map(|d| d.state.read(cx).text().to_string()).unwrap_or_default();
+        for (f, e) in open { let was = text(self, &f, cx); n += self.edit_buffer(&f, &e, window, cx); let now = text(self, &f, cx); mine.push((f, was, now)); }
+        let places = |n: usize| format!("{n} place{}", if n == 1 { "" } else { "s" });
+        let rest = lsp_edit::Plan { texts: far, files: plan.files }; let said = said.to_string();
+        if rest.is_empty() {
+            if !said.is_empty() { let t = format!("{said} ({})", places(n)); if mine.len() > 1 { self.flash_with_undo(&t, Undo::Edit { root, token: None, open: mine }, cx); } else { self.flash(&t, cx); } }
+            done(Ok(n), self, cx); return n
         }
+        let files = rest.texts.len() + rest.files.len() + mine.len();
+        cx.spawn_in(window, async move |w, cx| {
+            let (r2, root2) = (root.clone(), root.clone());
+            let r = cx.background_executor().spawn(async move { lsp_edit::apply(&r2, &rest) }).await;
+            let _ = w.update_in(cx, |w, window, cx| match r {
+                // nothing was changed on disk: the editors go back too
+                Err(e) => { w.texts_back(mine, window, cx); w.flash(&e, cx); done(Err(e), w, cx); }
+                Ok(a) => {
+                    w.files_followed(&a.moved, &a.made, &a.gone, cx);
+                    for m in mine.iter_mut() { if let Some((_, to)) = a.moved.iter().find(|x| x.0 == m.0) { m.0 = to.clone(); } }
+                    let all = n + a.places; let what = if said.is_empty() { "Changed" } else { &said }; let t = format!("{what} ({}, {files} file{})", places(all), if files == 1 { "" } else { "s" });
+                    if a.undo.is_some() { w.flash_with_undo(&t, Undo::Edit { root: root2, token: a.undo, open: mine }, cx); } else { w.flash(&t, cx); }
+                    done(Ok(all), w, cx);
+                }
+            });
+        }).detach();
         n
+    }
+    /// Files a helper's edit moved, made or deleted: tabs and tree follow.
+    fn files_followed(&mut self, moved: &[(String, String)], made: &[String], gone: &[String], cx: &mut Context<Self>) {
+        for (a, b) in moved { self.files_moved(a, b, cx); }
+        if !gone.is_empty() { self.files_deleted(gone, cx); }
+        let dirs: Vec<String> = moved.iter().flat_map(|(a, b)| [a, b]).chain(made).chain(gone).filter_map(|p| p.rsplit_once('/').map(|x| x.0.to_string())).collect();
+        if !dirs.is_empty() { self.reload_dirs(&dirs); }
+        self.reload_clean(cx); self.refresh_git(); cx.notify();
+    }
+    /// Editors back to the text they had (path, before, after); one changed again since is left. How many were left.
+    fn texts_back(&mut self, list: Vec<(String, String, String)>, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let mut left = 0;
+        for (f, was, now) in list {
+            if self.editors.docs.get(&f).is_none_or(|d| d.state.read(cx).text().to_string() != now) { left += 1; continue }
+            if let Some(e) = lsp::text_change(&now, &was).and_then(|c| serde_json::from_value::<lsp_types::TextEdit>(json!({"range": c["range"], "newText": c["text"]})).ok()) { self.edit_buffer(&f, &[e], window, cx); }
+        }
+        left
+    }
+    /// Undo in the message after `edit_project`: files and texts back, all at once.
+    pub fn edit_undo(&mut self, root: String, token: Option<u64>, mut open: Vec<(String, String, String)>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |w, cx| {
+            let r = cx.background_executor().spawn(async move { token.map_or(Ok(Default::default()), |t| lsp_edit::undo(&root, t)) }).await;
+            let _ = w.update_in(cx, |w, window, cx| match r {
+                Err(e) => w.flash(&e, cx),
+                Ok((moved, mut left)) => {
+                    w.files_followed(&moved, &[], &[], cx);
+                    for m in open.iter_mut() { if let Some((_, to)) = moved.iter().find(|x| x.0 == m.0) { m.0 = to.clone(); } }
+                    let k = w.texts_back(open, window, cx); if k > 0 { left.push(format!("{k} open")); }
+                    w.flash(&if left.is_empty() { "Put back".to_string() } else { format!("Put back; changed again since and left: {}", left.join(", ")) }, cx);
+                }
+            });
+        }).detach();
+    }
+    /// `window/showDocument`: a web page in the browser, a file in its tab at its place. Whether it was shown.
+    fn show_for_helper(&mut self, p: &Value, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let uri = p["uri"].as_str().unwrap_or("");
+        if uri.starts_with("https://") || uri.starts_with("http://") { cx.open_url(uri); return true }
+        if !uri.starts_with("file://") || p["external"] == true { return false }
+        let f = lsp::path_of(uri); if !crate::core::remote::is_remote(&f) && !std::path::Path::new(&f).is_file() { return false }
+        let at = &p["selection"]["start"]; self.nav_record(cx);
+        self.jump_to(&f, Jump::At(at["line"].as_u64().unwrap_or(0) as usize + 1, at["character"].as_u64().unwrap_or(0) as u32), window, cx); true
     }
 }
 
@@ -598,13 +662,12 @@ impl Workspace {
         let Some(info) = lsp::lang_info(path) else { self.flash("No language helper for this file: no call hierarchy here (see Settings → Language servers)", cx); return };
         let Some(soon) = self.lsp.server_soon(&root, path, &self.lsp_tx) else { self.flash("The language helper is not running for this file (see the status bar)", cx); return };
         let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
-        let pos = lsp_pos(&text, off); let (t, p) = (text.to_string(), path.to_string());
+        let pos = lsp_pos(&text, off); let (t, p) = (lsp::Text::new(text.to_string()), path.to_string());
         let ask = cx.background_spawn(async move {
             let Some(srv) = soon.get().await else { return Err("The language helper did not start".to_string()) };
             if !srv.can("callHierarchyProvider") { return Err(format!("{} has no call hierarchy", srv.label)) }
-            srv.sync(&p, info.lang_id, &t);
-            match srv.request("textDocument/prepareCallHierarchy", json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}})).await {
-                Ok(Ok(v)) => Ok((srv, v.as_array().cloned().unwrap_or_default())), Ok(Err(e)) => Err(e), Err(_) => Err("the language helper stopped".into()) }
+            let v = srv.ask(&p, info.lang_id, &t, "textDocument/prepareCallHierarchy", json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}})).await?;
+            Ok((srv, v.as_array().cloned().unwrap_or_default()))
         });
         cx.spawn_in(window, async move |w, cx| {
             let r = ask.await;

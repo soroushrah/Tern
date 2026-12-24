@@ -70,11 +70,10 @@ impl Provider {
         let pos = lsp_pos(text, offset);
         let mut p = json!({"textDocument": {"uri": lsp::uri_of(&self.path)}, "position": {"line": pos.line, "character": pos.character}});
         if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
-        let (text, path, method) = (text.to_string(), self.path.clone(), method.to_string());
+        let (text, path, method) = (lsp::Text::new(text.to_string()), self.path.clone(), method.to_string());
         Some(cx.background_spawn(async move {
             let srv = soon.get().await.ok_or_else(|| anyhow::anyhow!("no language server"))?;
-            srv.sync(&path, lang_id, &text);
-            match srv.request(&method, p).await { Ok(Ok(v)) => Ok(v), Ok(Err(e)) => Err(anyhow::anyhow!(e)), Err(_) => Err(anyhow::anyhow!("server stopped")) }
+            srv.ask(&path, lang_id, &text, &method, p).await.map_err(|e| anyhow::anyhow!(e))
         }))
     }
 }
@@ -87,10 +86,10 @@ impl Provider {
         let pos = lsp_pos(text, offset);
         let mut p = json!({"textDocument": {"uri": lsp::uri_of(&self.path)}, "position": {"line": pos.line, "character": pos.character}});
         if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
-        let (text, path, method) = (text.to_string(), self.path.clone(), method.to_string());
+        let (text, path, method) = (lsp::Text::new(text.to_string()), self.path.clone(), method.to_string());
         Some(cx.background_spawn(async move {
             let mut out = vec![];
-            for s in list { s.sync(&path, lang_id, &text); if let Ok(Ok(v)) = s.request(&method, p.clone()).await { out.push(v); } }
+            for r in futures::future::join_all(list.iter().map(|s| s.ask(&path, lang_id, &text, &method, p.clone()))).await { if let Ok(v) = r { out.push(v); } }
             out
         }))
     }
@@ -201,12 +200,11 @@ impl InlayHintProvider for Provider {
         let win = hint_window(text.lines_len(), shown);
         self.hint_rows.set(Some(win.unwrap_or((0, text.lines_len()))));
         let (a, b) = match win { Some((r0, r1)) => (lsp_types::Position { line: r0 as u32, character: 0 }, lsp_pos(text, text.line_end_offset(r1.saturating_sub(1).min(text.lines_len().saturating_sub(1))))), None => (lsp_pos(text, range.start), lsp_pos(text, range.end)) };
-        let (t, path, rope) = (text.to_string(), self.path.clone(), text.clone());
+        let (t, path, rope) = (lsp::Text::new(text.to_string()), self.path.clone(), text.clone());
         cx.background_spawn(async move {
             let Some(srv) = soon.get().await else { return Ok(vec![]) };
             if !srv.can("inlayHintProvider") { return Ok(vec![]) }
-            srv.sync(&path, lang_id, &t);
-            let v = match srv.request("textDocument/inlayHint", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "range": {"start": a, "end": b}})).await { Ok(Ok(v)) => v, Ok(Err(e)) => return Err(anyhow::anyhow!(e)), Err(_) => return Ok(vec![]) };
+            let v = srv.ask(&path, lang_id, &t, "textDocument/inlayHint", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "range": {"start": a, "end": b}})).await.map_err(|e| anyhow::anyhow!(e))?;
             let mut hints: Vec<lsp_types::InlayHint> = serde_json::from_value(v).unwrap_or_default();
             for h in hints.iter_mut() { h.position = editor_pos(&rope, &h.position); }
             Ok(hints)
@@ -223,17 +221,16 @@ impl CodeActionProvider for Provider {
         let (a, b) = (lsp_pos(&text, range.start), lsp_pos(&text, range.end));
         // the problems on those lines go with the question (a server offers fixes for them)
         let diags: Vec<lsp_types::Diagnostic> = self.hub.file_diags(&self.path).into_iter().filter(|d| d.range.start.line <= b.line && d.range.end.line >= a.line).collect();
-        let (path, t, ws) = (self.path.clone(), text.to_string(), self.ws.clone());
+        let (path, t, ws) = (self.path.clone(), lsp::Text::new(text.to_string()), self.ws.clone());
         // (0.9.1) the file's other helpers (Ruff) answer too (ui/langextra.rs): "No quick fixes" only when none of them does
         let extras = !self.hub.extras(&self.root, &self.path, &self.tx).is_empty();
         window.spawn(cx, async move |cx| {
             let ask = cx.background_executor().spawn(async move {
                 let srv = soon.get().await.ok_or_else(|| anyhow::anyhow!("no language server"))?;
-                srv.sync(&path, lang_id, &t);
-                let v = match srv.request("textDocument/codeAction", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "range": {"start": a, "end": b}, "context": {"diagnostics": diags, "triggerKind": 1}})).await { Ok(Ok(v)) => v, Ok(Err(e)) => return Err(anyhow::anyhow!(e)), Err(_) => return Err(anyhow::anyhow!("server stopped")) };
+                let v = srv.ask(&path, lang_id, &t, "textDocument/codeAction", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "range": {"start": a, "end": b}, "context": {"diagnostics": diags, "triggerKind": 1}})).await.map_err(|e| anyhow::anyhow!(e))?;
                 Ok(code_actions_of(&v))
             });
-            let list = ask.await;
+            let list: anyhow::Result<Vec<CodeAction>> = ask.await;
             if !extras && list.as_ref().map(|l| l.is_empty()).unwrap_or(true) { let msg = match &list { Err(e) => e.to_string(), _ => "No quick fixes here".to_string() }; let _ = cx.update(|_, cx| ws.update(cx, |w, cx| w.flash(&msg, cx))); }
             list
         })
@@ -353,13 +350,12 @@ impl Workspace {
         let ask: Task<Vec<Spot>> = match srv {
             Some((soon, info)) => {
                 let pos = lsp_pos(&text, off);
-                let (t, p, r, wd) = (text.to_string(), path.to_string(), root.clone(), word.clone());
+                let (t, p, r, wd) = (lsp::Text::new(text.to_string()), path.to_string(), root.clone(), word.clone());
                 cx.background_spawn(async move {
                     // (a server being started is waited for here; none after all: the symbol reader)
                     let fallback = |t: &str| if wd.is_empty() { vec![] } else { defs_spots(lsp_files::definitions_at(&r, &p, t, pos.line, pos.character, &wd)) };
                     let Some(srv) = soon.get().await else { return fallback(&t) };
-                    srv.sync(&p, info.lang_id, &t);
-                    let s = match srv.request("textDocument/definition", json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}})).await { Ok(Ok(v)) => spots(&v), _ => vec![] };
+                    let s = match srv.ask(&p, info.lang_id, &t, "textDocument/definition", json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}})).await { Ok(v) => spots(&v), _ => vec![] };
                     // nothing from the server (still indexing, or it does not know): Tern's own readers
                     if s.is_empty() { fallback(&t) } else { s }
                 })
@@ -440,7 +436,17 @@ impl Workspace {
                 self.lang.report = None;
             }
             // a server asks the editor to change files (a quick fix's command)
-            Event::ApplyEdit(edit) => { self.lang.edits.push(edit); }
+            Event::ApplyEdit(edit, reply) => { self.lang.edits.push((edit, reply)); }
+            // (0.18.2) a page or a file it asks to show (with a window: draw_langs)
+            Event::Show(p, reply) => { self.lang.shows.push((p, reply)); }
+            // (its messages and how far it is are kept: Hub::said, Hub::message, Hub::reading. A question with choices is answered
+            // here as closed until the window shows them)
+            Event::Said(id) => { self.lsp.answer(id, None); return }
+            Event::Reading(_) => { self.redraw(crate::ui::parts::STATUS, cx); return }
+            Event::Refresh(key, what) => {
+                if what == "inlayHint" { let g = self.lsp.servers.lock().unwrap().get(&key).cloned(); if let Some(s) = g { for (p, d) in self.editors.docs.iter() { if s.has(p) { d.state.update(cx, |s, cx| s.refresh(cx)); } } } }
+                return
+            }
         }
         cx.notify();
     }
