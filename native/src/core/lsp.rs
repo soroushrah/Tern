@@ -843,7 +843,6 @@ impl Hub {
                 return
             }
             let mut cmd = Command::new(&start.bin); cmd.args(&start.args).current_dir(&folder).env("PATH", super::lsp_recipes::login_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-            super::still::still_in(&mut cmd, std::path::Path::new(&folder));
             for (k, v) in &start.env { cmd.env(k, v); }
             let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => { st(Status::Error(e.to_string())); return } };
             let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { let _ = child.kill(); st(Status::Error("no pipes to the server".into())); return };

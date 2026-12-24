@@ -157,7 +157,7 @@ const HELP: &str = "Tern Server: your projects, terminals and Claude Code on thi
   tern-server update               the newest version, checked and swapped in
   tern-server port <number>        the UDP port it listens on (default 47490)
   tern-server hooks <number>       the TCP port webhooks of automations come in on (default 47491)
-  tern-server browser on|off|update  a browser for Claude here (Playwright, headless): Claude opens and checks pages
+  tern-server browser on|off       a browser for Claude here (Playwright, headless): Claude opens and checks pages
   tern-server relays on|off        n0's lookup and relays (reachable by ID alone, and through firewalls)
   tern-server address <host:port>  the address put in pairing strings (a server behind NAT: its public one; auto: its own)
   tern-server run                  serve now, in this terminal (what the service runs)";
@@ -265,8 +265,10 @@ fn run() -> Result<(), String> {
     // runs (Agents → Runs): their queue and path move on here, with no device connected
     crate::core::remote::serverruns::start_beat(host.inner_arc());
     crate::core::remote::serverauto2::start_beat(host.inner_arc());
-    // Claude's browser: a new Tern brings a newer one; it is offered, never downloaded by itself (0.18.2)
-    if cfg.browser { match crate::core::browser::version_here() { None => log("Claude's browser is on but not installed: tern-server browser on"), Some(v) if v != crate::core::browser::PLAYWRIGHT_VERSION => log("Claude's browser has an update: tern-server browser update"), _ => {} } }
+    // Claude's browser is on, but it is the one of an older Tern: this one's is set up (the older goes on until then)
+    if cfg.browser && !crate::core::browser::current() {
+        std::thread::spawn(|| { eprintln!("tern: installing Chromium for Claude's browser (Playwright {})", crate::core::browser::PLAYWRIGHT_VERSION); match crate::core::browser::install(&|_| {}) { Ok(()) => eprintln!("tern: Claude's browser is ready"), Err(e) => eprintln!("tern: Claude's browser could not be installed: {e}") } });
+    }
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
     let _ = std::fs::write(dir().join("version"), crate::core::update::current());
     std::fs::write(pid_file(), std::process::id().to_string()).map_err(|e| e.to_string())?;
@@ -503,8 +505,7 @@ fn doctor() -> Result<(), String> {
 fn set_port(p: &str) -> Result<(), String> { let n: u16 = p.parse().map_err(|_| "tern-server port <1024–65535>".to_string())?; if n < 1024 { return Err("Use a port of 1024 or more".into()) } let mut c = load_cfg(); c.port = n; save_cfg(&c)?; println!("Port {n} (UDP). Restart Tern Server to use it: tern-server service restart"); Ok(()) }
 /// Turn Claude's browser on (Playwright's Chromium installed first) or off. New sessions get it.
 pub fn set_browser(on: bool, on_line: impl Fn(String)) -> Result<String, String> {
-    // (turning it on is the person's yes to it)
-    if on && !crate::core::browser::installed() { crate::core::installs::allow(&["browser"])?; crate::core::browser::install(&crate::core::installs::permit("browser")?, &Default::default(), &|l| on_line(l.to_string()))?; }
+    if on && !crate::core::browser::installed() { crate::core::browser::install(&|l| on_line(l.to_string()))?; }
     let mut c = load_cfg(); c.browser = on; save_cfg(&c)?;
     Ok(if on { format!("Claude has a browser here: sessions started from now on get it (headless Chromium, nothing kept). {}", if cfg!(target_os = "linux") { crate::core::browser::DEPS_HINT } else { "" }) } else { "Claude's browser is off here (from the next session on)".into() })
 }
@@ -512,10 +513,6 @@ fn browser_cmd(v: &str) -> Result<(), String> {
     match v {
         "on" => { println!("Installing Playwright's Chromium for Claude (as this user)…"); println!("{}", set_browser(true, |l| println!("  {l}"))?); Ok(()) }
         "off" => { println!("{}", set_browser(false, |_| {})?); Ok(()) }
-        "update" => {
-            if crate::core::browser::version_here().as_deref() == Some(crate::core::browser::PLAYWRIGHT_VERSION) { println!("Claude's browser is up to date."); return Ok(()) }
-            crate::core::installs::allow(&["browser"])?; crate::core::browser::install(&crate::core::installs::permit("browser")?, &Default::default(), &|l| println!("  {l}"))?; println!("Claude's browser is updated: sessions started from now on use it."); Ok(())
-        }
         _ => { let on = load_cfg().browser; println!("Claude's browser: {}{}", if on { "on" } else { "off" }, crate::core::browser::missing().map(|m| format!(" ({m})")).unwrap_or_default()); Ok(()) }
     }
 }

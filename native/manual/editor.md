@@ -318,15 +318,15 @@ A ▶ beside runnable code:
   LSP PHP, gopls Go, rust-analyzer Rust. A change made in this window is seen at once; one made elsewhere (Claude on the
   project's machine) within 20 seconds while a helper runs. In a project on another machine the choice and the
   runtime's version are read there.
-- **Asked first, always** (0.18.2): opening a file or a project installs nothing, however small. When a helper is missing, a bar above
+- **Asked first** (0.18.2): helpers, debuggers, formatters and database clients are extras; opening a file or a project installs none. The packages a project itself names (Rust crates, `@types`) are fetched by its helper as in any editor. When a helper is missing, a bar above
   the editor asks once per language: "This project uses PHP. Install PHP support?", with what comes, how big it is, from whom and its
   licence ("PHPantom 1.1.0 · 19 MB, 61 MB on disk · GitHub: PHPantom-dev · MIT"; "On <machine>" for a project elsewhere).
   "Install" installs that; "Choose…" shows everything there is for the language (the other engine, the debugger, the formatter) to tick;
   "Not now" is for this project (another project asks once); "Don't ask again" is for the language on that machine. After either the
-  status bar says "PHP: not installed": a tap on it asks again, "Install" next to it installs what is suggested. The yes
+  status bar says "PHP: not installed": a tap on it asks again, "Install" next to it (not while the bar asks) installs what is suggested. The yes
   is that machine's and counts for every project on it; a new version of a helper is asked again, never fetched by itself.
-- (0.18.2) A tool you need just now (Reformat Code's formatter, the Java debugger, Claude's browser on a server) is asked about in a
-  card: "Prettier is not installed. Install it?"; after Install what you asked for goes on by itself. A database type that needs a
+- (0.18.2) A tool you need just now (Reformat Code's formatter, the Java debugger) is asked about in a
+  card: "Prettier is not installed. Install it?" (one question at a time: the bar waits behind it); after Install what you asked for goes on by itself. A database type that needs a
   client (DuckDB, Oracle) has "Install" next to the error. A save that formats asks once ("Not now" is kept). On a machine with an older Tern,
   which would install by itself, the same question comes first and says "Its Tern is older: update Tern on <machine>".
 - Set up by Tern after your yes: the helper is installed where the project is, into `~/.tern/servers` (never system-wide, never with sudo): npm packages

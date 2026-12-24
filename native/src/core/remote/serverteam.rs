@@ -66,7 +66,7 @@ pub fn root_of(inner: &Inner, sid: &str) -> Option<String> {
 fn title_of(inner: &Inner, sid: &str) -> String {
     host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == sid).map(|e| if e.title.is_empty() { "a session".into() } else { e.title }).unwrap_or("a session".into())
 }
-fn notice(inner: &Inner, root: &str, title: &str, text: &str, sid: &str) {
+pub fn notice(inner: &Inner, root: &str, title: &str, text: &str, sid: &str) {
     let n = Notice { id: format!("n{}", crate::core::store::uid()), title: title.into(), text: text.chars().take(300).collect(), at: team::now(), sid: sid.into() };
     edit(inner, root, |st| st.notices.insert(0, n));
     host::notify_ui(inner, title, text);

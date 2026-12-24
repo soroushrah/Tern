@@ -1,7 +1,8 @@
 //! (0.18.2) The one place through which Tern puts a tool on a machine: language helpers, debuggers, formatters,
-//! database engines, Claude's browser, the Go tools, and new versions of all of them. **Nothing is downloaded or
+//! database engines, and new versions of them. They are extras: the licence is the person's own choice, and Tern stays
+//! light. (Not here: Claude's own work, Claude's browser, a project's own packages, which helpers fetch as they always do.) **Nothing is downloaded or
 //! installed without the person's yes:** the code that downloads (`http::download*`) and the code that runs a package
-//! manager (`lsp_recipes::install`, `browser::install`) want a `Permit`, and only `permit` here gives one, for a tool
+//! manager (`lsp_recipes::install`) want a `Permit`, and only `permit` here gives one, for a tool
 //! the person said yes to, in the version they said yes to. A new version is a new question.
 //!
 //! The answers are the machine's, in `~/.tern/installs.json` where the tools run: yes counts for every project there,
@@ -18,7 +19,7 @@ use std::sync::{Arc, Mutex};
 /// Settings' categories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Kind { Language, Runtime, Debugger, Formatter, Database, Browser }
+pub enum Kind { Language, Runtime, Debugger, Formatter, Database }
 /// One tool Tern can set up: which language's question it belongs to, and what the person is told before the yes.
 #[derive(Clone, Copy, Debug)]
 pub struct Part {
@@ -38,7 +39,7 @@ pub struct Part {
 const fn part(id: &'static str, lang: &'static str, kind: Kind, label: &'static str, version: &'static str, size: &'static str, from: &'static str, licence: &'static str) -> Part { Part { id, lang, kind, label, size, from, licence, version } }
 /// The languages (and the few things that are none) a question is about, by the name it says.
 pub const LANGS: &[(&str, &str)] = &[("php", "PHP"), ("ts", "TypeScript / JavaScript"), ("vue", "Vue"), ("svelte", "Svelte"), ("py", "Python"), ("go", "Go"), ("rs", "Rust"), ("java", "Java"), ("kt", "Kotlin"),
-    ("c", "C / C++"), ("web", "CSS, HTML and JSON"), ("yaml", "YAML"), ("sh", "Shell"), ("prettier", "Prettier"), ("duckdb", "DuckDB"), ("oracle", "Oracle"), ("browser", "Claude's browser")];
+    ("c", "C / C++"), ("web", "CSS, HTML and JSON"), ("yaml", "YAML"), ("sh", "Shell"), ("prettier", "Prettier"), ("duckdb", "DuckDB"), ("oracle", "Oracle")];
 use Kind::*;
 /// Everything Tern can set up. The sizes were measured on 2026-12-24 (what the servers send; an npm helper's folder).
 pub const PARTS: &[Part] = &[
@@ -76,7 +77,6 @@ pub const PARTS: &[Part] = &[
     part("golangci-lint", "go", Formatter, "golangci-lint", "2.16.0", "15 MB", "GitHub: golangci", "GPL-3.0"),
     part("duckdb", "duckdb", Database, "DuckDB", super::db::duckget::VERSION, "28 MB", "GitHub: DuckDB", "MIT"),
     part("oracle", "oracle", Database, "Oracle Instant Client", "basic light", "48 MB", "oracle.com", "Oracle Free Distribution"),
-    part("browser", "browser", Browser, "Chromium with Playwright", super::browser::PLAYWRIGHT_VERSION, "about 200 MB", "npm and Microsoft's Playwright", "Apache-2.0, BSD-3-Clause"),
 ];
 pub fn part_of(id: &str) -> Option<&'static Part> { PARTS.iter().find(|p| p.id == id) }
 /// A question's name ("PHP"); the key itself for an unknown one.
@@ -235,7 +235,6 @@ fn set_up(permit: &Permit, id: &str, root: &str, cancel: &AtomicBool, step: &dyn
     match id {
         "duckdb" => super::db::duckget::install(permit, cancel, step),
         "oracle" => super::db::ora::install(permit, cancel, step),
-        "browser" => super::browser::install(permit, cancel, step),
         _ => Err(format!("Tern has no tool \"{id}\"")),
     }
 }
@@ -245,7 +244,7 @@ fn set_up(permit: &Permit, id: &str, root: &str, cancel: &AtomicBool, step: &dyn
 /// others; this is what Remove takes away).
 pub fn ours(id: &str) -> bool {
     if let Some((r, dir)) = recipe(id) { return lsp_recipes::tern_copy(r, &dir).is_some() }
-    match id { "duckdb" => super::db::duckget::downloaded(), "oracle" => super::db::ora::client_installed(), "browser" => super::browser::installed(), _ => false }
+    match id { "duckdb" => super::db::duckget::downloaded(), "oracle" => super::db::ora::client_installed(), _ => false }
 }
 /// The version of Tern's copy ("" when it is not known: set up before 0.18.2 by a package manager).
 pub fn version_here(id: &str) -> Option<String> {
@@ -256,7 +255,7 @@ pub fn version_here(id: &str) -> Option<String> {
     if let Some((r, dir)) = recipe(id) { if let Ok(from) = std::fs::read_to_string(dir.join(lsp_recipes::own_folder(r)).join(lsp_recipes::COMPLETE)) { return Some(if from.contains(p.version) { p.version.into() } else { lsp_recipes::version_in(&from) }) } }
     // (one a package manager set up before 0.18.2 says it itself, when it can)
     if let Some(v) = recipe(id).and_then(|(r, dir)| lsp_recipes::version_of_copy(r, &dir)) { return Some(v) }
-    Some(match id { "duckdb" => super::db::duckget::version_here().unwrap_or_default(), "browser" => super::browser::version_here().unwrap_or_default(), _ => String::new() })
+    Some(match id { "duckdb" => super::db::duckget::version_here().unwrap_or_default(), _ => String::new() })
 }
 /// Take a tool of Tern's off this machine. The yes goes with it, and its language is not asked for again by itself
 /// (the status bar and Settings still offer it). The person's own copies are never touched.
@@ -264,7 +263,7 @@ pub fn remove(id: &str) -> Result<(), String> {
     let p = part_of(id).ok_or_else(|| format!("Tern has no tool \"{id}\""))?;
     if state(id).state == "running" { return Err(format!("{} is being set up: cancel that first", p.label)) }
     if let Some((r, dir)) = recipe(id) { lsp_recipes::uninstall(r, &dir)?; }
-    else { match id { "duckdb" => super::db::duckget::remove()?, "oracle" => super::db::ora::remove()?, "browser" => super::browser::remove()?, _ => {} } }
+    else { match id { "duckdb" => super::db::duckget::remove()?, "oracle" => super::db::ora::remove()?, _ => {} } }
     jobs(|m| m.remove(id));
     change(|b| { b.yes.remove(id); b.have.remove(id); b.engine.retain(|_, e| e != id); b.never.insert(p.lang.into()); })
 }
@@ -294,7 +293,7 @@ pub fn list(root: &str, java_home: &str) -> Value {
             Debugger => { let id = super::dap_adapters::ADAPTERS.iter().find(|a| a.recipe.id == p.id).map_or("", |a| a.id); yours(&of(&debug, "id", id)["found"]) }
             Runtime => lsp_recipes::go_for(&lsp_recipes::Runtime { min: (1, 21), ..lsp_recipes::GO }, "gopls", &path).ok().filter(|_| v["here"].is_null()).map(|p| p.to_string_lossy().into()),
             Formatter if p.id == super::golint::ID => { v["no_need"] = json!(!super::golint::wanted(root)); lsp_recipes::on_path(&path, p.id).filter(|_| v["here"].is_null()).map(|p| p.to_string_lossy().into()) }
-            Database | Formatter | Browser => None,
+            Database | Formatter => None,
         };
         if let Some(m) = mine { v["yours"] = json!(m); }
         v
@@ -335,7 +334,7 @@ fn needed(root: &str, lang: &str) -> Vec<&'static str> {
     if lang == "go" { let path = super::runtimes::path_with(root, &lsp_recipes::login_path()); let any = lsp_recipes::Runtime { min: (1, 21), ..lsp_recipes::GO }; if lsp_recipes::go_for(if out.is_empty() { &any } else { &lsp_recipes::GO }, "gopls", &path).is_err() { out.insert(0, "go-sdk"); } }
     if lang == "go" && super::golint::wanted(root) && super::golint::program(&super::runtimes::path_with(root, &lsp_recipes::login_path())).is_none() { out.push(super::golint::ID); }
     if lang == "py" && lsp_recipes::wants_django_types(root) { out.push("django-stubs"); }
-    match lang { "duckdb" if !super::db::duckget::installed() => out.push("duckdb"), "oracle" if !super::db::ora::client_ready() => out.push("oracle"), "browser" if !super::browser::installed() => out.push("browser"), _ => {} }
+    match lang { "duckdb" if !super::db::duckget::installed() => out.push("duckdb"), "oracle" if !super::db::ora::client_ready() => out.push("oracle"), _ => {} }
     out
 }
 
@@ -457,7 +456,7 @@ mod tests {
         }
         for p in PARTS {
             assert!(LANGS.iter().any(|l| l.0 == p.lang), "{}: no question \"{}\"", p.id, p.lang);
-            assert!(recipe(p.id).is_some() || ["duckdb", "oracle", "browser"].contains(&p.id), "{} cannot be set up", p.id);
+            assert!(recipe(p.id).is_some() || ["duckdb", "oracle"].contains(&p.id), "{} cannot be set up", p.id);
             assert_eq!(PARTS.iter().filter(|q| q.id == p.id).count(), 1);
         }
     }
@@ -551,7 +550,7 @@ mod tests {
     }
 
     /// **The owner's strictest rule:** no code downloads or installs a tool past this module. The compiler holds most of
-    /// it (`http::download*`, `lsp_recipes::install`, `browser::install` want a `Permit`); this looks for a new way
+    /// it (`http::download*`, `lsp_recipes::install` want a `Permit`); this looks for a new way
     /// around: a package manager or a downloader started from any other file. A place that only shows a command to the
     /// person, or runs the one they pressed in a terminal they see, is on the list with its reason.
     #[test]
@@ -560,7 +559,7 @@ mod tests {
         const KNOWN: &[(&str, &str)] = &[
             ("core/installs.rs", "the gate"),
             ("core/lsp_recipes.rs", "its package managers: `install` wants the Permit"),
-            ("core/browser.rs", "`install` wants the Permit; Claude's session runs Tern's own copy"),
+            ("core/browser.rs", "part of turning Claude's browser on, no extra"),
             ("core/dap_adapters.rs", "recipes; the words of what to do by hand"),
             ("core/files/formatters.rs", "recipes"),
             ("core/update.rs", "Update Tern: the person's click"), ("core/server_svc.rs", "Tern Server's own update: asked for, or Settings' switch"),

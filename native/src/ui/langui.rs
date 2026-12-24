@@ -238,7 +238,7 @@ impl Workspace {
             let r2 = root.clone();
             return Some(div().flex().items_center().gap(px(8.)).child(div().id("st-lsp").relative().child(probe("st-lsp")).cursor_pointer().flex().items_center().gap(px(8.)).hover(|s| s.text_color(t.tx)).child(div().size(px(7.)).rounded(px(4.)).bg(t.fa)).child(format!("{}: not installed", crate::core::installs::lang_name(lang)))
                     .on_click(cx.listener(move |w, _, _, cx| w.inst_ask(&root, lang, None, true, None, cx))))
-                .child(div().id("st-lsp-install").relative().child(probe("st-lsp-install")).cursor_pointer().px(px(8.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(12.)).child("Install").on_click(cx.listener(move |w, _, _, cx| w.inst_quick(&r2, lang, cx)))).into_any_element())
+                .when(!self.inst_asks(lang), |d| d.child(div().id("st-lsp-install").relative().child(probe("st-lsp-install")).cursor_pointer().px(px(8.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(12.)).child("Install").on_click(cx.listener(move |w, _, _, cx| w.inst_quick(&r2, lang, cx))))).into_any_element())
         }
         let dot = match &st { Some(Status::Running) => t.green, Some(Status::Starting | Status::Installing(_)) => t.amber, Some(Status::Missing(_) | Status::Error(_)) => t.red, _ => t.fa };
         let tail = match &st { Some(Status::Missing(_)) => " · not installed".to_string(), Some(Status::Starting) => " · starting".into(), Some(Status::Installing(_)) => " · installing…".into(), Some(Status::Error(_)) => " · error".into(), Some(Status::Off) => " · off".into(), _ => String::new() };

@@ -31,7 +31,7 @@ is the Tern app started as `Tern --server`.
 ## A browser for Claude (0.7.1)
 
 - `tern-server browser on` (or the globe's menu → the server's "Browser off" chip, owners only; or ask Claude:
-  `tern_remote` op browser; when its Chromium is not there yet, (0.18.2) Tern asks you first, with its size, also when Claude turned it on) gives every Claude session started there a browser, also the ones the server starts
+  `tern_remote` op browser) gives every Claude session started there a browser, also the ones the server starts
   itself (automations, team tasks): Microsoft's Playwright MCP 0.0.87 with Playwright's own headless Chromium (the
   versions Tern was tested with, not "latest"), its profile in memory (no logins or cookies kept); snapshots and
   screenshots go to a temporary folder (`/tmp/tern-browser`), not the project. Claude opens pages, clicks, fills forms
@@ -40,10 +40,9 @@ is the Tern app started as `Tern --server`.
   trust (your own app, its staging, documentation).
 - Needs Node.js 20 or newer. Turning it on installs Playwright and its Chromium as the server's user, into Tern's own
   folder there (a minute or two;
-  from a device it goes on in the background and a notice says when it is ready; (0.18.2) a Tern update
-  that brings a newer Playwright downloads nothing by itself: the installed one goes on, `tern-server browser update`
-  installs the new one; Claude always runs Tern's copy, which never downloads anything: when it is gone, the browser is
-  "not installed" until you turn it on again, also once after the update to 0.18.2). On Linux Chromium also needs
+  from a device it goes on in the background and a notice says when it is ready). A Tern update that brings a newer
+  Playwright sets that one up by itself when the server starts; the one before goes on until then. (0.18.2) Claude runs
+  the copy in Tern's folder, so a session never starts with a download. On Linux Chromium also needs
   system libraries: `tern-server doctor` names the missing ones, and they are installed once as root with
   `sudo npx playwright@1.66.0-alpha-2026-12-10 install-deps chromium` (Tern never runs sudo). `tern-server browser off` turns it off; `tern-server browser` and `tern-server doctor` say its state.
 - Sessions already running keep what they had: the next start gets it (or loses it).

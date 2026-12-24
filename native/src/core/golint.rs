@@ -59,8 +59,7 @@ fn lint_with(bin: &Path, path_env: &str, root: &str, dir: &Path, config: &Path) 
     let half = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
     let me = newest(root, true);
     let mut c = Command::new(bin);
-    // (no other Go is fetched for a project that wants a newer one: it is said)
-    super::still::still_in(&mut c, module).arg("run").args(form).args(["--issues-exit-code=0", "--allow-parallel-runners"]).arg(format!("--concurrency={half}")).arg(&package)
+    c.arg("run").args(form).args(["--issues-exit-code=0", "--allow-parallel-runners"]).arg(format!("--concurrency={half}")).arg(&package)
         .current_dir(module).env("PATH", path_env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     std::os::unix::process::CommandExt::process_group(&mut c, 0);
     let mut child = c.spawn().map_err(|e| format!("{}: {e}", bin.display()))?;
@@ -119,7 +118,7 @@ mod tests {
     fn program_in(d: &Path, body: &str) -> PathBuf { use std::os::unix::fs::PermissionsExt; let p = d.join(ID); std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap(); std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); p }
     fn project(n: &str) -> (PathBuf, PathBuf, String) {
         let d = std::env::temp_dir().join(format!("tern-golint-{n}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); let root = d.join("proj"); std::fs::create_dir_all(root.join("svc/api")).unwrap(); let bin = d.join("bin"); std::fs::create_dir_all(&bin).unwrap();
-        for (f, t) in [(".golangci.yml", "version: \"2\"\n"), ("svc/go.mod", "module x\n\ngo 1.999.0\n"), ("svc/api/a.go", "package api\n\nfunc f() { /* ü */ open(\"x\") }\n"), ("svc/api/b.go", "package api\n")] { std::fs::write(root.join(f), t).unwrap(); }
+        for (f, t) in [(".golangci.yml", "version: \"2\"\n"), ("svc/go.mod", "module x\n"), ("svc/api/a.go", "package api\n\nfunc f() { /* ü */ open(\"x\") }\n"), ("svc/api/b.go", "package api\n")] { std::fs::write(root.join(f), t).unwrap(); }
         (d, bin, root.to_string_lossy().to_string())
     }
     /// Only a project with its config, only the saved file's package; names from the module or from the config's folder; columns are
@@ -127,7 +126,7 @@ mod tests {
     #[test]
     fn a_saved_files_package_is_checked_with_the_projects_config() {
         let (d, bin, root) = project("runs"); let dir = Path::new(&root).join("svc/api"); let conf = config_of(&root, &dir).unwrap(); let log = d.join("log");
-        let answer = |v: &str| program_in(&{ let b = bin.join(v); std::fs::create_dir_all(&b).unwrap(); b }, &format!("if [ \"$1\" = version ]; then echo 'golangci-lint has version {v} built'; exit; fi\necho \"$PWD $* $GOTOOLCHAIN\" > '{}'\necho '0 issues.'\ncat <<'X'\n{}\nX\n", log.display(), json!({"Issues": [
+        let answer = |v: &str| program_in(&{ let b = bin.join(v); std::fs::create_dir_all(&b).unwrap(); b }, &format!("if [ \"$1\" = version ]; then echo 'golangci-lint has version {v} built'; exit; fi\necho \"$PWD $*\" > '{}'\necho '0 issues.'\ncat <<'X'\n{}\nX\n", log.display(), json!({"Issues": [
             {"FromLinter": "errcheck", "Text": "not checked", "Pos": {"Filename": if v.starts_with('2') { "svc/api/a.go" } else { "api/a.go" }, "Line": 3, "Column": 21}}, {"FromLinter": "typecheck", "Text": "undefined", "Pos": {"Filename": "api/a.go", "Line": 3, "Column": 1}},
             {"FromLinter": "gofmt", "Severity": "error", "Text": "format", "Pos": {"Filename": "api/b.go", "Line": 1}}, {"FromLinter": "x", "Text": "elsewhere", "Pos": {"Filename": "other/c.go", "Line": 1}}]})));
         for (v, form) in [("2.16.0", "--output.json.path=stdout"), ("1.64.8", "--out-format=json")] {
@@ -135,7 +134,7 @@ mod tests {
             assert_eq!(l.iter().map(|p| (p.0.rsplit('/').next().unwrap(), p.1.len())).collect::<Vec<_>>(), [("a.go", 1), ("b.go", 1)], "{r}");
             let (a, b) = (&l[0].1[0], &l[1].1[0]); assert_eq!((a.range.start.character, a.range.end.character, a.severity, a.source.as_deref()), (19, 23, Some(DiagnosticSeverity::WARNING), Some("errcheck")));
             assert_eq!((b.range.start.character, b.range.end.character, b.severity), (0, 11, Some(DiagnosticSeverity::ERROR)));
-            let said = std::fs::read_to_string(&log).unwrap(); assert!(said.contains("/svc run ") && said.contains(form) && said.contains(" ./api local"), "{said}");
+            let said = std::fs::read_to_string(&log).unwrap(); assert!(said.contains("/svc run ") && said.contains(form) && said.contains(" ./api"), "{said}");
         }
         let bad = program_in(&bin, "echo 'level=error msg=\"unsupported version of the configuration\"' >&2; exit 3\n"); assert_eq!(lint_with(&bad, "/usr/bin:/bin", &root, &dir, &conf).unwrap_err(), "golangci-lint: unsupported version of the configuration");
         std::fs::remove_file(conf).unwrap(); assert!(config_of(&root, &dir).is_none() && !wanted(&root)); assert_eq!(lint_here(&root, &dir.join("a.go").to_string_lossy()), Ok(Value::Null));

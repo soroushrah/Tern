@@ -679,24 +679,8 @@ impl Workspace {
             }).detach();
         }
     }
-    /// Turn Claude's browser on a server on or off (it installs there first: a minute).
+    /// Turn Claude's browser on a server on or off (its Chromium is set up there first: a minute).
     pub fn remote_browser(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
-        if !on { return self.remote_browser_set(id, false, cx) }
-        // (0.18.2) its Chromium is installed only after a yes: asked when it is not there
-        let (missing, i2) = (self.remote_browser_missing(id, cx), id.to_string());
-        cx.spawn(async move |w, cx| { let missing = missing.await; let _ = w.update(cx, |w, cx| match missing {
-            Ok(true) => { w.remote.menu = false; w.remote_browser_ask(&i2, cx); } Ok(false) => w.remote_browser_set(&i2, true, cx), Err(e) => w.flash(&e, cx) }); }).detach();
-    }
-    /// Whether its Chromium is still to be installed there.
-    pub fn remote_browser_missing(&self, id: &str, cx: &mut Context<Self>) -> gpui_kit::Task<Result<bool, String>> {
-        let (ask, root) = (self.inst.ask.clone(), remote::join(id, "/"));
-        cx.background_executor().spawn(async move { ask(&root, "question", serde_json::json!({"lang": "browser", "id": "browser", "again": true})).map(|q| !q.is_null()) })
-    }
-    /// The question before it is installed there; after the yes it is turned on.
-    pub fn remote_browser_ask(&mut self, id: &str, cx: &mut Context<Self>) {
-        let i2 = id.to_string(); self.inst_ask(&remote::join(id, "/"), "browser", Some("browser"), true, Some(Box::new(move |w, _, cx| w.remote_browser_set(&i2, true, cx))), cx);
-    }
-    fn remote_browser_set(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
         self.flash(if on { "Turning on Claude's browser there…" } else { "Turning off Claude's browser there…" }, cx);
         let i2 = id.to_string();
         cx.spawn(async move |w, cx| {

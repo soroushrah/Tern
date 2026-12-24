@@ -40,7 +40,7 @@ fn toast(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> String { cx.read(|c
 #[gpui_kit::test]
 fn a_language_is_asked_about_before_anything_is_installed(cx: &mut TestAppContext) {
     let (h, ws, f, root) = php_project(cx, "ask", 1440., Book { question: php(), ..Default::default() });
-    soon(cx, h, "inst-bar"); assert!(["inst-go", "inst-choose", "inst-later", "inst-never", "st-lsp-install"].iter().all(|n| drawn(n)));
+    soon(cx, h, "inst-bar"); assert!(["inst-go", "inst-choose", "inst-later", "inst-never", "st-lsp"].iter().all(|n| drawn(n)) && !drawn("st-lsp-install"), "one offer");
     assert_eq!(cx.read(|cx| ws.read(cx).inst.qs.iter().map(|q| (q.name.clone(), q.pick.clone())).collect::<Vec<_>>()), [("PHP".to_string(), vec!["phpantom".to_string()])]);
     assert!(asked(&f, "answer").is_empty(), "nothing without a click");
     // asked once, however often the helper is missing
@@ -53,6 +53,38 @@ fn a_language_is_asked_about_before_anything_is_installed(cx: &mut TestAppContex
     for id in ["intelephense", "php-debug"] { f.lock().unwrap().states.insert(id.into(), json!({"state": "done"})); }
     wait_for(cx, h, "done", |cx| { cx.executor().advance_clock(std::time::Duration::from_millis(100)); cx.read(|cx| ws.read(cx).inst.runs.is_empty()) });
     assert_eq!(toast(cx, &ws), "Intelephense, PHP Debug installed"); let _ = std::fs::remove_dir_all(&root);
+}
+/// Every language and every kind of tool: one question on the screen, never two. A card hides the bar; the card of the
+/// language itself takes its place, a tool's gives it back; what is being installed is not asked about again.
+#[gpui_kit::test]
+fn one_install_question_at_a_time(cx: &mut TestAppContext) {
+    let (h, ws, f, root) = php_project(cx, "one", 1440., Book::default());
+    let ask = |cx: &mut TestAppContext, lang: &str, id: Option<&str>, again: bool| { let n = asked(&f, "question").len();
+        let mut parts: Vec<Value> = installs::PARTS.iter().filter(|p| p.lang == lang).map(|p| part(p.id, false)).collect(); let i = parts.iter().position(|p| id.is_none_or(|i| p["id"] == i)).unwrap(); parts[i]["suggested"] = json!(true);
+        f.lock().unwrap().question = json!({"lang": lang, "name": installs::lang_name(lang), "parts": parts});
+        cx.update(|cx| ws.update(cx, |w, cx| w.inst_ask(&root, lang, id, again, None, cx))); wait_for(cx, h, "asked", |_| asked(&f, "question").len() > n); cx.run_until_parked(); clear_probes(); frame(cx, h) };
+    // (the open file is PHP: the status bar has no Install of its own while PHP is asked about)
+    let shown = |cx: &mut TestAppContext| { clear_probes(); frame(cx, h); assert!(!(drawn("st-lsp-install") && cx.read(|cx| ws.read(cx).inst_asks("php"))), "the status bar offers it a second time"); (drawn("inst-bar"), drawn("inst-card")) };
+    let clear = |cx: &mut TestAppContext| cx.update(|cx| ws.update(cx, |w, _| { w.inst.qs.clear(); w.inst.dlg = None; w.inst.runs.clear(); }));
+    wait_for(cx, h, "PHP is asked about", |_| !asked(&f, "question").is_empty());
+    let mut langs: Vec<&str> = installs::PARTS.iter().map(|p| p.lang).collect(); langs.dedup();
+    for lang in langs {
+        // the language's own card, before and after its bar; Esc answers it for now
+        clear(cx); ask(cx, lang, None, false); assert_eq!(shown(cx), (true, false), "{lang}"); ask(cx, lang, None, true); assert_eq!(shown(cx), (false, true), "{lang}"); ask(cx, lang, None, false); assert_eq!(shown(cx), (false, true), "{lang}");
+        press(cx, h, "escape"); assert_eq!(shown(cx), (false, false), "{lang}: closed");
+        // the bar's yes: not asked about again while it comes
+        ask(cx, lang, None, false); click(cx, h, "inst-go"); ask(cx, lang, None, false); assert_eq!(shown(cx), (false, false), "{lang}: it comes already");
+    }
+    for p in installs::PARTS.iter() {
+        clear(cx); ask(cx, "php", None, false); ask(cx, p.lang, Some(p.id), true); assert_eq!(shown(cx), (false, true), "{}", p.id);
+        press(cx, h, "escape"); assert_eq!(shown(cx), (true, false), "{}: the language's question is back", p.id);
+        ask(cx, p.lang, Some(p.id), true); click(cx, h, "inst-go"); let first = installs::PARTS.iter().find(|x| x.lang == "php").unwrap().id; let group = |id: &str| crate::core::lsp_recipes::recipe_id(id).map(|r| r.group); // (of two engines for a language one is enough)
+        assert_eq!(shown(cx), (group(p.id) != group(first), false), "{}: installed for the tool, so not asked for the language", p.id);
+        clear(cx);
+    }
+    // a file that is formatted when it is saved does not take the place of a card
+    ask(cx, "duckdb", Some("duckdb"), true); ask(cx, "prettier", Some("prettier"), false); assert_eq!(cx.read(|cx| ws.read(cx).inst.dlg.as_ref().map(|q| q.lang.clone())), Some("duckdb".into()));
+    let _ = std::fs::remove_dir_all(&root);
 }
 /// "Not now" goes to the machine and leaves "PHP: not installed" in the status bar, whose Install takes what is suggested; a
 /// failure comes back with its reason and Try again; Cancel ends it. In the smallest window too.
@@ -99,14 +131,14 @@ fn a_database_offers_what_it_needs(cx: &mut TestAppContext) {
 fn settings_has_every_tool_and_what_can_be_done_with_it(cx: &mut TestAppContext) {
     let row = |id: &str, more: Value| { let mut v = part(id, false); for (k, x) in more.as_object().unwrap() { v[k] = x.clone(); } v };
     let list = json!([row("phpantom", json!({"here": "1.1.0", "used": true, "chosen": true})), row("intelephense", json!({"yours": "/opt/homebrew/bin/intelephense"})), row("laravel-lsp", json!({"no_need": true})), row("gopls", json!({"here": "0.20.0", "update": true, "used": true})),
-        row("codelldb", json!({})), row("prettier", json!({"job": {"state": "failed", "error": "No Node"}})), row("duckdb", json!({"here": "1.0.0"})), row("browser", json!({}))]);
+        row("codelldb", json!({})), row("prettier", json!({"job": {"state": "failed", "error": "No Node"}})), row("duckdb", json!({"here": "1.0.0"}))]);
     for width in [1440., 800.] {
         let (h, ws, f, root) = php_project(cx, &format!("set{width}"), width, Book { list: list.clone(), ..Default::default() });
         cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "lsp".into(); } })).unwrap();
         soon(cx, h, "tool-phpantom");
-        for id in ["gopls", "codelldb", "prettier", "duckdb", "browser", "laravel-lsp"] { assert!(drawn(&format!("tool-state-{id}")), "{id}"); }
+        for id in ["gopls", "codelldb", "prettier", "duckdb", "laravel-lsp"] { assert!(drawn(&format!("tool-state-{id}")), "{id}"); }
         for l in ["Suggestions while typing", "Parameter help", "Inlay hints", "PHP engine", "Python: type problems", "Go: inlay hints", "Go: build tags", "Rust: check with Clippy"] { assert!(drawn(&format!("set-ctl:{l}")), "{l}"); }
-        assert!(drawn("tool-go-gopls") && drawn("tool-go-codelldb") && !drawn("tool-go-phpantom") && !drawn("tool-go-intelephense") && !drawn("tool-more-browser"), "Update, Install; what is here has none");
+        assert!(drawn("tool-go-gopls") && drawn("tool-go-codelldb") && !drawn("tool-go-phpantom") && !drawn("tool-go-intelephense") && !drawn("tool-more-codelldb"), "Update, Install; what is here has none");
         if width < 1000. { let _ = std::fs::remove_dir_all(&root); continue }
         click(cx, h, "seg-sugg-Off"); click(cx, h, "seg-pyall-All"); assert!(cx.read(|cx| { let s = &ws.read(cx).saved.settings; !s.suggest_typing && s.py_all }));
         click(cx, h, "seg-engine-php-Intelephense"); assert_eq!(asked(&f, "engine")[0]["id"], "intelephense"); assert!(asked(&f, "answer").is_empty());
@@ -117,23 +149,21 @@ fn settings_has_every_tool_and_what_can_be_done_with_it(cx: &mut TestAppContext)
         soon(cx, h, "tool-go-phpantom"); click(cx, h, "tool-go-phpantom"); assert!(cx.read(|cx| ws.read(cx).saved.settings.lsp_off.is_empty()), "Turn on");
         soon(cx, h, "tool-more-phpantom"); click(cx, h, "tool-more-phpantom"); clear_probes(); frame(cx, h); click(cx, h, "tool-more-phpantom:remove"); assert_eq!(asked(&f, "remove")[0]["id"], "phpantom");
         press(cx, h, "cmd-a"); input(cx, h, "gopls"); soon(cx, h, "tool-go-gopls"); wait_for(cx, h, "only it", |cx| !seen(cx, h, "tool-phpantom")); click(cx, h, "tool-go-gopls"); assert_eq!(asked(&f, "answer")[0]["ids"], json!(["gopls"]));
-        press(cx, h, "cmd-a"); input(cx, h, "chromium"); soon(cx, h, "tool-browser"); assert!(!drawn("tool-phpantom") && !drawn("set-ctl:Inlay hints")); input(cx, h, "zzz"); assert!(!seen(cx, h, "tool-browser")); soon(cx, h, "tools-none"); let _ = std::fs::remove_dir_all(&root);
+        press(cx, h, "cmd-a"); input(cx, h, "vadimcn"); soon(cx, h, "tool-codelldb"); assert!(!drawn("tool-phpantom") && !drawn("set-ctl:Inlay hints")); input(cx, h, "zzz"); assert!(!seen(cx, h, "tool-codelldb")); soon(cx, h, "tools-none"); let _ = std::fs::remove_dir_all(&root);
     }
 }
 
-/// Claude turns its browser on for a server: when it is not installed there the person is asked, Claude is told so, and
-/// nothing goes to the server before the yes. A server that cannot be asked gets nothing either.
+/// Claude's browser on a server is no extra: turned on by a tap or by Claude, Tern asks nothing and goes on with it.
 #[gpui_kit::test]
-fn claude_turning_on_a_servers_browser_asks_the_person(cx: &mut TestAppContext) {
-    let (h, ws, f, root) = php_project(cx, "claude-browser", 1200., Book { question: json!({"lang": "browser", "name": "Claude's browser", "parts": [part("browser", true)]}), ..Default::default() });
-    let id = "ab".repeat(32);
-    let turn = |cx: &mut TestAppContext| { let (n, rx) = crate::core::db::mcp::test_request(); let rx = std::cell::RefCell::new(rx); let got = std::cell::RefCell::new(None); let req = json!({"tool": "tern_remote", "args": {"op": "browser", "machine": id, "on": true}});
+fn a_servers_browser_is_turned_on_with_no_question(cx: &mut TestAppContext) {
+    let (h, ws, _, root) = php_project(cx, "claude-browser", 1200., Book::default()); let id = "ab".repeat(32);
+    cx.update(|cx| ws.update(cx, |w, _| { w.inst.qs.clear(); w.inst.ask = Arc::new(|_, f, _| panic!("asked {f}")); }));
+    for on in [true, false] {
+        let (n, rx) = crate::core::db::mcp::test_request(); let rx = std::cell::RefCell::new(rx); let got = std::cell::RefCell::new(None); let req = json!({"tool": "tern_remote", "args": {"op": "browser", "machine": id, "on": on}});
         cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.tern_request(n, req, window, cx))).unwrap();
-        wait_for(cx, h, "Claude's answer", |_| { let r = rx.borrow_mut().try_recv().ok(); let any = r.is_some(); *got.borrow_mut() = r; any }); got.into_inner().unwrap() };
-    let said = turn(cx).unwrap(); assert!(said.contains("not installed") && said.contains("asks the user"), "{said}");
-    soon(cx, h, "inst-card"); assert!(drawn("inst-go")); assert!(asked(&f, "answer").is_empty(), "nothing without the person");
-    cx.update(|cx| ws.update(cx, |w, _| { w.inst.dlg = None; w.inst.ask = Arc::new(|_, _, _| Err("not connected".into())); })); assert_eq!(turn(cx), Err("not connected".to_string()));
-    // turning it off asks nothing
-    cx.update(|cx| ws.update(cx, |w, cx| { w.inst.ask = Arc::new(|_, f, _| panic!("asked {f}")); w.remote_browser(&id, false, cx); })); frame(cx, h); assert!(!seen(cx, h, "inst-card"));
+        wait_for(cx, h, "Claude's answer", |_| { let r = rx.borrow_mut().try_recv().ok(); let any = r.is_some(); *got.borrow_mut() = r; any });
+        // (it went to the machine, which is not there in a test)
+        assert!(got.into_inner().unwrap().is_err()); cx.update(|cx| ws.update(cx, |w, cx| w.remote_browser(&id, on, cx))); assert!(!seen(cx, h, "inst-card") && !drawn("inst-bar"));
+    }
     let _ = std::fs::remove_dir_all(&root);
 }

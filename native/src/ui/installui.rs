@@ -53,6 +53,12 @@ impl Q {
     fn says(&self) -> String {
         match self.tool.as_deref().and_then(|i| self.part(i)) { Some(p) => format!("{} is not installed. Install it?", text(p, "label")), None => format!("This project uses {n}. Install {n} support?", n = self.name) }
     }
+    /// These tools are taken care of elsewhere (an engine for all of its language's): the question is about the others.
+    fn without(&mut self, ids: &[String]) {
+        let group = |id: &str| crate::core::lsp_recipes::recipe_id(id).map(|r| r.group); let done: Vec<&str> = ids.iter().filter_map(|i| group(i)).collect();
+        let gone = |id: &str| ids.iter().any(|i| i == id) || group(id).is_some_and(|g| done.contains(&g));
+        self.pick.retain(|p| !gone(p)); self.parts.retain(|p| !gone(text(p, "id")));
+    }
     /// A tool in or out of what is installed; of two engines for the same language one is chosen.
     fn toggle(&mut self, id: &str) {
         if let Some(i) = self.pick.iter().position(|x| x == id) { self.pick.remove(i); return }
@@ -77,8 +83,15 @@ impl Workspace {
             match got {
                 Err(e) => { if again { w.flash(&e, cx); } return }
                 Ok(v) => match Q::read(&v, &r, i, again, then) {
-                    Some(q) if q.card => { w.inst.qs.retain(|x| (&x.root, &x.lang) != (&r, &l)); w.inst.dlg = Some(q) }
-                    Some(q) => { w.inst.qs.retain(|x| (&x.root, &x.lang) != (&r, &l)); w.inst.qs.insert(0, q); }
+                    // one question at a time: a card over the bar hides it, and takes its place when both ask about the language.
+                    // (a save that formats does not take the place of a card the person opened)
+                    Some(q) if q.card => { if !again && w.inst.dlg.is_some() { return } if q.tool.is_none() { w.inst.qs.retain(|x| (&x.root, &x.lang) != (&r, &l)); } w.inst.dlg = Some(q) }
+                    Some(mut q) => {
+                        if w.inst.dlg.as_ref().is_some_and(|d| d.tool.is_none() && d.root == r && d.lang == l) { return }
+                        // (what is being installed already is not asked about)
+                        for x in w.inst.runs.iter().filter(|x| x.q.root == r) { q.without(&x.q.pick); } if q.pick.is_empty() { return }
+                        w.inst.qs.retain(|x| (&x.root, &x.lang) != (&r, &l)); w.inst.qs.insert(0, q);
+                    }
                     // (it came here meanwhile: with brew, or from another window)
                     None => { if again { w.lsp.tools_changed(&r, &w.lsp_tx); w.inst.list = None; w.flash("Nothing is missing here", cx); } return }
                 },
@@ -111,6 +124,7 @@ impl Workspace {
     pub fn inst_go(&mut self, mut q: Q, cx: &mut Context<Self>) {
         if q.pick.is_empty() { return }
         q.error = None; self.inst.next += 1; let id = self.inst.next;
+        self.inst.qs.retain_mut(|x| x.root != q.root || { x.without(&q.pick); !x.pick.is_empty() });
         let (ask, root, lang, ids) = (self.inst.ask.clone(), q.root.clone(), q.lang.clone(), q.pick.clone());
         let said = q.chosen().map(|p| text(p, "label").to_string()).collect::<Vec<_>>().join(", ");
         self.inst.runs.push(Run { id, q, step: format!("Installing {said}…") }); self.inst.list = None; self.redraw(CENTER.and(OVER).and(STATUS), cx);
@@ -178,14 +192,18 @@ impl Workspace {
     }
     /// The question that shows now: the one of the open file's language first.
     fn inst_now(&self) -> Option<usize> {
+        // (a card is in front: it is the question now)
+        if self.inst.dlg.is_some() { return None }
+        // (no room between the panels of a small window: the status bar says it, and its tap opens the card)
+        let l = &self.saved.layout; if fit_w(9999.) - px(if self.saved.show_tree { l.tree } else { 0. }) - px(if self.show_claude { l.claude } else { 0. }) < px(260.) { return None }
         let p = self.project()?; let lang = p.active.as_deref().and_then(crate::core::lsp::lang_info).and_then(|l| lang_of_group(l.group));
         let mine = |q: &Q| q.root == p.root; self.inst.qs.iter().position(|q| mine(q) && Some(q.lang.as_str()) == lang).or_else(|| self.inst.qs.iter().position(mine))
     }
+    /// Whether this language is being asked about on the screen now (nothing else offers it beside that).
+    pub fn inst_asks(&self, lang: &str) -> bool { self.inst_now().is_some_and(|i| self.inst.qs[i].lang == lang) || self.inst.dlg.as_ref().is_some_and(|q| q.lang == lang) }
     /// The bar above the editor: a language's question.
     pub fn inst_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let i = self.inst_now()?; let q = &self.inst.qs[i];
-        // (no room between the panels of a small window: the status bar says it, and its tap opens the card)
-        let l = &self.saved.layout; if fit_w(9999.) - px(if self.saved.show_tree { l.tree } else { 0. }) - px(if self.show_claude { l.claude } else { 0. }) < px(260.) { return None }
         Some(div().id("inst-bar").relative().child(probe("inst-bar")).flex_none().max_h(gpui_kit::relative(0.6)).overflow_y_scroll().px(px(16.)).py(px(8.)).border_b_1().border_color(t.bd).bg(t.clay.opacity(0.08)).child(self.inst_body(t, q, false, i, cx)).into_any_element())
     }
     /// The card in the middle: one tool that was needed just now.
@@ -275,7 +293,7 @@ impl Workspace {
         let options = self.inst_options(t, &root, &list, &hit, window, cx); if !options.is_empty() { out.push(head("Editing")); out.extend(options); }
         let used: HashSet<&str> = self.editors.docs.keys().filter_map(|p| crate::core::lsp::lang_info(p)).filter_map(|i| lang_of_group(i.group)).collect();
         let mut any = false;
-        for (kinds, title) in [(&["language", "runtime"][..], "Languages"), (&["debugger"], "Debuggers"), (&["formatter"], "Formatters, linters"), (&["database"], "Databases"), (&["browser"], "Claude's browser")] {
+        for (kinds, title) in [(&["language", "runtime"][..], "Languages"), (&["debugger"], "Debuggers"), (&["formatter"], "Formatters, linters"), (&["database"], "Databases")] {
             let mut rows: Vec<&Value> = list.iter().filter(|r| kinds.contains(&text(r, "kind")) && hit(&format!("{} {} {} {title} {}", text(r, "language"), text(r, "label"), text(r, "id"), text(r, "from")))).collect();
             // the languages of the open files first
             rows.sort_by_key(|r| !used.contains(text(r, "lang"))); if rows.is_empty() { continue }

@@ -464,9 +464,9 @@ fn find_inner(group: &str, top: &str, root: &str, java_home: &str, dir: &Path, b
         "ts" => {
             let hints = json!({"parameterNames": {"enabled": "literals"}, "enumMemberValues": {"enabled": true}});
             // (a move is asked about before it is done, `Hub::will_rename`: no second time after it)
-            let one = json!({"inlayHints": hints, "updateImportsOnFileMove": {"enabled": "never"}, "suggest": {"completeFunctionCalls": true}}); let mut ts = one.clone(); ts["disableAutomaticTypeAcquisition"] = json!(true); // (it runs `npm install` for a JavaScript project's types)
-            s.settings = json!({"typescript": ts, "javascript": one, "completions": {"completeFunctionCalls": true}});
-            if name == "typescript-language-server" { let prefs = json!({"disableAutomaticTypingAcquisition": true, "preferences": {"includeInlayParameterNameHints": "literals", "includeInlayEnumMemberValueHints": true}}); match s.init.as_mut() { Some(i) => { for (k, v) in prefs.as_object().into_iter().flatten() { i[k] = v.clone(); } } None => s.init = Some(prefs) } }
+            let one = json!({"inlayHints": hints, "updateImportsOnFileMove": {"enabled": "never"}, "suggest": {"completeFunctionCalls": true}});
+            s.settings = json!({"typescript": one.clone(), "javascript": one, "completions": {"completeFunctionCalls": true}});
+            if name == "typescript-language-server" { let prefs = json!({"preferences": {"includeInlayParameterNameHints": "literals", "includeInlayEnumMemberValueHints": true}}); match s.init.as_mut() { Some(i) => { for (k, v) in prefs.as_object().into_iter().flatten() { i[k] = v.clone(); } } None => s.init = Some(prefs) } }
         }
         // Kotlin LSP brings its own Java; Gradle and Maven projects import with the project's JDK
         "kt" => { if let Some(j) = chosen.get("jdk").map(String::as_str).or(Some(java_home)).filter(|j| !j.is_empty() && Path::new(j).join("bin/java").is_file()) { s.env.push(("JAVA_HOME".into(), j.to_string())); } }
