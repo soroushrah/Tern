@@ -151,7 +151,7 @@ Using them:
 ## Find in File and Replace in File
 
 - "Find in File" (⌘F) opens the editor's own search panel in the active file; "Replace in File" (⌘R) opens it with replace.
-- ⌘F while the Claude chat is focused, or with no file open / another view showing, searches the active Claude conversation instead (topic claude).
+- ⌘F searches what you are in (0.18.2): the Claude chat, a Markdown preview, a web page, a database console (in a table's tab: its filter), the containers or agents search. In a picture, a PDF, Review and a terminal it does nothing; it never takes you to another view. With no file open it searches the conversation (topic chat).
 - Searching all files: "Find in Files" (⌘⇧F; in the editor too) and "Replace in Files" (⌘⇧R) (topic search).
 
 ## Line commands
@@ -437,7 +437,8 @@ Markdown files have a preview and HTML files open as pages (below). Mermaid diag
 - Front matter (the `---` block at the top of a file) shows as a small list of its names and values, or as code when it is nested.
 - The preview follows the text as it is typed, with tables, code ("Copy"), Mermaid diagrams and front matter. Pictures show relative to the file (`/x.png`: from the project's folder), also on another machine (each up to 8 MB; not for a viewer of a Tern Server).
 - Links open by the rule of topic chat, "Links and paths"; `#heading` scrolls to that heading (in a file without diagrams).
-- A search hit, a `file.md:12`, Find or Replace in File while only the preview shows brings the code back for that file.
+- (0.18.2) ⌘F searches the preview itself: every match is marked in the drawn text (tables, code and folded parts too; a diagram or the front matter gets a line around it), Enter / ⇧Enter or ↑ ↓ go to the next / previous, "3 of 12", Escape or × closes. It finds what is shown, not the Markdown signs. In Split it searches the side you are in. Replace in File shows Split, since it needs the text.
+- A search hit or a `file.md:12` while only the preview shows brings the code back for that file.
 
 ## Links in files (0.18.0)
 

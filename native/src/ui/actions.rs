@@ -24,6 +24,7 @@ pub const EDITOR_IDS: [&str; 32] = ["QuickJavaDoc", "Find", "Replace", "GotoLine
 /// own keys never hide one of yours).
 /// Editor shortcuts that also act in the file tree (on the selected files).
 pub const TREE_IDS: [&str; 3] = ["EditorDuplicate", "EditorDeleteLine", "RenameElement"];
+const IN_PREVIEW: &str = "Input && mode == editor > TextView";
 pub fn bind(cx: &mut App, map: &[keymap::Action]) {
     let mut b = vec![]; let mut shortcuts = vec![];
     for a in map { for k in &a.keys { let Some(ks) = keymap::to_gpui(k) else { continue }; let ks: &'static str = Box::leak(ks.into_boxed_str());
@@ -31,6 +32,8 @@ pub fn bind(cx: &mut App, map: &[keymap::Action]) {
         let editor = EDITOR_IDS.contains(&a.id) || crate::ui::editx::EDITOR_IDS.contains(&a.id);
         b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, Some("Input && mode == editor")));
         if !editor { b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, None)); }
+        // (a click in a Markdown preview: its text has the keyboard, and a web page's ⌘R / ⌘L / ⌘D would come first)
+        else { b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, Some(IN_PREVIEW))); }
         // the file tree: Duplicate, Delete and Rename act on the selected files
         if TREE_IDS.contains(&a.id) { b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, Some("FileTree"))); }
     } }
@@ -44,7 +47,7 @@ pub fn rebind(cx: &mut App, old: &[keymap::Action], new: &[keymap::Action]) {
     let mut b = vec![];
     for a in old { for k in &a.keys { if now.contains(k) { continue } let Some(ks) = keymap::to_gpui(k) else { continue }; let ks: &'static str = Box::leak(ks.into_boxed_str());
         b.push(KeyBinding::new(ks, gpui_kit::NoAction, Some("Input && mode == editor")));
-        if !EDITOR_IDS.contains(&a.id) && !crate::ui::editx::EDITOR_IDS.contains(&a.id) { b.push(KeyBinding::new(ks, gpui_kit::NoAction, None)); }
+        b.push(KeyBinding::new(ks, gpui_kit::NoAction, if !EDITOR_IDS.contains(&a.id) && !crate::ui::editx::EDITOR_IDS.contains(&a.id) { None } else { Some(IN_PREVIEW) }));
         if TREE_IDS.contains(&a.id) { b.push(KeyBinding::new(ks, gpui_kit::NoAction, Some("FileTree"))); }
     } }
     cx.bind_keys(b);
@@ -77,10 +80,7 @@ impl Workspace {
             // ⌘⇧] / ⌘⇧[ switch the window's own tabs (as in a Chrome window)
             if id == "NextTab" || id == "PreviousTab" { let wid = self.wins.cur_id(); self.ctx_leave(false); if let Some(w) = self.wins.get_mut(wid) { let n = w.pieces.len(); if n > 1 { w.active = if id == "NextTab" { (w.active + 1) % n } else { (w.active + n - 1) % n }; } } self.wins_changed(cx); cx.notify(); return }
         }
-        // ⌘F in the web view finds in the page
-        if id == "Find" && self.center == Center::Web && self.web_shown().is_some() { self.web_open_find(window, cx); return }
-        // ⌘F in the Claude chat (or with no file open) searches the conversation
-        if id == "Find" && self.center != Center::Editor || id == "Find" && self.active_editor().is_none() { if let Some(s) = self.project().and_then(|p| p.active_session.clone()) { self.open_find(&s, window, cx); } return }
+        if id == "Find" { self.find_here(window, cx); return }
         // in the file tree: Duplicate, Delete and Rename act on the selected files
         if self.tree_focus.is_focused(window) && self.files.edit.is_none() {
             match id {
@@ -293,7 +293,7 @@ impl Workspace {
         if !self.tool_missing(root, e, soft, move |w, _, cx| w.reformat_path(p, cx), cx) || soft { self.flash(&e.chars().take(140).collect::<String>(), cx); }
     }
 
-    fn editor_cmd(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn editor_cmd(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
 
         let text = st.read(cx).value().to_string(); let sel = st.read(cx).selected_range();
         let line_start = |o: usize| text[..o.min(text.len())].rfind('\n').map(|i| i + 1).unwrap_or(0);

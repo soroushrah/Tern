@@ -80,6 +80,7 @@ pub mod langextra;
 // (0.18.0) opening links and paths, one way for the whole app
 pub mod opener;
 // (0.18.0) a Markdown file's Code / Split / Preview
+pub mod findbar;
 pub mod mdview;
 // (0.18.1) developer only: what Tern costs while something runs (scripts/measure-redraw.sh)
 #[cfg(feature = "measure")] pub mod measure;

@@ -243,6 +243,15 @@ impl Workspace {
     pub fn db_shown(&self) -> Option<String> { let v = self.db_visible(); self.db.active.clone().filter(|a| v.iter().any(|t| &t.id == a)).or_else(|| v.last().map(|t| t.id.clone())) }
     /// Nothing to show in the middle: no tab of this project, or the tabs hidden.
     pub fn db_mid_empty(&self) -> bool { self.db.hide_tabs || self.db_visible().is_empty() }
+    /// ⌘F here: the console's own search, a table's filter, else the tables' search.
+    pub(crate) fn db_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = if self.db_mid_empty() { None } else { self.db_shown().and_then(|id| self.db.tabs.iter().find(|t| t.id == id)) };
+        match tab.map(|t| (t.editor.clone(), t.filter.clone())) {
+            Some((Some(e), _)) => { e.update(cx, |s, cx| s.focus(window, cx)); window.dispatch_action(Box::new(gpui_component::input::Search), cx); }
+            Some((_, Some(f))) => f.update(cx, |s, cx| s.focus(window, cx)),
+            _ => if let Some(s) = self.db.search.clone() { s.update(cx, |s, cx| s.focus(window, cx)) },
+        }
+    }
     pub fn open_db(&mut self, cx: &mut Context<Self>) { self.center = crate::ui::shell::Center::Database; cx.notify(); }
     /// (0.11.1) Connections the project names elsewhere that are not here yet (local projects; read when asked, cheap).
     fn db_found_list(&self) -> Vec<(String, DbConn)> {

@@ -290,7 +290,7 @@ fn md_state(id: &str, md: &str, q: &str, t: &Theme, cx: &mut App) -> gpui_kit::E
     if q != old_q || (changed && !q.is_empty()) {
         let hl = t.amber.opacity(0.35);
         st.update(cx, |s, cx| {
-            let hits: Vec<gpui_component::text::RangeHighlight> = if q.is_empty() { vec![] } else { let text = s.rendered_text(); let low = text.as_str().to_lowercase(); low.match_indices(q).map(|(i, m)| gpui_component::text::RangeHighlight::new(i..i + m.len(), hl)).collect() };
+            let hits: Vec<gpui_component::text::RangeHighlight> = if q.is_empty() { vec![] } else { let text = s.rendered_text(); crate::ui::findbar::matches(text.as_str(), q).into_iter().map(|r| gpui_component::text::RangeHighlight::new(r, hl)).collect() };
             let _ = s.set_range_highlights(hits, cx);
         });
     }

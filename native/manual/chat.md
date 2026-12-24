@@ -167,7 +167,7 @@ One rule wherever a path is clicked (the chat, a terminal, a file, a Markdown pr
 
 ## Find in chat
 
-⌘F in a chat pane or the search icon: "Search the whole conversation (thoughts, tool calls, results)…". Matches are highlighted and every card opens while searching; "N / M" or "No results", starting at the latest match; Enter next, ⇧Enter previous; "Only matches" hides the other messages; × closes.
+⌘F in a chat pane or the search icon: "Search the whole conversation (thoughts, tool calls, results)…". Matches are highlighted and every card opens while searching; "3 of 12" or "No results", starting at the latest match; Enter next, ⇧Enter previous; "Only matches" hides the other messages; × or Escape closes.
 
 ## Todo lists, background tasks, sub-agents
 

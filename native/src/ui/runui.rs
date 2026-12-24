@@ -114,6 +114,8 @@ fn label_of(r: &Runnable, path: &str) -> String {
     match r.kind.as_str() { "main" => path.rsplit('/').next().unwrap_or(path).to_string(), _ => r.name.clone() }
 }
 
+/// How long after an edit a file is read again for its ▶ (its structure waits the same way, ui/langui.rs).
+const READ_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
 impl Workspace {
     /// Every frame: the ▶ of the active project's open Go, Rust and Python files (found again when their text
     /// changed), each test's last result, the runs that ended, imports to organize after a save.
@@ -178,6 +180,8 @@ impl Workspace {
     fn run_read(&mut self, path: String, cx: &mut Context<Self>) {
         if !self.runx.reading.insert(path.clone()) { return }
         cx.spawn(async move |w, cx| loop {
+            // (0.18.2) once in a while, not at every key: the marks move with their lines meanwhile
+            cx.background_executor().timer(READ_AFTER).await;
             let Ok(Some(text)) = w.update(cx, |w, cx| { let t = w.editors.docs.get(&path).map(|d| d.state.read(cx).text().clone()); if t.is_none() { w.runx.reading.remove(&path); w.runx.scans.remove(&path); } t }) else { return };
             let (p, t) = (path.clone(), text.clone());
             let list = cx.background_executor().spawn(async move { runnables::scan(&p, &t.to_string()) }).await;
@@ -620,9 +624,9 @@ mod tests {
         let put = |cx: &mut TestAppContext, at: usize, t: &str| { cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&f].state.clone(); s.update(cx, |s, cx| { s.set_selected_range(at..at, cx); s.replace(t.to_string(), window, cx); }); }).unwrap(); };
         put(cx, 0, "\n"); assert_eq!(cx.read(|cx| ws.read(cx).runx.scans[&f].1.iter().map(|r| r.line).collect::<Vec<_>>()), [5, 7], "with the edit itself");
         put(cx, 1, "\n");
-        frame(cx, h); cx.run_until_parked(); frame(cx, h); assert_eq!(rows(cx), [6, 8]); assert!(ws.read_with(cx, |w, _| w.runx.reading.is_empty()));
+        frame(cx, h); cx.executor().advance_clock(READ_AFTER); cx.run_until_parked(); frame(cx, h); assert_eq!(rows(cx), [6, 8]); assert!(ws.read_with(cx, |w, _| w.runx.reading.is_empty()));
         // a new test
-        let at = rs.find("}\n}").unwrap() + 2 + 2; put(cx, at, "    #[test]\n    fn more() {}\n"); frame(cx, h); cx.run_until_parked(); frame(cx, h); assert_eq!(rows(cx), [6, 8, 10]);
+        let at = rs.find("}\n}").unwrap() + 2 + 2; put(cx, at, "    #[test]\n    fn more() {}\n"); frame(cx, h); cx.executor().advance_clock(READ_AFTER); cx.run_until_parked(); frame(cx, h); assert_eq!(rows(cx), [6, 8, 10]);
         let _ = std::fs::remove_dir_all(r);
     }
     /// (0.9.1 review) A language helper's formatting (Reformat on save) is applied only to the text it was asked for:

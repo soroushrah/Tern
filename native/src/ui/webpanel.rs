@@ -7,6 +7,7 @@
 #[allow(unused_imports)] use crate::ui::parts::{OVER, VIEW};
 use crate::core::db::store::Bookmark;
 use crate::theme::{Theme, MONO};
+use crate::ui::findbar::Go;
 use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
 use gpui_component::input::{Input, InputState};
@@ -352,6 +353,7 @@ impl Workspace {
         f.update(cx, |s, cx| { s.focus(window, cx); let n = s.value().len(); s.set_selected_range(0..n, cx); });
         self.redraw(VIEW, cx);
     }
+    fn web_close_find(&mut self, cx: &mut Context<Self>) { self.web.find = None; self.web.find_count = None; self.redraw(VIEW, cx); }
     fn web_find(&mut self, back: bool, cx: &mut Context<Self>) {
         let Some(id) = self.web_shown() else { return };
         let q = self.web.find.as_ref().map(|f| f.read(cx).value().to_string()).unwrap_or_default();
@@ -367,7 +369,7 @@ impl Workspace {
         if self.center != crate::ui::shell::Center::Web || self.overlay.is_some() { return false }
         let m = &e.keystroke.modifiers; let k = e.keystroke.key.as_str();
         let _ = window;
-        if k == "escape" && self.web.find.is_some() && !m.platform { self.web.find = None; self.web.find_count = None; self.redraw(VIEW, cx); return true }
+        if k == "escape" && self.web.find.is_some() && !m.platform { self.web_close_find(cx); return true }
         false
     }
     /// The browser commands of the menu bar (File, View, History, Bookmarks) and their keys; in the web view only.
@@ -794,14 +796,9 @@ impl Workspace {
                 .when_some(none, |d, n| d.child(self.web_no_page_card(t, &id, n, cx)))
                 .when(loading, |d| d.child(div().absolute().top(px(8.)).right(px(12.)).flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.mu).child(spin(12., t.mu)).child("Loading…"))));
         let _ = MONO;
-        let findbar = self.web.find.clone().map(|f| { let n = self.web.find_count;
-            div().flex_none().flex().items_center().gap(px(6.)).px(px(8.)).py(px(5.)).border_b_1().border_color(t.bd).bg(t.island2)
-                .child(div().w(px(260.)).on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "enter" { cx.stop_propagation(); w.web_find(e.keystroke.modifiers.shift, cx); } else if e.keystroke.key == "escape" { cx.stop_propagation(); w.web.find = None; w.web.find_count = None; w.redraw(VIEW, cx); } })).child(Input::new(&f).small()))
-                .child(ib("web-find-prev", "back").on_click(cx.listener(|w, _, _, cx| w.web_find(true, cx))))
-                .child(ib("web-find-next", "fwd").on_click(cx.listener(|w, _, _, cx| w.web_find(false, cx))))
-                .child(div().text_size(px(12.)).text_color(t.mu).child(match n { Some(0) => "No matches".to_string(), Some(1) => "1 match".into(), Some(n) => format!("{n} matches"), None => "Enter: next · ⇧Enter: previous".into() }))
-                .child(div().flex_1())
-                .child(div().id("web-find-done").relative().child(probe("web-find-done")).cursor_pointer().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(6.)).bg(t.chip).hover(|s| s.bg(t.hover)).text_size(px(12.)).child("Done").on_click(cx.listener(|w, _, _, cx| { w.web.find = None; w.web.find_count = None; w.redraw(VIEW, cx); }))) });
+        let findbar = self.web.find.clone().map(|f| {
+            let said = match self.web.find_count { Some(0) => "No results".to_string(), Some(1) => "1 match".into(), Some(n) => format!("{n} matches"), None => String::new() };
+            crate::ui::findbar::bar(t, "web-find", &f, said, None, |w, g, _, cx| match g { Go::Close => w.web_close_find(cx), g => w.web_find(g == Go::Back, cx) }, cx) });
         let page = if url.is_empty() {
             // a new tab: type in the address bar, or pick a saved page
             // (however many are saved, only the cards in view are built)

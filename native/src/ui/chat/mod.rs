@@ -12,6 +12,7 @@ use crate::core::claude::{AgentStatus, Msg, Msgs, Tool, ToolState};
 use crate::core::session::Status;
 use crate::core::store::Session;
 use crate::theme::{Theme, MONO};
+use crate::ui::findbar;
 use crate::ui::kit::*;
 use crate::ui::parts::{BOX, OVER, TALK};
 use crate::ui::shell::{hex, Workspace};
@@ -881,20 +882,23 @@ impl Workspace {
     }
 
     pub fn find_bar(&mut self, t: &Theme, sid: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let u = self.panes_ui.get(sid)?; let f = u.find.clone()?; let only = u.find_only;
-        let q = f.read(cx).value().to_lowercase();
-        let n = self.find_hits(sid, &q).iter().sum::<usize>();
-        let (s1, s2, s3, s4) = (sid.to_string(), sid.to_string(), sid.to_string(), sid.to_string());
-        let cur = u.find_cur.min(n.saturating_sub(1));
-        Some(div().flex_none().flex().items_center().gap(px(6.)).px(px(8.)).py(px(4.)).border_b_1().border_color(t.bd).text_size(px(13.))
-            .child(icon("search", 13., t.fa))
-            .child(div().flex_1().min_w_0().child(gpui_component::input::Input::new(&f).small()))
-            .child(div().min_w(px(62.)).text_size(px(12.)).text_color(t.fa).flex().justify_end().child(if q.is_empty() { String::new() } else if n == 0 { "No results".into() } else { format!("{} / {}", cur + 1, n) }))
-            .child(iconbtn(t).id("fprev").size(px(26.)).hover(|s| s.bg(t.hover)).child("↑").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { u.find_cur = u.find_cur.saturating_sub(1); } w.find_scroll(&s1, cx); })))
-            .child(iconbtn(t).id("fnext").size(px(26.)).hover(|s| s.bg(t.hover)).child("↓").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s2) { u.find_cur += 1; } w.find_scroll(&s2, cx); })))
-            .child(chip(t).id("fonly").when(only, |d| d.bg(t.sel_soft).text_color(t.tx)).child("Only matches").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s3) { u.find_only = !u.find_only; } w.redraw(w.chat_parts(), cx); })))
-            .child(iconbtn(t).id("fclose").size(px(26.)).hover(|s| s.bg(t.hover)).child(icon("x", 13., t.mu)).on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s4) { u.find = None; u.hits.take(); u.ui_ver += 1; } w.redraw(w.chat_parts(), cx); })))
-            .into_any_element())
+        let u = self.panes_ui.get(sid)?; let f = u.find.clone()?; let (only, cur) = (u.find_only, u.find_cur);
+        let q = f.read(cx).value().to_lowercase(); let n = self.find_hits(sid, &q).iter().sum::<usize>();
+        let (s1, s2) = (sid.to_string(), sid.to_string());
+        let more = chip(t).id("chat-find-only").when(only, |d| d.bg(t.sel_soft).text_color(t.tx)).child("Only matches").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s2) { u.find_only = !u.find_only; } w.redraw(w.chat_parts(), cx); }));
+        Some(findbar::bar(t, "chat-find", &f, findbar::count(&q, cur, n), Some(more.into_any_element()), move |w, g, window, cx| w.find_go(&s1, g, window, cx), cx))
+    }
+    fn find_go(&mut self, sid: &str, g: findbar::Go, window: &mut Window, cx: &mut Context<Self>) {
+        if g == findbar::Go::Close { self.close_find(sid, window, cx); return }
+        let Some(q) = self.panes_ui.get(sid).and_then(|u| u.find.as_ref()).map(|f| f.read(cx).value().to_lowercase()) else { return };
+        let n = self.find_hits(sid, &q).iter().sum::<usize>().max(1);
+        if let Some(u) = self.ui(sid) { let cur = u.find_cur.min(n - 1); u.find_cur = if g == findbar::Go::Next { (cur + 1) % n } else { (cur + n - 1) % n }; }
+        self.find_scroll(sid, cx);
+    }
+    /// The bar goes, and the keyboard is the message box's again.
+    fn close_find(&mut self, sid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(u) = self.ui(sid) else { return }; u.find = None; u.hits.take(); u.ui_ver += 1; let inp = u.input.clone();
+        inp.update(cx, |s, cx| s.focus(window, cx)); self.redraw(self.chat_parts(), cx);
     }
     /// How often `q` is in each message. Counted once for each: while Claude writes, only what it writes is read again.
     fn find_hits(&self, sid: &str, q: &str) -> Vec<usize> {
@@ -919,9 +923,11 @@ impl Workspace {
         self.redraw(self.chat_parts(), cx);
     }
     pub fn open_find(&mut self, sid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // open already: its words are selected, as everywhere
+        if let Some(f) = self.panes_ui.get(sid).and_then(|u| u.find.clone()) { f.update(cx, |s, cx| { s.focus(window, cx); let n = s.value().len(); s.set_selected_range(0..n, cx); }); return }
         let f = cx.new(|cx| InputState::new(window, cx).placeholder("Search the whole conversation (thoughts, tool calls, results)…"));
         let s2 = sid.to_string();
-        let sub = cx.subscribe(&f, move |w: &mut Workspace, _, ev: &InputEvent, cx| { match ev { InputEvent::Change => { if let Some(u) = w.ui(&s2) { u.find_cur = usize::MAX / 2; u.ui_ver += 1; } let n = 0; let _ = n; w.find_last(&s2, cx); } InputEvent::PressEnter { shift, .. } => { if let Some(u) = w.ui(&s2) { if *shift { u.find_cur = u.find_cur.saturating_sub(1); } else { u.find_cur += 1; } } w.find_scroll(&s2, cx); } _ => {} } });
+        let sub = cx.subscribe(&f, move |w: &mut Workspace, _, ev: &InputEvent, cx| if let InputEvent::Change = ev { if let Some(u) = w.ui(&s2) { u.find_cur = usize::MAX / 2; u.ui_ver += 1; } w.find_last(&s2, cx); });
         f.update(cx, |s, cx| s.focus(window, cx));
         if let Some(u) = self.ui(sid) { u.find = Some(f); u._subs.push(sub); u.ui_ver += 1; }
         self.redraw(self.chat_parts(), cx);
@@ -1136,7 +1142,7 @@ impl Workspace {
                 .on_click(on!(|w, s, _, cx| w.improve(s, cx)))))
             .when(undo.is_some() && !improving, |d| d.child(chipb("undo").child("↶ Original").on_click(on!(|w, s, window, cx| { let u = w.ui(s).and_then(|u| u.undo_text.take()); if let Some(u) = u { w.set_text(s, &u, window, cx); } }))))
             .when(!s.convo.msgs.is_empty() && fit != Fit::Tiny, |d| d.child(ghostb("expand", "Expand or collapse all tool calls (⌃O)").when(expand, |d| d.bg(t.sel_soft).text_color(t.tx)).child("⇱").on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.expand_all = !u.expand_all; u.ui_ver += 1; } w.redraw(w.chat_parts(), cx); })))
-                .child(ghostb("find", "Search in this chat (⌘F)").child(icon("search", 13., t.mu)).on_click(on!(|w, s, window, cx| { if w.panes_ui.get(s).is_some_and(|u| u.find.is_some()) { if let Some(u) = w.ui(s) { u.find = None; u.hits.take(); u.ui_ver += 1; } w.redraw(w.chat_parts(), cx); } else { w.open_find(s, window, cx); } }))))
+                .child(ghostb("find", "Search in this chat (⌘F)").child(icon("search", 13., t.mu)).on_click(on!(|w, s, window, cx| { if w.panes_ui.get(s).is_some_and(|u| u.find.is_some()) { w.close_find(s, window, cx); } else { w.open_find(s, window, cx); } }))))
             .child(chipb("mode").flex_shrink(1.).min_w(px(40.)).when_some(mode_col, |d, c| d.text_color(c).bg(c.opacity(0.12))).child(icon("pencil", 13., mode_col.unwrap_or(t.mu))).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(mode))
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(format!("{mode_full} · click to change (⇧Tab)")).build(window, cx)).on_click(on!(|w, s, _, cx| w.toggle_mode(s, cx))))
             ;
