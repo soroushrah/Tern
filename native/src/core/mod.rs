@@ -68,7 +68,7 @@ pub mod lsp_ask;
 pub mod lsp_project;
 pub mod lsp_edit;
 pub mod installs;
-pub mod still; // (0.18.2) what Tern starts by itself fetches no other program
+pub mod still; // (0.18.2) a look at a tool (its version) downloads nothing
 pub mod golint;
 pub mod textfind;
 pub mod indent;

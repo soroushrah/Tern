@@ -87,7 +87,7 @@ pub struct PaneUi {
     pub sel: usize, pub dismissed: bool, pub menu_key: String,
     pub hist_idx: isize, pub hist_draft: String,
     pub imgs: Vec<String>, /// files for the next message, and whether it goes by itself once they are there (attach.rs)
-    pub files: Vec<attach::Attached>, pub hold: bool,
+    pub files: Vec<attach::Attached>, pub hold: bool, /** … and is to be read at once */ pub hold_now: bool,
     pub improving: bool, pub undo_text: Option<String>,
     pub hide_changed: usize, pub show_done: bool,
     pub screen: Option<String>, pub picker: Option<&'static str>,
@@ -226,9 +226,11 @@ impl Workspace {
             _ => {}
         });
         self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, tapped: None, press: None, hover_msg: None, press_hover: None, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
-            find: None, find_only: false, find_cur: 0, hits: Default::default(), agent: None, task: None, sel: 0, dismissed: false, menu_key: String::new(), hist_idx: -1, hist_draft: String::new(), imgs: vec![], files: vec![], hold: false, improving: false, undo_text: None,
+            find: None, find_only: false, find_cur: 0, hits: Default::default(), agent: None, task: None, sel: 0, dismissed: false, menu_key: String::new(), hist_idx: -1, hist_draft: String::new(), imgs: vec![], files: vec![], hold: false, hold_now: false, improving: false, undo_text: None,
             hide_changed: 0, show_done: false, screen: None, picker: None, ask: HashMap::new(), ask_inputs: HashMap::new(), plan_fb: HashMap::new(), chord_x: 0, vim_normal: false, vim_pending: false, mention: None, mention_ask: None, status_line: String::new(), status_key: (u64::MAX, Status::Idle),
             screen_input: None, admin: Default::default(), screen_data: None, placeholder: "Ask Claude…", _subs: vec![sub], comp_w: Rc::new(std::cell::Cell::new(0.)), more_menu: false, sel_scope: gpui_base::TextSelectionScopeId::new() });
+        // (its files were kept with the words: chips again)
+        let kept = self.draft(sid); if kept.starts_with("@\"") { self.set_text(sid, &kept, window, cx); }
         if let Some(v) = self.chat.to_attach.remove(sid) { self.attach(sid, v, cx); }
     }
     fn ui(&mut self, sid: &str) -> Option<&mut PaneUi> { self.panes_ui.get_mut(sid) }
@@ -311,7 +313,11 @@ impl Workspace {
     pub fn msg_acts(&self, sid: &str, idx: usize) -> bool { self.panes_ui.get(sid).is_some_and(|u| u.tapped == Some(idx) || u.press_hover == Some(idx)) }
     pub fn draft(&self, sid: &str) -> String { self.chat.drafts.get(sid).cloned().unwrap_or_default() }
     pub fn set_text(&mut self, sid: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.files_back(sid, text);
+        let text = self.files_back(sid, text).to_string(); self.box_text_put(sid, &text, window, cx);
+    }
+    /// A message of the history in the box (`files_step`).
+    fn step_text(&mut self, sid: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) { let text = self.files_step(sid, text).to_string(); self.box_text_put(sid, &text, window, cx); }
+    fn box_text_put(&mut self, sid: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.put_draft(sid, text.to_string());
         if let Some(u) = self.panes_ui.get(sid) { let inp = u.input.clone(); let t = text.to_string(); inp.update(cx, |s, cx| { s.set_value(t.clone(), window, cx); let end = s.value().len(); s.set_selected_range(end..end, cx); }); }
     }
@@ -470,7 +476,7 @@ impl Workspace {
             "down" | "up" | "tab" | "enter" | "esc" if !fitems.is_empty() => {
                 let n = fitems.len();
                 match key { "down" => { if let Some(u) = self.ui(sid) { u.sel = (sel + 1) % n; } } "up" => { if let Some(u) = self.ui(sid) { u.sel = (sel + n - 1) % n; } } "esc" => { if let Some(u) = self.ui(sid) { u.dismissed = true; } }
-                    _ => { let f = fitems[sel.min(n - 1)].clone(); let t = regex::Regex::new(r"@([^\s@]*)$").unwrap().replace(&self.draft(sid), format!("{} ", crate::core::mention::inline(&f))).to_string(); self.set_text(sid, &t, window, cx); } }
+                    _ => { let f = fitems[sel.min(n - 1)].clone(); let t = regex::Regex::new(r"@([^\s@]*)$").unwrap().replace(&self.draft(sid), regex::NoExpand(&format!("{} ", crate::core::mention::inline(&f)))).to_string(); self.set_text(sid, &t, window, cx); } }
             }
             "esc" if self.saved.settings.vim_input && self.panes_ui.get(sid).is_some_and(|u| !u.vim_normal) => { if let Some(u) = self.ui(sid) { u.vim_normal = true; u.vim_pending = false; } }
             "esc" if busy => self.stop(sid, cx),
@@ -484,11 +490,11 @@ impl Workspace {
                 if key == "up" && !h.is_empty() && (at_top || (idx >= 0 && !text[..cur.min(text.len())].contains('\n'))) {
                     if idx < 0 { if let Some(u) = self.ui(sid) { u.hist_draft = text.clone(); } }
                     let ni = (idx + 1).min(h.len() as isize - 1); if let Some(u) = self.ui(sid) { u.hist_idx = ni; }
-                    let v = h[h.len() - 1 - ni as usize].clone(); self.set_text(sid, &v, window, cx);
+                    let v = h[h.len() - 1 - ni as usize].clone(); self.step_text(sid, &v, window, cx);
                     if let Some(u) = self.panes_ui.get(sid) { let inp = u.input.clone(); inp.update(cx, |s, cx| s.set_selected_range(0..0, cx)); }
                 } else if key == "down" && idx >= 0 && at_end {
                     let ni = idx - 1; if let Some(u) = self.ui(sid) { u.hist_idx = ni; }
-                    let v = if ni < 0 { self.panes_ui[sid].hist_draft.clone() } else { h[h.len() - 1 - ni as usize].clone() }; self.set_text(sid, &v, window, cx);
+                    let v = if ni < 0 { self.panes_ui[sid].hist_draft.clone() } else { h[h.len() - 1 - ni as usize].clone() }; self.step_text(sid, &v, window, cx);
                 } else { handled = false; }
             }
             "down" | "up" | "tab" | "enter" | "esc" if !items.is_empty() => {
@@ -982,7 +988,7 @@ impl Workspace {
                     // the typed letters bold, as in Go to File
                     .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::SEMIBOLD).child(crate::ui::search::hl_text(&base, hl, from, t))).child(div().text_size(px(13.)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(crate::ui::search::hl_text(f, hl, 0, t))))
                     .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { if u.sel != i { u.sel = i; w.redraw(w.chat_parts(), cx); } } }))
-                    .on_click(cx.listener(move |w, _, window, cx| { let t = regex::Regex::new(r"@([^\s@]*)$").unwrap().replace(&w.draft(&s2), format!("{} ", crate::core::mention::inline(&f2))).to_string(); w.set_text(&s2, &t, window, cx); })).into_any_element()
+                    .on_click(cx.listener(move |w, _, window, cx| { let t = regex::Regex::new(r"@([^\s@]*)$").unwrap().replace(&w.draft(&s2), regex::NoExpand(&format!("{} ", crate::core::mention::inline(&f2)))).to_string(); w.set_text(&s2, &t, window, cx); })).into_any_element()
             }, window, cx).selected(sel, window).w_full().p(px(6.));
             let sd = sid.clone();
             d = d.child(div().absolute().occlude().on_mouse_down_out(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&sd) { u.dismissed = true; } w.redraw(w.chat_parts(), cx); })).left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).max_h(px(360.)).flex().flex_col().bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().overflow_hidden()

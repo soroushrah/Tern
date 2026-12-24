@@ -20,7 +20,11 @@ pub enum State {
     Failed(String),
 }
 #[derive(Clone, Debug)]
-pub struct Attached { pub id: u64, pub src: String, pub name: String, pub dir: bool, pub st: State, stop: Arc<AtomicBool> }
+pub struct Attached { pub id: u64, pub src: String, pub name: String, pub dir: bool, pub st: State, stop: Arc<AtomicBool>, from: From }
+/// Where a chip came from: the person's own, back with a message (which still names the copy on the other machine: ✕ leaves it there),
+/// or with the last step in the history (the next step takes it away again).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum From { Person, Message, History }
 
 /// Files sent to another machine for Claude are kept there this long.
 const KEPT_DAYS: u64 = 30;
@@ -55,10 +59,10 @@ impl Workspace {
             if let Some((m, p)) = remote::split(&src) {
                 let there = remote::split(&root).is_some_and(|r| r.0 == m);
                 let st = if there { State::Ready(p.to_string()) } else { State::Failed("It is on another machine".into()) };
-                u.files.push(Attached { id: next(), name: xfer::base(&src), dir: false, st, src, stop: Default::default() }); continue
+                u.files.push(Attached { id: next(), name: xfer::base(&src), dir: false, st, src, stop: Default::default(), from: From::Person }); continue
             }
             let (id, stop) = (next(), Arc::new(AtomicBool::new(false)));
-            u.files.push(Attached { id, name: xfer::base(&src), dir: false, st: State::Busy(0.), src: src.clone(), stop: stop.clone() });
+            u.files.push(Attached { id, name: xfer::base(&src), dir: false, st: State::Busy(0.), src: src.clone(), stop: stop.clone(), from: From::Person });
             let (away, day, sid) = (remote::is_remote(&root).then(|| root.clone()), crate::core::claude::now_ms() as u64 / 86_400_000, sid.to_string());
             cx.spawn(async move |w, cx| {
                 let s2 = src.clone();
@@ -74,7 +78,8 @@ impl Workspace {
                     std::thread::spawn(move || {
                         let last = std::cell::Cell::new(0f32);
                         let r = send_there(&root, &src, day, &|f| if f - last.get() >= 0.02 { last.set(f); remote::emit_db(tag.clone(), Ok(serde_json::json!({"dir": dir, "f": f}))); }, &stop);
-                        remote::emit_db(tag.clone(), r.map(|p| serde_json::json!({"dir": dir, "path": p})));
+                        let left = if dir && r.is_ok() { xfer::links_in(&[src.clone()]) } else { 0 };
+                        remote::emit_db(tag.clone(), r.map(|p| serde_json::json!({"dir": dir, "path": p, "links": left})));
                     });
                     return
                 }
@@ -86,6 +91,7 @@ impl Workspace {
     pub fn on_attach(&mut self, parts: &[&str], r: Result<serde_json::Value, String>, cx: &mut Context<Self>) {
         let (Some(sid), Some(id)) = (parts.first(), parts.get(1).and_then(|x| x.parse().ok())) else { return };
         let dir = r.as_ref().is_ok_and(|v| v["dir"] == true);
+        if let Ok(n @ 1..) = r.as_ref().map(|v| v["links"].as_u64().unwrap_or(0) as usize) { let name = r.as_ref().ok().and_then(|v| v["path"].as_str()).map(xfer::base).unwrap_or_default(); self.flash(&format!("{name}: {}", xfer::links_said(n)), cx); }
         let f = match r { Ok(v) => match v["path"].as_str() { Some(p) => Found::File(p.to_string()), None => Found::Moved(v["f"].as_f64().unwrap_or(0.) as f32) }, Err(e) => Found::Failed(e) };
         self.attached(sid, id, dir, f, cx);
     }
@@ -97,7 +103,7 @@ impl Workspace {
             if let (Found::File(p), Some(root)) = (f, there) { drop_there(&root, &p); }
             return
         };
-        u.files[i].dir = dir;
+        u.files[i].dir = dir; self.chat.typed.insert(sid.to_string());
         match f {
             Found::Moved(x) => u.files[i].st = State::Busy(x),
             Found::File(p) => u.files[i].st = State::Ready(p),
@@ -106,8 +112,8 @@ impl Workspace {
         }
         // the message that waited for them
         if u.hold && !u.files.iter().any(|x| matches!(x.st, State::Busy(_))) {
-            u.hold = false; let text = self.draft(sid);
-            if self.send_box(sid, text, cx) { self.set_draft(sid, String::new(), cx); }
+            u.hold = false; let now = std::mem::take(&mut u.hold_now); let text = self.draft(sid);
+            if self.send_box(sid, text, cx) { self.set_draft(sid, String::new(), cx); if now { self.read_now(sid, cx); } }
         }
         self.redraw(self.chat_parts(), cx);
     }
@@ -118,7 +124,7 @@ impl Workspace {
         if let Some((n, e)) = u.files.iter().find_map(|f| match &f.st { State::Failed(e) => Some((f.name.clone(), e.clone())), _ => None }) { self.flash(&format!("{n} is not attached: {e}"), cx); return false }
         if u.files.iter().any(|f| matches!(f.st, State::Busy(_))) { u.hold = true; self.redraw(self.chat_parts(), cx); return false }
         let files: Vec<String> = u.files.drain(..).filter_map(|f| match f.st { State::Ready(p) => Some(p), _ => None }).collect();
-        let imgs = std::mem::take(&mut u.imgs); u.hold = false;
+        let imgs = std::mem::take(&mut u.imgs); u.hold = false; if !files.is_empty() { self.chat.typed.insert(sid.to_string()); }
         self.mode_used(sid);
         self.send(mention::with(&text, &files), Some(sid.to_string()), imgs, cx);
         true
@@ -128,22 +134,34 @@ impl Workspace {
         let there = self.proj_of(sid).map(|p| p.root.clone()).filter(|r| remote::is_remote(r));
         if let Some(u) = self.panes_ui.get_mut(sid) { if let Some(i) = u.files.iter().position(|f| f.id == id) {
             let f = u.files.remove(i); f.stop.store(true, Ordering::Relaxed);
-            if let (State::Ready(p), Some(root)) = (&f.st, there) { drop_there(&root, p); }
-            if u.files.is_empty() { u.hold = false; }
+            if let (State::Ready(p), Some(root), From::Person) = (&f.st, there, f.from) { drop_there(&root, p); }
+            if u.files.is_empty() { u.hold = false; } self.chat.typed.insert(sid.to_string());
         } }
         self.redraw(self.chat_parts(), cx);
     }
     /// A message comes back into the box (edited, taken back, rewound, from the history): its files are chips again.
-    pub(super) fn files_back<'a>(&mut self, sid: &str, text: &'a str) -> &'a str {
+    pub(super) fn files_back<'a>(&mut self, sid: &str, text: &'a str) -> &'a str { self.chips_of(sid, text, From::Message) }
+    /// A step in the history: the chips of the last step go, this message's come; the person's own stay.
+    pub(super) fn files_step<'a>(&mut self, sid: &str, text: &'a str) -> &'a str {
+        if let Some(u) = self.panes_ui.get_mut(sid) { u.files.retain(|f| f.from != From::History); }
+        self.chips_of(sid, text, From::History)
+    }
+    fn chips_of<'a>(&mut self, sid: &str, text: &'a str, from: From) -> &'a str {
         let (files, rest) = mention::split(text);
         let Some(u) = self.panes_ui.get_mut(sid).filter(|_| !files.is_empty()) else { return text };
-        for p in files { if !u.files.iter().any(|f| f.src == p || f.st == State::Ready(p.clone())) { u.files.push(Attached { id: next(), name: xfer::base(&p), dir: false, st: State::Ready(p.clone()), src: p, stop: Default::default() }); } }
-        rest
+        for p in files { if !u.files.iter().any(|f| f.src == p || f.st == State::Ready(p.clone())) { u.files.push(Attached { id: next(), name: xfer::base(&p), dir: false, st: State::Ready(p.clone()), src: p, stop: Default::default(), from }); } }
+        self.chat.typed.insert(sid.to_string()); rest
+    }
+    /// What stands in a chat's box, its files too, as it is kept when Tern ends or the chat is closed.
+    pub fn box_text(&self, sid: &str) -> String {
+        let files: Vec<String> = self.panes_ui.get(sid).into_iter().flat_map(|u| &u.files).filter_map(|f| match &f.st { State::Ready(p) => Some(p.clone()), _ => None }).collect();
+        mention::with(&self.draft(sid), &files)
     }
     /// A tap on a file of a sent message opens it (on the project's machine when it went there).
     pub fn open_sent(&mut self, sid: &str, path: &str, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
-        let root = self.proj_of(sid).map(|p| p.root.clone()).unwrap_or_default();
-        let p = match remote::split(&root) { Some((m, _)) => remote::join(m, path), None => path.to_string() };
+        // (one named in the words may be from the chat's folder)
+        let cwd = self.cwd_for(sid); let there = remote::split(&cwd); let folder = there.map_or(cwd.as_str(), |x| x.1).trim_end_matches('/'); let path = if path.starts_with(['/', '~']) { path.to_string() } else { format!("{folder}/{path}") };
+        let p = match there { Some((m, _)) => remote::join(m, &path), None => path };
         self.open_dropped(vec![p], window, cx);
     }
     /// The chips over the box.

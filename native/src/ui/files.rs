@@ -340,7 +340,8 @@ impl Workspace {
         let p2 = plan.clone(); let d2 = dir.clone();
         std::thread::spawn(move || {
             let r = xfer::put(&p2, &d2, mv, &|d, t| crate::core::remote::emit_db("files\u{1}progress".into(), Ok(json!({"what": what, "f": d as f64 / t as f64}))));
-            crate::core::remote::emit_db("files\u{1}done".into(), r.map(|n| json!({"n": n, "plan": p2, "dir": d2, "mv": mv})));
+            let left = if r.is_ok() && !mv { xfer::left_out(&p2, &d2) } else { 0 };
+            crate::core::remote::emit_db("files\u{1}done".into(), r.map(|n| json!({"n": n, "plan": p2, "dir": d2, "mv": mv, "links": left})));
         });
         cx.notify();
     }
@@ -400,7 +401,8 @@ impl Workspace {
                 self.files.sel = plan.iter().filter_map(|(_, n)| n.as_ref().map(|n| format!("{dir}/{n}"))).collect();
                 self.reload_dirs(&dirs);
                 let n = v["n"].as_u64().unwrap_or(0);
-                self.flash(&format!("{} {n} item{}", if mv { "Moved" } else { "Copied" }, if n == 1 { "" } else { "s" }), cx);
+                let left = xfer::links_said(v["links"].as_u64().unwrap_or(0) as usize);
+                self.flash(&format!("{} {n} item{}{}{left}", if mv { "Moved" } else { "Copied" }, if n == 1 { "" } else { "s" }, if left.is_empty() { "" } else { " · " }), cx);
             }
             (["done"], Err(e)) => { self.files.busy = None; self.flash(&e, cx); }
             (["copied"], Ok(c)) => { if let Some(clip) = self.files.clip.as_mut() { clip.2 = c.as_i64().unwrap_or(-1) as isize; } self.files.busy = None; self.flash("Copied (paste here, or in Finder)", cx); }

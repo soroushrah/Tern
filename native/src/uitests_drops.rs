@@ -230,6 +230,37 @@ fn files_of_a_message_are_never_lost(cx: &mut TestAppContext) {
     assert_eq!(read(cx, ws, |w| w.sess("s").unwrap().convo.queued.last().map(|q| q.text.clone())), Some(format!("/review now @\"{out}/my notes.md\"")));
 }
 
+/// (0.18.2 review) ↑ / ↓ in the history: each step brings its message's files and takes the last step's away; the person's own stay.
+#[gpui_kit::test]
+fn a_step_in_the_history_brings_only_its_own_files(cx: &mut TestAppContext) {
+    let d = desk(cx, "drop-hist", |st, _| { st["projects"][0]["sessions"][0]["msgs"] = json!([{"kind":"user","text":"@\"/o/one.txt\" first"}, {"kind":"user","text":"@\"/o/two.txt\" second"}]); }); let (h, ws, out) = (d.h, &d.ws, &d.out);
+    let names = |cx: &mut TestAppContext| chips(cx, ws, "s").into_iter().map(|c| c.0).collect::<Vec<_>>();
+    assert_eq!(read(cx, ws, |w| w.sess("s").unwrap().convo.msgs.len()), 2, "the chat has its messages");
+    drop_on(cx, h, "comp-s", &[&format!("{out}/data.csv")]); wait_for(cx, h, "ready", |cx| matches!(chips(cx, ws, "s").first(), Some((_, State::Ready(_)))));
+    press(cx, h, "up"); assert_eq!((names(cx), read(cx, ws, |w| w.draft("s"))), (vec!["data.csv".into(), "two.txt".into()], "second".into()));
+    press(cx, h, "up"); assert_eq!((names(cx), read(cx, ws, |w| w.draft("s"))), (vec!["data.csv".into(), "one.txt".into()], "first".into()));
+    press(cx, h, "down"); press(cx, h, "down"); assert_eq!((names(cx), read(cx, ws, |w| w.draft("s"))), (vec!["data.csv".into()], String::new()));
+}
+/// What is attached and not sent is kept as the words are: when Tern ends, and with a closed chat.
+#[gpui_kit::test]
+fn attached_files_are_kept_with_the_box(cx: &mut TestAppContext) {
+    let d = desk(cx, "drop-kept", |_, _| {}); let (h, ws, out) = (d.h, &d.ws, &d.out); let f = format!("{out}/my notes.md");
+    drop_on(cx, h, "comp-s", &[&f]); wait_for(cx, h, "ready", |cx| matches!(chips(cx, ws, "s").first(), Some((_, State::Ready(_)))));
+    let due = change(cx, h, ws, |w, _, _| w.drafts_due(0)); assert_eq!(due, [("s".to_string(), format!("@\"{f}\""))]);
+    // the next start: chips again
+    change(cx, h, ws, |w, _, _| { w.put_draft("s", format!("@\"{f}\" look")); w.panes_ui.remove("s"); }); frame(cx, h); frame(cx, h); assert_eq!((chips(cx, ws, "s"), read(cx, ws, |w| w.draft("s"))), (vec![("my notes.md".into(), State::Ready(f.clone()))], "look".into()));
+    // a chat closed with files only: its box waits for it
+    change(cx, h, ws, |w, _, cx| { w.sess_mut("s").unwrap().convo.cli_id = Some("c-1".into()); w.set_draft("s", String::new(), cx); w.close_session("s", cx); }); read(cx, ws, |w| { assert_eq!(w.saved.unsent.len(), 1); assert_eq!(w.chat.drafts["s"], format!("@\"{f}\"")); });
+}
+/// Send now while a file is still on its way: read at once when it goes.
+#[gpui_kit::test]
+fn send_now_waits_for_its_files_and_is_still_now(cx: &mut TestAppContext) {
+    let d = desk(cx, "drop-now", |st, _| st["projects"][0]["sessions"][0]["status"] = json!("working")); let (h, ws, out) = (d.h, &d.ws, &d.out);
+    assert!(read(cx, ws, |w| crate::ui::chat::logic::is_busy(w.sess("s").unwrap())));
+    change(cx, h, ws, |w, window, cx| { w.attach("s", vec![format!("{out}/data.csv")], cx); w.set_text("s", "look", window, cx); w.send_now("s", window, cx); assert!(w.panes_ui["s"].hold); });
+    wait_for(cx, h, "interrupted for it", |cx| read(cx, ws, |w| w.chat.test_sent.iter().any(|l| l.contains("\"send_now\":true")))); let v = sent(cx, ws); assert_eq!(v.len(), 1); assert!(v[0].0.ends_with("look"));
+}
+
 /// A web page: what it does not take itself opens in Tern, and only right after it was dropped there.
 #[gpui_kit::test]
 fn a_file_a_web_page_does_not_take_opens(cx: &mut TestAppContext) {
@@ -284,6 +315,13 @@ fn a_remote_project_gets_dropped_files(cx: &mut TestAppContext) {
     let State::Ready(p) = chips(cx, ws, &sid)[0].1.clone() else { unreachable!() }; assert!(std::path::Path::new(&p).exists());
     let id = read(cx, ws, |w| w.panes_ui[&sid].files[0].id); change(cx, h, ws, |w, _, cx| w.detach_file(&sid, id, cx));
     wait_for(cx, h, "taken away", |_| !std::path::Path::new(&p).exists());
+    // … not of one that came back with a message: the message names it
+    change(cx, h, ws, |w, window, cx| w.set_text(&sid, &format!("@\"{txt}\" again"), window, cx)); let id = read(cx, ws, |w| w.panes_ui[&sid].files[0].id); change(cx, h, ws, |w, _, cx| w.detach_file(&sid, id, cx)); std::thread::sleep(std::time::Duration::from_millis(300)); assert!(std::path::Path::new(txt).exists());
+    // a link goes as what it points to, under its own name; links inside a folder are said
+    let (l1, l2, gone) = (format!("{out}/link.csv"), format!("{out}/a folder/inner"), format!("{out}/lost")); std::os::unix::fs::symlink(&f, &l1).unwrap(); std::os::unix::fs::symlink(&f, &l2).unwrap(); std::os::unix::fs::symlink("/not/there", &gone).unwrap();
+    change(cx, h, ws, |w, _, cx| w.attach(&sid, vec![l1.clone()], cx)); wait_for(cx, h, "there", |cx| matches!(chips(cx, ws, &sid).first(), Some((_, State::Ready(_))))); let State::Ready(p) = chips(cx, ws, &sid)[0].1.clone() else { unreachable!() }; assert!(p.ends_with("/link.csv")); assert_eq!(std::fs::read(&p).unwrap(), b"a,b\n1,2\n");
+    change(cx, h, ws, |w, _, cx| w.attach(&sid, vec![format!("{out}/a folder"), gone.clone()], cx)); wait_for(cx, h, "both", |cx| matches!(chips(cx, ws, &sid).as_slice(), [_, (_, State::Ready(_)), (_, State::Failed(_))])); assert!(read(cx, ws, |w| w.toast.as_ref().is_some_and(|t| t.contains("1 link inside was left out"))));
+    std::fs::remove_file(&gone).unwrap(); let far = |s: &str| vec![(s.to_string(), Some("moved".to_string()))]; assert!(crate::core::xfer::put(&far(&format!("{out}/a folder")), &root, true, &|_, _| {}).unwrap_err().contains("Not moved")); assert!(std::fs::symlink_metadata(&l2).is_ok());
     // dropped on the tree: sent into that folder, as before
     change(cx, h, ws, |w, _, cx| w.files_drop(vec![f.clone()], &root, cx));
     wait_for(cx, h, "in the folder", |_| shop.join("data.csv").exists());

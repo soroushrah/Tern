@@ -30,6 +30,11 @@ mod tests {
     /// Over the border in both directions, what was written stays; and freed memory is not Tern's any more.
     #[test]
     fn large_pieces_grow_shrink_and_go_back() {
+        // (it measures a whole process: one of its own, not the one other tests run in)
+        if std::env::var_os("TERN_TEST_ALONE").is_none() {
+            let o = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "--test-threads=1", "core::mem::tests::large_pieces_grow_shrink_and_go_back"]).env("TERN_TEST_ALONE", "1").output().unwrap();
+            let said = String::from_utf8_lossy(&o.stdout); assert!(o.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&o.stderr)); return
+        }
         let mut v: Vec<u8> = vec![]; for i in 0..3_000_000u32 { v.push(i as u8); } v.truncate(1_500_000); v.shrink_to_fit(); assert!(v.iter().enumerate().all(|(i, b)| *b == i as u8));
         v.truncate(900_000); v.shrink_to_fit(); v.reserve_exact(4_000_000); assert!(v.iter().enumerate().all(|(i, b)| *b == i as u8)); assert!(vec![0u8; 9 << 20].iter().all(|b| *b == 0));
         let used = || unsafe { let mut r: libc::rusage_info_v4 = std::mem::zeroed(); libc::proc_pid_rusage(libc::getpid(), 4, (&raw mut r).cast()); r.ri_phys_footprint >> 20 };

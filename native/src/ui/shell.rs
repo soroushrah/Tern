@@ -785,7 +785,7 @@ impl Workspace {
     pub fn save_now(&mut self) {
         self.chat.dirty = false; self.chat.typed.clear(); let (n, s) = self.snapshot();
         // (every message box: what a save still waiting in the background has would go with it)
-        let all = self.chat.drafts.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut all: Vec<(String, String)> = self.chat.drafts.iter().filter(|x| !self.panes_ui.contains_key(x.0)).map(|(k, v)| (k.clone(), v.clone())).collect(); all.extend(self.panes_ui.keys().map(|k| (k.clone(), self.box_text(k))));
         self.saver.lock().unwrap_or_else(|e| e.into_inner()).save_at(n, Some(s), all);
     }
     /// The state to save, numbered: one still waiting in the background is never written over a newer one (at quit).

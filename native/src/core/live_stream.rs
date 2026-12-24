@@ -362,6 +362,23 @@ fn live_stream_send_now() {
     l.idle(60); l.dump(); l.report();
 }
 
+/// Send now by the interrupt alone (Claude Code 2.1.358 on): a command that runs, just begun or not, goes on in the background and the
+/// messages are read at once, without anything else asked.
+#[test]
+#[ignore]
+fn live_stream_send_now_alone() {
+    if !on() { return }
+    for wait in [0, 4000] {
+        let mut l = Live::start(&format!("sendnow1-{wait}"), "bypassPermissions"); needs_mcp_time();
+        l.send("Run this Bash command in the foreground: python3 -c \"import time; time.sleep(40); print(40)\"  Then reply with: first done.");
+        l.until(90, "the command", |c| c.msgs.iter().any(|m| matches!(m, Msg::Tool(t) if t.name == "Bash" && t.state == ToolState::Run && t.input.is_some())));
+        std::thread::sleep(Duration::from_millis(wait)); l.send_queued("Reply now with exactly: BANANA"); let t0 = Instant::now(); l.send_now();
+        l.until(60, "the answer", |c| c.msgs.iter().any(|m| matches!(m, Msg::Text { text, .. } if text.contains("BANANA"))));
+        eprintln!("ALONE wait {wait}: answered after {:?}, status {:?}, tasks {}, interrupted {}", t0.elapsed(), l.c.status, l.c.tasks.len(), l.c.msgs.iter().any(|m| matches!(m, Msg::Notice { text } if text == "Interrupted")));
+        l.until(90, "the turn to end", |c| matches!(c.status, Status::Done | Status::Idle | Status::Error)); l.dump(); l.report();
+    }
+}
+
 /// Stop with a message still queued: what Claude Code does with it (printed).
 #[test]
 #[ignore]

@@ -21,7 +21,7 @@ Only bugs a new feature can bring back, one short line each. A bug that its own 
 11. What changes draws the part that shows it, never the whole window (typing, output, spinners), and leaves none behind.
 12. A list that can grow builds only the rows in view, by arrow keys and touch too.
 13. A failed answer is never asked again at every frame.
-14. A loop ends with what it watched; a hidden window, a hidden or closed project costs nothing.
+14. A loop runs once and ends with what it watched; a hidden window, a hidden or closed project costs nothing.
 15. A huge folder without a .gitignore, or a storm of file changes, never slows Tern.
 16. Nothing grows without an end: text, history, copies, pictures, a file or a change of any size, what waits for a helper.
 17. The window never waits: for a machine, a language helper, a terminal, a lock or a disk.
@@ -33,7 +33,7 @@ Only bugs a new feature can bring back, one short line each. A bug that its own 
 20. An existing user's keys never change; new actions take only free keys, never one macOS keeps.
 21. ⌥ and ⌃ keys that type or edit text keep doing so.
 22. Every action is in a menu or a clear button that is always there, so it works by touch.
-23. A key or menu item acts in the window it came from; one thing is in one window.
+23. A key or menu item acts in the window it came from; one thing is in one window, and one view of the left rail is on.
 24. With two displays, one left of or above the main one, windows open and drag where the pointer is.
 25. Dragging in a tab bar sorts, out of it tears off, in view all the way, also over full screen. (By hand.)
 26. Files dragged to Finder arrive, also from another machine. (By hand.)
@@ -48,14 +48,14 @@ Only bugs a new feature can bring back, one short line each. A bug that its own 
 32. Two Terns, or two windows, never write over each other's data or choices.
 33. An answer made for an older text or question is refused, never applied.
 34. A change to a project's file keeps its comments, line ends and unsaved edits.
-35. A download never replaces a file, and never writes outside its folder.
+35. A download is checked and put in place whole; it never replaces a file, and never writes outside its folder.
 36. Clearing or finishing a row never loses work that is not merged.
 
 ## Other machines and networks
 
 37. Each feature works the same on a remote project, or says why not; the work runs there, not on the device.
 38. An offline, slow or older machine: a plain message, time limits, no hanging.
-39. A project's network, account and pages (links, forms, frames, new tabs) go the chosen way, or say so; never another.
+39. A project's network, account and pages (links, forms, frames, new tabs) go the chosen way, or stop and say so; never another.
 40. localhost is the project's machine; a database on this computer stays on this computer.
 41. Only the person connects a machine they disconnected.
 42. Work goes on with the window closed, and the device that comes back sees it.

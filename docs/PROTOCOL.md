@@ -153,8 +153,13 @@ Paths are the destination's own (absolute). `text_hash(t)` = `"s1:" + hex(SHA-25
 - **The person:** `my_key` (their Claude API key, held in memory only), `my_zone` (their time zone), `usage`.
 - **The machine:** `health` (Claude Code installed, version, signed in), `update`, `run_info`, `shell`, `trust`,
   `claude_setup_put` (owners), `checkpoint_create` / `checkpoint_restore` / `checkpoint_files`, `commit`,
-  `lsp_server`, `lsp_source` (the code behind a place that only names types), `db`, `dbstore`, `docker`, `tool_reply`, `installs` (the tools there: list, question, answer, start,
-  state, cancel, remove, off, engine).
+  `db`, `dbstore`, `docker`, `tool_reply`.
+- **The machine's tools for code:** `lsp_server` (which language helper a file has there), `lsp_folder` (the folder a file's helper
+  starts in), `lsp_langs` (the languages of a project), `lsp_source` (the code behind a place that only names types), `go_lint`
+  (golangci-lint for a saved file), `runnable_spec` (what a ▶ in the editor runs), `dap` (the project's debug session: `op` state,
+  configs, start, stop, step…), `lsp_install` {group, root} (0.8.4: sets a helper up; a machine that `asks_installs` refuses what was
+  not agreed to), `installs` (0.18.2, the tools there; `do`: list, question, answer, allow, allowed (may this helper be set up now),
+  general (bring the general helpers), engine, start, state, cancel, remove, off).
 
 Each call's arguments and answer are in `host.rs` (`handle` and `call`); an unknown `f` answers an error.
 

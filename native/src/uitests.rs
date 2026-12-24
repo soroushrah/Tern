@@ -1841,6 +1841,43 @@ fn send_now_has_claude_read_what_waits_at_once(cx: &mut TestAppContext) {
     assert!(!kinds(cx, &ws).iter().any(|k| k.starts_with("interrupt"))); assert!(cx.read(|cx| matches!(ws.read(cx).sess("s").unwrap().convo.msgs.last(), Some(crate::core::claude::Msg::User { text, .. }) if text == "next")));
 }
 
+/// (0.18.2 review) Send now is for what waited at the press: a message queued after it does not interrupt; a second press at once asks once.
+#[gpui_kit::test]
+fn send_now_is_for_the_messages_of_its_press(cx: &mut TestAppContext) {
+    let kinds = |cx: &mut TestAppContext, ws: &Entity<Workspace>| sent(cx, ws).iter().filter(|v| v["type"] == "control_request").map(|v| v["request"]["subtype"].as_str().unwrap_or("").to_string()).filter(|k| k == "interrupt" || k == "background_tasks").collect::<Vec<_>>();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"long job"}]), json!({"status": "working"}))); frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { let s = w.sess_mut("s").unwrap(); for e in crate::core::claude::parse(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"make"}}]}}"#, "/p") { crate::core::session::reduce(&mut s.convo, e, 1); } w.chat.test_answers.insert("background_tasks".into(), json!({"backgrounded": true})); w.send("one".into(), Some("s".into()), vec![], cx); w.read_now("s", cx); w.read_now("s", cx); })); cx.run_until_parked();
+    assert_eq!(kinds(cx, &ws), ["background_tasks"], "one press or two");
+    // taken in, and another is queued with a plain Enter meanwhile
+    cx.update(|cx| ws.update(cx, |w, cx| { w.sess_mut("s").unwrap().convo.queued.clear(); w.send("later".into(), Some("s".into()), vec![], cx); })); cx.executor().advance_clock(std::time::Duration::from_secs(4)); cx.run_until_parked(); assert_eq!(kinds(cx, &ws), ["background_tasks"], "it waits its turn");
+    // Claude writes: two presses at once are one interrupt, and a later one asks again
+    cx.update(|cx| ws.update(cx, |w, cx| { w.sess_mut("s").unwrap().convo.msgs.push(crate::core::claude::Msg::Text { text: "…".into(), streaming: true, open: true }); w.sess_mut("s").unwrap().convo.msgs.each_mut(|_| true, |m| if let crate::core::claude::Msg::Tool(t) = m { t.state = crate::core::claude::ToolState::Done; }); w.read_now("s", cx); w.read_now("s", cx); })); assert_eq!(kinds(cx, &ws).iter().filter(|k| *k == "interrupt").count(), 1);
+    cx.run_until_parked(); cx.update(|cx| ws.update(cx, |w, cx| w.read_now("s", cx))); assert_eq!(kinds(cx, &ws).iter().filter(|k| *k == "interrupt").count(), 2);
+}
+/// The first message waits for its checkpoint; what is sent right after it comes after it, in order, and can be taken back.
+#[gpui_kit::test]
+fn a_quick_second_message_comes_second(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({}))); frame(cx, h);
+    let q = cx.update(|cx| ws.update(cx, |w, cx| { for t in ["first", "second", "third"] { w.send(t.into(), Some("s".into()), vec![], cx); } w.read_now("s", cx); assert!(w.chat.test_sent.iter().all(|l| !l.contains("second"))); let q = w.sess("s").unwrap().convo.queued[1].uuid.clone(); w.take_back("s", Some(q.clone()), true, cx); q })); wait_for(cx, h, "written", |cx| sent(cx, &ws).iter().any(|v| v["request"]["send_now"] == true));
+    let v: Vec<String> = sent(cx, &ws).iter().filter(|v| v["type"] == "user" || v["request"]["send_now"] == true).map(|v| if v["type"] == "user" { v["message"]["content"][0]["text"].as_str().or(v["message"]["content"].as_str()).unwrap_or("").to_string() } else { "now".into() }).collect(); assert_eq!(v, ["first", "second", "now"]); assert!(!sent(cx, &ws).iter().any(|v| v["uuid"] == q.as_str())); assert_eq!(draft(cx, &ws), "third");
+}
+/// Claude ended with a message queued: the next one's turn ends as a turn does (its checkpoint, its task).
+#[gpui_kit::test]
+fn a_claude_that_ended_leaves_nothing_waiting(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"long job"}]), json!({"status": "working"}))); frame(cx, h);
+    let line = |cx: &mut TestAppContext, l: String| cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.on_engine("s".into(), crate::core::engine::EngineEv::Line(l), window, cx))).unwrap(); let left = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.waits.len());
+    line(cx, json!({"type":"command_lifecycle","command_uuid":"u1","state":"queued"}).to_string()); assert_eq!(left(cx), 1);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.on_engine("s".into(), crate::core::engine::EngineEv::Exited(0), window, cx))).unwrap(); assert_eq!(left(cx), 0);
+    line(cx, json!({"type":"command_lifecycle","command_uuid":"u2","state":"queued"}).to_string()); line(cx, "{\"type\":\"tern\",\"what\":\"gap\"}".into()); assert_eq!(left(cx), 0);
+}
+/// The @ menu writes a name with a $ as it is.
+#[gpui_kit::test]
+fn the_file_menu_writes_a_name_with_a_dollar(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({}))); frame(cx, h); focus_box(cx, h, &ws); let rows = |cx: &mut TestAppContext, q: &str| { let q = q.to_string(); cx.update(|cx| ws.update(cx, |w, cx| { w.set_draft("s", format!("@{q}"), cx); let u = w.panes_ui.get_mut("s").unwrap(); u.mention = Some((q.clone(), vec![("app/$id.tsx".into(), vec![])])); u.mention_ask = Some(q); })); frame(cx, h); };
+    rows(cx, "id"); press(cx, h, "enter"); assert_eq!(draft(cx, &ws), "@app/$id.tsx ");
+    rows(cx, "id"); clear_probes(); frame(cx, h); click(cx, h, "fmi-0"); assert_eq!(draft(cx, &ws), "@app/$id.tsx ");
+}
+
 /// (0.18.2) A turn interrupted while a message waits: Claude goes on with the message at once. It is not a finished turn,
 /// its task is not stopped, and Stop's 3 seconds are over (it ended Claude in the middle of the message's answer before).
 #[gpui_kit::test]
