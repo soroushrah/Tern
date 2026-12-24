@@ -387,7 +387,7 @@ impl Workspace {
                 .when(sec == "general", |d| d.child(row("Run tasks in the background", "Tasks and automations go on when Tern is closed", seg!("engine", [(false, "On"), (true, "Off")], st.engine_off, |w: &mut Workspace, v: bool| { w.saved.settings.engine_off = v; w.engine_switched(); }).into_any_element())))
                 .when(sec == "remote", |d| d.children(self.remote_settings(t, false, window, cx)))
                 .when(sec == "machines", |d| d.children(self.remote_settings(t, true, window, cx)))
-                .when(sec == "lsp", |d| d.child(div().pb(px(6.)).text_size(px(12.5)).text_color(t.fa).child(if remote_root { "Code help per language, on the project's machine. Installed on first use." } else { "Code help per language (completion, go to definition, errors). Installed on first use." })))
+                .when(sec == "lsp", |d| d.child(div().pb(px(6.)).text_size(px(12.5)).text_color(t.fa).child(if remote_root { "Code help per language, on the project's machine. Installed only when you say so." } else { "Code help per language (completion, go to definition, errors). Installed only when you say so." })))
                 .children(helpers)
                 .when(sec == "keymap", |d| d.child(self.shortcuts_view(t, window, cx)))
 ))

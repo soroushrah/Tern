@@ -1,7 +1,7 @@
 //! (0.9.1) The debuggers Tern runs (Debug Adapter Protocol servers), the launch
 //! configurations it makes for a project by itself, and the project's saved ones (`.tern/debug.json`; a `.vscode/launch.json` it already has is read). Everything here
 //! runs where the project is (this Mac, a Tern Server, a codespace): looking for a debugger (Tern's own folder
-//! `~/.tern/debuggers` first, then the developer tools or PATH), setting one up there on first use with visible steps
+//! `~/.tern/debuggers` first, then the developer tools or PATH), setting one up there after the person's yes with visible steps
 //! (the big ones only after the user says so), and turning a configuration into the adapter's launch request.
 //!
 //! Debuggers: Node / JavaScript / TypeScript: Microsoft's js-debug (its standalone DAP server release); Python:

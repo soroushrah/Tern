@@ -25,7 +25,7 @@ pub fn add_to(l: &mut gpui_component::input::Lsp, hub: Arc<Hub>, tx: futures::ch
 impl CodeActionProvider for ExtraActions {
     fn id(&self) -> SharedString { "tern-lsp-extra".into() }
     fn code_actions(&self, state: Entity<EditorState>, range: std::ops::Range<usize>, window: &mut Window, cx: &mut App) -> Task<anyhow::Result<Vec<CodeAction>>> {
-        let list = self.hub.extras(&self.root, &self.path, &self.tx);
+        let list: Vec<_> = self.hub.extras(&self.root, &self.path, &self.tx).into_iter().filter(|s| crate::core::lsp_ask::helps(s.group, "textDocument/codeAction")).collect();
         if list.is_empty() { return Task::ready(Ok(vec![])) }
         let text = state.read(cx).text().clone();
         let (a, b) = (lsp_pos(&text, range.start), lsp_pos(&text, range.end));

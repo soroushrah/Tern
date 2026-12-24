@@ -80,8 +80,6 @@ pub const PARTS: &[Part] = &[
 pub fn part_of(id: &str) -> Option<&'static Part> { PARTS.iter().find(|p| p.id == id) }
 /// A question's name ("PHP"); the key itself for an unknown one.
 pub fn lang_name(lang: &str) -> &str { LANGS.iter().find(|l| l.0 == lang).map_or(lang, |l| l.1) }
-/// The question a language helper's group belongs to (CSS, HTML and JSON come in one package: one question).
-pub fn lang_of_group(group: &str) -> &'static str { lsp_recipes::recipe(group).and_then(|r| part_of(r.id)).map_or("", |p| p.lang) }
 
 // ---------------------------------------------------------------------------------------------------- the answers
 /// What the person answered on this machine.

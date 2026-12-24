@@ -348,7 +348,8 @@ impl Workspace {
                 let t = if id == "GotoNextError" { ranges.iter().copied().filter(|&o| o > sel.start).min().or(ranges.iter().copied().min()) } else { ranges.iter().copied().filter(|&o| o < sel.start).max().or(ranges.iter().copied().max()) };
                 match t { Some(o) => st.update(cx, |x, cx| x.set_selected_range(o..o, cx)), None => self.flash("No problems in this file", cx) }
             }
-            "GotoImplementation" | "RenameElement" | "ParameterInfo" | "QuickJavaDoc" => self.lsp_cmd(id, path, st, window, cx),
+            "GotoImplementation" => self.goto_implementation(path, st, window, cx),
+            "RenameElement" | "ParameterInfo" | "QuickJavaDoc" => self.lsp_cmd(id, path, st, window, cx),
             // (0.8.4, ui/langui.rs) text matches without a server; the file's structure; quick fixes; the type
             "FindUsages" => self.find_usages(path, st, window, cx),
             "FileStructurePopup" => self.open_structure(window, cx),
@@ -381,21 +382,17 @@ impl Workspace {
         let pos = crate::ui::lspui::lsp_pos(&text, off); let uri = crate::core::lsp::uri_of(path);
         let base = json!({"textDocument": {"uri": uri}, "position": {"line": pos.line, "character": pos.character}});
         if id == "RenameElement" { self.rename_at = Some((path.to_string(), pos.line, pos.character)); self.open_overlay("rename", window, cx); return }
-        let (method, params) = match id { "GotoImplementation" => ("textDocument/implementation", base), "FindUsages" => ("textDocument/references", { let mut b = base; b["context"] = json!({"includeDeclaration": true}); b }), "QuickJavaDoc" => ("textDocument/hover", base), _ => ("textDocument/signatureHelp", base) };
+        let (method, params) = match id { "QuickJavaDoc" => ("textDocument/hover", base), _ => ("textDocument/signatureHelp", base) };
         let rx = srv.request(method, params); let id = id.to_string();
         cx.spawn_in(window, async move |w, cx| {
             let r = rx.await;
-            let _ = w.update_in(cx, |w, window, cx| {
+            let _ = w.update_in(cx, |w, _, cx| {
                 let v = match r { Ok(Ok(v)) => v, Ok(Err(e)) => { w.flash(&e, cx); return } Err(_) => return };
-                let locs: Vec<crate::ui::lspui::Spot> = v.as_array().cloned().unwrap_or_else(|| if v.is_object() { vec![v.clone()] } else { vec![] }).iter().filter_map(|l| { let uri = l["uri"].as_str().or(l["targetUri"].as_str())?; let r = if l["targetSelectionRange"].is_object() { &l["targetSelectionRange"] } else { &l["range"] }; Some((crate::core::lsp::path_of(uri), r["start"]["line"].as_u64()? as u32, r["start"]["character"].as_u64().unwrap_or(0) as u32)) }).collect();
                 match id.as_str() {
                     // what a mouse hover shows, by a tap (Find Action) or ⌃J: the symbol's documentation
                     "QuickJavaDoc" => { let c = &v["contents"]; let text = match c { serde_json::Value::String(s) => s.clone(), serde_json::Value::Array(a) => a.iter().map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x["value"].as_str().unwrap_or("").to_string())).collect::<Vec<_>>().join("\n\n"), _ => c["value"].as_str().unwrap_or("").to_string() };
                         if text.trim().is_empty() { w.flash("No documentation here", cx); } else { w.param_info = Some(text.trim().chars().take(1500).collect()); cx.notify(); } }
-                    "ParameterInfo" => { let sig = v["signatures"][v["activeSignature"].as_u64().unwrap_or(0) as usize]["label"].as_str().unwrap_or("").to_string(); if sig.is_empty() { w.flash("No parameter info here", cx); } else { w.param_info = Some(sig); cx.notify(); } }
-                    _ if locs.is_empty() => w.flash(if id == "FindUsages" { "No usages found" } else { "No implementation found" }, cx),
-                    _ if locs.len() == 1 && id == "GotoImplementation" => { let (p, l, c) = locs[0].clone(); w.jump_to(&p, crate::ui::lspui::Jump::At(l as usize + 1, c), window, cx); }
-                    _ => w.show_places(if id == "FindUsages" { "usages" } else { "implementations" }, locs, window, cx),
+                    _ => { let sig = v["signatures"][v["activeSignature"].as_u64().unwrap_or(0) as usize]["label"].as_str().unwrap_or("").to_string(); if sig.is_empty() { w.flash("No parameter info here", cx); } else { w.param_info = Some(sig); cx.notify(); } }
                 }
             });
         }).detach();

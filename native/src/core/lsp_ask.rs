@@ -34,6 +34,9 @@ impl Found { pub fn list(self) -> Vec<Place> { match self { Found::Places { list
 pub fn better(group: &str, method: &str) -> Option<&'static str> {
     (group == "py" && matches!(method, "textDocument/references" | "textDocument/implementation" | "textDocument/rename" | "textDocument/prepareRename" | "textDocument/prepareCallHierarchy")).then_some("ty")
 }
+/// Whether an engine that works next to a file's own is asked this at all: ty only what it answers better and where something is,
+/// so suggestions, quick fixes and formatting are not there twice (nor worked out twice at every key).
+pub fn helps(group: &str, method: &str) -> bool { group != "ty" || better("py", method) == Some("ty") || matches!(method, "textDocument/definition" | "textDocument/typeDefinition") }
 /// While an engine still reads the project, its answer is waited for this long.
 const PATIENCE: Duration = Duration::from_millis(1500);
 pub fn places_of(v: &Value) -> Vec<Place> {
@@ -44,6 +47,23 @@ pub fn places_of(v: &Value) -> Vec<Place> {
     out
 }
 fn after(d: Duration) -> futures::channel::oneshot::Receiver<()> { let (tx, rx) = futures::channel::oneshot::channel(); std::thread::spawn(move || { std::thread::sleep(d); let _ = tx.send(()); }); rx }
+
+/// A symbol of the project by its name (Search Everywhere).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Symbol { pub name: String, pub kind: u64, pub inside: String, pub at: Place }
+/// At most this many of one engine.
+const SYMBOLS: usize = 200;
+/// The project's symbols that match, as its running engines find them, each once (two engines of Python find different ones: Pyrefly
+/// also by capital letters, "PagPerTes"). None is started for it. Waits.
+pub async fn symbols(hub: &Hub, root: &str, query: &str) -> Vec<Symbol> {
+    // (all asked at the same time)
+    let all: Vec<Answer> = hub.running(root).into_iter().filter(|(_, s)| s.reading() != Reading::Starting && s.can("workspaceSymbolProvider")).map(|(_, s)| s.request("workspace/symbol", json!({"query": query}))).collect();
+    let mut out: Vec<Symbol> = vec![]; let mut seen = std::collections::HashSet::new();
+    for r in futures::future::join_all(all).await { let Ok(Ok(v)) = r else { continue };
+        for x in v.as_array().into_iter().flatten().take(SYMBOLS) { let (Some(name), Some(at)) = (x["name"].as_str(), places_of(&json!([{"uri": x["location"]["uri"], "range": x["location"]["range"].as_object().map_or(json!({"start": {"line": 0, "character": 0}}), |r| json!(r))}])).pop()) else { continue };
+            if seen.insert((at.path.clone(), at.line, name.to_string())) { out.push(Symbol { name: name.into(), kind: x["kind"].as_u64().unwrap_or(0), inside: x["containerName"].as_str().unwrap_or("").into(), at }); } } }
+    out
+}
 
 /// A question about a place of a file: made on the window's thread (engines that do not run yet are started, nothing is waited
 /// for), asked off it.
@@ -113,6 +133,11 @@ impl Hub {
 mod tests {
     use super::*;
     #[test]
+    fn two_engines_of_a_language_never_answer_the_same_twice() {
+        for m in ["textDocument/completion", "textDocument/codeAction", "textDocument/formatting", "textDocument/hover"] { assert!(!helps("ty", m) && helps("ruff", m) && helps("laravel", m) && better("py", m).is_none(), "{m}"); }
+        for m in ["textDocument/references", "textDocument/rename", "textDocument/implementation"] { assert!(helps("ty", m) && better("py", m) == Some("ty") && better("php", m).is_none(), "{m}"); }
+    }
+    #[test]
     fn places_come_once_in_every_form() {
         let r = |l: u32| json!({"start": {"line": l, "character": 3}, "end": {"line": l, "character": 5}});
         assert_eq!(places_of(&json!([{"uri": "file:///a.py", "range": r(1)}, {"uri": "file:///a.py", "range": r(1)}, {"targetUri": "file:///b.py", "targetRange": r(0), "targetSelectionRange": r(2)}])), [Place { path: "/a.py".into(), line: 1, col: 3 }, Place { path: "/b.py".into(), line: 2, col: 3 }]);
@@ -140,8 +165,12 @@ mod tests {
     fn real_engines_answer_through_terns_client() {
         let f = std::env::var("TERN_REAL_ASK").unwrap(); let q: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap(); let root = q["root"].as_str().unwrap().to_string();
         let hub = Arc::new(Hub::default()); let (tx, _rx) = futures::channel::mpsc::unbounded(); let t0 = std::time::Instant::now(); let mut out = vec![]; let mut n = 0u32;
+        if let Some(t) = q["tags"].as_str() { hub.go_tags.lock().unwrap().insert(root.clone(), t.into()); }
         if q["open_project"] == true { hub.open_project(&root, &tx); }
         let mut one = |a: &Value| {
+            if let Some(c) = a["sh"].as_str() { let ok = std::process::Command::new("/bin/sh").args(["-c", c]).current_dir(&root).status().is_ok_and(|s| s.success()); std::thread::sleep(Duration::from_millis(a["wait"].as_u64().unwrap_or(0))); return json!({"id": a["id"], "ms": 0, "at": t0.elapsed().as_millis() as u64, "r": {"error": if ok { "done" } else { "failed" }}}) }
+            if let Some(q) = a["symbols"].as_str() { let t = std::time::Instant::now(); let l = futures::executor::block_on(symbols(&hub, &root, q)); return json!({"id": a["id"], "ms": t.elapsed().as_millis() as u64, "at": t0.elapsed().as_millis() as u64, "r": {"places": l.iter().take(5).map(|s| json!([format!("{} {}", s.name, s.at.path), s.at.line, s.at.col])).collect::<Vec<_>>()}}) }
+            if let Some(m) = a["moves"].as_array() { let m: Vec<(String, String, bool)> = serde_json::from_value(json!(m)).unwrap(); let t = std::time::Instant::now(); let v = hub.will_rename(&root, &m).map(|f| f()); return json!({"id": a["id"], "ms": t.elapsed().as_millis() as u64, "at": t0.elapsed().as_millis() as u64, "r": {"asked": v.is_some(), "value": v}}) }
             let path = a["path"].as_str().unwrap(); let text = a["text"].as_str().map(str::to_string).unwrap_or_else(|| std::fs::read_to_string(path).unwrap()); n += 1; let text = Text::new(text);
             let (line, col) = (a["line"].as_u64().unwrap() as u32, a["col"].as_u64().unwrap() as u32); let t = std::time::Instant::now();
             let r = match a["what"].as_str() {

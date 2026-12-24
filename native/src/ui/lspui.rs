@@ -4,7 +4,7 @@
 //! started again and every open tab works again (none keeps a dead server). Without a server, go to definition uses
 //! Tern's own symbol reader where the project is (core/lsp_files.rs).
 use crate::core::lsp::{self, Event, Hub, Status};
-use crate::core::lsp_ask::{Ask, Found, Place, What};
+use crate::core::lsp_ask::{Ask, By, Found, Place, What};
 use crate::core::lsp_files;
 use crate::ui::shell::Workspace;
 use gpui_component::input::{CodeActionProvider, CompletionProvider, DefinitionProvider, EditorState, HoverProvider, InlayHintProvider, Rope, RopeExt};
@@ -76,7 +76,7 @@ impl Provider {
     /// The project's other servers for this file (Laravel LSP), running; each asked the same question, told the text.
     fn ask_extras(&self, method: &str, text: &Rope, offset: usize, extra: Value, cx: &mut App) -> Option<Task<Vec<Value>>> {
         let lang_id = self.lang_id?;
-        let list = self.hub.extras(&self.root, &self.path, &self.tx);
+        let list: Vec<_> = self.hub.extras(&self.root, &self.path, &self.tx).into_iter().filter(|s| crate::core::lsp_ask::helps(s.group, method)).collect();
         if list.is_empty() { return None }
         let pos = lsp_pos(text, offset);
         let mut p = json!({"textDocument": {"uri": lsp::uri_of(&self.path)}, "position": {"line": pos.line, "character": pos.character}});
@@ -329,7 +329,7 @@ impl Workspace {
         let pos = lsp_pos(&text, off); let (ask, t, wd) = (Ask::new(&self.lsp, &root, path, What::Definition, &self.lsp_tx), lsp::Text::new(text.to_string()), word.clone());
         let ask = cx.background_spawn(async move { ask.places(&t, pos.line, pos.character, &wd).await });
         cx.spawn_in(window, async move |w, cx| {
-            let found = match ask.await { Err(e) => { let _ = w.update(cx, |w, cx| w.flash(&e, cx)); return } Ok(Found::Reading(r)) => { let _ = w.update(cx, |w, cx| w.flash(&r, cx)); return } Ok(f) => as_spots(f.list()) };
+            let found = match ask.await { Err(e) => { let _ = w.update(cx, |w, cx| w.flash(&e, cx)); return } Ok(Found::Reading(r)) => { let _ = w.update(cx, |w, cx| w.flash(&r, cx)); return } Ok(f) => { if matches!(f, Found::Places { by: By::Name, .. }) { let _ = w.update(cx, |w, cx| w.flash("Found by its name only", cx)); } as_spots(f.list()) } };
             let _ = w.update_in(cx, |w, window, cx| match found.len() {
                 0 => w.flash(&format!("No declaration found for “{word}”"), cx),
                 1 => { let (p, l, c) = found[0].clone(); w.jump_to(&p, Jump::At(l as usize + 1, c), window, cx); }

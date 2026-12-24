@@ -497,19 +497,23 @@ impl Workspace {
         }).detach();
     }
     /// Go to Type Declaration (the language helper's `typeDefinition`).
-    pub fn goto_type(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn goto_type(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) { self.goto_what(What::Type, "type declaration", path, st, window, cx) }
+    /// Go to Implementation: asked of the helper that knows implementations best, where a language has two.
+    pub fn goto_implementation(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) { self.goto_what(What::Implementation, "implementation", path, st, window, cx) }
+    /// One place opens, several are listed, none is said.
+    fn goto_what(&mut self, what: What, name: &'static str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         if lsp::lang_info(path).is_none() { self.flash("No language helper for this file (see Settings → Language servers)", cx); return }
         let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
-        let pos = lsp_pos(&text, off); let (ask, t) = (Ask::new(&self.lsp, &root, path, What::Type, &self.lsp_tx), lsp::Text::new(text.to_string()));
+        let pos = lsp_pos(&text, off); let (ask, t) = (Ask::new(&self.lsp, &root, path, what, &self.lsp_tx), lsp::Text::new(text.to_string()));
         let ask = cx.background_spawn(async move { match ask.places(&t, pos.line, pos.character, "").await? { Found::Reading(r) => Err(r), f => Ok(as_spots(f.list())) } });
         cx.spawn_in(window, async move |w, cx| {
             let r = ask.await;
             let _ = w.update_in(cx, |w, window, cx| match r {
                 Err(e) => w.flash(&e, cx),
-                Ok(s) if s.is_empty() => w.flash("No type declaration found here", cx),
+                Ok(s) if s.is_empty() => w.flash(&format!("No {name} found here"), cx),
                 Ok(s) if s.len() == 1 => { let (p, l, c) = s[0].clone(); w.nav_record(cx); w.jump_to(&p, Jump::At(l as usize + 1, c), window, cx); }
-                Ok(s) => w.show_places("type declarations", s, window, cx),
+                Ok(s) => w.show_places(&format!("{name}s"), s, window, cx),
             });
         }).detach();
     }

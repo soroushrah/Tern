@@ -297,7 +297,7 @@ impl Workspace {
         let tern_fmt = tern_formats(&path);
         let (Some(root), Some(st), Some(info)) = (self.project().map(|p| p.root.clone()), self.editors.docs.get(&path).map(|d| d.state.clone()), crate::core::lsp::lang_info(&path)) else { if fmt { self.reformat_path(path, cx); } return };
         let mut servers: Vec<std::sync::Arc<crate::core::lsp::Server>> = self.lsp.server(&root, &path, &self.lsp_tx).into_iter().collect();
-        servers.extend(self.lsp.extras(&root, &path, &self.lsp_tx));
+        servers.extend(self.lsp.extras(&root, &path, &self.lsp_tx).into_iter().filter(|s| crate::core::lsp_ask::helps(s.group, "textDocument/formatting")));
         let organizers: Vec<_> = if org { servers.iter().filter(|s| s.can("codeActionProvider")).cloned().collect() } else { vec![] };
         let formatter = if fmt && !tern_fmt { servers.iter().find(|s| s.can("documentFormattingProvider")).cloned() } else { None };
         if organizers.is_empty() && formatter.is_none() { if fmt && tern_fmt { self.reformat_path(path, cx); } return }
