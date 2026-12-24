@@ -376,7 +376,7 @@ impl Workspace {
             "trash" => {
                 if paths.iter().any(|p| Self::claude_path(p) == base) { return Err("Not the project folder itself".into()) }
                 // (0.18.1) text the user has not saved is never thrown away for them (what Auto-save is about to write goes first)
-                if self.saved.settings.auto_save { for p in self.files_unsaved(&paths, cx) { if !crate::core::remote::is_remote(&p) && !self.editors.changed.contains(&p) { let _ = self.editors.save(&p, cx); } } }
+                if self.saved.settings.auto_save { for p in self.files_unsaved(&paths, cx) { if !crate::core::remote::is_remote(&p) && !self.editors.changed.contains(&p) { let _ = self.editors.save(&p, cx); } } self.redraw(crate::ui::parts::CENTER, cx); }
                 let kept = self.files_unsaved(&paths, cx);
                 if !kept.is_empty() { return Err(format!("Not moved to the Trash: the user has unsaved text in {}. Ask them to save it or to discard it first.", kept.iter().map(|p| Self::claude_path(p)).collect::<Vec<_>>().join(", "))) }
                 let done: Vec<(String, String)> = serde_json::from_value(crate::core::xfer::op(&paths[0], serde_json::json!({"op": "trash", "paths": paths}))?).map_err(|e| e.to_string())?;

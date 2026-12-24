@@ -426,7 +426,9 @@ impl Workspace {
         }
     }
     /// Save unsaved editor files (Claude must see what is on screen).
-    pub fn flush_saves(&mut self, cx: &mut Context<Self>) { self.editors.save_all(cx); if !self.editors.unsaved.is_empty() { self.redraw(CENTER, cx); } self.refresh_git(); self.web_on_save(cx); }
+    pub fn flush_saves(&mut self, cx: &mut Context<Self>) { self.save_open(cx); self.refresh_git(); self.web_on_save(cx); }
+    /// Every open file saved; one that could not be, or is asked about, is shown.
+    pub fn save_open(&mut self, cx: &mut Context<Self>) { let asked = self.editors.changed.len(); self.editors.save_all(cx); if !self.editors.unsaved.is_empty() || self.editors.changed.len() != asked { self.redraw(CENTER, cx); } }
     /// Reload open files that changed on disk and have no unsaved edits (done at the next frame, where the window is at hand).
     pub fn reload_clean(&mut self, cx: &mut Context<Self>) { self.reload_pending = true; self.redraw(OVER.and(CENTER), cx); }
     /// Load the open folders of the active project and its git status.
@@ -588,14 +590,16 @@ impl Workspace {
             return Ok(())
         }
         if self.open_view(path) { return Ok(()) }
+        // (an unsaved text from before a rename, and its file changed since: asked)
+        let stale = self.editors.carry.contains_key(path) && std::path::Path::new(path).is_file() && self.editors.looked.get(path).is_some_and(|l| crate::ui::viewer::stamp(path).is_some_and(|n| n != *l));
         match self.editors.open(path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); w.redraw(CENTER, cx); }) {
             Ok(()) => {
-                if let Some(text) = self.editors.carry.remove(path) { self.editors.set_unsaved(path, text, window, cx); }
+                if let Some(text) = self.editors.carry.remove(path) { self.editors.set_unsaved(path, text, window, cx); if stale { self.editors.changed.insert(path.to_string()); } }
                 if let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) { self.attach_lsp(path, &st, cx); }
                 Ok(())
             }
             // (0.18.2) larger than the editor takes: read only, the part in view (its unsaved text from before a rename stays to be kept)
-            Err(e) if e == crate::core::bigfile::HUGE => {
+            Err(e) if e == crate::core::bigfile::HUGE || (self.editors.carry.contains_key(path) && std::path::Path::new(path).is_file()) => {
                 match self.editors.carry.remove(path) {
                     Some(mine) => { self.editors.open_text(path, String::new(), window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.redraw(CENTER, cx); }); self.editors.set_unsaved(path, mine, window, cx); self.editors.changed.insert(path.to_string()); }
                     None => self.big_open(path, None, cx),
@@ -683,7 +687,7 @@ impl Workspace {
         cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(900)).await; let _ = w.update(cx, |w, cx| w.save_due(&path, cx)); }).detach();
     }
     fn save_due(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.editors.due.remove(path); if !self.editors.is_dirty(path, cx) { return } if self.editors.asks(path) { self.redraw(CENTER, cx); return }
+        self.editors.due.remove(path); if !self.editors.is_dirty(path, cx) { return }
         if self.editors.save(path, cx).is_ok() { self.saved_file(path, false, cx); self.refresh_git(); } self.redraw(CENTER, cx);
     }
     pub fn save_active(&mut self, cx: &mut Context<Self>) {
@@ -693,8 +697,8 @@ impl Workspace {
         let remote = crate::core::remote::is_remote(&path);
         if remote && self.editors.changed.contains(&path) { self.flash("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine", cx); return }
         // (the question is open: saving is "Keep Mine", as before; it is new: it is asked first)
-        if !self.editors.changed.contains(&path) && self.editors.asks(&path) { self.flash("The file changed on disk: choose which version to keep", cx); self.redraw(CENTER, cx); return }
-        match self.editors.save(&path, cx) { Ok(()) => { self.saved_file(&path, true, cx); self.refresh_git(); self.flash(if remote { "Saving on the other machine…" } else { "Saved" }, cx); } Err(e) => { self.flash(&if self.editors.unsaved.contains_key(&path) { not_saved(&path, &e) } else { e }, cx); self.redraw(CENTER, cx); } }
+        let open = !remote && self.editors.changed.contains(&path); if !open && !remote && self.editors.asks(&path) { self.flash("The file changed on disk: choose which version to keep", cx); self.redraw(CENTER, cx); return }
+        match if open { self.editors.write_over(&path, cx) } else { self.editors.save(&path, cx) } { Ok(()) => { self.saved_file(&path, true, cx); self.refresh_git(); self.flash(if remote { "Saving on the other machine…" } else { "Saved" }, cx); } Err(e) => { self.flash(&if self.editors.unsaved.contains_key(&path) { not_saved(&path, &e) } else { e }, cx); self.redraw(CENTER, cx); } }
     }
     /// (0.18.1) What every way of closing a file does first (its tab, its project, a window): its edits are saved. Why it
     /// must stay open: a question is open about it, or it could not be saved.
@@ -708,10 +712,9 @@ impl Workspace {
             return self.editors.save_carried(path).map_err(|e| not_saved(path, &e))
         }
         if !self.editors.is_dirty(path, cx) { return Ok(()) }
-        if !remote && self.editors.asks(path) { self.redraw(CENTER, cx); return Err("Choose which version to keep first: Load Disk Version or Keep Mine".into()) }
         // (the other machine could not write it: the bar's Try Again or Discard Changes first)
         if let Some(why) = self.editors.unsaved.get(path).filter(|_| remote) { return Err(not_saved(path, why)) }
-        self.editors.save(path, cx).map_err(|e| not_saved(path, &e))
+        self.editors.save(path, cx).map_err(|e| { self.redraw(CENTER, cx); if e == editor::ASKED { e } else { not_saved(path, &e) } })
     }
     /// The bar's "Try Again" over a file that could not be saved.
     pub fn save_again(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -791,7 +794,7 @@ impl Workspace {
     /// (0.12.0) asked in the main window (in front), whichever Tern window had the keyboard
     pub fn ask_quit(&mut self, cx: &mut Context<Self>) { self.save_before_quit(cx); self.quit_ask = true; self.ctx_leave(false); self.wins.layer = crate::ui::wins::MAIN; self.win_front(crate::ui::wins::MAIN, cx); self.wins.layer = crate::ui::wins::MAIN; cx.notify(); }
     /// Quitting saves the files first (with Auto-save). True: some are not saved.
-    pub fn save_before_quit(&mut self, cx: &mut Context<Self>) -> bool { if self.saved.settings.auto_save { self.editors.save_all(cx); } !self.editors.dirty_here(cx).is_empty() }
+    pub fn save_before_quit(&mut self, cx: &mut Context<Self>) -> bool { if self.saved.settings.auto_save { self.save_open(cx); } !self.editors.dirty_here(cx).is_empty() }
     fn quit_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.quit_ask { return None }
         // sessions on another machine go on there when Tern quits

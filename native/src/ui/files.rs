@@ -83,7 +83,7 @@ impl Workspace {
         let held: Vec<String> = self.editors.carry.keys().chain(self.remote.refused.keys()).filter(|p| *p == from || p.starts_with(&pre)).cloned().collect();
         for p in held {
             let n = fix0(&p);
-            if let Some(t) = self.editors.carry.remove(&p) { self.editors.carry.insert(n.clone(), t); }
+            if let Some(t) = self.editors.carry.remove(&p) { self.editors.carry.insert(n.clone(), t); if self.editors.changed.remove(&p) { self.editors.changed.insert(n.clone()); } if let Some(l) = self.editors.looked.remove(&p) { self.editors.looked.insert(n.clone(), l); } }
             if let Some(t) = self.remote.refused.remove(&p) { self.remote.refused.insert(n.clone(), t); self.editors.changed.remove(&p); self.editors.changed.insert(n.clone()); }
             if let Some(w) = self.editors.unsaved.remove(&p) { self.editors.unsaved.insert(n, w); }
         }
@@ -94,7 +94,9 @@ impl Workspace {
             if let Some(text) = unsaved { self.editors.carry.insert(fix0(t), text); }
             if self.editors.views.contains_key(t) { crate::ui::viewer::forget_picture(t, cx); }
             if crate::core::remote::is_remote(t) { crate::core::remote::moved(t, &fix0(t)); }
-            self.editors.changed.remove(t); self.editors.close(t); self.md_moved(t, &fix0(t), cx);
+            // (its open question goes along, and what its file was when it was read last: a change since is still seen)
+            let (asked, seen) = (self.editors.changed.remove(t), self.editors.looked.get(t).copied());
+            self.editors.close(t); if self.editors.carry.contains_key(&fix0(t)) { if asked { self.editors.changed.insert(fix0(t)); } if let Some(n) = seen { self.editors.looked.insert(fix0(t), n); } } self.md_moved(t, &fix0(t), cx);
         }
         let fix = |p: &str| if p == from { to.to_string() } else if let Some(r) = p.strip_prefix(&pre) { format!("{to}/{r}") } else { p.to_string() };
         if let Some(p) = self.project_mut() {

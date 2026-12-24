@@ -415,12 +415,12 @@ impl Workspace {
                 .child(format!("{} is shown in the other group", name_of(&path))).child(ghost(t).child("Show Here"))
                 .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, _, window, cx| { w.editx_focus_group(i, window, cx); w.focus_active(window, cx); })).into_any_element(),
             Some(path) => {
-                shown.push(path.clone());
+                shown.push(path.clone()); let bar = self.disk_bar(t, &path, cx);
                 if !self.editors.docs.contains_key(&path) && !self.editors.views.contains_key(&path) && !self.editors.failed.contains(&path) { if self.tab_content(&path, window, cx).is_err() { self.editors.failed.insert(path.clone()); } }
                 let el = if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.file_body(t, &path, &st, |w, _, _| crate::ui::editor::editor_view(&st, w.saved.settings.font_size, &path), window, cx) }
                     else if let Some(v) = self.editors.views.get(&path).cloned() { self.file_view(t, &path, &v, cx) }
                     else { div().flex_1().flex().items_center().justify_center().text_color(t.fa).child(if self.editors.failed.contains(&path) { "This file cannot be shown" } else { "Opening…" }).into_any_element() };
-                div().flex_1().min_h_0().flex().flex_col().capture_any_mouse_down(cx.listener(move |w, _, window, cx| w.editx_focus_group(i, window, cx))).child(el).into_any_element()
+                div().flex_1().min_h_0().flex().flex_col().capture_any_mouse_down(cx.listener(move |w, _, window, cx| w.editx_focus_group(i, window, cx))).children(bar).child(el).into_any_element()
             }
         };
         a = a.child(body);

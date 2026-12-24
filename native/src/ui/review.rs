@@ -185,7 +185,7 @@ impl Workspace {
             let wide = self.review_ui.as_ref().unwrap().wide.clone();
             let fit = gpui_kit::canvas(move |b, window, _| { let w = f32::from(b.size.width); if (wide.replace(w) - w).abs() > 0.5 { let v = window.current_view(); window.on_next_frame(move |_, cx| cx.notify(v)); } }, |_, _, _, _| {}).absolute().inset_0();
             div().flex_1().min_h_0().flex().child(files).child(div().flex_1().min_w_0().relative().child(diff).child(fit))
-                .when_some(editor, |d, (st, path)| d.child(div().w(gpui_kit::relative(0.45)).flex_none().border_l_1().border_color(t.bd).flex().flex_col().child(crate::ui::editor::editor_view(&st, self.saved.settings.font_size, &path))))
+                .when_some(editor, |d, (st, path)| d.child(div().w(gpui_kit::relative(0.45)).flex_none().border_l_1().border_color(t.bd).flex().flex_col().children(self.disk_bar(t, &path, cx)).child(crate::ui::editor::editor_view(&st, self.saved.settings.font_size, &path))))
                 .into_any_element()
         };
         island(t).flex_1().child(head).child(body).into_any_element()

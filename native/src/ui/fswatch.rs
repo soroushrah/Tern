@@ -115,7 +115,7 @@ impl Workspace {
     pub fn fs_view_poll(&mut self, cx: &mut Context<Self>) {
         self.big_tick(cx);
         let out = |p: &String| self.editors.docs.contains_key(p) && !remote::is_remote(p) && !self.tree.watched_all.keys().any(|r| p.strip_prefix(r.trim_end_matches('/')).is_some_and(|x| x.starts_with('/')));
-        if self.files_in_view().iter().any(|p| out(p) && crate::ui::viewer::stamp(p).as_ref() != self.editors.looked.get(p)) { self.reload_clean(cx); }
+        if self.files_in_view().iter().any(|p| out(p) && match crate::ui::viewer::stamp(p) { None => !self.editors.gone.contains(p), n => n.as_ref() != self.editors.looked.get(p) }) { self.reload_clean(cx); }
     }
     /// The files whose text is on the screen: each window's tab in front, and the other groups of a split.
     pub fn files_in_view(&self) -> Vec<String> {
@@ -181,9 +181,9 @@ impl Workspace {
         }
         if self.editors.changed.contains(path) {
             let (p1, p2) = (path.to_string(), path.to_string());
-            return Some(bar().bg(t.amber.opacity(0.10)).child(div().flex_1().min_w(px(160.)).text_color(t.tx).font_weight(FontWeight::MEDIUM).child("This file changed on disk, and you have unsaved edits."))
-                .child(ghost(t).id("disk-load").relative().child(probe("disk-load")).child("Load Disk Version").on_click(cx.listener(move |w, _, window, cx| { w.editors.take_disk(&p1, true, window, cx); w.big_instead(window, cx); w.redraw(CENTER, cx); })))
-                .child(ghost(t).id("disk-keep").relative().child(probe("disk-keep")).child("Keep Mine").on_click(cx.listener(move |w, _, window, cx| { w.editors.take_disk(&p2, false, window, cx); if w.saved.settings.auto_save { w.schedule_save_pub(p2.clone(), cx); } w.redraw(CENTER, cx); }))).into_any_element())
+            return Some(bar().bg(t.amber.opacity(0.10)).child(div().flex_1().min_w(px(160.)).text_color(t.tx).font_weight(FontWeight::MEDIUM).child(if self.editors.is_dirty(path, cx) { "This file changed on disk, and you have unsaved edits." } else { "This file changed on disk, and it is not text the editor can show." }))
+                .child(ghost(t).id("disk-load").relative().child(probe("disk-load")).child("Load Disk Version").on_click(cx.listener(move |w, _, window, cx| { if let Err(e) = w.editors.take_disk(&p1, true, window, cx) { w.flash(&format!("It cannot be shown: {e}"), cx); } w.big_instead(window, cx); w.redraw(CENTER, cx); })))
+                .child(ghost(t).id("disk-keep").relative().child(probe("disk-keep")).child("Keep Mine").on_click(cx.listener(move |w, _, window, cx| { let _ = w.editors.take_disk(&p2, false, window, cx); if w.saved.settings.auto_save { w.schedule_save_pub(p2.clone(), cx); } w.redraw(CENTER, cx); }))).into_any_element())
         }
         None
     }

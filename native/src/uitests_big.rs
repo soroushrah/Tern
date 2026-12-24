@@ -230,3 +230,56 @@ fn reviews_edit_file_works_on_another_machine(cx: &mut TestAppContext) {
     clear_probes(); frame(cx, h); crate::uitests::click(cx, h, "rv-edit"); let b = p.replace("a.txt", "b.txt"); wait_for(cx, h, "beside the diff", |cx| { cx.run_until_parked(); read(cx, ws, |w| w.editors.docs.contains_key(&b)) }); assert!(read(cx, ws, |w| w.center == crate::ui::shell::Center::Review && !w.project().unwrap().tabs.iter().any(|t| t.path == b)));
     let st = read(cx, ws, |w| w.editors.docs[&b].state.clone()); change(cx, h, ws, |_, window, cx| st.update(cx, |s, cx| s.focus(window, cx))); input(cx, h, "new\n"); press(cx, h, "cmd-s"); review(cx, h, ws, "the saved line", |f| f.first().is_some_and(|x| x.1 == 2)); assert!(std::fs::read_to_string(format!("{shop}/b.txt")).unwrap().starts_with("new"));
 }
+/// (0.18.2 review) Every way of saving asks when the disk has a text this editor never showed, whatever it is: another text, not UTF-8 any
+/// more, not readable. Only "Keep Mine" and a second ⌘S write over it.
+#[gpui_kit::test]
+fn no_way_of_saving_writes_over_a_text_nobody_saw(cx: &mut TestAppContext) {
+    let (h, ws, f) = with(cx, "all-saves", "a.py", b"one\n"); let disk = || std::fs::read(&f).unwrap(); let theirs = |t: &[u8]| { std::thread::sleep(std::time::Duration::from_millis(5)); std::fs::write(&f, t).unwrap(); }; let asked = |cx: &mut TestAppContext| read(cx, &ws, |w| w.editors.changed.contains(&f));
+    let ways: [(&str, fn(&mut Workspace, &str, &mut Context<Workspace>)); 5] = [("Reformat", |w, f, cx| w.reformat_path(f.into(), cx)), ("Try Again", |w, f, cx| w.save_again(f, cx)), ("before Claude", |w, _, cx| w.flush_saves(cx)),
+        ("Trash", |w, f, cx| { let r = w.root(); w.tool_files(&r, &json!({"op": "trash", "paths": [f]}), cx, |r| assert!(r.is_err())) }), ("save", |w, f, cx| { let _ = w.editors.save(f, cx); cx.notify(); })];
+    for (i, (name, way)) in ways.into_iter().enumerate() {
+        input(cx, h, "x"); let t = if i % 2 == 0 { format!("theirs {i}\n").into_bytes() } else { b"caf\xe9 non-UTF-8\n".to_vec() }; theirs(&t);
+        change(cx, h, &ws, |w, _, cx| way(w, &f, cx)); assert_eq!(disk(), t, "{name}"); assert!(asked(cx), "{name}: asked"); clear_probes(); frame(cx, h); assert!(drawn("disk-keep") && drawn("disk-load"), "{name}");
+        if i % 2 == 1 { crate::uitests::click(cx, h, "disk-load"); assert!(asked(cx) && read(cx, &ws, |w| w.toast.as_ref().is_some_and(|t| t.contains("cannot be shown"))), "{name}: the question stays"); assert_eq!(disk(), t); clear_probes(); frame(cx, h); }
+        crate::uitests::click(cx, h, "disk-keep"); assert!(!asked(cx)); change(cx, h, &ws, |w, window, cx| { w.editors.save(&f, cx).unwrap(); w.focus_active(window, cx) }); assert_eq!(disk(), "x".repeat(i + 1).into_bytes().into_iter().chain(*b"one\n").collect::<Vec<u8>>(), "{name}: Keep Mine");
+    }
+    // nothing typed, and the file is no text any more: said, nothing lost; text again: shown
+    theirs(b"\xff\xfe\x00"); change(cx, h, &ws, |w, _, cx| w.reload_clean(cx)); assert!(asked(cx)); theirs(b"text\n"); change(cx, h, &ws, |w, _, cx| w.reload_clean(cx)); assert!(!asked(cx)); assert_eq!(cx.read(|cx| ws.read(cx).editors.docs[&f].state.read(cx).text().to_string()), "text\n");
+    // moved away and back: not "deleted"
+    std::fs::rename(&f, format!("{f}.x")).unwrap(); change(cx, h, &ws, |w, _, cx| w.reload_clean(cx)); assert!(read(cx, &ws, |w| w.editors.gone.contains(&f))); std::fs::rename(format!("{f}.x"), &f).unwrap(); change(cx, h, &ws, |w, _, cx| w.reload_clean(cx)); assert!(!read(cx, &ws, |w| w.editors.gone.contains(&f)));
+}
+/// A tab renamed while its question is open: the question goes along, also while its tab waits to be shown, and a change since then is seen.
+#[gpui_kit::test]
+fn a_question_about_the_disk_follows_its_file(cx: &mut TestAppContext) {
+    let (h, ws, f) = with(cx, "asked-moved", "a.txt", b"one\n"); let g = f.replace("a.txt", "b.txt"); let k = f.replace("a.txt", "c.txt"); let disk = |p: &str| std::fs::read_to_string(p).unwrap(); let wait = |cx: &mut TestAppContext| { cx.executor().advance_clock(std::time::Duration::from_secs(3)); cx.run_until_parked(); frame(cx, h); };
+    input(cx, h, "mine "); std::fs::write(&f, "theirs\n").unwrap(); wait(cx); assert!(read(cx, &ws, |w| w.editors.changed.contains(&f)));
+    std::fs::rename(&f, &g).unwrap(); change(cx, h, &ws, |w, _, cx| w.files_moved(&f, &g, cx)); wait(cx); assert!(read(cx, &ws, |w| w.editors.changed.contains(&g) && !w.editors.changed.contains(&f) && w.editors.docs.contains_key(&g))); assert_eq!(disk(&g), "theirs\n"); clear_probes(); frame(cx, h); crate::uitests::click(cx, h, "disk-keep"); wait(cx); assert_eq!(disk(&g), "mine one\n");
+    // its tab is not in front: the text waits, and what is on disk since is not written over
+    change(cx, h, &ws, |w, window, cx| w.focus_active(window, cx)); input(cx, h, "more "); std::fs::rename(&g, &k).unwrap(); cx.update(|cx| ws.update(cx, |w, cx| { w.files_moved(&g, &k, cx); std::thread::sleep(std::time::Duration::from_millis(5)); std::fs::write(&k, "again\n").unwrap(); w.editors.save_all(cx); })); assert_eq!(disk(&k), "again\n");
+    wait(cx); assert_eq!(disk(&k), "again\n"); assert!(read(cx, &ws, |w| w.editors.changed.contains(&k)));
+}
+/// The bar is above every editor: Review's "Edit file" and the group of a split without the keyboard too.
+#[gpui_kit::test]
+fn the_question_about_the_disk_shows_above_every_editor(cx: &mut TestAppContext) {
+    let (h, ws, f) = with(cx, "bars", "a.txt", b"one\ntwo\n"); let root = f.rsplit_once('/').unwrap().0.to_string(); git(&root, &["init", "-q"]); git(&root, &["add", "."]); git(&root, &["commit", "-qm", "one"]);
+    let shows = |cx: &mut TestAppContext, what: &str| { change(cx, h, &ws, |w, _, cx| { w.editors.changed.insert(f.clone()); cx.notify(); }); clear_probes(); frame(cx, h); assert!(drawn("disk-keep") && drawn("disk-load"), "{what}"); change(cx, h, &ws, |w, _, cx| { w.editors.changed.remove(&f); cx.notify(); }); };
+    shows(cx, "its tab"); change(cx, h, &ws, |w, window, cx| w.run_keymap_action("SplitVertically", window, cx)); let b = f.replace("a.txt", "b.txt"); std::fs::write(&b, "b\n").unwrap(); change(cx, h, &ws, |w, window, cx| w.open_file(&b, window, cx));
+    read(cx, &ws, |w| { let s = w.project().unwrap().editor_split.as_ref().unwrap(); assert!(s.groups.iter().any(|g| g.active.as_deref() == Some(f.as_str()))); assert_eq!(w.project().unwrap().active.as_deref(), Some(b.as_str())); }); shows(cx, "the other group");
+    std::fs::write(&f, "ONE\ntwo\n").unwrap(); change(cx, h, &ws, |w, window, cx| { w.editors.reload_clean(window, cx); w.refresh_git(); w.center = crate::ui::shell::Center::Review; cx.notify(); }); review(cx, h, &ws, "the changes", |f| !f.is_empty()); clear_probes(); frame(cx, h); crate::uitests::click(cx, h, "rv-edit"); shows(cx, "Review");
+}
+/// A report written anew again and again does not fill the undo history; small changes stay in it.
+#[gpui_kit::test]
+fn reloads_from_disk_do_not_pile_up_in_the_undo_history(cx: &mut TestAppContext) {
+    let (h, ws, f) = with(cx, "reloads", "a.txt", b"one\n"); let load = |cx: &mut TestAppContext, t: String| { std::thread::sleep(std::time::Duration::from_millis(2)); std::fs::write(&f, t).unwrap(); change(cx, h, &ws, |w, _, cx| w.reload_clean(cx)); }; let text = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).editors.docs[&f].state.read(cx).text().to_string());
+    load(cx, "two\n".into()); press(cx, h, "cmd-z"); assert_eq!(text(cx), "one\n", "a small one can be undone"); press(cx, h, "shift-cmd-z"); frame(cx, h);
+    let part = |i: usize| format!("{i}\n").repeat(400_000 / format!("{i}\n").len()); let mut most = 0; for i in 1000..1020 { load(cx, part(i)); most = most.max(read(cx, &ws, |w| w.editors.docs[&f].held)); assert_eq!(text(cx), part(i)); } assert!((1 << 20..=4 << 20).contains(&most), "{most}");
+    let mut back = 0; while back < 20 { let was = text(cx); press(cx, h, "cmd-z"); if text(cx) == was { break } back += 1; } assert!((1..6).contains(&back), "{back} steps are kept");
+}
+/// A file in view outside the project that is gone, or no text any more, is not read again every 2 seconds.
+#[gpui_kit::test]
+fn a_file_in_view_that_cannot_be_read_is_looked_at_once(cx: &mut TestAppContext) {
+    let (h, ws, f) = with(cx, "poll", "a.txt", b"one\n"); let g = format!("{}-out.log", f.rsplit_once('/').unwrap().0); std::fs::write(&g, "log\n").unwrap(); change(cx, h, &ws, |w, window, cx| w.open_file(&g, window, cx)); assert!(read(cx, &ws, |w| w.files_in_view().contains(&g) && w.editors.docs.contains_key(&g)));
+    let again = |cx: &mut TestAppContext| change(cx, h, &ws, |w, _, cx| { w.fs_view_poll(cx); w.reload_pending });
+    std::thread::sleep(std::time::Duration::from_millis(5)); std::fs::write(&g, b"\xff\xfe").unwrap(); assert_eq!((again(cx), again(cx)), (true, false)); assert!(read(cx, &ws, |w| w.editors.changed.contains(&g)));
+    std::fs::remove_file(&g).unwrap(); assert_eq!((again(cx), again(cx)), (true, false)); std::fs::write(&g, "back\n").unwrap(); assert_eq!((again(cx), again(cx)), (true, false)); assert!(!read(cx, &ws, |w| w.editors.gone.contains(&g) || w.editors.changed.contains(&g))); let _ = std::fs::remove_file(&g);
+}

@@ -261,7 +261,7 @@ impl Workspace {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) else { return };
         let text = st.read(cx).value().to_string();
-        self.editors.save_all(cx);
+        self.save_open(cx);
         let (r2, p2, m2) = (root.clone(), path.to_string(), mode.to_string());
         let task = cx.background_executor().spawn(async move {
             // (a file of another machine: its save arrives there first)
@@ -307,7 +307,7 @@ impl Workspace {
         let t = st.read(cx).text().to_string(); let lang_id = info.lang_id;
         cx.spawn_in(window, async move |w, cx| {
             let organized = match crate::core::lsp_ask::organize(&organizers, &path, lang_id, &t).await { Ok(crate::core::lsp_ask::Organized::Text(n)) => Some(n), _ => None };
-            let save = |w: &mut Workspace, cx: &mut Context<Workspace>| { if w.editors.is_dirty(&path, cx) { let _ = w.editors.save(&path, cx); if let Some(s) = w.lsp.server_of(&path) { s.saved(&path); } } };
+            let save = |w: &mut Workspace, cx: &mut Context<Workspace>| { if w.editors.is_dirty(&path, cx) { if w.editors.save(&path, cx).is_err() { w.redraw(CENTER, cx); return } if let Some(s) = w.lsp.server_of(&path) { s.saved(&path); } } };
             let now = |w: &Workspace, cx: &App| w.editors.docs.get(&path).map(|d| d.state.read(cx).value().to_string());
             let p2 = path.clone();
             let text = w.update_in(cx, |w, window, cx| {

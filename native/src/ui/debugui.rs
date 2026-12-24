@@ -427,7 +427,7 @@ impl Workspace {
         let (line, sel) = file.as_ref().and_then(|f| self.editors.docs.get(f)).map(|d| { let s = d.state.read(cx); (Some(s.cursor_position().line + 1), Some(s.selected_value().to_string()).filter(|x| !x.is_empty())) }).unwrap_or((None, None));
         let name = name.or_else(|| self.debug_config_name());
         self.dbg.shown = true; self.dbg.picker = false; self.dbg.tab = "debugger";
-        self.editors.save_all(cx);
+        self.save_open(cx);
         // (0.9.1) a Java configuration: the Java helper starts its debugger first (debug_start_java)
         let cfg = self.dbg.configs.get(&p.root).and_then(|c| c.1.iter().find(|x| Some(&x.name) == name.as_ref()).or(if name.is_none() { c.1.first() } else { None }).map(|x| x.json.clone()));
         if let Some(cfg) = cfg.filter(|c| c["type"] == "java") { self.debug_start_java(cfg, file, cx); return }
@@ -486,7 +486,7 @@ impl Workspace {
             "Pause" => if active && !stopped { self.debug_cmd("pause", json!({}), cx) } else { self.flash(if stopped { "Already paused" } else { "Not debugging" }, cx) },
             "StepOver" | "StepInto" | "StepOut" => if stopped { self.debug_cmd(match id { "StepOver" => "next", "StepInto" => "stepIn", _ => "stepOut" }, json!({}), cx) } else { self.flash("Steps work while the program is paused", cx) },
             "Stop" => if active { self.debug_cmd("stop", json!({}), cx) } else { self.flash("Not debugging", cx) },
-            "Rerun" => { self.dbg.shown = true; self.editors.save_all(cx); let file = self.project().and_then(|p| p.active.clone()); self.debug_cmd("restart", json!({"file": file}), cx) }
+            "Rerun" => { self.dbg.shown = true; self.save_open(cx); let file = self.project().and_then(|p| p.active.clone()); self.debug_cmd("restart", json!({"file": file}), cx) }
             "ToggleLineBreakpoint" => {
                 let Some(p) = self.project() else { return };
                 let Some(path) = p.active.clone() else { return };
