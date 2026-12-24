@@ -31,7 +31,7 @@ is the Tern app started as `Tern --server`.
 ## A browser for Claude (0.7.1)
 
 - `tern-server browser on` (or the globe's menu → the server's "Browser off" chip, owners only; or ask Claude:
-  `tern_remote` op browser) gives every Claude session started there a browser, also the ones the server starts
+  `tern_remote` op browser; when its Chromium is not there yet, (0.18.2) Tern asks you first, with its size, also when Claude turned it on) gives every Claude session started there a browser, also the ones the server starts
   itself (automations, team tasks): Microsoft's Playwright MCP 0.0.87 with Playwright's own headless Chromium (the
   versions Tern was tested with, not "latest"), its profile in memory (no logins or cookies kept); snapshots and
   screenshots go to a temporary folder (`/tmp/tern-browser`), not the project. Claude opens pages, clicks, fills forms

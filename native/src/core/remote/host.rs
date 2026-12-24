@@ -630,24 +630,14 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         // how this machine is doing (0.7.0): load, memory, disk; devices show it, and warn before the disk is full
         Op::Call { f, .. } if f == "machine" => { let i2 = inner.clone(); json!(blocking(move || Ok(machine_load(&i2))).await?) }
-        // Claude's browser on this server (0.7.1): owners turn it on or off from a device; the install runs here
+        // Claude's browser on this server (0.7.1): owners turn it on or off from a device
         Op::Call { f, args } if f == "browser_set" => {
             if !inner.cfg.lock().unwrap().server { return Err("Claude's browser is a Tern Server's setting".into()) }
             if !is_owner(inner, guest) && !inner.cfg.lock().unwrap().team.members_switches { return Err("Only the server's owner can change Claude's browser".into()) }
             let on = args["on"].as_bool().unwrap_or(true);
-            // installing takes a minute or more: it goes on here, and every project's people hear when it is ready
-            if on && !crate::core::browser::installed() {
-                if let Err(e) = blocking(|| Ok::<_, String>(crate::core::browser::node_ok())).await? { return Err(format!("On this server: {e}")) }
-                let i2 = inner.clone();
-                std::thread::spawn(move || {
-                    let r = crate::core::server::set_browser(true, |_| {});
-                    let (title, text) = match r { Ok(m) => (format!("Claude's browser is ready on {}", i2.name), m), Err(e) => (format!("Claude's browser could not be installed on {}", i2.name), e) };
-                    let roots: std::collections::BTreeSet<String> = reg_load(&i2.dir).into_iter().map(|e| if e.project.is_empty() { e.cwd } else { e.project }).collect();
-                    if roots.is_empty() { notify_ui(&i2, &title, &text); }
-                    for r in roots { super::serverteam::notice_root(&i2, &r, &title, &text, ""); }
-                });
-                json!("Installing Chromium for Claude there (a minute or two): you get a notice when the browser is ready")
-            } else { json!(blocking(move || crate::core::server::set_browser(on, |_| {})).await?) }
+            // (0.18.2) it installs nothing: a device asks its person first (`installs`), who can also run it here
+            if on && !crate::core::browser::installed() { return Err(format!("{}, or run tern-server browser on there", crate::core::installs::not_here(crate::core::installs::part_of("browser").ok_or("no browser")?))) }
+            json!(blocking(move || crate::core::server::set_browser(on, |_| {})).await?)
         }
         // (0.8.2) connectors and automations: cards from anywhere become runs; results go back through the outbox
         Op::Call { f, .. } if f == "auto2_list" => {

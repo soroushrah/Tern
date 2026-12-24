@@ -120,3 +120,20 @@ fn settings_has_every_tool_and_what_can_be_done_with_it(cx: &mut TestAppContext)
         press(cx, h, "cmd-a"); input(cx, h, "chromium"); soon(cx, h, "tool-browser"); assert!(!drawn("tool-phpantom") && !drawn("set-ctl:Inlay hints")); input(cx, h, "zzz"); assert!(!seen(cx, h, "tool-browser")); soon(cx, h, "tools-none"); let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+/// Claude turns its browser on for a server: when it is not installed there the person is asked, Claude is told so, and
+/// nothing goes to the server before the yes. A server that cannot be asked gets nothing either.
+#[gpui_kit::test]
+fn claude_turning_on_a_servers_browser_asks_the_person(cx: &mut TestAppContext) {
+    let (h, ws, f, root) = php_project(cx, "claude-browser", 1200., Book { question: json!({"lang": "browser", "name": "Claude's browser", "parts": [part("browser", true)]}), ..Default::default() });
+    let id = "ab".repeat(32);
+    let turn = |cx: &mut TestAppContext| { let (n, rx) = crate::core::db::mcp::test_request(); let rx = std::cell::RefCell::new(rx); let got = std::cell::RefCell::new(None); let req = json!({"tool": "tern_remote", "args": {"op": "browser", "machine": id, "on": true}});
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.tern_request(n, req, window, cx))).unwrap();
+        wait_for(cx, h, "Claude's answer", |_| { let r = rx.borrow_mut().try_recv().ok(); let any = r.is_some(); *got.borrow_mut() = r; any }); got.into_inner().unwrap() };
+    let said = turn(cx).unwrap(); assert!(said.contains("not installed") && said.contains("asks the user"), "{said}");
+    soon(cx, h, "inst-card"); assert!(drawn("inst-go")); assert!(asked(&f, "answer").is_empty(), "nothing without the person");
+    cx.update(|cx| ws.update(cx, |w, _| { w.inst.dlg = None; w.inst.ask = Arc::new(|_, _, _| Err("not connected".into())); })); assert_eq!(turn(cx), Err("not connected".to_string()));
+    // turning it off asks nothing
+    cx.update(|cx| ws.update(cx, |w, cx| { w.inst.ask = Arc::new(|_, f, _| panic!("asked {f}")); w.remote_browser(&id, false, cx); })); frame(cx, h); assert!(!seen(cx, h, "inst-card"));
+    let _ = std::fs::remove_dir_all(&root);
+}

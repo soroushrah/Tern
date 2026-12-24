@@ -123,11 +123,17 @@ impl Workspace {
             // stopping one stops what runs there (Claude and terminals, also other devices'): asked too
             // (what the card shows comes from GitHub, never from Claude's own arguments)
             "codespace_create" | "codespace_delete" | "codespace_stop" => { let mut a = a.clone(); if let Some(o) = a.as_object_mut() { o.remove("_cs"); } self.cs_claude_asks(n, a, cx) }
-            // Claude's browser on a server: on or off (owners; it installs Chromium there first)
+            // Claude's browser on a server: on or off (owners)
             "browser" => {
                 let Some(id) = a["machine"].as_str().and_then(|m| find(self, m)) else { return reply(Err("No such machine (op list shows them)".into())) };
                 let on = a["on"].as_bool().unwrap_or(true);
-                cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { remote::call(&remote::join(&id, "/"), "browser_set", serde_json::json!({ "on": on })) }).await; reply(r.map(|v| v.as_str().unwrap_or("Done").to_string())); }).detach();
+                // (0.18.2) Claude's word is no yes: what is not there is asked of the person, who sees what comes and how big it is
+                let missing = if on { self.remote_browser_missing(&id, cx) } else { gpui_kit::Task::ready(Ok(false)) };
+                cx.spawn(async move |w, cx| match missing.await {
+                    Err(e) => reply(Err(e)),
+                    Ok(true) => { let _ = w.update(cx, |w, cx| w.remote_browser_ask(&id, cx)); reply(Ok("Its Chromium is not installed there. Tern asks the user now; after their yes it is installed and turned on. Do not install it yourself.".into())) }
+                    Ok(false) => { let r = cx.background_executor().spawn(async move { remote::call(&remote::join(&id, "/"), "browser_set", serde_json::json!({ "on": on })) }).await; reply(r.map(|v| v.as_str().unwrap_or("Done").to_string())) }
+                }).detach();
             }
             "copy_setup" => {
                 let Some(id) = a["machine"].as_str().and_then(|m| find(self, m)) else { return reply(Err("No such machine (op list shows them)".into())) };

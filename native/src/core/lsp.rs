@@ -527,8 +527,6 @@ impl Server {
     pub fn can(&self, cap: &str) -> bool { let c = self.caps.lock().unwrap(); !c[cap].is_null() && c[cap] != false }
     /// (0.18.2) How far it is with the project.
     pub fn reading(&self) -> Reading { if self.held.lock().unwrap().is_some() { return Reading::Starting } self.progress.lock().unwrap().state() }
-    /// The folder it works in (a path of its machine).
-    pub fn folder(&self) -> &str { &self.folder }
     /// A server on another machine: (its machine's ID, Tern's process id for it there).
     pub fn remote(&self) -> Option<&(String, String)> { self.remote.as_ref() }
     pub fn stop(&self) {
@@ -1755,7 +1753,7 @@ mod tests {
         let f = |p: &str| format!("{root}/{p}"); let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(bin.clone()); let (tx, _rx) = futures::channel::mpsc::unbounded();
         hub.open_project(&root, &tx); assert!((0..500).any(|_| { std::thread::sleep(std::time::Duration::from_millis(10)); hub.running(&root).len() == 1 })); assert_eq!(hub.running(&root)[0].0, format!("{root}::api::php"));
         let (a, b, t) = (started(&hub, &root, &f("api/app/a.php"), &tx).unwrap(), started(&hub, &root, &f("shop/b.php"), &tx).unwrap(), started(&hub, &root, &f("top.php"), &tx).unwrap());
-        assert_eq!([a.folder(), b.folder(), t.folder()], [f("api"), f("shop"), root.clone()]); assert_eq!(hub.running(&root).len(), 3);
+        assert_eq!([a.folder.as_str(), b.folder.as_str(), t.folder.as_str()], [f("api"), f("shop"), root.clone()]); assert_eq!(hub.running(&root).len(), 3);
         let roots: Vec<String> = fake::wait(&bin, "all three", |l| l.iter().filter(|m| m["root"].is_string()).count() == 3).iter().filter_map(|m| m["root"].as_str().map(str::to_string)).collect(); for r in ["api", "shop"] { assert!(roots.contains(&f(r)), "{roots:?}"); }
         hub.server(&root, &f("api/app/a.php"), &tx); assert!(Arc::ptr_eq(&hub.server(&root, "/lib/x.php", &tx).unwrap(), &a), "a file outside: the engine asked last");
         assert!(Arc::ptr_eq(&hub.server_of(&f("shop/b.php")).unwrap(), &b) && Arc::ptr_eq(&hub.server_of(&f("api/app/a.php")).unwrap(), &a)); assert_eq!(hub.key_of(&root, "php", &f("shop/b.php")), format!("{root}::shop::php"));

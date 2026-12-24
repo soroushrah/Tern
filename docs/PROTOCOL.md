@@ -144,7 +144,7 @@ Paths are the destination's own (absolute). `text_hash(t)` = `"s1:" + hex(SHA-25
 - **The machine's health:** `machine` (load, processors, memory, the home folder's disk and `disk_low`, sessions
   running and working; on a Tern Server also `server`, `browser` and `browser_missing`).
 - **Claude's browser (0.7.1):** `browser_set` {on} (a Tern Server's owners: Playwright MCP with headless Chromium for
-  every session started there; the install goes on in the background and is announced in the projects' notices).
+  every session started there; (0.18.2) it installs nothing: `installs` asks and installs, `browser_set` is refused before).
 - **The person:** `my_key` (their Claude API key, held in memory only), `my_zone` (their time zone), `usage`.
 - **The machine:** `health` (Claude Code installed, version, signed in), `update`, `run_info`, `shell`, `trust`,
   `claude_setup_put` (owners), `checkpoint_create` / `checkpoint_restore` / `checkpoint_files`, `commit`,
