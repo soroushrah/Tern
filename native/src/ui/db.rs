@@ -40,6 +40,8 @@ pub struct DbState {
     pub dlg: Option<ConnDlg>,
     pub search: Option<Entity<InputState>>,
     pub confirm: Option<Confirm>,
+    /// an edited connection that is saved once its changes are committed
+    pub save_after: Option<String>,
     /// statements you ran: (connection, sql, ok, ms)
     pub history: Vec<(String, String, bool, u64)>,
     /// quitting with changes not committed was answered
@@ -122,7 +124,7 @@ pub struct DbTab {
 }
 
 #[derive(Clone, PartialEq, Default, Debug)]
-pub enum Act { #[default] Run, Quit, Disconnect(String), CloseTab(String), RunAll, /** cell edits, asked first on prod */ Submit, /** (0.14.0) a record of a database without SQL, by its key (never its row: the rows may change meanwhile) */ DeleteRec(String) }
+pub enum Act { #[default] Run, /** (0.18.1) the edited connection, whose changes wait */ SaveConn(String), Quit, Disconnect(String), CloseTab(String), RunAll, /** cell edits, asked first on prod */ Submit, /** (0.14.0) a record of a database without SQL, by its key (never its row: the rows may change meanwhile) */ DeleteRec(String) }
 pub struct Confirm { pub title: String, pub body: String, pub tab: String, pub sql: String, pub danger: bool, pub act: Act }
 
 /// The Add / Edit connection popup.
@@ -573,7 +575,7 @@ impl Workspace {
                     Ok(v) => if let (Some(o), Some(p)) = (v["tx"]["open"].as_bool(), v["tx"]["pending"].as_u64()) { if let Some(c) = self.db.tabs.iter().find(|t| t.id == *tab).map(|t| t.conn.clone()) { self.db.tx.insert(c, (o, p as u32)); } } }
                 if *last == "last" { self.db_reload(tab, cx); self.flash("Changes submitted", cx); }
             }
-            ["commit", conn] => { match r { Ok(v) => { let o = v["tx"]["open"].as_bool().unwrap_or(false); self.db.tx.insert(conn.to_string(), (o, 0)); self.flash("Done", cx); } Err(e) => self.flash(&e, cx) }
+            ["commit", conn] => { match r { Ok(v) => { let o = v["tx"]["open"].as_bool().unwrap_or(false); self.db.tx.insert(conn.to_string(), (o, 0)); self.flash("Done", cx); if let Some(c) = self.db.save_after.clone().filter(|c| self.db_waits(c).is_empty()) { if self.db.dlg.as_ref().is_some_and(|d| d.editing.as_ref() == Some(&c)) { self.db_dlg_save(cx); } } } Err(e) => { self.db.save_after = None; self.flash(&e, cx) } }
                 let tabs: Vec<String> = self.db.tabs.iter().filter(|t| t.conn == *conn && matches!(t.kind, TabKind::Table { .. })).map(|t| t.id.clone()).collect(); for t in tabs { self.db_reload(&t, cx); } }
             ["touched", tab, _] => { if let Some(c) = self.db.confirm.as_mut().filter(|c| c.tab == *tab) { c.body = match r.ok().and_then(|v| v.as_u64()) { Some(n) => format!("This changes every row of the table: {n} row{}.", if n == 1 { "" } else { "s" }), None => "This changes every row of the table.".into() }; } }
             ["test"] if r.as_ref().is_ok_and(|v| v.get("setup").is_some()) => { let step = r.as_ref().ok().and_then(|v| v["setup"]["step"].as_str()).unwrap_or("").to_string(); self.db.setup.insert("test".into(), step); self.db_after_setup("test".into(), cx); }
@@ -1126,9 +1128,11 @@ impl Workspace {
                 .when(!c.sql.is_empty(), |d| d.child(div().p(px(8.)).rounded(px(8.)).bg(t.island2).font_family(MONO).text_size(px(12.)).max_h(px(120.)).overflow_hidden().child(c.sql.clone())))
                 .child(div().flex().justify_end().gap(px(8.))
                     .child(div().id("dbq-cancel").relative().child(probe("dbq-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.db_confirm_cancel(); w.redraw(VIEW, cx); })))
-                    .child(div().id("dbq-run").relative().child(probe("dbq-run")).child(div().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).cursor_pointer().bg(if c.danger { t.red } else { t.clay }).text_color(gpui_kit::white()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(match c.act { Act::Run | Act::RunAll => "Run it", Act::Submit => "Save them", Act::DeleteRec(_) => "Delete it", Act::Quit => "Quit and roll back", Act::Disconnect(_) => "Disconnect and roll back", Act::CloseTab(_) => "Close and roll back" }))
+                    .when_some(match &c.act { Act::SaveConn(id) => Some(id.clone()), _ => None }, |d, id| d.child(div().id("dbq-commit").relative().child(probe("dbq-commit")).child(primary(t).child("Commit")).on_click(cx.listener(move |w, _, _, cx| w.db_save_after(&id, true, cx)))))
+                    .child(div().id("dbq-run").relative().child(probe("dbq-run")).child(div().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).cursor_pointer().bg(if c.danger { t.red } else { t.clay }).text_color(gpui_kit::white()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(match c.act { Act::Run | Act::RunAll => "Run it", Act::Submit => "Save them", Act::DeleteRec(_) => "Delete it", Act::SaveConn(_) => "Roll back", Act::Quit => "Quit and roll back", Act::Disconnect(_) => "Disconnect and roll back", Act::CloseTab(_) => "Close and roll back" }))
                         .on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.db.confirm.take() { match c.act {
                             Act::Run => { let conn = w.db.tabs.iter().find(|t| t.id == c.tab).map(|t| t.conn.clone()).unwrap_or_default(); w.db_exec(&c.tab, &conn, c.sql, cx); }
+                            Act::SaveConn(id) => w.db_save_after(&id, false, cx),
                             Act::Quit => { w.db.quit_ok = true; cx.quit(); }
                             Act::Submit => w.db_submit_edits_ok(&c.tab, true, cx),
                             Act::Disconnect(id) => w.db_disconnect(&id, cx),
@@ -1258,13 +1262,30 @@ impl Workspace {
         self.flash(&format!("Copied to this device as \"{name}\" (every project here): type its password once in it"), cx);
         cx.notify();
     }
+    /// What waits for Commit on a connection, in every session of it (a session, how many).
+    fn db_waits(&self, conn: &str) -> Vec<(String, u32)> { let mut v: Vec<_> = self.db.tx.iter().filter(|(k, x)| x.1 > 0 && (*k == conn || k.starts_with(&format!("{conn}#")))).map(|(k, x)| (k.clone(), x.1)).collect(); v.sort(); v }
+    /// The question before an edited connection is saved, answered: its changes are committed (then it is saved, unless one
+    /// fails) or rolled back.
+    fn db_save_after(&mut self, conn: &str, keep: bool, cx: &mut Context<Self>) {
+        self.db.confirm = None; let waits = self.db_waits(conn);
+        if keep { self.db.save_after = Some(conn.to_string()); for (k, _) in waits { self.db_commit(&k, true, cx); } return }
+        for (k, _) in waits { if let Some(c) = self.db_key_cfg(&k) { self.db_let_go(c); } }
+        self.db_dlg_save(cx);
+    }
     fn db_dlg_save(&mut self, cx: &mut Context<Self>) {
         let Some(cfg) = self.db_dlg_conn(cx) else { return };
+        self.db.save_after = None;
         match cfg.engine.form() {
             crate::core::db::config::Form::File if cfg.file.is_empty() => { self.flash("A file is needed", cx); return }
             crate::core::db::config::Form::Server if cfg.host.is_empty() => { self.flash("A host is needed", cx); return }
             crate::core::db::config::Form::Address if cfg.host.is_empty() && cfg.engine != Engine::Pinecone => { self.flash("An address is needed", cx); return }
             _ => {}
+        }
+        // (0.18.1) it opens again with what was changed: changes that wait on it are asked about first
+        let n: u32 = self.db_waits(&cfg.id).iter().map(|x| x.1).sum();
+        if n > 0 {
+            self.db.confirm = Some(Confirm { title: format!("{n} change{} not committed", if n == 1 { "" } else { "s" }), body: format!("{} opens again when it is saved.", cfg.name), tab: String::new(), sql: String::new(), danger: true, act: Act::SaveConn(cfg.id) });
+            self.redraw(VIEW.and(OVER), cx); return
         }
         let pass = self.db_dlg_pass(cx);
         let editing = self.db.dlg.as_ref().and_then(|d| d.editing.clone());

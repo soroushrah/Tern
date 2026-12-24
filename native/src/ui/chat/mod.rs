@@ -209,7 +209,7 @@ impl Workspace {
         let sub = cx.subscribe(&input, move |w: &mut Workspace, st, ev: &InputEvent, cx| match ev {
             InputEvent::Change => {
                 let v = st.read(cx).value().to_string();
-                w.chat.drafts.insert(s1.clone(), v.clone());
+                w.put_draft(&s1, v.clone());
                 // (0.18.1) the session is changed only when it changes: each letter copied it, wrote the state file and drew the
                 // conversation again
                 if !v.is_empty() && w.sess(&s1).is_some_and(|s| s.convo.suggestion.is_some()) { if let Some(s) = w.sess_mut(&s1) { s.convo.suggestion = None; } }
@@ -305,7 +305,7 @@ impl Workspace {
     pub fn msg_acts(&self, sid: &str, idx: usize) -> bool { self.panes_ui.get(sid).is_some_and(|u| u.tapped == Some(idx) || u.press_hover == Some(idx)) }
     pub fn draft(&self, sid: &str) -> String { self.chat.drafts.get(sid).cloned().unwrap_or_default() }
     pub fn set_text(&mut self, sid: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.chat.drafts.insert(sid.to_string(), text.to_string());
+        self.put_draft(sid, text.to_string());
         if let Some(u) = self.panes_ui.get(sid) { let inp = u.input.clone(); let t = text.to_string(); inp.update(cx, |s, cx| { s.set_value(t.clone(), window, cx); let end = s.value().len(); s.set_selected_range(end..end, cx); }); }
     }
     pub fn slash_items_pub(&self, sid: &str) -> Vec<(String, String, String)> { self.slash_items(sid) }

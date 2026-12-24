@@ -134,7 +134,9 @@ pub struct Told {
 /// Settings → Sharing as it is: this machine's ID, whether others are let in, with a password, and who.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Sharing { pub me: String, pub on: bool, pub password: bool, pub trusted: Vec<auth::Trusted> }
-fn sharing_now() -> Arc<Sharing> { let c = host_cfg(); Arc::new(Sharing { me: my_id(), on: c.enabled, password: c.pw.is_some(), trusted: c.trusted }) }
+/// (its files are read again only when they changed: this is asked with everything the window is told)
+fn sharing_now() -> Arc<Sharing> { static KEPT: super::memo::Memo<Arc<Sharing>> = super::memo::Memo::new(); let d = dir(); KEPT.get(&d.to_string_lossy(), super::memo::FILES_TTL, &super::memo::stamp(&[d.join("host.json"), d.join("key")]), sharing_read) }
+fn sharing_read() -> Arc<Sharing> { let c = host_cfg(); Arc::new(Sharing { me: my_id(), on: c.enabled, password: c.pw.is_some(), trusted: c.trusted }) }
 /// Sharing as the window was told: read when first shown, then taken again with everything else (`look`).
 pub fn sharing() -> Arc<Sharing> {
     if let Some(s) = &told().sharing { return s.clone() }

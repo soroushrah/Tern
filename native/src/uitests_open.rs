@@ -312,7 +312,7 @@ fn one_page(text: &'static str) -> String {
 /// A page asked for as the web panel's proxy gets it, through machine `id`.
 fn through(id: &str, url: &str) -> String {
     use std::io::{Read, Write};
-    let port = crate::core::remote::socks::port_for(id).unwrap(); let host = url.split("://").nth(1).unwrap().split('/').next().unwrap();
+    let port = crate::core::remote::socks::port_for(id, true).unwrap(); let host = url.split("://").nth(1).unwrap().split('/').next().unwrap();
     assert!(host.starts_with(crate::core::remote::socks::LOCAL_ALIAS), "{url}");
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap(); s.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
     write!(s, "GET {url} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap(); let mut b = String::new(); s.read_to_string(&mut b).unwrap(); b
@@ -426,6 +426,16 @@ fn a_page_goes_its_projects_way_and_an_offline_machine_is_said(cx: &mut TestAppC
     assert!(drawn(cx, h, "web-nopage") && drawn(cx, h, "web-again") && drawn(cx, h, "web-here")); assert_eq!(made(cx, &c), None, "no page through anything else");
     let why = cx.read(|cx| ws.read(cx).web_no_page(&c)).unwrap(); assert_eq!(why.title, "Home Mac is offline. This page loads through it.");
     assert!(cx.read(|cx| ws.read(cx).web.shown.is_none()), "the native page is not over it");
+    // this device's own address needs no machine: it loads with the machine away, and keeps the way for where it goes next
+    let own = cx.update(|cx| ws.update(cx, |w, cx| w.web_open("http://localhost:3000/", cx))); assert!(!drawn(cx, h, "web-nopage")); assert_eq!(made(cx, &own), Some(Some(id.clone())));
+    set(cx, h, &ws, |w| w.web_failed(&own, "https://c.example/x", "")); assert_eq!(cx.read(|cx| ws.read(cx).web_no_page(&own)).unwrap().title, "Home Mac is offline. This page loads through it.", "and where it goes next is not another network's");
+    let named = cx.update(|cx| ws.update(cx, |w, cx| w.web_open("http://localhost.tern:3000/", cx))); assert!(drawn(cx, h, "web-nopage"), "the machine's own localhost needs it"); assert_eq!(made(cx, &named), None);
+    // a file saved and Claude's reload bring back no machine the person disconnected; a refusal is said in its own words
+    let away = |cx: &mut TestAppContext| cx.read(|cx| { let w = ws.read(cx); w.remote.off.contains(&id) && crate::core::remote::is_disconnected(&id) });
+    set(cx, h, &ws, |w| { for t in &mut w.web.tabs { t.on_save = true; } }); cx.update(|cx| ws.update(cx, |w, cx| w.web_on_save(cx))); frame(cx, h); assert!(away(cx));
+    let (n, mut rx) = crate::core::db::mcp::test_request(); cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.web_request(n, json!({"tool": "web_reload", "args": {"tab": c}}), window, cx))).unwrap(); frame(cx, h);
+    assert!(rx.try_recv().unwrap().unwrap_err().contains("Home Mac is offline")); assert!(away(cx));
+    set(cx, h, &ws, |w| { w.web.active = Some(c.clone()); w.remote.states.insert(id.clone(), crate::core::remote::client::LinkState::Denied("Wrong password.".into())); }); assert_eq!(cx.read(|cx| ws.read(cx).web_no_page(&c)).unwrap().title, "Home Mac: Wrong password.");
     // Load on This Device: this page only
     click(cx, h, "web-here"); assert_eq!((made(cx, &c), made(cx, &a)), (Some(None), Some(Some(id.clone())))); assert!(!drawn(cx, h, "web-nopage"));
     // a page that failed through it comes back with it, by itself (Try Again connects)
@@ -438,6 +448,14 @@ fn a_page_goes_its_projects_way_and_an_offline_machine_is_said(cx: &mut TestAppC
     // the default for projects changes: "this device for now" was about the network before it
     set(cx, h, &ws, |w| { w.remote.net_for_now.insert(one.clone()); w.saved.settings.net_default = net(&id); }); cx.update(|cx| ws.update(cx, |w, cx| w.net_default_changed(cx))); frame(cx, h);
     assert_eq!((made(cx, &a), cx.read(|cx| ws.read(cx).remote.net_for_now.is_empty())), (Some(Some(id.clone())), true));
+    // it ends too when the same network is chosen again in the project's own settings; closing them untouched changes nothing
+    set(cx, h, &ws, |w| { w.remote.net_for_now.insert(one.clone()); w.net_sync(); }); let now = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).remote.net_for_now.contains(&one));
+    for (picked, ends) in [(false, false), (true, true)] {
+        cx.update(|cx| ws.update(cx, |w, cx| { let v = w.saved.projects[0].net.clone(); w.remote.net_dlg = Some(crate::ui::netui::NetDlg { pid: one.clone(), v, picked, ..Default::default() }); w.remote.acct_dlg = Some((one.clone(), w.saved.projects[0].claude_key.clone())); w.proj_save(cx); })); assert_eq!(!now(cx), ends);
+    }
+    // a page opened again from another one is only shown: what was chosen for it by hand stays, and nothing loads again
+    set(cx, h, &ws, |w| { w.web.tabs.iter_mut().for_each(|t| t.loading = false); if let Some(t) = w.web.tabs.iter_mut().find(|t| t.id == c) { t.here = true; } });
+    cx.update(|cx| ws.update(cx, |w, cx| w.on_web(&["newtab", &a], Ok(json!("https://c.example/")), cx))); cx.read(|cx| { let w = ws.read(cx); let t = w.web.tabs.iter().find(|t| t.id == c).unwrap(); assert!(t.here && !t.loading); assert!(w.web.tabs.iter().any(|t| t.id != c && t.url.starts_with("https://c.example") && !t.here), "the other way: a page of its own"); });
     crate::core::remote::drop_link(&id); let _ = crate::core::remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
 }
 /// (0.18.1) Claude's web tools mean the pages of the project they are asked from, also while the person looks at another
@@ -456,7 +474,7 @@ fn claudes_web_tools_mean_their_own_projects_pages(cx: &mut TestAppContext) {
     assert_eq!(ask(cx, "web_console", json!({})), Err("No page is open: use web_open first".into()));
     // the person is in another project, with a page there
     set(cx, h, &ws, |w| w.saved.active_id = Some("p-two".into())); let other = cx.update(|cx| ws.update(cx, |w, cx| w.web_open("https://two.example/", cx))); frame(cx, h);
-    let e = ask(cx, "web_read", json!({})).unwrap_err(); assert!(e.starts_with("No page of the project ") && e.contains("1 pages open in other projects"), "{e}");
+    let e = ask(cx, "web_read", json!({})).unwrap_err(); assert!(e.starts_with("No page of the project ") && e.contains("give the tab of the page open in other projects"), "{e}");
     assert!(ask(cx, "web_console", json!({"tab": "wt-none"})).unwrap_err().contains("wt-none"));
     // web_open opens it in its own project, and leaves the person where they are
     let r = ask(cx, "web_open", json!({"url": "https://one.example/"})).unwrap(); assert!(r.contains("looking at another project"), "{r}");

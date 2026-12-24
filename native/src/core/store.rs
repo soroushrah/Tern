@@ -272,7 +272,30 @@ pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub
     /// the welcome screen and the globe's menu
     #[serde(rename = "recentProjects", default, skip_serializing_if = "Vec::is_empty")] pub recent: Vec<crate::core::recent::RecentProject>,
     /// (0.18.1) sessions closed just now, until their messages are out of the files (core/chatstore.rs)
-    #[serde(rename = "closedChats", default, skip_serializing_if = "Vec::is_empty")] pub closed: Vec<String> }
+    #[serde(rename = "closedChats", default, skip_serializing_if = "Vec::is_empty")] pub closed: Vec<String>,
+    /// (0.18.1) chats that are not open and have text that was not sent (the text itself: core/chatstore.rs)
+    #[serde(rename = "unsentChats", default, skip_serializing_if = "Vec::is_empty")] pub unsent: Vec<Unsent> }
+
+/// (0.18.1) A chat that is not open and has text in its message box that was not sent. `tab`: its project was closed with
+/// it open, and it is a tab again when that opens; else the person closed it, and the text is there when its conversation
+/// is opened again (/resume).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Unsent { pub root: String, #[serde(default)] pub tab: bool, pub session: Session }
+/// The most of them kept (the oldest goes first).
+pub const UNSENT: usize = 100;
+impl Saved {
+    /// The chat `x` of `root` is not open any more and has text that was not sent.
+    pub fn put_away(&mut self, root: &str, tab: bool, x: &Session) {
+        let mut x = x.clone();
+        // (its messages come back from Claude's transcript, on its machine too)
+        x.queue.clear(); x.restart = false; x.remote_rev = 0;
+        let c = std::mem::take(&mut x.convo);
+        x.convo = super::session::Convo { cli_id: c.cli_id, model: c.model, ctx: c.ctx, window: c.window, usage: c.usage, cost: c.cost, last_total: c.last_total, turns: c.turns, ..Default::default() };
+        self.unsent.retain(|u| u.session.id != x.id);
+        self.unsent.push(Unsent { root: root.trim_end_matches('/').to_string(), tab, session: x });
+        let over = self.unsent.len().saturating_sub(UNSENT); self.unsent.drain(..over);
+    }
+}
 
 /// (0.12.0) What a window of its own holds: a tab or a panel. `kind`: "file" (id = its path), "session", "db" (a
 /// database tab), "web" (a page), "term" (a terminal), "view" (a whole panel: id = "database", "web", "docker",
@@ -451,7 +474,7 @@ pub fn run_dir(p: &Project, cwd: &str) -> String {
 }
 pub fn uid() -> String { let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0); format!("{:08x}", (n as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 32) }
 
-impl Default for Saved { fn default() -> Self { Saved { recent: vec![], projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, ideas: vec![], terms: vec![], main_window: None, windows: vec![], closed: vec![] } } }
+impl Default for Saved { fn default() -> Self { Saved { recent: vec![], projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, ideas: vec![], terms: vec![], main_window: None, windows: vec![], closed: vec![], unsent: vec![] } } }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct SavedTerm { /** (0.12.0) its tab's id, kept (a window of its own holding it opens again with it) */ #[serde(default, skip_serializing_if = "String::is_empty")] pub id: String, pub proj: String, pub title: String, pub cwd: String, #[serde(default)] pub text: String }
 

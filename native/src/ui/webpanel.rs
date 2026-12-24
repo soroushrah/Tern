@@ -91,15 +91,21 @@ pub fn normalize(u: &str) -> String {
 }
 /// Through the other Mac: its localhost under the stand-in name WebKit sends to a proxy.
 pub fn via_url(u: &str) -> String {
-    let alias = crate::core::remote::socks::LOCAL_ALIAS;
-    for h in ["localhost", "127.0.0.1", "0.0.0.0", "[::1]"] { for s in ["http://", "https://", "ws://", "wss://"] {
-        let pre = format!("{s}{h}");
-        if let Some(rest) = u.strip_prefix(&pre) { if rest.is_empty() || rest.starts_with(':') || rest.starts_with('/') { return format!("{s}{alias}{rest}") } }
-    } }
-    u.to_string()
+    let Some((scheme, user, host, rest)) = parts(u).filter(|p| ["http", "https", "ws", "wss"].contains(&p.0.to_ascii_lowercase().as_str())) else { return u.to_string() };
+    if !crate::core::opener::is_loopback(u) { return u.to_string() }
+    // (x.localhost keeps its x: a dev server tells its sites apart by it)
+    let sub = host.to_ascii_lowercase().strip_suffix("localhost").unwrap_or("").to_string();
+    format!("{scheme}://{user}{sub}{}{rest}", crate::core::remote::socks::LOCAL_ALIAS)
+}
+/// An address in its parts: scheme, `user:password@`, host, and the rest from the port on.
+fn parts(u: &str) -> Option<(&str, &str, &str, &str)> {
+    let (scheme, after) = u.split_once("://")?; let auth = after.split(['/', '?', '#']).next().unwrap_or("");
+    let user = auth.rfind('@').map_or(0, |i| i + 1); let hp = &auth[user..];
+    let host = if hp.starts_with('[') { hp.find(']').map_or(hp.len(), |i| i + 1) } else { hp.find(':').unwrap_or(hp.len()) };
+    Some((scheme, &after[..user], &hp[..host], &after[user + host..]))
 }
 /// What the address bar shows: localhost again.
-pub fn shown_url(u: &str) -> String { u.replacen(&format!("://{}", crate::core::remote::socks::LOCAL_ALIAS), "://localhost", 1) }
+pub fn shown_url(u: &str) -> String { match parts(u) { Some((s, user, h, rest)) if crate::core::remote::socks::is_alias(h) => format!("{s}://{user}{}{rest}", crate::core::remote::socks::unaliased(h)), _ => u.to_string() } }
 /// (0.10.0) The address a tab loads: through a remote project's machine its localhost is that machine's (the stand-in
 /// name); a local project whose pages go through a machine keeps this computer's localhost (its dev server here; WebKit
 /// loads loopback directly) and only other hosts go through the machine (whose own localhost is localhost.tern).
@@ -117,7 +123,7 @@ const HOOK: &str = r#"(function(){ if (window.__tern) return; window.__tern = 1;
   window.addEventListener('unhandledrejection', ev => send('error', ['Unhandled promise rejection: ' + (ev.reason && (ev.reason.stack || ev.reason.message) || ev.reason)]));
   // window.open: a Tern tab (the address made absolute, query and hash kept). With no address yet, a stand-in window
   // whose location, once set, opens the tab ("const w = window.open(); w.location.href = …").
-  const tab = u => { try { const a = new URL(String(u), location.href).href; if (a && a !== 'about:blank') window.ipc.postMessage(JSON.stringify({k: 'open', m: a})) } catch(e) {} };
+  const tab = u => { try { const a = new URL(String(u), location.href).href; if (!/^(https?|about|blob|data|file|javascript):/i.test(a)) { location.href = a; return } if (a && a !== 'about:blank') window.ipc.postMessage(JSON.stringify({k: 'open', m: a})) } catch(e) {} };
   window.open = function(u) {
     let opened = false; const go = v => { if (!opened && v && String(v) !== 'about:blank') { opened = true; tab(v) } };
     const loc = { assign: go, replace: go, reload() {}, toString() { return String(u || 'about:blank') } };
@@ -147,6 +153,16 @@ impl Workspace {
     /// (0.18.1) The way a page goes now: its project's, asked each time and never kept with the tab (it stayed on the
     /// old one when the project's network changed), unless this device was chosen for it by hand.
     pub fn web_route(&self, t: &WebTab) -> Option<String> { if t.here { None } else { self.web_via_of(&t.project) } }
+    /// The machine a page cannot do without: none for this device's own address (`localhost`) in a project of this device,
+    /// which never goes through one. The page keeps its way (its store and proxy), so what it goes to next does.
+    fn web_needs(&self, t: &WebTab) -> Option<String> { self.web_route(t).filter(|_| self.tab_remote(&t.project) || !crate::core::opener::is_loopback(&t.url)) }
+    fn web_needs_id(&self, id: &str) -> Option<String> { self.web.tabs.iter().find(|t| t.id == id).and_then(|t| self.web_needs(t)) }
+    fn web_on(&self, m: &str) -> bool { self.remote.states.get(m).is_some_and(|s| s.online()) }
+    /// Why nothing loads through a machine now: it did not let this device in (its own words), or it is offline.
+    fn web_away(&self, m: &str) -> (String, &'static str) {
+        let name = self.machine_label(m);
+        match self.remote.states.get(m) { Some(crate::core::remote::client::LinkState::Denied(why)) => (format!("{name}: {why}"), "This page loads through it."), _ => (format!("{name} is offline. This page loads through it."), "") }
+    }
     fn web_route_id(&self, id: &str) -> Option<String> { self.web.tabs.iter().find(|t| t.id == id).and_then(|t| self.web_route(t)) }
     /// A project's network changed: pages made for another way go at once, also those not shown now (the one shown is made
     /// again when it is drawn, the others when they are shown).
@@ -160,21 +176,27 @@ impl Workspace {
     /// blank page, and never another network without a word. A page that is loaded stays while its machine is away.
     pub fn web_no_page(&self, id: &str) -> Option<NoPage> {
         let t = self.web.tabs.iter().find(|t| t.id == id).filter(|t| !t.url.is_empty())?;
-        let m = self.web_route(t);
+        let m = self.web_needs(t);
         if let Some(m) = &m {
             let name = self.machine_label(m);
             if !separate_stores() { return Some(NoPage { title: format!("Pages through {name} need macOS 14 or later."), note: String::new(), again: false, here: true }) }
-            if !self.remote.states.get(m).is_some_and(|s| s.online()) && (t.failed.is_some() || !self.web_live(id)) {
-                return Some(if self.remote.off.contains(m) { NoPage { title: format!("{name} is offline. This page loads through it."), note: String::new(), again: true, here: true } }
+            if !self.web_on(m) && (t.failed.is_some() || !self.web_live(id)) {
+                let denied = matches!(self.remote.states.get(m), Some(crate::core::remote::client::LinkState::Denied(_)));
+                return Some(if denied || self.remote.off.contains(m) { let (title, note) = self.web_away(m); NoPage { title, note: note.into(), again: true, here: true } }
                     else { NoPage { title: format!("Connecting to {name}…"), note: "This page loads through it.".into(), again: false, here: true } })
             }
         }
         t.failed.as_ref().map(|e| NoPage { title: "This page did not load".into(), note: e.clone(), again: true, here: m.is_some() })
     }
-    /// Try Again, Reload, and its machine is back: the page is loaded (made if there is none).
+    /// The person's Try Again and Reload: its machine is connected too when it is away.
     pub fn web_retry(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(m) = self.web_needs_id(id).filter(|m| !self.web_on(m)) { self.machine_connect(&m, cx); }
+        self.web_again(id, cx);
+    }
+    /// The page is loaded again (made if there is none). It connects no machine: what is not the person's (a file saved,
+    /// Claude) never brings one back that they disconnected.
+    fn web_again(&mut self, id: &str, cx: &mut Context<Self>) {
         let m = self.web_route_id(id);
-        if let Some(m) = m.as_ref().filter(|m| !self.remote.states.get(*m).is_some_and(|s| s.online())) { self.machine_connect(&m.clone(), cx); }
         let failed = self.web.tabs.iter_mut().find(|t| t.id == id).is_some_and(|t| { t.loading = !t.url.is_empty(); t.failed.take().is_some() });
         // a page that did not load has nothing to reload: its address again (Back still knows the pages before it)
         let to = self.web.tabs.iter().find(|t| t.id == id).map(|t| load_url(&t.url, m.is_some(), self.tab_remote(&t.project))).unwrap_or_default();
@@ -184,7 +206,7 @@ impl Workspace {
     /// A machine is connected again: the pages that failed through it load.
     pub fn web_back_online(&mut self, m: &str, cx: &mut Context<Self>) {
         let ids: Vec<String> = self.web.tabs.iter().filter(|t| t.failed.is_some() && self.web_route(t).as_deref() == Some(m)).map(|t| t.id.clone()).collect();
-        for id in ids { self.web_retry(&id, cx); }
+        for id in ids { self.web_again(&id, cx); }
     }
     /// Load on This Device, and the page bar's "Through <machine>" / "This device": this page only, by hand.
     pub fn web_set_here(&mut self, id: &str, here: bool, cx: &mut Context<Self>) {
@@ -212,15 +234,22 @@ impl Workspace {
     /// Open a page in a tab (the tab of that address if it is open already).
     pub fn web_open(&mut self, url: &str, cx: &mut Context<Self>) -> String {
         let id = self.web_tab_in(&self.saved.active_id.clone().unwrap_or_default(), url);
+        self.web_show(id, cx)
+    }
+    fn web_show(&mut self, id: String, cx: &mut Context<Self>) -> String {
         self.center = crate::ui::shell::Center::Web; self.web.hide_tabs = false; self.web.active = Some(id.clone());
         cx.notify();
         id
     }
     /// A project's tab with this address: the one open already, or a new one.
-    fn web_tab_in(&mut self, pid: &str, url: &str) -> String {
+    fn web_tab_in(&mut self, pid: &str, url: &str) -> String { self.web_tab_way(pid, url, None) }
+    /// The same for a page that goes this way (`here`: this device, whatever the project's network): a tab that goes the
+    /// other way is another page. An open tab is only shown: it is not loaded again (what is typed in it stays).
+    fn web_tab_way(&mut self, pid: &str, url: &str, here: Option<bool>) -> String {
         let url = normalize(url);
-        if let Some(t) = self.web.tabs.iter().find(|t| t.project == pid && t.url == url) { return t.id.clone() }
-        let t = WebTab::new(pid.to_string(), host_of(&url), url); let id = t.id.clone();
+        let one_way = self.web_via_of(pid).is_none();
+        if let Some(t) = self.web.tabs.iter().find(|t| t.project == pid && t.url == url && (one_way || here.is_none_or(|h| t.here == h))) { return t.id.clone() }
+        let mut t = WebTab::new(pid.to_string(), host_of(&url), url); t.here = here.unwrap_or(false); let id = t.id.clone();
         self.web.tabs.push(t); id
     }
     /// A page asked for a new tab (a link with target=_blank, window.open): opened beside it, loaded the same way (on this
@@ -230,9 +259,9 @@ impl Workspace {
         let url = bar_url(url, self.tab_remote(&project));
         if url.is_empty() || url == "about:blank" { return }
         // (a page of a project not shown now: its tab waits there)
-        let id = if self.saved.active_id.as_deref() == Some(project.as_str()) { self.web_open(&url, cx) } else { self.web_tab_in(&project, &url) };
-        if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.here = here; }
-        self.web_follow(); self.web.url_force = true;
+        let id = self.web_tab_way(&project, &url, Some(here));
+        if self.saved.active_id.as_deref() == Some(project.as_str()) { self.web_show(id, cx); }
+        self.web.url_force = true;
     }
     /// A click on Tern itself: the keyboard comes back from the page (a native page keeps it after you click in it, so
     /// the address bar and every other box of Tern would otherwise not get your typing).
@@ -260,8 +289,8 @@ impl Workspace {
     }
     /// A port of a Docker container: this Mac's localhost, or (the other Mac's) through it.
     pub fn web_open_for_place(&mut self, place: &str, url: &str, _window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.web_open(url, cx);
-        self.web_set_here(&id, place != "mac", cx);
+        let id = self.web_tab_way(&self.saved.active_id.clone().unwrap_or_default(), url, Some(place != "mac"));
+        self.web_show(id, cx);
         if place != "here" && place != "mac" { self.flash("A server's port opens if the server publishes it to your network", cx); }
     }
     /// A new empty tab (⌘T, the + after the tabs): the address bar takes the keyboard; words search the web.
@@ -394,7 +423,11 @@ impl Workspace {
         // UI tests: a test window cannot hold a native page
         if cfg!(test) { self.web.made.insert(id.to_string(), through); return Ok(()) }
         if self.web.views.borrow().contains_key(id) && self.web.made.get(id) == Some(&through) { return Ok(()) }
-        let port = match &through { Some(m) => Some(crate::core::remote::socks::port_for(m)?), None => None };
+        // (before macOS 14 a page cannot have a network of its own: only this device's own address gets here with a machine
+        // chosen, and `way` keeps the page there)
+        let held = through.clone().filter(|_| separate_stores());
+        let port = match &held { Some(m) => Some(crate::core::remote::socks::port_for(m, self.web_needs_id(id).is_some())?), None => None };
+        let way = crate::core::webtrust::Way { remote: through.is_some() && self.tab_remote(&t.project), only_here: held.is_none() && through.is_some() };
         self.web.views.borrow_mut().remove(id);
         let (tid, tid2) = (id.to_string(), id.to_string());
         let load = load_url(&t.url, through.is_some(), self.tab_remote(&t.project));
@@ -405,14 +438,14 @@ impl Workspace {
             .with_ipc_handler({ let t3 = id.to_string(); move |req: wry::http::Request<String>| crate::core::remote::emit_db(format!("web\u{1}console\u{1}{t3}"), Ok(serde_json::from_str(req.body()).unwrap_or(Value::Null))) })
             // a link that opens a new window opens a new tab here
             .with_new_window_req_handler({ let t4 = id.to_string(); move |url, _| { crate::core::remote::emit_db(format!("web\u{1}newtab\u{1}{t4}"), Ok(json!(url))); wry::NewWindowResponse::Deny } });
-        if let (Some(m), Some(p)) = (&through, port) {
+        if let (Some(m), Some(p)) = (&held, port) {
             use wry::WebViewBuilderExtDarwin;
             // WebKit loads plain http through an HTTP proxy (not through SOCKS)
             b = b.with_data_store_identifier(store_of(m)).with_proxy_config(wry::ProxyConfig::Http(wry::ProxyEndpoint { host: "127.0.0.1".into(), port: p.to_string() }));
         }
         let v = b.build_as_child(window).map_err(|e| e.to_string())?;
         // nothing is loaded before its way is sure: never quietly another network than the one said
-        if proxies_of(&v) != through.is_some() as usize { return Err("Its network could not be set".into()) }
+        if proxies_of(&v) != held.is_some() as usize { return Err("Its network could not be set".into()) }
         crate::core::webtrust::watch_page_keys();
         let _ = v.set_visible(false);
         // certificates: your own machines load with a self-signed one; other sites with a bad one are asked about
@@ -420,7 +453,9 @@ impl Workspace {
             crate::core::webtrust::install(unsafe { &*(objc2::rc::Retained::as_ptr(&d) as *const objc2::runtime::AnyObject) });
             // WebKit looks at which delegate methods exist when the delegate is set: set it again so it sees the new one
             unsafe { wk.setNavigationDelegate(Some(&d)); }
-        } }
+        }
+            let at = |v: &wry::WebView| objc2::rc::Retained::as_ptr(&v.webview()) as usize;
+            crate::core::webtrust::set_way(at(&v), way, &self.web.views.borrow().values().map(at).collect::<Vec<_>>()); }
         v.load_url(&load).map_err(|e| e.to_string())?;
         self.web.views.borrow_mut().insert(id.to_string(), v);
         // a new page does not take the keyboard by itself (it gets it when you click in it)
@@ -439,6 +474,7 @@ impl Workspace {
                 // the page went somewhere (a link, a form, a redirect): the address bar follows
                 if self.web.urlbox_for.as_deref() == Some(*id) { self.web.urlbox_for = None; if moved { self.web.url_force = true; } } }
             ["console", id] if v["k"] == "nav" => { let remote = self.web.tabs.iter().find(|t| t.id == *id).is_some_and(|t| self.tab_remote(&t.project)); if let (Some(u), Some(t)) = (v["m"].as_str(), self.web.tabs.iter_mut().find(|t| t.id == *id)) { let u = bar_url(u, remote); if u != t.url { t.url = u; if self.web.urlbox_for.as_deref() == Some(*id) { self.web.url_force = true; } } } }
+            ["noapp", scheme] => { self.flash(&format!("No app opens {scheme}: links"), cx); }
             // it stopped with something shown, or became a download: no page to wait for
             ["stopped", view] => { if let Some(id) = self.web_view_of(view) { if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.loading = false; } } }
             // it did not load (its place says why); the address is the one it failed at, as in any browser
@@ -458,7 +494,7 @@ impl Workspace {
         let remote = self.web.tabs.iter().find(|t| t.id == id).is_some_and(|t| self.tab_remote(&t.project));
         // (through a machine WebKit only knows that it got no page: Tern's proxy knows why)
         let at = if url.is_empty() { self.web.tabs.iter().find(|t| t.id == id).map(|t| load_url(&t.url, true, remote)).unwrap_or_default() } else { url.to_string() };
-        let m = self.web_route_id(id); let known = m.as_ref().and_then(|m| Some(format!("{} could not reach it: {}", self.machine_label(m), crate::core::remote::socks::why(m, &at)?)));
+        let m = self.web_needs_id(id); let known = m.as_ref().and_then(|m| Some(format!("{} could not reach it: {}", self.machine_label(m), crate::core::remote::socks::why(m, &at)?)));
         let why = known.as_deref().unwrap_or(why);
         let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) else { return };
         t.loading = false; t.failed = Some(if why.is_empty() { "No answer".into() } else { why.to_string() });
@@ -474,8 +510,8 @@ impl Workspace {
     /// A file was saved: reload this project's pages set to reload on save (dev servers without hot reload).
     pub fn web_on_save(&mut self, cx: &mut Context<Self>) {
         let p = self.saved.active_id.clone().unwrap_or_default();
-        let ids: Vec<String> = self.web.tabs.iter().filter(|t| t.project == p && t.on_save).map(|t| t.id.clone()).collect();
-        for id in ids { self.web_retry(&id, cx); }
+        let ids: Vec<String> = self.web.tabs.iter().filter(|t| t.project == p && t.on_save && self.web_needs(t).is_none_or(|m| self.web_on(&m))).map(|t| t.id.clone()).collect();
+        for id in ids { self.web_again(&id, cx); }
     }
     fn web_run(&self, id: &str, js: &str) { if let Some(v) = self.web.views.borrow().get(id) { let _ = v.evaluate_script(js); } }
     fn web_load(&mut self, id: &str, url: &str, cx: &mut Context<Self>) {
@@ -498,8 +534,9 @@ impl Workspace {
         let Some(mac) = self.web_route(t) else { let _ = std::process::Command::new("/usr/bin/open").arg("-a").arg(&app).arg(&url).status(); return };
         // (0.10.0) a local project's pages through a machine too (its network), never "nothing happens"
         let (name, remote) = (self.machine_label(&mac), self.tab_remote(&t.project));
-        if !self.remote.states.get(&mac).is_some_and(|s| s.online()) { self.flash(&format!("{name} is offline. This page loads through it."), cx); return }
-        let port = match crate::core::remote::socks::steady_port_for(&mac) { Ok(p) => p, Err(e) => { self.flash(&e, cx); return } };
+        let needs = self.web_needs(t).is_some();
+        if needs && !self.web_on(&mac) { let (title, _) = self.web_away(&mac); self.flash(&title, cx); return }
+        let port = match crate::core::remote::socks::steady_port_for(&mac, needs) { Ok(p) => p, Err(e) => { self.flash(&e, cx); return } };
         // (0.18.1) a remote project's localhost is the machine's, a local one's this device's: a Chrome that runs keeps
         // what it was started with, so each has its own profile
         let prof = format!("{}/.tern/chrome-through-{}{}", std::env::var("HOME").unwrap_or_default(), crate::core::remote::short(&mac), if remote { "" } else { "-net" });
@@ -646,7 +683,7 @@ impl Workspace {
         };
         let machine = self.web.tabs.iter().find(|x| x.id == id).and_then(|x| self.web_via_of(&x.project));
         // a machine nothing has connected to yet (it says how that goes by itself)
-        if let Some(m) = self.web_route_id(&id).filter(|m| !self.remote.states.contains_key(m)) { cx.spawn(async move |w, cx| { let _ = w.update(cx, |w, cx| w.web_reach(&m, cx)); }).detach(); }
+        if let Some(m) = self.web_needs_id(&id).filter(|m| !self.remote.states.contains_key(m)) { cx.spawn(async move |w, cx| { let _ = w.update(cx, |w, cx| w.web_reach(&m, cx)); }).detach(); }
         let mut none = self.web_no_page(&id);
         if none.is_none() { if let Err(e) = self.web_ensure(&id, window) { self.web_unmake(&id); self.web_failed(&id, "", &e); none = self.web_no_page(&id); } }
         let tab = self.web.tabs.iter().find(|x| x.id == id).map(|x| (x.url.clone(), x.loading && none.is_none(), self.web_route(x).is_some()));
@@ -801,7 +838,7 @@ impl Workspace {
         let Some(p) = p else { return self.web_shown().ok_or("No page is open: use web_open first".into()) };
         let mine: Vec<&WebTab> = self.web.tabs.iter().filter(|t| t.project == p.id).collect();
         if let Some(t) = mine.iter().find(|t| self.web.active.as_deref() == Some(&t.id) || self.web.shown_by.values().any(|s| s.as_deref() == Some(&t.id))).or(mine.last()) { return Ok(t.id.clone()) }
-        Err(match self.web.tabs.len() { 0 => "No page is open: use web_open first".into(), n => format!("No page of the project {} is open: use web_open first, or give the tab of one of the {n} pages open in other projects (web_pages lists them)", p.name) })
+        Err(match self.web.tabs.len() { 0 => "No page is open: use web_open first".into(), n => format!("No page of the project {} is open: use web_open first, or give the tab of {} open in other projects (web_pages lists them)", p.name, if n == 1 { "the page".to_string() } else { format!("one of the {n} pages") }) })
     }
     /// Why a page cannot be read, in the words its place shows.
     fn web_why_none(&self, id: &str) -> Option<String> { self.web_no_page(id).map(|n| if n.note.is_empty() { n.title } else { format!("{}: {}", n.title, n.note) }) }
@@ -828,7 +865,7 @@ impl Workspace {
                 let at = match &p { Some(p) if !shown => format!(" of the project {} (the user is looking at another project now)", p.name), _ => String::new() };
                 reply(match made { Ok(()) => Ok(format!("Opened in Tern's web panel{at} as tab {id}. It loads in a moment: use web_read or web_screenshot with this tab.")), Err(e) => Err(format!("Opened as tab {id}{at}, but there is no page yet. {e}")) });
             }
-            "web_reload" => { let id = match page(self) { Ok(id) => id, Err(e) => return reply(Err(e)) }; self.web_retry(&id, cx); reply(self.web_make(&id, window, cx).map(|_| format!("Reloading tab {id}"))); }
+            "web_reload" => { let id = match page(self) { Ok(id) => id, Err(e) => return reply(Err(e)) }; self.web_again(&id, cx); reply(self.web_make(&id, window, cx).map(|_| format!("Reloading tab {id}"))); }
             "web_console" => { let id = match page(self) { Ok(id) => id, Err(e) => return reply(Err(e)) }; let l = self.web.console.get(&id).cloned().unwrap_or_default(); reply(match self.web_why_none(&id) { Some(e) if l.is_empty() => Err(e), _ if l.is_empty() => Ok("No errors or warnings in its console".into()), _ => Ok(l.join("\n")) }); }
             "web_read" | "web_screenshot" => {
                 let id = match page(self) { Ok(id) => id, Err(e) => return reply(Err(e)) };
@@ -883,7 +920,7 @@ impl Workspace {
     }
     /// The tab's page, made now if there is none (hidden, as large as a window, until it is shown). Err: why not.
     fn web_make(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
-        if let Some(m) = self.web_route_id(id) { self.web_reach(&m, cx); }
+        if let Some(m) = self.web_needs_id(id) { self.web_reach(&m, cx); }
         if let Some(e) = self.web_why_none(id) { return Err(e) }
         let had = self.web.views.borrow().contains_key(id);
         if let Err(e) = self.web_ensure(id, window) { self.web_unmake(id); self.web_failed(id, "", &e); self.redraw(VIEW, cx); return Err(e) }
@@ -965,6 +1002,10 @@ mod tests {
         assert_eq!(super::normalize("10.0.0.5:8080"), "http://10.0.0.5:8080");
         assert_eq!(super::via_url("http://localhost:3000/a"), "http://localhost.tern:3000/a");
         assert_eq!(super::via_url("http://127.0.0.1/"), "http://localhost.tern/");
+        // every name of the machine itself, with what is around it kept
+        for (u, v) in [("http://api.localhost:3000/a?u=http://localhost:1", "http://api.localhost.tern:3000/a?u=http://localhost:1"), ("https://me:pw@127.0.0.2:8443?x#y", "https://me:pw@localhost.tern:8443?x#y"), ("http://[::1]:80/", "http://localhost.tern:80/")] { assert_eq!(super::via_url(u), v); }
+        for u in ["http://localhost.evil.com/", "https://example.com/?u=http://localhost:3000/", "about:blank", "mailto:a@localhost"] { assert_eq!(super::via_url(u), u); assert_eq!(super::shown_url(u), u); }
+        assert_eq!(super::shown_url("http://api.localhost.tern:3000/x?u=localhost.tern"), "http://api.localhost:3000/x?u=localhost.tern"); assert_eq!(super::shown_url("http://mylocalhost.tern/"), "http://mylocalhost.tern/");
         assert_eq!(super::via_url("http://localhostish.com/"), "http://localhostish.com/", "only localhost itself");
         assert_eq!(super::shown_url("http://localhost.tern:3000/x"), "http://localhost:3000/x");
     }

@@ -116,9 +116,13 @@ impl Workspace {
         let was = self.saved.active_id.clone().filter(|a| self.saved.projects.iter().any(|p| &p.id == a));
         crate::ui::shell::add_project(&mut self.saved, root);
         let Some(pid) = self.saved.projects.iter().find(|p| p.root == root.trim_end_matches('/')).map(|p| p.id.clone()) else { return };
+        self.homeless_back(&pid);
         // (the main window keeps what it showed until the window that gets the project shows it)
         self.saved.active_id = was;
         self.terms_back(&pid);
+        // (its chats that came back with text not sent: their conversations, from Claude's transcripts)
+        let empty: Vec<String> = self.saved.projects.iter().find(|p| p.id == pid).map(|p| p.sessions.iter().filter(|s| s.convo.msgs.is_empty() && s.convo.cli_id.is_some()).map(|s| s.id.clone()).collect()).unwrap_or_default();
+        for sid in empty { self.remote_reload(&sid, cx); }
         let piece = crate::core::store::Piece { kind: "project".into(), id: pid.clone(), pid };
         // (both are a project tab of the window in use; a project window keeps its place for it: the closed project's
         // piece goes, the new one takes its index)

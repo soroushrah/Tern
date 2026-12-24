@@ -74,6 +74,7 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 
 - Placeholder "Ask Claude…", grows to 12 lines; its border takes the permission mode's color.
 - Enter sends. ⇧Enter or ⌥Enter adds a new line.
+- (0.18.1) **Text not sent is kept** with its chat, saved within about a second of typing: after quitting, a crash or an update it is in the box again. A project that is closed and opened again has its chats with text not sent as tabs again. A chat closed with × gives its text back when its conversation is resumed (`/resume`); one that never had a message is gone with it. It goes when it is sent or cleared. Attached files are kept (they are `@paths` in the text); **pictures in the box are not**: attach them again. For a chat on another machine the text is kept on this device, so another device does not see it. At most 100 chats that are not open keep their text (the oldest goes first).
 - ↑ at the top of the box: earlier messages of this session; ↓ goes forward and back to the draft. ↑ in an empty box while messages are queued takes them back to edit.
 - Esc: closes the / or @ menu; else vim normal mode if vim keys are on; else stops Claude when it is working. ⇧Tab cycles the permission mode. Tab or → accepts a grey suggestion.
 - ⌃X then ⌃S within 1.5 s: "send now": stops the turn, then sends.

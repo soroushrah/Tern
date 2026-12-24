@@ -1277,3 +1277,20 @@ When a new bug is reported and fixed, add it here in the same change.
 286. **Claude's web tools mean the project they are asked from** (0.18.1): web_read said "No page is open" while web_pages
     listed two: without a tab id it looked only at the project the person had in front, and web_open opened there too (through
     that project's network). Every answer gives the real reason. Test: `claudes_web_tools_mean_their_own_projects_pages`.
+287. **Text not sent is never lost** (0.18.1): quitting, a crash or closing a project dropped what was in the message box. It is
+    kept with its chat (`drafts` in the chat database, written at most once a second and alone), comes back with the chat,
+    its project or its conversation, never in another chat, and not after it was sent. Tests: `what_was_not_sent_comes_back`,
+    `what_was_not_sent_is_kept_with_its_chat`, `a_damaged_database_keeps_what_was_not_sent`.
+288. **Copies made for safety have an end** (0.18.1): `state.before-0.18.1.json` kept chats closed later for good. It goes
+    after 30 days, only when the chat database opens and reads well. Test: `the_copy_from_before_goes_after_30_days`.
+289. **What comes back by itself comes back in its own project** (0.18.1): a save another machine refused, and a file that
+    arrived late, became tabs of the project that was shown. Test: `a_refused_save_goes_to_its_own_project`.
+290. **An edited database connection is used by every open console, and saving it loses nothing** (0.18.1): an open console ran on
+    by the old way or on the old host, and changes not committed were rolled back without a word. Tests:
+    `an_open_console_follows_its_connection`, `a_connection_with_changes_waiting_asks_before_it_is_saved`.
+291. **A remote project's localhost is its machine's, however the page gets there** (0.18.1): a link, form or redirect to
+    `http://localhost` showed this device's while the bar said "Through <machine>". A local project's own localhost needs no
+    machine. A link of another app never replaces the page. Tests: `a_page_goes_only_where_it_may`,
+    `a_page_goes_its_projects_way_and_an_offline_machine_is_said`; by hand with real pages: links, forms, frames, new tabs.
+292. **Only the person connects a machine they disconnected** (0.18.1): a saved file (reload on save) or Claude's web_reload
+    brought it back. Test: `a_page_goes_its_projects_way_and_an_offline_machine_is_said`.

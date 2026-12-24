@@ -257,6 +257,39 @@ fn a_save_that_waits_for_its_machine_is_named(cx: &mut TestAppContext) {
     remote::drop_link(&home.id); let _ = remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
 }
 
+/// (0.18.1) A save its machine did not write belongs to its own project: never a tab of another one that is shown, said
+/// at once, and there again when a closed project is opened.
+#[gpui_kit::test]
+fn a_refused_save_goes_to_its_own_project(cx: &mut TestAppContext) {
+    use crate::core::remote::{self, RemoteUi::Saved}; let _g = remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = remote::testkit::home("phome", "/usr/bin/true"); let d = home.dir.join("site"); std::fs::create_dir_all(&d).unwrap(); for f in ["a.txt", "b.txt"] { std::fs::write(d.join(f), "one\n").unwrap(); }
+    let mut st = state(json!([]), json!({})); let other = own_folder(&mut st, "phome-other"); let mut far = st["projects"][0].clone(); let root = remote::join(&home.id, &d.to_string_lossy());
+    far["id"] = json!("p-far"); far["name"] = json!("Site"); far["root"] = json!(root); far["sessions"] = json!([]); far["activeSession"] = json!(null); st["projects"].as_array_mut().unwrap().push(far);
+    let (h, ws) = open(cx, st); frame(cx, h); let (a, b) = (format!("{root}/a.txt"), format!("{root}/b.txt"));
+    let pump = |cx: &mut TestAppContext| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); };
+    let refuse = |cx: &mut TestAppContext, path: &str, err: &str, text: &str| cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.on_remote(Saved { path: path.into(), err: Some(err.into()), text: text.into() }, window, cx))).unwrap();
+    let open_tabs = |cx: &mut TestAppContext, root: &str| cx.read(|cx| ws.read(cx).saved.projects.iter().find(|p| p.root == root).map(|p| p.tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>()).unwrap_or_default());
+    let shows = |cx: &mut TestAppContext, f: &str, text: &str| wait_for(cx, h, &format!("{text:?} in {f}"), |cx| { pump(cx); frame(cx, h); cx.read(|cx| ws.read(cx).editors.docs.get(f).is_some_and(|d| d.state.read(cx).value() == text)) });
+    let show = |cx: &mut TestAppContext, pid: &str| { cx.update(|cx| ws.update(cx, |w, cx| w.project_show(pid, cx))); frame(cx, h); };
+    let mine = cx.read(|cx| ws.read(cx).project().unwrap().id.clone()); assert_ne!(mine, "p-far");
+    // its project is open, another one is shown
+    refuse(cx, &a, "No space left on device", "full\n"); frame(cx, h);
+    assert!(open_tabs(cx, &other).is_empty()); assert_eq!(open_tabs(cx, &root), [a.clone()]); let s = said(cx, &ws); assert!(s.starts_with("a.txt is not saved on ") && s.contains("No space left") && s.contains("in the project Site"), "{s}");
+    show(cx, "p-far"); shows(cx, &a, "full\n"); assert!(cx.read(|cx| ws.read(cx).editors.unsaved.contains_key(&a)) && open_tabs(cx, &other).is_empty());
+    // a file asked for there that comes when the other project is shown stays there too
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&b, window, cx); w.project_show(&mine, cx); })).unwrap(); shows(cx, &b, "one\n"); assert!(open_tabs(cx, &other).is_empty()); assert_eq!(open_tabs(cx, &root).len(), 2);
+    // its project is closed: said at once, counted when Tern quits, and back with it
+    cx.update(|cx| ws.update(cx, |w, cx| { for f in [&a, &b] { w.editors.docs.remove(f); w.editors.unsaved.remove(f); w.editors.changed.remove(f); } w.close_project_pub("p-far"); cx.notify(); })); frame(cx, h);
+    refuse(cx, &a, "No permission", "mine a\n"); let s = said(cx, &ws); assert!(s.contains("No permission") && s.contains("Its project is closed") && s.contains(&*d.to_string_lossy()), "{s}");
+    refuse(cx, &b, "conflict", "mine b\n"); assert!(said(cx, &ws).contains("changed there")); frame(cx, h);
+    assert!(open_tabs(cx, &other).is_empty()); assert_eq!(cx.read(|cx| ws.read(cx).remote_unsaved(cx)), 2);
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_project_in(&root, crate::ui::recentui::OpenIn::ThisTab, cx))); frame(cx, h); assert_eq!(open_tabs(cx, &root), [a.clone(), b.clone()]);
+    shows(cx, &b, "mine b\n"); assert!(cx.read(|cx| ws.read(cx).editors.changed.contains(&b)), "which version to keep is asked");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&a, window, cx))).unwrap(); shows(cx, &a, "mine a\n"); assert_eq!(cx.read(|cx| { let w = ws.read(cx); (w.remote.homeless.len(), w.editors.unsaved.get(&a).cloned()) }), (0, Some("No permission".into())));
+    assert!((std::fs::read_to_string(d.join("a.txt")).unwrap(), std::fs::read_to_string(d.join("b.txt")).unwrap()) == ("one\n".into(), "one\n".into()), "nothing there was overwritten");
+    remote::drop_link(&home.id); let _ = remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir); let _ = std::fs::remove_dir_all(other);
+}
+
 /// An update that installs is not switched back to "available" by an older check's late answer.
 #[gpui_kit::test]
 fn a_late_answer_of_a_check_leaves_a_running_update_alone(cx: &mut TestAppContext) {
@@ -267,4 +300,33 @@ fn a_late_answer_of_a_check_leaves_a_running_update_alone(cx: &mut TestAppContex
             w.upd.st = st.clone(); w.update_checked(r.clone(), St::Idle, by_user, cx); assert_eq!(w.upd.st, st); } } }
         w.upd.st = St::Checking; w.update_checked(Ok(None), St::Idle, false, cx); assert!(matches!(w.upd.st, St::Checking)); w.update_checked(Ok(Some(l.clone())), St::Idle, true, cx); assert!(matches!(w.upd.st, St::Available(_)));
     }));
+}
+
+/// What was typed and not sent comes back with its chat: after a quit, with its project, and with its conversation after its
+/// chat was closed. Two chats do not mix, and what was sent does not come back.
+#[gpui_kit::test]
+fn what_was_not_sent_comes_back(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({ "cliId": "c-1" })); let root = own_folder(&mut st, "unsent"); let mut two = st["projects"][0]["sessions"][0].clone(); two["id"] = json!("t"); two["title"] = json!("Two"); two["cliId"] = json!("c-2"); let mut three = two.clone(); three["id"] = json!("u"); three["title"] = json!("Never begun"); three.as_object_mut().unwrap().remove("cliId");
+    st["projects"][0]["sessions"].as_array_mut().unwrap().extend([two, three]);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let box_of = |cx: &mut TestAppContext, sid: &str| { cx.update(|cx| ws.update(cx, |w, cx| w.set_session(sid, cx))); frame(cx, h); frame(cx, h); cx.read(|cx| ws.read(cx).panes_ui[sid].input.read(cx).value().to_string()) };
+    let kept = || { let mut v: Vec<(String, String)> = crate::core::store::open().1.drafts().into_iter().collect(); v.sort(); v };
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    focus_box(cx, h, &ws); input(cx, h, "first words"); box_of(cx, "u"); cx.update(|cx| ws.update(cx, |w, cx| { w.set_draft("t", "second".into(), cx); w.set_draft("u", "third".into(), cx); })); assert_eq!(box_of(cx, "t"), "second"); assert_eq!(box_of(cx, "s"), "first words");
+    // on the disk within the second, with no whole state written for it; and what a quit leaves
+    cx.executor().advance_clock(std::time::Duration::from_millis(1100)); cx.run_until_parked(); { let _g = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); assert_eq!(kept(), [pair("s", "first words"), pair("t", "second"), pair("u", "third")]); }
+    // sent (a command here): gone, and stays gone
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.set_text("t", "/rename Two again", window, cx); w.submit("t", window, cx); })).unwrap(); assert_eq!(box_of(cx, "t"), ""); cx.update(|cx| ws.update(cx, |w, cx| { w.set_draft("t", "second".into(), cx); w.save_now(); }));
+    // its project closed and opened again: its chats that had text are its tabs again, each with its own
+    let id = cx.read(|cx| ws.read(cx).project().unwrap().id.clone()); let ids = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).project().map(|p| p.sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>()).unwrap_or_default());
+    cx.update(|cx| ws.update(cx, |w, cx| { w.set_draft("t", String::new(), cx); assert!(w.project_close(&id, cx)); w.save_now(); })); frame(cx, h); assert!(ids(cx).is_empty());
+    { let _g = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); assert_eq!(kept(), [pair("s", "first words"), pair("u", "third")]); }
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_project_in(&root, crate::ui::recentui::OpenIn::ThisTab, cx))); frame(cx, h); assert_eq!(ids(cx), ["s", "u"]); assert_eq!((box_of(cx, "s"), box_of(cx, "u")), ("first words".into(), "third".into())); cx.read(|cx| assert!(ws.read(cx).saved.unsent.is_empty()));
+    // the chat itself closed: with its conversation again, never in another chat; one that never began goes
+    cx.update(|cx| ws.update(cx, |w, cx| { w.close_session("s", cx); w.close_session("u", cx); w.save_now(); })); frame(cx, h);
+    { let _g = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); assert_eq!(kept(), [pair("s", "first words")]); }
+    let new = cx.update(|cx| ws.update(cx, |w, cx| { w.resume_session("c-9", "Another", Default::default(), &root, cx); w.project().unwrap().active_session.clone().unwrap() })); assert_eq!(box_of(cx, &new), "");
+    let back = cx.update(|cx| ws.update(cx, |w, cx| { w.resume_session("c-1", "Test", Default::default(), &root, cx); w.project().unwrap().active_session.clone().unwrap() })); assert_eq!(box_of(cx, &back), "first words");
+    cx.update(|cx| ws.update(cx, |w, _| { assert!(w.saved.unsent.is_empty()); w.save_now(); })); let _g = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); assert_eq!(kept(), [pair(&back, "first words")]);
+    let _ = std::fs::remove_dir_all(root);
 }

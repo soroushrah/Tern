@@ -24,10 +24,11 @@ pub fn why(mac: &str, url: &str) -> Option<String> {
     WHY.lock().unwrap().as_ref()?.get(&(port, at.to_lowercase())).cloned()
 }
 
-/// The proxy for a remote Mac (started the first time): its port on 127.0.0.1.
-pub fn port_for(mac: &str) -> Result<u16, String> {
+/// The proxy for a remote Mac (started the first time): its port on 127.0.0.1. `reach`: the machine is needed now; without
+/// it the proxy is there for later, also while the machine is away.
+pub fn port_for(mac: &str, reach: bool) -> Result<u16, String> {
     if let Some(p) = PROXIES.lock().unwrap().as_ref().and_then(|m| m.get(mac).copied()) { return Ok(p) }
-    super::link(mac)?;
+    if reach { super::link(mac)?; }
     // each page connection takes the Mac's link as it is then (after a Disconnect / Connect or a new link, not a dead one)
     let m = mac.to_string();
     let port = super::rt().block_on(start_with(move || super::link(&m).ok()))?;
@@ -39,10 +40,10 @@ pub fn port_for(mac: &str) -> Result<u16, String> {
 /// ports a system hands out by itself, so a Chrome still open from before reaches this machine's proxy, never another's.
 pub fn steady(mac: &str) -> u16 { use sha2::Digest; let h = sha2::Sha256::digest(mac.as_bytes()); 20_000 + u16::from_be_bytes([h[0], h[1]]) % 12_000 }
 /// The proxy on that port (a free one when something else has it).
-#[cfg(feature = "ui")] pub fn steady_port_for(mac: &str) -> Result<u16, String> {
+#[cfg(feature = "ui")] pub fn steady_port_for(mac: &str, reach: bool) -> Result<u16, String> {
     let key = format!("steady:{mac}");
     if let Some(p) = PROXIES.lock().unwrap().as_ref().and_then(|m| m.get(&key).copied()) { return Ok(p) }
-    super::link(mac)?;
+    if reach { super::link(mac)?; }
     let (m, at) = (mac.to_string(), steady(mac));
     let port = super::rt().block_on(async move { let again = m.clone(); match start_at(at, move || super::link(&m).ok()).await { Ok(p) => Ok(p), Err(_) => start_with(move || super::link(&again).ok()).await } })?;
     PROXIES.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, port);
@@ -61,7 +62,11 @@ async fn start_at(port: u16, link: impl Fn() -> Option<super::client::Link> + Se
 
 /// The stand-in name for the other Mac's localhost (WebKit sends no `localhost` to a proxy).
 pub const LOCAL_ALIAS: &str = "localhost.tern";
-fn real_host(h: &str) -> String { if h.eq_ignore_ascii_case(LOCAL_ALIAS) { "localhost".into() } else { h.to_string() } }
+/// The stand-in name, or a name under it (`api.localhost.tern` for `api.localhost`).
+pub fn is_alias(h: &str) -> bool { let h = h.to_ascii_lowercase(); h.strip_suffix(LOCAL_ALIAS).is_some_and(|sub| sub.is_empty() || sub.ends_with('.')) }
+/// The name it stands for: `localhost`, `api.localhost`.
+pub fn unaliased(h: &str) -> String { h[..h.len() - ".tern".len()].to_ascii_lowercase() }
+fn real_host(h: &str) -> String { if is_alias(h) { "localhost".into() } else { h.to_string() } }
 
 /// A plain request for `localhost.tern:<port>`, as the dev server expects one from its own machine: the path alone in
 /// the request line, `Host: localhost:<port>`, Origin and Referer on localhost; the connection ends after it (each
@@ -70,8 +75,7 @@ pub fn as_local(head: &[u8], port: u16) -> Vec<u8> {
     let end = head.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(head.len());
     let (h, body) = head.split_at(end);
     let text = String::from_utf8_lossy(h);
-    let alias = format!("http://{LOCAL_ALIAS}:{port}");
-    let local = format!("http://localhost:{port}");
+    let (alias, local) = (format!("{LOCAL_ALIAS}:{port}"), format!("localhost:{port}"));
     let upgrade = text.lines().any(|l| l.to_ascii_lowercase().starts_with("upgrade:"));
     let mut out = String::new();
     for (i, l) in text.split("\r\n").enumerate() {
@@ -84,7 +88,7 @@ pub fn as_local(head: &[u8], port: u16) -> Vec<u8> {
             continue
         }
         let low = l.to_ascii_lowercase();
-        if low.starts_with("host:") { out.push_str(&format!("Host: localhost:{port}\r\n")); }
+        if low.starts_with("host:") { let h = l[5..].trim(); let h = h.rsplit_once(':').map_or(h, |x| x.0); out.push_str(&format!("Host: {}:{port}\r\n", if is_alias(h) { unaliased(h) } else { "localhost".into() })); }
         else if low.starts_with("origin:") || low.starts_with("referer:") { out.push_str(&l.replace(&alias, &local)); out.push_str("\r\n"); }
         else if (low.starts_with("connection:") || low.starts_with("proxy-connection:")) && !upgrade { }
         else { out.push_str(l); out.push_str("\r\n"); }
@@ -143,7 +147,7 @@ async fn serve_http(mut s: tokio::net::TcpStream, link: super::client::Link, min
         Ok(x) => { why_not(mine, format!("{host}:{port}").to_lowercase(), None); x }
         Err(e) => { why_not(mine, format!("{host}:{port}").to_lowercase(), Some(&e)); s.write_all(format!("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nThe other machine could not reach {host}:{port} ({e})\n").as_bytes()).await?; return Ok(()) }
     };
-    if connect && host.eq_ignore_ascii_case(LOCAL_ALIAS) {
+    if connect && is_alias(&host) {
         // the Web panel tunnels every page (plain http too): the request inside, read here, reaches the dev server as
         // one from its own browser; the tunnel then ends with that answer (the next request comes in a new one)
         s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
@@ -162,7 +166,7 @@ async fn serve_http(mut s: tokio::net::TcpStream, link: super::client::Link, min
         s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
         let end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         if head.len() > end { send.write_all(&head[end..]).await.map_err(std::io::Error::other)?; }
-    } else if host.eq_ignore_ascii_case(LOCAL_ALIAS) {
+    } else if is_alias(&host) {
         // the other machine's localhost: the dev server sees "localhost", as in its own browser (Vite, Rails, Django
         // refuse hosts they do not know)
         send.write_all(&as_local(&head, port)).await.map_err(std::io::Error::other)?;

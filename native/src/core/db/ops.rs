@@ -55,9 +55,12 @@ pub async fn exec(cfg: DbConn, op: DbOp) -> Result<Value, String> {
     // Claude's reads use a session of their own: they never touch a transaction of yours (in MariaDB a read-only
     // transaction would otherwise commit the changes you have waiting)
     let cfg = if matches!(op, DbOp::Read { .. }) { let mut c = cfg; c.session = Some(format!("{}#read", c.key())); c } else { cfg };
+    // (0.18.1) a statement never runs where its connection was before it was edited; Commit, Stop and what waits are about
+    // the session that is open
+    let open = matches!(op, DbOp::Commit { .. } | DbOp::Cancel | DbOp::TxState);
     let o = match service::get(&cfg.key()) {
-        Some(o) => o,
-        None => { let pass = super::keychain::get(&cfg.id).unwrap_or_default(); service::connect(cfg.clone(), pass).await? }
+        Some(o) if open || service::good_for(&o, &cfg) => o,
+        _ => { let pass = super::keychain::get(&cfg.id).unwrap_or_default(); service::connect(cfg.clone(), pass).await? }
     };
     Ok(match op {
         DbOp::Connect | DbOp::Databases => json!({"databases": o.db.lock().await.databases().await?}),

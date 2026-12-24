@@ -7,7 +7,7 @@
 //!   what you allow is remembered until Tern quits.
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{msg_send, sel};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::Mutex;
 
@@ -20,7 +20,7 @@ static REFUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub fn is_local(host: &str) -> bool {
     let h = host.trim_start_matches('[').trim_end_matches(']').to_lowercase();
     if ["localhost", "localhost.tern", "::1", "0.0.0.0"].contains(&h.as_str()) { return true }
-    if h.ends_with(".localhost") { return true }
+    if h.ends_with(".localhost") || h.ends_with(".localhost.tern") { return true }
     if let Ok(ip) = h.parse::<std::net::IpAddr>() { return ip.is_loopback() }
     false
 }
@@ -77,6 +77,82 @@ extern "C-unwind" fn stopped(_this: *mut AnyObject, _cmd: Sel, webview: *mut Any
     crate::core::remote::emit_db(format!("web\u{1}stopped\u{1}{webview:p}"), Ok(serde_json::Value::Null));
 }
 
+// ---------------------------------------------------------------- where a page goes
+/// How a page's own links and redirects are taken, by its view. `remote`: a remote project's page through its machine, so
+/// `localhost` is that machine's; `only_here`: this device's own address in a page that cannot have a network of its own.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Way { pub remote: bool, pub only_here: bool }
+static WAYS: Mutex<Option<HashMap<usize, Way>>> = Mutex::new(None);
+/// Said when a page is made, before it loads; `live`: the other pages there are (the ones gone are forgotten).
+pub fn set_way(view: usize, way: Way, live: &[usize]) { let mut g = WAYS.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new); m.retain(|k, _| live.contains(k)); m.insert(view, way); }
+
+#[derive(PartialEq, Debug)]
+pub enum Go { /** as WebKit does it */ On, /** nothing happens, the page stays */ Stop, /** another app's: the system opens it */ App(String), /** the machine's localhost, under the name that goes through it */ Via(String), /** not without its machine */ Away }
+/// Schemes a page never opens, clicked or not: files and folders of this device or a server's, scripts, and Tern's own.
+const NEVER: [&str; 14] = ["file", "ftp", "ftps", "smb", "cifs", "afp", "nfs", "webdav", "webdavs", "dav", "davs", "applescript", "x-man-page", "tern"];
+/// `loads`: WebKit loads this kind of address itself; `asked`: Tern asked for it (an address typed), not the page;
+/// `person`: the person clicked or pressed a key in the page for it.
+pub fn go(url: &str, way: Way, main: bool, loads: bool, asked: bool, person: bool) -> Go {
+    let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
+    if !loads { return if asked { Go::On } else if person && !NEVER.contains(&scheme.as_str()) { Go::App(url.to_string()) } else { Go::Stop } }
+    if scheme != "http" && scheme != "https" { return Go::On }
+    let own = crate::core::opener::is_loopback(url);
+    if way.remote && own { return Go::Via(crate::ui::webpanel::via_url(url)) }
+    if way.only_here && main && !own { return Go::Away }
+    Go::On
+}
+type Decide = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut block2::Block<dyn Fn(isize)>);
+static WAS: Mutex<Option<Decide>> = Mutex::new(None);
+unsafe fn text(s: *mut objc2_foundation::NSString) -> String { if s.is_null() { String::new() } else { unsafe { (*s).to_string() } } }
+/// webView:decidePolicyForNavigationAction:decisionHandler: — (0.18.1) before wry's own. A link of another app (mailto:,
+/// slack://) replaced the page with "unsupported URL"; a remote project's page that went to `localhost` by a link, a form
+/// or a redirect loaded this device's.
+unsafe extern "C-unwind" fn decide(this: *mut AnyObject, cmd: Sel, view: *mut AnyObject, action: *mut AnyObject, handler: *mut block2::Block<dyn Fn(isize)>) {
+    use objc2::class; use objc2_foundation::NSString;
+    let was = *WAS.lock().unwrap(); let Some(was) = was else { return unsafe { (*handler).call((1,)) } };
+    unsafe {
+        let req: *mut AnyObject = msg_send![action, request]; let u: *mut AnyObject = msg_send![req, URL];
+        if u.is_null() { return was(this, cmd, view, action, handler) }
+        let url = text(msg_send![u, absoluteString]); let scheme: *mut NSString = msg_send![u, scheme];
+        let frame: *mut AnyObject = msg_send![action, targetFrame];
+        let main: bool = if frame.is_null() { true } else { msg_send![frame, isMainFrame] };
+        let loads: bool = !scheme.is_null() && (matches!(text(scheme).to_ascii_lowercase().as_str(), "http" | "https" | "about" | "blob" | "data" | "javascript") || msg_send![class!(WKWebView), handlesURLScheme: scheme]);
+        // (WebKit names the address Tern asked for as the page's at once; one the page asks for only when it is there)
+        let at: *mut AnyObject = msg_send![view, URL]; let now = if at.is_null() { String::new() } else { text(msg_send![at, absoluteString]) };
+        let person: bool = { let k: bool = msg_send![action, respondsToSelector: sel!(_isUserInitiated)]; if k { msg_send![action, _isUserInitiated] } else { let t: isize = msg_send![action, navigationType]; t == 0 } };
+        let way = WAYS.lock().unwrap().as_ref().and_then(|m| m.get(&(view as usize)).copied()).unwrap_or_default();
+        match go(&url, way, main, loads, now.is_empty() || now == url, person) {
+            // (a new window: the panel opens its tab, and that goes the right way)
+            Go::On => was(this, cmd, view, action, handler),
+            Go::Via(_) if frame.is_null() => was(this, cmd, view, action, handler),
+            Go::Stop => { (*handler).call((0,)); stopped(this, cmd, view, std::ptr::null_mut(), std::ptr::null_mut()); }
+            Go::App(a) => { (*handler).call((0,)); stopped(this, cmd, view, std::ptr::null_mut(), std::ptr::null_mut()); open_in_app(a); }
+            Go::Away => { (*handler).call((0,)); crate::core::remote::emit_db(format!("web\u{1}fail\u{1}{view:p}"), Ok(serde_json::json!({ "why": "", "url": url }))); }
+            Go::Via(to) => {
+                (*handler).call((0,));
+                if main {
+                    // the same request (method, form, headers) to the machine's name for it
+                    let again: *mut AnyObject = msg_send![req, mutableCopy]; let s = NSString::from_str(&to);
+                    let to: *mut AnyObject = msg_send![class!(NSURL), URLWithString: &*s];
+                    if !to.is_null() { let _: () = msg_send![again, setURL: to]; let _: *mut AnyObject = msg_send![view, loadRequest: again]; }
+                    let _: () = msg_send![again, release];
+                } else {
+                    let js = NSString::from_str(&format!("location.replace({})", serde_json::to_string(&to).unwrap_or_default()));
+                    let world: *mut AnyObject = msg_send![class!(WKContentWorld), defaultClientWorld];
+                    let _: () = msg_send![view, evaluateJavaScript: &*js, inFrame: frame, inContentWorld: world, completionHandler: std::ptr::null::<block2::Block<dyn Fn(*mut AnyObject, *mut AnyObject)>>()];
+                }
+            }
+        }
+    }
+}
+/// The app this device has for the address opens it (Mail, Slack…); none: it is said.
+fn open_in_app(url: String) {
+    std::thread::spawn(move || {
+        if std::process::Command::new("/usr/bin/open").arg(&url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) { return }
+        crate::core::remote::emit_db(format!("web\u{1}noapp\u{1}{}", url.split(':').next().unwrap_or("")), Ok(serde_json::Value::Null));
+    });
+}
+
 /// Teach the class of this page's navigation delegate to answer certificate questions and to say what did not load (once
 /// per class).
 pub fn install(nav_delegate: &AnyObject) {
@@ -88,6 +164,12 @@ pub fn install(nav_delegate: &AnyObject) {
         if !d.get_or_insert_with(HashSet::new).insert(cls as usize) { return }
         let imp: objc2::runtime::Imp = std::mem::transmute(challenge as unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut block2::Block<dyn Fn(isize, *mut AnyObject)>));
         objc2::ffi::class_addMethod(cls, sel!(webView:didReceiveAuthenticationChallenge:completionHandler:), imp, c"v@:@@@?".as_ptr());
+        // (wry's own answer is kept and asked for everything else)
+        let method = objc2::ffi::class_getInstanceMethod(cls, sel!(webView:decidePolicyForNavigationAction:decisionHandler:));
+        if !method.is_null() {
+            let imp: objc2::runtime::Imp = std::mem::transmute(decide as Decide);
+            if let Some(old) = objc2::ffi::method_setImplementation(method as *mut _, imp) { *WAS.lock().unwrap() = Some(std::mem::transmute::<objc2::runtime::Imp, Decide>(old)); }
+        }
         let imp: objc2::runtime::Imp = std::mem::transmute(failed as unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut objc2_foundation::NSError));
         objc2::ffi::class_addMethod(cls, sel!(webView:didFailProvisionalNavigation:withError:), imp, c"v@:@@@".as_ptr());
         let imp: objc2::runtime::Imp = std::mem::transmute(stopped as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut objc2_foundation::NSError));
@@ -106,6 +188,24 @@ mod tests {
         assert!(!allowed("self-signed.example.org"));
         allow("Self-Signed.example.org");
         assert!(allowed("self-signed.example.org"), "allowed once, remembered");
+    }
+    /// (0.18.1) A link of another app leaves the page there; it is opened only for a click, and never a file, a mounted
+    /// folder, a script or Tern itself. A remote project's localhost is its machine's also by a link or a redirect.
+    #[test]
+    fn a_page_goes_only_where_it_may() {
+        let (own, far) = (Way::default(), Way { remote: true, only_here: false });
+        for (u, person, want) in [("mailto:a@b.example", true, Go::App("mailto:a@b.example".into())), ("slack://open", true, Go::App("slack://open".into())), ("slack://open", false, Go::Stop), ("smb://server/share", true, Go::Stop), ("SMB://server/share", true, Go::Stop), ("file:///etc/hosts", true, Go::Stop), ("tern://x", true, Go::Stop)] {
+            for way in [own, far] { assert_eq!(go(u, way, true, false, false, person), want, "{u} {person}"); }
+        }
+        assert_eq!(go("slack://typed", own, true, false, true, false), Go::On, "an address typed: the page's place says what is wrong");
+        for u in ["http://localhost:3000/a?b=1", "http://127.0.0.1:3000/a?b=1", "HTTP://LOCALHOST:3000/a?b=1", "http://[::1]:3000/a?b=1"] {
+            assert_eq!(go(u, own, true, true, false, true), Go::On, "{u}");
+            for main in [true, false] { let Go::Via(to) = go(u, far, main, true, false, false) else { panic!("{u}") }; assert!(to.ends_with("://localhost.tern:3000/a?b=1"), "{to}"); assert_eq!(go(&to, far, main, true, false, false), Go::On, "no loop"); }
+        }
+        assert_eq!(go("http://api.localhost:3000/", far, true, true, false, false), Go::Via("http://api.localhost.tern:3000/".into()));
+        for u in ["https://example.com/", "about:blank", "blob:http://localhost:3000/x", "data:text/html,x"] { assert_eq!(go(u, far, true, true, false, true), Go::On, "{u}"); }
+        let bare = Way { remote: false, only_here: true };
+        assert_eq!((go("http://localhost:3000/", bare, true, true, false, true), go("https://example.com/", bare, true, true, false, true), go("https://example.com/", bare, false, true, false, true)), (Go::On, Go::Away, Go::On));
     }
 }
 

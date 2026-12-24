@@ -9,13 +9,17 @@
 //! Nothing is lost at a quit or a crash: each save is one transaction, written before the `state.json` that names its
 //! sessions; the rows of a session that is gone go after it. The rules:
 //! - An older Tern's state (messages inside `state.json`) opens as it is and moves over at the first save: the file is
-//!   kept once as `state.before-0.18.1.json`, and the messages are on the disk itself before `state.json` goes without.
+//!   kept once as `state.before-0.18.1.json` (for 30 days: `retire`), and the messages are on the disk itself before `state.json` goes without.
 //! - Messages found in `state.json` win (an older Tern wrote them last). What only the database has then (or the rows
 //!   of sessions the state does not name, or of one that comes back when the state file was lost) is written to
 //!   `state.older-chats-<time>.json` before it is taken out.
 //! - A chat the person closed is copied nowhere, and goes out of what Tern reads and writes (what was kept once before
 //!   the update, `state.before-0.18.1.json`, and a damaged database put aside stay as they are): `state.json` names it as closed (`Saved::closed`) until its rows are
 //!   out, so a crash in between copies nothing, and it goes out of the older-chats files too (an empty one is removed).
+//! - What stands in a chat's message box and was not sent is a row of its own there (`drafts`), written like the
+//!   messages: only the one that changed, about a second after it was typed (`Workspace::drafts_due`), in one step with
+//!   the message it became when it is sent. It goes when it is sent or cleared; one of a chat that is not open stays as
+//!   long as `Saved::unsent` names the chat. Pictures in the box are data, not kept.
 //! - A message only a newer Tern knows is no damage: its place shows a line, and it is kept as that Tern wrote it.
 //! - A damaged database is kept aside whole; a conversation is read complete or not at all (Claude Code's transcripts
 //!   bring it back). One that cannot be used now (locked, a disk error) stays as it is, and the messages go into
@@ -84,6 +88,8 @@ pub struct Saver {
     path: PathBuf, db: Option<Connection>, kept: HashMap<String, Kept>, json: Option<u64>,
     /// the sessions the last state had, and the ones closed since whose messages are not out of every file yet
     named: HashSet<String>, closed: Vec<String>,
+    /// what stands in the message boxes, not sent (chat → text), and the chats whose text is not written yet
+    drafts: HashMap<String, String>, typed: HashSet<String>,
     /// the state file on disk has messages: they must be on the disk elsewhere before it goes without them
     in_json: bool,
     /// a database made anew: on the disk itself at its first save
@@ -93,6 +99,7 @@ pub struct Saver {
     /// the newest snapshot saved (an older one that comes late is dropped)
     last: u64,
     #[cfg(test)] pub wrote: Wrote,
+    #[cfg(test)] pub wrote_drafts: usize,
 }
 /// (tests) What the last save wrote.
 #[cfg(test)] #[derive(Default, Debug, PartialEq, Clone, Copy)] pub struct Wrote { pub rows: usize, pub json: bool }
@@ -114,7 +121,7 @@ fn connect(p: &Path) -> rusqlite::Result<Connection> {
     for end in ["", "-wal", "-shm"] { let mut f = p.as_os_str().to_owned(); f.push(end); private(Path::new(&f)); }
     let c = Connection::open(p)?;
     c.busy_timeout(std::time::Duration::from_secs(5))?; // (another program reads it: a backup, a database app)
-    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-512; CREATE TABLE IF NOT EXISTS msgs(sid TEXT NOT NULL, i INTEGER NOT NULL, m TEXT NOT NULL, PRIMARY KEY(sid, i)) WITHOUT ROWID;")?;
+    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-512; CREATE TABLE IF NOT EXISTS msgs(sid TEXT NOT NULL, i INTEGER NOT NULL, m TEXT NOT NULL, PRIMARY KEY(sid, i)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS drafts(sid TEXT PRIMARY KEY, t TEXT NOT NULL) WITHOUT ROWID;")?;
     Ok(c)
 }
 /// The message a row has. One only a newer Tern knows is whole too (`Msg::Newer`); one with no kind at all is damage.
@@ -147,14 +154,23 @@ fn sids(db: &Connection) -> rusqlite::Result<Vec<String>> {
     while let Some(n) = q.query_row([&at], |r| r.get::<_, Option<String>>(0))? { v.push(n.clone()); at = n; }
     Ok(v)
 }
+/// The chats the state knows: open, or kept for the text in their box.
+fn named(s: &Saved) -> impl Iterator<Item = &str> { s.projects.iter().flat_map(|p| &p.sessions).chain(s.unsent.iter().map(|u| &u.session)).map(|x| x.id.as_str()) }
+/// The way back to the Tern before (`before_path`) goes 30 days after it was made: it also has chats closed since.
+/// (Asked only after the database opened and read well. The older chats and a damaged database kept aside always stay.)
+fn retire(path: &Path, now: std::time::SystemTime) {
+    let f = before_path(path);
+    if std::fs::metadata(&f).and_then(|m| m.modified()).is_ok_and(|made| now.duration_since(made).is_ok_and(|d| d.as_secs() >= 30 * 86_400)) { let _ = std::fs::remove_file(f); }
+}
 /// Conversations that were not read: one on another machine is read again from Claude's transcript there.
 fn again(s: &mut Saved) { for x in s.projects.iter_mut().flat_map(|p| p.sessions.iter_mut()).filter(|x| x.convo.msgs.is_empty()) { x.remote_rev = 0; } }
 /// Messages about to go out of the database: whose, and their texts.
-struct Older { sid: String, title: String, msgs: Vec<String> }
+#[derive(Default)]
+struct Older { sid: String, title: String, msgs: Vec<String>, /** typed, not sent */ draft: String }
 /// What goes out of the database of `path` without being in the state, in a file of its own.
 fn keep_older(path: &Path, list: &[Older]) -> bool {
     if list.is_empty() { return true }
-    let v: Vec<serde_json::Value> = list.iter().map(|o| serde_json::json!({ "id": o.sid, "title": o.title, "msgs": o.msgs.iter().filter_map(|t| serde_json::from_str::<serde_json::Value>(t).ok()).collect::<Vec<_>>() })).collect();
+    let v: Vec<serde_json::Value> = list.iter().map(|o| serde_json::json!({ "id": o.sid, "title": o.title, "unsent": o.draft, "msgs": o.msgs.iter().filter_map(|t| serde_json::from_str::<serde_json::Value>(t).ok()).collect::<Vec<_>>() })).collect();
     let name = |t: u64| path.with_extension(format!("older-chats-{t}.json"));
     let to = (super::claude::now_ms()..).map(name).find(|f| !f.exists()).unwrap_or_else(|| name(0)); // (never over another one)
     super::store::write_private(&to, serde_json::Value::from(v).to_string().as_bytes(), true).is_ok()
@@ -178,7 +194,7 @@ impl Saver {
     pub fn open(path: &Path, s: &mut Saved, well: bool) -> Saver {
         let f = db_path(path);
         let in_json = s.projects.iter().flat_map(|p| &p.sessions).any(|x| !x.convo.msgs.is_empty());
-        let mut me = Saver { path: path.to_path_buf(), db: None, kept: HashMap::new(), json: None, named: s.projects.iter().flat_map(|p| &p.sessions).map(|x| x.id.clone()).collect(), closed: std::mem::take(&mut s.closed), in_json, seal: false, other: false, last: 0, #[cfg(test)] wrote: Wrote::default() };
+        let mut me = Saver { path: path.to_path_buf(), db: None, kept: HashMap::new(), json: None, named: s.projects.iter().flat_map(|p| &p.sessions).map(|x| x.id.clone()).collect(), closed: std::mem::take(&mut s.closed), drafts: HashMap::new(), typed: HashSet::new(), in_json, seal: false, other: false, last: 0, #[cfg(test)] wrote: Wrote::default(), #[cfg(test)] wrote_drafts: 0 };
         if !hold(path) {
             me.other = true; super::store::tell("These sessions are open in another Tern: changes here are not saved".into());
             if let Ok(db) = Connection::open_with_flags(&f, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) { let _ = db.busy_timeout(std::time::Duration::from_secs(2)); me.db = Some(db); let _ = me.read(s, false); me.db = None; }
@@ -194,8 +210,9 @@ impl Saver {
                 if !kept || !keep_older(path, &older) { me.db = None; me.kept.clear(); return me }
                 if cut("kept") { return me }
                 let here: HashSet<&str> = s.projects.iter().flat_map(|p| &p.sessions).map(|x| x.id.as_str()).collect();
-                if let Some(db) = &me.db { for o in older.iter().filter(|o| !here.contains(o.sid.as_str())) { let _ = db.execute("DELETE FROM msgs WHERE sid = ?1", [&o.sid]); } }
+                if let Some(db) = &me.db { for o in older.iter().filter(|o| !here.contains(o.sid.as_str())) { let _ = db.execute("DELETE FROM msgs WHERE sid = ?1", [&o.sid]); let _ = db.execute("DELETE FROM drafts WHERE sid = ?1", [&o.sid]); } }
                 me.forget();
+                retire(path, std::time::SystemTime::now());
             }
             // kept aside, never written over; what was read goes into a new one now, not at the first change
             Err(e) if damaged(&e) => { again(s); me.renew(); me.save(s.clone()); }
@@ -217,7 +234,7 @@ impl Saver {
             else {
                 // an older Tern wrote its messages into the state file since: those are the newer ones
                 let only = only_there(&k, texts, &x.convo.msgs);
-                if !only.is_empty() { older.push(Older { sid: x.id.clone(), title: x.title.clone(), msgs: only }); x.remote_rev = 0; }
+                if !only.is_empty() { older.push(Older { sid: x.id.clone(), title: x.title.clone(), msgs: only, ..Default::default() }); x.remote_rev = 0; }
             }
             self.kept.insert(x.id.clone(), k);
         }
@@ -225,9 +242,28 @@ impl Saver {
         // the person closed just go
         if well { match sids(db) { Err(e) => fail(e), Ok(all) => {
             let here: HashSet<&str> = s.projects.iter().flat_map(|p| &p.sessions).map(|x| x.id.as_str()).collect();
-            for sid in all.into_iter().filter(|x| !here.contains(x.as_str()) && !self.closed.contains(x)) { match read_one(db, &sid) { Ok((_, msgs)) => older.push(Older { sid, title: String::new(), msgs }), Err(e) => fail(e) } }
+            for sid in all.into_iter().filter(|x| !here.contains(x.as_str()) && !self.closed.contains(x)) { match read_one(db, &sid) { Ok((_, msgs)) => older.push(Older { sid, msgs, ..Default::default() }), Err(e) => fail(e) } }
         } } }
+        // what was not sent: of the open chats, and of those kept for it
+        match db.prepare("SELECT sid, t FROM drafts").and_then(|mut q| q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()) {
+            Err(e) => fail(e),
+            Ok(all) => for (sid, t) in all {
+                if named(s).any(|x| x == sid) { self.drafts.insert(sid, t); }
+                else if self.closed.contains(&sid) { self.typed.insert(sid); }
+                else if well { match older.iter_mut().find(|o| o.sid == sid) { Some(o) => o.draft = t, None => older.push(Older { sid, draft: t, ..Default::default() }) } }
+            }
+        }
         match bad { Some(e) => Err(e), None => Ok(older) }
+    }
+    /// What stands in the message boxes, not sent (chat → text).
+    pub fn drafts(&self) -> HashMap<String, String> { self.drafts.clone() }
+    /// What was typed since: the chats and what stands in their boxes now (empty: sent or cleared).
+    fn take(&mut self, drafts: Vec<(String, String)>) {
+        for (sid, t) in drafts {
+            if self.drafts.get(&sid).map_or("", |x| x) == t { continue }
+            if t.is_empty() { self.drafts.remove(&sid); } else { self.drafts.insert(sid.clone(), t); }
+            self.typed.insert(sid);
+        }
     }
     /// The closed chats out of the database and the older-chats files (what cannot go now goes at a later save).
     fn forget(&mut self) {
@@ -238,7 +274,7 @@ impl Saver {
     /// The damaged database kept aside as it is, and a new one in its place.
     fn renew(&mut self) {
         if let Some(db) = self.db.take() { let _ = db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true); }
-        self.kept.clear(); self.seal = true;
+        self.kept.clear(); self.seal = true; self.typed.extend(self.drafts.keys().cloned());
         let to = self.path.with_file_name(format!("state.unreadable-{}.json", super::claude::now_ms())); move_aside(&self.path, &to);
         let f = db_path(&self.path);
         if f.exists() { super::store::tell(format!("Some chats could not be read; Claude's history brings them back. The file: {}", f.to_string_lossy())); return } // (it could not be moved: left alone)
@@ -255,14 +291,22 @@ impl Saver {
         self.path.parent().map_or(Ok(()), super::store::sync_dir).map_err(|_| rusqlite::Error::InvalidQuery)
     }
     /// Write snapshot number `n` (they are numbered as they are taken), unless a newer one is written already: one that
-    /// waited in the background never puts an older state over the one saved at quit.
-    pub fn save_at(&mut self, n: u64, s: Saved) { if n >= self.last { self.last = n; self.save(s); } }
+    /// waited in the background never puts an older state over the one saved at quit. `s` None: only what stands in the
+    /// message boxes (`drafts`) changed. false: that found the database damaged; everything is to be saved now.
+    pub fn save_at(&mut self, n: u64, s: Option<Saved>, drafts: Vec<(String, String)>) -> bool {
+        if n < self.last || self.other { return true }
+        self.last = n; self.take(drafts);
+        match s { Some(s) => { self.save(s); true } None => { #[cfg(test)] { self.wrote = Wrote::default(); self.wrote_drafts = 0; } !self.save_msgs(&[]).is_err_and(|e| damaged(&e)) } }
+    }
     /// Write what changed since the last save.
     pub fn save(&mut self, mut s: Saved) {
-        #[cfg(test)] { self.wrote = Wrote::default(); }
+        #[cfg(test)] { self.wrote = Wrote::default(); self.wrote_drafts = 0; }
         if self.other { return }
         let mut lists: Vec<(String, Msgs)> = vec![];
         for x in s.projects.iter_mut().flat_map(|p| p.sessions.iter_mut()) { lists.push((x.id.clone(), std::mem::take(&mut x.convo.msgs))); }
+        // (text not sent goes with its chat, unless the chat is kept for it)
+        let gone: Vec<String> = { let here: HashSet<&str> = lists.iter().map(|l| l.0.as_str()).chain(s.unsent.iter().map(|u| u.session.id.as_str())).collect(); self.drafts.keys().filter(|k| !here.contains(k.as_str())).cloned().collect() };
+        for g in gone { self.drafts.remove(&g); self.typed.insert(g); }
         let mut done = self.put(&lists);
         // damaged while Tern runs: kept aside, and everything goes into a new one
         if done.as_ref().is_err_and(damaged) { self.renew(); done = self.put(&lists); }
@@ -299,7 +343,7 @@ impl Saver {
         for (sid, list) in lists.iter().filter(|(sid, l)| !l.is_empty() && !self.kept.contains_key(sid)) {
             let (k, texts) = read_one(db, sid)?; if k.rows.is_empty() { continue }
             let only = only_there(&k, texts, list);
-            if !only.is_empty() { older.push(Older { sid: sid.clone(), title: String::new(), msgs: only }); }
+            if !only.is_empty() { older.push(Older { sid: sid.clone(), msgs: only, ..Default::default() }); }
             found.push((sid.clone(), k));
         }
         if !keep_older(&self.path, &older) { return Err(rusqlite::Error::InvalidQuery) }
@@ -330,8 +374,8 @@ impl Saver {
             let del: Vec<i64> = had.keys().copied().filter(|k| *k < lo || *k >= hi).collect();
             todo.push((n, Kept { base, rows }, put, del));
         }
-        if todo.is_empty() { return Ok(()) }
-        if todo.iter().any(|t| !t.2.is_empty() || !t.3.is_empty()) {
+        if todo.is_empty() && self.typed.is_empty() { return Ok(()) }
+        if !self.typed.is_empty() || todo.iter().any(|t| !t.2.is_empty() || !t.3.is_empty()) {
             let tx = db.transaction()?;
             {
                 let mut ins = tx.prepare_cached("INSERT INTO msgs(sid, i, m) VALUES(?1, ?2, ?3) ON CONFLICT(sid, i) DO UPDATE SET m = excluded.m")?;
@@ -341,8 +385,16 @@ impl Saver {
                     for (k, t) in put { ins.execute(params![sid, k, t])?; #[cfg(test)] { self.wrote.rows += 1; } }
                     for k in del { out.execute(params![sid, k])?; }
                 }
+                for sid in &self.typed {
+                    match self.drafts.get(sid) {
+                        Some(t) => tx.prepare_cached("INSERT INTO drafts(sid, t) VALUES(?1, ?2) ON CONFLICT(sid) DO UPDATE SET t = excluded.t")?.execute(params![sid, t])?,
+                        None => tx.prepare_cached("DELETE FROM drafts WHERE sid = ?1")?.execute([sid])?,
+                    };
+                    #[cfg(test)] { self.wrote_drafts += 1; }
+                }
             }
             tx.commit()?;
+            self.typed.clear();
         }
         for (n, k, _, _) in todo { self.kept.insert(lists[n].0.clone(), k); }
         Ok(())
@@ -633,8 +685,55 @@ mod tests {
         let d = dir("order"); let p = d.join("state.json");
         store::save_to(&p, &state(1, 1)); let (mut s, mut v) = open(&p); let late = s.clone();
         s.projects[0].sessions[0].convo.msgs.push(text("the last words".into())); s.projects[0].name = "renamed".into();
-        v.save_at(2, s); v.save_at(1, late); drop(v);
+        v.save_at(2, Some(s), vec![]); v.save_at(1, Some(late), vec![]); drop(v);
         let b = open(&p).0; assert_eq!((b.projects[0].name.as_str(), texts(&b, 0).len()), ("renamed", 2));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// What was typed and not sent is there again after a crash, with its own chat; one letter more writes that one row and no
+    /// state file; sent or cleared it is gone, in the same step as the message it became; so it is when the person closed its
+    /// chat, but not while its chat waits for its project to open again. An older state, and one without a database, open as ever.
+    #[test]
+    fn what_was_not_sent_is_kept_with_its_chat() {
+        let d = dir("drafts"); let p = d.join("state.json"); let has = |x: &Path| { let mut v: Vec<_> = open(x).1.drafts().into_iter().collect(); v.sort(); v };
+        let put = |a: &str, b: &str| vec![(a.to_string(), b.to_string())]; let two = |a: &str, b: &str| vec![("s0".to_string(), a.to_string()), ("s1".to_string(), b.to_string())];
+        store::save_to(&p, &state(3, 2)); let (mut s, mut v) = open(&p); assert!(v.drafts().is_empty(), "an older Tern's state");
+        assert!(v.save_at(1, Some(s.clone()), two("hel", "other"))); assert_eq!((v.wrote.rows, v.wrote_drafts), (6, 2));
+        assert!(v.save_at(2, None, put("s0", "hello"))); assert_eq!((v.wrote, v.wrote_drafts), (Wrote::default(), 1), "only that chat's text is written");
+        assert!(v.save_at(3, None, put("s0", "hello"))); assert_eq!(v.wrote_drafts, 0);
+        let c = crash(&d, "drafts-crash", false); assert_eq!(has(&c.join("state.json")), two("hello", "other"), "a crash right after");
+        // an older one that comes late changes nothing
+        v.save_at(2, None, put("s0", "hel")); drop(v); assert_eq!(has(&p), two("hello", "other"));
+        // sent: the message is there and the text is gone, together
+        let (_, mut v) = open(&p); s.projects[0].sessions[0].convo.msgs.push(text("hello".into())); v.save_at(1, Some(s.clone()), put("s0", ""));
+        let c2 = crash(&d, "drafts-sent", false); let (b, w) = open(&c2.join("state.json")); assert_eq!(texts(&b, 0).last().unwrap(), "hello"); assert_eq!(w.drafts().into_iter().collect::<Vec<_>>(), put("s1", "other")); drop(w);
+        // its project closed, another chat closed by the person
+        v.save_at(2, None, put("s2", "closed by hand")); let gone = s.projects.remove(0); s.put_away("/x/shop", true, &gone.sessions[1]); v.save_at(3, Some(s.clone()), vec![]); drop(v);
+        let (s, v) = open(&p); assert_eq!(v.drafts().into_iter().collect::<Vec<_>>(), put("s1", "other")); assert!(s.unsent[0].session.convo.msgs.is_empty() && rows(&p, "s1").is_empty(), "its messages are Claude's to bring back"); assert!(older(&d).is_empty()); drop(v);
+        // 0.18.0 wrote the state meanwhile (it knows no such chat), or the state file was lost: kept with the older chats
+        let mut old = s.clone(); old.unsent.clear(); store::save_to(&p, &old); assert!(has(&p).is_empty()); assert_eq!(older(&d)[0]["unsent"], "other");
+        for x in [d, c, c2] { let _ = std::fs::remove_dir_all(&x); }
+    }
+    /// A database damaged while Tern runs: what stands in the boxes goes into the new one too.
+    #[test]
+    fn a_damaged_database_keeps_what_was_not_sent() {
+        let d = dir("drafts-hurt"); let p = d.join("state.json"); store::save_to(&p, &state(1, 1)); let (s, mut v) = open(&p); v.save_at(1, Some(s.clone()), vec![("s0".into(), "typed".into())]);
+        v.renew(); v.save_at(2, Some(s), vec![]); drop(v); let _ = store::told(); let (b, v) = open(&p); assert_eq!((v.drafts()["s0"].as_str(), texts(&b, 0).len()), ("typed", 1));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// The copy of the state before 0.18.1 goes 30 days after it was made, when the chats read well: it still has chats
+    /// closed since. Other files kept aside stay, and it stays beside a database that does not open.
+    #[test]
+    fn the_copy_from_before_goes_after_30_days() {
+        let d = dir("retire"); let p = d.join("state.json"); let f = before_path(&p); let day = |n: u64| std::time::Duration::from_secs(n * 86_400);
+        store::save_to(&p, &state(1, 2)); let (s, mut v) = open(&p); v.save(s); drop(v); assert!(f.exists());
+        let more = [d.join("state.older-chats-1.json"), d.join("state.unreadable-1.chats.db")]; for m in &more { std::fs::write(m, "[]").unwrap(); }
+        let old = |days: u64| { for x in more.iter().chain([&f]) { std::fs::File::options().write(true).open(x).unwrap().set_modified(std::time::SystemTime::now() - day(days)).unwrap(); } };
+        old(29); open(&p); assert!(f.exists());
+        // a damaged database: not then
+        old(31); let good = std::fs::read(db_path(&p)).unwrap(); std::fs::write(db_path(&p), vec![b'x'; 8192]).unwrap(); for e in ["-wal", "-shm"] { let mut f = db_path(&p).into_os_string(); f.push(e); let _ = std::fs::remove_file(f); }
+        let (_, v) = open(&p); drop(v); let _ = store::told(); assert!(f.exists(), "the chats did not read");
+        for e in ["-wal", "-shm"] { let mut f = db_path(&p).into_os_string(); f.push(e); let _ = std::fs::remove_file(f); } std::fs::write(db_path(&p), good).unwrap();
+        let (s, v) = open(&p); assert_eq!(texts(&s, 0).len(), 2); drop(v); assert!(!f.exists()); assert!(more.iter().all(|m| m.exists()));
         let _ = std::fs::remove_dir_all(&d);
     }
     /// Another Tern has the files: this one shows them and writes neither. And only this person can read them.

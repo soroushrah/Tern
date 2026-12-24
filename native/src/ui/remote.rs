@@ -60,6 +60,8 @@ pub struct RemoteState {
     pub take_theirs: HashSet<String>,
     /// saves refused (the file changed there) for files with no open editor: shown as unsaved edits once it opens
     pub refused: HashMap<String, String>,
+    /// (0.18.1) the same for files whose project is closed: (why; None: it changed there, the text). They come back with it
+    pub homeless: HashMap<String, (Option<String>, String)>,
     pub dlg: Option<Dlg>,
     /// the password field in Settings
     pub pw_input: Option<Entity<InputState>>,
@@ -847,7 +849,7 @@ impl Workspace {
                             if let Some(mine) = self.remote.refused.remove(&path) { self.editors.set_unsaved(&path, mine, window, cx); self.editors.changed.insert(path.clone()); }
                             else if let Some(mine) = carried { self.editors.set_unsaved(&path, mine, window, cx); }
                             if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.attach_lsp(&path, &st, cx); }
-                            self.open_file(&path, window, cx);
+                            self.open_at_home(&path, window, cx);
                             if let Some(j) = jump { self.jump_in(&path, j, window, cx); } }
                         // a refused save of a file that cannot be read there (removed): the user's text still gets an
                         // editor, unsaved, with the question (Keep Mine puts the file back)
@@ -855,8 +857,7 @@ impl Workspace {
                             let mine = self.remote.refused.remove(&path).or_else(|| self.editors.carry.remove(&path)).unwrap_or_default();
                             self.editors.open_text(&path, String::new(), window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.redraw(CENTER, cx); });
                             self.editors.set_unsaved(&path, mine, window, cx); self.editors.changed.insert(path.clone());
-                            if let Some(p) = self.project_mut() { if !p.tabs.iter().any(|t| t.path == path) { p.tabs.push(crate::core::store::Tab { path: path.clone(), dirty: false }); } p.active = Some(path.clone()); }
-                            self.center = crate::ui::shell::Center::Editor;
+                            self.open_at_home(&path, window, cx);
                             self.flash(&format!("{} is not on the other machine any more ({e}): your text is kept here; Keep Mine puts it back", path.rsplit('/').next().unwrap_or("")), cx); cx.notify();
                         }
                         // "Open as Text Anyway" of a card: the card stays, with why
@@ -888,6 +889,7 @@ impl Workspace {
                     Some(_) => self.editors.confirm(&path, &text),
                     None => {}
                 }
+                self.remote.homeless.remove(&path);
                 self.refresh_git(); cx.notify();
             }
             // the other machine is away: kept and written when it is back; the editor stays unsaved until then
@@ -895,14 +897,14 @@ impl Workspace {
             // changed (or removed) there since this Tern saw it: nothing overwritten; the user's text stays theirs to keep
             RemoteUi::Saved { path, err: Some(e), text } if e == "conflict" => {
                 self.editors.changed.insert(path.clone());
-                if !self.editors.docs.contains_key(&path) { self.remote.refused.insert(path.clone(), text); self.open_file(&path, window, cx); }
+                if !self.editors.docs.contains_key(&path) { self.not_written(&path, None, text, window, cx); self.redraw(CENTER, cx); return }
                 self.flash(&format!("{} changed on the other machine since you last saw it: nothing was overwritten. Choose which version to keep.", path.rsplit('/').next().unwrap_or("")), cx); cx.notify();
             }
             // it could not write it (a full disk, no permission): the text stays the person's, also when its tab was closed
             // meanwhile (it opens again), and the bar over it says why
             RemoteUi::Saved { path, err: Some(e), text } => {
+                if !self.editors.docs.contains_key(&path) { self.not_written(&path, Some(e), text, window, cx); self.redraw(CENTER, cx); return }
                 self.flash(&format!("Not saved on the other machine ({}): {e}", path.rsplit('/').next().unwrap_or("")), cx);
-                if !self.editors.docs.contains_key(&path) { self.editors.carry.insert(path.clone(), text); self.open_file(&path, window, cx); }
                 self.editors.unsaved.insert(path, e); self.redraw(CENTER, cx);
             }
             RemoteUi::State { id, state } => {

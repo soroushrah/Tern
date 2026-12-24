@@ -44,7 +44,7 @@ fn shown(v: &NetVia) -> String { if v.name.is_empty() { crate::core::remote::sho
 /// The machine's proxy on this computer (127.0.0.1:port), when the machine is online; else why not, in plain words.
 pub fn proxy_port(v: &NetVia) -> Result<u16, String> {
     proxy_online(v)?;
-    crate::core::remote::socks::port_for(&v.machine)
+    crate::core::remote::socks::port_for(&v.machine, true)
 }
 /// The wrapper Claude Code runs each Bash command (and local MCP server) through: Claude Code's own documented
 /// CLAUDE_CODE_SHELL_PREFIX; it gets the whole command as one text for a shell. One wrapper for both of Tern's needs,

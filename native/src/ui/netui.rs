@@ -17,7 +17,9 @@ pub struct NetDlg { pub pid: String,
     /// None: the same as all projects; a machine "": this computer's network; else through that machine
     pub v: Option<NetVia>,
     /// the chosen machine's answer: (members may use its network, you are its owner); None: not asked yet
-    pub members: Option<(bool, bool)>, pub note: Option<String> }
+    pub members: Option<(bool, bool)>, pub note: Option<String>,
+    /// something was chosen in its list, also what was chosen before
+    pub picked: bool }
 
 impl Workspace {
     /// Every project's choice, for the engines, databases, pages and terminals (set again whenever it changes).

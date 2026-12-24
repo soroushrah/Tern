@@ -93,7 +93,9 @@ pub struct Live {
     /// (`Workspace::acct_id`; a token's limits come only this way, two accounts never show each other's), and what the
     /// machine of a remote session said
     pub plan_book: std::path::PathBuf,
-    pub drafts: HashMap<String, String>,
+    /// what stands in each chat's message box, not sent (changed only by `put_draft`), and the chats typed in since it was
+    /// saved
+    pub drafts: HashMap<String, String>, pub typed: HashSet<String>,
     pub dirty: bool,
     /// how many times each session was changed: its conversation view redraws when this moves
     pub sess_ver: HashMap<String, u64>,
@@ -235,6 +237,9 @@ impl Workspace {
             cx.spawn(async move |w, cx| { let ok = cx.background_executor().spawn({ let s3 = s2.clone(); async move { crate::core::remote::call(&cwd, "sess_forget", json!({ "sid": s3, "wt": open_wt })).is_ok() } }).await; if ok { let _ = w.update(cx, |w, _| { w.chat.remote_closed.remove(&s2); }); } }).detach();
         }
         self.kill(sid);
+        // text that was not sent waits for its conversation to be opened again (one never begun cannot be)
+        let unsent = self.sess(sid).filter(|s| s.convo.cli_id.is_some() && !self.draft(sid).trim().is_empty()).cloned();
+        match (unsent, self.proj_of(sid).map(|p| p.root.clone())) { (Some(s), Some(root)) => self.saved.put_away(&root, false, &s), _ => { self.chat.drafts.remove(sid); } }
         self.panes_ui.remove(sid); self.parts_forget(sid);
         if let Some(q) = self.project_mut() {
             // its rows in Agents keep the way back to work that is not merged
@@ -321,7 +326,7 @@ impl Workspace {
     }
     /// Some of a remote session's output was dropped while this window was away (the machine keeps only so much): its
     /// conversation is read again from Claude's transcript there.
-    fn remote_reload(&mut self, sid: &str, cx: &mut Context<Self>) {
+    pub(crate) fn remote_reload(&mut self, sid: &str, cx: &mut Context<Self>) {
         let cwd = self.cwd_for(sid);
         let Some(cid) = self.sess(sid).and_then(|s| s.convo.cli_id.clone()) else { return };
         let sid = sid.to_string();
@@ -722,12 +727,13 @@ impl Workspace {
         self.set_session(&id, cx); self.show_claude = true;
     }
     pub fn resume_session(&mut self, cli_id: &str, title: &str, msgs: Msgs, cwd: &str, cx: &mut Context<Self>) {
-        if let Some(open) = self.project().and_then(|p| p.sessions.iter().find(|x| x.convo.cli_id.as_deref() == Some(cli_id)).map(|x| x.id.clone())) { self.set_session(&open, cx); return }
+        if let Some(open) = self.project().and_then(|p| p.sessions.iter().find(|x| x.convo.cli_id.as_deref() == Some(cli_id)).map(|x| x.id.clone())) { self.unsent_back(cli_id, &open, cx); self.set_session(&open, cx); return }
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         let mut s = blank(self, title.chars().take(32).collect()); s.convo.msgs = msgs; s.convo.cli_id = Some(cli_id.to_string());
         let c = cwd.trim_end_matches('/'); s.cwd = (c != root && !c.is_empty()).then(|| c.to_string());
         let id = s.id.clone();
         if let Some(p) = self.project_mut() { p.sessions.push(s); }
+        self.unsent_back(cli_id, &id, cx);
         self.set_session(&id, cx); self.show_claude = true;
     }
     /// Go back to just before one of your messages (and optionally put the files back as they were then).
@@ -832,8 +838,28 @@ impl Workspace {
         if let Some(s) = self.sess_mut(sid) { if !s.add_dirs.iter().any(|d| d == dir) { s.add_dirs.push(dir.to_string()); } }
         self.restart_session(sid, cx);
     }
+    /// What stands in a chat's message box now (kept with the chat: core/chatstore.rs).
+    pub fn put_draft(&mut self, sid: &str, text: String) {
+        if self.chat.drafts.get(sid).map_or("", |x| x) == text { return }
+        self.chat.drafts.insert(sid.to_string(), text); self.chat.typed.insert(sid.to_string());
+    }
+    /// What was typed since it was last asked, to save. `n`: the seconds counted. A long text (a pasted file) waits a
+    /// second more for each 64 KB, so typing under it writes no more than that a second; a sent or cleared one never does.
+    pub fn drafts_due(&mut self, n: u64) -> Vec<(String, String)> {
+        let d = &self.chat.drafts; let mut due = vec![];
+        self.chat.typed.retain(|sid| { let t = d.get(sid).map_or("", |x| x); let now = n % (1 + t.len() as u64 / 65_536) == 0; if now { due.push((sid.clone(), t.to_string())); } !now });
+        due
+    }
+    /// The conversation `cli_id` was closed with text that was not sent: it is in the box of `sid`, which has it now.
+    fn unsent_back(&mut self, cli_id: &str, sid: &str, cx: &mut Context<Self>) {
+        let Some(i) = self.saved.unsent.iter().rposition(|u| u.session.convo.cli_id.as_deref() == Some(cli_id)) else { return };
+        if !self.draft(sid).trim().is_empty() { return }
+        let old = self.saved.unsent.remove(i).session.id;
+        if let Some(t) = self.chat.drafts.remove(&old) { self.set_draft(sid, t, cx); }
+        self.persist();
+    }
     pub fn set_draft(&mut self, sid: &str, text: String, cx: &mut Context<Self>) {
-        self.chat.drafts.insert(sid.to_string(), text.clone());
+        self.put_draft(sid, text.clone());
         if let Some(ui) = self.panes_ui.get(sid) { ui.pending_text.replace(Some(text)); }
         self.redraw(self.chat_parts(), cx);
     }

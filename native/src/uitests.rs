@@ -75,7 +75,7 @@ pub(crate) fn frame(cx: &mut TestAppContext, h: AnyWindowHandle) {
     for _ in 0..2 { cx.update_window(h, |_, window, cx| window.app_frame(cx)).unwrap(); cx.run_until_parked(); }
     cx.update_window(h, |_, window, cx| window.checked_frame(cx)).unwrap(); }
 fn draft(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> String { cx.read(|cx| ws.read(cx).panes_ui.get("s").map(|u| u.input.read(cx).value().to_string()).unwrap_or_default()) }
-fn focus_box(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>) {
+pub(crate) fn focus_box(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>) {
     cx.update_window(h, |_, window, cx| { window.activate_window(); window.click(id("input-state"), cx); }).unwrap();
     frame(cx, h);
     let _ = ws;
@@ -3320,6 +3320,27 @@ fn the_type_picker_shows_only_each_types_fields(cx: &mut TestAppContext) {
     let kept = std::fs::read_to_string(&sp).unwrap_or_default() + &serde_json::to_string(&cx.read(|cx| ws.read(cx).saved.clone())).unwrap();
     assert!(!kept.contains("emb-secret") && !kept.contains("qd-secret"), "keys never in Tern's files");
     crate::core::db::keychain::remove(&q.id); crate::core::db::keychain::remove(&format!("{}#embed", q.id));
+}
+
+/// (0.18.1) An edited connection opens again when it is saved: changes that wait for Commit on it are asked about first
+/// (they were rolled back without a word). Commit and Roll back both save it after; Cancel and Esc leave everything.
+#[gpui_kit::test]
+fn a_connection_with_changes_waiting_asks_before_it_is_saved(cx: &mut TestAppContext) {
+    use crate::core::db::{ops::{exec, DbOp}, service}; use crate::core::remote::rt;
+    let dir = std::env::temp_dir().join(format!("tern-db-ask-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap(); let f = dir.join("a.db");
+    let mut st = db_state(json!([{"id": "ask-db", "name": "Own", "engine": "sqlite", "flavor": "sqlite", "host": "", "file": f.to_string_lossy(), "env": "local"}])); let root = own_folder(&mut st, "db-ask");
+    let (h, ws) = open(cx, st); frame(cx, h); cx.update(|cx| ws.update(cx, |w, cx| w.open_db(cx))); frame(cx, h);
+    let cfg = |auto: bool| { let mut c = cx.read(|cx| ws.read(cx).db_conns()[0].clone()); c.auto_commit = Some(auto); c };
+    let (auto, by_hand) = (cfg(true), cfg(false)); let run = |c: &crate::core::db::config::DbConn, sql: &str| rt().block_on(exec(c.clone(), DbOp::Run { sql: sql.into(), limit: 10 })).unwrap();
+    run(&auto, "create table t(who text)"); run(&auto, "insert into t values ('old')"); let who = || run(&auto, "select who from t")["rows"]["rows"][0][0].as_str().unwrap().to_string();
+    let name = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).db_conns()[0].name.clone());
+    let change = |cx: &mut TestAppContext, to: &str, called: &str| { run(&by_hand, &format!("update t set who = '{to}'")); cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.db.tx.insert("ask-db".into(), (true, 1)); w.db_open_dialog(Some("ask-db".into()), window, cx); let n = w.db.dlg.as_ref().unwrap().name.clone(); n.update(cx, |s, cx| s.set_value(called, window, cx)); })).unwrap(); frame(cx, h); click(cx, h, "dbdlg-save"); clear_probes(); frame(cx, h); assert!(drawn("dbq-commit") && drawn("dbq-run") && drawn("dbq-cancel"), "asked"); };
+    change(cx, "kept", "Renamed"); assert_eq!(name(cx), "Own");
+    // Esc and Cancel take the question away, nothing else
+    press(cx, h, "escape"); clear_probes(); frame(cx, h); assert!(!drawn("dbq-commit") && drawn("dbdlg-save")); click(cx, h, "dbdlg-save"); click(cx, h, "dbq-cancel"); assert!(cx.read(|cx| ws.read(cx).db.dlg.is_some() && ws.read(cx).db.tx["ask-db"] == (true, 1))); assert_eq!(name(cx), "Own");
+    click(cx, h, "dbdlg-save"); click(cx, h, "dbq-commit"); wait_for(cx, h, "committed, then saved", |cx| cx.read(|cx| { let w = ws.read(cx); w.db_conns()[0].name == "Renamed" && w.db.dlg.is_none() })); assert_eq!(who(), "kept");
+    change(cx, "gone", "Again"); click(cx, h, "dbq-run"); wait_for(cx, h, "saved", |cx| cx.read(|cx| { let w = ws.read(cx); w.db_conns()[0].name == "Again" && w.db.dlg.is_none() && !w.db.tx.contains_key("ask-db") })); wait_for(cx, h, "let go", |_| service::get("ask-db").is_none()); assert_eq!(who(), "kept", "rolled back");
+    rt().block_on(service::disconnect("ask-db")); let _ = std::fs::remove_dir_all(dir); let _ = std::fs::remove_dir_all(root);
 }
 
 /// (0.15.0) DuckDB's engine is set up on the machine that opens the connection the first time: its step shows on the

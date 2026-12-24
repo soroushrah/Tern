@@ -41,6 +41,7 @@ Tern has a built-in database client for MariaDB, MySQL, PostgreSQL, Oracle, SQL 
   machine only carries the encrypted bytes. Use it for a database behind an SSH server that only that machine reaches.
   A connection that opens on another machine (a project there) never keeps a machine choice it does not show.
 - "Environment": local / dev / staging / prod. "Commit": "By environment" / "Auto" / "Manual". The line under it shows "Now: auto|manual commit", plus "· Claude's changes always wait for your Commit here" on staging and prod.
+- (0.18.1) Saving an edited connection opens it again with the new settings, also in consoles that are open: a statement that runs ends where it began, the next one goes the new way. With changes not committed on it Tern asks first, "N changes not committed": "Commit" (then it is saved; if that fails it is not), "Roll back" (then it is saved) or "Cancel".
 - "WHAT CLAUDE MAY DO HERE": switches "See the schema" (default on) and "Read data" (default off); three-way "Change data" and "Change the schema": "Off" / "Ask" / "Auto" (default Off).
 - (0.11.1) **Import (N)** in the panel's header (a project on this device): connections the project already names
   elsewhere and Tern does not have yet: a `DATABASE_URL` (or `…_DATABASE_URL`) in `.env`, `.env.local` or
