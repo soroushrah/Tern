@@ -119,7 +119,7 @@ impl Workspace {
                     for h in lsp_files::text_usages(&root, &name, 1000)? { let l = h.line.saturating_sub(1); if !dirty.iter().any(|d| d.0 == h.path) && !ca::declares(&h.text, &name) { used.push(Place { path: h.path, line: l, col: h.col }); } }
                     for (f, t) in &dirty { for (l, x) in t.lines().enumerate() { if x.contains(&name) && !mine(f, l as u32) && !ca::declares(x, &name) && let Some(r) = crate::core::editx::all_occurrences(x, &name, true).first() { used.push(Place { path: f.clone(), line: l as u32, col: x[..r.start].encode_utf16().count() as u32 }); } } }
                 }
-                Ok::<_, String>((ca::whole_declaration(&t, own.start, own.end - 1), used, sure))
+                let whole = ca::whole_declaration(&p, &t, &items, it).ok_or("Its brackets do not match: it is not clear where it ends")?; Ok::<_, String>((whole, used, sure))
             }).await;
             let _ = w.update_in(cx, |w, window, cx| {
                 let (range, used, sure) = match r { Ok(x) => x, Err(e) => { w.flash(&e, cx); return } };

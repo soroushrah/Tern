@@ -27,7 +27,7 @@ pub fn outline(path: &str, text: &str) -> Vec<Item> {
     if found.is_empty() { return vec![] }
     let lines: Vec<&str> = text.lines().collect();
     let ends: Vec<u32> = match blocks_of(path) {
-        Blocks::Braces => { let depth = brace_depths(&lines, matches!(ext.as_str(), "php" | "sh" | "rb"), char_quotes(&ext)); found.iter().map(|f| brace_end(&lines, &depth, f.line)).collect() }
+        Blocks::Braces => { let depth = depths(&lines, &ext, false); found.iter().map(|f| brace_end(&lines, &depth, f.line)).collect() }
         Blocks::Indent => found.iter().map(|f| indent_end(&lines, f.line)).collect(),
     };
     let mut items: Vec<Item> = found.into_iter().zip(ends).map(|(f, end)| Item { name: f.name, kind: super::symscan::kind_name(f.kind).to_string(), line: f.line, end: end.max(f.line), depth: 0 }).collect();
@@ -54,8 +54,12 @@ pub fn line_says(path: &str, line: &str) -> Option<String> {
     // (what is looked for by its words: attributes and headings, `package main`, `if __name__`, Java's routes and the class after them, `end`)
     if line.len() > 900 || line.contains(['\'', '#', '@', '~', '\u{b}', '\u{c}', '\r']) || ["__", "class", "interface"].iter().any(|w| line.contains(w)) || ["package", "end", ")"].iter().any(|w| t.starts_with(w)) || !super::symscan::scan(path, line).is_empty() { return None }
     if matches!(ext.as_str(), "md" | "markdown" | "mdx") && t.starts_with('`') { return None }
+    // (PHP's heredoc: its beginning, and what may be the word that ends it)
+    if ext == "php" && (line.contains("<<<") || ends_here(t)) { return None }
     let mut out: String = line.chars().take_while(|c| c.is_whitespace()).collect();
-    for c in t.chars() { if "{}\"`/*\\;".contains(c) { out.push(c); } else if !out.ends_with('.') { out.push('.'); } }
+    // (JavaScript's patterns: a `/` that begins one, and what decides where it ends)
+    let begins: Vec<usize> = if is_js(&ext) { t.match_indices('/').map(|x| x.0).filter(|&i| pattern(t.as_bytes(), i).is_some()).collect() } else { vec![] };
+    for (i, c) in t.char_indices() { if begins.contains(&i) { out.push('r'); } if "{}\"`/*\\;".contains(c) || !begins.is_empty() && matches!(c, '[' | ']') { out.push(c); } else if !out.ends_with('.') { out.push('.'); } }
     Some(out)
 }
 /// The entries that hold a line (1-based), outermost first: the breadcrumbs at the cursor.
@@ -113,14 +117,22 @@ fn char_literal(b: &[u8], i: usize) -> Option<usize> {
     let n = if c < 0x80 { 1 } else if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 };
     (at(1 + n) == Some(b'\'')).then_some(n + 2)
 }
-/// The brace depth at the end of each line, strings and comments left out (`#` comments too where `hash`; `'` a
-/// character literal only, where `chars`).
-fn brace_depths(lines: &[&str], hash: bool, chars: bool) -> Vec<i32> {
+/// Whether a language's blocks are in braces.
+pub fn braces(path: &str) -> bool { blocks_of(path) == Blocks::Braces }
+/// How many brackets of every kind are open at the end of each line (see `depths`).
+pub fn bracket_depths(path: &str, lines: &[&str]) -> Vec<i32> { depths(lines, &super::symscan::ext_of(path).to_ascii_lowercase(), true) }
+/// The brace depth at the end of each line (`all`: of every bracket), without what is in strings, comments, PHP's heredocs and
+/// JavaScript's patterns.
+fn depths(lines: &[&str], ext: &str, all: bool) -> Vec<i32> {
+    let hash = matches!(ext, "php" | "sh" | "bash" | "zsh" | "rb" | "rake" | "py" | "pyi" | "ex" | "exs" | "yml" | "yaml"); let chars = char_quotes(ext); let slash = !matches!(ext, "py" | "pyi" | "rb" | "rake" | "ex" | "exs" | "yml" | "yaml" | "sh" | "bash" | "zsh");
+    let js = is_js(ext);
     let mut d = 0i32; let mut out = Vec::with_capacity(lines.len());
     let mut block = false; // inside /* */
     let mut tmpl = false; // inside a JS template string (spans lines)
+    let mut here: Option<&str> = None; // inside a PHP heredoc, up to this word
     for l in lines {
         let b = l.as_bytes(); let mut i = 0;
+        if let Some(w) = here { let t = l.trim_start(); if !t.starts_with(w) || t[w.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_') || !ends_here(t) { out.push(d); continue } here = None; i = l.len() - t.len() + w.len(); }
         let mut q: u8 = if tmpl { b'`' } else { 0 };
         while i < b.len() {
             let c = b[i];
@@ -130,11 +142,16 @@ fn brace_depths(lines: &[&str], hash: bool, chars: bool) -> Vec<i32> {
                 // a character literal is skipped whole; a lifetime ('a, 'static) or a label is just a mark
                 b'\'' if chars => { i += char_literal(b, i).unwrap_or(1); continue }
                 b'"' | b'\'' | b'`' => q = c,
-                b'/' if b.get(i + 1) == Some(&b'/') => break,
-                b'/' if b.get(i + 1) == Some(&b'*') => { block = true; i += 2; continue }
-                b'#' if hash => break,
+                b'/' if slash && b.get(i + 1) == Some(&b'/') => break,
+                b'/' if slash && b.get(i + 1) == Some(&b'*') => { block = true; i += 2; continue }
+                b'/' if js && let Some(n) = pattern(b, i) => { i += n; continue }
+                // (not `$#`, `${#a}` of a shell; `#[` is PHP's attribute)
+                b'#' if hash && (i == 0 || matches!(b[i - 1], b' ' | b'\t' | b';' | b'{' | b'}' | b'(' | b')' | b',') && !(b[i - 1] == b'{' && i > 1 && b[i - 2] == b'$')) && !(ext == "php" && b.get(i + 1) == Some(&b'[')) => break,
+                b'<' if ext == "php" && b[i..].starts_with(b"<<<") => { let w = l[i + 3..].trim_start().trim_start_matches(['"', '\'']); let w = &w[..w.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(w.len())]; if !w.is_empty() { here = Some(w); break } }
                 b'{' => d += 1,
                 b'}' => d -= 1,
+                b'(' | b'[' if all => d += 1,
+                b')' | b']' if all => d -= 1,
                 _ => {}
             }
             i += 1;
@@ -144,6 +161,17 @@ fn brace_depths(lines: &[&str], hash: bool, chars: bool) -> Vec<i32> {
         out.push(d);
     }
     out
+}
+/// Whether a line can end a heredoc: a word (or what is left after it) with nothing but `;`, `,`, `)` or `]` behind it.
+fn ends_here(t: &str) -> bool { let r = t.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_').trim_end(); r.is_empty() || r.starts_with([';', ',', ')', ']']) }
+fn is_js(ext: &str) -> bool { matches!(ext, "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte") }
+/// The length of a JavaScript pattern (`/["{]/g`) that starts at `i` (a `/` where a value can start and that closes on its line).
+fn pattern(b: &[u8], i: usize) -> Option<usize> {
+    let p = b[..i].trim_ascii_end(); let word = p.iter().rposition(|c| !c.is_ascii_alphanumeric()).map_or(p, |k| &p[k + 1..]);
+    if !(p.is_empty() || b"(=,:[!&|?{};+->~^%*".contains(p.last()?) || matches!(word, b"return" | b"typeof" | b"case" | b"in" | b"of")) { return None }
+    let (mut k, mut class) = (i + 1, false);
+    while k < b.len() { match b[k] { b'\\' => k += 1, b'[' => class = true, b']' => class = false, b'/' if !class => return Some(k + 1 - i), _ => {} } k += 1; }
+    None
 }
 /// Where a block that starts on `line` (1-based) ends: the line where the depth comes back to what it was before it,
 /// after its `{` (looked for on its first three lines, before a `;`). No body (a constant, a property, an abstract
@@ -244,11 +272,12 @@ mod tests {
             ("/p/test_a.py", "import os\n\nMAX = 3\nclass TestX(unittest.TestCase):\n    def test_y(self):\n        x = \"a\"\n        return x\n\n    # note\n    def helper(self):\n        pass\ndef test_z():\n    y = 1\n    return y\nif __name__ == \"__main__\":\n    main()\n"),
             ("/p/a.ts", "export class A {\n  run(a: number) {\n    const t = `x ${a} {\n    `;\n    return a / 2; // }\n  }\n}\nconst f = (x) => {\n  go(x);\n};\n"),
             ("/p/a.php", "<?php\nclass Order {\n    private int $note = 1;\n    # comment {\n    public function pay()\n    {\n        $this->go(\"a\");\n    }\n}\n"),
+            ("/p/b.js", "function a(s) {\n  return s.replace(/[\"({]/g, \"\") / 2;\n}\nfunction b(s) {\n  if (/}/.test(s)) { return [s] }\n}\n"), ("/p/b.php", "<?php\nfunction a() {\n    return f(<<<SQL\n        a { b\n        SQL);\n}\nfunction b() {\n    GO;\n}\n"),
             ("/p/A.java", "@RequestMapping(\"/api\")\npublic class A {\n    @GetMapping(\"/orders\")\n    public int all() {\n        return go(\"x\");\n    }\n}\n"),
             ("/p/a.rb", "class A\n  def go\n    x = 1\n    run x\n  end\nend\n"),
             ("/p/a.md", "# One\n\ntext\n```\n# not\n```\n## Two\nmore\n"),
         ];
-        let put: Vec<char> = "a1 {}\"'`/*\\;#@()=:.,_~\tdfn".chars().collect(); let mut n = 7u64; let mut rnd = |m: usize| { n ^= n << 13; n ^= n >> 7; n ^= n << 17; (n % m as u64) as usize };
+        let put: Vec<char> = "a1 {}\"'`/*\\;#@()=:.,_~\tdfn[]<L".chars().collect(); let mut n = 7u64; let mut rnd = |m: usize| { n ^= n << 13; n ^= n >> 7; n ^= n << 17; (n % m as u64) as usize };
         let (mut same, mut all) = (0, 0);
         for (path, src) in files {
             let read = |t: &str| (outline(path, t), crate::core::runnables::scan(path, t));

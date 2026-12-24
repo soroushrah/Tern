@@ -72,6 +72,42 @@ fn open_in(line: &str, path: &str) -> (String, usize) {
     let mut out = String::new(); if let Some(q) = quote { out.push(q); end = line.len(); } out.extend(stack.iter().rev());
     (out, line[..end].trim_end().len())
 }
+/// The words and signs of a piece of code outside its brackets and quotes, each with where it is; what a bracket holds is one `()`
+/// (`(`: never closed).
+fn bare<'a>(path: &str, code: &'a str) -> Vec<(usize, &'a str)> {
+    let mut out: Vec<(usize, &str)> = vec![]; let b = code.as_bytes(); let mut i = 0;
+    while i < b.len() {
+        let c = code[i..].chars().next().unwrap(); let n = c.len_utf8();
+        if c.is_alphanumeric() || c == '_' { let e = code[i..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(code.len(), |e| i + e); out.push((i, &code[i..e])); i = e; continue }
+        if matches!(c, '(' | '[' | '{') {
+            // (where it closes: the first place that leaves nothing of it open)
+            let e = code[i..].char_indices().filter(|(_, c)| matches!(c, ')' | ']' | '}')).map(|(k, _)| i + k + 1).find(|&e| open_in(&code[i..e], path).0.is_empty());
+            match e { Some(e) => { out.push((i, match c { '(' => "()", '[' => "[]", _ => "{}" })); i = e; } None => { out.push((i, &code[i..i + 1])); break } } continue
+        }
+        if matches!(c, '"' | '\'' | '`') { let e = code[i + 1..].char_indices().filter(|(_, x)| *x == c).map(|(k, _)| i + 1 + k + 1).find(|&e| open_in(&code[i..e], path).0.is_empty()); if let Some(e) = e { i = e; continue } }
+        let two = ["=>", "->", "::", "==", "<=", ">=", "!="].into_iter().find(|t| code[i..].starts_with(t));
+        if !c.is_whitespace() { out.push((i, two.unwrap_or(&code[i..i + n]))); } i += two.map_or(n, str::len);
+    }
+    out
+}
+/// Whether a line of code is the head of a block: a declaration where one can start, or `if (…)` and its like with nothing after the
+/// bracket. What comes after the block's `}` (`return function () {…};`, `go func() {…}()`).
+fn block_after(path: &str, code: &str) -> Option<&'static str> {
+    const BEFORE: &[&str] = &["export", "default", "declare", "async", "public", "private", "protected", "internal", "static", "final", "abstract", "readonly", "sealed", "open", "override", "virtual", "pub", "unsafe", "extern", "const", "inline", "partial", "data", "suspend", "operator", "inner", "annotation", "value", "fileprivate", "mutating", "indirect", "strictfp", "synchronized", "typedef", "return", "new", "go", "defer", "()"];
+    let ext = ext(path); let mut w = bare(path, code); if w.first().is_some_and(|w| w.1 == "}") { w.remove(0); if w.first().is_some_and(|w| w.1 == "while") { return None } }
+    let is = |k: usize, l: &[&str]| w.get(k).is_some_and(|w| l.contains(&w.1)); let first = w.first()?.1;
+    // `if (a) return`: a statement, not a head. (Rust, Go, Swift: no brackets around what is asked)
+    let asks = |k: usize| if matches!(ext.as_str(), "rs" | "go" | "swift" | "zig") { true } else { w.len() <= k + 1 || is(k + 1, &["()", "("]) && w.len() == k + 2 };
+    if is(0, &["if", "for", "foreach", "while", "switch", "elseif", "catch", "match"]) { return (asks(0) || first == "for" && is(1, &["await"]) && asks(1)).then_some("") }
+    if first == "else" { return (w.len() == 1 || is(1, &["if"]) && asks(1)).then_some("") }
+    if is(0, &["try", "do", "finally", "loop"]) || first == "unsafe" && w.len() == 1 { return (w.len() == 1).then_some("") }
+    let k = w.iter().position(|w| !BEFORE.contains(&w.1))?; let word = w[k].1; let rest = &w[k + 1..];
+    if !matches!(word, "function" | "fn" | "func" | "fun" | "class" | "interface" | "trait" | "enum" | "struct" | "impl" | "namespace") || word == "namespace" && ext == "php" { return None }
+    // (`fn($x) => 1`, `fun a() = 1`; an abstract method has no block; C: `struct point p`)
+    if rest.iter().any(|w| matches!(w.1, "=" | "=>" | "{}")) || w[..k].iter().any(|w| w.1 == "abstract") && matches!(word, "function" | "fn" | "func" | "fun") { return None }
+    if matches!(ext.as_str(), "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh") && word != "namespace" && !rest.iter().any(|w| w.1 == ":") && rest.iter().filter(|w| !matches!(w.1, "class" | "struct" | "final")).count() > 1 { return None }
+    Some(match first { "return" => ";", "go" | "defer" => "()", _ => "" })
+}
 /// What Complete Statement does to the line of the cursor: brackets and quotes left open are closed, a block's head gets its
 /// block, a statement its `;`; on a line that needs nothing a new line starts. (what is replaced, by what, the cursor after it)
 pub fn complete_statement(path: &str, text: &str, at: usize) -> (Range<usize>, String, usize) {
@@ -82,20 +118,21 @@ pub fn complete_statement(path: &str, text: &str, at: usize) -> (Range<usize>, S
     if braces(path) && ext(path) != "css" {
         // (a `{` left open at the end of the line is a block that has its lines below, not something to close here)
         if close.starts_with('}') && code.ends_with('{') { let at = start_new_line(text, at, false); return at }
-        let head = matches!(first, "if" | "for" | "foreach" | "while" | "switch" | "else" | "elseif" | "try" | "do" | "catch" | "finally" | "match" | "loop" | "unsafe" | "class" | "interface" | "trait" | "enum" | "struct" | "impl" | "namespace")
-            || words.iter().take(6).any(|w| matches!(*w, "function" | "fn" | "func" | "fun" | "class" | "interface" | "trait" | "enum")) && !code.contains("=>") && !code.contains('=') || code.starts_with("} else") || code.starts_with("} catch") || code.starts_with("} finally");
-        // (an abstract method or one of an interface has no block)
-        let body = head && !code.ends_with([';', '{', '}', ',']) && !(first == "namespace" && ext(path) == "php") && !words.iter().any(|w| *w == "abstract" && code.contains('('));
-        if body && close.chars().all(|c| c == ')' || c == ']') {
+        let tail = block_after(path, code).filter(|_| !code.ends_with([';', '{', '}', ',']));
+        if let Some(tail) = tail.filter(|_| close.chars().all(|c| c == ')' || c == ']')) {
+            let tail = if tail == ";" && !semicolons(path, text) { "" } else { tail };
             let next = text[r.end..].trim_start(); if next.starts_with('{') && text[r.end..].len() - next.len() < 200 { return (spot..spot, close.clone(), spot + close.len()) }
             if matches!(first, "if" | "for" | "foreach" | "while" | "switch" | "catch" | "elseif") && !code.contains('(') && !matches!(ext(path).as_str(), "rs" | "go" | "swift" | "zig") { close = " ()".into(); let c = spot + 2; return (spot..spot, format!("{close} {{\n{ind}{u}\n{ind}}}"), c) }
-            let head = format!("{close} {{\n{ind}{u}"); let c = spot + head.len(); return (spot..spot, format!("{head}\n{ind}}}"), c)
+            let head = format!("{close} {{\n{ind}{u}"); let c = spot + head.len(); return (spot..spot, format!("{head}\n{ind}}}{tail}"), c)
         }
     }
     if matches!(ext(path).as_str(), "py" | "pyi") && matches!(first, "if" | "elif" | "else" | "for" | "while" | "def" | "class" | "try" | "except" | "finally" | "with" | "async" | "match" | "case") && !code.ends_with(':') { let s = format!("{close}:\n{ind}{u}"); let c = spot + s.len(); return (spot..spot, s, c) }
     if matches!(ext(path).as_str(), "rb" | "rake") && matches!(first, "def" | "class" | "module" | "if" | "unless" | "while" | "until" | "case" | "begin") && !words.contains(&"end") { let s = format!("{close}\n{ind}{u}"); let c = spot + s.len(); return (spot..spot, format!("{s}\n{ind}end"), c) }
     let done = code.ends_with([';', '{', '}', ',', ':']) || code.starts_with(['#', '@', '*', '/', '<']) || matches!(code.chars().last(), Some('+' | '-' | '&' | '|' | '=' | '.' | '?'));
-    if semicolons(path, text) && (!done || !close.is_empty()) && !code.ends_with(';') { close.push(';'); }
+    if semicolons(path, text) && (!done || !close.is_empty()) && !code.ends_with(';') {
+        // (PHP: `'a' => 1` is one of an array's, or an arm of a `match`)
+        let item = ext(path) == "php" && { let w = bare(path, code); w.iter().any(|w| w.1 == "=>") && !w.iter().any(|w| matches!(w.1, "fn" | "foreach" | "=")) }; close.push(if item { ',' } else { ';' });
+    }
     if close.is_empty() { return start_new_line(text, at, false) }
     let c = spot + close.len(); (spot..spot, close, c)
 }
@@ -181,16 +218,29 @@ pub fn method_of(path: &str, text: &str, items: &[Item], line: u32) -> Option<(u
     }
     let at = chain.iter().rposition(|i| is_type(i))?; Some((chain[at].line - 1, chain.get(at + 1).filter(|i| is_fn(i)).map(|i| i.name.clone())))
 }
-/// What a safe delete takes away with a declaration (lines, 0-based, the end one not in it): the comments, attributes and
-/// decorators right over it too, and one of two empty lines around it.
-pub fn whole_declaration(text: &str, from: u32, to: u32) -> Range<u32> {
-    let l: Vec<&str> = text.lines().collect(); let (mut a, mut b) = (from as usize, (to as usize + 1).min(l.len()));
-    // (one line whose brackets go on below: `const A = [`)
-    if to == from { let mut open = 0i32; for (i, x) in l.iter().enumerate().skip(a).take(2000) { open += x.matches(['(', '[', '{']).count() as i32 - x.matches([')', ']', '}']).count() as i32; if open <= 0 { b = i + 1; break } } }
-    while a > 0 && { let t = l[a - 1].trim(); t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') || t.starts_with("*/") || t.starts_with('@') || t.starts_with("#[") || (t.starts_with('#') && !t.starts_with("#include") && !t.starts_with("#!")) } { a -= 1; }
+/// What a safe delete takes away with what is declared on a line (0-based lines, the end one not in it): the comments, attributes and
+/// decorators right over it too, and one of two empty lines around it. None: where it ends is not clear (its brackets do not match).
+pub fn whole_declaration(path: &str, text: &str, items: &[Item], it: &Item) -> Option<Range<u32>> {
+    let l: Vec<&str> = text.lines().collect(); let depth = super::outline::bracket_depths(path, &l); let before = |i: usize| if i == 0 { 0 } else { depth[i - 1] };
+    let (mut a, to) = (it.line as usize - 1, it.end as usize - 1); if to >= l.len() { return None } let one = a == to;
+    // what holds it ends after it
+    let limit = super::outline::path_at(items, it.line).iter().rev().find(|p| p.depth < it.depth).map_or(l.len(), |p| p.end as usize - usize::from(p.end > p.line));
+    // its brackets may go on below (`const A = [`, a head over several lines and then its block)
+    let end = (to..limit.max(to + 1).min(l.len())).find(|&i| depth[i] <= before(a) && !(one && !l[i].trim_end().ends_with([';', '}', ',']) && l.get(i + 1).is_some_and(|n| n.trim_start().starts_with('{'))));
+    let mut b = match end { Some(i) => i + 1, None if one || !super::outline::braces(path) => to + 1, None => return None };
+    let e = ext(path); let hash = matches!(e.as_str(), "py" | "pyi" | "rb" | "rake" | "ex" | "exs" | "sh" | "bash" | "zsh" | "php" | "yml" | "yaml" | "toml" | "r" | "pl"); let style = matches!(e.as_str(), "css" | "scss" | "less");
+    let mark = |t: &str| t.starts_with('@') && !style || t.starts_with("#[") && matches!(e.as_str(), "rs" | "php") || t.starts_with('[') && t.ends_with(']') && matches!(e.as_str(), "cs" | "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp");
+    while a > 0 {
+        let t = l[a - 1].trim();
+        if t.starts_with("//") && !hash || t.starts_with("//") && e == "php" || t.starts_with('#') && hash && !t.starts_with("#!") || t.starts_with("--") && matches!(e.as_str(), "lua" | "sql") || mark(t) { a -= 1; continue }
+        // a comment or a decorator of several lines, from its first
+        let from = if t.ends_with("*/") { (0..a).rev().take(500).find(|&i| l[i].contains("/*")).filter(|&i| l[i].trim_start().starts_with("/*")) }
+            else if t.ends_with([')', ']']) { (0..a).rev().take(200).find(|&i| before(i) <= depth[a - 1]).filter(|&i| mark(l[i].trim())) } else { None };
+        match from { Some(i) => a = i, None => break }
+    }
     let empty = |i: usize| l.get(i).is_some_and(|x| x.trim().is_empty());
     if empty(b) && (a == 0 || empty(a - 1) || l[a - 1].trim_end().ends_with(['{', ':'])) { b += 1; } else if a > 0 && empty(a - 1) && (b >= l.len() || l[b].trim_start().starts_with('}')) { a -= 1; }
-    a as u32..b as u32
+    Some(a as u32..b as u32)
 }
 
 #[cfg(test)]
@@ -225,6 +275,11 @@ mod tests {
         for (p, a, b) in [("a.php", "    $x = foo(1, bar('a|", "    $x = foo(1, bar('a'));|"), ("a.php", "    return $x|", "    return $x;|"), ("a.php", "    return $x;|", "    return $x;\n    |"), ("a.php", "    if ($a|", "    if ($a) {\n        |\n    }"), ("a.php", "    foo($a| // why", "    foo($a);| // why"),
             ("a.php", "    public function save()|\n    {\n    }", "    public function save()|\n    {\n    }"), ("a.php", "    abstract protected function x()|", "    abstract protected function x();|"), ("a.php", "    public function save($a|", "    public function save($a) {\n        |\n    }"), ("a.php", "    if|", "    if (|) {\n        \n    }"),
             ("a.py", "    if x == (1|", "    if x == (1):\n        |"), ("a.py", "x = foo(1|", "x = foo(1)|"), ("a.py", "def f(a|", "def f(a):\n    |"), ("a.rb", "def save|", "def save\n    |\nend"), ("a.go", "\tx := foo(1|", "\tx := foo(1)|"), ("a.go", "\tfor _, v := range list|", "\tfor _, v := range list {\n\t\t|\n\t}"),
+            // a declaration only where one can start; `if (…)` a head only with nothing after it
+            ("a.php", "    return $this->belongsTo(User::class|", "    return $this->belongsTo(User::class);|"), ("a.java", "    log(Foo.class|", "    log(Foo.class);|"), ("a.js", "    if (x) return y|", "    if (x) return y;|"), ("a.php", "    if (!$x) return null|", "    if (!$x) return null;|"), ("a.java", "    if (a) foo(b|", "    if (a) foo(b);|"), ("a.php", "    dispatch(new Job(User::class|", "    dispatch(new Job(User::class));|"),
+            ("a.ts", "  } while (x|", "  } while (x);|"), ("a.ts", "  } else if (x|", "  } else if (x) {\n    |\n  }"), ("a.php", "    } catch (A $e|", "    } catch (A $e) {\n        |\n    }"), ("a.php", "    while ($x--)|", "    while ($x--) {\n        |\n    }"), ("a.php", "    try|", "    try {\n        |\n    }"), ("a.ts", "export class A|", "export class A {\n    |\n}"), ("a.ts", "  const f = async () => foo(1|", "  const f = async () => foo(1);|"),
+            ("a.php", "    return new class|", "    return new class {\n        |\n    };"), ("a.php", "    return function ($a) use ($b|", "    return function ($a) use ($b) {\n        |\n    };"), ("a.php", "    public function save($a = [1], $b = 2|", "    public function save($a = [1], $b = 2) {\n        |\n    }"), ("a.php", "    'a' => User::class|", "    'a' => User::class,|"), ("a.go", "\tgo func() { x() }(|", "\tgo func() { x() }()|"), ("a.go", "\tdefer func()|", "\tdefer func() {\n\t\t|\n\t}()"),
+            ("a.c", "struct point p|", "struct point p;|"), ("a.c", "struct point|", "struct point {\n    |\n}"), ("a.go", "func (s *Shop) Total(a int) int|", "func (s *Shop) Total(a int) int {\n    |\n}"), ("a.rs", "    if a == (b)|", "    if a == (b) {\n        |\n    }"), ("a.rs", "pub(crate) fn a(x: u8) -> u8|", "pub(crate) fn a(x: u8) -> u8 {\n    |\n}"),
             ("a.ts", "const a = f(1);\nconst b = f(2|", "const a = f(1);\nconst b = f(2);|"), ("a.ts", "const a = f(1)\nconst b = f(2|", "const a = f(1)\nconst b = f(2)|"), ("a.java", "  String s = \"a|", "  String s = \"a\";|"), ("a.rs", "    let x: &'a str = f(1|", "    let x: &'a str = f(1);|")] {
             assert_eq!(does(p, a), b, "{p}");
         }
@@ -257,7 +312,19 @@ mod tests {
         assert!(declares("    public function save($x)", "save") && declares("def save(self):", "save") && !declares("  $this->save();", "save") && !declares("return save", "save"));
     }
     #[test]
-    fn a_declaration_goes_with_its_comments() {
-        let t = "class A {\n    a() {}\n\n    /** says */\n    @x\n    b() {\n    }\n\n    c() {}\n}\n"; assert_eq!(whole_declaration(t, 5, 6), 3..8); assert_eq!(whole_declaration(t, 8, 8), 7..9); assert_eq!(whole_declaration(t, 1, 1), 1..3); assert_eq!(whole_declaration("const A = [\n  1,\n];\nconst B = 2;\n", 0, 0), 0..3);
+fn a_declaration_goes_with_its_comments_and_nothing_else() {
+        // (the line of the declaration, what is left)
+        let gone = |p: &str, t: &str, line: u32| -> Option<String> { let items = crate::core::outline::outline(p, t); let own = Item { name: String::new(), kind: "constant".into(), line: line + 1, end: line + 1, depth: 0 }; let it = declared(&items, line).unwrap_or(&own); whole_declaration(p, t, &items, it).map(|r| t.lines().enumerate().filter(|(i, _)| !r.contains(&(*i as u32))).map(|(_, l)| format!("{l}\n")).collect()) };
+        let ts = "class A {\n    a() {}\n\n    /** says */\n    @x\n    b() {\n    }\n\n    c() {}\n}\n";
+        assert_eq!(gone("a.ts", ts, 5).unwrap(), "class A {\n    a() {}\n\n    c() {}\n}\n"); assert_eq!(gone("a.ts", ts, 8).unwrap(), "class A {\n    a() {}\n\n    /** says */\n    @x\n    b() {\n    }\n}\n"); assert_eq!(gone("a.ts", "const A = [\n  1,\n];\nconst B = 2;\n", 0).unwrap(), "const B = 2;\n");
+        // brackets in quotes, comments and patterns are text
+        assert_eq!(gone("a.php", "<?php\nclass A {\n    const OPEN = '(';\n    const B = 1;\n    public function save() {\n        return 1;\n    }\n}\n$x = 1;\n", 2).unwrap(), "<?php\nclass A {\n    const B = 1;\n    public function save() {\n        return 1;\n    }\n}\n$x = 1;\n");
+        assert_eq!(gone("a.ts", "const OPEN = '(';\nconst b = f(1));\nconst c = 2;\n", 0).unwrap(), "const b = f(1));\nconst c = 2;\n"); assert_eq!(gone("a.ts", "function q(s) {\n  return s.replace(/[\"({]/g, '')\n}\nfunction r() {\n  return 1\n}\n", 0).unwrap(), "function r() {\n  return 1\n}\n");
+        assert_eq!(gone("a.php", "<?php\nclass A {\n    public function q() {\n        return <<<SQL\n            it's (a { select\n            SQL;\n    }\n    public function r() {\n    }\n}\n", 2).unwrap(), "<?php\nclass A {\n    public function r() {\n    }\n}\n");
+        // never closed inside what holds it: its own line only; a block that does not match: nothing
+        assert_eq!(gone("a.php", "<?php\nclass A {\n    const X = foo(;\n    const B = 1;\n}\nfoo());\n", 2).unwrap(), "<?php\nclass A {\n    const B = 1;\n}\nfoo());\n"); assert_eq!(gone("a.ts", "function a() {\n  if (x) {\n}\nfunction b() {\n}\n", 0), None);
+        // C: what the preprocessor reads is no comment of the function's; Rust's and PHP's attributes go along
+        assert_eq!(gone("a.c", "#include <a.h>\n#define MAX 10\n#endif\nstatic int foo(void) {\n}\n\nint x;\n", 3).unwrap(), "#include <a.h>\n#define MAX 10\n#endif\n\nint x;\n"); assert_eq!(gone("a.rs", "#[derive(Debug)]\n/// says\nstruct A {\n}\nstruct B {\n}\n", 2).unwrap(), "struct B {\n}\n"); assert_eq!(gone("a.php", "<?php\n#[Route('/a')]\n# says\nfunction a() {\n}\nfunction b() {\n}\n", 3).unwrap(), "<?php\nfunction b() {\n}\n");
+        assert_eq!(gone("a.py", "import a\n# says\n@mark(\n    1,\n)\ndef f():\n    return 1\n\n\ndef g():\n    pass\n", 5).unwrap(), "import a\n\n\ndef g():\n    pass\n"); assert_eq!(gone("a.cs", "class A\n{\n    [Test]\n    void F(\n        int a,\n        int b,\n        int c)\n    {\n    }\n    void G()\n    {\n    }\n}\n", 3).unwrap(), "class A\n{\n    void G()\n    {\n    }\n}\n");
     }
 }
