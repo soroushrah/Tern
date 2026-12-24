@@ -3,7 +3,7 @@
 //! engine still reads the project a small card at the name says how far it is, and the place opens when it is known. Esc,
 //! Cancel, the next key or a click elsewhere call it off. A name that no engine knows is never the answer by itself: places
 //! found by the same name only are said to be that. The pointer with ⌘ over a name (underlined) asks the same.
-use crate::core::lsp_ask::{Ask, By, Found, Place, What};
+use crate::core::lsp_ask::{self, Ask, By, Found, Place, What};
 use crate::core::{lsp, opener};
 use crate::theme::Theme;
 use crate::ui::kit::*;
@@ -22,6 +22,9 @@ use std::time::Duration;
 pub struct Seen { pub path: String, pub at: Range<usize>, pub len: usize, pub found: Found, pub when: std::time::Instant }
 /// Where a click goes when the name is a link: an address, or a path that is there.
 pub enum Goes { Link(String), Found(Found) }
+/// What is done with the places found (ui/codeacts.rs has the last three).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then { Go, Peek, /** Go to Super: asked for in its own way */ Super, /** Safe Delete, with its usages */ Delete, /** Copy Reference: the name of what is there */ Name }
 struct Now { id: u64, path: String, st: WeakEntity<EditorState>, /** the name, the cursor, the text's length: anything else calls it off */ at: usize, cur: Range<usize>, len: usize, say: String, shown: bool, _task: Task<()>, _late: Task<()>, _watch: Subscription }
 #[derive(Default)]
 pub struct GoUi { now: Option<Now>, next: u64, pub seen: Arc<Mutex<Option<Seen>>> }
@@ -67,42 +70,52 @@ fn words(what: What) -> &'static str { match what { What::Definition => "definit
 
 impl Workspace {
     /// Go to what the name at the cursor is (`peek`: show it in a small popup).
-    pub fn go(&mut self, what: What, peek: bool, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn go(&mut self, what: What, peek: bool, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) { let at = st.read(cx).cursor(); self.go_then(what, if peek { Then::Peek } else { Then::Go }, at, path, st, window, cx) }
+    /// The same for something else than going there. `at`: the name asked for (the cursor may be elsewhere on its line).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn go_then(&mut self, what: What, then: Then, at: usize, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         if matches!(what, What::Type | What::Implementation) && lsp::lang_info(path).is_none() { self.flash("No language helper for this file", cx); return }
-        let (text, cur) = { let s = st.read(cx); (s.text().clone(), s.selected_range()) }; let at = st.read(cx).cursor(); let word = name_at(&text, at).map(|r| text.slice(r).to_string()).unwrap_or_default();
+        let (text, cur) = { let s = st.read(cx); (s.text().clone(), s.selected_range()) }; let word = name_at(&text, at).map(|r| text.slice(r).to_string()).unwrap_or_default();
         self.go.next += 1; let id = self.go.next;
-        let seen = (what == What::Definition).then(|| self.go.seen.lock().unwrap().clone()).flatten().filter(|s| s.path == path && s.when.elapsed() < FRESH && s.len == text.len() && s.at.start <= at && at <= s.at.end).map(|s| Goes::Found(s.found));
-        let (own, links) = (self.worktree_at(path), if what == What::Definition && !peek { links_of(&text, at, path).1 } else { vec![] });
+        let seen = (what == What::Definition && then != Then::Super).then(|| self.go.seen.lock().unwrap().clone()).flatten().filter(|s| s.path == path && s.when.elapsed() < FRESH && s.len == text.len() && s.at.start <= at && at <= s.at.end).map(|s| Goes::Found(s.found));
+        let (own, links) = (self.worktree_at(path), if what == What::Definition && then == Then::Go { links_of(&text, at, path).1 } else { vec![] });
         let (p, r2, wd, st2, rope) = (path.to_string(), root.clone(), word.clone(), st.downgrade(), text.clone());
+        let open: Arc<lsp_ask::Open> = Arc::new(if then == Then::Super { self.open_texts(cx) } else { Default::default() }); let (hub, tx) = (self.lsp.clone(), self.lsp_tx.clone());
         let task = cx.spawn_in(window, async move |w, cx| {
             let got = loop {
                 if let Some(s) = seen { break Ok(s) }
                 // (made on the window's thread at each turn: an engine that stopped is started again)
                 let Ok(ask) = w.update(cx, |w, _| Ask::new(&w.lsp, &r2, &p, what, &w.lsp_tx)) else { return };
-                let (t, wd, rope, links, root, own, p2) = (text_now(&rope), wd.clone(), rope.clone(), links.clone(), r2.clone(), own.clone(), p.clone());
-                let r = cx.background_executor().spawn(async move { if let Some(l) = real_link(links, &root, &own, &p2) { return Ok(Goes::Link(l.1)) } let pos = lsp_pos(&rope, at); ask.places(&t, pos.line, pos.character, &wd).await.map(Goes::Found) }).await;
+                let (open, hub, tx) = (open.clone(), hub.clone(), tx.clone()); let (t, wd, rope, links, root, own, p2) = (text_now(&rope), wd.clone(), rope.clone(), links.clone(), r2.clone(), own.clone(), p.clone());
+                let r = cx.background_executor().spawn(async move { if let Some(l) = real_link(links, &root, &own, &p2) { return Ok(Goes::Link(l.1)) } let pos = lsp_pos(&rope, at); if then == Then::Super { return lsp_ask::over(&hub, &root, &p2, pos.line, &tx, &open).await.map(Goes::Found) }
+                    ask.places(&t, pos.line, pos.character, &wd).await.map(Goes::Found) }).await;
+                // (nothing is deleted while the engine may still find more)
+                let r = match r { Ok(Goes::Found(Found::Places { part: true, .. })) if then == Then::Delete => Ok(Goes::Found(Found::Reading("Reading project…".into()))), r => r };
                 let Ok(Goes::Found(Found::Reading(say))) = r else { break r };
                 if w.update(cx, |w, cx| w.go_says(id, say, cx)).is_err() { return }
                 cx.background_executor().timer(AGAIN).await;
             };
-            let _ = w.update_in(cx, |w, window, cx| w.go_got(id, what, peek, word, got, window, cx));
+            let _ = w.update_in(cx, |w, window, cx| w.go_got(id, what, then, word, got, window, cx));
         });
         let late = cx.spawn(async move |w, cx| { cx.background_executor().timer(CARD).await; let _ = w.update(cx, |w, cx| if let Some(n) = w.go.now.as_mut().filter(|n| n.id == id) { n.shown = true; w.redraw(OVER, cx); }); });
         // the text or the cursor changed: the person went on
         let watch = cx.observe(st, move |w, st, cx| { let now = { let s = st.read(cx); (s.selected_range(), s.text().len()) }; if w.go.now.as_ref().is_some_and(|n| n.id == id && (n.cur != now.0 || n.len != now.1)) { w.go_stop(cx); } });
-        self.go.now = Some(Now { id, path: path.to_string(), st: st2, at, cur, len: text.len(), say: format!("Looking for the {}…", words(what)), shown: false, _task: task, _late: late, _watch: watch });
+        self.go.now = Some(Now { id, path: path.to_string(), st: st2, at, cur, len: text.len(), say: match then { Then::Super => "Looking for the super…".into(), Then::Delete => "Looking for usages…".into(), _ => format!("Looking for the {}…", words(what)) }, shown: false, _task: task, _late: late, _watch: watch });
     }
     fn go_says(&mut self, id: u64, say: String, cx: &mut Context<Self>) { if let Some(n) = self.go.now.as_mut().filter(|n| n.id == id) { if n.say != say || !n.shown { n.say = say; n.shown = true; self.redraw(OVER, cx); } } }
     /// Called off. True: something was on its way.
     pub(crate) fn go_stop(&mut self, cx: &mut Context<Self>) -> bool { let had = self.go.now.take().is_some(); if had { self.redraw(OVER, cx); } had }
     #[allow(clippy::too_many_arguments)]
-    fn go_got(&mut self, id: u64, what: What, peek: bool, word: String, got: Result<Goes, String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn go_got(&mut self, id: u64, what: What, then: Then, word: String, got: Result<Goes, String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(n) = self.go.now.take_if(|n| n.id == id) else { return }; self.redraw(OVER, cx);
+        if then == Then::Delete { return match got { Err(e) => self.flash(&e, cx), Ok(Goes::Found(Found::Places { list, by, .. })) => self.delete_unused(n.path, n.at, word, list, by, window, cx), Ok(_) => self.delete_unused(n.path, n.at, word, vec![], By::Name, window, cx) } }
+        if then == Then::Name { return self.reference_got(n.path, n.at, match got { Ok(Goes::Found(Found::Places { list, .. })) => list, _ => vec![] }, window, cx) }
         let (list, by, part) = match got {
             Err(e) => { self.flash(&e, cx); return }
             Ok(Goes::Link(l)) => { self.open_target(&l, crate::ui::opener::Source::File(n.path), window.mouse_position(), window, cx); return }
             Ok(Goes::Found(Found::Places { list, by, part })) => (list, by, part),
+            Ok(Goes::Found(_)) if then == Then::Super => { self.flash("Nothing above this", cx); return }
             Ok(Goes::Found(_)) => { let k = words(what); self.flash(&if word.is_empty() { format!("No {k} here") } else if what == What::Usages { format!("No usages of “{word}”") } else { format!("No {k} of “{word}” found") }, cx); return }
         };
         let name = by == By::Name;
@@ -111,7 +124,7 @@ impl Workspace {
             if part { self.flash("Reading project… there may be more", cx); } return
         }
         match <[Place; 1]>::try_from(list) {
-            Ok([p]) => { if peek { self.peek_at(p, window, cx); } else { self.nav_record(cx); let (p, l, c): Spot = (p.path, p.line, p.col); self.jump_to(&p, Jump::At(l as usize + 1, c), window, cx); } if name { self.flash("Found by its name only", cx); } }
+            Ok([p]) => { if then == Then::Peek { self.peek_at(p, window, cx); } else { self.nav_record(cx); let (p, l, c): Spot = (p.path, p.line, p.col); self.jump_to(&p, Jump::At(l as usize + 1, c), window, cx); } if name { self.flash("Found by its name only", cx); } }
             Err(list) => self.show_places(name.then(|| format!("Same name only: “{word}”")), as_spots(list), window, cx),
         }
     }
@@ -133,6 +146,7 @@ impl Workspace {
     pub fn offers(&self, id: &str, path: &str) -> bool {
         let (method, cap) = match id {
             "GotoTypeDeclaration" => ("textDocument/typeDefinition", "typeDefinitionProvider"), "GotoImplementation" => ("textDocument/implementation", "implementationProvider"), "RenameElement" => ("textDocument/rename", "renameProvider"),
+            "Generate" | "ImplementMethods" | "OverrideMethods" | "ExtractMethod" | "IntroduceVariable" | "Inline" => ("textDocument/codeAction", "codeActionProvider"), "GotoSuperMethod" => ("textDocument/definition", "definitionProvider"),
             "ParameterInfo" => ("textDocument/signatureHelp", "signatureHelpProvider"), "QuickJavaDoc" => ("textDocument/hover", "hoverProvider"), "ShowIntentionActions" | "OptimizeImports" => ("textDocument/codeAction", "codeActionProvider"),
             "CallHierarchy" => ("textDocument/prepareCallHierarchy", "callHierarchyProvider"), "TypeHierarchy" => ("textDocument/prepareTypeHierarchy", "typeHierarchyProvider"), _ => return true,
         };
@@ -148,6 +162,6 @@ impl Workspace {
     }
 }
 /// The commands an engine may not know.
-pub const ASKED: [&str; 9] = ["GotoTypeDeclaration", "GotoImplementation", "RenameElement", "ParameterInfo", "QuickJavaDoc", "ShowIntentionActions", "OptimizeImports", "CallHierarchy", "TypeHierarchy"];
+pub const ASKED: [&str; 16] = ["Generate", "ImplementMethods", "OverrideMethods", "ExtractMethod", "IntroduceVariable", "Inline", "GotoSuperMethod", "GotoTypeDeclaration", "GotoImplementation", "RenameElement", "ParameterInfo", "QuickJavaDoc", "ShowIntentionActions", "OptimizeImports", "CallHierarchy", "TypeHierarchy"];
 /// Those of the menu bar that are not available now.
 pub static OFF: Mutex<Vec<&'static str>> = Mutex::new(vec![]);

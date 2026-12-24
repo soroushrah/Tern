@@ -179,7 +179,7 @@ pub fn capabilities(list: bool) -> Value {
             "documentHighlight": {}, "rename": {"prepareSupport": true}, "formatting": {"dynamicRegistration": false},
             // (0.9.1) Call Hierarchy and inlay hints (type and parameter names drawn in the text)
             "callHierarchy": {"dynamicRegistration": false}, "typeHierarchy": {"dynamicRegistration": false}, "inlayHint": {"dynamicRegistration": false},
-            "codeAction": {"codeActionLiteralSupport": {"codeActionKind": {"valueSet": ["", "quickfix", "refactor", "refactor.extract", "refactor.inline", "refactor.rewrite", "source", "source.organizeImports", "source.fixAll"]}}, "resolveSupport": {"properties": ["edit"]}, "dataSupport": true, "isPreferredSupport": true},
+            "codeAction": {"codeActionLiteralSupport": {"codeActionKind": {"valueSet": ["", "quickfix", "refactor", "refactor.extract", "refactor.inline", "refactor.rewrite", "refactor.move", "source", "source.generate", "source.organizeImports", "source.fixAll"]}}, "resolveSupport": {"properties": ["edit"]}, "dataSupport": true, "isPreferredSupport": true},
             "publishDiagnostics": {"relatedInformation": false, "versionSupport": true}, "diagnostic": {"dynamicRegistration": true, "relatedDocumentSupport": true},
         },
         // Tern tells the server about files changed on disk (Claude, git, a terminal): see lsp_files::watch_for_server

@@ -110,6 +110,47 @@ impl Ask {
         }
     }
 }
+/// The texts of the open editors, of one moment.
+pub type Open = std::collections::HashMap<String, Text>;
+/// The text of a file: an open editor's, else as saved where it is. Waits.
+pub fn text_of(path: &str, open: &Open) -> Option<Text> {
+    if let Some(t) = open.get(path) { return Some(t.clone()) }
+    if super::remote::is_remote(path) { return super::remote::call(path, "read", json!({"path": path})).ok().and_then(|v| v.as_str().map(|s| Text::new(s.to_string()))) }
+    std::fs::metadata(path).ok().filter(|m| m.len() < 4 << 20)?; std::fs::read_to_string(path).ok().map(Text::new)
+}
+/// How many types Go to Super looks at, and how far up.
+const SUPERS: (usize, usize) = (60, 10);
+/// Go to Super: from a method, the ones it overrides or implements (the nearest type up that has it, on each branch); from a type,
+/// what it is made of. The names of a type's head are asked for one by one, as a click on them would, so it works with every
+/// engine that finds definitions. `hub`: engines that do not run yet are started. Waits.
+pub async fn over(hub: &Arc<Hub>, root: &str, path: &str, line: u32, tx: &futures::channel::mpsc::UnboundedSender<Event>, open: &Open) -> Result<Found, String> {
+    use super::codeacts::{method_of, supers};
+    let Some(text) = text_of(path, open) else { return Ok(Found::Nothing) };
+    let Some((head, method)) = method_of(path, &text, &super::outline::outline(path, &text), line) else { return Ok(Found::Nothing) };
+    let mut look: std::collections::VecDeque<(String, Text, u32, usize)> = [(path.to_string(), text, head, 0usize)].into(); let mut out: Vec<Place> = vec![]; let mut by = By::Exact; let mut seen = std::collections::HashSet::new(); let mut n = 0;
+    while let Some((p, t, head, deep)) = look.pop_front() {
+        let mut names = supers(&p, &t, head); if super::symscan::ext_of(&p) == "rs" && t.lines().nth(head as usize).is_some_and(|l| l.contains("impl")) { names.truncate(1); }
+        for (l, byte, name) in names {
+            n += 1; if n > SUPERS.0 { break }
+            let col = t.lines().nth(l as usize).map_or(0, |x| x[..byte.min(x.len())].encode_utf16().count() as u32);
+            let known = open.contains_key(&p); let r = Ask::new(hub, root, &p, What::Definition, tx).places(&t, l, col, &name).await;
+            if !known { hub.closed(&p); }
+            let (list, how) = match r? { Found::Places { list, by, .. } => (list, by), f @ Found::Reading(_) => return Ok(f), Found::Nothing => continue };
+            // (only the same name: when it is the one there is)
+            if how == By::Name { if list.len() > 1 { continue } by = By::Name; }
+            for d in list { if !seen.insert(d.clone()) { continue }
+                let Some(m) = &method else { out.push(d); continue };
+                let Some(t2) = text_of(&d.path, open) else { continue }; let items = super::outline::outline(&d.path, &t2);
+                let Some(ty) = items.iter().find(|i| i.line == d.line + 1).or_else(|| items.iter().find(|i| i.name == name)) else { continue };
+                match items.iter().find(|i| i.name == *m && i.line > ty.line && i.line <= ty.end && i.depth == ty.depth + 1) {
+                    Some(i) => { let col = t2.lines().nth(i.line as usize - 1).and_then(|x| x.find(m.as_str()).map(|b| x[..b].encode_utf16().count() as u32)).unwrap_or(0); out.push(Place { path: d.path, line: i.line - 1, col }); }
+                    None => if deep < SUPERS.1 { let head = ty.line - 1; look.push_back((d.path, t2, head, deep + 1)); } }
+            }
+        }
+    }
+    let mut once = std::collections::HashSet::new(); out.retain(|p| once.insert(p.clone()));
+    Ok(if out.is_empty() { Found::Nothing } else { Found::Places { list: out, by, part: false } })
+}
 /// The answer, and what to say when the engine still reads the project (it is waited for a moment only then: some answer nothing
 /// until all is read).
 async fn answer(s: &Server, a: Answer) -> (Option<Result<Value, String>>, Option<String>) {

@@ -84,6 +84,8 @@ pub struct Sr {
     pub hits: Vec<textfind::Hit>,
     pub searched: usize, pub nfiles: usize, pub done: bool, pub truncated: bool, pub searching: bool,
     pub ferr: Option<String>, pub note: Option<String>,
+    /// what the note's button does with the list (Safe Delete: "Delete Anyway")
+    pub ask: Option<(&'static str, std::rc::Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>)>,
     /// open files with unsaved edits: their matches come from the editor, not the disk
     pub dirty: HashSet<String>,
     /// Replace in Files: files and matches switched off
@@ -333,7 +335,7 @@ impl Workspace {
         o.sr.fgen += 1; let g = o.sr.fgen;
         // the older search stops (it can never answer over this one)
         if let Some((dir, id)) = o.sr.fid.take() { std::thread::spawn(move || textfind::cancel_any(&dir, id)); }
-        o.sr.hits.clear(); o.sr.rows.clear(); o.sr.off_hits.clear(); o.sr.off_files.clear(); o.sr.secret_seen.clear(); o.sr.done = false; o.sr.ferr = None; o.sr.note = None; o.sr.searched = 0; o.sr.nfiles = 0; o.sr.truncated = false; o.sr.first_ms = None; o.sel = 0;
+        o.sr.hits.clear(); o.sr.rows.clear(); o.sr.off_hits.clear(); o.sr.off_files.clear(); o.sr.secret_seen.clear(); o.sr.done = false; o.sr.ferr = None; o.sr.note = None; o.sr.ask = None; o.sr.searched = 0; o.sr.nfiles = 0; o.sr.truncated = false; o.sr.first_ms = None; o.sel = 0;
         if q.chars().count() < 2 && !q.is_empty() { o.sr.searching = false; o.sr.done = true; self.redraw(OVER, cx); return }
         if q.is_empty() { o.sr.searching = false; o.sr.done = true; self.redraw(OVER, cx); return }
         o.sr.searching = true;
@@ -607,7 +609,7 @@ impl Workspace {
         } else if s.state == "indexing" { "Indexing…".into() }
         else if s.syms_state == "indexing" && tab != "files" && tab != "recent" && tab != "actions" { "Indexing symbols…".into() }
         else if s.capped { format!("over {} files: read from disk", crate::ui::files::fmt_n(s.count)) } else if s.syms_capped { format!("symbols: the first {} (the limit)", findex::MAX_SYMS) } else { String::new() };
-        let note = s.note.clone();
+        let note = s.note.clone(); let ask = s.ask.clone();
         div().w(fit_w(780.)).max_h(ov_max(640.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
             .when(is_text, |d| d.key_context("FindInFiles"))
             .on_action(cx.listener(|w, _: &FindCase, _, cx| w.find_toggle("case", cx))).on_action(cx.listener(|w, _: &FindWords, _, cx| w.find_toggle("word", cx))).on_action(cx.listener(|w, _: &FindRegex, _, cx| w.find_toggle("regex", cx))).on_action(cx.listener(|w, _: &FindPreserveCase, _, cx| { if w.overlay.as_ref().is_some_and(|o| o.sr.replacing) { w.find_toggle("preserve", cx); } }))
@@ -616,7 +618,8 @@ impl Workspace {
                 .child(div().flex_1().min_w_0().child(Input::new(&inp).appearance(false))))
             .child(div().flex().gap(px(4.)).px(px(10.)).py(px(6.)).border_b_1().border_color(t.bd).children(tabs))
             .children(find_bar)
-            .when_some(note, |d, nt| d.child(div().px(px(16.)).py(px(6.)).text_size(px(12.5)).text_color(t.amber).child(nt)))
+            .when_some(note, |d, nt| d.child(div().px(px(16.)).py(px(6.)).flex().items_center().gap(px(10.)).text_size(px(12.5)).text_color(t.amber).child(div().flex_1().min_w_0().relative().child(probe("sr-note")).child(nt))
+                .when_some(ask, |d, (label, f)| d.child(ghost(t).id("sr-ask").relative().child(probe("sr-ask")).flex_none().child(label).on_click(cx.listener(move |w, _, window, cx| { w.overlay = None; f(w, window, cx); cx.notify(); }))))))
             .child(match empty {
                 Some(e) => div().id("sr-empty").relative().child(probe("sr-empty")).p(px(14.)).min_h(px(48.)).flex().items_center().gap(px(8.)).text_color(if empty_err { t.red } else { t.mu })
                     .when(e.starts_with("Searching") || e.starts_with("Indexing"), |d| d.child(spin(13., t.mu)))

@@ -3094,6 +3094,18 @@ fn a_sql_console_is_one_click_away(cx: &mut TestAppContext) {
     assert_eq!(t, vec![("dbl".to_string(), true); 3], "header SQL and + in the tabs bar open consoles");
 }
 
+/// (0.18.2) In a console ⌘⏎ runs the statement and ⌘S saves the query in every key set, also where the code editor has these keys for
+/// something else (Start New Line, Save).
+#[gpui_kit::test]
+fn the_consoles_keys_are_its_own_in_every_key_set(cx: &mut TestAppContext) {
+    for (preset, _, _) in crate::core::keymap::PRESETS {
+        let mut st = db_state(json!([db_conn("dbl", "local")])); st["settings"]["keymapPreset"] = json!(preset); let (h, ws) = open(cx, st); click(cx, h, "rail-db"); click(cx, h, "db-new-sql"); let tab = cx.read(|cx| ws.read(cx).db_shown().unwrap());
+        cx.update_window(h, |_, window, cx| { let e = ws.read(cx).db.tabs.iter().find(|t| t.id == tab).and_then(|t| t.editor.clone()).unwrap(); e.update(cx, |s, cx| { s.set_value("select 1;", window, cx); s.focus(window, cx); }); }).unwrap(); frame(cx, h);
+        press(cx, h, "cmd-enter"); assert!(cx.read(|cx| ws.read(cx).db.tabs.iter().any(|t| t.id == tab && (t.loading || t.msg.is_some()))), "{preset}: ⌘⏎ runs it"); assert_eq!(cx.read(|cx| ws.read(cx).db.tabs.iter().find(|t| t.id == tab).and_then(|t| t.editor.clone()).unwrap().read(cx).value().to_string()), "select 1;", "{preset}");
+        press(cx, h, "cmd-s"); assert!(cx.read(|cx| ws.read(cx).db.saving.is_some()), "{preset}: ⌘S names the query");
+    }
+}
+
 #[gpui_kit::test]
 fn databases_without_a_tab_give_claude_the_middle(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, db_state(json!([db_conn("dbl", "local")])));
@@ -9201,6 +9213,26 @@ fn the_first_run_card_asks_where_you_come_from(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// (0.18.2) A keymap built on the classic one: the card says that preset is the one here, and importing
+/// from either of the two brings it with the person's own changes on top.
+#[gpui_kit::test]
+fn importing_a_keymap_built_on_classic_brings_that_set(cx: &mut TestAppContext) {
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = std::env::temp_dir().join(format!("tern-uitest-classic-{}", std::process::id())); let _ = std::fs::remove_dir_all(&home);
+    let ide = home.join("Library/Application Support/JetBrains/PhpStorm2026.2"); std::fs::create_dir_all(ide.join("options/mac")).unwrap(); std::fs::create_dir_all(ide.join("keymaps")).unwrap();
+    std::fs::write(ide.join("options/mac/keymap.xml"), "<application><component name=\"KeymapManager\"><active_keymap name=\"Mine\" /></component></application>").unwrap();
+    std::fs::write(ide.join("keymaps/Mine.xml"), "<keymap version=\"1\" name=\"Mine\" parent=\"Mac OS X\"><action id=\"GotoFile\"><keyboard-shortcut first-keystroke=\"meta alt J\" /></action></keymap>").unwrap();
+    unsafe { std::env::set_var("TERN_EDITORS_HOME", &home); }
+    let (h, ws, _path) = open_editor_preset(cx, "x\n", Some("vscode"), json!({"keymapWelcome": true}));
+    clear_probes(); frame(cx, h);
+    assert!(drawn("kw-installed-jetbrains-classic") && !drawn("kw-installed-jetbrains"), "the set in use there");
+    click(cx, h, "kw-pick-jetbrains"); click(cx, h, "kw-import"); cx.executor().allow_parking();
+    wait_for(cx, h, "the preset", |cx| cx.read(|cx| ws.read(cx).saved.settings.preset().ends_with("-classic")));
+    assert!(keys_of(cx, &ws, "GotoFile").contains(&"meta+alt+j".to_string()), "their own change on top");
+    assert_eq!(keys_of(cx, &ws, "GotoLine"), vec!["meta+g"], "Classic's own key");
+    unsafe { std::env::remove_var("TERN_EDITORS_HOME"); } let _ = std::fs::remove_dir_all(&home);
+}
+
 /// Settings → Shortcuts: pick a preset, rebind with a chord (⌘K then a key), the chord works with its hint, find an
 /// action by pressing its key, a reserved key is refused.
 #[gpui_kit::test]
@@ -9208,7 +9240,7 @@ fn settings_shortcuts_pick_a_preset_rebind_a_chord_and_find_by_key(cx: &mut Test
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_keymap_settings(window, cx))).unwrap();
-    click(cx, h, "kp-vscode");
+    click(cx, h, "kp-set"); click(cx, h, "kp-set:vscode");
     assert_eq!(keys_of(cx, &ws, "GotoFile"), vec!["meta+p"]);
     let i = cx.read(|cx| ws.read(cx).keymap.iter().position(|a| a.id == "RecentFiles").unwrap());
     click(cx, h, &format!("sc-change-{i}"));
@@ -9278,7 +9310,9 @@ fn the_menus_have_find_go_and_code(_cx: &mut TestAppContext) {
     let find = edit.items.iter().find_map(|i| match i { gpui_kit::MenuItem::Submenu(s) if s.name == "Find" => Some(s), _ => None }).expect("Edit → Find");
     for x in ["Find…", "Replace…", "Find in Files…", "Replace in Files…"] { assert!(names(&find.items).contains(&x.to_string()), "{x}"); }
     for x in ["Go to File…", "Go to Symbol…", "Go to Line…", "Back", "Forward", "Go to Definition", "Find Usages"] { assert!(names(&menu("Go").items).contains(&x.to_string()), "Go → {x}"); }
-    for x in ["Rename…", "Reformat Code", "Comment Line", "Duplicate Line", "Move Line Up", "Move Line Down"] { assert!(names(&menu("Code").items).contains(&x.to_string()), "Code → {x}"); }
+    let code = menu("Code"); let refactor = code.items.iter().find_map(|i| match i { gpui_kit::MenuItem::Submenu(s) if s.name == "Refactor" => Some(s), _ => None }).expect("Code → Refactor");
+    for x in ["Rename…", "Move…", "Safe Delete", "Extract Method…"] { assert!(names(&refactor.items).contains(&x.to_string()), "Code → Refactor → {x}"); }
+    for x in ["Generate…", "Implement Methods…", "Copy Reference", "Complete Statement", "Reformat Code", "Comment Line", "Duplicate Line", "Move Line Up", "Move Line Down"] { assert!(names(&menu("Code").items).contains(&x.to_string()), "Code → {x}"); }
     assert!(names(&menu("Tern").items).contains(&"Keyboard Shortcuts…".to_string()));
 }
 

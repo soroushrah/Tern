@@ -63,6 +63,7 @@ pub mod suggestui;
 pub mod paramsui;
 pub mod semui;
 pub mod gotoui;
+pub mod codeacts;
 pub mod installui;
 pub mod saysui;
 pub mod wins;

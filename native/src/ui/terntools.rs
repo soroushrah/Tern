@@ -9,8 +9,8 @@ use serde_json::Value;
 
 /// Commands Claude may run with tern_action: views, navigation, popups; none edits the open file's text.
 pub const ACTIONS: &[&str] = &["SearchEverywhere", "GotoFile", "GotoClass", "GotoSymbol", "RecentFiles", "GotoAction", "FindInPath", "ReplaceInPath", "Find", "GotoLine",
-    "CollapseRegion", "ExpandRegion", "SaveAll", "PreviousTab", "NextTab", "Back", "Forward", "GotoDeclaration", "FindUsages", "GotoNextError", "GotoPreviousError",
-    "ActivateProjectToolWindow", "ActivateTerminalToolWindow", "Tern.AgentMode", "Tern.Run", "Tern.ToggleClaude", "Tern.Agents", "Tern.Inbox", "Synchronize", "Tern.SwitchProject", "Tern.ReviewChanges", "ShowSettings", "Tern.ToggleTheme",
+    "CollapseRegion", "ExpandRegion", "SaveAll", "PreviousTab", "NextTab", "Back", "Forward", "GotoDeclaration", "GotoSuperMethod", "FindUsages", "ShowUsages", "MethodUp", "MethodDown", "CopyReference", "GotoNextError", "GotoPreviousError",
+    "ActivateProjectToolWindow", "ActivateStructureToolWindow", "ActivateTerminalToolWindow", "Tern.AgentMode", "Tern.Run", "Tern.ToggleClaude", "Tern.Agents", "Tern.Inbox", "Synchronize", "Tern.SwitchProject", "Tern.ReviewChanges", "ShowSettings", "Tern.ToggleTheme",
     // (0.9.1) tabs, places and the editor's layout (ui/editx.rs); none changes the text
     "ReopenClosedTab", "RecentLocations", "SplitVertically", "SplitHorizontally", "MoveEditorToOppositeTabGroup", "Unsplit", "HideAllWindows", "GotoTest", "ShowBookmarks",
     // (0.9.1) the shown file's changes, blame and Local History (ui/gitgutter.rs); none changes the text

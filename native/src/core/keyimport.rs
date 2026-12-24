@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// What an import found: the shortcut changes to save, how many keys were taken, and what had no Tern action.
 #[derive(Debug, Default, Clone)]
-pub struct Imported { pub from: String, pub overrides: HashMap<String, Vec<String>>, pub mapped: usize, pub skipped: Vec<String> }
+pub struct Imported { pub from: String, /** the set these are changes of, when it is not the one asked for (a JetBrains keymap built on Classic) */ pub preset: Option<&'static str>, pub overrides: HashMap<String, Vec<String>>, pub mapped: usize, pub skipped: Vec<String> }
 
 /// An editor on this Mac: its preset, installed or not, and the file with the person's own shortcuts (if any).
 #[derive(Debug, Clone, PartialEq)]
@@ -32,13 +32,16 @@ pub fn detect(home: &Path) -> Vec<Found> {
     let code = [("Code", "VS Code"), ("Cursor", "Cursor")];
     let vs_inst = code.iter().any(|(d, _)| sup.join(d).is_dir()) || Path::new("/Applications/Visual Studio Code.app").exists() && home == Path::new(&std::env::var("HOME").unwrap_or_default());
     let vs_own = code.iter().map(|(d, n)| (sup.join(d).join("User/keybindings.json"), *n)).find(|(p, _)| p.is_file());
-    let jb = jb_product(home);
+    let jb = jb_product(home); let jb_from = jb.as_ref().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or("JetBrains".into());
+    // (one of the two sets: the one the keymap in use is built on)
+    let classic = jb.as_ref().and_then(|p| jb_chain(p, &|_| None)).is_some_and(|c| c.base == "jetbrains-classic");
     let subl = ["Sublime Text", "Sublime Text 3"].iter().map(|d| sup.join(d)).find(|p| p.is_dir());
     let subl_own = subl.as_ref().map(|d| d.join("Packages/User/Default (OSX).sublime-keymap")).filter(|p| p.is_file());
     let zed_own = home.join(".config/zed/keymap.json");
     vec![
         Found { preset: "vscode", installed: vs_inst || vs_own.is_some(), from: vs_own.as_ref().map(|x| x.1).unwrap_or("VS Code").to_string(), own: vs_own.map(|x| x.0) },
-        Found { preset: "jetbrains", installed: jb.is_some(), from: jb.as_ref().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or("JetBrains".into()), own: jb },
+        Found { preset: "jetbrains", installed: jb.is_some() && !classic, from: jb_from.clone(), own: jb.clone() },
+        Found { preset: "jetbrains-classic", installed: classic, from: jb_from, own: jb },
         Found { preset: "sublime", installed: subl.is_some(), own: subl_own, from: "Sublime Text".into() },
         Found { preset: "zed", installed: home.join(".config/zed").is_dir() || sup.join("Zed").is_dir(), own: zed_own.is_file().then_some(zed_own), from: "Zed".into() },
     ]
@@ -49,7 +52,7 @@ pub fn import(preset: &str, home: &Path, current: &[Action]) -> Result<Imported,
     let f = detect(home).into_iter().find(|f| f.preset == preset).ok_or("No editor for this preset")?;
     let Some(path) = f.own.clone() else { return Err(format!("No shortcuts of your own were found for {}: its preset already has its standard keys.", keymap::preset_name(preset))) };
     let mut r = match preset {
-        "jetbrains" => jetbrains_dir(&path, &bundled_keymap)?,
+        "jetbrains" | "jetbrains-classic" => jetbrains_dir(&path, preset, &bundled_keymap)?,
         _ => {
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             match preset { "vscode" => vscode(&text, current)?, "sublime" => sublime(&text, current)?, "zed" => zed(&text, current)?, _ => return Err("Nothing to import".into()) }
@@ -169,6 +172,7 @@ fn vscode_action(c: &str) -> Option<&'static str> {
         "workbench.action.splitEditorOrthogonal" | "workbench.action.splitEditorDown" => "SplitHorizontally", "workbench.action.moveEditorToNextGroup" => "MoveEditorToOppositeTabGroup",
         "workbench.action.closeEditorsInGroup" | "workbench.action.closeGroup" => "Unsplit", "workbench.action.toggleZenMode" => "HideAllWindows",
         "editor.action.blockComment" => "CommentByBlockComment", "editor.action.selectHighlights" => "SelectAllOccurrences", "editor.action.insertCursorAtEndOfEachLineSelected" => "EditorAddCaretPerSelectedLine",
+        "editor.action.sourceAction" => "Generate", "editor.action.refactor" => "ShowIntentionActions", "editor.action.insertLineAfter" => "EditorStartNewLine", "editor.action.insertLineBefore" => "EditorStartNewLineBefore", "copyRelativeFilePath" => "CopyReference", "outline.focus" => "ActivateStructureToolWindow", "workbench.action.files.openFile" => "Tern.OpenFile",
         "editor.action.organizeImports" => "OptimizeImports", "editor.action.peekDefinition" => "QuickImplementations", "editor.action.transposeLetters" => "Tern.Transpose",
         "editor.action.transformToUppercase" => "Tern.Uppercase", "editor.action.transformToLowercase" => "Tern.Lowercase", "editor.action.transformToTitlecase" => "Tern.TitleCase", "editor.action.sortLinesAscending" => "Tern.SortLines",
         "undo" => "EditUndo", "redo" => "EditRedo", "editor.action.clipboardCutAction" => "EditCut", "editor.action.clipboardCopyAction" => "EditCopy", "editor.action.clipboardPasteAction" => "EditPaste", "editor.action.selectAll" => "EditSelectAll",
@@ -242,15 +246,17 @@ fn zed_action(a: &str) -> Option<&'static str> {
         "editor::GoToDiagnostic" => "GotoNextError", "editor::GoToPreviousDiagnostic" | "editor::GoToPrevDiagnostic" => "GotoPreviousError",
         "workspace::ToggleLeftDock" => "ActivateProjectToolWindow", "terminal_panel::ToggleFocus" | "terminal_panel::Toggle" | "workspace::ToggleBottomDock" => "ActivateTerminalToolWindow",
         "zed::OpenSettings" => "ShowSettings", "zed::OpenKeymap" | "zed::OpenKeymapEditor" => "Tern.Keymap", "projects::OpenRecent" => "Tern.SwitchProject", "workspace::Open" => "Tern.OpenFolder", "task::Spawn" => "Tern.Run",
-        "editor::Undo" => "EditUndo", "editor::Redo" => "EditRedo", "editor::Cut" => "EditCut", "editor::Copy" => "EditCopy", "editor::Paste" => "EditPaste", "editor::SelectAll" => "EditSelectAll",
+        "editor::NewlineBelow" => "EditorStartNewLine", "editor::NewlineAbove" => "EditorStartNewLineBefore", "outline_panel::ToggleFocus" => "ActivateStructureToolWindow", "editor::Undo" => "EditUndo", "editor::Redo" => "EditRedo", "editor::Cut" => "EditCut", "editor::Copy" => "EditCopy", "editor::Paste" => "EditPaste", "editor::SelectAll" => "EditSelectAll",
         _ => return None,
     })
 }
 
 // ---------------------------------------------------------------- JetBrains (what the web-view app's import did)
 
-/// The JetBrains keymaps Tern's JetBrains preset already is (IntelliJ's macOS keymap and its parent).
-const JB_BASES: [&str; 2] = ["Mac OS X 10.5+", "$default"];
+/// The JetBrains keymaps Tern's sets already are (IntelliJ's macOS keymap and what both build on; "IntelliJ IDEA Classic", its
+/// file's name): what a person changed is taken on top of the set.
+const JB_BASES: [(&str, &str); 3] = [("Mac OS X 10.5+", "jetbrains"), ("$default", "jetbrains"), ("Mac OS X", "jetbrains-classic")];
+fn jb_base(name: &str) -> Option<&'static str> { JB_BASES.iter().find(|b| b.0 == name).map(|b| b.1) }
 /// A JetBrains action id → Tern's (mostly the same ids).
 fn jb_action(id: &str) -> Option<&'static str> {
     const EDIT_MENU: [&str; 6] = ["EditUndo", "EditRedo", "EditCut", "EditCopy", "EditPaste", "EditSelectAll"];
@@ -317,28 +323,36 @@ fn jb_product(home: &Path) -> Option<PathBuf> {
         .map(|p| (std::fs::metadata(p.join("options")).or_else(|_| std::fs::metadata(&p)).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), p)).collect();
     dirs.sort(); dirs.pop().map(|d| d.1)
 }
-/// The person's active keymap of a JetBrains product folder (and the keymaps it builds on), resolved.
-pub fn jetbrains_dir(cfg: &Path, bundled: &dyn Fn(&str) -> Option<String>) -> Result<Imported, String> {
+/// The keymap in use of a JetBrains product folder: its name, the files it is made of up to a set of Tern's (its own first), and
+/// that set.
+struct Chain { name: String, files: Vec<String>, base: &'static str }
+fn jb_chain(cfg: &Path, bundled: &dyn Fn(&str) -> Option<String>) -> Option<Chain> {
     let active = std::fs::read_to_string(cfg.join("options/mac/keymap.xml")).or_else(|_| std::fs::read_to_string(cfg.join("options/keymap.xml"))).ok()
         .and_then(|s| s.find("active_keymap").and_then(|i| attr(&s[i..], "name").map(unescape)));
     // no active keymap of their own, but one keymap file: that one
     let own: Vec<PathBuf> = std::fs::read_dir(cfg.join("keymaps")).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "xml")).collect()).unwrap_or_default();
     let name = match active { Some(a) => a, None if own.len() == 1 => own[0].file_stem().unwrap_or_default().to_string_lossy().to_string(), None => "Mac OS X 10.5+".into() };
-    let product = cfg.file_name().unwrap_or_default().to_string_lossy().to_string();
-    if JB_BASES.contains(&name.as_str()) { return Err(format!("{product} uses the standard macOS keymap: the JetBrains preset already has its keys.")) }
-    let mut chain = vec![]; let mut n = name.clone();
+    let (mut files, mut n, mut base) = (vec![], name.clone(), "jetbrains");
     for _ in 0..8 {
-        if JB_BASES.contains(&n.as_str()) { break }
+        if let Some(b) = jb_base(&n) { base = b; break }
         // the person's own file has the keymap's name (spaces kept) or its name in the file
         let file = own.iter().find(|p| p.file_stem().is_some_and(|s| s.to_string_lossy() == n)).cloned()
             .or_else(|| own.iter().find(|p| std::fs::read_to_string(p).ok().is_some_and(|t| t.find("<keymap").and_then(|i| attr(&t[i..], "name").map(unescape)).as_deref() == Some(n.as_str()))).cloned());
         let Some(xml) = file.and_then(|f| std::fs::read_to_string(f).ok()).or_else(|| bundled(&n)) else { break };
-        let (parent, _) = jb_parse(&xml); chain.push(xml);
+        let (parent, _) = jb_parse(&xml); files.push(xml);
         match parent { Some(p) => n = p, None => break }
     }
-    if chain.is_empty() { return Err(format!("The keymap “{name}” of {product} could not be read")) }
-    chain.reverse();
-    let mut r = jb_resolve(&chain); r.from = format!("{product} · {name}");
+    (!files.is_empty() || jb_base(&name).is_some()).then_some(Chain { name, files, base })
+}
+/// What the person changed in the active keymap of a JetBrains product folder (and in the ones it builds on), and the set it is
+/// built on when that is not `preset`.
+pub fn jetbrains_dir(cfg: &Path, preset: &str, bundled: &dyn Fn(&str) -> Option<String>) -> Result<Imported, String> {
+    let product = cfg.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let Some(mut c) = jb_chain(cfg, bundled) else { return Err(format!("The keymap in use of {product} could not be read")) };
+    let other = (c.base != preset).then_some(c.base);
+    if c.files.is_empty() && other.is_none() { return Err(format!("{product} uses its standard keymap: {} already has its keys.", keymap::preset_name(preset))) }
+    c.files.reverse();
+    let mut r = jb_resolve(&c.files); r.preset = other; r.from = format!("{product} · {}", if c.name == "Mac OS X" { "Classic" } else { &c.name });
     Ok(r)
 }
 /// A keymap that comes with a JetBrains IDE (an IDE in /Applications; read from its jar, never changed).
@@ -389,25 +403,43 @@ mod tests {
         std::fs::write(p.join("keymaps/Mine.xml"), r#"<keymap version="1" name="Mine" parent="Classic copy">
   <action id="SelectNextOccurrence"><keyboard-shortcut first-keystroke="meta J" /></action>
   <action id="GotoFile"><keyboard-shortcut first-keystroke="meta shift N" /><keyboard-shortcut first-keystroke="control K" second-keystroke="control F" /></action>
-  <action id="Generate"><keyboard-shortcut first-keystroke="meta N" /></action>
+  <action id="CheckinProject"><keyboard-shortcut first-keystroke="meta K" /></action>
   <action id="ReformatCode" />
 </keymap>"#).unwrap();
         // its parent: another keymap of theirs, built on a bundled one Tern reads from the IDE
-        std::fs::write(p.join("keymaps/Classic copy.xml"), r#"<keymap version="1" name="Classic copy" parent="Mac OS X"><action id="FindInPath"><keyboard-shortcut first-keystroke="control shift F" /></action><action id="SearchEverywhere"><keyboard-gesture-shortcut keystroke="shift" modifier="dblClick" /></action></keymap>"#).unwrap();
-        let bundled = |n: &str| (n == "Mac OS X").then(|| r#"<keymap version="1" name="Mac OS X" parent="$default"><action id="GotoFile"><keyboard-shortcut first-keystroke="meta shift O" /></action><action id="Back"><keyboard-shortcut first-keystroke="meta OPEN_BRACKET" /></action></keymap>"#.to_string());
+        std::fs::write(p.join("keymaps/Classic copy.xml"), r#"<keymap version="1" name="Classic copy" parent="Theirs"><action id="FindInPath"><keyboard-shortcut first-keystroke="control shift F" /></action><action id="SearchEverywhere"><keyboard-gesture-shortcut keystroke="shift" modifier="dblClick" /></action></keymap>"#).unwrap();
+        let bundled = |n: &str| (n == "Theirs").then(|| r#"<keymap version="1" name="Theirs" parent="$default"><action id="GotoFile"><keyboard-shortcut first-keystroke="meta shift O" /></action><action id="Back"><keyboard-shortcut first-keystroke="meta OPEN_BRACKET" /></action></keymap>"#.to_string());
         assert_eq!(detect(&d).iter().find(|f| f.preset == "jetbrains").map(|f| f.installed), Some(true));
-        let r = jetbrains_dir(&p, &bundled).unwrap();
+        let r = jetbrains_dir(&p, "jetbrains", &bundled).unwrap(); assert_eq!(r.preset, None);
         assert_eq!(keys(&r, "SelectNextOccurrence"), vec!["meta+j"]);
         assert_eq!(keys(&r, "GotoFile"), vec!["meta+shift+n", "ctrl+k ctrl+f"], "the child replaces the parent's keys; chords come along");
         assert_eq!(keys(&r, "FindInPath"), vec!["ctrl+shift+f"]);
         assert_eq!(keys(&r, "Back"), vec!["meta+["]);
         assert!(r.overrides.get("ReformatCode").is_some_and(|k| k.is_empty()), "an action listed with no key has none");
         assert_eq!(keys(&r, "SearchEverywhere"), vec!["shift shift"]);
-        assert!(r.skipped.iter().any(|s| s.starts_with("Generate")), "{:?}", r.skipped);
+        assert!(r.skipped.iter().any(|s| s.starts_with("CheckinProject")), "{:?}", r.skipped);
         assert!(r.from.contains("PhpStorm2026.1") && r.from.contains("Mine"));
         // the standard keymap: nothing to import
         std::fs::write(p.join("options/mac/keymap.xml"), r#"<application><component name="KeymapManager"><active_keymap name="Mac OS X 10.5+" /></component></application>"#).unwrap();
-        assert!(jetbrains_dir(&p, &bundled).is_err());
+        assert!(jetbrains_dir(&p, "jetbrains", &bundled).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// (0.18.2) A keymap built on Classic: that set, and on top of it only what the person changed.
+    #[test]
+    fn a_jetbrains_keymap_built_on_classic_brings_the_classic_set() {
+        let d = tmp("jbc"); let p = d.join("Library/Application Support/JetBrains/PyCharm2026.1"); std::fs::create_dir_all(p.join("keymaps")).unwrap(); std::fs::create_dir_all(p.join("options/mac")).unwrap();
+        let active = |n: &str| std::fs::write(p.join("options/mac/keymap.xml"), format!(r#"<application><component name="KeymapManager"><active_keymap name="{n}" /></component></application>"#)).unwrap();
+        active("My keys"); std::fs::write(p.join("keymaps/My keys.xml"), r#"<keymap version="1" name="My keys" parent="Mac OS X"><action id="GotoLine"><keyboard-shortcut first-keystroke="meta L" /></action><action id="Generate"><keyboard-shortcut first-keystroke="meta alt G" /></action></keymap>"#).unwrap();
+        let here = |d: &Path| detect(d).into_iter().filter(|f| f.installed).map(|f| f.preset).collect::<Vec<_>>();
+        assert_eq!(here(&d), ["jetbrains-classic"], "the one of the two sets that is theirs");
+        let r = jetbrains_dir(&p, "jetbrains", &|n| panic!("{n}: no file of the editor itself is needed")).unwrap();
+        assert_eq!((r.preset, r.mapped, r.overrides.len()), (Some("jetbrains-classic"), 2, 2)); assert_eq!(keys(&r, "GotoLine"), ["meta+l"]);
+        let m = keymap::build_for("jetbrains-classic", &r.overrides); let of = |id: &str| m.iter().find(|a| a.id == id).unwrap().keys.clone();
+        assert_eq!((of("GotoClass"), of("Generate"), of("GotoFile"), of("EditorDeleteLine")), (vec!["meta+n".into()], vec!["meta+alt+g".into()], vec!["meta+shift+n".into()], vec!["meta+y".into()]));
+        assert_eq!(jetbrains_dir(&p, "jetbrains-classic", &|_| None).unwrap().preset, None);
+        // Classic as it is: only the set changes; and back
+        active("Mac OS X"); let r = jetbrains_dir(&p, "jetbrains", &|_| None).unwrap(); assert_eq!((r.preset, r.overrides.len()), (Some("jetbrains-classic"), 0)); assert!(jetbrains_dir(&p, "jetbrains-classic", &|_| None).is_err());
+        active("Mac OS X 10.5+"); assert_eq!(here(&d), ["jetbrains"]); assert_eq!(jetbrains_dir(&p, "jetbrains-classic", &|_| None).unwrap().preset, Some("jetbrains"));
         let _ = std::fs::remove_dir_all(&d);
     }
     #[test]
@@ -461,7 +493,7 @@ mod tests {
         std::fs::write(d.join("Library/Application Support/Code/User/keybindings.json"), "[]").unwrap();
         std::fs::create_dir_all(d.join(".config/zed")).unwrap();
         let f = detect(&d);
-        assert!(f[0].installed && f[0].own.is_some()); assert!(f[3].installed && f[3].own.is_none()); assert!(!f[2].installed);
+        assert!(f[0].installed && f[0].own.is_some()); assert!(f[4].installed && f[4].own.is_none()); assert!(!f[3].installed);
         assert!(import("zed", &d, &[]).is_err(), "no file of their own: nothing to import");
         let r = import("vscode", &d, &keymap::build_for("vscode", &HashMap::new())).unwrap();
         assert!(r.overrides.is_empty()); assert_eq!(r.from, "VS Code");

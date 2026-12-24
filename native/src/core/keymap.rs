@@ -27,7 +27,7 @@ pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     ("Tern.ToggleClaude", "Toggle Claude Panel", &["meta+`", "meta+2"]), ("Tern.Agents", "Show Agents", &["meta+3"]), ("Tern.Inbox", "Agents: Now", &["meta+alt+i"]), ("Synchronize", "Reload All from Disk", &["meta+alt+y"]), ("Tern.NewSession", "New Claude Session", &["meta+alt+n"]), ("Tern.NewFile", "New File…", &["meta+n"]), ("Tern.Minimize", "Minimize", &[]), ("Tern.ZoomIn", "Zoom In", &[]), ("Tern.ZoomOut", "Zoom Out", &[]), ("Tern.ZoomReset", "Actual Size", &[]), ("Tern.SwitchProject", "Switch Project", &["meta+alt+p"]), ("Tern.ProjectSettings", "Project Settings… (where it runs, its Claude account, network, databases)", &["meta+;"]), ("Tern.ProjectNetwork", "Project Network… (this project's network)", &[]), ("Tern.ProjectAccount", "Project Claude Account… (this project's Claude account)", &[]), ("SelectOpenedFileInProjectView", "Select Opened File (in the file tree)", &[]), ("Tern.NextProject", "Next Project", &["ctrl+meta+right"]), ("Tern.PreviousProject", "Previous Project", &["ctrl+meta+left"]),
     // (0.12.0) tabs and panels in windows of their own (ui/wins.rs; the Window menu): macOS' names
     ("Tern.MoveTabToNewWindow", "Move Tab to New Window", &["meta+alt+shift+n"]), ("Tern.MoveToMainWindow", "Move to Main Window", &[]), ("Tern.MergeAllWindows", "Merge All Windows", &[]), ("Tern.ResetLayout", "Reset Layout", &[]),
-    ("Tern.ReviewChanges", "Review Changes", &["meta+alt+d"]), ("Tern.OpenFile", "Open File…", &[]), ("Tern.OpenFolder", "Open Folder…", &[]), ("ShowSettings", "Settings", &["meta+,"]), ("Tern.Keymap", "Keyboard Shortcuts", &[]), ("Tern.ToggleTheme", "Toggle Light/Dark Theme", &[]),
+    ("Tern.ReviewChanges", "Review Changes", &["meta+alt+d"]), ("Tern.OpenFile", "Open File…", &["ctrl+meta+o"]), ("Tern.OpenFolder", "Open Folder…", &[]), ("ShowSettings", "Settings", &["meta+,"]), ("Tern.Keymap", "Keyboard Shortcuts", &[]), ("Tern.ToggleTheme", "Toggle Light/Dark Theme", &[]),
     // the Edit menu's commands, also in Find Action (a tap: no menu bar or keys needed); their keys are the menu's
     ("CloseAllEditorsButActive", "Close Other Tabs", &[]),
     // (0.18.1) the project's terminals (a terminal tab's menu has the same)
@@ -38,7 +38,14 @@ pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     // (0.9.1) who calls a function and what it calls (IntelliJ's ⌃⌥H; VS Code's ⇧⌥H in its preset)
     ("CallHierarchy", "Call Hierarchy", &["ctrl+alt+h"]),
     // (0.18.2) what a type is made of and what is made of it (IntelliJ's ⌃H, in its preset)
-    ("TypeHierarchy", "Type Hierarchy", &[]),
+    ("TypeHierarchy", "Type Hierarchy", &["ctrl+alt+shift+h"]),
+    // (0.18.2) commands on code (ui/codeacts.rs): each has a key in every set. Tern classic takes the ones JetBrains' editors use
+    // where nothing of Tern had them; none of its old keys, nor what a plain key does in the text (⇧⏎), changes
+    ("Generate", "Generate… (in the file tree: a new file)", &["ctrl+enter"]), ("ImplementMethods", "Implement Methods…", &["ctrl+i"]), ("OverrideMethods", "Override Methods…", &["ctrl+shift+o"]),
+    ("ExtractMethod", "Extract Method…", &["meta+alt+m"]), ("IntroduceVariable", "Extract Variable…", &["meta+alt+v"]), ("Inline", "Inline…", &["ctrl+meta+i"]), ("Move", "Move…", &["f6", "ctrl+meta+m"]),
+    ("SafeDelete", "Safe Delete", &["meta+delete", "ctrl+meta+backspace"]), ("CopyReference", "Copy Reference", &["meta+alt+shift+c"]), ("GotoSuperMethod", "Go to Super", &["meta+u"]),
+    ("ShowUsages", "Show Usages", &["meta+alt+f7", "ctrl+alt+shift+u"]), ("EditorCompleteStatement", "Complete Statement", &["meta+shift+enter"]), ("EditorStartNewLine", "Start New Line", &["meta+enter"]), ("EditorStartNewLineBefore", "Start New Line Above", &["meta+alt+enter"]),
+    ("MethodUp", "Previous Method", &["ctrl+shift+up"]), ("MethodDown", "Next Method", &["ctrl+shift+down"]), ("ActivateStructureToolWindow", "Structure Panel", &["meta+7"]),
     // (0.8.5) packages and runtimes (Project menu, Find Action)
     ("Tern.InstallDependencies", "Install Dependencies", &[]), ("Tern.AddPackage", "Add Package…", &[]), ("Tern.RemovePackage", "Remove Package…", &[]),
     ("Tern.OutdatedPackages", "Check for Outdated Packages", &[]), ("Tern.Runtimes", "Runtimes…", &[]),
@@ -87,9 +94,9 @@ const VSCODE_DEBUG: &[(&str, &[&str])] = &[
 /// was only read, not copied. Every F-key action has a second key without an F-key (Macs use F-keys for brightness and
 /// sound), and keys macOS keeps for itself are never used (see RESERVED; ⌘` cycles a Mac app's windows).
 /// The second keys for F-key actions are the same in every preset: ⌃⌥B definition, ⌃⌥I implementation, ⌃⌥U usages,
-/// ⌃⌥N rename, ⌃⌥E / ⌃⌥⇧E next / previous problem, ⌃` terminal.
+/// ⌃⌥N rename (⌃⌥⇧R in the JetBrains sets, where ⌃⌥N is New File…), ⌃⌥E / ⌃⌥⇧E next / previous problem, ⌃` terminal.
 pub const PRESETS: &[(&str, &str, &[(&str, &[&str])])] = &[
-    ("vscode", "VS Code", VSCODE), ("jetbrains", "JetBrains", JETBRAINS), ("sublime", "Sublime Text", SUBLIME), ("zed", "Zed", ZED), ("classic", "Tern classic", CLASSIC),
+    ("vscode", "VS Code", VSCODE), ("jetbrains", "JetBrains", JETBRAINS), ("jetbrains-classic", "JetBrains Classic", JETBRAINS_CLASSIC), ("sublime", "Sublime Text", SUBLIME), ("zed", "Zed", ZED), ("classic", "Tern classic", CLASSIC),
 ];
 /// Tern classic: every key Tern had before presets, plus documented additions only (an existing user's keys keep
 /// working): Find in Files is ⌘⇧F like everywhere else and still ⌃⇧F, its key before 0.9.0.
@@ -119,6 +126,8 @@ const VSCODE: &[(&str, &[&str])] = &[
     ("Tern.NextProject", &["ctrl+meta+]"]), ("Tern.PreviousProject", &["ctrl+meta+["]), ("Unsplit", &["meta+k w"]),
     ("CommentByBlockComment", &["alt+shift+a"]), ("SelectAllOccurrences", &["meta+shift+l"]), ("EditorAddCaretPerSelectedLine", &["alt+shift+i"]), ("OptimizeImports", &["alt+shift+o"]),
     ("QuickImplementations", &["alt+f12", "ctrl+alt+p"]), ("EditorToggleCase", &[]), ("Tern.Transpose", &["ctrl+t"]), ("HideAllWindows", &["meta+k z"]), ("ToggleBookmark", &[]), ("ShowBookmarks", &[]),
+    // (0.18.2) ⌘⏎ / ⌘⇧⏎ start a line below / above, as there; ⌘U is the cursor's undo there
+    ("EditorStartNewLineBefore", &["meta+shift+enter"]), ("EditorCompleteStatement", &["ctrl+shift+enter"]), ("GotoSuperMethod", &["ctrl+meta+u"]),
 ];
 const JETBRAINS: &[(&str, &[&str])] = &[
     // (File Structure is ⌘F12: its own action since 0.8.4)
@@ -126,11 +135,26 @@ const JETBRAINS: &[(&str, &[&str])] = &[
     // ⌘[ / ⌘] as in IntelliJ (the web view keeps them for its own pages)
     ("Back", &["meta+[", "meta+alt+left"]), ("Forward", &["meta+]", "meta+alt+right"]),
     ("QuickJavaDoc", &["ctrl+j", "f1"]), ("CodeCompletion", &["ctrl+space", "alt+escape"]),
-    ("FindUsages", &["alt+f7", "ctrl+alt+u"]), ("RenameElement", &["shift+f6", "ctrl+alt+n"]), ("GotoNextError", &["f2", "ctrl+alt+e"]), ("GotoPreviousError", &["shift+f2", "ctrl+alt+shift+e"]),
+    ("FindUsages", &["alt+f7", "ctrl+alt+u"]), ("RenameElement", &["shift+f6", "ctrl+alt+shift+r"]), ("GotoNextError", &["f2", "ctrl+alt+e"]), ("GotoPreviousError", &["shift+f2", "ctrl+alt+shift+e"]),
     ("ActivateTerminalToolWindow", &["alt+f12", "ctrl+`"]), ("Tern.ToggleClaude", &["meta+escape", "meta+2"]),
     // (0.9.1) IntelliJ's macOS keymap: Debug is ⌃D (Run ⌃R)
     ("Debug", &["ctrl+d", "ctrl+alt+d"]), ("TypeHierarchy", &["ctrl+h"]),
+    // (0.18.2) ⌘N is Generate, as there (in the file tree it is a new file); Tern's own New File… and New Claude Session have others
+    ("Generate", &["meta+n", "ctrl+enter"]), ("OverrideMethods", &["ctrl+o"]), ("Inline", &["meta+alt+n"]), ("EditorStartNewLine", &["shift+enter"]), ("Tern.NewFile", &["ctrl+alt+n"]), ("Tern.NewSession", &["ctrl+meta+n"]),
     // (add a cursor: also double-tap ⌥ and hold it, then ↑ / ↓)
+];
+/// (0.18.2) JetBrains' other Mac keymap, "IntelliJ IDEA Classic" (its file is "Mac OS X"; the same in all of its editors, so one
+/// set for every language). A key macOS keeps for itself is left out (⌃← / ⌃→ tabs, ⌃↑ / ⌃↓ methods) and the other JetBrains
+/// set's is there. Where one of its keys was Tern's own, the editor's wins and Tern's action has another.
+const JETBRAINS_CLASSIC: &[(&str, &[&str])] = &[
+    ("GotoFile", &["meta+shift+n"]), ("GotoClass", &["meta+n"]), ("GotoSymbol", &["meta+alt+shift+n"]), ("FindInPath", &["ctrl+shift+f"]), ("ReplaceInPath", &["ctrl+shift+r"]), ("Find", &["meta+f", "alt+f3"]), ("GotoLine", &["meta+g"]),
+    ("EditorDeleteLine", &["meta+y"]), ("EditorSelectWord", &["meta+w"]), ("EditorUnSelectWord", &["meta+shift+w"]), ("CloseContent", &["meta+f4", "ctrl+alt+w"]), ("CommentByBlockComment", &["ctrl+shift+/", "meta+shift+/"]),
+    ("OptimizeImports", &["meta+alt+o"]), ("QuickImplementations", &["meta+shift+i", "alt+space"]), ("ToggleBookmark", &["f11", "ctrl+alt+m"]), ("ShowBookmarks", &["shift+f11", "meta+2", "ctrl+alt+shift+m"]),
+    ("QuickJavaDoc", &["ctrl+j"]), ("CodeCompletion", &["ctrl+space", "alt+escape"]), ("FindUsages", &["alt+f7", "ctrl+alt+u"]), ("RenameElement", &["shift+f6", "ctrl+alt+shift+r"]), ("GotoNextError", &["f2", "ctrl+alt+e"]), ("GotoPreviousError", &["shift+f2", "ctrl+alt+shift+e"]),
+    ("Debug", &["shift+f9", "ctrl+alt+d"]), ("Resume", &["f9", "meta+alt+r"]), ("Rerun", &["ctrl+f5", "ctrl+alt+r"]), ("Tern.Run", &["shift+f10", "ctrl+r"]), ("AddCursorAbove", &["ctrl+alt+up"]), ("AddCursorBelow", &["ctrl+alt+down"]),
+    ("Generate", &["ctrl+n", "ctrl+enter"]), ("ImplementMethods", &["meta+i"]), ("OverrideMethods", &["meta+o"]), ("Inline", &["meta+alt+n"]), ("TypeHierarchy", &["ctrl+h"]), ("EditorStartNewLine", &["shift+enter"]),
+    ("ActivateTerminalToolWindow", &["alt+f12", "ctrl+alt+`"]), ("Tern.ToggleTheme", &["ctrl+`"]), ("Tern.ToggleClaude", &["meta+escape"]), ("Tern.Agents", &["ctrl+meta+a"]), ("Tern.Inbox", &["ctrl+meta+i"]),
+    ("Tern.NewSession", &["ctrl+meta+n"]), ("Tern.NewFile", &["ctrl+alt+n"]), ("Tern.SwitchProject", &["ctrl+meta+p"]), ("Tern.MoveTabToNewWindow", &["ctrl+alt+shift+n"]),
 ];
 const SUBLIME: &[(&str, &[&str])] = &[
     ("GotoFile", &["meta+p", "meta+t"]), ("GotoAction", &["meta+shift+p"]), ("GotoClass", &[]), ("GotoSymbol", &["meta+shift+r"]), ("FileStructurePopup", &["meta+r", "ctrl+alt+f"]), ("Tern.OpenFolder", &["meta+o"]),
@@ -149,6 +173,8 @@ const SUBLIME: &[(&str, &[&str])] = &[
     ("Switcher", &["ctrl+tab", "ctrl+shift+tab"]), ("ReopenClosedTab", &["meta+shift+t"]), ("GotoTest", &[]), ("RecentLocations", &[]),
     ("SplitVertically", &["meta+alt+2"]), ("SplitHorizontally", &["meta+alt+shift+2"]), ("Unsplit", &["meta+alt+1"]), ("EditorAddCaretPerSelectedLine", &["meta+shift+l"]),
     ("OptimizeImports", &[]), ("QuickImplementations", &[]), ("EditorToggleCase", &[]), ("Tern.Transpose", &["ctrl+t"]), ("HideAllWindows", &[]), ("ToggleBookmark", &[]), ("ShowBookmarks", &[]),
+    // (0.18.2) ⌘⏎ / ⌘⇧⏎ start a line below / above, as there; ⌘U is the cursor's undo there
+    ("EditorStartNewLineBefore", &["meta+shift+enter"]), ("EditorCompleteStatement", &["ctrl+shift+enter"]), ("GotoSuperMethod", &["ctrl+meta+u"]), ("MethodUp", &["ctrl+alt+up"]), ("MethodDown", &["ctrl+alt+down"]),
 ];
 const ZED: &[(&str, &[&str])] = &[
     ("Tern.ZoomIn", &["meta+="]), ("Tern.ZoomOut", &["meta+-"]), ("Tern.ZoomReset", &["meta+0"]),
@@ -167,6 +193,8 @@ const ZED: &[(&str, &[&str])] = &[
     ("SplitVertically", &["meta+\\"]), ("SplitHorizontally", &["meta+k down"]),
     ("CommentByBlockComment", &["alt+shift+a"]), ("SelectAllOccurrences", &["meta+shift+l"]), ("EditorAddCaretPerSelectedLine", &[]), ("OptimizeImports", &["alt+shift+o"]),
     ("QuickImplementations", &[]), ("EditorToggleCase", &[]), ("Tern.Transpose", &["ctrl+t"]), ("HideAllWindows", &["shift+escape"]), ("ToggleBookmark", &[]), ("ShowBookmarks", &[]),
+    // (0.18.2) ⌘⏎ / ⌘⇧⏎ start a line below / above, as there; ⌘U is the cursor's undo there
+    ("EditorStartNewLineBefore", &["meta+shift+enter"]), ("EditorCompleteStatement", &["ctrl+shift+enter"]), ("GotoSuperMethod", &["ctrl+meta+u"]),
 ];
 
 /// (0.9.1) The ⌃-letter keys of macOS's (and Emacs') text editing (⌃A line start, ⌃B / ⌃F back / forward, ⌃D delete
@@ -264,7 +292,7 @@ pub fn to_gpui(combo: &str) -> Option<String> {
 pub fn label(combo: &str) -> String {
     if combo == "shift shift" { return "⇧⇧".into() }
     if combo == "meta shift shift" { return "⌘⇧⇧".into() }
-    combo.split_whitespace().map(|s| s.split('+').map(|p| match p { "ctrl" => "⌃".into(), "alt" => "⌥".into(), "shift" => "⇧".into(), "meta" => "⌘".into(), "backspace" => "⌫".into(), "enter" => "⏎".into(), "up" => "↑".into(), "down" => "↓".into(), "left" => "←".into(), "right" => "→".into(), "escape" => "⎋".into(), "space" => "Space".into(), "tab" => "⇥".into(), k => k.to_uppercase() }).collect::<String>()).collect::<Vec<_>>().join(" ")
+    combo.split_whitespace().map(|s| s.split('+').map(|p| match p { "ctrl" => "⌃".into(), "alt" => "⌥".into(), "shift" => "⇧".into(), "meta" => "⌘".into(), "backspace" => "⌫".into(), "enter" => "⏎".into(), "up" => "↑".into(), "down" => "↓".into(), "left" => "←".into(), "right" => "→".into(), "escape" => "⎋".into(), "space" => "Space".into(), "tab" => "⇥".into(), "delete" => "⌦".into(), k => k.to_uppercase() }).collect::<String>()).collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -364,7 +392,7 @@ mod tests {
             // (Tern classic is exactly the keys before presets: its F-key actions are reached by Find Action and the menus)
             if *p != "classic" { for a in &m { if a.keys.iter().any(|k| is_fkey(k)) { assert!(a.keys.iter().any(|k| !is_fkey(k)), "{name}: {} has only F-keys", a.id); } } }
             for (id, _) in table.iter() { assert!(DEFAULTS.iter().any(|d| d.0 == *id), "{name}: unknown action {id}"); }
-            if ["vscode", "jetbrains"].contains(p) { assert!(holder(&m, "meta+`").is_none(), "{name}: ⌘` is the system's"); }
+            if ["vscode", "jetbrains", "jetbrains-classic"].contains(p) { assert!(holder(&m, "meta+`").is_none(), "{name}: ⌘` is the system's"); }
         }
     }
     /// (0.9.1) ⌃D started debugging in Tern classic (and Sublime's preset), so it no longer deleted forward in the
@@ -373,7 +401,7 @@ mod tests {
     #[test]
     fn text_ctrl_keys_stay_text_keys() {
         let old: HashSet<String> = BEFORE_PRESETS.iter().flat_map(|(_, ks)| ks.iter().map(|k| canon(k))).collect();
-        let own: &[(&str, &str, &str)] = &[("jetbrains", "ctrl+d", "Debug"), ("jetbrains", "ctrl+h", "TypeHierarchy"), ("vscode", "ctrl+t", "Tern.Transpose"), ("sublime", "ctrl+t", "Tern.Transpose"), ("zed", "ctrl+t", "Tern.Transpose")];
+        let own: &[(&str, &str, &str)] = &[("jetbrains", "ctrl+d", "Debug"), ("jetbrains", "ctrl+h", "TypeHierarchy"), ("jetbrains", "ctrl+o", "OverrideMethods"), ("jetbrains-classic", "ctrl+n", "Generate"), ("jetbrains-classic", "ctrl+h", "TypeHierarchy"), ("vscode", "ctrl+t", "Tern.Transpose"), ("sublime", "ctrl+t", "Tern.Transpose"), ("zed", "ctrl+t", "Tern.Transpose")];
         for (p, name, _) in PRESETS {
             let m = build_for(p, &HashMap::new());
             for k in TEXT_CTRL_KEYS {
@@ -411,6 +439,27 @@ mod tests {
         let c = build_for("classic", &HashMap::new());
         for (id, want) in [("ReopenClosedTab", vec![]), ("Switcher", vec!["ctrl+tab", "ctrl+shift+tab"]), ("RecentLocations", vec!["meta+shift+e"]), ("GotoTest", vec!["meta+shift+t"]), ("ToggleBookmark", vec!["f3", "ctrl+alt+m"]), ("HideAllWindows", vec!["meta+shift+f12", "ctrl+alt+z"])] {
             assert_eq!(key_of(&c, id), want, "classic {id}");
+        }
+    }
+    /// (0.18.2) The commands on code have a key in every set, and a second one without an F-key or the ⌦ many keyboards lack.
+    #[test]
+    fn every_command_on_code_has_a_key_in_every_set() {
+        for (p, name, _) in PRESETS { let m = build_for(p, &HashMap::new());
+            for id in ["Generate", "ImplementMethods", "OverrideMethods", "ExtractMethod", "IntroduceVariable", "Inline", "Move", "SafeDelete", "CopyReference", "GotoSuperMethod", "TypeHierarchy", "ActivateStructureToolWindow", "ShowUsages", "EditorCompleteStatement", "EditorStartNewLine", "EditorStartNewLineBefore", "MethodUp", "MethodDown", "Tern.OpenFile", "Tern.NewFile", "Tern.NewSession"] {
+                assert!(key_of(&m, id).iter().any(|k| !is_fkey(k) && !k.ends_with("+delete")), "{name}: {id} has {:?}", key_of(&m, id)); } }
+    }
+    /// The Classic set of JetBrains' editors: every action the two share has the keys of its file ("Mac OS X" and what that takes
+    /// from "$default"), but for the ones macOS keeps.
+    #[test]
+    fn the_jetbrains_classic_set_has_that_keymaps_keys() {
+        let m = build_for("jetbrains-classic", &HashMap::new());
+        for (k, id) in [("meta+n", "GotoClass"), ("meta+shift+n", "GotoFile"), ("meta+alt+shift+n", "GotoSymbol"), ("ctrl+shift+f", "FindInPath"), ("ctrl+shift+r", "ReplaceInPath"), ("meta+f", "Find"), ("alt+f3", "Find"), ("meta+r", "Replace"), ("meta+g", "GotoLine"), ("meta+/", "CommentByLineComment"), ("ctrl+shift+/", "CommentByBlockComment"), ("meta+shift+/", "CommentByBlockComment"),
+            ("meta+d", "EditorDuplicate"), ("meta+y", "EditorDeleteLine"), ("meta+w", "EditorSelectWord"), ("meta+shift+w", "EditorUnSelectWord"), ("ctrl+g", "SelectNextOccurrence"), ("alt+shift+up", "MoveLineUp"), ("alt+shift+down", "MoveLineDown"), ("meta+shift+up", "MoveStatementUp"), ("ctrl+shift+j", "EditorJoinLines"), ("meta+-", "CollapseRegion"), ("meta+=", "ExpandRegion"), ("meta+s", "SaveAll"), ("meta+f4", "CloseContent"),
+            ("meta+alt+left", "Back"), ("meta+alt+right", "Forward"), ("meta+b", "GotoDeclaration"), ("meta+alt+b", "GotoImplementation"), ("ctrl+shift+b", "GotoTypeDeclaration"), ("alt+f7", "FindUsages"), ("meta+alt+f7", "ShowUsages"), ("shift+f6", "RenameElement"), ("f6", "Move"), ("meta+delete", "SafeDelete"), ("meta+p", "ParameterInfo"), ("ctrl+j", "QuickJavaDoc"), ("ctrl+space", "CodeCompletion"), ("meta+alt+l", "ReformatCode"), ("meta+alt+o", "OptimizeImports"),
+            ("f2", "GotoNextError"), ("shift+f2", "GotoPreviousError"), ("meta+1", "ActivateProjectToolWindow"), ("meta+2", "ShowBookmarks"), ("meta+5", "ActivateDebugToolWindow"), ("meta+6", "ActivateProblemsViewToolWindow"), ("meta+7", "ActivateStructureToolWindow"), ("alt+f12", "ActivateTerminalToolWindow"), ("ctrl+tab", "Switcher"), ("meta+e", "RecentFiles"), ("meta+shift+a", "GotoAction"), ("meta+f12", "FileStructurePopup"), ("alt+enter", "ShowIntentionActions"),
+            ("ctrl+alt+h", "CallHierarchy"), ("ctrl+h", "TypeHierarchy"), ("meta+shift+i", "QuickImplementations"), ("meta+shift+u", "EditorToggleCase"), ("meta+shift+t", "GotoTest"), ("f11", "ToggleBookmark"), ("shift+f11", "ShowBookmarks"), ("meta+j", "InsertLiveTemplate"), ("meta+alt+t", "SurroundWith"), ("ctrl+n", "Generate"), ("ctrl+enter", "Generate"), ("meta+i", "ImplementMethods"), ("meta+o", "OverrideMethods"), ("meta+alt+m", "ExtractMethod"), ("meta+alt+v", "IntroduceVariable"), ("meta+alt+n", "Inline"), ("meta+u", "GotoSuperMethod"),
+            ("shift+f9", "Debug"), ("f9", "Resume"), ("f8", "StepOver"), ("f7", "StepInto"), ("shift+f8", "StepOut"), ("meta+f2", "Stop"), ("ctrl+f5", "Rerun"), ("meta+f8", "ToggleLineBreakpoint"), ("alt+f8", "EvaluateExpression"), ("shift+f10", "Tern.Run"), ("meta+shift+enter", "EditorCompleteStatement"), ("shift+enter", "EditorStartNewLine"), ("meta+alt+enter", "EditorStartNewLineBefore"), ("meta+alt+shift+c", "CopyReference"), ("ctrl+`", "Tern.ToggleTheme")] {
+            assert_eq!(holder(&m, k), Some(id), "{k}");
         }
     }
     #[test]

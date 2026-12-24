@@ -61,7 +61,7 @@ impl Workspace {
         if self.wins.drag.is_idle() && self.project().is_some_and(|p| p.editor_split.is_some()) { if let Some(p) = self.project_mut() { if ex::normalize(p) { self.persist(); } } }
         // a panel shown again while they were hidden: Hide All Panels is over (the rest stays as it is)
         if self.editx.zen.is_some() && (self.saved.show_tree || self.show_claude || self.show_term) { self.editx.zen = None; }
-        self.bm_sync(cx);
+        self.bm_sync(cx); self.structure_frame(cx);
     }
 
     // -------------------------------------------------------------------------------------------- dispatch

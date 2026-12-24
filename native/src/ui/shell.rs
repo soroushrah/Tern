@@ -866,6 +866,7 @@ impl Workspace {
         cx.notify();
     }
     /// The file tree is shown, in place of the view that is on.
+    pub fn tree_shown(&self) -> bool { self.saved.show_tree && self.center == Center::Editor }
     pub fn show_tree(&mut self) { self.center = Center::Editor; self.saved.show_tree = true; }
 
     /// Hide the open files and give Claude the middle, or bring them back.
@@ -1034,7 +1035,7 @@ impl Workspace {
             .on_drop(cx.listener(move |w, p: &gpui_kit::ExternalPaths, _, cx| { cx.stop_propagation(); let v: Vec<String> = p.paths().iter().map(|x| x.to_string_lossy().to_string()).collect(); w.files_drop(v, &root, cx); }))
             .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "tree" { cx.stop_propagation(); w.files_drag_move(d.id.split('\n').map(str::to_string).collect(), &root2, cx); } }));
         // (0.8.5) the project's packages are missing or out of date: one tap installs them (ui/pkgui.rs)
-        island(t).w(px(self.saved.layout.tree)).flex_none().child(header).children(self.deps_bar(t, cx)).child(body).children(self.git_note(t, cx)).children(self.files_footer(t, cx)).into_any_element()
+        island(t).w(px(self.saved.layout.tree)).flex_none().child(header).children(self.deps_bar(t, cx)).child(body).children(self.structure_panel(t, cx)).children(self.git_note(t, cx)).children(self.files_footer(t, cx)).into_any_element()
     }
 
     /// (0.15.0) The tab bar of editor group `group` (the only one when the editor is not split): every group's bar is
@@ -1106,10 +1107,10 @@ impl Workspace {
             .child(div().id(SharedString::from(format!("rz-wide-{which}"))).absolute().when(x, |d| d.top_0().bottom_0().left(px(-4.)).right(px(-4.)).cursor_col_resize()).when(!x, |d| d.left_0().right_0().top(px(-4.)).bottom(px(-4.)).cursor_row_resize())
                 // (the wide area takes the press itself: a child that sticks out does not widen its parent's)
                 .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| {
-                    let l = &w.saved.layout; let size = match which { "tree" => l.tree, "db" => l.db, "claude" => l.claude, "term" => l.term, _ => l.claude_h };
+                    let l = &w.saved.layout; let size = match which { "tree" => l.tree, "db" => l.db, "claude" => l.claude, "structure" => l.structure_h, "term" => l.term, _ => l.claude_h };
                     w.resizing = Some((which, if x { f32::from(e.position.x) } else { f32::from(e.position.y) }, size)); cx.stop_propagation(); w.redraw(OVER, cx); })))
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| {
-                let l = &w.saved.layout; let size = match which { "tree" => l.tree, "db" => l.db, "claude" => l.claude, "term" => l.term, _ => l.claude_h };
+                let l = &w.saved.layout; let size = match which { "tree" => l.tree, "db" => l.db, "claude" => l.claude, "structure" => l.structure_h, "term" => l.term, _ => l.claude_h };
                 w.resizing = Some((which, if x { f32::from(e.position.x) } else { f32::from(e.position.y) }, size)); cx.stop_propagation(); w.redraw(OVER, cx); }))
             .into_any_element()
     }
@@ -1120,7 +1121,7 @@ impl Workspace {
         let x = matches!(which, "tree" | "db" | "claude"); let p = if x { f32::from(pos.x) } else { f32::from(pos.y) };
         let d = (p - start) / z;
         let l = &mut self.saved.layout;
-        match which { "tree" => l.tree = (size + d).clamp(160., 520.), "db" => l.db = (size + d).clamp(200., 640.), "claude" => l.claude = (size - d).clamp(300., 720.), "term" => l.term = (size - d).clamp(100., 600.), _ => l.claude_h = (size - d).clamp(160., 700.) }
+        match which { "tree" => l.tree = (size + d).clamp(160., 520.), "db" => l.db = (size + d).clamp(200., 640.), "claude" => l.claude = (size - d).clamp(300., 720.), "structure" => l.structure_h = (size - d).clamp(80., 700.), "term" => l.term = (size - d).clamp(100., 600.), _ => l.claude_h = (size - d).clamp(160., 700.) }
         self.redraw(OVER, cx);
     }
     pub(crate) fn pick_folder(&mut self, cx: &mut Context<Self>) {
@@ -1401,7 +1402,7 @@ impl Workspace {
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.close_menus(cx) { w.redraw(OVER, cx); } }))
             .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(|w, _, _, cx| { if w.chat.sess_menu.take().is_some() | w.proj_menu.take().is_some() | w.wins.tab_menu.take().is_some() | w.opener.pop.take().is_some() { w.redraw(OVER, cx); } }))
             .on_scroll_wheel(cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() { w.redraw(OVER, cx); } }))
-            .on_action(cx.listener(|w, _: &Save, window, cx| { w.act_in(window, cx); w.save_active(cx); }))
+            .on_action(cx.listener(|w, _: &Save, window, cx| { w.act_in(window, cx); if w.center == Center::Database { cx.propagate(); return } w.save_active(cx); }))
             // (0.18.2) files dropped where no other place takes them (ui/drops.rs)
             .on_drop(cx.listener(|w, p: &gpui_kit::ExternalPaths, window, cx| { let v: Vec<String> = p.paths().iter().map(|x| x.to_string_lossy().to_string()).collect(); let own = crate::ui::dragout::is_own(&v); w.dropped(&crate::ui::drops::Place::Open(None), v, own, window, cx); }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleClaude, window, cx| { w.act_in(window, cx); { w.show_claude = !w.show_claude; cx.notify(); }; }))

@@ -20,6 +20,7 @@ mod core;
 #[cfg(all(test, feature = "ui"))] mod uitests_light;
 #[cfg(all(test, feature = "ui"))] mod uitests_picture;
 #[cfg(all(test, feature = "ui"))] mod uitests_drops;
+#[cfg(all(test, feature = "ui"))] mod uitests_codeacts;
 #[cfg(feature = "tour")] mod uitour;
 
 

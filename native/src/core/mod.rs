@@ -83,6 +83,7 @@ pub mod server;
 pub mod server_svc;
 pub mod serversetup;
 pub mod browser;
+pub mod codeacts;
 pub mod codespaces;
 pub mod github;
 // (0.9.1) debugging: the DAP client and sessions (dap.rs), the debuggers and launch configurations (dap_adapters.rs)

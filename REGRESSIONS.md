@@ -97,3 +97,4 @@ Only bugs a new feature can bring back, one short line each. A bug that its own 
 66. A project in a subfolder gets its own helper there, with its own packages and environment.
 67. The helper someone has stays, and is never written over, until they choose another.
 68. A rename, quick fix or file move changes all its files or none, with one Undo.
+69. ⌘S and ⌘⏎ in a database console save and run its query in every key set.

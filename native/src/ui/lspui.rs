@@ -147,22 +147,21 @@ impl CodeActionProvider for Provider {
     fn id(&self) -> SharedString { "tern-lsp".into() }
     /// The server's quick fixes and refactorings for the selection (or the cursor), with the problems there.
     fn code_actions(&self, _state: Entity<EditorState>, range: std::ops::Range<usize>, window: &mut Window, cx: &mut App) -> Task<anyhow::Result<Vec<CodeAction>>> {
-        let (Some(lang_id), Some(soon)) = (self.lang_id, self.hub.server_soon(&self.root, &self.path, &self.tx)) else { return Task::ready(Ok(vec![])) };
+        let asked = crate::ui::codeacts::asked(); let family = asked.as_ref().and_then(|a| a.family());
+        let (Some(lang_id), Some(soon)) = (self.lang_id, self.hub.server_soon(&self.root, &self.path, &self.tx)) else { let _ = self.ws.update(cx, |w, cx| crate::ui::codeacts::told(&asked, &Ok(0), w, window, cx)); return Task::ready(Ok(vec![])) };
         let text = _state.read(cx).text().clone();
         let (a, b) = (lsp_pos(&text, range.start), lsp_pos(&text, range.end));
         // the problems on those lines go with the question (a server offers fixes for them)
         let diags: Vec<lsp_types::Diagnostic> = self.hub.file_diags(&self.path).into_iter().filter(|d| d.range.start.line <= b.line && d.range.end.line >= a.line).collect();
         let (path, t, ws) = (self.path.clone(), text_now(&text), self.ws.clone());
-        // (0.9.1) the file's other helpers (Ruff) answer too (ui/langextra.rs): "No quick fixes" only when none of them does
-        let extras = !self.hub.extras(&self.root, &self.path, &self.tx).is_empty();
         window.spawn(cx, async move |cx| {
             let ask = cx.background_executor().spawn(async move {
                 let srv = soon.get().await.ok_or_else(|| anyhow::anyhow!("no language server"))?;
-                let v = srv.ask(&path, lang_id, &t, "textDocument/codeAction", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "range": {"start": a, "end": b}, "context": {"diagnostics": diags, "triggerKind": 1}})).await.map_err(|e| anyhow::anyhow!(e))?;
-                Ok(code_actions_of(&v))
+                actions_of(&srv, &path, lang_id, &t, a, b, &diags, family).await.map_err(|e| anyhow::anyhow!(e))
             });
-            let list: anyhow::Result<Vec<CodeAction>> = ask.await;
-            if !extras && list.as_ref().map(|l| l.is_empty()).unwrap_or(true) { let msg = match &list { Err(e) => e.to_string(), _ => "No quick fixes here".to_string() }; let _ = cx.update(|_, cx| ws.update(cx, |w, cx| w.flash(&msg, cx))); }
+            let list: anyhow::Result<Vec<CodeAction>> = ask.await.map(|l: Vec<CodeAction>| match &asked { Some(a) => a.wanted(l), None => l });
+            // (0.9.1) the file's other helpers (Ruff) answer too (ui/langextra.rs): "No quick fixes" only when none of them has any
+            let n = list.as_ref().map(|l| l.len()).map_err(|e| e.to_string()); let _ = cx.update(|window, cx| ws.update(cx, |w, cx| crate::ui::codeacts::told(&asked, &n, w, window, cx)));
             list
         })
     }
@@ -184,6 +183,14 @@ impl CodeActionProvider for Provider {
             Ok(())
         })
     }
+}
+/// An engine's actions at a place. A family of them is asked for by its kinds first (some engines work those out only then); nothing
+/// of it: whatever it has there (others name no kinds).
+#[allow(clippy::too_many_arguments)]
+pub async fn actions_of(srv: &lsp::Server, path: &str, lang_id: &'static str, t: &lsp::Text, a: lsp_types::Position, b: lsp_types::Position, diags: &[lsp_types::Diagnostic], family: Option<crate::core::codeacts::Family>) -> Result<Vec<CodeAction>, String> {
+    let ask = |only: Option<&[&str]>| { let mut c = json!({"diagnostics": diags, "triggerKind": 1}); if let Some(o) = only { c["only"] = json!(o); } srv.ask(path, lang_id, t, "textDocument/codeAction", json!({"textDocument": {"uri": lsp::uri_of(path)}, "range": {"start": a, "end": b}, "context": c})) };
+    if let Some(f) = family && let Ok(v) = ask(Some(f.kinds())).await { let l = code_actions_of(&v); if l.iter().any(|x| f.takes(&x.title, x.kind.as_ref().map_or("", |k| k.as_str()))) { return Ok(l) } }
+    Ok(code_actions_of(&ask(None).await?))
 }
 /// A `textDocument/codeAction` answer (actions and bare commands) as actions the editor's menu lists.
 pub fn code_actions_of(v: &Value) -> Vec<CodeAction> {
@@ -248,7 +255,10 @@ impl Workspace {
     /// A list of places (definitions, usages, implementations) in the search popup's Text tab, with each line's text
     /// (an open file's from its editor, the others read where they are, off the window's thread).
     /// `note`: said above it.
-    pub fn show_places(&mut self, note: Option<String>, places: Vec<Spot>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn show_places(&mut self, note: Option<String>, places: Vec<Spot>, window: &mut Window, cx: &mut Context<Self>) { self.show_places_ask(note, None, places, window, cx) }
+    /// The same with a button by the note (Safe Delete's "Delete Anyway").
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn show_places_ask(&mut self, note: Option<String>, ask_for: Option<(&'static str, Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>)>, places: Vec<Spot>, window: &mut Window, cx: &mut Context<Self>) {
         let mut texts: Vec<Option<String>> = places.iter().map(|(p, l, _)| self.editors.docs.get(p).map(|d| d.state.read(cx).text().slice_line(*l as usize).to_string().trim().chars().take(300).collect())).collect();
         let ask: Vec<(String, usize)> = places.iter().zip(&texts).filter(|(_, t)| t.is_none()).map(|((p, l, _), _)| (p.clone(), *l as usize + 1)).collect();
         cx.spawn_in(window, async move |w, cx| {
@@ -257,7 +267,7 @@ impl Workspace {
             for t in texts.iter_mut() { if t.is_none() { *t = Some(got.next().unwrap_or_default()); } }
             let _ = w.update_in(cx, |w, window, cx| {
                 w.open_overlay("search", window, cx);
-                if let Some(o) = w.overlay.as_mut() { o.tab = "text".into(); o.fixed = true; o.sr.note = note;
+                if let Some(o) = w.overlay.as_mut() { o.tab = "text".into(); o.fixed = true; o.sr.note = note; o.sr.ask = ask_for;
                     o.hits = places.iter().zip(texts).map(|((p, l, c), t)| json!({"path": p, "line": *l as usize + 1, "col": *c as usize + 1, "text": t.unwrap_or_default()})).collect(); }
                 cx.notify();
             });

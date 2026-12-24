@@ -29,7 +29,7 @@ The file tree (left of the editor) shows the project's folders and files and is 
 
 These act on the selected files while the tree has keyboard focus:
 - ⌘C Copy, ⌘X Cut, ⌘V Paste (into the selected folder, or the selected file's folder, or the project root), ⌘Z puts back the last batch moved to the Trash. These keys are fixed.
-- The shortcut actions "Duplicate Line (in the file tree: the files)" (default ⌘D), "Delete Line (in the file tree: files to the Trash)" (default ⌘⌫) and "Rename (symbol, or a file in the tree)" (default ⇧F6) act on files when the tree has focus: Duplicate duplicates the first selected file or folder, Delete Line moves the selection to the Trash (with the same checks as the menu), Rename starts renaming (one item only). Their keys follow the user's shortcut settings, and the right-click menu shows the current key.
+- The shortcut actions "Duplicate Line (in the file tree: the files)" (default ⌘D), "Delete Line (in the file tree: files to the Trash)" (default ⌘⌫) and "Rename (symbol, or a file in the tree)" (default ⇧F6) act on files when the tree has focus: Duplicate duplicates the first selected file or folder, Delete Line moves the selection to the Trash (with the same checks as the menu), Rename starts renaming (one item only). (0.18.2) "Generate…" (a new file there), "Move…" (Move to…), "Safe Delete" (to the Trash) and "Copy Reference" (the path) act on the tree's files too, and ⌘⌫ deletes files in the tree in every preset. Their keys follow the user's shortcut settings, and the right-click menu shows the current key.
 
 ## By touch (0.7.2)
 

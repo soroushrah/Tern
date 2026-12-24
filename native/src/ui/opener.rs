@@ -355,8 +355,8 @@ pub fn editor_menu(mut menu: gpui_component::native_menu::NativeMenu, state: &gp
     let s = state.read(cx); let spell = s.context_menu_misspelling(cx); let caps = s.context_menu_capabilities();
     menu = gpui_component::input::spelling_context_menu(menu, spell.as_ref());
     // where the name goes and what can be done with it, as the menu bar has it; what the file's engine cannot do is not there
-    let read = caps.is_readonly(); let ids: Vec<(&'static str, &'static str)> = [("Go to Definition", "GotoDeclaration"), ("Peek Definition", "QuickImplementations"), ("Go to Type", "GotoTypeDeclaration"), ("Go to Implementation", "GotoImplementation"), ("Find Usages", "FindUsages"), ("Rename…", "RenameElement"), ("Quick Fix…", "ShowIntentionActions")].into_iter()
-        .filter(|(_, id)| !(read && matches!(*id, "RenameElement" | "ShowIntentionActions")) && offered(id, path, cx)).collect();
+    let read = caps.is_readonly(); let ids: Vec<(&'static str, &'static str)> = [("Go to Definition", "GotoDeclaration"), ("Peek Definition", "QuickImplementations"), ("Go to Type", "GotoTypeDeclaration"), ("Go to Implementation", "GotoImplementation"), ("Go to Super", "GotoSuperMethod"), ("Find Usages", "FindUsages"), ("Rename…", "RenameElement"), ("Quick Fix…", "ShowIntentionActions"), ("Generate…", "Generate"), ("Extract Method…", "ExtractMethod"), ("Extract Variable…", "IntroduceVariable"), ("Safe Delete", "SafeDelete"), ("Copy Reference", "CopyReference")].into_iter()
+        .filter(|(_, id)| !(read && matches!(*id, "RenameElement" | "ShowIntentionActions" | "Generate" | "SafeDelete" | "ExtractMethod" | "IntroduceVariable")) && offered(id, path, cx)).collect();
     for (label, id) in ids { menu = menu.menu(label, Box::new(crate::ui::actions::RunAction { id: id.into() })); }
     gpui_component::input::default_context_menu(menu.separator(), caps.code_editor(false))
 }

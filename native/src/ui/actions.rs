@@ -23,13 +23,17 @@ pub const EDITOR_IDS: [&str; 32] = ["QuickJavaDoc", "Find", "Replace", "GotoLine
 /// Bind the keymap: editor commands inside the code editor; the rest everywhere (and inside the editor too, so its
 /// own keys never hide one of yours).
 /// Editor shortcuts that also act in the file tree (on the selected files).
-pub const TREE_IDS: [&str; 3] = ["EditorDuplicate", "EditorDeleteLine", "RenameElement"];
+pub const TREE_IDS: [&str; 7] = ["EditorDuplicate", "EditorDeleteLine", "RenameElement", "Generate", "Move", "SafeDelete", "CopyReference"];
+/// ⌘⌫ in the file tree puts files in the Trash, as in Finder, whatever deletes a line.
+const TREE_DELETE: &str = "meta+backspace";
+/// Whether a command belongs to the code editor.
+pub fn of_editor(id: &str) -> bool { EDITOR_IDS.contains(&id) || crate::ui::editx::EDITOR_IDS.contains(&id) || crate::ui::codeacts::EDITOR_IDS.contains(&id) }
 const IN_PREVIEW: &str = "Input && mode == editor > TextView";
 pub fn bind(cx: &mut App, map: &[keymap::Action]) {
     let mut b = vec![]; let mut shortcuts = vec![];
     for a in map { for k in &a.keys { let Some(ks) = keymap::to_gpui(k) else { continue }; let ks: &'static str = Box::leak(ks.into_boxed_str());
         if a.id != "ActivateTerminalToolWindow" && !keymap::is_chord(k) { shortcuts.push(ks); }
-        let editor = EDITOR_IDS.contains(&a.id) || crate::ui::editx::EDITOR_IDS.contains(&a.id);
+        let editor = of_editor(a.id);
         b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, Some("Input && mode == editor")));
         if !editor { b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, None)); }
         // (a click in a Markdown preview: its text has the keyboard, and a web page's ⌘R / ⌘L / ⌘D would come first)
@@ -37,6 +41,7 @@ pub fn bind(cx: &mut App, map: &[keymap::Action]) {
         // the file tree: Duplicate, Delete and Rename act on the selected files
         if TREE_IDS.contains(&a.id) { b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, Some("FileTree"))); }
     } }
+    if let Some(ks) = keymap::to_gpui(TREE_DELETE) { b.push(KeyBinding::new(Box::leak(ks.into_boxed_str()), RunAction { id: "EditorDeleteLine".into() }, Some("FileTree"))); }
     cx.bind_keys(b);
     crate::ui::termsurface::bind_keys(cx, &shortcuts);
 }
@@ -47,7 +52,7 @@ pub fn rebind(cx: &mut App, old: &[keymap::Action], new: &[keymap::Action]) {
     let mut b = vec![];
     for a in old { for k in &a.keys { if now.contains(k) { continue } let Some(ks) = keymap::to_gpui(k) else { continue }; let ks: &'static str = Box::leak(ks.into_boxed_str());
         b.push(KeyBinding::new(ks, gpui_kit::NoAction, Some("Input && mode == editor")));
-        b.push(KeyBinding::new(ks, gpui_kit::NoAction, if !EDITOR_IDS.contains(&a.id) && !crate::ui::editx::EDITOR_IDS.contains(&a.id) { None } else { Some(IN_PREVIEW) }));
+        b.push(KeyBinding::new(ks, gpui_kit::NoAction, if !of_editor(a.id) { None } else { Some(IN_PREVIEW) }));
         if TREE_IDS.contains(&a.id) { b.push(KeyBinding::new(ks, gpui_kit::NoAction, Some("FileTree"))); }
     } }
     cx.bind_keys(b);
@@ -85,7 +90,11 @@ impl Workspace {
         if self.tree_focus.is_focused(window) && self.files.edit.is_none() {
             match id {
                 "EditorDuplicate" => { self.files_duplicate(cx); return }
-                "EditorDeleteLine" => { let t = self.files_targets(); self.files_delete(t, false, cx); return }
+                // (the same things for files: a new one, move, delete with what mentions it shown first, the path)
+                "Generate" => { self.run_keymap_action("Tern.NewFile", window, cx); return }
+                "Move" => { let t = self.files_targets(); if !t.is_empty() { self.files_open_mover(t, window, cx); } return }
+                "CopyReference" => { let r = format!("{}/", self.root()); let t: Vec<String> = self.files_targets().iter().map(|p| p.strip_prefix(&r).unwrap_or(p).to_string()).collect(); if !t.is_empty() { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t.join("\n"))); self.flash("Relative path copied", cx); } return }
+                "EditorDeleteLine" | "SafeDelete" => { let t = self.files_targets(); self.files_delete(t, false, cx); return }
                 "RenameElement" => { if let [one] = self.files.sel.as_slice() { let p = one.clone(); self.files_start_rename(&p, window, cx); } return }
                 _ => {}
             }
@@ -98,7 +107,12 @@ impl Workspace {
         }
         // (0.14.0) Basic Completion in a database console
         if id == "CodeCompletion" && self.center == Center::Database { self.db_complete_now(window, cx); return }
-        if EDITOR_IDS.contains(&id) || crate::ui::editx::EDITOR_IDS.contains(&id) { if self.center == Center::Editor { if let Some((path, st)) = self.active_editor() { if self.md_cmd_in_preview(id, &path, &st, window, cx) { return } self.editor_cmd(id, &path, &st, window, cx); } } return }
+        if of_editor(id) {
+            if self.center == Center::Editor && let Some((path, st)) = self.active_editor() { if !self.md_cmd_in_preview(id, &path, &st, window, cx) { self.editor_cmd(id, &path, &st, window, cx); } }
+            // (another editor has the keyboard, a database's console: the key is its own)
+            else { cx.propagate(); }
+            return
+        }
         // the web view: ⌘W closes the page's tab
         if id == "CloseContent" && self.center == Center::Web { if let Some(t) = self.web_shown() { self.web_close(&t, cx); return } }
         let p = self.project().cloned();
@@ -109,7 +123,8 @@ impl Workspace {
             // Find / Replace in Files (⌘⇧F / ⌘⇧R): the selected text to find, in the tree's folder when it has the keyboard
             "FindInPath" | "ReplaceInPath" => { let scope = if self.tree_focus.is_focused(window) { self.project().and_then(|p| p.sel_dir.clone()) } else { None }; let sel = self.active_editor().map(|(_, st)| st.read(cx).selected_value().to_string()).filter(|s| !s.is_empty() && s.len() < 80 && !s.contains('\n'));
                 self.open_overlay("text", window, cx); if let Some(o) = self.overlay.as_mut() { o.scope = scope; o.sr.replacing = id == "ReplaceInPath"; } if let (Some(s), Some(i)) = (sel, self.overlay.as_ref().and_then(|o| o.input.clone())) { i.update(cx, |st, cx| { st.set_value(s, window, cx); st.select_all(window, cx); }); } self.search_query(cx); }
-            "SaveAll" => self.save_active(cx),
+            // (⌘S in a database console saves its query: ui/db.rs)
+            "SaveAll" => if self.center == Center::Database { cx.propagate() } else { self.save_active(cx) },
             "CloseContent" => { if let Some(a) = p.as_ref().and_then(|p| p.active.clone()) { self.close_tab(&a, cx); } }
             // (⌥-click on a tab's ✕ as well): by a tap from Find Action
             "CloseAllEditorsButActive" => { if let Some(a) = p.as_ref().and_then(|p| p.active.clone()) { self.close_other_tabs(&a, cx); } }
@@ -122,6 +137,7 @@ impl Workspace {
             "Tern.PreviousProject" | "Tern.NextProject" => self.cycle_project(id == "Tern.NextProject", window, cx),
             "Back" | "Forward" => self.nav_back(if id == "Back" { -1 } else { 1 }, window, cx),
             "ActivateProjectToolWindow" => self.toggle_tree(cx),
+            "ActivateStructureToolWindow" => self.toggle_structure(cx),
             "Tern.Agents" => self.toggle_view(Center::Agents, cx),
             "Synchronize" => { self.fs_resync(cx); self.flash("Reloaded from disk", cx); }
             "Tern.Inbox" => { self.agents.page = crate::ui::agents::Page::Inbox(None); self.open_agents(cx); }
@@ -295,7 +311,7 @@ impl Workspace {
     }
 
     pub(crate) fn editor_cmd(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
-
+        if self.codeacts_cmd(id, path, st, window, cx) { return }
         let text = st.read(cx).value().to_string(); let sel = st.read(cx).selected_range();
         let line_start = |o: usize| text[..o.min(text.len())].rfind('\n').map(|i| i + 1).unwrap_or(0);
         let line_end = |o: usize| text[o.min(text.len())..].find('\n').map(|i| o + i).unwrap_or(text.len());
@@ -363,7 +379,7 @@ impl Workspace {
             // (0.8.4, ui/langui.rs) text matches without a server; the file's structure; quick fixes; the type
             "FindUsages" => self.go(crate::core::lsp_ask::What::Usages, false, path, st, window, cx),
             "FileStructurePopup" => self.open_structure(window, cx),
-            "ShowIntentionActions" => self.context_actions(path, st, window, cx),
+            "ShowIntentionActions" => self.context_actions(None, path, st, window, cx),
             "GotoTypeDeclaration" => self.go(crate::core::lsp_ask::What::Type, false, path, st, window, cx),
             // (0.9.1, ui/langui.rs) who calls it, what it calls
             "CallHierarchy" | "TypeHierarchy" => self.hierarchy(id == "TypeHierarchy", path, st, window, cx),

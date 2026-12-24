@@ -113,7 +113,7 @@ static MOMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 fn moment() -> u64 { MOMENT.fetch_add(1, Ordering::Relaxed) }
 impl Text {
     pub fn of(rope: &Rope) -> Self { Self { s: Arc::new(Late { rope: rope.clone(), s: Default::default() }), n: moment() } }
-    #[cfg(test)] pub fn new(s: String) -> Self { Self::of(&Rope::from_str(&s)) }
+    pub fn new(s: String) -> Self { Self::of(&Rope::from_str(&s)) }
 }
 impl std::ops::Deref for Text { type Target = str; fn deref(&self) -> &str { self.s.s.get_or_init(|| self.s.rope.to_string()) } }
 /// What `sync` takes: a text of now, or one of a moment (`Text`).

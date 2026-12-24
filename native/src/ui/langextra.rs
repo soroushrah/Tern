@@ -2,7 +2,7 @@
 //! Python, Laravel LSP next to Intelephense for PHP), in the editor's Show Context Actions menu (⌥⏎ / ⌘.) with the
 //! main helper's: each action goes back to the helper that offered it (resolved, its command run there).
 use crate::core::lsp::{self, Event, Hub, Server};
-use crate::ui::lspui::{code_actions_of, lsp_pos};
+use crate::ui::lspui::lsp_pos;
 use crate::ui::shell::Workspace;
 use gpui_component::input::{CodeActionProvider, EditorState};
 use gpui_kit::{App, Entity, SharedString, Task, WeakEntity, Window};
@@ -26,23 +26,27 @@ impl CodeActionProvider for ExtraActions {
     fn id(&self) -> SharedString { "tern-lsp-extra".into() }
     fn code_actions(&self, state: Entity<EditorState>, range: std::ops::Range<usize>, window: &mut Window, cx: &mut App) -> Task<anyhow::Result<Vec<CodeAction>>> {
         let list: Vec<_> = self.hub.extras(&self.root, &self.path, &self.tx).into_iter().filter(|s| crate::core::lsp_ask::helps(s.group, "textDocument/codeAction")).collect();
-        if list.is_empty() { return Task::ready(Ok(vec![])) }
+        let asked = crate::ui::codeacts::asked(); let family = asked.as_ref().and_then(|a| a.family());
+        if list.is_empty() { let _ = self.ws.update(cx, |w, cx| crate::ui::codeacts::told(&asked, &Ok(0), w, window, cx)); return Task::ready(Ok(vec![])) }
         let text = state.read(cx).text().clone();
         let (a, b) = (lsp_pos(&text, range.start), lsp_pos(&text, range.end));
         let diags: Vec<lsp_types::Diagnostic> = self.hub.file_diags(&self.path).into_iter().filter(|d| d.range.start.line <= b.line && d.range.end.line >= a.line).collect();
         let (path, t, lang_id, from) = (self.path.clone(), crate::ui::lspui::text_now(&text), self.lang_id, self.from.clone());
-        let _ = &self.ws;
+        let ws = self.ws.clone();
         window.spawn(cx, async move |cx| {
-            cx.background_executor().spawn(async move {
+            let out: anyhow::Result<Vec<CodeAction>> = cx.background_executor().spawn(async move {
                 let mut out = vec![]; let mut by = vec![];
                 for s in list {
                     if !s.can("codeActionProvider") { continue }
-                    let Ok(v) = s.ask(&path, lang_id, &t, "textDocument/codeAction", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "range": {"start": a, "end": b}, "context": {"diagnostics": diags, "triggerKind": 1}})).await else { continue };
-                    for x in code_actions_of(&v) { by.push((x.title.clone(), s.clone())); out.push(x); }
+                    let Ok(l) = crate::ui::lspui::actions_of(&s, &path, lang_id, &t, a, b, &diags, family).await else { continue };
+                    for x in l { by.push((x.title.clone(), s.clone())); out.push(x); }
                 }
                 *from.lock().unwrap() = by;
                 Ok(out)
-            }).await
+            }).await;
+            let out = out.map(|l| match &asked { Some(a) => a.wanted(l), None => l }); let n = Ok(out.as_ref().map_or(0, |l| l.len()));
+            let _ = cx.update(|window, cx| ws.update(cx, |w, cx| crate::ui::codeacts::told(&asked, &n, w, window, cx)));
+            out
         })
     }
     fn perform_code_action(&self, _state: Entity<EditorState>, action: CodeAction, _push_to_history: bool, window: &mut Window, cx: &mut App) -> Task<anyhow::Result<()>> {

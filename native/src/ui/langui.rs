@@ -4,7 +4,7 @@
 //! commands that fall back without a helper (Find Usages as text matches, Reformat with the helper when the project
 //! has no formatter, Go to Type Declaration, Show Context Actions). The structure is read where the project is
 //! (core/outline.rs; another machine's file is outlined there), never on the window's thread.
-#[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER};
+#[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER, TREE};
 use crate::core::lsp::{self, Status};
 use crate::core::lsp_edit;
 use crate::core::outline::Item;
@@ -33,6 +33,8 @@ pub struct LangUi {
     pending: RefCell<HashSet<String>>,
     /// File Structure: which file it shows
     pub structure_of: Option<String>,
+    /// (0.18.2) the Structure panel (ui/codeacts.rs): its file and the entry at the cursor, as drawn
+    pub structure_at: Option<(String, Option<usize>)>, pub structure_scroll: gpui_kit::UniformListScrollHandle,
     /// the helpers' menu: each running helper's memory (KB), when read
     pub mem: HashMap<String, Option<u64>>,
     mem_at: Option<std::time::Instant>,
@@ -74,7 +76,7 @@ fn kind_letter(k: &str) -> (&'static str, u32) {
     match k { "class" | "record" => ("C", 0x6fa8ff), "interface" => ("I", 0x5fd3d0), "trait" => ("T", 0x5fd3d0), "enum" => ("E", 0xf2c76d), "struct" => ("S", 0x6fa8ff), "type" => ("T", 0x5fd3d0), "mod" => ("N", 0x98a0b0),
         "method" => ("m", 0xb794f6), "function" => ("f", 0xb794f6), "constant" => ("K", 0xf2b66d), "property" => ("p", 0x8fd19e), "macro" => ("M", 0xe08a63), "endpoint" => ("R", 0x5fcf9a), "heading" => ("#", 0x98a0b0), _ => ("·", 0x98a0b0) }
 }
-fn letter(k: &str, t: &Theme) -> gpui_kit::Div {
+pub(crate) fn letter(k: &str, t: &Theme) -> gpui_kit::Div {
     let (l, c) = kind_letter(k); let col: gpui_kit::Hsla = gpui_kit::rgb(c).into();
     let _ = t;
     div().w(px(18.)).h(px(16.)).flex_none().rounded(px(4.)).bg(col.opacity(0.15)).text_color(col).text_size(px(11.)).font_weight(FontWeight::BOLD).flex().items_center().justify_center().child(l)
@@ -147,7 +149,7 @@ impl Workspace {
                     let line = w.editors.docs.get(&path).map(|d| d.state.read(cx).cursor_position().line + 1).unwrap_or(1);
                     if let Some(o) = w.overlay.as_mut() { o.sel = items.iter().rposition(|i| i.line <= line && line <= i.end).unwrap_or(0); }
                 }
-                if !same { w.redraw(CENTER, cx); }
+                if !same { w.redraw(if w.saved.layout.structure { CENTER.and(TREE) } else { CENTER }, cx); }
                 // typed in meanwhile: read again, whether something draws it or not
                 if moved && w.lang.pending.borrow_mut().insert(path.clone()) { w.read_outline(path.clone(), true, cx); }
             });
@@ -432,11 +434,12 @@ impl Workspace {
     // ------------------------------------------------------------------------------------------- commands
     /// Show Context Actions (⌥⏎ / ⌘.): the language helper's quick fixes and refactorings at the cursor, in the
     /// editor's own menu (gpui-component's code actions).
-    pub fn context_actions(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
+    /// `family`: only those that do this (Generate…, Extract Method…: ui/codeacts.rs).
+    pub fn context_actions(&mut self, family: Option<crate::core::codeacts::Family>, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        if lsp::lang_info(path).is_none() { self.flash("No language helper for this file: no quick fixes here", cx); return }
+        if lsp::lang_info(path).is_none() { self.flash(if family.is_some() { "No language helper for this file" } else { "No language helper for this file: no quick fixes here" }, cx); return }
         if self.lsp.server(&root, path, &self.lsp_tx).is_none() { let t = if self.lsp.starting(&root, path) { "The language helper is starting… try again in a moment" } else { "The language helper is not running for this file (see the status bar)" }; self.flash(t, cx); return }
-        st.update(cx, |s, cx| s.focus(window, cx));
+        st.update(cx, |s, cx| s.focus(window, cx)); self.will_ask(family, path, st, cx);
         window.dispatch_action(Box::new(gpui_component::input::ToggleCodeActions), cx);
     }
     /// Reformat Code: the project's formatter (Pint, Prettier, ruff, rustfmt) when it has one; else the language

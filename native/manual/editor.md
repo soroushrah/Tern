@@ -393,7 +393,41 @@ A ▶ beside runnable code:
   method name".
 - (0.18.2) "Type Hierarchy" (⌃H in the JetBrains preset; Go menu; Find Action): with the cursor on a class, interface or type, what
   is made of it ("Subtypes") or what it is made of ("Supertypes"), as the same tree as Call Hierarchy. Offered where the helper
-  has it (gopls, Pyrefly, PHPantom, JDT LS, clangd…).
+  has it (gopls, Pyrefly, PHPantom, JDT LS, clangd…). In the other presets: ⌃⌥⇧H.
+- (0.18.2) "Go to Super" (⌘U in the JetBrains presets, ⌃⌘U elsewhere; Go menu; Find Action): from a method to the one it overrides
+  or implements, up through the classes and interfaces above (several: a list); on a class, to what it extends. "Nothing above
+  this" when there is none.
+- (0.18.2) "Show Usages" (⌥⌘F7 or ⌃⌥⇧U): the same list as Find Usages, for those who know that key.
+- (0.18.2) "Next Method" / "Previous Method" (⌃⇧↓ / ⌃⇧↑; Sublime Text ⌃⌥↓ / ⌃⌥↑; Go menu): the cursor to the next or previous
+  function or method. No language helper needed.
+
+## Commands that write code (0.18.2)
+
+All are in the Code menu, in Find Action and have a key in every preset (Settings → Shortcuts); the main ones are also in the
+editor's right-click menu.
+
+- "Generate…" (⌃⏎; ⌘N in JetBrains, ⌃N in JetBrains Classic; in the file tree: a new file), "Implement Methods…" (⌃I),
+  "Override Methods…" (⌃⇧O; ⌃O in JetBrains): a list at the cursor with only the language helper's actions of that kind
+  (constructor, getters, missing methods…); Enter or a tap applies one. "Extract Method…" (⌥⌘M), "Extract Variable…" (⌥⌘V) and
+  "Inline…" (⌃⌘I; ⌥⌘N in the JetBrains presets) work the same way on the selection. What is offered depends on the helper; none:
+  "Nothing to generate here", "Select the code to extract first" and the like.
+- "Move…" (F6 or ⌃⌘M): the helper's move actions for the name at the cursor; it has none: "Move to…" for the file.
+- "Safe Delete" (⌘⌦ or ⌃⌘⌫): with the cursor on the name of a function, method, class or variable where it is declared, Tern looks
+  for its usages. None: the declaration goes with its comment (one ⌘Z brings it back). Any: nothing is deleted, the places are
+  listed ("“total” is used in 2 places") with "Delete Anyway". Its use inside itself does not count. Without a language
+  helper's answer the same word in the project's files counts ("The text “used” is in 1 other place"). In the file tree it
+  moves the files to the Trash, as ⌘⌫ there.
+- "Copy Reference" (⌥⇧⌘C): the full name at the cursor (`\App\Models\Shop::one`, `package.Class.method`), else the path and
+  line (`src/Shop.php:12`).
+- "Complete Statement" (⇧⌘⏎; ⌃⇧⏎ outside the JetBrains presets): closes the open brackets and quotes of the line, adds the `;` or the
+  block the language needs, and puts the cursor where one types on. "Start New Line" (⇧⏎ in the JetBrains presets, ⌘⏎ elsewhere) and
+  "Start New Line Above" (⌥⌘⏎; ⇧⌘⏎ outside the JetBrains presets) open an empty line without breaking the one the cursor is in.
+  No helper needed.
+- "Structure Panel" (⌘7; View menu): the open file's classes, methods and fields under the file tree, all the time (File Structure is the
+  same as a popup). It follows the cursor; a tap goes there; ✕ closes it; its height changes by dragging its upper edge and is kept.
+
+## Hints, usages and quick fixes
+
 - (0.9.1) Inlay hints (Settings → Languages & Tools "Inlay hints", On by default, also for people updating from an
   older Tern): the language helper's parameter names and
   types drawn in the code in a muted colour (not part of the file; the cursor steps over them, copying leaves them out):
