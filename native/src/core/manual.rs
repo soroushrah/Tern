@@ -10,7 +10,7 @@ use crate::core::keymap::Action;
 pub const TOPICS: &[(&str, &str, &str, &str)] = &[
     ("overview", "Tern at a glance", "the window, the rail, projects, views, what is where", include_str!("../../manual/overview.md")),
     ("files", "Files and the file tree", "the tree, selecting, new / rename / duplicate / move / copy / paste / Finder / Trash / undo, remote files", include_str!("../../manual/files.md")),
-    ("editor", "The editor", "tabs, editing, saving, language servers, navigation, preview of Markdown / Mermaid / HTML", include_str!("../../manual/editor.md")),
+    ("editor", "The editor", "tabs, editing, saving, language helpers, navigation, preview of Markdown / Mermaid / HTML", include_str!("../../manual/editor.md")),
     ("search", "Search and navigation", "Search Everywhere, files, classes, symbols, text in files, actions, recent files, switching projects", include_str!("../../manual/search.md")),
     ("run", "Run tasks, builds, packages and runtimes", "package scripts, Capacitor Android / iOS, Gradle, Xcode, the Install dependencies bar, Add / Remove package, outdated packages, a project's runtimes (JDK, Node, PHP, Python venv, Go, Rust, Ruby, .NET, Android SDK, Xcode) and their fixes, build order, memory", include_str!("../../manual/run.md")),
     ("debug", "Debugging", "breakpoints (conditions, hit counts, logpoints), the Debug panel (call stack, variables, watches, Debug Console), configurations and .tern/debug.json, debuggers per language (Node, Python, PHP / Xdebug, Go, Rust / C / C++ / Swift), debug keys, remote sessions, tern_debug", include_str!("../../manual/debug.md")),

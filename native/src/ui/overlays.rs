@@ -233,7 +233,7 @@ impl Workspace {
             "structure" | "problems" | "lsphelpers" | "callhier" => self.lang_overlay_view(&kind, t, window, cx),
             "gotoline" | "rename" => { let inp = o.input.clone().unwrap(); let title = if kind == "gotoline" { "Go to Line" } else { "Rename" };
                 modal(420.).child(div().h(px(48.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(div().p(px(16.)).flex().flex_col().gap(px(10.)).child(Input::new(&inp)).child(div().text_size(px(12.5)).text_color(t.fa).child(if kind == "gotoline" { "Enter to go · Esc to close" } else { "Enter renames it everywhere (language server) · Esc to close" }))
+                    .child(div().p(px(16.)).flex().flex_col().gap(px(10.)).child(Input::new(&inp)).child(div().text_size(px(12.5)).text_color(t.fa).child(if kind == "gotoline" { "Enter to go · Esc to close" } else { "Enter renames it everywhere · Esc to close" }))
                         // Cancel and OK (Esc and Enter as well): by a tap too
                         .child(div().flex().justify_end().gap(px(8.)).child(ghost(t).id("ov-cancel").relative().child(probe("ov-cancel")).child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.overlay = None; cx.notify(); })))
                             .child(primary(t).id("ov-ok").relative().child(probe("ov-ok")).child(if kind == "gotoline" { "Go" } else { "Rename" }).on_click(cx.listener(|w, _, window, cx| w.ov_key("enter", window, cx)))))).into_any_element() }

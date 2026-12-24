@@ -17,6 +17,8 @@ Debuggers live in `~/.tern/debuggers` on the machine that has the project (never
 
 PHP: Tern checks that the project's PHP has Xdebug (`php -m`). When it does not, it says how to add it (`pecl install xdebug`, then `zend_extension=xdebug` and `xdebug.mode=debug` in the php.ini that `php --ini` names). Tern never changes php.ini itself.
 
+Go on a Mac: the first time, macOS itself asks for the password so that a debugger may control a program (not when its Developer Mode is on). (0.18.2) Delve builds the program first; a long first build is waited for until you press Stop.
+
 (0.12.0) The Debug panel can be in a window of its own (for example on a second monitor while the code is in the main window): drag its rail button out of the rail, or right-click it → "Move to New Window"; opening the Debug panel then brings that window to the front (topic app: Tabs and panels in windows of their own).
 
 ## Starting
@@ -59,7 +61,7 @@ The status bar shows a running or paused session; tap it to bring the panel back
 - Right-click the line number, or press and hold it (a long press, for touch): **Add Breakpoint** / **Remove Breakpoint**, **Add Conditional Breakpoint…** (a condition such as `i > 10`, and a hit count such as `3` or `>= 5`), **Add Logpoint…** (a message such as `x is {x}`: it is written to the Debug Console instead of stopping), **Disable Breakpoint** / **Enable Breakpoint**.
 - Marks: a red dot, a dot with two bars (a condition or hit count), a diamond (a logpoint), a hollow gray dot (turned off), a hollow red dot (not bound).
 - When the program stops, the editor opens the file at that line, highlighted, with an arrow in the gutter.
-- While paused, rest the pointer on a name (`user.name`, `$this->id`) to see its value (the language server's information shows otherwise).
+- While paused, rest the pointer on a name (`user.name`, `$this->id`) to see its value (the language helper's information shows otherwise).
 - A breakpoint stays on its line number: lines added above it do not move it.
 - Breakpoints and watches are kept for each project on the machine that has it (`~/.tern/debug/debug.json`), not in the project.
 

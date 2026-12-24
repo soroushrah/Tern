@@ -153,7 +153,7 @@ Paths are the destination's own (absolute). `text_hash(t)` = `"s1:" + hex(SHA-25
 - **The person:** `my_key` (their Claude API key, held in memory only), `my_zone` (their time zone), `usage`.
 - **The machine:** `health` (Claude Code installed, version, signed in), `update`, `run_info`, `shell`, `trust`,
   `claude_setup_put` (owners), `checkpoint_create` / `checkpoint_restore` / `checkpoint_files`, `commit`,
-  `lsp_server`, `db`, `dbstore`, `docker`, `tool_reply`, `installs` (the tools there: list, question, answer, start,
+  `lsp_server`, `lsp_source` (the code behind a place that only names types), `db`, `dbstore`, `docker`, `tool_reply`, `installs` (the tools there: list, question, answer, start,
   state, cancel, remove, off, engine).
 
 Each call's arguments and answer are in `host.rs` (`handle` and `call`); an unknown `f` answers an error.

@@ -344,6 +344,10 @@ fn live_stream_send_now() {
     eprintln!("answered after {:?}, status {:?}", t0.elapsed(), l.c.status);
     assert!(l.c.queued.is_empty(), "taken in");
     let stopped = l.c.msgs.iter().any(|m| matches!(m, Msg::Notice { text } if text == "Interrupted"));
+    // seen once, where Claude took it in: after the command, before its answer
+    let at = |f: &dyn Fn(&Msg) -> bool| l.c.msgs.iter().enumerate().filter(|(_, m)| f(m)).map(|x| x.0).collect::<Vec<_>>();
+    let (mine, tool, said) = (at(&|m| matches!(m, Msg::User { text, .. } if text.contains("BANANA"))), at(&|m| matches!(m, Msg::Tool(_))), at(&|m| matches!(m, Msg::Text { text, .. } if text.contains("BANANA"))));
+    assert!(mine.len() == 1 && tool[0] < mine[0] && mine[0] < said[0], "{mine:?} {tool:?} {said:?}");
     assert!(!stopped, "the turn goes on"); assert!(!l.c.tasks.is_empty(), "and so does the command, in the background");
     l.until(90, "the turn to end", |c| matches!(c.status, Status::Done | Status::Idle | Status::Error)); l.dump();
     // while Claude only writes

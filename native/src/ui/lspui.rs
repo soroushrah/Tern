@@ -71,7 +71,7 @@ impl Provider {
         if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
         let (text, path, method) = (text_now(&text), self.path.clone(), method.to_string());
         Some(cx.background_spawn(async move {
-            let srv = soon.get().await.ok_or_else(|| anyhow::anyhow!("no language server"))?;
+            let srv = soon.get().await.ok_or_else(|| anyhow::anyhow!("no language helper"))?;
             srv.ask(&path, lang_id, &text, &method, p).await.map_err(|e| anyhow::anyhow!(e))
         }))
     }
@@ -156,7 +156,7 @@ impl CodeActionProvider for Provider {
         let (path, t, ws) = (self.path.clone(), text_now(&text), self.ws.clone());
         window.spawn(cx, async move |cx| {
             let ask = cx.background_executor().spawn(async move {
-                let srv = soon.get().await.ok_or_else(|| anyhow::anyhow!("no language server"))?;
+                let srv = soon.get().await.ok_or_else(|| anyhow::anyhow!("no language helper"))?;
                 actions_of(&srv, &path, lang_id, &t, a, b, &diags, family).await.map_err(|e| anyhow::anyhow!(e))
             });
             let list: anyhow::Result<Vec<CodeAction>> = ask.await.map(|l: Vec<CodeAction>| match &asked { Some(a) => a.wanted(l), None => l });
