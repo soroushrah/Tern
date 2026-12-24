@@ -336,7 +336,14 @@ impl Workspace {
         if item.extra.is_empty() && more.is_none() && key.0 != SNIPS { self.sug_late(&path, &st, key.0, item.raw.clone(), text.slice(0..line).to_string(), window, cx); }
         self.sug_after(&path, &st, key.0, &item, window, cx);
         // (a call: what it takes)
-        if e.text.contains('(') && !(item.snippet && key.0 == SNIPS) { self.par_after(&path, &st, cx); }
+        if key.0 == SNIPS { return }
+        // (its engine did not say whether it takes something, `new Collection()`: asked, and the cursor goes in when it does)
+        if at.len() == 1 && e.text.ends_with("()") && e.stops.len() == 1 && e.stops[0].ranges[0].start == e.text.len() { self.par_inside(&path, &st, cx); } else if e.text.contains('(') { self.par_after(&path, &st, cx); }
+    }
+    /// The `)` before the cursor belongs to a call that was put in, and the cursor goes before it: typing `)` steps over it.
+    pub(crate) fn sug_step_in(&mut self, st: &Entity<EditorState>, cx: &mut Context<Self>) {
+        let (cur, len) = { let s = st.read(cx); (s.cursor(), s.text().len()) }; if cur == 0 { return }
+        self.sug.ends.push((st.entity_id(), len - (cur - 1))); st.update(cx, |s, cx| s.set_selected_range(cur - 1..cur - 1, cx));
     }
     /// The accepted row's import comes later: put in when what is above its line is still the same.
     #[allow(clippy::too_many_arguments)]

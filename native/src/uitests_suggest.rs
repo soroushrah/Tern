@@ -185,6 +185,15 @@ impl Ed {
 }
 fn at(n: &str) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> { crate::ui::kit::PROBES.with(|p| p.borrow().get(n).copied()) }
 fn sig(arg: usize) -> Value { json!({"signatures": [{"label": "join(a: str, *more: str) -> str", "documentation": "Joins names.", "parameters": [{"label": "a: str", "documentation": "The first."}, {"label": "*more: str"}]}], "activeSignature": 0, "activeParameter": arg}) }
+/// `new Collection()`: an engine that does not say in its list whether a call takes something is asked, and only then the cursor goes
+/// between the brackets; `)` steps over the one that is there, and a person who typed on is left alone.
+#[gpui_kit::test]
+fn the_cursor_goes_into_a_call_that_takes_something(cx: &mut TestAppContext) {
+    let item = |n: &str| json!({"label": n, "kind": 7, "insertText": format!("{n}()$0"), "insertTextFormat": 2}); let caps = json!({"completionProvider": {"triggerCharacters": ["."]}, "signatureHelpProvider": {"triggerCharacters": ["("]}});
+    let none = json!({"signatures": [{"label": "Plain()", "parameters": []}], "activeSignature": 0}); let e = ed_with(cx, "stepin", "a.py", "", caps, json!({COMP: [item("Basket"), item("Plain")], SIG: {"in": [sig(0), sig(0), none.clone(), none.clone(), none]}}));
+    e.typed(cx, "Bas"); e.wait(cx, "the list", |e, cx| e.open(cx)); e.press(cx, "enter"); e.wait(cx, "its arguments", |e, cx| e.par(cx).is_some()); e.typed(cx, "x)"); e.typed(cx, ";\n"); assert_eq!(e.text(cx), "Basket(x);\n");
+    e.typed(cx, "Pla"); e.wait(cx, "the list", |e, cx| e.open(cx)); let n = e.log(&format!("ask:{SIG}")); e.press(cx, "enter"); e.wait(cx, "asked", |e, _| e.log(&format!("ask:{SIG}")) > n); e.idle(cx, 100); e.typed(cx, ";"); assert_eq!(e.text(cx), "Basket(x);\nPlain();");
+}
 /// Opens after `(`, marks the argument you are at, is over the line, and goes when the call ends. Letters ask nothing.
 #[gpui_kit::test]
 fn parameter_help_opens_by_itself_and_follows_the_argument(cx: &mut TestAppContext) {

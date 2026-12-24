@@ -100,6 +100,17 @@ impl Workspace {
     }
     /// A suggestion put a call in: what it takes.
     pub(crate) fn par_after(&mut self, path: &str, st: &Entity<EditorState>, cx: &mut Context<Self>) { if self.saved.settings.param_help { self.par_ask(path.to_string(), st, true, false, None, cx); } }
+    /// `name()` was put in with the cursor behind it: what it takes is asked inside the brackets, and when it takes something the
+    /// cursor goes there, unless the person went on meanwhile.
+    pub(crate) fn par_inside(&mut self, path: &str, st: &Entity<EditorState>, cx: &mut Context<Self>) {
+        let method = "textDocument/signatureHelp"; let (Some(root), Some(info)) = (self.project().map(|p| p.root.clone()), lsp::lang_info(path)) else { return }; let Some(soon) = self.lsp.soon_for(&root, path, method, &self.lsp_tx) else { return };
+        let (rope, cur) = { let s = st.read(cx); (s.text().clone(), s.cursor()) }; if cur == 0 { return } let (text, pos) = (crate::ui::lspui::text_now(&rope), crate::ui::lspui::lsp_pos(&rope, cur - 1)); let (path, len, st) = (path.to_string(), rope.len(), st.downgrade()); let p2 = path.clone();
+        cx.spawn(async move |w, cx| {
+            let got = cx.background_executor().spawn(async move { let srv = soon.get().await.filter(|s| s.can("signatureHelpProvider"))?; srv.ask(&p2, info.lang_id, &text, method, json!({"textDocument": {"uri": lsp::uri_of(&p2)}, "position": {"line": pos.line, "character": pos.character}, "context": {"triggerKind": 1, "isRetrigger": false}})).await.ok() }).await;
+            let takes = got.as_ref().and_then(suggest::calls).is_some_and(|(l, on)| !l[on].args.is_empty()); let Some(st) = st.upgrade().filter(|_| takes) else { return };
+            let _ = w.update(cx, |w, cx| { let same = { let s = st.read(cx); s.text().len() == len && s.cursor() == cur && s.selected_range().is_empty() && s.selections().len() == 1 }; if same { w.sug_step_in(&st, cx); w.par_after(&path, &st, cx); } });
+        }).detach();
+    }
     fn par_form(&mut self, by: isize, cx: &mut Context<Self>) {
         if let Some(Told::Call { list, on, kept }) = self.par.now.as_mut().and_then(|p| p.told.as_mut()) { *on = (*on as isize + by).rem_euclid(list.len() as isize) as usize; *kept = true; self.redraw(OVER, cx); }
     }
