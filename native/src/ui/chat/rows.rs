@@ -314,7 +314,7 @@ pub fn md_text_view(st: &gpui_kit::Entity<gpui_component::text::TextViewState>, 
             .image_source(pics::source_of)
             // (0.18.0) every link the same way (ui/opener.rs); the pointer over it says the full path
             .link_tooltip(move |url, _, cx| crate::ui::opener::link_tip(ws2.as_ref(), &from2, url, cx))
-            .on_link_click(move |url, e, window, cx| if let Some(w) = ws.as_ref() { crate::ui::opener::on_text_link(w, &from, url, e, window, cx) } else { cx.open_url(url) })
+            .on_link_click(move |url, e, window, cx| if let Some(w) = ws.as_ref() { crate::ui::opener::on_text_link(w, &from, url, e, window, cx) } else { crate::ui::opener::open_out(url, cx) })
             .code_block_actions(|cb, _, _| { let code = cb.code().to_string(); div().id("cbcopy").cursor_pointer().px(px(6.)).text_size(px(12.)).text_color(gpui_kit::rgb(0x98a1b3)).hover(|s| s.text_color(gpui_kit::rgb(0xeceef3))).child("Copy").on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(code.clone()))) })
 }
 fn code_block(id: ElementId, lang: &str, code: &str, t: &Theme) -> AnyElement {

@@ -405,7 +405,7 @@ impl Workspace {
                 let c = if rest.is_empty() { C[i].to_string() } else if !named.is_empty() { named.to_string() } else { rest.to_string() }; self.set_color(sid, &c); }
             "focus" => { clear(self, window, cx); let on = self.ui(sid).map(|u| { u.focus_mode = !u.focus_mode; u.focus_mode }).unwrap_or(false); self.flash(if on { "Focus: only answers" } else { "Showing everything" }, cx); }
             "reload-plugins" | "restart" => { clear(self, window, cx); self.restart_session(sid, cx); }
-            "bug" => { clear(self, window, cx); cx.open_url("https://github.com/anthropics/claude-code/issues/new"); }
+            "bug" => { clear(self, window, cx); crate::ui::opener::open_out("https://github.com/anthropics/claude-code/issues/new", cx); }
             "rename" => { clear(self, window, cx); if !rest.is_empty() { self.rename_session(sid, rest); } else { self.open_screen(sid, "rename", cx); } }
             "copy" | "export" => {
                 clear(self, window, cx);

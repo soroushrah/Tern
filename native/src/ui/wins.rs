@@ -334,16 +334,17 @@ pub fn ghost(d: &crate::ui::chat::TabDrag, grab: gpui_kit::Point<Pixels>, window
 /// (0.18.1) The root view of every Tern window: the Workspace draws it (`win_view`), and what changes only around the
 /// parts (a hover in a popup) tells this view, not the Workspace (which means every part, `ui/parts.rs`).
 pub struct PanelWin { pub ws: WeakEntity<Workspace>, pub id: u64, /// the main window keeps the Workspace alive
-    _own: Option<Entity<Workspace>> }
+    _own: Option<Entity<Workspace>>, pub press: crate::ui::opener::Press }
 impl PanelWin {
     /// The main window's root.
-    pub fn main(ws: Entity<Workspace>, cx: &mut App) -> Entity<PanelWin> { cx.new(|_| PanelWin { ws: ws.downgrade(), id: MAIN, _own: Some(ws) }) }
+    pub fn main(ws: Entity<Workspace>, cx: &mut App) -> Entity<PanelWin> { cx.new(|_| PanelWin { ws: ws.downgrade(), id: MAIN, _own: Some(ws), press: Default::default() }) }
 }
 impl gpui_kit::Render for PanelWin {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let id = self.id; let root = cx.entity_id();
         crate::ui::kit::drawing(root);
-        match self.ws.upgrade() { Some(ws) => ws.update(cx, |w, cx| { w.parts_begin(id, root, cx); w.win_view(id, window, cx) }), None => div().into_any_element() }
+        let view = match self.ws.upgrade() { Some(ws) => ws.update(cx, |w, cx| { w.parts_begin(id, root, cx); w.win_view(id, window, cx) }), None => div().into_any_element() };
+        div().size_full().relative().child(crate::ui::opener::press_slop(self.press.clone())).child(view)
     }
 }
 
@@ -911,7 +912,7 @@ impl Workspace {
                 cx.observe_window_activation(window, move |w: &mut Workspace, window, cx| w.win_activation(id, window.is_window_active(), cx)).detach();
                 cx.observe_window_bounds(window, move |w: &mut Workspace, window, cx| w.win_moved(id, window, cx)).detach();
             }); }
-            cx.new(|_| PanelWin { ws: weak.clone(), id, _own: None })
+            cx.new(|_| PanelWin { ws: weak.clone(), id, _own: None, press: Default::default() })
         });
         let weak2 = cx.weak_entity();
         cx.spawn(async move |_, cx| {

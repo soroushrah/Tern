@@ -359,7 +359,7 @@ impl Workspace {
                     d.child(div().flex().flex_wrap().items_center().gap(px(8.)).text_size(px(12.5)).text_color(t.amber)
                         .child(if cmd.is_empty() { format!("{}: download it from {url}", f.label) } else { format!("Runs in a terminal tab{}: {cmd}", if remote { " on that machine" } else { "" }) })
                         .child(primary(t).id(SharedString::from(pid.clone())).relative().child(probe(pid)).flex().items_center().child(if cmd.is_empty() { format!("Download {}", x.name) } else { label.clone() })
-                            .on_click(cx.listener(move |w, _, _, cx| { if cmd.is_empty() { cx.open_url(&url); } else { w.overlay = None; w.pkg_run(&label, &cmd, cx); if let Some(r) = w.project().map(|p| p.root.clone()) { w.pkg.rt.remove(&r); } } })))) })
+                            .on_click(cx.listener(move |w, _, _, cx| { if cmd.is_empty() { crate::ui::opener::open_out(&url, cx); } else { w.overlay = None; w.pkg_run(&label, &cmd, cx); if let Some(r) = w.project().map(|p| p.root.clone()) { w.pkg.rt.remove(&r); } } })))) })
                 .into_any_element());
         }
         if !absent.is_empty() { out.push(div().py(px(8.)).text_size(px(12.5)).text_color(t.fa).child(format!("Not used by this project and not found {}: {}", if remote { "on that machine" } else { "here" }, absent.join(", "))).into_any_element()); }

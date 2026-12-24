@@ -160,6 +160,7 @@ One rule wherever a path is clicked (the chat, a terminal, a file, a Markdown pr
 - A short path is looked for from the session's own folder first (a session in its own worktree opens its own copy), then the project's folder, then the session's extra folders (/add-dir). In a file or preview the file's own folder comes first; in a terminal, the folder its shell is in.
 - Not there: the project (in a worktree session its own copy first) is searched for a file whose path ends that way (a repository inside the project). One opens; several are listed to pick from; none says "<path> was not found".
 - The pointer over a link shows its full path. A file outside the project opens in a normal tab and is not added to the tree. A folder of the project is selected in the tree; one outside offers "Open Terminal Here" and "Reveal in Finder".
+- (0.18.2) A click on a link opens it also when the hand moves a little (up to 4 px); dragging further selects the text. The window does not wait for the browser to start; when a link cannot be opened, Tern says so.
 - Right-click (or hold) a link: a web link has "Open in Tern", "Open in Browser", "Copy Link"; a file "Open File", "Open with Default App", "Copy Path" (an HTML file also "Open in Tern" / "Open in Browser").
 - A localhost link in a project on another machine is that machine's: it always opens in Tern.
 - Another machine with Tern before 0.18.0 opens the exact path only (no search, no list).

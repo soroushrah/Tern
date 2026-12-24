@@ -86,7 +86,7 @@ Only bugs a new feature can bring back, one short line each. A bug that its own 
 
 59. Search finds every file, also gitignored ones; working is never "No results", and a limit is said.
 60. Names with spaces, brackets, accents and other scripts open, search and rename right.
-61. A path or link opens the same way everywhere, at its line, in the session's own copy.
+61. A path or link opens the same way everywhere, at its line, in the session's own copy; a click that moves a pixel or two opens it, and the window never waits for the browser.
 62. Files changed outside Tern show by themselves, in the tree, tabs and language helpers.
 
 ## Language helpers

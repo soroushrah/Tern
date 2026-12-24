@@ -407,7 +407,7 @@ impl Workspace {
                 .child(div().flex().items_center().gap(px(10.)).child(div().font_weight(FontWeight::MEDIUM).child(l.label))
                     .child(div().relative().child(probe("lh-state")).flex_1().min_w_0().text_size(px(13.)).text_color(if matches!(st, Some(Status::Error(_)) | Some(Status::Missing(_))) { t.red } else { t.mu }).child(txt.clone()))
                     .when_some(btn, |d, (id, label)| { let g2 = g.clone(); let failed = label == "Try again"; let on = id == "lh-on"; let cancel = id == "lh-cancel"; d.child(if cancel { ghost(t) } else { primary(t) }.id(id).relative().child(probe(id)).flex().items_center().child(label).on_click(cx.listener(move |w, _, _, cx| { if cancel { w.cancel_helper_setup(&g2, cx); } else if on { w.set_helper_off(&g2, false, cx); } else { w.helper_again(&g2, failed, cx); } cx.notify(); }))) })
-                    .when_some(url, |d, u| d.child(ghost(t).id("lh-runtime").flex().items_center().child("Get it").on_click(move |_, _, cx| cx.open_url(&u)))))
+                    .when_some(url, |d, u| d.child(ghost(t).id("lh-runtime").flex().items_center().child("Get it").on_click(move |_, _, cx| crate::ui::opener::open_out(&u, cx)))))
                 .when_some(manual.filter(|_| matches!(st, Some(Status::Missing(_)))), |d, m| d.child(div().text_size(px(12.5)).text_color(t.mu).child(m.to_string())))
                 // (0.9.1) a copy passed over for its version: why Tern uses its own
                 .when_some(note, |d, n| d.child(div().relative().child(probe("lh-note")).text_size(px(12.5)).text_color(t.mu).child(n)))
@@ -583,7 +583,7 @@ impl Workspace {
     /// `window/showDocument`: a web page in the browser, a file in its tab at its place. Whether it was shown.
     fn show_for_helper(&mut self, p: &Value, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let uri = p["uri"].as_str().unwrap_or("");
-        if uri.starts_with("https://") || uri.starts_with("http://") { cx.open_url(uri); return true }
+        if uri.starts_with("https://") || uri.starts_with("http://") { crate::ui::opener::open_out(uri, cx); return true }
         if !uri.starts_with("file://") || p["external"] == true { return false }
         let f = lsp::path_of(uri); if !crate::core::remote::is_remote(&f) && !std::path::Path::new(&f).is_file() { return false }
         let at = &p["selection"]["start"]; self.nav_record(cx);

@@ -525,3 +525,58 @@ fn a_page_with_two_networks_says_so(cx: &mut TestAppContext) {
     let _ = cx.update(|cx| ws.update(cx, |w, cx| w.web_open("https://c.example/", cx))); assert!(drawn(cx, h, "web-nopage") && !drawn(cx, h, "web-mixed"), "not loaded: its place says why");
     crate::ui::webpanel::OLD_SYSTEM.with(|o| o.set(false)); let _ = std::fs::remove_dir_all(root);
 }
+
+// ------------------------------------------------------------------ (0.18.2) a click whose hand moves a little
+/// A press at `at`, the hand moving through `by` with the button held, and the release there; a frame after each step, as
+/// on a screen.
+fn press_and_move(cx: &mut TestAppContext, h: AnyWindowHandle, at: Point<Pixels>, by: &[(f32, f32)], click_count: usize, modifiers: Modifiers) {
+    use crate::uihands::Hands as _;
+    let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); window.app_frame(cx); }).unwrap(); cx.run_until_parked(); };
+    ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers }));
+    ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at, modifiers, click_count, first_mouse: false }));
+    let mut p = at;
+    for (x, y) in by { p = point(at.x + px(*x), at.y + px(*y)); ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: p, pressed_button: Some(MouseButton::Left), modifiers })); }
+    ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: p, modifiers, click_count })); frame(cx, h);
+}
+fn asked(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> u64 { cx.read(|cx| ws.read(cx).opener.seq as u64) }
+fn selected(cx: &mut TestAppContext, h: AnyWindowHandle) -> String { cx.update_window(h, |_, window, cx| gpui_base::TextSelection::selected_text(window, cx)).unwrap() }
+const LITTLE: &[&[(f32, f32)]] = &[&[], &[(1., 0.)], &[(1., 0.), (2., 0.)], &[(0., 2.)], &[(-1., 1.), (2., -1.)]];
+
+#[gpui_kit::test]
+fn a_link_opens_when_the_hand_moves_a_little(cx: &mut TestAppContext) {
+    let (h, ws, _) = chat(cx, "op-slop", "[the whole address of a site](https://a.b/c) and more words after it");
+    let b = probe_of("s:0:md"); let at = point(b.origin.x + px(40.), b.origin.y + px(9.));
+    let mut lost = vec![];
+    for by in LITTLE { let n = asked(cx, &ws); press_and_move(cx, h, at, by, 1, Default::default()); if asked(cx, &ws) != n + 1 { lost.push(format!("{by:?}")); } }
+    assert!(lost.is_empty(), "the click did nothing after a move of {lost:?}"); assert_eq!(cx.opened_url().as_deref(), Some("https://a.b/c"));
+    // a real drag across the link selects it and opens nothing
+    let n = asked(cx, &ws); press_and_move(cx, h, at, &[(3., 0.), (20., 0.), (90., 0.)], 1, Default::default());
+    assert_eq!(asked(cx, &ws), n); assert!(selected(cx, h).len() > 5, "{:?}", selected(cx, h));
+    // the next click opens again, with that text still selected
+    press_and_move(cx, h, at, &[(1., 0.)], 1, Default::default()); assert_eq!(asked(cx, &ws), n + 1, "a click while text is selected");
+    // a double click takes the word, a triple click the line, also with a little move
+    for (c, long) in [(2, "address"), (3, "more words")] {
+        press_and_move(cx, h, point(b.origin.x + px(320.), at.y), &[(1., 0.)], c, Default::default()); let s = selected(cx, h);
+        assert!(!s.trim().is_empty() && (c == 2 || s.contains(long)), "{c}: {s:?}");
+    }
+}
+#[gpui_kit::test]
+fn a_link_in_the_chat_beside_opens_at_the_first_click(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"text","text":"some words of the first chat"}]), json!({})); own_folder(&mut st, "op-two");
+    let mut two = st["projects"][0]["sessions"][0].clone(); two["id"] = json!("s2"); two["msgs"] = json!([{"kind":"text","text":"[the whole address of a site](https://a.b/c)"}]);
+    st["projects"][0]["sessions"].as_array_mut().unwrap().push(two); st["projects"][0]["split"] = json!("2c"); st["projects"][0]["panes"] = json!(["s", "s2"]);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let (a, b) = (probe_of("s:0:md"), probe_of("s2:0:md"));
+    for (i, by) in LITTLE.iter().enumerate() {
+        // text selected in the first chat, which is the active one
+        press_and_move(cx, h, point(a.origin.x + px(4.), a.origin.y + px(9.)), &[(10., 0.), (60., 0.)], 1, Default::default()); assert!(!selected(cx, h).is_empty());
+        press_and_move(cx, h, point(b.origin.x + px(40.), b.origin.y + px(9.)), by, 1, Default::default());
+        assert_eq!(asked(cx, &ws), i as u64 + 1, "after a move of {by:?}");
+    }
+}
+#[gpui_kit::test]
+fn a_link_of_the_preview_opens_when_the_hand_moves_a_little(cx: &mut TestAppContext) {
+    let (h, ws, _) = editor(cx, "op-mdslop", "docs/r.md", "[the whole address of a site](https://a.b/c)\n\nText\n", &[]);
+    click(cx, h, "md-preview"); let b = probe_of("md-view");
+    for by in LITTLE { let n = asked(cx, &ws); press_and_move(cx, h, point(b.origin.x + px(60.), b.origin.y + px(24.)), by, 1, Default::default()); assert_eq!(asked(cx, &ws), n + 1, "after a move of {by:?}"); }
+}

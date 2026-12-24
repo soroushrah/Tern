@@ -26,7 +26,7 @@ pub fn app_menu(cx: &mut App) {
     cx.bind_keys([gpui_kit::KeyBinding::new("cmd-m", ui::update::MinimizeWindow, None)]);
     cx.on_action(|_: &ui::update::ZoomWindow, cx| ui::shell::with_ws(cx, |_, window, _| window.zoom_window()));
     cx.on_action(|_: &ui::update::HelpAsk, cx| ui::shell::with_ws(cx, |w, window, cx| w.help_ask(window, cx)));
-    cx.on_action(|_: &ui::update::HelpNews, cx| { cx.open_url("https://github.com/tern-ide/Tern/releases"); });
+    cx.on_action(|_: &ui::update::HelpNews, cx| { crate::ui::opener::open_out("https://github.com/tern-ide/Tern/releases", cx); });
     // (0.13.0) File → Open Recent
     cx.on_action(|a: &ui::recentui::OpenRecent, cx| { let root = a.root.clone(); ui::shell::with_ws(cx, move |w, _, cx| w.open_project_asking(&root, cx)); });
     cx.on_action(|_: &ui::recentui::ClearRecent, cx| ui::shell::with_ws(cx, |w, _, cx| w.recent_clear(cx)));

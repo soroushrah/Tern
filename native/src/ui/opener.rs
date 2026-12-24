@@ -18,7 +18,7 @@ pub enum Source { /** a session's chat */ Chat(String), /** a file (full path) *
 #[derive(Clone)]
 pub enum Pop { Web(String), File(Found), Dir(String), Many(Found) }
 #[derive(Default)]
-pub struct OpenerState { pub pop: Option<(Pop, Point<Pixels>)>, /** the newest click wins */ seq: u64,
+pub struct OpenerState { pub pop: Option<(Pop, Point<Pixels>)>, /** the newest click wins */ pub seq: u64,
     /// the link under the pointer in a terminal while ⌘ is held (ui/terminal.rs), and the one pressed
     pub term: Option<TermLink>, pub term_press: Option<TermLink>,
     /// what the pointer with ⌘ over a link of a terminal or an editor says: the file's full path, its place, its window
@@ -77,7 +77,7 @@ impl Workspace {
         if target.is_empty() { return }
         let web = if opener::is_web(&target) { Some(target.clone()) } else if target.starts_with("www.") { Some(format!("https://{target}")) } else { None };
         if let Some(u) = web { if menu { self.link_pop(Pop::Web(u), at, window, cx); } else { self.open_web(&u, None, cx); } return }
-        if other_scheme(&target) { cx.open_url(&target); return }
+        if other_scheme(&target) { crate::ui::opener::open_out(&target, cx); return }
         let ask = self.open_ask(&target, &from, false); let root = ask.root.clone();
         if root.is_empty() { return }
         cx.spawn_in(window, async move |w, cx| {
@@ -111,7 +111,7 @@ impl Workspace {
     /// another machine is that machine's: always in Tern, through it.
     pub fn open_web(&mut self, url: &str, tern: Option<bool>, cx: &mut Context<Self>) {
         let only = only_tern(self, url);
-        if only || tern.unwrap_or(self.saved.settings.open_links == "tern") { self.web_open(url, cx); } else { cx.open_url(url); }
+        if only || tern.unwrap_or(self.saved.settings.open_links == "tern") { self.web_open(url, cx); } else { crate::ui::opener::open_out(url, cx); }
         // the browser was asked for: say why it is here
         if only && tern == Some(false) { let root = self.root(); self.say_in_tern(&root, cx); }
     }
@@ -131,7 +131,7 @@ impl Workspace {
                         if let Some(t) = w.web.tabs.iter_mut().find(|t| t.id == id) { t.on_save = true; }
                         if !tern { w.say_in_tern(&path, cx); }
                     }
-                    Ok(u) => cx.open_url(&u),
+                    Ok(u) => crate::ui::opener::open_out(&u, cx),
                     Err(e) if e.contains("does not know") => w.flash("Update Tern on the other machine to open its pages", cx),
                     Err(e) => w.flash(&e, cx),
                 }
@@ -248,6 +248,53 @@ impl Workspace {
     }
 }
 
+/// (0.18.2) An address for the system's browser (or the app of its kind): every place of Tern opens one here. macOS gets it
+/// without the window waiting for the browser (the toolkit's `open_url` waits on the window's thread), and what goes wrong
+/// is said.
+pub fn open_out(url: &str, cx: &mut App) {
+    #[cfg(any(test, not(target_os = "macos")))]
+    cx.open_url(url);
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        let (tx, rx) = futures::channel::oneshot::channel::<Result<(), String>>();
+        hand_over(url, tx);
+        cx.spawn(async move |cx| if let Ok(Err(e)) = rx.await { cx.update(|cx| crate::ui::shell::with_ws(cx, move |w, _, cx| w.flash(&format!("The link did not open: {e}"), cx))); }).detach();
+    }
+}
+#[cfg(all(target_os = "macos", not(test)))]
+fn hand_over(url: &str, tx: futures::channel::oneshot::Sender<Result<(), String>>) {
+    use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+    use objc2_foundation::{NSError, NSString, NSURL};
+    let Some(u) = NSURL::URLWithString(&NSString::from_str(url)) else { let _ = tx.send(Err("not a valid address".into())); return };
+    let tx = std::sync::Mutex::new(Some(tx));
+    // (called on a thread of the system's once the app has it)
+    let done = block2::RcBlock::new(move |_: *mut NSRunningApplication, e: *mut NSError| {
+        let r = unsafe { e.as_ref() }.map_or(Ok(()), |e| Err(e.localizedDescription().to_string()));
+        if let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() { let _ = tx.send(r); }
+    });
+    NSWorkspace::sharedWorkspace().openURL_configuration_completionHandler(&u, &NSWorkspaceOpenConfiguration::configuration(), Some(&done));
+}
+/// A hand is never quite still: a press on text that can be selected becomes a selection only once it moved this far (as in
+/// browsers and editors), so a click on a link stays a click. The toolkit counts the first pixel. A double or triple click,
+/// a Shift-click and everything that is not text (splitters, tabs) are as they were.
+const SLOP: f32 = 4.;
+pub type Press = std::rc::Rc<std::cell::Cell<Option<Point<Pixels>>>>;
+/// Drawn first in every window: it sees the mouse before what is under it does.
+pub fn press_slop(at: Press) -> impl IntoElement {
+    gpui_kit::canvas(|_, _, _| {}, move |_, _, window, _| {
+        use gpui_kit::{DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+        let (down, moved, up) = (at.clone(), at.clone(), at);
+        window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| if phase == DispatchPhase::Capture {
+            let click = e.button == MouseButton::Left && e.click_count == 1 && !e.modifiers.shift && gpui_base::TextSelection::is_selectable_at(e.position, window, cx);
+            down.set(click.then_some(e.position));
+        });
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| if phase == DispatchPhase::Capture && let Some(p) = moved.get() {
+            let (x, y) = (f32::from(e.position.x - p.x), f32::from(e.position.y - p.y));
+            if e.pressed_button == Some(MouseButton::Left) && x * x + y * y < SLOP * SLOP { cx.stop_propagation(); } else { moved.set(None); }
+        });
+        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| if phase == DispatchPhase::Capture { up.set(None); });
+    }).absolute().size_0()
+}
 /// A click on a link of a Markdown text (the chat, the preview): opened, or its menu (right-click, long press).
 pub fn on_text_link(ws: &WeakEntity<Workspace>, from: &Source, url: &str, e: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App) {
     let at = e.position(); let menu = e.is_right_click() || matches!(e, gpui_kit::ClickEvent::Touch(t) if t.long_press);

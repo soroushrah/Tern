@@ -280,7 +280,7 @@ impl Workspace {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(dc.user_code.clone()));
                 w.gh_signin = Some((dc.user_code.clone(), dc.verification_uri.clone()));
                 w.overlay = None; w.remote.dlg = None;
-                if !cfg!(test) { cx.open_url(&dc.verification_uri); }
+                if !cfg!(test) { crate::ui::opener::open_out(&dc.verification_uri, cx); }
                 w.redraw(OVER, cx);
             });
             let mut every = dc.interval.max(5);
@@ -315,7 +315,7 @@ impl Workspace {
                 .child(div().relative().child(probe("gh-code")).font_family(MONO).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(code))
                 .child(div().flex().flex_wrap().gap(px(8.))
                     .child(b("gh-copy", "Copy").on_click(cx.listener(move |w, _, _, cx| { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(c2.clone())); w.flash("Copied", cx); })))
-                    .child(b("gh-page", "Open GitHub's page again").on_click(cx.listener(move |_, _, _, cx| { cx.open_url(&u2); })))
+                    .child(b("gh-page", "Open GitHub's page again").on_click(cx.listener(move |_, _, _, cx| { crate::ui::opener::open_out(&u2, cx); })))
                     .child(div().flex_1())
                     .child(b("gh-cancel", "Cancel").on_click(cx.listener(|w, _, _, cx| { w.gh_signin = None; w.redraw(OVER, cx); })))))
             .into_any_element())
@@ -1077,7 +1077,7 @@ impl Workspace {
                     let s2 = s.clone();
                     d.child(div().relative().child(probe("rc-status")).text_size(px(13.)).text_color(c).child(s))
                         .when_some(url, |d, u| d.child(div().flex().gap(px(8.))
-                            .child(div().id("rc-status-open").relative().child(probe("rc-status-open")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Open on GitHub").on_click(move |_, _, cx| cx.open_url(&u)))
+                            .child(div().id("rc-status-open").relative().child(probe("rc-status-open")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Open on GitHub").on_click(move |_, _, cx| crate::ui::opener::open_out(&u, cx)))
                             .child(div().id("rc-status-copy").relative().child(probe("rc-status-copy")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Copy").on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(s2.clone()))))))
                 })
                 .when(tab == 2, |d| d.child(self.cs_view(t, cx)))
@@ -1162,7 +1162,7 @@ impl Workspace {
                 .child(div().text_size(px(13.)).text_color(t.amber).child(if refused { format!("{name} did not let this device in. A codespace learns which devices it lets in when it starts: start it again (Claude sessions and terminals there stop; its files are kept).") }
                     else { format!("Tern Server in {name} has not answered for two minutes. If the codespace is still starting, wait a little. If not, its creation log says why: on github.com/codespaces, its … menu → View creation log. Starting it again often helps (what runs there stops; its files are kept).") }))
                 .child(div().flex().flex_wrap().justify_end().gap(px(8.))
-                    .when(!refused, |r| r.child(small("rc-cs-stuck-log".into(), "Open on GitHub", false).on_click(|_, _, cx| cx.open_url("https://github.com/codespaces"))))
+                    .when(!refused, |r| r.child(small("rc-cs-stuck-log".into(), "Open on GitHub", false).on_click(|_, _, cx| crate::ui::opener::open_out("https://github.com/codespaces", cx))))
                     .child(small("rc-cs-stuck-again".into(), "Start it again", true).on_click(cx.listener(|w, _, _, cx| w.cs_restart(cx))))));
         }
         match &c.list {
@@ -1215,7 +1215,7 @@ impl Workspace {
                 let mut box_ = div().relative().child(probe("rc-cs-devlist")).mt(px(6.)).p(px(10.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.))
                     .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Devices that can open your codespaces"))
                     .child(div().text_size(px(12.5)).text_color(t.mu).child("Each Tern you connected with. A device you lost or gave away is still signed in to GitHub: first revoke Tern on GitHub (every device then signs in again), then Forget it here. Your codespaces no longer let a forgotten device in once they start again."))
-                    .child(div().flex().child(small("rc-cs-revoke".into(), "Open GitHub's page", false).on_click(|_, _, cx| cx.open_url("https://github.com/settings/applications"))));
+                    .child(div().flex().child(small("rc-cs-revoke".into(), "Open GitHub's page", false).on_click(|_, _, cx| crate::ui::opener::open_out("https://github.com/settings/applications", cx))));
                 if v.is_empty() { box_ = box_.child(div().text_size(px(12.5)).text_color(t.fa).child("None yet")); }
                 for (i, (sec, at)) in v.iter().enumerate() {
                     let this = sec == &me || sec.starts_with(&format!("{me}_"));
