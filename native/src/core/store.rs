@@ -117,8 +117,8 @@ pub struct Settings {
     #[serde(rename = "openLinks", default, skip_serializing_if = "String::is_empty")] pub open_links: String,
     /// (0.11.1) the terminal's font size (0: 13)
     #[serde(rename = "termFont", default, skip_serializing_if = "is_zero_u")] pub term_font: u32,
-    /// (0.15.0) lines a terminal keeps above its screen (Settings → General "Terminal scrollback"; 0: the default, VS
-    /// Code's 1,000)
+    /// (0.15.0) lines a terminal keeps above its screen (Settings → General "Terminal scrollback"; 0: the
+    /// default, 1,000)
     #[serde(rename = "termScrollback", default, skip_serializing_if = "is_zero_u")] pub term_scrollback: u32,
     /// (0.15.0) the most changes git's status keeps (Settings → Editor "Git status limit"; 0: the default, 10,000); past it the tree shows folders and says so once
     #[serde(rename = "gitStatusLimit", default, skip_serializing_if = "is_zero_u")] pub git_status_limit: u32,

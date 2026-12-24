@@ -315,10 +315,17 @@ fn waiting_window(cx: &mut App) -> gpui_kit::Task<anyhow::Result<gpui_kit::AnyWi
         titlebar: Some(TitlebarOptions { title: Some("Tern".into()), ..Default::default() }), ..Default::default()
     };
     let w = gpui_kit::open_window(opts, cx, |window, cx| { window.on_window_should_close(cx, |_, cx| { cx.quit(); true }); cx.new(|_| Waiting) });
+    waiting_menu(cx, |cx| cx.quit());
     cx.activate(true);
     cx.spawn(async move |_| Ok(w.await?.0.into()))
 }
-struct Waiting;
+/// ⌘Q and the menu's Quit Tern in that window (the app's own menu comes with its own window, and then answers first).
+pub(crate) fn waiting_menu(cx: &mut App, quit: impl Fn(&mut App) + 'static) {
+    cx.on_action(move |_: &Quit, cx| quit(cx));
+    cx.bind_keys([gpui_kit::KeyBinding::new("cmd-q", Quit, None)]);
+    cx.set_menus(vec![gpui_kit::Menu::new("Tern").items([gpui_kit::MenuItem::action("Quit Tern", Quit)])]);
+}
+pub(crate) struct Waiting;
 impl gpui_kit::Render for Waiting {
     fn render(&mut self, window: &mut gpui_kit::Window, _: &mut gpui_kit::Context<Self>) -> impl gpui_kit::IntoElement {
         use gpui_kit::prelude::*;

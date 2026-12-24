@@ -192,7 +192,7 @@ impl Workspace {
                         let x = press(t, &format!("rm-{k}-{r}"), "✕", false, std::rc::Rc::new(move |w, _, cx| w.update_settings(&p2, |x| { if let Some(a) = x["permissions"][k].as_array_mut() { a.retain(|y| y.as_str() != Some(&r2)); if a.is_empty() { x["permissions"].as_object_mut().unwrap().remove(k); } } }, cx)), cx);
                         screen_row(line(t, div().font_family(MONO).text_size(px(13.)).child(r.clone()).into_any_element(), x)) }
                     Rule::Add(i) => screen_row(Input::new(i).small()),
-                } }, window, cx).typed_in(&fields));
+                } }, window, cx).typed_in(&fields, window));
             }
             "hooks" => {
                 let path = settings_path(&scope, &root); let (o, err, _) = read_settings(&path);
@@ -222,7 +222,7 @@ impl Workspace {
                     Hook::Match(i) => screen_row(Input::new(i).small()),
                     Hook::Cmd(i, add) => { let (i2, add) = (i.clone(), add.clone());
                         screen_row(div().flex().gap(px(8.)).child(div().flex_1().min_w_0().child(Input::new(i).small())).child(press(t, "hadd", "Add", false, std::rc::Rc::new(move |w, _, cx| { let v = i2.read(cx).value().to_string(); add(w, v, cx); }), cx))) }
-                } }, window, cx).typed_in(&fields));
+                } }, window, cx).typed_in(&fields, window));
             }
             "doctor" => {
                 if self.admin(&sid).checks.is_none() && !self.admin(&sid).busy { self.run_doctor(&sid, cx); }

@@ -27,7 +27,7 @@ pub(crate) fn long(cx: &mut TestAppContext, h: AnyWindowHandle, list: &str, star
     LONG_ROWS.with(|c| c.set(0)); clear_probes(); frame(cx, h);
     let built = LONG_ROWS.with(|c| c.get()); assert!((3..900).contains(&built), "{list}: {built} rows built for one frame (drawn, and drawn again from scratch)");
     let r = rows(start); assert!(r.len() >= 2 && r.len() < 90.min(n), "{list}: {} of {n} rows", r.len()); assert!(r.contains_key(&0), "{list} opens at its first row: {:?}", r.keys());
-    let l = at(&format!("list:{list}")); let win = cx.update_window(h, |_, window, _| window.viewport_size()).unwrap(); let mid = l.center();
+    let l = at(&format!("list:{list}")); let win = cx.update_window(h, |_, window, _| window.viewport_size()).unwrap(); let mid = point(l.center().x.min(l.left() + px(150.)), l.center().y);
     assert!(l.top() >= px(0.) && l.bottom() <= win.height && l.size.height > px(20.), "{list} is in the window: {l:?} in {win:?}");
     for _ in 0..4 { wheel(cx, h, mid, -300_000.); }
     let s = seen(list, start); assert!(s.contains(&(n - 1)) && !s.contains(&0), "{list}: the wheel reaches the last of {n}: {s:?}");
@@ -129,6 +129,47 @@ fn a_field_scrolled_away_keeps_the_keyboard(cx: &mut TestAppContext) {
     input(cx, h, "Read"); assert_eq!(cx.read(|cx| field.read(cx).value().to_string()), "Read");
 }
 
+/// "Needs you" with much waiting: a row for each, as many as the Agents button says; a value typed or pasted into a card
+/// that is scrolled away arrives.
+#[gpui_kit::test]
+fn needs_you_builds_only_the_cards_in_view_and_keeps_the_field_typed_in(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({})); own_folder(&mut st, "lists-needs");
+    st["projects"][0]["inbox"] = json!((0..100).map(|i| json!({"id": format!("i{i}"), "kind": "turn", "title": format!("Work {i}"), "summary": "It broke", "files": [], "state": "failed", "created": crate::core::team::now() - i})).collect::<Vec<_>>());
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let failed = cx.read(|cx| ws.read(cx).needs_count());
+    change(cx, h, &ws, |w, _, _| { w.center = Center::Agents;
+        w.vars.asks = (0..120).map(|i| ("m".to_string(), serde_json::from_value(json!({"id": format!("k{i}"), "kind": "vars", "state": if i < 110 { "open" } else { "done" }, "why": "", "fields": [{"name": "TOKEN", "secret": true}, {"name": "HOST"}]})).unwrap())).collect();
+        w.vars.asks.push(("m".into(), serde_json::from_value(json!({"id": "later", "kind": "of a newer version", "state": "open"})).unwrap())); });
+    let all = cx.read(|cx| ws.read(cx).needs_count()); assert_eq!(all, failed + 110, "what has a card is what is counted");
+    LONG_ROWS.with(|c| c.set(0)); clear_probes(); frame(cx, h); let n = LONG_ROWS.with(|c| c.get()); assert!((3..60).contains(&n), "{n} rows for {all} cards");
+    let mid = at("list:ag-now").center();
+    for _ in 0..200 { if rows("va-k").contains_key(&40) { break } wheel(cx, h, mid, -400.); }
+    let field = |cx: &mut TestAppContext, name: &str| cx.read(|cx| ws.read(cx).vars.inputs[name].clone());
+    // the first field of a card, then its second one
+    for (name, n) in [("k40:TOKEN", "one"), ("k40:HOST", "two")] {
+        let f = field(cx, name); change(cx, h, &ws, |_, window, cx| f.update(cx, |f, cx| f.focus(window, cx)));
+        wheel(cx, h, mid, -9_000.); assert!(!seen("ag-now", "va-k").contains(&40), "scrolled away");
+        input(cx, h, n); cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("-pasted".into()))); press(cx, h, "cmd-v");
+        assert_eq!(cx.read(|cx| f.read(cx).value().to_string()), format!("{n}-pasted"));
+        for _ in 0..200 { if seen("ag-now", "va-k").contains(&40) { break } wheel(cx, h, mid, 200.); } assert!(seen("ag-now", "va-k").contains(&40), "and back to it");
+    }
+    for _ in 0..6 { wheel(cx, h, mid, -300_000.); } assert!(seen("ag-now", "va-k").contains(&109), "the last one is reached: {:?}", rows("va-k").keys());
+}
+
+/// The arrow keys choose a row, then the person scrolls away: a change of the list (new problems found) leaves the place
+/// alone, until a key is used again.
+#[gpui_kit::test]
+fn a_list_scrolled_away_from_its_choice_stays_when_it_changes(cx: &mut TestAppContext) {
+    let py: String = (0..300).map(|i| format!("a{i} = 1\n")).collect(); let (h, ws, r) = ex_open(cx, "lists-stay", &[("a.py", &py)], "classic"); let file = format!("{r}/a.py");
+    change(cx, h, &ws, |w, window, cx| w.open_file(&file, window, cx));
+    let diags = |w: &mut Workspace, n: usize| { let d: Vec<Value> = (0..n).map(|i| json!({"range": {"start": {"line": i, "character": 0}, "end": {"line": i, "character": 1}}, "severity": 1, "message": format!("wrong {i}")})).collect(); w.lsp.set_diags(&file, &format!("{r}::py"), serde_json::from_value(json!(d)).unwrap()); };
+    change(cx, h, &ws, |w, window, cx| { diags(w, 200); w.open_overlay("problems", window, cx); }); wait_for(cx, h, "the problems", |_| drawn("problem-0"));
+    for _ in 0..3 { press(cx, h, "down"); }
+    let mid = at("list:problems-list").center(); wheel(cx, h, mid, -3_000.); let s = seen("problems-list", "problem-"); assert!(!s.contains(&3), "{s:?}"); let place = rows("problem-")[&s[0]];
+    change(cx, h, &ws, |w, _, _| diags(w, 201)); assert_eq!(rows("problem-").get(&s[0]), Some(&place), "one more problem: the place stays");
+    press(cx, h, "down"); clear_probes(); frame(cx, h); assert!(seen("problems-list", "problem-").contains(&4), "a key goes on from the choice: {:?}", rows("problem-").keys());
+}
+
 /// Databases: the picker of a console, saved queries, the history, a table's structure, records as JSON.
 #[gpui_kit::test]
 fn the_databases_lists_build_only_the_rows_in_view(cx: &mut TestAppContext) {
@@ -154,12 +195,11 @@ fn the_databases_lists_build_only_the_rows_in_view(cx: &mut TestAppContext) {
 fn docker_and_the_debugger_build_only_the_rows_in_view(cx: &mut TestAppContext) {
     let mut st = state(json!([]), json!({})); let root = own_folder(&mut st, "lists-docker"); let (h, ws) = open(cx, st); frame(cx, h);
     let snap = json!({"version": "1", "containers": (0..300).map(|i| json!({"id": format!("id{i}"), "name": format!("box{i:03}"), "image": "nginx", "state": "running", "status": "Up", "health": "", "ports": [], "project": "", "service": "", "created": "", "networks": ""})).collect::<Vec<_>>(),
-        "images": (0..300).map(|i| json!({"id": format!("im{i}"), "repo": format!("repo{i}"), "tag": "1", "size": "1MB", "created": "", "used": 0})).collect::<Vec<_>>(), "volumes": (0..300).map(|i| json!({"name": format!("vol{i}"), "driver": "local"})).collect::<Vec<_>>(), "networks": []});
+        "images": (0..300).map(|i| json!({"id": format!("im{i}"), "repo": format!("repo{i}"), "tag": "1", "size": "1MB", "created": "", "used": 0})).collect::<Vec<_>>(), "volumes": (0..300).map(|i| json!({"name": format!("vol{i}"), "driver": "local"})).collect::<Vec<_>>(), "networks": (0..300).map(|i| json!({"id": format!("n{i}"), "name": format!("net{i}"), "driver": "bridge"})).collect::<Vec<_>>()});
     change(cx, h, &ws, |w, _, _| { w.center = Center::Docker; w.docker.place = Some("here".into()); w.docker.snaps.insert("here".into(), serde_json::from_value(snap.clone()).map_err(|e| e.to_string())); assert!(w.docker.snaps["here"].is_ok(), "{:?}", w.docker.snaps["here"].as_ref().err()); });
     let few = |cx: &mut TestAppContext, what: &str| { LONG_ROWS.with(|c| c.set(0)); clear_probes(); frame(cx, h); let n = LONG_ROWS.with(|c| c.get()); assert!((5..900).contains(&n), "{what}: {n}"); };
-    few(cx, "containers"); let box_of = || PROBES.with(|p| p.borrow().keys().filter(|k| k.contains("box") && k.contains("29")).count());
-    let mid = at("list:dk-list").center(); wheel(cx, h, mid, -300_000.); assert!(at("list:dk-list").size.height > px(100.) && box_of() >= 0);
-    for tab in ["images", "volumes"] { change(cx, h, &ws, |w, _, _| w.docker.view = tab); few(cx, tab); }
+    long(cx, h, "dk-list", "dkc-box", 300); long(cx, h, "dk-containers", "dkr-box", 300);
+    for (tab, list, row) in [("images", "dk-images", "dk-rmi-"), ("volumes", "dk-volumes", "dk-rmv-"), ("networks", "dk-networks", "")] { change(cx, h, &ws, |w, _, _| w.docker.view = tab); if row.is_empty() { few(cx, tab); } else { long(cx, h, list, row, 300); } }
     // the debugger
     let bps: Vec<Value> = (0..300).map(|i| json!({"path": format!("{root}/a.py"), "line": i + 1})).collect(); let r2 = root.clone();
     change(cx, h, &ws, |w, _, _| { w.center = Center::Editor; w.dbg.shown = true; w.dbg.h = 260.; w.dbg.st.insert(r2.clone(), serde_json::from_value(json!({"rev": 1, "root": r2, "bps": bps})).unwrap()); });
@@ -241,6 +281,18 @@ fn pages_and_completed_work_build_only_the_rows_in_view(cx: &mut TestAppContext)
     let (h, ws) = open(cx, st); frame(cx, h);
     change(cx, h, &ws, |w, _, _| { w.center = Center::Web; w.db.store.bookmarks = (0..300).map(|i| crate::core::db::store::Bookmark { id: format!("b{i}"), name: format!("Page {i}"), url: format!("http://localhost:{}", 3000 + i) }).collect(); });
     long(cx, h, "web-pages", "webb-edit-", 300);
+    // a new tab shows them as cards, as many beside each other as fit
+    change(cx, h, &ws, |w, window, cx| w.web_new_tab(window, cx));
+    long(cx, h, "web-start", "web-fav-", 300);
+    let r = rows("web-fav-"); let beside = r.values().filter(|b| b.top() == r[&0].top()).count(); let fit = (((at("list:web-start").size.width * 0.92).min(px(640.)) + px(10.)) / px(160.)).floor() as usize; assert!(beside == fit && fit > 1, "{beside} beside each other, {fit} fit"); assert!((px(10.)..px(14.)).contains(&(r[&fit].top() - r[&0].bottom())));
+    // Settings → Snippets: yours, then the ones Tern brings; its form is where it was asked for
+    change(cx, h, &ws, |w, window, cx| { w.saved.settings.user_snippets = (0..200).map(|i| serde_json::from_value(json!({"lang": "python", "name": format!("Mine {i}"), "prefix": format!("m{i}"), "body": "x"})).unwrap()).collect(); w.gx.snip.lang = Some("python".into()); w.open_overlay("settings", window, cx); w.overlay.as_mut().unwrap().tab = "snippets".into(); });
+    let n = rows("sn-edit-").len(); assert!((3..40).contains(&n), "{n} rows of 200");
+    let mid = at("list:set-snips").center(); for _ in 0..100 { if rows("sn-edit-").contains_key(&60) { break } wheel(cx, h, mid, -300.); }
+    click(cx, h, "sn-edit-60"); clear_probes(); frame(cx, h); let (row, form) = (rows("sn-edit-")[&60], at("sn-form")); assert!(form.top() > row.top() && form.top() < row.bottom() + px(40.), "{row:?} {form:?}");
+    for _ in 0..4 { wheel(cx, h, mid, 300_000.); } input(cx, h, "!"); assert_eq!(cx.read(|cx| ws.read(cx).gx.snip.form.as_ref().unwrap().name.read(cx).value().to_string()).matches('!').count(), 1, "typed into the form out of view");
+    click(cx, h, "sn-add"); clear_probes(); frame(cx, h); assert!(at("sn-form").top() > at("sn-add").top() && at("sn-form").top() < at("sn-add").bottom() + px(40.), "a new one at the top");
+    change(cx, h, &ws, |w, _, _| { w.overlay = None; w.gx.snip.form = None; });
     let key = change(cx, h, &ws, |w, _, _| { w.center = Center::Agents; w.now_cards(2_000).first().map(|c| (c.key.clone(), c.done.len())) }).expect("a card"); assert_eq!(key.1, 200);
     change(cx, h, &ws, |w, _, _| { w.agents.done_open.insert(key.0.clone()); });
     long(cx, h, "ag-now", "ag-ih-i", 200);

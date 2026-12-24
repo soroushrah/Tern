@@ -19,6 +19,10 @@ pub struct TaskForm {
     busy: bool, err: Option<String>,
 }
 
+/// A task just deleted: its project and name, and the text of the tasks file before and after it (None: an older Tern on
+/// the project's machine does not say).
+pub struct Gone { root: String, name: String, texts: Option<(String, String)> }
+
 impl Workspace {
     /// Add Task… (`was` None), or the pencil on one of the project's tasks.
     pub fn task_form_open(&mut self, was: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -63,10 +67,31 @@ impl Workspace {
         self.task_call(&root, "save", args, window, cx, Self::task_form_done);
         cx.notify();
     }
-    fn task_form_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn task_form_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((root, was)) = self.task_form.as_ref().filter(|f| !f.busy).and_then(|f| Some((f.root.clone(), f.was.clone()?))) else { return };
-        self.task_call(&root, "remove", json!({"name": was}), window, cx, Self::task_form_done);
+        self.task_call(&root, "remove", json!({"name": was}), window, cx, |w, r, window, cx| {
+            // (an older Tern there gives no text back: nothing to undo with)
+            let gone = r.as_ref().ok().and_then(|v| Some((v[0].as_str()?.to_string(), v[1].as_str()?.to_string())));
+            let name = w.task_form.as_ref().and_then(|f| f.was.clone()).unwrap_or_default(); let root = w.task_form.as_ref().map(|f| f.root.clone()).unwrap_or_default();
+            let ok = r.is_ok(); w.task_form_done(r, window, cx);
+            // (said in Run itself, which is open over the window: with Undo until it closes)
+            if ok { w.task_gone = Some(Gone { root, name, texts: gone }); }
+        });
         cx.notify();
+    }
+    /// Undo of a delete: the project's file as it was, unless someone changed it since.
+    fn task_undo(&mut self, cx: &mut Context<Self>) {
+        let Some(Gone { root, texts: Some((old, left)), .. }) = self.task_gone.take() else { return };
+        let task = cx.background_executor().spawn({ let root = root.clone(); async move { projtasks::call(&root, "put_back", json!({"old": old, "left": left})) } });
+        cx.spawn(async move |w, cx| { let r = task.await; let _ = w.update(cx, |w, cx| { w.load_run_info(cx); if let Err(e) = r { w.task_trouble = Some((root, e)); } cx.notify(); }); }).detach();
+        cx.notify();
+    }
+    /// Run's line after a delete: what is gone, and Undo.
+    pub fn task_gone_row(&self, t: &Theme, root: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let g = self.task_gone.as_ref().filter(|g| g.root == root)?;
+        Some(div().flex_none().px(px(14.)).border_t_1().border_color(t.bd).text_size(px(13.)).text_color(t.mu).flex().items_center().gap(px(8.)).min_h(px(44.))
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("Deleted \"{}\"", g.name)))
+            .when(g.texts.is_some(), |d| d.child(ghost(t).h(px(32.)).flex().items_center().id("task-undo").relative().child(probe("task-undo")).child("Undo").on_click(cx.listener(|w, _, _, cx| w.task_undo(cx))))).into_any_element())
     }
     fn task_form_done(&mut self, r: Result<Value, String>, window: &mut Window, cx: &mut Context<Self>) {
         match r {

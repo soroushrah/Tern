@@ -155,6 +155,9 @@ impl GitMap {
         // (git gives real paths: the project may be reached through a link)
         let under = |r: &str| { let pre = format!("{}/", r.trim_end_matches('/')); self.map.keys().all(|k| k.starts_with(&pre)).then_some(pre) };
         let pre = under(root).or_else(|| under(std::fs::canonicalize(root).ok()?.to_str()?))?;
+        // `root` itself is a folder of new files in the repository around it (a worktree inside the project): this is
+        // that repository's answer, and says nothing about the files in `root`
+        if self.map.contains_key(pre.as_str()) { return None }
         Some(self.map.iter().filter(|(_, c)| **c == b'?').map(|(k, _)| Raw { xy: *b"??", path: k[pre.len()..].to_string(), orig: None }).collect())
     }
     /// The folders of new files git gave as one entry (without the `/`).
@@ -262,6 +265,10 @@ mod tests {
         let sub = format!("{root}/src"); let ms = map_of(status_list(&sub, DEFAULT_LIMIT), DEFAULT_LIMIT);
         assert!(ms.new_in(&sub).is_none() && GitMap::default().new_in(&root).is_none());
         assert_eq!(patch_with(&sub, None, &ms), patch_for(&sub, None)); assert!(patch_for(&sub, None).contains("c.txt"));
+        // a session's worktree right in the project's folder, the project's only change: git says no more than `two/`
+        sh(&d, &["add", "-A"]); sh(&d, &["commit", "-qm", "all"]); sh(&d, &["worktree", "add", "-q", "two"]); let two = format!("{root}/two"); std::fs::write(d.join("two/its own.txt"), "x\n").unwrap();
+        let m = map(); assert_eq!(m.iter().map(|x| x.0.to_string()).collect::<Vec<_>>(), [format!("{two}/")]); assert!(m.new_in(&two).is_none());
+        let p = patch_with(&two, None, &m); assert!(p.contains("b/its own.txt"), "{p}"); assert_eq!(p, patch_for(&two, None));
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -43,7 +43,13 @@ pub struct Done { pub key: String, pub title: String, pub failed: bool, pub at: 
 pub struct Card { pub key: String, pub root: String, pub name: String, pub place: String, pub rows: Vec<Row>, pub done: Vec<Done> }
 
 /// The rows of Now.
-enum Now { Task, Needs, Clear, Find(usize), NoMatch, Card { row: CardRow, key: String, first: bool, last: bool } }
+enum Now { Task, /** Needs you, and how many */ Needs(usize), Need { need: Need, last: bool }, Clear, Find(usize), NoMatch, Card { row: CardRow, key: String, first: bool, last: bool } }
+/// What waits for the person: a question of a session, failed work, a run of a machine that failed, that reached its
+/// budget or asks something, a connector to approve, a message or a card held, a value or a sign-in Claude asks for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum NeedKind { Session, Failed, Run, Budget, Connector, Answer, Outbox, Value }
+/// One of them: the machine ("" for work of this window) and its id.
+type Need = (NeedKind, String, String);
 enum CardRow { Name(String, String), Row(Row), Completed { key: String, name: String, n: usize, one: bool, open: bool, open_wt: usize }, ClearAsk(String, usize), Done(Done, /** its report shows */ bool) }
 
 /// The width of the steps column.
@@ -78,12 +84,23 @@ impl Workspace {
         let inside = |root: &str| { let root = root.trim_end_matches('/'); r.root == root || r.root.starts_with(&format!("{root}/")) };
         self.saved.projects.iter().filter(|p| match remote::split(&p.root) { Some((m, path)) => m == mid && inside(path), None => engine && inside(&p.root) }).max_by_key(|p| p.root.len())
     }
-    /// What waits for the person: sessions with a question, failed work nobody looked at, and what waits on the machines.
-    /// The Agents button's number, and Needs you's.
-    pub fn needs_count(&self) -> usize {
-        self.saved.projects.iter().map(|p| p.sessions.iter().filter(|s| s.convo.status == Status::Waiting).count() + self.failed_items(p).count()).sum::<usize>()
-            + self.failed_runs().len() + self.agents2_needs_count() + self.vars.asks.iter().filter(|(_, a)| a.state == "open").count()
+    /// What waits for the person, in the order of Needs you: sessions with a question, failed work nobody looked at, and
+    /// what waits on the machines (their lists read last).
+    fn needs(&self) -> impl Iterator<Item = (NeedKind, &str, &str)> {
+        let here: HashSet<&str> = self.saved.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.as_str())).collect();
+        let runs = || self.remote.runs.iter().flat_map(|(m, v)| v.iter().filter(|r| r.status == "needs").map(move |r| (m.as_str(), r)));
+        let budget = |r: &RunRec| r.note.starts_with("Reached $");
+        self.saved.projects.iter().flat_map(|p| p.sessions.iter().filter(|s| s.convo.status == Status::Waiting).map(|s| (NeedKind::Session, "", s.id.as_str())))
+            .chain(self.saved.projects.iter().flat_map(|p| self.failed_items(p).map(|i| (NeedKind::Failed, "", i.id.as_str()))))
+            .chain(self.failed_runs().into_iter().map(|(m, r)| (NeedKind::Run, m.as_str(), r.id.as_str())))
+            .chain(runs().filter(move |(_, r)| budget(r)).map(|(m, r)| (NeedKind::Budget, m, r.id.as_str())))
+            .chain(self.agents.machines.iter().filter(|(_, m)| !m.member).flat_map(|(k, m)| m.connectors.iter().filter(|c| c.waiting).map(move |c| (NeedKind::Connector, k.as_str(), c.id.as_str()))))
+            .chain(runs().filter(move |(_, r)| !budget(r) && !here.contains(r.sid.as_str())).map(|(m, r)| (NeedKind::Answer, m, r.id.as_str())))
+            .chain(self.agents.machines.iter().flat_map(|(k, m)| m.outbox.iter().filter(|o| o.state == "held" || o.state == "waiting").map(move |o| (NeedKind::Outbox, k.as_str(), o.id.as_str()))))
+            .chain(self.vars_open(None).map(|(m, a)| (NeedKind::Value, m.as_str(), a.id.as_str())))
     }
+    /// The Agents button's number, and Needs you's.
+    pub fn needs_count(&self) -> usize { self.needs().count() }
     fn failed_items<'a>(&'a self, p: &'a Project) -> impl Iterator<Item = &'a InboxItem> {
         p.inbox.iter().filter(move |i| i.asks(&p.inbox) && !i.sid.as_ref().is_some_and(|s| p.sessions.iter().any(|x| &x.id == s && matches!(x.convo.status, Status::Working | Status::Waiting))))
     }
@@ -92,14 +109,6 @@ impl Workspace {
         self.remote.runs.iter().flat_map(|(m, v)| v.iter().map(move |r| (m, r))).filter(|(m, r)| r.alert && !r.cleared && matches!(r.status.as_str(), "failed" | "stopped" | "review") && !self.agents.cleared.contains(&r.id) && !self.run_item_here(m, r)).collect()
     }
     fn run_item_here(&self, mid: &str, r: &RunRec) -> bool { !r.item.is_empty() && self.run_project(mid, r).is_some_and(|p| p.inbox.iter().any(|i| i.id == r.item)) }
-    /// What waits on the machines (their lists read last): a budget reached, a question of a run not shown here, a
-    /// connector to approve, a card or a message.
-    pub fn agents2_needs_count(&self) -> usize {
-        let here: HashSet<&str> = self.saved.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.as_str())).collect();
-        self.remote.runs.values().flatten().filter(|r| r.status == "needs" && (r.note.starts_with("Reached $") || !here.contains(r.sid.as_str()))).count()
-            + self.agents.machines.values().map(|m| if m.member { 0 } else { m.connectors.iter().filter(|c| c.waiting).count() } + m.outbox.iter().filter(|o| o.state == "held" || o.state == "waiting").count()).sum::<usize>()
-    }
-
     /// The project cards: who works now, as a tree, and what completed there. (Reads what is in memory only.)
     pub fn now_cards(&self, now: u64) -> Vec<Card> {
         let mut cards: Vec<Card> = vec![];
@@ -388,54 +397,58 @@ impl Workspace {
                 .child(div().flex_1().min_w_0().flex().flex_col().gap(px(3.)).child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title)).child(div().text_size(px(12.5)).text_color(t.mu).child(what))))
             .child(div().flex().flex_wrap().gap(px(8.)).children(buttons))
     }
-    fn now_needs(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut v: Vec<AnyElement> = vec![];
+    /// The card of one thing that waits for the person (`None`: it is answered since).
+    fn need_row(&mut self, t: &Theme, (kind, mid, id): &Need, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let btn = |d: gpui_kit::Div, id: String, label: String| d.h(px(32.)).id(SharedString::from(id.clone())).relative().child(probe(id)).child(label);
-        for p in &self.saved.projects {
-            for s in p.sessions.iter().filter(|s| s.convo.status == Status::Waiting) {
-                let sid = s.id.clone();
-                let pending = s.convo.msgs.iter().rev().find(|m| matches!(m, Msg::Perm { state: crate::core::claude::PermState::Pending, .. } | Msg::Ask { state: crate::core::claude::AskState::Pending, .. } | Msg::Plan { state: crate::core::claude::PlanState::Pending, .. }));
-                let (what, quick): (String, Option<(String, &'static str, &'static str)>) = match pending {
-                    Some(Msg::Perm { id, tool, input, .. }) => { let c = input["command"].as_str().or(input["file_path"].as_str()).unwrap_or(""); let long = c.chars().count() > 400;
-                        // a command too long to show here is read in its chat before it is allowed
-                        (format!("May it use {}{}{}?", tool.trim_start_matches("mcp__tern-db__"), if c.is_empty() { "" } else { ": " }, if long { format!("{}…", c.chars().take(400).collect::<String>()) } else { c.to_string() }), (!long).then(|| (id.clone(), "Allow", "allow"))) }
-                    Some(Msg::Ask { questions, .. }) => (questions.first().map(|q| q.question.clone()).unwrap_or("A question".into()), None),
-                    Some(Msg::Plan { id, plan, .. }) => (format!("A plan to approve: {}", one_line(plan, 200)), Some((id.clone(), "Approve", "allowAlways"))),
-                    _ => ("Waiting for your answer".into(), None),
-                };
-                let mut b: Vec<AnyElement> = vec![];
-                // a single question with choices: answered with one click
-                if let Some(Msg::Ask { id, questions, .. }) = pending { if questions.len() == 1 && !questions[0].multi_select { for (k, o) in questions[0].options.iter().enumerate() {
-                    let (s1, c1, q, l) = (sid.clone(), id.clone(), questions[0].question.clone(), o.label.clone());
-                    b.push(btn(ghost(t), format!("ag-opt-{sid}-{k}"), l.clone()).on_click(cx.listener(move |w, _, _, cx| w.answer_card(&s1, &c1, None, None, Some(HashMap::from([(q.clone(), l.clone())])), cx))).into_any_element());
-                } } }
-                if let Some((cid, label, dec)) = quick {
-                    let (s1, c1) = (sid.clone(), cid.clone());
-                    b.push(btn(primary(t), format!("ag-quick-{sid}"), label.into()).on_click(cx.listener(move |w, _, _, cx| w.answer_card(&s1, &c1, Some(dec), None, None, cx))).into_any_element());
-                    if dec == "allow" { let s1 = sid.clone(); b.push(btn(ghost(t), format!("ag-deny-{sid}"), "Deny".into()).on_click(cx.listener(move |w, _, _, cx| w.answer_card(&s1, &cid, Some("deny"), None, None, cx))).into_any_element()); }
-                }
-                let s1 = sid.clone();
-                b.push(btn(ghost(t), format!("ag-need-open-{sid}"), "Open".into()).on_click(cx.listener(move |w, _, _, cx| w.agents_pick_session(&s1, cx))).into_any_element());
-                v.push(self.need_card(t, format!("ag-need-{sid}"), s.title.clone(), what, b).into_any_element());
-            }
-        }
         // failed: opened or put away, it goes to Completed
-        let mut failed: Vec<(String, String, String, Option<String>, Option<(String, String)>, Go)> = vec![];
-        for p in &self.saved.projects { for i in self.failed_items(p) {
-            let go = match i.sid.as_deref().filter(|s| p.sessions.iter().any(|x| x.id == *s)) { Some(s) => Go::Session(s.into()), None => Go::Report(i.id.clone()) };
-            let why = one_line(&i.summary, 200); failed.push((i.id.clone(), i.title.clone(), if why.is_empty() { "It stopped with an error".into() } else { why }, Some(i.id.clone()), None, go));
-        } }
-        for (m, r) in self.failed_runs() { failed.push((r.id.clone(), r.title.clone(), r.note.clone(), None, Some((m.clone(), r.id.clone())), Go::Run(m.clone(), r.root.clone(), r.sid.clone()))); }
-        for (key, title, why, it, run, go) in failed {
+        let failed = |key: &str, title: String, why: String, it: Option<String>, run: Option<(String, String)>, go: Go, cx: &mut Context<Self>| {
             let (i2, r2) = (it.clone(), run.clone());
             let b = vec![
                 btn(primary(t), format!("ag-fail-open-{key}"), "Open".into()).on_click(cx.listener(move |w, _, window, cx| { w.now_seen(it.as_deref(), run.as_ref(), cx); w.now_open(&go, window, cx); })).into_any_element(),
                 btn(ghost(t), format!("ag-fail-ok-{key}"), "Dismiss".into()).on_click(cx.listener(move |w, _, _, cx| w.now_seen(i2.as_deref(), r2.as_ref(), cx))).into_any_element()];
-            v.push(self.need_card(t, format!("ag-fail-{key}"), title, why, b).into_any_element());
+            Some(self.need_card(t, format!("ag-fail-{key}"), title, why, b).into_any_element())
+        };
+        match kind {
+            NeedKind::Session => {
+                let s = self.saved.projects.iter().flat_map(|p| &p.sessions).find(|s| s.id == *id)?;
+            let sid = s.id.clone();
+            let pending = s.convo.msgs.iter().rev().find(|m| matches!(m, Msg::Perm { state: crate::core::claude::PermState::Pending, .. } | Msg::Ask { state: crate::core::claude::AskState::Pending, .. } | Msg::Plan { state: crate::core::claude::PlanState::Pending, .. }));
+            let (what, quick): (String, Option<(String, &'static str, &'static str)>) = match pending {
+                Some(Msg::Perm { id, tool, input, .. }) => { let c = input["command"].as_str().or(input["file_path"].as_str()).unwrap_or(""); let long = c.chars().count() > 400;
+                    // a command too long to show here is read in its chat before it is allowed
+                    (format!("May it use {}{}{}?", tool.trim_start_matches("mcp__tern-db__"), if c.is_empty() { "" } else { ": " }, if long { format!("{}…", c.chars().take(400).collect::<String>()) } else { c.to_string() }), (!long).then(|| (id.clone(), "Allow", "allow"))) }
+                Some(Msg::Ask { questions, .. }) => (questions.first().map(|q| q.question.clone()).unwrap_or("A question".into()), None),
+                Some(Msg::Plan { id, plan, .. }) => (format!("A plan to approve: {}", one_line(plan, 200)), Some((id.clone(), "Approve", "allowAlways"))),
+                _ => ("Waiting for your answer".into(), None),
+            };
+            let mut b: Vec<AnyElement> = vec![];
+            // a single question with choices: answered with one click
+            if let Some(Msg::Ask { id, questions, .. }) = pending { if questions.len() == 1 && !questions[0].multi_select { for (k, o) in questions[0].options.iter().enumerate() {
+                let (s1, c1, q, l) = (sid.clone(), id.clone(), questions[0].question.clone(), o.label.clone());
+                b.push(btn(ghost(t), format!("ag-opt-{sid}-{k}"), l.clone()).on_click(cx.listener(move |w, _, _, cx| w.answer_card(&s1, &c1, None, None, Some(HashMap::from([(q.clone(), l.clone())])), cx))).into_any_element());
+            } } }
+            if let Some((cid, label, dec)) = quick {
+                let (s1, c1) = (sid.clone(), cid.clone());
+                b.push(btn(primary(t), format!("ag-quick-{sid}"), label.into()).on_click(cx.listener(move |w, _, _, cx| w.answer_card(&s1, &c1, Some(dec), None, None, cx))).into_any_element());
+                if dec == "allow" { let s1 = sid.clone(); b.push(btn(ghost(t), format!("ag-deny-{sid}"), "Deny".into()).on_click(cx.listener(move |w, _, _, cx| w.answer_card(&s1, &cid, Some("deny"), None, None, cx))).into_any_element()); }
+            }
+            let s1 = sid.clone();
+            b.push(btn(ghost(t), format!("ag-need-open-{sid}"), "Open".into()).on_click(cx.listener(move |w, _, _, cx| w.agents_pick_session(&s1, cx))).into_any_element());
+                Some(self.need_card(t, format!("ag-need-{sid}"), s.title.clone(), what, b).into_any_element())
+            }
+            NeedKind::Failed => {
+                let (p, i) = self.saved.projects.iter().find_map(|p| Some((p, p.inbox.iter().find(|i| i.id == *id)?)))?;
+                let go = match i.sid.as_deref().filter(|s| p.sessions.iter().any(|x| x.id == *s)) { Some(s) => Go::Session(s.into()), None => Go::Report(i.id.clone()) };
+                let why = one_line(&i.summary, 200);
+                failed(id, i.title.clone(), if why.is_empty() { "It stopped with an error".into() } else { why }, Some(i.id.clone()), None, go, cx)
+            }
+            NeedKind::Run => {
+                let r = self.remote.runs.get(mid)?.iter().find(|r| r.id == *id)?;
+                failed(id, r.title.clone(), r.note.clone(), None, Some((mid.clone(), r.id.clone())), Go::Run(mid.clone(), r.root.clone(), r.sid.clone()), cx)
+            }
+            NeedKind::Value => self.vars_card(t, mid, id, window, cx),
+            NeedKind::Budget | NeedKind::Connector | NeedKind::Answer | NeedKind::Outbox => self.agents2_need(t, *kind, mid, id, cx),
         }
-        v.extend(self.agents2_needs(t, cx));
-        v.extend(self.vars_cards(t, None, window, cx));
-        v
     }
 
     /// New task: what Claude should do, where, in its own worktree or not.
@@ -457,8 +470,8 @@ impl Workspace {
     /// view are built, a card is the rows between its first and its last one.
     fn now_page(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mut l: Vec<Now> = vec![Now::Task];
-        let needs = self.now_needs(t, window, cx).len();
-        if needs > 0 { l.push(Now::Needs); }
+        let list: Vec<Need> = self.needs().map(|(k, m, i)| (k, m.to_string(), i.to_string())).collect(); let needs = list.len();
+        if needs > 0 { l.push(Now::Needs(needs)); l.extend(list.into_iter().enumerate().map(|(i, need)| Now::Need { need, last: i + 1 == needs })); }
         let find = self.agents.find.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("Find agent or project"))).clone();
         let q = find.read(cx).value().trim().to_lowercase();
         let all = self.now_cards(team::now());
@@ -482,12 +495,15 @@ impl Workspace {
         }
         let field = |i: &gpui_kit::Entity<InputState>, cx: &Context<Self>| gpui_kit::Focusable::focus_handle(i.read(cx), cx);
         let mut fields: Vec<(usize, gpui_kit::FocusHandle)> = self.agents.task.iter().map(|i| (0, field(i, cx))).collect();
+        // (a value typed or pasted into a card out of view still goes there)
+        for (at, x) in l.iter().enumerate() { if let Now::Need { need: (NeedKind::Value, _, id), .. } = x { fields.extend(self.vars_fields(id).iter().map(|i| (at, field(i, cx)))); } }
         if let Some(at) = l.iter().position(|x| matches!(x, Now::Find(_))) { fields.push((at, field(&find, cx))); }
         let tt = *t;
         long_rows("ag-now", l, 48., move |w, _, x, window, cx| { let t = &tt;
             let e = match x {
                 Now::Task => div().pb(px(18.)).child(w.now_task(t, window, cx)),
-                Now::Needs => { let needs = w.now_needs(t, window, cx); div().pb(px(18.)).child(div().relative().child(probe("ag-needs")).flex().flex_col().gap(px(8.)).child(w.section(t, "Needs you", Some(needs.len()))).children(needs)) }
+                Now::Needs(n) => div().pb(px(8.)).child(div().relative().child(probe("ag-needs")).child(w.section(t, "Needs you", Some(*n)))),
+                Now::Need { need, last } => div().pb(px(if *last { 18. } else { 8. })).children(w.need_row(t, need, window, cx)),
                 Now::Clear => div().child(div().relative().child(probe("ag-clear-all")).py(px(48.)).flex().justify_center().text_size(px(15.)).text_color(t.mu).child("All clear")),
                 Now::Find(running) => div().pb(px(8.)).child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().min_w(px(120.)).child(if *running > 0 { w.section(t, "Running", Some(*running)) } else { w.section(t, "Nothing running", None) }))
                     .child(div().relative().child(probe("ag-find")).w(px(240.)).max_w_full().children(w.agents.find.as_ref().map(Input::new)))),
@@ -496,7 +512,7 @@ impl Workspace {
                     .bg(t.island).border_l_1().border_r_1().border_color(t.bd).overflow_hidden().child(w.now_card_row(t, row, cx))),
             };
             div().w_full().flex().justify_center().child(e.w_full().max_w(px(1100.)).px(px(6.))).into_any_element()
-        }, window, cx).typed_in(&fields).flex_1().min_h_0().w_full().py(px(6.)).into_any_element()
+        }, window, cx).typed_in(&fields, window).flex_1().min_h_0().w_full().py(px(6.)).into_any_element()
     }
 
     /// A card's rows: its name over who works, what completed (folded), a question about it.

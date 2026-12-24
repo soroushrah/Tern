@@ -362,6 +362,8 @@ fn launch(p: &Arc<Proj>, id: &str, cfg: Value, ctx: Ctx) -> Result<(), String> {
     if prep.adapter == "php" && !prep.check_xdebug && ad::php_has_xdebug(&path_env) == Some(false) { p.say("info", "This machine's PHP (on the command line) has no Xdebug: a web server's PHP with Xdebug can still connect. To add it: php --ini names the php.ini; add zend_extension=xdebug and xdebug.mode=debug there (Tern never changes it)."); }
     // (0.11.1) its preLaunchTask; one Tern does not find is said, never skipped silently
     match prep.pre_task.clone() {
+        // (0.18.1) one that must not be run: the session does not start without it
+        Some((l, Some(cmd))) if crate::core::taskvars::refused(&cmd).is_some() => return Err(format!("preLaunchTask \"{l}\" was not run. {}", crate::core::taskvars::refused(&cmd).unwrap_or_default())),
         // one that keeps running (isBackground: a watcher, a dev server): started, and the session goes on after a moment
         Some((l, Some(cmd))) if prep.pre_bg => { p.say("info", &format!("preLaunchTask \"{l}\" keeps running in the background")); spawn_bg(&cmd, &ctx.root, &path_env); std::thread::sleep(Duration::from_secs(3)); }
         Some((l, Some(cmd))) => { p.sess_edit(id, |s| { s.status = "building".into(); s.text = format!("preLaunchTask: {l}"); }); run_build(p, id, &["/bin/sh".to_string(), "-c".to_string(), cmd], &ctx.root, &path_env)?; }
@@ -781,6 +783,7 @@ fn end(p: &Proj, live: &Arc<Live>, why: &str) {
     // (0.11.1) its postDebugTask, when the session is over (in the background: the session ends at once)
     match live.prep.post_task.clone() {
         // with the project's runtime and network, as its preLaunchTask and terminals (its output in the Debug Console)
+        Some((l, Some(cmd))) if crate::core::taskvars::refused(&cmd).is_some() => p.say("warn", &format!("postDebugTask \"{l}\" was not run. {}", crate::core::taskvars::refused(&cmd).unwrap_or_default())),
         Some((l, Some(cmd))) => { p.say("info", &format!("postDebugTask: {l}")); let (pr, id, root, env) = (proj(&p.root), live.id.clone(), p.root.clone(), crate::backend::extras::full_path()); std::thread::spawn(move || { let _ = run_build(&pr, &id, &["/bin/sh".to_string(), "-c".to_string(), cmd], &root, &env); }); }
         Some((l, None)) => p.say("warn", &format!("postDebugTask \"{l}\" is not one of the project's tasks (Run lists them): it was not run")),
         None => {}

@@ -236,7 +236,9 @@ impl Ctx {
         for (k, x) in [("TM_SELECTED_TEXT", selected.to_string()), ("TM_CURRENT_LINE", line.to_string()), ("TM_CURRENT_WORD", word.to_string()), ("TM_LINE_INDEX", line_index.to_string()), ("TM_LINE_NUMBER", (line_index + 1).to_string()),
             ("TM_FILENAME", name.clone()), ("TM_FILENAME_BASE", name.split('.').next().unwrap_or("").to_string()), ("TM_DIRECTORY", dir.clone()), ("TM_DIRECTORY_BASE", dir.rsplit('/').next().unwrap_or("").to_string()), ("TM_FILEPATH", host.clone()),
             ("RELATIVE_FILEPATH", host.strip_prefix(&format!("{}/", hroot.trim_end_matches('/'))).unwrap_or(&host).to_string()), ("CLIPBOARD", clipboard.to_string()),
-            ("WORKSPACE_NAME", hroot.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string()), ("WORKSPACE_FOLDER", hroot.clone())] { v.insert(k.into(), x); }
+            ("WORKSPACE_NAME", hroot.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string()), ("WORKSPACE_FOLDER", hroot.clone()),
+            // (0.18.1) the project's folder by the names a task and a debug configuration know it by
+            ("projectFolder", hroot.clone()), ("workspaceFolder", hroot.clone()), ("workspaceRoot", hroot.clone())] { v.insert(k.into(), x); }
         let now = jiff::Zoned::now();
         for (k, f) in [("CURRENT_YEAR", "%Y"), ("CURRENT_YEAR_SHORT", "%y"), ("CURRENT_MONTH", "%m"), ("CURRENT_MONTH_NAME", "%B"), ("CURRENT_MONTH_NAME_SHORT", "%b"), ("CURRENT_DATE", "%d"), ("CURRENT_DAY_NAME", "%A"), ("CURRENT_DAY_NAME_SHORT", "%a"), ("CURRENT_HOUR", "%H"), ("CURRENT_MINUTE", "%M"), ("CURRENT_SECOND", "%S"), ("CURRENT_TIMEZONE_OFFSET", "%:z")] { v.insert(k.into(), now.strftime(f).to_string()); }
         v.insert("CURRENT_SECONDS_UNIX".into(), now.timestamp().as_second().to_string());
@@ -400,7 +402,7 @@ mod tests {
         assert_eq!(texts(&e)[0], (1, vec!["User"]));
         let v = Ctx::new("/p/src/User.php", "/p", "sel", "line", "w", 4, "clip", "", "\t").vars;
         assert_eq!(v["TM_FILENAME"], "User.php"); assert_eq!(v["RELATIVE_FILEPATH"], "src/User.php"); assert_eq!(v["CLIPBOARD"], "clip"); assert_eq!(v["TM_LINE_NUMBER"], "5");
-        assert_eq!(v["CURRENT_YEAR"].len(), 4); assert_eq!(v["UUID"].len(), 36); assert_eq!(v["WORKSPACE_NAME"], "p"); assert_eq!(v["LINE_COMMENT"], "//");
+        assert_eq!(v["CURRENT_YEAR"].len(), 4); assert_eq!(v["UUID"].len(), 36); assert_eq!(v["WORKSPACE_NAME"], "p"); assert_eq!(v["LINE_COMMENT"], "//"); assert!(["projectFolder", "workspaceFolder", "workspaceRoot"].iter().all(|n| v[*n] == v["WORKSPACE_FOLDER"]));
         // an empty variable with a default uses the default; an unknown one is a place to type its name over
         let e = expand("${TM_SELECTED_TEXT:pass} $NOPE", &ctx());
         assert_eq!(e.text, "pass NOPE"); assert_eq!(e.stops[0].ranges, vec![5..9]);

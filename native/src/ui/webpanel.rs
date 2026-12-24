@@ -528,7 +528,7 @@ impl Workspace {
                     .on_drag(crate::ui::chat::TabDrag { kind: "bookmark", id: id4.clone(), title: b.name.clone(), piece: None, bar: String::new() }, { let tt = *t; move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }) })
                     .drag_over::<crate::ui::chat::TabDrag>({ let tt = *t; move |st, d: &crate::ui::chat::TabDrag, _, _| if d.kind == "bookmark" { st.border_t_2().border_color(tt.clay) } else { st } })
                     .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "bookmark" && d.id != id5 { let remote = w.web_mac().is_some() && !w.db.store.bookmarks.iter().any(|b| b.id == d.id); w.web_bm_edit(remote, json!({"op": "bm_move", "id": d.id, "before": id5})); w.redraw(VIEW, cx); } }))).into_any_element() }
-        } }, window, cx).typed_in(&field.into_iter().collect::<Vec<_>>());
+        } }, window, cx).typed_in(&field.into_iter().collect::<Vec<_>>(), window);
         div().w(px(self.saved.layout.db)).flex_none().min_h_0().flex().flex_col().rounded(px(14.)).bg(t.island).border_1().border_color(t.bd).overflow_hidden()
             .child(div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(12.)).border_b_1().border_color(t.bd).child(icon("web", 15., t.blue)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::SEMIBOLD).child("Web"))
                 .child(div().id("web-add").relative().child(probe("web-add")).flex_none().cursor_pointer().h(px(26.)).px(px(9.)).flex().items_center().gap(px(4.)).rounded(px(7.)).bg(t.chip).text_size(px(12.5)).hover(|s| s.bg(t.hover)).child(icon("plus", 12., t.mu)).child("Add")
@@ -633,17 +633,23 @@ impl Workspace {
                 .child(div().id("web-find-done").relative().child(probe("web-find-done")).cursor_pointer().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(6.)).bg(t.chip).hover(|s| s.bg(t.hover)).text_size(px(12.)).child("Done").on_click(cx.listener(|w, _, _, cx| { w.web.find = None; w.web.find_count = None; w.redraw(VIEW, cx); }))) });
         let page = if url.is_empty() {
             // a new tab: type in the address bar, or pick a saved page
-            let bms = self.web_bookmarks(); let tid = id.clone();
-            div().id("web-start").flex_1().min_h_0().overflow_y_scroll().bg(t.island2).flex().flex_col().items_center().pt(px(60.)).gap(px(18.))
-                .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child("New Tab"))
-                .child(div().text_size(px(13.)).text_color(t.mu).child("Type an address or words to search in the bar above (⌘L)."))
-                .when(!bms.is_empty(), |d| d.child(div().w(px(640.)).max_w(gpui_kit::relative(0.92)).flex().flex_col().gap(px(8.))
-                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("SAVED PAGES"))
-                    .child(div().flex().flex_wrap().gap(px(10.)).children(bms.into_iter().enumerate().map(|(i, (b, _))| { let (u, t2) = (b.url.clone(), tid.clone());
+            // (however many are saved, only the cards in view are built)
+            let (bms, tid, ws, tt) = (self.web_bookmarks(), id.clone(), cx.entity(), *t);
+            div().id("web-start").flex_1().min_h_0().bg(t.island2).child(by_width(move |w, window, cx| ws.update(cx, |_, cx| {
+                let wide = (w * 0.92).min(px(640.)); let n = (((wide + px(10.)) / px(160.)).floor() as usize).max(1);
+                let cards: Vec<(usize, Bookmark)> = bms.into_iter().map(|x| x.0).enumerate().collect();
+                let rows: Vec<Vec<(usize, Bookmark)>> = std::iter::once(vec![]).chain(cards.chunks(n).map(|c| c.to_vec())).collect(); let any = rows.len() > 1;
+                long_rows("web-start", rows, 82., move |_, i, row, _, cx| { let t = &tt;
+                    if i == 0 { return div().w_full().pt(px(60.)).pb(px(8.)).flex().flex_col().items_center().gap(px(18.))
+                        .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child("New Tab"))
+                        .child(div().text_size(px(13.)).text_color(t.mu).child("Type an address or words to search in the bar above (⌘L)."))
+                        .when(any, |d| d.child(div().w(wide).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("SAVED PAGES"))).into_any_element() }
+                    div().w_full().pb(px(10.)).flex().justify_center().child(div().w(wide).flex().gap(px(10.)).children(row.iter().map(|(i, b)| { let (u, t2) = (b.url.clone(), tid.clone());
                         div().id(SharedString::from(format!("web-fav-{i}"))).relative().child(probe(format!("web-fav-{i}"))).cursor_pointer().w(px(150.)).p(px(10.)).rounded(px(10.)).bg(t.island).border_1().border_color(t.bd).hover(|s| s.border_color(t.bd2)).flex().flex_col().gap(px(4.))
                             .child(icon("web", 16., t.blue)).child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).overflow_hidden().whitespace_nowrap().text_ellipsis().child(b.name.clone())).child(div().text_size(px(11.)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(host_of(&b.url)))
-                            .on_click(cx.listener(move |w, _, _, cx| w.web_load(&t2, &u, cx))) })))))
-                .into_any_element()
+                            .on_click(cx.listener(move |w, _, _, cx| w.web_load(&t2, &u, cx))) }))).into_any_element()
+                }, window, cx).size_full().into_any_element()
+            })).size_full()).into_any_element()
         } else { page.into_any_element() };
         div().flex_1().min_w_0().min_h_0().flex().flex_col().rounded(px(14.)).bg(t.island).border_1().border_color(t.bd).overflow_hidden()
             .when(!self.wins.own_bar_hidden(), |d| d.child(tabs_bar)).child(bar).children(findbar)
@@ -663,15 +669,6 @@ fn host_in(v: &wry::WebView, ns: usize) {
     if ns == 0 { return }
     let now = v.webview().window().map(|w| objc2::rc::Retained::as_ptr(&w) as usize).unwrap_or(0);
     if now != ns { let _ = v.reparent(ns as *mut objc2_app_kit::NSWindow); }
-}
-
-/// A path ignored by git in this repository only (.git/info/exclude: nothing to commit, nothing shown as changed).
-fn ignore_locally(root: &str, pat: &str) {
-    let ex = std::path::Path::new(root).join(".git/info/exclude");
-    if !ex.parent().is_some_and(|p| p.exists()) { return }
-    let cur = std::fs::read_to_string(&ex).unwrap_or_default();
-    if cur.lines().any(|l| l.trim() == pat) { return }
-    let _ = std::fs::write(&ex, format!("{}{}# Tern: page screenshots for Claude\n{pat}\n", cur, if cur.ends_with('\n') || cur.is_empty() { "" } else { "\n" }));
 }
 
 /// A PNG of the page as shown (WebKit's own snapshot).
@@ -714,12 +711,13 @@ impl Workspace {
                 self.center = crate::ui::shell::Center::Web; self.web.active = Some(id.clone()); self.web.hide_tabs = false; cx.notify();
                 let views = self.web.views.clone();
                 let shot = tool == "web_screenshot";
-                // screenshots go in the project (Claude may read them without asking), never in its changes
+                // screenshots go in the project (Claude may read them without asking), never in its git
                 // a remote project's Claude runs on the other Mac: the picture is made here, then sent there
                 let remote_root = self.project().map(|p| p.root.clone()).filter(|r| crate::core::remote::is_remote(r));
                 let root = self.project().map(|p| p.root.clone()).filter(|r| !crate::core::remote::is_remote(r)).unwrap_or_else(|| std::env::temp_dir().to_string_lossy().to_string());
                 let shot_path = std::path::Path::new(&root).join(".tern/screenshots");
-                if shot { let _ = std::fs::create_dir_all(&shot_path); ignore_locally(&root, ".tern/screenshots/"); }
+                // (first of all: a picture is never there without it)
+                if shot { if let Err(e) = crate::core::fsx::own_private(&root, "screenshots") { return reply(Err(format!("No screenshot: {e}"))) } }
                 // a moment for it to be made and drawn, then read it
                 cx.spawn(async move |_, cx| {
                     for _ in 0..40 { if views.borrow().contains_key(&id) { break } cx.background_executor().timer(std::time::Duration::from_millis(100)).await; }
@@ -735,8 +733,7 @@ impl Workspace {
                                     (Err(e), _) => reply(Err(e)),
                                     (Ok(()), None) => reply(Ok(format!("Screenshot saved: {} (read the image file to see it)", path.display()))),
                                     (Ok(()), Some(root)) => { std::thread::spawn(move || {
-                                        let dir = format!("{root}/.tern/screenshots");
-                                        let _ = crate::core::xfer::op(&dir, serde_json::json!({"op": "new_dir", "path": dir}));
+                                        let dir = match crate::core::fsx::own_private(&root, "screenshots") { Ok(d) => d, Err(e) => { let _ = std::fs::remove_file(&path); return reply(Err(format!("No screenshot: {e}"))) } };
                                         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                                         let r = crate::core::xfer::put(&[(path.to_string_lossy().to_string(), Some(name.clone()))], &dir, true, &|_, _| {});
                                         reply(r.map(|_| format!("Screenshot saved: {}/{name} (read the image file to see it)", crate::core::remote::split(&dir).map(|x| x.1.to_string()).unwrap_or(dir.clone()))));

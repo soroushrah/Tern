@@ -1036,7 +1036,7 @@ fn last_user(msgs: &Msgs) -> Option<String> { msgs.iter().rev().find_map(|m| if 
 
 /// (0.18.1) A conversation read again from Claude's transcript, with the messages of `old` only a newer Tern knows (the
 /// transcript has none of them for this one): each stays at the end of the turn it was in, counted from the last.
-fn with_newer(old: &Msgs, new: Msgs) -> Msgs {
+pub(crate) fn with_newer(old: &Msgs, new: Msgs) -> Msgs {
     if !old.iter().any(|m| matches!(m, Msg::Newer(_))) { return new }
     let is_user = |m: &std::sync::Arc<Msg>| matches!(**m, Msg::User { .. });
     let (mut out, mut turn): (Vec<std::sync::Arc<Msg>>, usize) = (new.shared().to_vec(), 0);

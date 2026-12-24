@@ -52,7 +52,7 @@ impl Workspace {
         let (kind, tab) = match kind { "classes" | "files" | "symbols" | "text" | "actions" | "recent" => ("search", kind), k => (k, "all") };
         // (what had the keyboard: Find Action's Edit commands go there)
         if kind == "search" { self.focus_before = window.focused(cx); }
-        if kind == "run" { self.load_run_info(cx); }
+        if kind == "run" { self.task_gone = None; self.load_run_info(cx); }
         // (0.13.0) Switch Project lists Recent too: folders gone are looked for (in the background)
         if kind == "switcher" { self.recent_check_gone(cx); }
         // Settings → Shortcuts looks at the editors on this Mac again when it opens
@@ -82,6 +82,8 @@ impl Workspace {
             "up" => { if let Some(o) = self.overlay.as_mut() { o.sel = o.sel.saturating_sub(1); } self.search_moved(); }
             "down" => { if let Some(o) = self.overlay.as_mut() { o.sel = (o.sel + 1).min(n.saturating_sub(1)); } self.search_moved(); }
             "tab" | "shifttab" if kind == "runtask" => self.task_form_tab(window, cx),
+            // from the row to its pencil
+            "tab" if kind == "run" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); if let Some(t) = self.run_tasks_shown(cx).get(sel).filter(|t| t.own()) { let n = t.title.clone(); self.task_form_open(Some(n), window, cx); } }
             "tab" | "shifttab" if kind == "search" => self.search_tab(key == "tab", window, cx),
             "enter" => match kind.as_str() {
                 "search" => self.search_enter(window, cx),
@@ -283,7 +285,7 @@ impl Workspace {
         // Settings → Language servers: every helper Tern knows, looked for where the project is (ui/langui.rs)
         let helpers = (sec == "lsp").then(|| self.lsp_settings_rows(t, cx));
         // (0.9.1) Settings → Snippets: your own, per language (ui/snippetsui.rs)
-        let snips = (sec == "snippets").then(|| self.snippets_settings(t, window, cx));
+        let snips = (sec == "snippets").then(|| self.snippets_settings(t, "Snippets", window, cx));
         // (0.9.1) Settings → Files: where downloads go (ui/downloads.rs)
         let dl_dir = (sec == "files").then(|| self.download_dir_ctl(t, cx));
         macro_rules! seg { ($id:expr, $opts:expr, $cur:expr, $set:expr) => {{
@@ -313,7 +315,9 @@ impl Workspace {
                     div().id(SharedString::from(format!("set-tab-{id}"))).relative().child(probe(format!("set-tab-{id}"))).cursor_pointer().h(px(30.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(13.5))
                         .when(on, |d| d.bg(t.sel).text_color(t.tx).font_weight(FontWeight::MEDIUM)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
                         .child(title.to_string()).on_click(cx.listener(move |w, _, window, cx| { if id2 == "keymap" { w.keys.sc_found = None; } if let Some(o) = w.overlay.as_mut() { o.tab = id2.clone(); } if let Some((i, _)) = w.set_search.as_ref() { let i = i.clone(); i.update(cx, |s, cx| s.set_value("", window, cx)); } w.redraw(OVER, cx); })).into_any_element() })).collect::<Vec<_>>() })))
-            .child(div().id("set-body").relative().child(probe("set-body")).flex_1().min_w_0().min_h_0().overflow_y_scroll().overflow_x_hidden().px(px(24.)).pb(px(22.)).pt(px(14.)).flex().flex_col()
+            .child(div().id("set-body").relative().child(probe("set-body")).flex_1().min_w_0().min_h_0().flex().flex_col()
+                // (the snippets are a long list, which scrolls itself)
+                .when(snips.is_none(), |d| d.overflow_y_scroll().overflow_x_hidden().px(px(24.)).pb(px(22.)).pt(px(14.)))
                 // (0.11.1) a search typed: the options found, each opening its section (the sections are not shown meanwhile)
                 .when(searching, |d| d.child(div().relative().child(probe("set-found")).flex().flex_col().gap(px(2.))
                     .child(div().mb(px(6.)).text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(if found.is_empty() { format!("Nothing for \"{}\"", query.trim()) } else { format!("{} found", found.len()) }))
@@ -322,8 +326,8 @@ impl Workspace {
                             .child(div().flex().gap(px(8.)).child(div().text_size(px(13.5)).text_color(t.tx).child(label.clone())).child(div().text_size(px(12.)).text_color(t.fa).child(title.to_string())))
                             .when(!words.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(words.clone())))
                             .on_click(cx.listener(move |w, _, window, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = sid2.clone(); } if let Some((i, _)) = w.set_search.as_ref() { let i = i.clone(); i.update(cx, |s, cx| s.set_value("", window, cx)); } w.redraw(OVER, cx); })) }))))
-                .child(div().mb(px(4.)).text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(SETTINGS_TABS.iter().find(|x| x.0 == sec).map(|x| x.1).unwrap_or("")))
-                .when_some(snips, |d, x| d.child(x))
+                .when(snips.is_none(), |d| d.child(div().mb(px(4.)).text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(SETTINGS_TABS.iter().find(|x| x.0 == sec).map(|x| x.1).unwrap_or(""))))
+                .when_some(snips, |d, x| d.child(div().flex_1().min_h_0().child(x)))
                 .when(sec == "general", |d| d.child(row("Theme", "", seg!("theme", [("system".to_string(), "System"), ("dark".to_string(), "Dark"), ("light".to_string(), "Light")], st.theme.clone(), |w: &mut Workspace, v: String| { w.saved.settings.theme = v; let th = w.theme(); let _ = th; w.retheme = true; }).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Auto-save", "Saves as you type", seg!("autosave", onoff, st.auto_save, |w: &mut Workspace, v: bool| w.saved.settings.auto_save = v).into_any_element())))
                 // (0.12.0) off, a tab dragged out of its bar stays in it
@@ -432,6 +436,7 @@ impl Workspace {
         crate::core::findex::rank_names(&q, &names.iter().map(String::as_str).collect::<Vec<_>>(), 60).into_iter().filter_map(|i| all.get(i).cloned()).collect()
     }
     pub(crate) fn pick_run(&mut self, t: crate::core::tasks::RunTask, cx: &mut Context<Self>) {
+        if let Some(why) = crate::core::tasks::refused(&t) { self.flash(&why, cx); return }
         let tc = self.project().and_then(|p| self.run_info.get(&p.root)).map(|x| x.1.clone());
         let m = crate::core::tasks::missing_tools(&t, tc.as_ref());
         if !m.is_empty() { self.flash(&format!("Needs {} — see the hint below", m.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join(", ")), cx); return }
@@ -458,14 +463,15 @@ impl Workspace {
             let (t, i, tc) = (&tt, *i, &tc2);
             if *name { return div().w_full().px(px(12.)).pt(px(12.)).pb(px(6.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(task.group.to_uppercase()).into_any_element() }
             let m = crate::core::tasks::missing_tools(task, tc.as_ref()); let t2 = task.clone();
-            let meta = if !task.steps.is_empty() { "web build + sync, then Gradle and Xcode one after the other".to_string() } else if task.cmd.chars().count() > 110 { format!("{}…", task.cmd.chars().take(110).collect::<String>()) } else { task.cmd.clone() };
+            let no = crate::core::tasks::refused(task); let bad = no.is_some();
+            let meta = if let Some(why) = no { why } else if !task.steps.is_empty() { "web build + sync, then Gradle and Xcode one after the other".to_string() } else if task.cmd.chars().count() > 110 { format!("{}…", task.cmd.chars().take(110).collect::<String>()) } else { task.cmd.clone() };
             div().w_full().pb(px(2.)).child(div().id(SharedString::from(format!("run-{i}"))).relative().child(probe(format!("run-row-{i}"))).h(px(58.)).flex().items_center().gap(px(12.)).px(px(12.)).rounded(px(10.)).when(i == sel, |d| d.bg(t.sel))
                 .child(div().size(px(32.)).rounded(px(10.)).flex().items_center().justify_center().bg(t.clay.opacity(0.15)).child(icon(match task.group { "Capacitor" => "branch", "Scripts" => "term", _ => "play" }, 13., t.clay)))
-                .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).overflow_hidden().whitespace_nowrap().text_ellipsis().child(task.title.clone())).child(div().font_family(MONO).text_size(px(12.5)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(meta)))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).overflow_hidden().whitespace_nowrap().text_ellipsis().child(task.title.clone())).child(div().font_family(MONO).text_size(px(12.5)).text_color(if bad { t.red } else { t.mu }).overflow_hidden().whitespace_nowrap().text_ellipsis().child(meta)))
                 .child(if !m.is_empty() { div().text_size(px(13.)).text_color(t.amber).child(format!("needs {}", m[0].0)).into_any_element() } else if task.heavy { div().text_size(px(13.)).text_color(t.fa).child("heavy").into_any_element() } else { div().into_any_element() })
                 // (0.18.1) the project's own tasks are edited here
-                .when(matches!(task.group, "Project" | "tasks.json"), |d| { let n = task.title.clone(); let pid = format!("run-edit-{i}");
-                    d.child(div().id(SharedString::from(pid.clone())).relative().child(probe(pid)).cursor_pointer().flex_none().size(px(28.)).rounded(px(7.)).flex().items_center().justify_center().hover(|s| s.bg(t.hover)).child(icon("pencil", 13., t.mu))
+                .when(task.own(), |d| { let n = task.title.clone(); let pid = format!("run-edit-{i}");
+                    d.child(div().id(SharedString::from(pid.clone())).relative().child(probe(pid)).cursor_pointer().flex_none().size(px(44.)).rounded(px(10.)).flex().items_center().justify_center().hover(|s| s.bg(t.hover)).child(icon("pencil", 13., t.mu))
                         .on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.task_form_open(Some(n.clone()), window, cx); }))) })
                 .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; w.redraw(OVER, cx); } } }))
                 .on_click(cx.listener(move |w, _, _, cx| w.pick_run(t2.clone(), cx)))).into_any_element()
@@ -481,10 +487,12 @@ impl Workspace {
                 .child(div().flex_1()).child(div().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(999.)).bg(t.chip).text_size(px(12.)).text_color(t.mu).child(format!("{}{}", if info.pm.is_empty() { "npm".into() } else { info.pm.clone() }, if info.vue { " · Vue" } else { "" })))))
             .when(n_shown == 0 || data.is_none(), |d| d.child(div().flex_none().p(px(8.)).child(div().p(px(14.)).text_color(t.mu).child(if data.is_none() { "Looking at the project…" } else if all_n > 0 { "No matching tasks" } else { "No run tasks found here (package.json scripts, Capacitor, Go, Cargo, Python, Make…)" }))))
             .when(n_shown > 0, |d| d.child(list))
+            .children(self.task_gone_row(t, &p.root, cx))
             .when_some(self.task_trouble.clone().filter(|x| x.0 == p.root), |d, (_, e)| d.child(div().id("run-trouble").relative().child(probe("run-trouble")).cursor_pointer().px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(13.)).text_color(t.red).child(e).on_click(cx.listener(|w, _, window, cx| w.task_file_open(window, cx)))))
             .when(!miss.is_empty(), |d| d.child(div().px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(13.)).text_color(t.amber).children(miss.iter().map(|(n, f)| div().child(format!("{n} not found. {f}"))))))
             .child(div().flex().items_center().gap(px(16.)).px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
                 .child(div().flex().gap(px(4.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(4.)).child(kbd(t, "⏎")).child("run"))
+                .when(cur.as_ref().is_some_and(|c| c.own()), |d| d.child(div().id("run-tab-edit").relative().child(probe("run-tab-edit")).cursor_pointer().flex().gap(px(4.)).child(kbd(t, "⇥")).child("edit").on_click(cx.listener(|w, _, window, cx| w.ov_key("tab", window, cx)))))
                 // the project's own tasks: .tern/tasks.json, through a small form
                 .child(div().id("run-add-task").relative().child(probe("run-add-task")).cursor_pointer().text_color(t.blue).child("Add Task…").on_click(cx.listener(|w, _, window, cx| w.task_form_open(None, window, cx))))
                 .child(div().flex_1())

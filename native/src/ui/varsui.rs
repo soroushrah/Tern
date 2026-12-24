@@ -148,60 +148,71 @@ impl Workspace {
         let ph = ph.to_string();
         self.vars.inputs.entry(key.to_string()).or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder(ph).masked(secret))).clone()
     }
+    /// The asks open for the person: on this machine (None: on all). (A kind this version does not know has no card.)
+    pub fn vars_open<'a>(&'a self, only: Option<&'a str>) -> impl Iterator<Item = &'a (String, Ask)> {
+        self.vars.asks.iter().filter(move |(m, a)| a.state == "open" && matches!(a.kind.as_str(), "approve" | "vars" | "signin") && only.is_none_or(|o| o == m))
+    }
+    /// The text fields shown on an ask's card.
+    pub fn vars_fields(&self, ask: &str) -> Vec<Entity<InputState>> {
+        let pre = format!("{ask}:"); self.vars.inputs.iter().filter(|(k, _)| k.starts_with(&pre)).map(|x| x.1.clone()).collect()
+    }
     /// The cards for what waits for the person: on these machines (None: all).
     pub fn vars_cards(&mut self, t: &Theme, only: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut v: Vec<AnyElement> = vec![];
-        for (mid, a) in self.vars.asks.clone().into_iter().filter(|(m, a)| a.state == "open" && only.is_none_or(|o| o == m)) {
-            let place = self.machine_name(&remote::join(&mid, "/"));
-            if a.kind == "approve" {
-                let (m1, m2, i1, i2) = (mid.clone(), mid.clone(), a.id.clone(), a.id.clone());
-                let yes = if a.action["kind"] == "hosts" { format!("Allow {}", a.action["host"].as_str().unwrap_or("")) } else { "Run it".to_string() };
-                v.push(card(t, &format!("vc-{}", a.id)).child(head(t, "lock", &format!("{} ({place})", a.tool))).child(div().text_size(px(13.)).child(a.note.clone()))
-                    .child(div().flex().flex_wrap().gap(px(8.)).child(primary(t).id(SharedString::from(format!("vc-yes-{}", a.id))).relative().child(probe(format!("vc-yes-{}", a.id))).child(yes).on_click(cx.listener(move |w, _, _, cx| w.vars_answer(&m1, &i1, true, cx))))
-                        .child(ghost(t).id(SharedString::from(format!("vc-no-{}", a.id))).relative().child(probe(format!("vc-no-{}", a.id))).child("Don't allow").on_click(cx.listener(move |w, _, _, cx| w.vars_answer(&m2, &i2, false, cx))))).into_any_element());
-                continue
-            }
-            if a.kind == "vars" {
-                let mut col = card(t, &format!("va-{}", a.id)).child(head(t, "lock", &format!("Claude asks for {} on {place}", if a.fields.len() == 1 { "a value".to_string() } else { format!("{} values", a.fields.len()) })));
-                if !a.why.is_empty() { col = col.child(div().text_size(px(12.5)).text_color(t.mu).child(format!("Claude: “{}”", a.why))); }
-                col = col.child(div().text_size(px(11.5)).text_color(t.fa).child("Kept on that machine only. Claude and the chat never see what you type here."));
-                for f in a.fields.iter().filter(|f| !f.set) {
-                    let key = format!("{}:{}", a.id, f.name);
-                    let inp = self.vars_input(&key, f.secret, if f.secret { "Paste or type it (hidden)" } else { "Its value" }, window, cx);
-                    let (i2, help) = (inp.clone(), f.help.clone());
-                    col = col.child(div().flex().flex_col().gap(px(4.))
-                        .child(div().flex().items_center().gap(px(6.)).child(div().font_family(MONO).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(f.name.clone())).child(div().text_size(px(11.)).text_color(t.fa).child(if f.secret { "secret" } else { "plain" })))
-                        .when(!f.desc.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.mu).child(f.desc.clone())))
-                        .child(div().flex().items_center().gap(px(6.)).child(div().flex_1().min_w(px(160.)).child(Input::new(&inp)))
-                            .child(ghost(t).id(SharedString::from(format!("va-paste-{key}"))).relative().child(probe(format!("va-paste-{key}"))).child("Paste").on_click(cx.listener(move |_, _, window, cx| { if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) { i2.update(cx, |st, cx| st.set_value(s.trim().to_string(), window, cx)); } }))))
-                        .when(!help.is_empty(), |d| { let h = help.clone(); d.child(div().id(SharedString::from(format!("va-help-{key}"))).cursor_pointer().text_size(px(12.)).text_color(t.blue).hover(|s| s.underline()).child(format!("Where do I get this? ({})", remote::vars::host_of(&help))).on_click(move |_, _, cx| cx.open_url(&h))) }));
-                }
-                let (m1, m2, id1, id2, names) = (mid.clone(), mid.clone(), a.id.clone(), a.id.clone(), a.fields.iter().filter(|f| !f.set).map(|f| (f.name.clone(), f.secret, f.desc.clone(), f.help.clone())).collect::<Vec<_>>());
-                col = col.child(div().flex().flex_wrap().gap(px(8.))
-                    .child(primary(t).id(SharedString::from(format!("va-save-{}", a.id))).relative().child(probe(format!("va-save-{}", a.id))).child("Save").on_click(cx.listener(move |w, _, window, cx| w.vars_save_form(&m1, &id1, &names, window, cx))))
-                    .child(ghost(t).id(SharedString::from(format!("va-drop-{}", a.id))).relative().child(probe(format!("va-drop-{}", a.id))).child("Not now").on_click(cx.listener(move |w, _, _, cx| { let (m, i) = (m2.clone(), id2.clone()); w.vars.asks.retain(|(_, x)| x.id != i); std::thread::spawn(move || { let _ = call(&m, "vars_ask_drop", json!({ "id": i })); }); cx.notify(); }))));
-                v.push(col.into_any_element());
-            } else if a.kind == "signin" {
-                let key = format!("{}:paste", a.id);
-                let inp = self.vars_input(&key, false, "Paste the address the browser ended on, or the code it shows", window, cx);
-                let host = remote::vars::host_of(&a.url);
-                let (u1, c1, c2, m1, id1, m2, id2, i2) = (a.url.clone(), a.code.clone(), a.code.clone(), mid.clone(), a.id.clone(), mid.clone(), a.id.clone(), inp.clone());
-                let mut col = card(t, &format!("vs-{}", a.id)).child(head(t, "globe", &format!("Sign {place} in to {}", a.tool)));
-                if !a.why.is_empty() { col = col.child(div().text_size(px(12.5)).text_color(t.mu).child(format!("Claude: “{}”", a.why))); }
-                if !a.code.is_empty() { col = col.child(div().flex().items_center().gap(px(10.)).child(div().font_family(MONO).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(a.code.clone()))
-                    .child(ghost(t).id(SharedString::from(format!("vs-copy-{}", a.id))).relative().child(probe(format!("vs-copy-{}", a.id))).child("Copy code").on_click(cx.listener(move |w, _, _, cx| { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(c1.clone())); w.flash("Code copied", cx); })))); }
-                if !a.url.is_empty() {
-                    col = col.child(div().text_size(px(12.5)).flex().flex_wrap().gap(px(4.)).child(div().child("Opens")).child(div().font_weight(FontWeight::SEMIBOLD).child(host.clone())).child(div().text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().max_w(px(360.)).child(a.url.clone())))
-                        .child(div().flex().flex_wrap().gap(px(8.)).child(primary(t).id(SharedString::from(format!("vs-open-{}", a.id))).relative().child(probe(format!("vs-open-{}", a.id))).child(if a.code.is_empty() { "Open".to_string() } else { "Copy code and open".to_string() }).on_click(cx.listener(move |_, _, _, cx| { if !c2.is_empty() { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(c2.clone())); } if !cfg!(test) { cx.open_url(&u1); } }))));
-                } else { col = col.child(div().text_size(px(12.5)).text_color(t.mu).child(if a.note.is_empty() { "Starting…".to_string() } else { a.note.clone() })); }
-                col = col.child(div().flex().items_center().gap(px(6.)).child(div().flex_1().min_w(px(160.)).child(Input::new(&inp)))
-                    .child(ghost(t).id(SharedString::from(format!("vs-send-{}", a.id))).relative().child(probe(format!("vs-send-{}", a.id))).child("Send").on_click(cx.listener(move |_, _, window, cx| { let text = i2.read(cx).value().trim().to_string(); if text.is_empty() { return } i2.update(cx, |s, cx| s.set_value("", window, cx)); let (m, i) = (m1.clone(), id1.clone()); cx.spawn(async move |w, cx| { let r = cx.background_executor().spawn(async move { call(&m, "signin_paste", json!({ "id": i, "text": text })) }).await; let _ = w.update(cx, |w, cx| { if let Err(e) = r { w.flash(&e, cx); } }); }).detach(); }))))
-                    .child(div().flex().items_center().gap(px(8.)).child(div().flex_1().text_size(px(11.5)).text_color(t.fa).child(if a.note.is_empty() { String::new() } else { a.note.clone() }))
-                        .child(ghost(t).id(SharedString::from(format!("vs-cancel-{}", a.id))).relative().child(probe(format!("vs-cancel-{}", a.id))).child("Cancel").on_click(cx.listener(move |w, _, _, cx| { let (m, i) = (m2.clone(), id2.clone()); w.vars.asks.retain(|(_, x)| x.id != i); std::thread::spawn(move || { let _ = call(&m, "signin_cancel", json!({ "id": i })); }); cx.notify(); }))));
-                v.push(col.into_any_element());
-            }
+        self.vars_open(only).map(|(m, a)| (m.clone(), a.id.clone())).collect::<Vec<_>>().into_iter().filter_map(|(m, i)| self.vars_card(t, &m, &i, window, cx)).collect()
+    }
+    /// One of them.
+    pub fn vars_card(&mut self, t: &Theme, mid: &str, ask: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (mid, a) = self.vars_open(Some(mid)).find(|(_, a)| a.id == ask)?.clone();
+        Some(self.vars_card_of(t, mid, a, window, cx))
+    }
+    fn vars_card_of(&mut self, t: &Theme, mid: String, a: Ask, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let place = self.machine_name(&remote::join(&mid, "/"));
+        if a.kind == "approve" {
+            let (m1, m2, i1, i2) = (mid.clone(), mid.clone(), a.id.clone(), a.id.clone());
+            let yes = if a.action["kind"] == "hosts" { format!("Allow {}", a.action["host"].as_str().unwrap_or("")) } else { "Run it".to_string() };
+            return card(t, &format!("vc-{}", a.id)).child(head(t, "lock", &format!("{} ({place})", a.tool))).child(div().text_size(px(13.)).child(a.note.clone()))
+                .child(div().flex().flex_wrap().gap(px(8.)).child(primary(t).id(SharedString::from(format!("vc-yes-{}", a.id))).relative().child(probe(format!("vc-yes-{}", a.id))).child(yes).on_click(cx.listener(move |w, _, _, cx| w.vars_answer(&m1, &i1, true, cx))))
+                    .child(ghost(t).id(SharedString::from(format!("vc-no-{}", a.id))).relative().child(probe(format!("vc-no-{}", a.id))).child("Don't allow").on_click(cx.listener(move |w, _, _, cx| w.vars_answer(&m2, &i2, false, cx))))).into_any_element();
         }
-        v
+        if a.kind == "vars" {
+            let mut col = card(t, &format!("va-{}", a.id)).child(head(t, "lock", &format!("Claude asks for {} on {place}", if a.fields.len() == 1 { "a value".to_string() } else { format!("{} values", a.fields.len()) })));
+            if !a.why.is_empty() { col = col.child(div().text_size(px(12.5)).text_color(t.mu).child(format!("Claude: “{}”", a.why))); }
+            col = col.child(div().text_size(px(11.5)).text_color(t.fa).child("Kept on that machine only. Claude and the chat never see what you type here."));
+            for f in a.fields.iter().filter(|f| !f.set) {
+                let key = format!("{}:{}", a.id, f.name);
+                let inp = self.vars_input(&key, f.secret, if f.secret { "Paste or type it (hidden)" } else { "Its value" }, window, cx);
+                let (i2, help) = (inp.clone(), f.help.clone());
+                col = col.child(div().flex().flex_col().gap(px(4.))
+                    .child(div().flex().items_center().gap(px(6.)).child(div().font_family(MONO).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(f.name.clone())).child(div().text_size(px(11.)).text_color(t.fa).child(if f.secret { "secret" } else { "plain" })))
+                    .when(!f.desc.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.mu).child(f.desc.clone())))
+                    .child(div().flex().items_center().gap(px(6.)).child(div().flex_1().min_w(px(160.)).child(Input::new(&inp)))
+                        .child(ghost(t).id(SharedString::from(format!("va-paste-{key}"))).relative().child(probe(format!("va-paste-{key}"))).child("Paste").on_click(cx.listener(move |_, _, window, cx| { if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) { i2.update(cx, |st, cx| st.set_value(s.trim().to_string(), window, cx)); } }))))
+                    .when(!help.is_empty(), |d| { let h = help.clone(); d.child(div().id(SharedString::from(format!("va-help-{key}"))).cursor_pointer().text_size(px(12.)).text_color(t.blue).hover(|s| s.underline()).child(format!("Where do I get this? ({})", remote::vars::host_of(&help))).on_click(move |_, _, cx| cx.open_url(&h))) }));
+            }
+            let (m1, m2, id1, id2, names) = (mid.clone(), mid.clone(), a.id.clone(), a.id.clone(), a.fields.iter().filter(|f| !f.set).map(|f| (f.name.clone(), f.secret, f.desc.clone(), f.help.clone())).collect::<Vec<_>>());
+            col = col.child(div().flex().flex_wrap().gap(px(8.))
+                .child(primary(t).id(SharedString::from(format!("va-save-{}", a.id))).relative().child(probe(format!("va-save-{}", a.id))).child("Save").on_click(cx.listener(move |w, _, window, cx| w.vars_save_form(&m1, &id1, &names, window, cx))))
+                .child(ghost(t).id(SharedString::from(format!("va-drop-{}", a.id))).relative().child(probe(format!("va-drop-{}", a.id))).child("Not now").on_click(cx.listener(move |w, _, _, cx| { let (m, i) = (m2.clone(), id2.clone()); w.vars.asks.retain(|(_, x)| x.id != i); std::thread::spawn(move || { let _ = call(&m, "vars_ask_drop", json!({ "id": i })); }); cx.notify(); }))));
+            col.into_any_element()
+        } else {
+            let key = format!("{}:paste", a.id);
+            let inp = self.vars_input(&key, false, "Paste the address the browser ended on, or the code it shows", window, cx);
+            let host = remote::vars::host_of(&a.url);
+            let (u1, c1, c2, m1, id1, m2, id2, i2) = (a.url.clone(), a.code.clone(), a.code.clone(), mid.clone(), a.id.clone(), mid.clone(), a.id.clone(), inp.clone());
+            let mut col = card(t, &format!("vs-{}", a.id)).child(head(t, "globe", &format!("Sign {place} in to {}", a.tool)));
+            if !a.why.is_empty() { col = col.child(div().text_size(px(12.5)).text_color(t.mu).child(format!("Claude: “{}”", a.why))); }
+            if !a.code.is_empty() { col = col.child(div().flex().items_center().gap(px(10.)).child(div().font_family(MONO).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(a.code.clone()))
+                .child(ghost(t).id(SharedString::from(format!("vs-copy-{}", a.id))).relative().child(probe(format!("vs-copy-{}", a.id))).child("Copy code").on_click(cx.listener(move |w, _, _, cx| { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(c1.clone())); w.flash("Code copied", cx); })))); }
+            if !a.url.is_empty() {
+                col = col.child(div().text_size(px(12.5)).flex().flex_wrap().gap(px(4.)).child(div().child("Opens")).child(div().font_weight(FontWeight::SEMIBOLD).child(host.clone())).child(div().text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().max_w(px(360.)).child(a.url.clone())))
+                    .child(div().flex().flex_wrap().gap(px(8.)).child(primary(t).id(SharedString::from(format!("vs-open-{}", a.id))).relative().child(probe(format!("vs-open-{}", a.id))).child(if a.code.is_empty() { "Open".to_string() } else { "Copy code and open".to_string() }).on_click(cx.listener(move |_, _, _, cx| { if !c2.is_empty() { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(c2.clone())); } if !cfg!(test) { cx.open_url(&u1); } }))));
+            } else { col = col.child(div().text_size(px(12.5)).text_color(t.mu).child(if a.note.is_empty() { "Starting…".to_string() } else { a.note.clone() })); }
+            col = col.child(div().flex().items_center().gap(px(6.)).child(div().flex_1().min_w(px(160.)).child(Input::new(&inp)))
+                .child(ghost(t).id(SharedString::from(format!("vs-send-{}", a.id))).relative().child(probe(format!("vs-send-{}", a.id))).child("Send").on_click(cx.listener(move |_, _, window, cx| { let text = i2.read(cx).value().trim().to_string(); if text.is_empty() { return } i2.update(cx, |s, cx| s.set_value("", window, cx)); let (m, i) = (m1.clone(), id1.clone()); cx.spawn(async move |w, cx| { let r = cx.background_executor().spawn(async move { call(&m, "signin_paste", json!({ "id": i, "text": text })) }).await; let _ = w.update(cx, |w, cx| { if let Err(e) = r { w.flash(&e, cx); } }); }).detach(); }))))
+                .child(div().flex().items_center().gap(px(8.)).child(div().flex_1().text_size(px(11.5)).text_color(t.fa).child(if a.note.is_empty() { String::new() } else { a.note.clone() }))
+                    .child(ghost(t).id(SharedString::from(format!("vs-cancel-{}", a.id))).relative().child(probe(format!("vs-cancel-{}", a.id))).child("Cancel").on_click(cx.listener(move |w, _, _, cx| { let (m, i) = (m2.clone(), id2.clone()); w.vars.asks.retain(|(_, x)| x.id != i); std::thread::spawn(move || { let _ = call(&m, "signin_cancel", json!({ "id": i })); }); cx.notify(); }))));
+            col.into_any_element()
+        }
     }
     fn vars_answer(&mut self, mid: &str, id: &str, yes: bool, cx: &mut Context<Self>) {
         self.vars.asks.retain(|(_, a)| a.id != id);

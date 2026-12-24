@@ -417,8 +417,8 @@ When a new bug is reported and fixed, add it here in the same change.
 112. **Local History stays small and private to Tern**: one compressed copy per content, 30 days and 100 MB per project
     (oldest first), never build or dependency folders, binary files or files over 2 MB, never its own folder. Tests:
     `old_versions_and_too_much_are_pruned_oldest_first`, `versions_are_kept_once_per_text_newest_first`.
-113. **The git and snippet actions take only free keys** (#66): ⌃⌥⇧↓ / ⌃⌥⇧↑ (Next / Previous Change), ⌘J (Insert Live
-    Template) and ⌘⌥T (Surround With) in Tern classic and JetBrains; VS Code's ⌥F5 / ⇧⌥F5 with ⌃⌥⇧↓ / ↑ as the second
+113. **The git and snippet actions take only free keys** (#66): ⌃⌥⇧↓ / ⌃⌥⇧↑ (Next / Previous Change), ⌘J and ⌘⌥T in
+    Tern classic and JetBrains (Insert Live Template, Surround With); VS Code's ⌥F5 / ⇧⌥F5 with ⌃⌥⇧↓ / ↑ as the second
     key; no old key changes. Tests: `tern_classic_is_todays_keys`, `every_preset_is_safe_on_a_mac`.
 
 ## Review fixes (0.9.1)
@@ -1187,12 +1187,18 @@ When a new bug is reported and fixed, add it here in the same change.
     to its real last row at once and stays where it was when rows come or go
     (`a_long_list_builds_only_the_rows_in_view`). Review's first opening still took 115 ms: it asked git again for the
     status the tree has, and began a frame late. It reads from the click on, with that status where it is certain
-    (`review_reads_the_same_changes_with_the_status_the_tree_has`).
+    (`review_reads_the_same_changes_with_the_status_the_tree_has`; not certain also where the folder itself is one new
+    entry of the repository around it, as a session's worktree inside the project: its new files were missing).
     Every other list that grows with what a person has does the same since the second review (a subagent's
     conversation, Resume, templates, folders, saved pages, Docker, the debugger, a server's activity). The row the arrow
     keys choose comes into view, a list that shrinks stays at the nearest row, one that was empty opens at its first row
     when it fills (not its last), a log can be scrolled up while it grows, and a popup with a long list stays inside the
     window ("Move to…" ran off its top while this was being built). Tests: `uitests_lists`.
+    Third review: "Needs you" was one row with every card in it, a new tab's saved pages and Settings → Snippets still
+    built all of them. A value typed or pasted into a card that is scrolled away arrives (a row's text fields are told
+    to the list: `typed_in`). After a scroll by hand a change of the list leaves the place alone, until a key is used
+    again: the toolkit does not count the wheel as input. A test that says "the last row is reached" must be able to
+    fail (one compared a count with `>= 0`).
 273. **A part that is as high as its content is measured again when that settles late** (0.18.1, review): a panel edge
     dragged, or the window made narrower, with a long draft in the message box: the box stayed cut off or too tall until
     the next letter, because the field wraps its text only while it is laid out. A new width is measured in two frames,
@@ -1204,3 +1210,21 @@ When a new bug is reported and fixed, add it here in the same change.
     snippets live in its `.tern/` folder now; what a project already has in the other place is only read, and still
     listed and run. Tests: `run_and_debug_write_only_into_the_projects_tern_folder`,
     `tasks_are_saved_to_terns_own_folder_only`, `add_configuration_keeps_the_users_comments`.
+    The rule is checked in the code too: `fsx::write_own` is the only way Tern writes into a project
+    (`tern_writes_into_a_project_only_in_its_own_folder`).
+275. **A `${name}` Tern does not know is never an empty word** (0.18.1, review): the new `.tern/tasks.json` knew only
+    `${projectFolder}`, so `rm -rf ${workspaceFolder}/dist`, a name the last version's manual taught, ran as
+    `rm -rf /dist`. The old names work everywhere; a task, a debug configuration or the task before one with a name
+    nobody knows is not run, and says which. The shell's own (`${HOME}`, one set in the command or in `env`, one with a
+    default) stay. Tests: `core::taskvars`, `a_variable_nobody_knows_stops_the_configuration`.
+276. **A tasks file that does not read runs nothing in its place** (0.18.1, review): with a broken `.tern/tasks.json` the
+    other editor's task, or a package script, of the same name ran silently, also as preLaunchTask. Numbers and
+    true / false in a task's or configuration's `env` were dropped, and a renamed task was listed twice. Tests:
+    `core::projtasks`.
+277. **Pictures of pages never reach git** (0.18.1, review): `.tern/screenshots/` was left out of git only where the
+    project is a repository's own folder on this device, not in a worktree, a folder inside a repository or on another
+    machine, and `.tern/` is shared in git now. A private folder there brings its own `.gitignore`
+    (`fsx::own_private`), before the first file. Tests: `core::fsx::own_files_tests`.
+278. **What is said about something in a popup is said in that popup** (0.18.1, found by its test): Undo of a deleted
+    task stood in the bar at the window's bottom, behind Run: a tap on it closed Run instead
+    (`run_and_debug_write_only_into_the_projects_tern_folder`).

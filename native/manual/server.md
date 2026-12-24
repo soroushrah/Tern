@@ -20,8 +20,8 @@ is the Tern app started as `Tern --server`.
 
 - Tern → globe → "Connect to a machine…" → "No Tern Server there yet? Install it over SSH…": type the server as
   `user@host`, `user@host:port`, `user@host -p port` or a name from `~/.ssh/config`, then "Install and connect". Tern
-  runs the one-line install above there with this Mac's own `ssh` (your keys, ssh-agent and `~/.ssh/config`, as VS
-  Code's Remote-SSH does), shows its progress, reads the pairing string it prints and connects by itself; a private
+  runs the one-line install above there with this Mac's own `ssh` (your keys, ssh-agent and `~/.ssh/config`), shows its
+  progress, reads the pairing string it prints and connects by itself; a private
   address in it is replaced by the host ssh reached. Running it again updates the server.
 - A server that asks for a password: a password box appears ("This server asks for a password"); it is given to ssh
   through SSH_ASKPASS for that one run and never kept. A host key that changed is refused by ssh (said with the fix).

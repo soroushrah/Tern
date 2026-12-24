@@ -9394,6 +9394,16 @@ fn run_and_debug_write_only_into_the_projects_tern_folder(cx: &mut TestAppContex
     click(cx, h, "task-cancel"); clear_probes(); click(cx, h, "run-edit-0"); wait_for(cx, h, "read", |cx| command(cx) == "echo hi" && drawn("task-delete"));
     click(cx, h, "task-delete");
     wait_for(cx, h, "deleted", |cx| shown(cx) == "run" && !tasks(cx).iter().any(|t| t.1 == "hello")); assert!(own().contains("serve") && !own().contains("hello"));
+    // Undo puts it back where it was; the pencil by keyboard: Tab on the row (the pencil itself is big enough for a finger)
+    click(cx, h, "task-undo"); wait_for(cx, h, "put back", |cx| tasks(cx).first().is_some_and(|t| t.1 == "hello"));
+    clear_probes(); frame(cx, h); let pencil = crate::ui::kit::PROBES.with(|p| p.borrow()["run-edit-0"].size); assert!(pencil.width >= px(44.) && pencil.height >= px(44.), "{pencil:?}");
+    press(cx, h, "tab"); assert_eq!(shown(cx), "runtask"); wait_for(cx, h, "its command", |cx| command(cx) == "echo hi");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.task_form.as_ref().unwrap().name.clone().update(cx, |i, cx| i.set_value("hi there", window, cx)))).unwrap(); press(cx, h, "enter");
+    wait_for(cx, h, "renamed", |cx| shown(cx) == "run" && tasks(cx).iter().any(|t| t.1 == "hi there")); assert!(!tasks(cx).iter().any(|t| t.1 == "hello"), "{:?}", tasks(cx));
+    // the other editor's task renamed: it takes that one's place in the list
+    let at = tasks(cx).iter().position(|t| t.1 == "serve").unwrap(); click(cx, h, &format!("run-edit-{at}")); wait_for(cx, h, "read again", |cx| command(cx) == "npm run dev");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.task_form.as_ref().unwrap().name.clone().update(cx, |i, cx| i.set_value("web", window, cx)))).unwrap(); click(cx, h, "task-save");
+    wait_for(cx, h, "listed once by its new name", |cx| shown(cx) == "run" && tasks(cx).iter().any(|t| t.1 == "web")); assert!(!tasks(cx).iter().any(|t| t.1 == "serve"), "{:?}", tasks(cx));
     // Add Configuration…
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.overlay = None; w.dbg.shown = true; w.debug_load_configs(cx); let _ = window; })).unwrap();
     wait_for(cx, h, "the configurations", |cx| cx.read(|cx| ws.read(cx).dbg.configs.get(&r).is_some_and(|c| c.1.iter().any(|x| x.name == "Theirs") && c.1.iter().any(|x| x.source == "auto"))));
@@ -9402,11 +9412,40 @@ fn run_and_debug_write_only_into_the_projects_tern_folder(cx: &mut TestAppContex
     let after = all(); let tern = format!("{r}/.tern/");
     assert_eq!(after.keys().filter(|k| k.starts_with(&tern)).map(|k| &k[tern.len()..]).collect::<Vec<_>>(), ["debug.json", "tasks.json"]);
     assert_eq!(after.iter().filter(|(k, _)| !k.starts_with(&tern)).collect::<Vec<_>>(), before.iter().collect::<Vec<_>>(), "nothing else in the project changed");
+    // a task with a variable nobody knows: its row says so, and it is not run
+    std::fs::write(format!("{r}/.tern/tasks.json"), r#"{"tasks": [{"name": "clean", "command": "rm -rf ${nobody}/dist"}]}"#).unwrap();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("run", window, cx))).unwrap();
+    wait_for(cx, h, "the task", |cx| tasks(cx).first().is_some_and(|t| t.1 == "clean")); let terms = cx.read(|cx| ws.read(cx).terms.len()); press(cx, h, "enter"); frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).toast.as_ref().is_some_and(|t| t.contains("${nobody}"))), "said: {:?}", cx.read(|cx| ws.read(cx).toast.clone())); assert_eq!(cx.read(|cx| ws.read(cx).terms.len()), terms, "no tab ran it");
     // a file that does not read
     std::fs::write(format!("{r}/.tern/tasks.json"), "{ \"tasks\": [").unwrap();
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("run", window, cx))).unwrap(); clear_probes();
     wait_for(cx, h, "what is wrong", |_| drawn("run-trouble"));
     let _ = std::fs::remove_dir_all(&r);
+}
+
+/// (0.18.1) A session that went on while this window was away is read again from Claude's transcript: what a newer Tern
+/// wrote into it, which no transcript has, stays in its turn.
+#[gpui_kit::test]
+fn a_session_read_again_from_its_machine_keeps_what_a_newer_tern_wrote(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind": "user", "text": "first"}, {"kind": "text", "text": "one"}, {"kind": "of tomorrow", "x": 1}, {"kind": "user", "text": "second"}]), json!({}))); frame(cx, h);
+    cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| {
+        w.saved.projects[0].root = "tern://studio/x/shop".into(); let root = w.saved.projects[0].root.clone(); assert!(w.sess("s").unwrap().convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::Newer(_))));
+        let read: Vec<crate::core::claude::Msg> = serde_json::from_value(json!([{"kind": "user", "text": "first"}, {"kind": "text", "text": "one"}, {"kind": "user", "text": "second"}, {"kind": "text", "text": "two"}])).unwrap();
+        let e: crate::core::remote::RemoteSession = serde_json::from_value(json!({"sid": "s", "title": "", "cwd": "/x/shop", "rev": 7, "status": "idle"})).unwrap();
+        w.apply_remote_sessions(&root, vec![e], std::collections::HashMap::from([("s".to_string(), read.into())]), cx);
+        let v = serde_json::to_value(&w.sess("s").unwrap().convo.msgs).unwrap(); let kinds: Vec<&str> = v.as_array().unwrap().iter().map(|m| m["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["user", "text", "of tomorrow", "user", "text"], "{v}");
+    })).unwrap();
+}
+
+/// (0.18.1) The window that waits for another Tern to close: ⌘Q ends it.
+#[gpui_kit::test]
+fn the_waiting_window_quits_with_its_keys(cx: &mut TestAppContext) {
+    let quit = std::rc::Rc::new(std::cell::Cell::new(0)); let q = quit.clone();
+    cx.update(|cx| crate::app::waiting_menu(cx, move |_| q.set(q.get() + 1)));
+    let h: gpui_kit::AnyWindowHandle = cx.add_window(|_, _| crate::app::Waiting).into();
+    press(cx, h, "cmd-q"); assert_eq!(quit.get(), 1);
 }
 
 /// Add Package…: the name, Dev dependency, and the manager's own command in a terminal tab; the scripts of an open
@@ -10066,7 +10105,7 @@ fn block_comment_uses_each_languages_delimiters(cx: &mut TestAppContext) {
     let p = format!("{r}/a.ts"); ex_goto(cx, h, &ws, &p, 2..2); press(cx, h, &k); assert_eq!(text(cx, &p), "/* let a = 1; */\n");
     let p = format!("{r}/s.sh"); ex_goto(cx, h, &ws, &p, 0..4); press(cx, h, &k); assert_eq!(text(cx, &p), "echo hi\n");
     assert!(cx.read(|cx| ws.read(cx).toast.as_ref().is_some_and(|t| t.contains("no block comments"))));
-    // VS Code's key
+    // the VS Code preset's key
     cx.update(|cx| ws.update(cx, |w, cx| w.set_preset("vscode", cx))); frame(cx, h);
     assert_eq!(ex_key(cx, &ws, "CommentByBlockComment"), "alt-shift-a");
     let _ = std::fs::remove_dir_all(&r);

@@ -4,6 +4,8 @@ use crate::core::files::run::{ProjectInfo, Toolchain};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunTask { pub id: String, pub group: &'static str, pub title: String, pub cmd: String, pub heavy: bool, pub needs: Vec<String>, pub steps: Vec<RunTask> }
+impl RunTask { /// One from the project's files, with a pencil in Run (core/projtasks.rs).
+    pub fn own(&self) -> bool { matches!(self.group, "Project" | "tasks.json") } }
 fn t(id: &str, group: &'static str, title: &str, cmd: &str, heavy: bool, needs: &[&str]) -> RunTask { RunTask { id: id.into(), group, title: title.into(), cmd: cmd.into(), heavy, needs: needs.iter().map(|s| s.to_string()).collect(), steps: vec![] } }
 
 pub fn exec_of(pm: &str) -> &'static str { match pm { "pnpm" => "pnpm exec", "yarn" => "yarn", "bun" => "bunx", _ => "npx" } }
@@ -138,7 +140,7 @@ pub fn tasks_text(tasks: &[RunTask], tc: &crate::core::files::run::Toolchain) ->
     for t in tasks {
         let miss = missing_tools(t, Some(tc));
         s.push_str(&format!("- {} · id {} · {}{}{}{}\n", t.title, t.id, t.group, if t.heavy { " · heavy (runs alone unless parallel builds are on)" } else { "" },
-            if t.steps.is_empty() { format!(" · {}", t.cmd.chars().take(300).collect::<String>()) } else { format!(" · steps: {}", t.steps.iter().map(|x| x.title.clone()).collect::<Vec<_>>().join(" → ")) },
+            if let Some(why) = refused(t) { format!(" · CANNOT RUN: {why}") } else if t.steps.is_empty() { format!(" · {}", t.cmd.chars().take(300).collect::<String>()) } else { format!(" · steps: {}", t.steps.iter().map(|x| x.title.clone()).collect::<Vec<_>>().join(" → ")) },
             if miss.is_empty() { String::new() } else { format!(" · NEEDS {}", miss.iter().map(|m| format!("{} ({})", m.0, m.1)).collect::<Vec<_>>().join(", ")) }));
     }
     s.push_str(&format!("Toolchain: {}\n", tc.tools.iter().map(|x| format!("{} {}", x.name, if x.ok { "ok" } else { "missing" })).collect::<Vec<_>>().join(", ")));
@@ -178,5 +180,13 @@ fn by_name(v: &[(String, String, String)], name: &str) -> Option<String> {
     let script = name.strip_prefix("npm:").map(str::trim);
     v.iter().find(|(t, _, _)| t == name).or_else(|| script.and_then(|s| v.iter().find(|(t, _, g)| t == s && g == "Scripts"))).map(|x| x.1.clone())
 }
-/// Any task of Run by its name, as one command line: the project's own first.
-pub fn resolve_task(root: &str, name: &str) -> Option<String> { by_name(&detect_tasks(root), name) }
+/// Any task of Run by its name, as one command line: the project's own first. One that must not be run (a `${name}`
+/// nobody knows, a `.tern/tasks.json` that does not read) is a refusal (core/taskvars.rs).
+pub fn resolve_task(root: &str, name: &str) -> Option<String> {
+    use crate::core::projtasks;
+    let v = detect_tasks(root);
+    let found = |n: &str| by_name(&v.iter().filter(|x| !matches!(x.2.as_str(), "Project" | "tasks.json")).cloned().collect::<Vec<_>>(), n);
+    projtasks::by_name(root, name, &found).or_else(|| found(name)).or_else(|| projtasks::trouble(root).map(|bad| crate::core::taskvars::refusal(&bad)))
+}
+/// Why a task cannot be run, if it cannot (its own command, or a step's).
+pub fn refused(t: &RunTask) -> Option<String> { crate::core::taskvars::refused(&t.cmd).or_else(|| t.steps.iter().find_map(refused)) }

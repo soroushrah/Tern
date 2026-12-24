@@ -181,10 +181,13 @@ bug is reported and fixed, add it to the list in the same change.
   - In a project Tern writes only into `.tern/` (tasks, debug configurations, snippets, queries), in a simple documented
     form. Files another editor left there (`.vscode/tasks.json`, `launch.json`, `*.code-snippets`) are read, never
     written. (`.claude/`, `.devcontainer/` and `.git/` are Claude Code's, Codespaces' and git's own, for what they do.)
+    Tern writes there only with `core::fsx::write_own`; what is never shared (pictures of pages) goes into a folder made
+    with `core::fsx::own_private`, which git leaves out.
   - No other product's name describes Tern: not on screen, in the manual, the site, the release notes, comments, names in
     the code or tests. Say what it does. A name stays only where it is the real thing a person has or a license asks for:
     the shortcut presets and import, connections found in another app, a font, a license, a type a file must have. The
-    test `no_other_products_name_describes_tern` has the short list of files where they may be.
+    test `no_other_products_name_describes_tern` lets a name pass only in "⌘P in the <name> preset" and the like, and has
+    the exact words of every other place.
 - No feature may get worse than it was.
 - Stability over features: test with real data before calling something done.
 - **Never rely on the maintainer's Mac (rule for code and tests).** People's Macs differ (shell files, PATH, Homebrew or

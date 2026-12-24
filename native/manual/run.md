@@ -23,18 +23,25 @@ To debug a program instead (breakpoints, stepping, variables): the Run menu → 
 - Also (listed at the end under Scripts, titled "name (Composer)", "name (Laravel)", "name (Make)", "name (Gradle)"): composer.json scripts, `php artisan serve` / `php artisan test` when `artisan` exists, Makefile targets (`make <target>`), and Gradle wrapper build / test / assembleDebug when not already listed.
 - (0.9.1) Go, Rust and Python, each under its own header (see "Go, Rust and Python" below).
 - (0.18.1) The project's own tasks, first in the list under "PROJECT": **Add Task…** (at the bottom of the list) asks for a
-  "Name" and a "Command" (Tab goes to the other box, Enter saves); the pencil on a task's row edits it, with "Delete" and
+  "Name" and a "Command" (Tab goes to the other box, Enter saves); the pencil on a task's row (or Tab on the selected one) edits it, with "Delete" (Run then says what is gone, with Undo) and
   "Open file". They are kept with the project in `.tern/tasks.json`, so they can be shared in git; on a remote project
   they are kept there. The file can be edited by hand too (comments are allowed; an edit in the form leaves them):
   `{ "tasks": [ { "name": "serve", "command": "npm start", "folder": "web", "env": { "MODE": "dev" }, "first": ["build"], "keepsRunning": true } ] }`.
   Only `name` and `command` are needed. `folder` is inside the project; `first` are tasks to run before it, by name (its
   own or any other in the list; a package script also as "npm: <script>"); `keepsRunning` is a server or a watcher that
-  does not end; `${projectFolder}` is the project's folder. A file that does not read as JSON is said in red at the bottom
-  of the list (tap it to open the file).
+  does not end. A file that does not read as JSON is said in red at the bottom of the list (tap it to open the file), and
+  until it reads, a task it names is not run from anywhere else (another file, a package script by that name).
+- (0.18.1) `${name}` in a task's command, folder and `env`: `${projectFolder}` is the project's folder
+  (`${workspaceFolder}`, `${workspaceRoot}` and `${cwd}` too), `${workspaceFolderBasename}` its name, `${userHome}` your
+  home folder, `${env:NAME}` a variable of the environment. The shell's own work as always: a name in capitals
+  (`${HOME}`), one set in `env` or in the command itself, one with a default (`${port:-80}`). A task with any other
+  `${name}` is not run (it would be empty: `rm -rf ${typo}/dist` is `rm -rf /dist`): its row says so in red, and so do a
+  tap, tern_run and a debug configuration that wants it first. For a small-letter variable of your own shell write `$name`.
 - (0.11.1) A project that already has a `.vscode/tasks.json`: its tasks are listed under "TASKS.JSON", each by its label,
   and run: shell and process tasks (`command` and `args`), npm tasks (`script`), `options.cwd`, `options.env`, and
   `dependsOn` (those first). Tern only reads that file. The pencil on such a task saves it to `.tern/tasks.json`, with
-  everything it had; the project's own comes first on the same name.
+  everything it had; the project's own comes first on the same name, and stands for the old one under a new name too
+  (`"replaces"` in the file).
 - A debug configuration's `preLaunchTask` can name any task of the list (topic debug).
 
 ## The tasks (titles and ids)

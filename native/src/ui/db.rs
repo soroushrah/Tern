@@ -424,7 +424,7 @@ impl Workspace {
         if slug.is_empty() { return }
         let path = format!("{root}/.tern/queries/{slug}.sql");
         QUERIES_KEPT.forget(&root);
-        match crate::core::fsx::write_file(&path, &ed.read(cx).value()) { Ok(()) => { if let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == tab) { t.title = slug.clone(); } self.flash(&format!("Saved as .tern/queries/{slug}.sql"), cx) } Err(e) => self.flash(&e, cx) }
+        match crate::core::fsx::write_own(&root, &format!(".tern/queries/{slug}.sql"), &ed.read(cx).value()) { Ok(()) => { if let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == tab) { t.title = slug.clone(); } self.flash(&format!("Saved as .tern/queries/{slug}.sql"), cx) } Err(e) => self.flash(&e, cx) }
         self.db.saving = None; self.redraw(VIEW, cx);
     }
     fn db_open_saved(&mut self, name: &str, path: &str, window: &mut Window, cx: &mut Context<Self>) {

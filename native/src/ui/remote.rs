@@ -1596,7 +1596,7 @@ impl Workspace {
         }
         if added { self.schedule(cx); cx.notify(); }
     }
-    fn apply_remote_sessions(&mut self, root: &str, list: Vec<remote::RemoteSession>, mut msgs: HashMap<String, crate::core::msgs::Msgs>, cx: &mut Context<Self>) {
+    pub(crate) fn apply_remote_sessions(&mut self, root: &str, list: Vec<remote::RemoteSession>, mut msgs: HashMap<String, crate::core::msgs::Msgs>, cx: &mut Context<Self>) {
         use crate::core::session::Status;
         let Some(mid) = remote::split(root).map(|x| x.0.to_string()) else { return };
         let host_root = remote::split(root).map(|x| x.1.to_string()).unwrap_or_default();
@@ -1634,8 +1634,8 @@ impl Workspace {
                 if let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == target) { p.sessions.push(s); }
                 changed = true;
             } else if let Some(m) = msgs.remove(&e.sid) {
-                // it went on while this window was away: its conversation as Claude has it
-                if let Some(s) = self.sess_mut(&e.sid) { s.convo.msgs = m; s.remote_rev = e.rev; if !e.claude_id.is_empty() { s.convo.cli_id = Some(e.claude_id.clone()); } }
+                // it went on while this window was away: its conversation as Claude has it (and what only a newer Tern knows)
+                if let Some(s) = self.sess_mut(&e.sid) { s.convo.msgs = crate::ui::chat::logic::with_newer(&s.convo.msgs, m); s.remote_rev = e.rev; if !e.claude_id.is_empty() { s.convo.cli_id = Some(e.claude_id.clone()); } }
                 changed = true;
             }
             // its worktree as the machine has it (merged, or not any more: git says), with or without new messages

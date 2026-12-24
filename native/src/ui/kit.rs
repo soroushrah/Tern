@@ -174,10 +174,18 @@ pub fn wide_box(id: &'static str, width: f32, rows: impl gpui_kit::IntoElement) 
     use gpui_kit::prelude::*;
     div().id(id).flex_1().min_h_0().w_full().overflow_x_scroll().restrict_scroll_to_axis().child(div().h_full().min_w_full().w(px(width)).child(rows)).into_any_element()
 }
+/// Something built for the width it gets (how many cards fit beside each other): `build` is asked once the place is known.
+pub fn by_width(build: impl FnOnce(gpui_kit::Pixels, &mut gpui_kit::Window, &mut gpui_kit::App) -> AnyElement + 'static) -> gpui_kit::Canvas<AnyElement> {
+    gpui_kit::canvas(move |at, window, cx| { let mut e = build(at.size.width, window, cx); e.prepaint_as_root(at.origin, at.size.into(), window, cx); e }, |_, mut e, window, cx| e.paint(window, cx))
+}
 /// What a long column keeps between drawings: the toolkit's list, the selected row it last showed, and the rows with a
 /// text field.
 #[derive(Clone)]
 struct Long { list: gpui_kit::ListState, sel: std::rc::Rc<std::cell::Cell<Option<usize>>>, typed: std::rc::Rc<std::cell::RefCell<Vec<(usize, gpui_kit::FocusHandle)>>>, follows: std::rc::Rc<std::cell::Cell<bool>> }
+thread_local! { /// The wheel or the trackpad was used after the last key. (The toolkit counts them as no input.)
+    static SCROLLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+/// A key was pressed: the lists follow the keyboard again.
+pub fn key_pressed() { SCROLLED.with(|s| s.set(false)); }
 #[cfg(test)] thread_local! { /// How many rows of long columns were built.
     pub static LONG_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 /// The toolkit's list, which forgets the height of the rows not in view when its width changes (also the first time it
@@ -187,17 +195,24 @@ impl LongColumn {
     /// The selected row. The pointer over a row selects it too, and that never scrolls the list under the pointer.
     pub fn selected(mut self, i: usize, window: &gpui_kit::Window) -> Self {
         let was = self.sel.replace(Some(i));
-        let (moved, keys) = (was != Some(i), window.last_input_was_keyboard());
+        let (moved, keys) = (was != Some(i), window.last_input_was_keyboard() && !SCROLLED.with(|s| s.get()));
         // (typing in its field changes the list and starts at the first row again, from a keyboard on the screen too)
         if i < self.st.item_count() && (was.is_none() || moved && self.changed || (moved || self.changed) && keys) { self.show = Some(i); }
         self
     }
-    /// The rows with a text field: one with the keyboard keeps it while it is scrolled out of view.
-    pub fn typed_in(self, rows: &[(usize, gpui_kit::FocusHandle)]) -> Self {
-        if self.changed || *self.typed.borrow() != rows {
-            self.typed.replace(rows.to_vec());
+    /// The rows with text fields (a row with several is named once for each): one with the keyboard keeps it while it
+    /// is scrolled out of view.
+    pub fn typed_in(self, rows: &[(usize, gpui_kit::FocusHandle)], window: &gpui_kit::Window) -> Self {
+        // (the toolkit's list knows one field of a row: the one with the keyboard)
+        let mut one: Vec<(usize, gpui_kit::FocusHandle)> = vec![];
+        for (i, f) in rows { match one.iter_mut().find(|r| r.0 == *i) { Some(r) => if f.is_focused(window) { r.1 = f.clone(); }, None => one.push((*i, f.clone())) } }
+        if self.changed || *self.typed.borrow() != one {
+            let was = self.typed.replace(one.clone());
             let (n, at) = (self.st.item_count(), self.st.logical_scroll_top());
-            self.st.splice_focusable(0..n, (0..n).map(|i| rows.iter().find(|r| r.0 == i).map(|r| r.1.clone())));
+            // only the rows it changes for: the others keep the height they were seen with
+            let of = |v: &[(usize, gpui_kit::FocusHandle)], i: usize| v.iter().find(|r| r.0 == i).map(|r| r.1.clone());
+            let mut at_rows: Vec<usize> = was.iter().chain(&one).map(|r| r.0).filter(|i| *i < n).collect(); at_rows.sort_unstable(); at_rows.dedup();
+            for i in at_rows { let now = of(&one, i); if of(&was, i) != now || self.changed { self.st.splice_focusable(i..i + 1, [now]); } }
             let _ = self.st.clone().with_uniform_item_height(self.row_h);
             self.st.scroll_to(at);
         }
@@ -239,7 +254,10 @@ impl gpui_kit::Element for LongColumn {
         } }
         self.lay(id, ins, at, rl, window, cx)
     }
-    fn paint(&mut self, id: Option<&gpui_kit::GlobalElementId>, ins: Option<&gpui_kit::InspectorElementId>, at: gpui_kit::Bounds<gpui_kit::Pixels>, rl: &mut Self::RequestLayoutState, pp: &mut Self::PrepaintState, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) { self.list.paint(id, ins, at, rl, pp, window, cx) }
+    fn paint(&mut self, id: Option<&gpui_kit::GlobalElementId>, ins: Option<&gpui_kit::InspectorElementId>, at: gpui_kit::Bounds<gpui_kit::Pixels>, rl: &mut Self::RequestLayoutState, pp: &mut Self::PrepaintState, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+        window.on_mouse_event(|_: &gpui_kit::ScrollWheelEvent, _, _, _| SCROLLED.with(|s| s.set(true)));
+        self.list.paint(id, ins, at, rl, pp, window, cx)
+    }
 }
 /// The most height a popup opened at a point may take: the window's, less a margin.
 pub fn popup_max_h() -> gpui_kit::Pixels { crate::ui::overlays::ov_max(4000.) }

@@ -4,7 +4,7 @@
 #[allow(unused_imports)] use crate::ui::parts::{CLAUDE, VIEW};
 use crate::core::remote::serverauto2::{Auto2, Connector, Out};
 use crate::theme::Theme;
-use crate::ui::agentsnow::need_bg;
+use crate::ui::agentsnow::{need_bg, NeedKind};
 use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
 use gpui_component::input::{Input, InputState};
@@ -323,21 +323,23 @@ impl Workspace {
         if let Some(p) = self.saved.projects.iter().find(|p| p.root.trim_end_matches('/') == path.trim_end_matches('/')).map(|p| p.id.clone()) { self.switch_project(&p); }
         if !sid.is_empty() { self.agents_pick_session(sid, cx); }
     }
-    /// Needs you: what waits for a person in the machines' outboxes (a message to send, a card to start).
-    pub fn agents2_needs(&mut self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut v = vec![];
+    /// Needs you: the card of one thing that waits on a machine (`Workspace::needs` says which there are).
+    pub fn agents2_need(&self, t: &Theme, kind: NeedKind, mid: &str, id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let mid = mid.to_string();
+        let run = || self.remote.runs.get(&mid)?.iter().find(|r| r.id == id);
+        Some(match kind {
         // (0.8.4) a run that reached its budget: go on (twice as much), or stop
-        for (mid, runs) in self.remote.runs.clone() { for r in runs.iter().filter(|r| r.status == "needs" && r.note.starts_with("Reached $")) {
+        NeedKind::Budget => { let r = run()?;
             let (m1, m2, i1, i2) = (mid.clone(), mid.clone(), r.id.clone(), r.id.clone());
-            v.push(div().id(SharedString::from(format!("ag2-budget-{}", r.id))).relative().child(probe(format!("ag2-budget-{}", r.id))).p(px(12.)).rounded(px(12.)).bg(need_bg(t)).border_1().border_color(t.amber.opacity(0.35)).flex().flex_col().gap(px(6.))
+            div().id(SharedString::from(format!("ag2-budget-{}", r.id))).relative().child(probe(format!("ag2-budget-{}", r.id))).p(px(12.)).rounded(px(12.)).bg(need_bg(t)).border_1().border_color(t.amber.opacity(0.35)).flex().flex_col().gap(px(6.))
                 .child(div().flex().items_center().gap(px(8.)).child(pulse(t.amber)).child(div().font_weight(FontWeight::SEMIBOLD).child(r.title.clone())))
                 .child(div().text_size(px(13.)).child(r.note.clone()))
                 .child(div().flex().gap(px(8.)).child(primary(t).id(SharedString::from(format!("ag2-goon-{}", r.id))).relative().child(probe(format!("ag2-goon-{}", r.id))).child("Go on").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m1, "agents_act", json!({ "id": i1, "op": "go_on" }), "", cx))))
-                    .child(ghost(t).id(SharedString::from(format!("ag2-stoprun-{}", r.id))).child("Stop").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m2, "agents_act", json!({ "id": i2, "op": "stop" }), "Stopped", cx))))).into_any_element());
-        } }
+                    .child(ghost(t).id(SharedString::from(format!("ag2-stoprun-{}", r.id))).child("Stop").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m2, "agents_act", json!({ "id": i2, "op": "stop" }), "Stopped", cx))))).into_any_element()
+        }
         // (0.8.1) a connector Claude made or changed that would give variables to a program or an address nobody
         // approved yet: it waits for the person
-        for (mid, m) in self.agents.machines.clone() { for c in m.connectors.iter().filter(|c| c.waiting && !m.member) {
+        NeedKind::Connector => { let c = self.agents.machines.get(&mid)?.connectors.iter().find(|c| c.id == id)?;
             let (m1, i1, sig) = (mid.clone(), c.id.clone(), c.sig_now.clone());
             // all of where they go: the program and its arguments, the address, the server's command, environment and
             // headers as written (with {{NAME}} where a value is filled in)
@@ -345,32 +347,33 @@ impl Workspace {
                 "mcp" => format!("the MCP server {} {}{}{}", c.mcp["command"].as_str().or(c.mcp["url"].as_str()).unwrap_or(""), c.mcp["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default(), c.mcp["env"].as_object().map(|o| format!(" · env {}", o.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(""))).collect::<Vec<_>>().join(" "))).unwrap_or_default(), c.mcp["headers"].as_object().map(|o| format!(" · headers {}", o.iter().map(|(k, v)| format!("{k}: {}", v.as_str().unwrap_or(""))).collect::<Vec<_>>().join("; "))).unwrap_or_default()),
                 _ => entry_words(c),
             };
-            v.push(div().id(SharedString::from(format!("ag2-approve-{}", c.id))).relative().child(probe(format!("ag2-approve-{}", c.id))).p(px(12.)).rounded(px(12.)).bg(need_bg(t)).border_1().border_color(t.amber.opacity(0.35)).flex().flex_col().gap(px(6.))
+            div().id(SharedString::from(format!("ag2-approve-{}", c.id))).relative().child(probe(format!("ag2-approve-{}", c.id))).p(px(12.)).rounded(px(12.)).bg(need_bg(t)).border_1().border_color(t.amber.opacity(0.35)).flex().flex_col().gap(px(6.))
                 .child(div().flex().items_center().gap(px(8.)).child(icon("lock", 14., t.amber)).child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Approve the connector {}?", c.name))))
                 .child(div().text_size(px(13.)).child(format!("It would give {} to {to}. Approve only if that is where they belong; until then it does not run.", c.grants().join(", "))))
-                .child(div().flex().gap(px(8.)).child(primary(t).id(SharedString::from(format!("ag2-approve-go-{}", c.id))).relative().child(probe(format!("ag2-approve-go-{}", c.id))).child("Approve").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m1, "conn_approve", json!({ "id": i1, "sig": sig }), "Approved", cx))))).into_any_element());
-        } }
+                .child(div().flex().gap(px(8.)).child(primary(t).id(SharedString::from(format!("ag2-approve-go-{}", c.id))).relative().child(probe(format!("ag2-approve-go-{}", c.id))).child("Approve").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m1, "conn_approve", json!({ "id": i1, "sig": sig }), "Approved", cx))))).into_any_element()
+        }
         // (0.8.x) a run waiting for an answer (a permission, a question): its chat has Allow / Deny
-        let here: Vec<String> = self.saved.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.clone())).collect();
-        for (mid, runs) in self.remote.runs.clone() { for r in runs.iter().filter(|r| r.status == "needs" && !r.note.starts_with("Reached $") && !here.contains(&r.sid)) {
+        NeedKind::Answer => { let r = run()?;
             let (m2, i2, root, sid) = (mid.clone(), r.id.clone(), r.root.clone(), r.sid.clone());
-            v.push(div().id(SharedString::from(format!("ag2-need-{}", r.id))).relative().child(probe(format!("ag2-need-{}", r.id))).p(px(12.)).rounded(px(12.)).bg(need_bg(t)).border_1().border_color(t.amber.opacity(0.35)).flex().flex_col().gap(px(6.))
+            div().id(SharedString::from(format!("ag2-need-{}", r.id))).relative().child(probe(format!("ag2-need-{}", r.id))).p(px(12.)).rounded(px(12.)).bg(need_bg(t)).border_1().border_color(t.amber.opacity(0.35)).flex().flex_col().gap(px(6.))
                 .child(div().flex().items_center().gap(px(8.)).min_w_0().child(pulse(t.amber)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::SEMIBOLD).child(r.title.clone())))
                 .child(div().text_size(px(13.)).child(if r.note.is_empty() { "Waiting for your answer".to_string() } else { r.note.clone() }))
                 .child(div().flex().gap(px(8.)).child(primary(t).id(SharedString::from(format!("ag2-needopen-{}", r.id))).relative().child(probe(format!("ag2-needopen-{}", r.id))).child("Open").on_click(cx.listener(move |w, _, window, cx| w.agents2_open_run(&m2, &root, &sid, window, cx))))
-                    .child(ghost(t).id(SharedString::from(format!("ag2-needstop-{}", r.id))).child("Stop").on_click({ let (m3, i3) = (mid.clone(), i2.clone()); cx.listener(move |w, _, _, cx| w.agents2_call(&m3, "agents_act", json!({ "id": i3, "op": "stop" }), "Stopped", cx)) }))).into_any_element());
-        } }
-        for (mid, m) in self.agents.machines.clone() { for o in m.outbox.iter().filter(|o| o.state == "held" || o.state == "waiting") {
+                    .child(ghost(t).id(SharedString::from(format!("ag2-needstop-{}", r.id))).child("Stop").on_click({ let (m3, i3) = (mid.clone(), i2.clone()); cx.listener(move |w, _, _, cx| w.agents2_call(&m3, "agents_act", json!({ "id": i3, "op": "stop" }), "Stopped", cx)) }))).into_any_element()
+        }
+        // a message to send, a card to start
+        NeedKind::Outbox => { let m = self.agents.machines.get(&mid)?; let o = m.outbox.iter().find(|o| o.id == id)?;
             let name = m.automations.iter().find(|a| a.id == o.automation).map(|a| a.name.clone()).unwrap_or_default();
             let what = if o.state == "waiting" { format!("{} · {}", o.note, o.input["title"].as_str().unwrap_or("")) } else { format!("{} → {}", match o.verb.as_str() { "reply" => "Reply on the card", "set" => "Set the card's fields", "send" => "Send a message", "publish" => "Open a pull request", v => v }, o.input["text"].as_str().or(o.input["to"].as_str()).unwrap_or("").chars().take(300).collect::<String>()) };
             let (m1, m2, i1, i2) = (mid.clone(), mid.clone(), o.id.clone(), o.id.clone());
-            v.push(div().id(SharedString::from(format!("ag2-out-{}", o.id))).relative().child(probe(format!("ag2-out-{}", o.id))).p(px(12.)).rounded(px(12.)).bg(need_bg(t)).border_1().border_color(t.amber.opacity(0.35)).flex().flex_col().gap(px(6.))
+            div().id(SharedString::from(format!("ag2-out-{}", o.id))).relative().child(probe(format!("ag2-out-{}", o.id))).p(px(12.)).rounded(px(12.)).bg(need_bg(t)).border_1().border_color(t.amber.opacity(0.35)).flex().flex_col().gap(px(6.))
                 .child(div().flex().items_center().gap(px(8.)).child(pulse(t.amber)).child(div().font_weight(FontWeight::SEMIBOLD).child(name)))
                 .child(div().text_size(px(13.)).child(what))
                 .child(div().flex().gap(px(8.)).child(primary(t).id(SharedString::from(format!("ag2-send-{}", o.id))).relative().child(probe(format!("ag2-send-{}", o.id))).child(if o.state == "waiting" { "Start" } else { "Send" }).on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m1, "outbox_act", json!({ "id": i1, "op": "send" }), "", cx))))
-                    .child(ghost(t).id(SharedString::from(format!("ag2-drop-{}", o.id))).child(if o.state == "waiting" { "Skip" } else { "Drop" }).on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m2, "outbox_act", json!({ "id": i2, "op": "drop" }), "", cx))))).into_any_element());
-        } }
-        v
+                    .child(ghost(t).id(SharedString::from(format!("ag2-drop-{}", o.id))).child(if o.state == "waiting" { "Skip" } else { "Drop" }).on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m2, "outbox_act", json!({ "id": i2, "op": "drop" }), "", cx))))).into_any_element()
+        }
+        _ => return None,
+        })
     }
 }
 

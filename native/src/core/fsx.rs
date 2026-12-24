@@ -35,6 +35,29 @@ pub fn write_file(path: &str, content: &str) -> Result<(), String> {
     fs::write(path, content).map_err(|e| e.to_string())
 }
 
+/// (0.18.1) What Tern itself writes into a project goes through here (what a person saves in the editor: `write_file`):
+/// `rel` is in the project's `.tern/`, never in another product's folder or beside the person's files.
+pub fn write_own(root: &str, rel: &str, content: &str) -> Result<(), String> {
+    if !rel.starts_with(".tern/") || rel.split('/').any(|p| p == ".." || p.is_empty()) { return Err(format!("Tern writes only into .tern/ of a project, not {rel}")) }
+    write_file(&format!("{}/{rel}", root.trim_end_matches('/')), content)
+}
+/// (0.18.1) A folder in the project's `.tern/` for what is never shared (`.tern/` itself is, in git): made with a
+/// `.gitignore` of its own, so git leaves it out in a worktree, in a folder inside a repository, and on another
+/// machine alike. Gives its path. Waits when the project is on another machine.
+pub fn own_private(root: &str, name: &str) -> Result<String, String> {
+    const ALL: &str = "# Tern: only for this computer\n*\n";
+    let (rel, dir) = (format!(".tern/{name}/.gitignore"), format!("{}/.tern/{name}", root.trim_end_matches('/')));
+    if !super::remote::is_remote(root) {
+        if fs::read_to_string(format!("{dir}/.gitignore")).is_ok_and(|t| t.lines().any(|l| l.trim() == "*")) { return Ok(dir) }
+        return write_own(root, &rel, ALL).map(|_| dir)
+    }
+    // (with calls an older Tern there has too)
+    let tmp = std::env::temp_dir().join(format!("tern-ignore-{}", super::store::uid())); fs::write(&tmp, ALL).map_err(|e| e.to_string())?;
+    let _ = super::xfer::op(&dir, serde_json::json!({"op": "new_dir", "path": dir}));
+    let r = super::xfer::put(&[(tmp.to_string_lossy().to_string(), Some(".gitignore".into()))], &dir, false, &|_, _| {});
+    let _ = fs::remove_file(&tmp); r.map(|_| dir)
+}
+
 /// Parses `git status --porcelain=v1 -z` output into (absolute path, code M/A/D/R/?).
 pub fn parse_porcelain(root: &Path, raw: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -220,6 +243,46 @@ mod own_commands_tests {
         let out = crate::core::files::shell_exec("/", "if command -v sh >/dev/null 2>&1; then echo found; else echo missing; fi");
         unsafe { match old { Some(v) => std::env::set_var("SHELL", v), None => std::env::remove_var("SHELL") } }
         assert_eq!(out.as_deref().map(str::trim), Ok("found"), "with $SHELL = {sh}");
+    }
+}
+
+/// (0.18.1) What Tern writes into a project, and what git sees of it.
+#[cfg(test)]
+mod own_files_tests {
+    use super::*;
+    fn git(d: &Path, a: &[&str]) -> String { let o = std::process::Command::new("git").arg("-C").arg(d).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(a).output().unwrap(); assert!(o.status.success(), "git {a:?}: {}", String::from_utf8_lossy(&o.stderr)); String::from_utf8_lossy(&o.stdout).into() }
+    fn repo(d: &Path) { let _ = fs::remove_dir_all(d); fs::create_dir_all(d.join("web")).unwrap(); fs::write(d.join("web/a.txt"), "a").unwrap(); git(d, &["init", "-q"]); git(d, &["add", "-A"]); git(d, &["commit", "-qm", "one"]); }
+    /// A picture in the folder for them, as git sees the project.
+    fn seen(root: &str) -> String { let at = format!("{root}/.tern/screenshots"); fs::write(format!("{at}/a page.png"), "png").unwrap(); git(Path::new(root), &["status", "--porcelain", "-uall"]) }
+    #[test]
+    fn only_the_projects_own_tern_folder_is_written() {
+        let d = std::env::temp_dir().join(format!("tern-own-{}", std::process::id())); let _ = fs::remove_dir_all(&d); fs::create_dir_all(&d).unwrap(); let r = d.to_string_lossy().to_string();
+        for bad in [".vscode/tasks.json", ".idea/x.xml", "tasks.json", "../.tern/tasks.json", ".tern/../.vscode/tasks.json", ".tern//etc/x", ".tern", ".tern/", "/tmp/x", ".ternx/a", ""] { assert!(write_own(&r, bad, "x").is_err(), "{bad}"); }
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0, "nothing was made");
+        write_own(&format!("{r}/"), ".tern/queries/a.sql", "x").unwrap(); assert_eq!(fs::read_to_string(d.join(".tern/queries/a.sql")).unwrap(), "x"); let _ = fs::remove_dir_all(&d);
+    }
+    /// Page pictures stay out of git wherever the project is: a repository, a worktree opened as a project (its `.git`
+    /// is a file), a folder inside a repository.
+    #[test]
+    fn a_private_folder_is_never_seen_by_git() {
+        let d = std::env::temp_dir().join(format!("tern-priv-{}", std::process::id())); repo(&d); let r = d.to_string_lossy().to_string();
+        git(&d, &["worktree", "add", "-q", ".wt/two"]);
+        for root in [r.clone(), format!("{r}/.wt/two"), format!("{r}/web")] {
+            assert_eq!(own_private(&root, "screenshots").unwrap(), format!("{root}/.tern/screenshots")); assert!(!seen(&root).contains("screenshots"), "{root}: {}", seen(&root));
+            // what the person shares from `.tern/` still shows
+            write_own(&root, ".tern/tasks.json", "{}").unwrap(); let s = seen(&root); assert!(s.contains(".tern/tasks.json") && !s.contains("screenshots"), "{s}");
+        }
+        // the person's own rules in it stay, as long as they leave everything out
+        let own = format!("{r}/.tern/screenshots/.gitignore"); fs::write(&own, "*\n# mine\n").unwrap(); own_private(&r, "screenshots").unwrap(); assert_eq!(fs::read_to_string(&own).unwrap(), "*\n# mine\n");
+        let _ = fs::remove_dir_all(&d);
+    }
+    /// And in a project on another machine.
+    #[test]
+    fn a_private_folder_on_another_machine_is_never_seen_by_git() {
+        let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = crate::core::remote::testkit::home("priv", "/usr/bin/false"); let d = home.dir.join("shop"); repo(&d); let there = d.to_string_lossy().to_string();
+        let root = crate::core::remote::join(&home.id, &there); assert_eq!(own_private(&root, "screenshots").unwrap(), format!("{root}/.tern/screenshots"));
+        assert_eq!(seen(&there), "", "git there"); own_private(&root, "screenshots").unwrap(); assert_eq!(seen(&there), "", "and again");
     }
 }
 

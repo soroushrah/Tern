@@ -97,7 +97,7 @@ Tools of Tern's MCP server (`mcp__tern-db__web_…`), all on Claude Code's allow
 - web_open (url, required): opens the address in a tab of the project active in the window (or shows that project's tab with exactly that address) and switches the window to the Web panel. Address completion as above (words become a Google search). Replies "Opened in Tern's web panel as tab <id>. It loads in a moment: use web_read or web_screenshot with this tab." Empty url: "Give a url".
 - web_read (tab): title, address and up to 60,000 characters of the page's visible text (innerText).
 - web_console (tab): the captured error and warning lines, or "No errors or warnings in its console".
-- web_screenshot (tab): a PNG of the page as shown, saved to `<project>/.tern/screenshots/<tab id>.png` (overwritten each time) and "Screenshot saved: <path> (read the image file to see it)". In a local project Tern adds `.tern/screenshots/` to `.git/info/exclude`, so the files never show as changes.
+- web_screenshot (tab): a PNG of the page as shown, saved to `<project>/.tern/screenshots/<tab id>.png` (overwritten each time) and "Screenshot saved: <path> (read the image file to see it)". The folder has a `.gitignore` of its own (0.18.1), so git never takes the pictures, in a worktree or a subfolder of a repository too.
 - web_reload (tab): "Reloading tab <id>". A tab whose page is unloaded (beyond the 5 kept) is not reloaded until shown.
 - web_read and web_screenshot switch the window to the Web panel and show that tab (the page must exist), waiting up to 4 s for it. An empty new tab has no page yet.
 - Errors: "No page is open" / "No page is open: use web_open first", "The page is not shown (is Tern's window open?)", "Could not read the page", "The page gave no picture", "Could not make a PNG". A tab of another project (listed by web_pages) can be read only while its page is still loaded; otherwise "The page is not shown…".
@@ -110,7 +110,7 @@ Tools of Tern's MCP server (`mcp__tern-db__web_…`), all on Claude Code's allow
 
 - Claude runs on the other Mac, but its web_* calls go back over the link to the Tern window of the Mac the user sits at, which shows the page. They work as above and return within 30 s; if that window is closed or the link is down: "The Tern window that started this session did not answer (is it open and connected?)".
 - A page opened by web_open in a remote project loads through the other Mac, so `http://localhost:3000` is the dev server on the Mac where Claude runs.
-- web_screenshot in a remote project: the picture is taken on the Mac the user sits at, then copied to the other Mac into `<project>/.tern/screenshots/<tab id>.png`; the reply names that path on the other Mac, so Claude there reads it with its file tools as usual. There Tern does not add `.tern/screenshots/` to `.git/info/exclude`, so the files can show as untracked changes.
+- web_screenshot in a remote project: the picture is taken on the Mac the user sits at, then copied to the other Mac into `<project>/.tern/screenshots/<tab id>.png`; the reply names that path on the other Mac, so Claude there reads it with its file tools as usual. Git leaves them out there too (0.18.1).
 
 ## By touch (0.7.2)
 

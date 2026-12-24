@@ -213,6 +213,9 @@ fn status_text(st: &State) -> String {
 /// path, whether it is open and whether it is a scope.
 enum VarRow { Watch(usize), NewWatch, NotPaused, Var((usize, String, Option<Var>, bool, bool)) }
 
+/// What an older Tern on another machine answers to a debug command it does not have, as what to do about it.
+fn older_there(e: &str, machine: &str) -> String { if e.starts_with("Unknown debug op") { format!("Tern on {machine} is older: update it there") } else { e.to_string() } }
+
 impl Workspace {
     pub fn dbg_root(&self) -> Option<String> { self.project().map(|p| p.root.clone()) }
     fn dbg_state(&self) -> Option<&State> { self.dbg.st.get(&self.dbg_root()?) }
@@ -387,8 +390,10 @@ impl Workspace {
         let Some(root) = self.dbg_root() else { return };
         let (r, o) = (root.clone(), op.to_string());
         let task = cx.background_executor().spawn(async move { dap::call_any(&r, &o, args) });
+        let there = self.machine_name(&root);
         cx.spawn(async move |w, cx| {
-            let got = task.await;
+            // (a Tern there that does not know this yet)
+            let got = task.await.map_err(|e| older_there(&e, &there));
             let _ = w.update(cx, |w, cx| {
                 then(w, &got, cx);
                 match &got {
@@ -474,7 +479,7 @@ impl Workspace {
         let stopped = st.as_ref().is_some_and(|s| s.stopped());
         let active = st.as_ref().is_some_and(|s| s.active());
         match id {
-            // F5: continue when paused, else start (VS Code); ⌃D: debug
+            // F5: continue when paused, else start; ⌃D: debug
             "Debug" => if stopped { self.debug_cmd("continue", json!({}), cx) } else if active { self.flash("The program is running: Pause, or Stop it first", cx) } else { self.debug_start(None, cx) },
             "Resume" => if stopped { self.debug_cmd("continue", json!({})  , cx) } else { self.flash("The program is not paused", cx) },
             "Pause" => if active && !stopped { self.debug_cmd("pause", json!({}), cx) } else { self.flash(if stopped { "Already paused" } else { "Not debugging" }, cx) },
@@ -973,6 +978,12 @@ mod tests {
     }
 
     /// The Run menu has every debug action (a tap: no keys needed), and each is a keymap action handled here.
+    /// (0.18.1) A machine whose Tern does not know a command yet: what to do is said, not the command's name.
+    #[test]
+    fn an_older_machine_is_said_as_what_to_do() {
+        let e = crate::core::dap::host_call(&json!({"root": "/tmp/x", "op": "of_tomorrow"})).unwrap_err(); assert_eq!(super::older_there(&e, "Studio"), "Tern on Studio is older: update it there");
+        assert_eq!(super::older_there("No such program", "Studio"), "No such program");
+    }
     #[test]
     fn the_run_menu_has_the_debug_actions() {
         let m = crate::app::menus();

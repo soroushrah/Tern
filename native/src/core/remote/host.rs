@@ -1708,6 +1708,7 @@ async fn no_window(inner: &Arc<Inner>, cwd: &str, tool: &str, a: &serde_json::Va
                     let all = crate::core::tasks::all_tasks(&info, crate::core::tasks::low_ram_for("auto", tc.mem_gb), None, crate::core::tasks::detect_tasks(&r));
                     let t = all.into_iter().find(|t| t.id == task).ok_or(format!("No task {task}: tern_tasks lists them"))?;
                     let miss = crate::core::tasks::missing_tools(&t, Some(&tc));
+                    if let Some(why) = crate::core::tasks::refused(&t) { return Err(why) }
                     if !miss.is_empty() { return Err(format!("{} needs {} first", t.title, miss.iter().map(|m| format!("{} ({})", m.0, m.1)).collect::<Vec<_>>().join(", "))) }
                     Ok((t.title.clone(), crate::core::tasks::task_command(&t)))
                 }).await?

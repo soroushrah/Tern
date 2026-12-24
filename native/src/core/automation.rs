@@ -254,7 +254,8 @@ pub fn templates() -> Vec<(&'static str, &'static str)> {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct Idea { pub id: String, pub title: String, pub words: String, #[serde(default)] pub created: u64, #[serde(default, skip_serializing)] pub shared: bool }
 
-pub fn ideas_file(root: &str) -> std::path::PathBuf { std::path::Path::new(root).join(".tern").join("automation-ideas.json") }
+const IDEAS: &str = ".tern/automation-ideas.json";
+pub fn ideas_file(root: &str) -> std::path::PathBuf { std::path::Path::new(root).join(IDEAS) }
 /// The project's shared ideas (none when the file is missing or not readable).
 static IDEAS_KEPT: crate::core::memo::Memo<Vec<Idea>> = crate::core::memo::Memo::new();
 pub fn project_ideas(root: &str) -> Vec<Idea> {
@@ -266,9 +267,7 @@ pub fn project_ideas(root: &str) -> Vec<Idea> {
 pub fn write_project_ideas(root: &str, ideas: &[Idea]) -> Result<(), String> {
     struct Again<'a>(&'a str); impl Drop for Again<'_> { fn drop(&mut self) { IDEAS_KEPT.forget(self.0); } }
     IDEAS_KEPT.forget(root); let _again = Again(root);
-    let f = ideas_file(root);
-    if let Some(d) = f.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
-    std::fs::write(&f, serde_json::to_string_pretty(ideas).unwrap_or_default() + "\n").map_err(|e| e.to_string())
+    crate::core::fsx::write_own(root, IDEAS, &(serde_json::to_string_pretty(ideas).unwrap_or_default() + "\n"))
 }
 
 

@@ -26,7 +26,7 @@ The editor shows the project's open files as tabs with a code editor (syntax hig
 
 ## Tabs, places and the split editor (0.9.1)
 
-What VS Code and JetBrains people reach for, with their keys in their preset (Settings → Shortcuts); every one is in
+Each has the keys of your preset (Settings → Shortcuts); every one is in
 the menu bar and in Find Action, so it works by a tap too.
 
 - "Reopen Closed Tab" (File menu; ⌘⇧T in VS Code, Zed and Sublime Text; no key in JetBrains and Tern classic, where
@@ -177,8 +177,8 @@ These act only in the Editor view on the active file:
   word; typing edits them all. The toast says how many ("3 occurrences of “let”").
 - (0.9.1) "Add Cursors to Line Ends" (⌥⇧G in Tern classic and JetBrains, ⇧⌥I in VS Code, ⌘⇧L in Sublime Text): a cursor at the end of every line the selection
   touches. Without a selection: "Select some lines first: a cursor goes to the end of each".
-- (0.9.1) Multiple cursors by mouse: ⌥-click adds a cursor (VS Code, Zed); in the JetBrains preset ⌥⇧-click adds one
-  too (IntelliJ's way). ⌥-drag (or ⌥⇧-drag outside the JetBrains preset) selects a column (box). Esc goes back to one cursor.
+- (0.9.1) Multiple cursors by mouse: ⌥-click adds a cursor; in the JetBrains preset ⌥⇧-click adds one
+  too. ⌥-drag (or ⌥⇧-drag outside the JetBrains preset) selects a column (box). Esc goes back to one cursor.
 - (0.9.1) Change case and lines (Code → Change Case and Lines, Find Action): "Toggle Case" (⌘⇧U in Tern classic and
   JetBrains: uppercase when the selection has a lowercase letter, else lowercase; no selection: the word at the
   cursor), "Transform to Uppercase", "Transform to Lowercase", "Transform to Title Case" (no keys),

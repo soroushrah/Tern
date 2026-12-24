@@ -304,6 +304,7 @@ impl Workspace {
         let tab = if let Some(task) = a["task"].as_str().filter(|s| !s.is_empty()) {
             if !self.run_info.contains_key(&p.root) { self.tool_load_run_info(&p, cx); return reply(Err("Tern is still looking at the project's build files; try again in a moment (tern_tasks lists the tasks)".into())) }
             let Some(t) = self.tool_run_tasks(&p).into_iter().find(|t| t.id == task) else { return reply(Err(format!("No task {task}: tern_tasks lists them"))) };
+            if let Some(why) = crate::core::tasks::refused(&t) { return reply(Err(why)) }
             let tc = self.run_info.get(&p.root).map(|x| x.1.clone());
             let miss = crate::core::tasks::missing_tools(&t, tc.as_ref());
             if !miss.is_empty() { return reply(Err(format!("{} needs {} first", t.title, miss.iter().map(|m| format!("{} ({})", m.0, m.1)).collect::<Vec<_>>().join(", ")))) }

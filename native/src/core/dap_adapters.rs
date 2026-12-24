@@ -229,7 +229,7 @@ pub fn save_config(root: &Path, cfg: &Value) -> Result<String, String> {
     let f = root.join(DEBUG_FILE);
     let old = match std::fs::read_to_string(&f) { Ok(t) => Some(t), Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, Err(e) => return Err(format!("{DEBUG_FILE}: {e}")) };
     let there = match &old { Some(t) if !t.trim().is_empty() => jsonlist::read(t, DEBUG_FILE)?["configurations"].as_array().is_some_and(|a| a.iter().any(|c| c["name"] == cfg["name"])), _ => false };
-    if !there { crate::core::fsx::write_file(&f.to_string_lossy(), &jsonlist::add(old.as_deref(), DEBUG_FILE, "configurations", cfg)?)?; }
+    if !there { crate::core::fsx::write_own(&root.to_string_lossy(), DEBUG_FILE, &jsonlist::add(old.as_deref(), DEBUG_FILE, "configurations", cfg)?)?; }
     Ok(f.to_string_lossy().to_string())
 }
 fn lang_of_type(t: &str) -> &'static str { match adapter_for_type(t).map(|a| a.id) { Some("js") => "js", Some("py") => "py", Some("php") => "php", Some("go") => "go", Some("lldb") => "c", Some("java") => "java", _ => "" } }
@@ -348,8 +348,9 @@ impl Ctx {
             "execPath" => std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
             "ternOut" => self.out.clone(),
             n if n.starts_with("env:") => self.env.get(&n[4..]).cloned().unwrap_or_default(),
-            n if n.starts_with("config:") => String::new(),
-            n if n.starts_with("command:") || n.starts_with("input:") => return Err(format!("This configuration uses ${{{n}}}, which Tern cannot answer: put the value itself in the configuration")),
+            n if n.starts_with("config:") || n.starts_with("command:") || n.starts_with("input:") => return Err(format!("This configuration uses ${{{n}}}, which Tern cannot answer: put the value itself in the configuration")),
+            // a variable of the environment (`${HOME}`): never a name that is only empty
+            n if !n.contains(|c: char| c.is_ascii_lowercase()) && self.env.contains_key(n) => self.env[n].clone(),
             n => return Err(format!("This configuration uses ${{{n}}}, which Tern does not know")),
         })
     }
@@ -394,6 +395,8 @@ pub fn prepare(cfg: &Value, ctx: &Ctx, path_env: &str) -> Result<Prepared, Strin
         None if ty.is_empty() => return Err("This configuration has no \"type\"".into()),
         None => return Err(format!("Tern has no debugger for \"type\": \"{ty}\" (it has: Node, Python, PHP, Go, Rust / C / C++ / Swift)")),
     };
+    // (numbers and true / false in `env` are values too; null takes a variable away)
+    for v in a["env"].as_object_mut().into_iter().flat_map(|o| o.values_mut()) { if v.is_number() || v.is_boolean() { *v = json!(v.to_string()); } }
     let build = a.get("ternBuild").and_then(|b| b.as_array()).map(|b| b.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>()).filter(|b| !b.is_empty());
     let cargo = a.get("cargo").map(|c| c["args"].as_array().map(|x| x.iter().filter_map(|s| s.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_else(|| vec!["build".into()]));
     let cargo_filter = a["cargo"]["filter"].clone();
@@ -649,6 +652,22 @@ mod tests {
         assert_eq!(p.post_task.as_ref().and_then(|x| x.1.clone()).as_deref(), Some("npm run compile"), "a package script as npm: <script>");
         assert_eq!(q.pre_task, Some(("nope".into(), None)), "not found: said, not dropped");
         assert!(p.args.get("preLaunchTask").is_none(), "not passed on to the debugger");
+    }
+    /// (0.18.1) A name nobody can fill in is never an empty word in a path or a command; the environment's own stay.
+    #[test]
+    fn a_variable_nobody_knows_stops_the_configuration() {
+        let d = std::env::temp_dir().join(format!("tern-dbgvars-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join(".tern")).unwrap(); let root = d.to_string_lossy().to_string();
+        let mut ctx = Ctx::new(&root, None); ctx.env.insert("HOME".into(), "/home/me".into());
+        let go = |c: Value| prepare(&c, &ctx, "/usr/bin"); let base = |k: &str, v: Value| { let mut c = json!({"type": "node", "request": "launch", "name": "App", "program": "x.js"}); c[k] = v; c };
+        for (k, v) in [("program", "${config:app.dir}/x.js"), ("args", "--out=${nobody}"), ("cwd", "${workspacefolder}/x")] { let e = go(base(k, json!(v))).err().unwrap_or_else(|| panic!("{v} ran")); assert!(e.contains(&v[v.find("${").unwrap()..=v.find('}').unwrap()]), "{e}"); }
+        for n in ["projectFolder", "workspaceFolder", "workspaceRoot"] { assert_eq!(go(base("program", json!(format!("${{{n}}}/x.js")))).unwrap().args["program"], format!("{root}/x.js"), "{n}"); }
+        assert_eq!(go(base("program", json!("${HOME}/x.js"))).unwrap().args["program"], "/home/me/x.js");
+        // numbers and true / false in `env` are values too
+        let p = go(base("env", json!({"PORT": 3000, "DEBUG": true, "NAME": "x"}))).unwrap(); assert_eq!((p.args["env"]["PORT"].as_str(), p.args["env"]["DEBUG"].as_str(), p.args["env"]["NAME"].as_str()), (Some("3000"), Some("true"), Some("x")), "{}", p.args);
+        // a task before it that must not be run is known as such
+        std::fs::write(d.join(".tern/tasks.json"), r#"{"tasks": [{"name": "clean", "command": "rm -rf ${nobody}/dist"}]}"#).unwrap();
+        let t = go(base("preLaunchTask", json!("clean"))).unwrap().pre_task.unwrap(); assert!(crate::core::taskvars::refused(t.1.as_deref().unwrap()).is_some_and(|w| w.contains("${nobody}")), "{t:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
     #[test]
     fn jsonc_keeps_strings_and_drops_trailing_commas() {

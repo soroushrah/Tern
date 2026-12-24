@@ -218,7 +218,7 @@ impl Workspace {
     }
 
     // -------------------------------------------------------------------------------------------- zen
-    /// Hide All Panels (JetBrains ⌘⇧F12, VS Code's zen ⌘K Z): only the editor; the same key, Esc or the button brings
+    /// Hide All Panels (JetBrains ⌘⇧F12, VS Code ⌘K Z): only the editor; the same key, Esc or the button brings
     /// the panels back as they were.
     pub fn zen_toggle(&mut self, cx: &mut Context<Self>) {
         match self.editx.zen.take() {

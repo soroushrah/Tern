@@ -90,6 +90,7 @@ impl Workspace {
         }).detach();
         let weak = cx.weak_entity();
         cx.intercept_keystrokes(move |ev, window, cx| {
+            crate::ui::kit::key_pressed();
             let Some(ws) = weak.upgrade() else { return };
             let k = &ev.keystroke; let m = &k.modifiers;
             if ["shift", "control", "alt", "platform", "function"].contains(&k.key.as_str()) { return }
