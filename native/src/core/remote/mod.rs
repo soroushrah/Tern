@@ -6787,18 +6787,20 @@ pub mod testkit {
     use super::host::{Host, HostEv};
     use std::sync::{Arc, Mutex};
     /// One test at a time has the network's shared state; it knows whose turn it is.
-    pub struct Turn { one: Mutex<()>, whose: Mutex<Option<std::thread::ThreadId>> }
+    pub struct Turn { one: Mutex<()>, whose: Mutex<Vec<std::thread::ThreadId>> }
     pub struct TurnGuard { _one: std::sync::MutexGuard<'static, ()> }
     impl Turn {
         pub fn lock(&'static self) -> std::sync::LockResult<TurnGuard> {
             let (one, hurt) = match self.one.lock() { Ok(g) => (g, false), Err(e) => (e.into_inner(), true) };
-            *self.whose.lock().unwrap() = Some(std::thread::current().id());
+            *self.whose.lock().unwrap() = vec![std::thread::current().id()];
             let g = TurnGuard { _one: one }; if hurt { Err(std::sync::PoisonError::new(g)) } else { Ok(g) }
         }
-        pub fn of_another(&self) -> bool { self.whose.lock().unwrap().is_some_and(|t| t != std::thread::current().id()) }
+        /// A thread of the test's own that plays the window joins its turn.
+        pub fn join(&self) { self.whose.lock().unwrap().push(std::thread::current().id()); }
+        pub fn of_another(&self) -> bool { let w = self.whose.lock().unwrap(); !w.is_empty() && !w.contains(&std::thread::current().id()) }
     }
-    impl Drop for TurnGuard { fn drop(&mut self) { *LOCK.whose.lock().unwrap() = None; } }
-    pub static LOCK: Turn = Turn { one: Mutex::new(()), whose: Mutex::new(None) };
+    impl Drop for TurnGuard { fn drop(&mut self) { LOCK.whose.lock().unwrap().clear(); } }
+    pub static LOCK: Turn = Turn { one: Mutex::new(()), whose: Mutex::new(vec![]) };
     pub struct Home { pub host: Host, pub id: String, pub dir: std::path::PathBuf, pub evs: Arc<Mutex<Vec<HostEv>>> }
     /// A home Mac that lets every Mac in, with `claude` standing in for Claude.
     pub fn home(name: &str, claude: &str) -> Home { home_keyed(name, claude, None) }
@@ -7509,12 +7511,12 @@ mod ask_tests {
         assert!(host::hosted("s-ask"), "Claude runs on the other Mac");
         // a stand-in for the window: answers Tern's tool questions with what it was asked
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false)); let s2 = stop.clone();
-        let win = std::thread::spawn(move || while !s2.load(std::sync::atomic::Ordering::Relaxed) {
+        let win = std::thread::spawn(move || { testkit::LOCK.join(); while !s2.load(std::sync::atomic::Ordering::Relaxed) {
             for ev in take_ui() { if let RemoteUi::Db { tag, r: Ok(v) } = ev { if let Some(n) = tag.strip_prefix("web\u{1}req\u{1}").and_then(|n| n.parse().ok()) {
                 crate::core::db::mcp::web_reply(n, Ok(format!("{} for {} ({})", v["tool"].as_str().unwrap_or(""), v["args"]["_cwd"].as_str().unwrap_or(""), v["args"]["topic"].as_str().unwrap_or(""))));
             } } }
             std::thread::sleep(std::time::Duration::from_millis(10));
-        });
+        } });
         let r = rt().block_on(host::ask_guest("s-ask", "tern_help", &serde_json::json!({"topic": "run"}), 10));
         stop.store(true, std::sync::atomic::Ordering::Relaxed); let _ = win.join();
         assert_eq!(r, Ok(format!("tern_help for {cwd} (run)")), "the window's answer came back to the other Mac");
