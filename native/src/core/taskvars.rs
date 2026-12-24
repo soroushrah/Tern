@@ -29,19 +29,15 @@ fn escaped(v: &str, signs: &str) -> String { let mut out = String::new(); for c 
 
 /// The names of the list that people also give their own shell variables.
 const COMMON: [&str; 2] = ["file", "cwd"];
-/// Whether this command may set a variable of that name: `cwd=` at a word's start, `for file`, `read … file`. A loose
-/// search on purpose: which `${cwd}` is meant is not worked out (that takes a whole shell); in doubt the task stops.
+/// Whether this command may set a variable of that name: the bare word stands anywhere in it (`cwd=x`, `read cwd`,
+/// `(cwd) =>`), but for its uses (`${cwd}`, `$cwd`) and as a part of a flag, a path or a longer name. Loose on purpose:
+/// which `${cwd}` is meant is not worked out (that takes a whole shell), and in doubt the task stops, also at `echo cwd`.
 fn may_set(command: &str, name: &str) -> bool {
-    command.replace("\\\n", " ").split([';', '&', '|', '\n']).any(|cmd| {
-        let w: Vec<&str> = cmd.split(|c: char| c.is_whitespace() || "()'\"`{}<>\\".contains(c)).filter(|w| !w.is_empty()).collect();
-        (0..w.len()).any(|i| {
-            let before = if i > 0 { w[i - 1] } else { "" };
-            // (`${cwd}` itself is no setting)
-            let Some(rest) = w[i].strip_prefix(name).filter(|_| !before.ends_with('$')) else { return false };
-            rest.starts_with(['=', '[']) || rest.starts_with("+=")
-                || rest.is_empty() && (matches!(before, "for" | "select" | "const" | "let" | "var" | "-v") || w[..i].iter().any(|x| matches!(*x, "read" | "mapfile" | "readarray" | "getopts")))
-        })
-    })
+    let part = |c: char| c.is_alphanumeric() || "_-./".contains(c);
+    command.match_indices(name).any(|(i, _)| {
+        let (before, behind) = (&command[..i], &command[i + name.len()..]);
+        !before.ends_with("${") && !before.ends_with(|c| part(c) || c == '%' || c == '$') && !behind.starts_with(part)
+    }) || command.contains(&format!("-v{name}"))
 }
 /// A here-document: the line that ends it, whether that stands in quotes, `<<-`.
 struct Doc { end: String, quoted: bool, dash: bool }
@@ -227,7 +223,7 @@ mod tests {
     #[test]
     fn an_editors_name_is_filled_in_or_refused() {
         for c in ["rm -rf ${fileDirname}/build", "bash -c 'rm -rf ${fileDirname}/build'", "rm -rf \"${file}\"", "x ${config:out.dir}/a", "x ${input:name}", "x '${command:pick}'", "x ${workspaceFolder:api}/a", "x ${projectFolder%/}", "x ${env:}", "x ${relativeFile} ${lineNumber}", "cat <<'EOF'\n${file}\nEOF", "cat <<'EOF'\n${env:A}\nEOF",
-            "x \"$(cat ${selectedText})\"", "rm -rf ${file}/x && vite build --file=dist", "echo file; rm -rf ${file}/x", "[ \"$a\" == file ] && rm -rf ${file}/x"] {
+            "x \"$(cat ${selectedText})\"", "rm -rf ${file}/x && vite build --file=dist",] {
             let e = cmd("/p", c).unwrap_err(); assert!(e.contains("${") && e.contains("Tern"), "{c}: {e}");
         }
         assert!(cmd("/", "x ${workspaceFolderBasename}").unwrap_err().contains("empty")); assert_eq!(cmd("/", "ls ${workspaceFolder}").unwrap(), "ls /");
@@ -246,12 +242,13 @@ mod tests {
     #[test]
     fn a_command_that_sets_the_name_itself_stops() {
         for (n, c) in [("cwd", "f() { local cwd=$1; rm -rf ${cwd}/dist; }; f web"), ("cwd", "cwd=a; cwd=${cwd}/b; ls ${cwd}"), ("file", "for file in *; do echo ${file}; done"), ("cwd", "cwd=${cwd}; rm -rf ${cwd}/dist"), ("cwd", "docker run -v ${cwd}:/app -e cwd=/app img"), ("file", "file=a.txt; file=${file%.txt}.md"),
-            ("file", "read -r a file; echo ${file}"), ("file", "read \\\n file; echo ${file}"), ("file", "select file in *; do echo ${file}; done"), ("cwd", "rm -rf ${cwd}/dist; cwd=x"), ("cwd", "bash -c 'cwd=x; ls ${cwd}'"), ("cwd", "cwd+=/x; ls \"${cwd}\""), ("file", "file[1]=a; echo ${file[1]}"), ("cwd", "printf -v cwd x; ls ${cwd}"), ("cwd", "cat <<A\n${cwd}\ncwd=x\nA"), ("cwd", "node -e 'const cwd = 1; console.log(`${cwd}`)'"), ("file", "x --args=\"a file=1\"; rm -rf ${file}/x"), ("file", "x ${file:-a} && file=b")] {
+            ("file", "read -r a file; echo ${file}"), ("file", "read \\\n file; echo ${file}"), ("file", "select file in *; do echo ${file}; done"), ("cwd", "rm -rf ${cwd}/dist; cwd=x"), ("cwd", "bash -c 'cwd=x; ls ${cwd}'"), ("cwd", "cwd+=/x; ls \"${cwd}\""), ("file", "file[1]=a; echo ${file[1]}"), ("cwd", "printf -v cwd x; ls ${cwd}"), ("cwd", "printf -vcwd x; ls ${cwd}"), ("cwd", "rm -rf $(cwd=web; echo ${cwd}/dist)"), ("cwd", "out=$(cwd=web; ls ${cwd})"), ("cwd", "read -p 'a|b: ' cwd; ls ${cwd}"), ("cwd", "node -e '((cwd) => console.log(`${cwd}`))(1)'"),
+            ("cwd", "echo cwd; ls ${cwd}"), ("file", "echo file; rm -rf ${file}/x"), ("cwd", "cat <<A\n${cwd}\ncwd=x\nA"), ("cwd", "node -e 'const cwd = 1; console.log(`${cwd}`)'"), ("file", "x --args=\"a file=1\"; rm -rf ${file}/x"), ("file", "x ${file:-a} && file=b")] {
             assert_eq!(cmd("/p", c).unwrap_err(), format!("This command sets {n} itself. Write ${n} for its own value."), "{c}");
             // the same with $file and $cwd runs as it is written
             let bare = c.replace("${file}", "$file").replace("${cwd}", "$cwd"); if !bare.contains("${") { assert_eq!(cmd("/p", &bare).unwrap(), bare); }
         }
-        for (c, want) in [("rm -rf ${cwd}/dist ${workspaceFolder}/out", "rm -rf /p/dist /p/out"), ("workspaceFolder=${workspaceFolder} node x.js", "workspaceFolder=/p node x.js"), ("x --cwd=${cwd} --file=a", "x --cwd=/p --file=a"), ("read x < ${cwd}/f; echo $x", "read x < /p/f; echo $x"), ("file=a; ls ${cwd}/$file", "file=a; ls /p/$file"), ("git -C ${cwd} log --format=%cwd", "git -C /p log --format=%cwd")] { assert_eq!(cmd("/p", c).unwrap(), want, "{c}"); }
+        for (c, want) in [("rm -rf ${cwd}/dist ${workspaceFolder}/out", "rm -rf /p/dist /p/out"), ("workspaceFolder=${workspaceFolder} node x.js", "workspaceFolder=/p node x.js"), ("x --cwd=${cwd} --file=a", "x --cwd=/p --file=a"), ("ls /cwd/x cwd/x a.cwd my_cwd $cwd ${cwd}", "ls /cwd/x cwd/x a.cwd my_cwd $cwd /p"), ("read x < ${cwd}/f; echo $x", "read x < /p/f; echo $x"), ("file=a; ls ${cwd}/$file", "file=a; ls /p/$file"), ("git -C ${cwd} log --format=%cwd", "git -C /p log --format=%cwd")] { assert_eq!(cmd("/p", c).unwrap(), want, "{c}"); }
         assert!(cmd("/p", "rm -rf ${fileDirname}/b; make fileDirname=x").unwrap_err().contains("${fileDirname}"));
         // set in the task's env: the same
         let v = Vars { root: "/p", set: ["cwd", "workspaceFolder"].into() }; let why = "This task sets cwd itself. Give it another name.";

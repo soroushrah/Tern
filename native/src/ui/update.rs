@@ -55,20 +55,24 @@ impl Workspace {
         if by_user { self.upd.st = St::Checking; cx.notify(); }
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn(async { update::check() }).await;
-            let _ = w.update(cx, |w, cx| {
-                match r {
-                    Ok(Some(l)) => {
-                        let new = !matches!(&was, St::Available(x) if x.version == l.version);
-                        if new || by_user { w.upd.card = true; }
-                        w.upd.st = St::Available(l);
-                        if std::env::var("TERN_AUTO_UPDATE").is_ok() || std::mem::take(&mut w.upd.auto) { w.update_now(cx); } // a test hook, or asked from another Mac
-                    }
-                    Ok(None) => { w.upd.st = if by_user { St::UpToDate } else { St::Idle }; if by_user { w.flash(&format!("Tern {} is the latest version", update::current()), cx); } }
-                    Err(e) => if by_user { w.upd.st = St::Failed(None, e); w.upd.card = true; } else { w.upd.st = was; },
-                }
-                cx.notify();
-            });
+            let _ = w.update(cx, |w, cx| w.update_checked(r, was, by_user, cx));
         }).detach();
+    }
+    /// The answer of a check; `was`: the state it was asked in. One that comes late, when an update already runs (or the
+    /// person's own check does), changes nothing.
+    pub(crate) fn update_checked(&mut self, r: Result<Option<Latest>, String>, was: St, by_user: bool, cx: &mut Context<Self>) {
+        if matches!(self.upd.st, St::Downloading(_) | St::Installing(_) | St::Waiting(_)) || !by_user && matches!(self.upd.st, St::Checking) { return }
+        match r {
+            Ok(Some(l)) => {
+                let new = !matches!(&was, St::Available(x) if x.version == l.version);
+                if new || by_user { self.upd.card = true; }
+                self.upd.st = St::Available(l);
+                if std::env::var("TERN_AUTO_UPDATE").is_ok() || std::mem::take(&mut self.upd.auto) { self.update_now(cx); } // a test hook, or asked from another Mac
+            }
+            Ok(None) => { self.upd.st = if by_user { St::UpToDate } else { St::Idle }; if by_user { self.flash(&format!("Tern {} is the latest version", update::current()), cx); } }
+            Err(e) => if by_user { self.upd.st = St::Failed(None, e); self.upd.card = true; },
+        }
+        cx.notify();
     }
 
     fn any_claude_busy(&self) -> usize {

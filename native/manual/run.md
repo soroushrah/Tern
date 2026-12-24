@@ -38,8 +38,8 @@ To debug a program instead (breakpoints, stepping, variables): the Run menu → 
   `${fileDirname}`, `${relativeFile}`, `${selectedText}`, `${lineNumber}`, `${config:…}`, `${input:…}`, `${command:…}`)
   stops the task before it runs: its row says so in red, and so do a tap, tern_run and a debug configuration that wants it
   first; the tasks of a machine with an older Tern are checked the same way. They are never
-  the shell's: a command that sets `file` or `cwd` itself (`for file in *`, `read file`, `cwd=web`) and uses `${file}` or
-  `${cwd}` is not run ("This command sets cwd itself. Write $cwd for its own value."). `$file` and `$cwd` go to the shell
+  the shell's: a command that uses `${file}` or `${cwd}` and may set `file` or `cwd` itself (the bare word stands in it:
+  `for file in *`, `read file`, `cwd=web`, also just `echo cwd`; `--cwd=x` and `/cwd/` are fine) is not run ("This command sets cwd itself. Write $cwd for its own value."). `$file` and `$cwd` go to the shell
   as they are.
 - (0.18.1) Every other `${name}` is the shell's, as in a terminal: one that is not set is empty, so `rm -rf ${out}/dist` is
   then `rm -rf /dist`. Write `${out:?}` and the shell stops there instead.

@@ -256,3 +256,15 @@ fn a_save_that_waits_for_its_machine_is_named(cx: &mut TestAppContext) {
     remote::reconnect(&home.id); wait_for(cx, h, "written when it is back", |cx| { pump(cx); std::fs::read_to_string(&there).unwrap() == "typed on the train\n" });
     remote::drop_link(&home.id); let _ = remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
 }
+
+/// An update that installs is not switched back to "available" by an older check's late answer.
+#[gpui_kit::test]
+fn a_late_answer_of_a_check_leaves_a_running_update_alone(cx: &mut TestAppContext) {
+    use crate::{core::update::Latest, ui::update::St}; let (_, ws) = open(cx, state(json!([]), json!({})));
+    let l: Latest = serde_json::from_value(json!({ "version": "99.0.0", "zip": "", "sha256": "" })).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        for st in [St::Installing(l.clone()), St::Downloading(l.clone()), St::Waiting(l.clone())] { for r in [Ok(Some(l.clone())), Ok(None), Err("no".to_string())] { for by_user in [false, true] {
+            w.upd.st = st.clone(); w.update_checked(r.clone(), St::Idle, by_user, cx); assert_eq!(w.upd.st, st); } } }
+        w.upd.st = St::Checking; w.update_checked(Ok(None), St::Idle, false, cx); assert!(matches!(w.upd.st, St::Checking)); w.update_checked(Ok(Some(l.clone())), St::Idle, true, cx); assert!(matches!(w.upd.st, St::Available(_)));
+    }));
+}
