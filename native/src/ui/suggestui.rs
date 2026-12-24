@@ -178,7 +178,7 @@ impl Workspace {
             let task = cx.spawn(async move |w, cx| {
                 let got = cx.background_executor().spawn(async move {
                     let srv = soon.get().await?; if !srv.can("completionProvider") || (kind == 2 && !signs(&srv.caps.lock().unwrap()).contains(&sign)) { return None }
-                    let v = srv.ask(&path, info.lang_id, &t, "textDocument/completion", p).await.ok()?; Some(suggest::read(v, from, cur, &all, n, row as u32))
+                    let v = srv.ask(&path, info.lang_id, &t, "textDocument/completion", p).await.ok()?; let mut b = suggest::read(v, from, cur, &all, n, row as u32); if suggest::leaves_brackets(srv.label) { suggest::with_brackets(&mut b, &all, n, &t[t.floor_char_boundary(cur.saturating_sub(2000).min(t.len()))..t.floor_char_boundary(cur)]); } Some(b)
                 }).await;
                 let _ = w.update(cx, |w, cx| w.sug_got(id, from, got, cx));
             });
@@ -299,7 +299,7 @@ impl Workspace {
         let Some(l) = self.sug.list.take() else { return }; self.redraw(OVER, cx);
         let (Some(st), Some(r)) = (l.st.upgrade(), l.rows.get(l.sel).copied()) else { return };
         let (batch, item, key) = (&l.batches[r.0 as usize], l.item(r).clone(), l.key(r)); let more = l.more.get(&key).cloned();
-        let mut item = item; if let Some((t, s)) = more.as_ref().and_then(|m| m.put.clone()) { item.text = t; item.snippet = s; }
+        let mut item = item; if let Some((t, s)) = more.as_ref().and_then(|m| m.put.clone()).filter(|(t, _)| item.snippet || item.text.strip_suffix("()") != Some(t)) { item.text = t; item.snippet = s; }
         let (text, sels) = { let s = st.read(cx); (s.text().clone(), s.selections()) };
         let (path, ext) = match &l.src { Src::File(p) => (p.clone(), ext_of(p)), Src::Console(_) => (String::new(), "sql".to_string()) };
         let cursors: Vec<usize> = sels.iter().map(|(r, rev)| if *rev { r.start } else { r.end }).collect();
@@ -317,7 +317,7 @@ impl Workspace {
         let extra = if item.extra.is_empty() { more.as_ref().map(|m| m.extra.clone()).unwrap_or_default() } else { item.extra.clone() };
         let since = cursors[0] as isize - batch.at as isize; let q = batch.at;
         let place = |p: &lsp_types::Position| { let o = crate::ui::lspui::lsp_offset(&text, p); if since != 0 && p.line as usize == row && o >= q { (o as isize + since).max(0) as usize } else { o } };
-        let mut other: Vec<(Range<usize>, String)> = extra.iter().map(|e| (place(&e.range.start)..place(&e.range.end), e.new_text.clone())).filter(|(r, _)| r.start <= r.end && r.end <= text.len() && at.iter().all(|m| r.end <= m.start || m.end <= r.start)).collect();
+        let mut other: Vec<(Range<usize>, String)> = extra.iter().map(|e| { let to = place(&e.range.end); (place(&e.range.start)..to, as_below(&ext, &text, to, &e.new_text)) }).filter(|(r, _)| r.start <= r.end && r.end <= text.len() && at.iter().all(|m| r.end <= m.start || m.end <= r.start)).collect();
         other = crate::core::lsp_files::edit_order(other.iter().map(|(r, t)| (r.start, r.end, t.as_str())).collect()).into_iter().map(|(a, b, t)| (a..b, t.to_string())).collect();
         let mut mains: Vec<(Range<usize>, String)> = at.iter().map(|r| (r.clone(), e.text.clone())).collect(); mains.sort_by_key(|m| std::cmp::Reverse(m.0.start));
         let after: Vec<(Range<usize>, String)> = other.iter().map(|(r, t)| (moved(r.start, &mains)..moved(r.end, &mains), t.clone())).collect();
@@ -351,14 +351,14 @@ impl Workspace {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let Some(srv) = (if from == 0 { self.lsp.server_of(path) } else { self.lsp.extras(&root, path, &self.lsp_tx).into_iter().nth(from - 1) }) else { return };
         if srv.caps.lock().unwrap()["completionProvider"]["resolveProvider"] != true { return }
-        let st = st.downgrade();
+        let (st, ext) = (st.downgrade(), ext_of(path));
         self.sug.late = Some(cx.spawn_in(window, async move |w, cx| {
             let Some(m) = cx.background_executor().spawn(async move { srv.request("completionItem/resolve", raw).await.ok()?.ok().map(|v| more_of(&v)) }).await else { return };
             let _ = w.update_in(cx, |w, window, cx| {
                 let Some(st) = st.upgrade().filter(|_| !m.extra.is_empty()) else { return }; let text = st.read(cx).text().clone();
                 if above.len() > text.len() || text.slice(0..above.len()) != above.as_str() { return }
                 let list = crate::core::lsp_files::edit_order(m.extra.iter().map(|e| (crate::ui::lspui::lsp_offset(&text, &e.range.start), crate::ui::lspui::lsp_offset(&text, &e.range.end), e.new_text.as_str())).filter(|e| e.1 <= above.len()).collect());
-                let list: Vec<(Range<usize>, String)> = list.into_iter().map(|(a, b, t)| (a..b, t.to_string())).collect(); if list.is_empty() { return }
+                let list: Vec<(Range<usize>, String)> = list.into_iter().map(|(a, b, t)| (a..b, as_below(&ext, &text, b, t))).collect(); if list.is_empty() { return }
                 let sels = st.read(cx).selections().into_iter().map(|(r, x)| (moved(r.start, &list)..moved(r.end, &list), x)).collect();
                 let mut act = w.act_again(&st, cx); act.edits(&list, window, cx); st.update(cx, |s, cx| s.set_selections(sels, cx)); w.act_done(act, cx);
             });
@@ -423,6 +423,11 @@ impl Workspace {
 #[derive(Clone, Copy, PartialEq)]
 enum Doc { Beside, Inside, Over, Off }
 fn signs(caps: &Value) -> Vec<char> { caps["completionProvider"]["triggerCharacters"].as_array().into_iter().flatten().filter_map(|x| x.as_str()?.chars().next()).collect() }
+/// A helper's text for this place of a file, indented as the script it goes into (`suggest::import_as_below`).
+pub(crate) fn as_below(ext: &str, text: &gpui_component::input::Rope, at: usize, new: &str) -> String {
+    if !matches!(ext, "svelte" | "vue") || at > text.len() { return new.to_string() }
+    let to = text.clip_offset((at + 2000).min(text.len()), sum_tree::Bias::Left); suggest::import_as_below(ext, new, &text.slice(at..to).to_string()).unwrap_or_else(|| new.to_string())
+}
 fn more_of(v: &Value) -> More { More { detail: v["detail"].as_str().unwrap_or("").chars().take(600).collect(), doc: suggest::doc_of(&v["documentation"]), extra: serde_json::from_value(v["additionalTextEdits"].clone()).unwrap_or_default(),
     put: v["textEdit"]["newText"].as_str().or(v["insertText"].as_str()).map(|t| (t.to_string(), v["insertTextFormat"] == 2)) } }
 

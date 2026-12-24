@@ -892,7 +892,10 @@ impl Hub {
             for key in keys {
                 let Some((_, rel, g)) = super::lsp_project::parts(&key) else { continue }; let Some(r) = super::lsp_recipes::recipe(g) else { continue };
                 let folder = if rel.is_empty() { root.clone() } else { format!("{root}/{rel}") }; let info = Lang { lang: r.group, lang_id: "", group: r.group, label: r.label };
-                let now = me.look(&root, &folder, info).ok().and_then(|s| super::lsp_recipes::product_of(g, &s.bin).map(|r| (r, s.bin)));
+                // (what only works next to another engine goes with it: ty next to Pyrefly, the Laravel helper next to Intelephense)
+                let engine = |g: &'static str| me.look(&root, &folder, Lang { lang: g, lang_id: "", group: g, label: "" }).ok().and_then(|s| super::lsp_recipes::product_of(g, &s.bin)).map_or("", |r| r.id);
+                let alone = match g { "ty" => engine("py") != "pyrefly", "laravel" => engine("php") == "phpantom", _ => false };
+                let now = Some(()).filter(|_| !alone).and_then(|_| me.look(&root, &folder, info).ok()).and_then(|s| super::lsp_recipes::product_of(g, &s.bin).map(|r| (r, s.bin)));
                 let runs = me.servers.lock().unwrap().get(&key).cloned();
                 match (&runs, &now) { (Some(s), Some((r, _))) if s.label == r.label => continue, _ => {} }
                 if now.is_none() { super::lsp_recipes::set_in_use(&folder, r.group, None); }

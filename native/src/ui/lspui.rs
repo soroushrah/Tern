@@ -288,7 +288,7 @@ impl Workspace {
         let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) else { return 0 };
         let (text, cur) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
         // from the end back, several at one place in the server's order (lsp_files::edit_order)
-        let mut keep: Vec<(std::ops::Range<usize>, String)> = lsp_files::edit_order(edits.iter().map(|e| (lsp_offset(&text, &e.range.start), lsp_offset(&text, &e.range.end), e.new_text.as_str())).collect()).into_iter().map(|(a, b, t)| (a..b, t.to_string())).collect();
+        let mut keep: Vec<(std::ops::Range<usize>, String)> = lsp_files::edit_order(edits.iter().map(|e| (lsp_offset(&text, &e.range.start), lsp_offset(&text, &e.range.end), e.new_text.as_str())).collect()).into_iter().map(|(a, b, t)| (a..b, crate::ui::suggestui::as_below(path.rsplit('.').next().unwrap_or(""), &text, b, t))).collect();
         if keep.is_empty() { return 0 }
         let shift: isize = keep.iter().filter(|(r, _)| r.end <= cur).map(|(r, t)| t.len() as isize - r.len() as isize).sum(); let n = keep.len();
         // (0.18.2) one ⌘Z takes all of it back (ui/edits.rs); a whole file reformatted: one edit from the first place to the last

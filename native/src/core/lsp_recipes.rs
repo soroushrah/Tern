@@ -461,11 +461,12 @@ fn find_inner(group: &str, top: &str, root: &str, java_home: &str, dir: &Path, b
         "php" if r.id == "intelephense" => { s.init = Some(json!({"storagePath": dir.join("intelephense").to_string_lossy(), "clearCache": false})); s.settings = json!({"intelephense": {"files": {"maxSize": 5_000_000}}}); }
         // (0.9.1) inlay hints: the parameter names of literal arguments (off in these servers
         // unless asked for; Settings → Editor "Inlay hints" turns them off in the editor)
-        "ts" => {
+        "ts" | "vue" => {
             let hints = json!({"parameterNames": {"enabled": "literals"}, "enumMemberValues": {"enabled": true}});
             // (a move is asked about before it is done, `Hub::will_rename`: no second time after it)
             // (one program that knows the project: the second, quick one answers from a single file while it is read: "(loading...) any", an import instead of the place)
             let one = json!({"inlayHints": hints, "updateImportsOnFileMove": {"enabled": "never"}, "suggest": {"completeFunctionCalls": true}, "tsserver": {"useSyntaxServer": "never"}});
+            let mut one = one; if r.group == "vue" { one["suggest"] = json!({}); } // (it would say them only when asked about one row: `suggest::with_brackets`)
             s.settings = json!({"typescript": one.clone(), "javascript": one, "completions": {"completeFunctionCalls": true}});
             if name == "typescript-language-server" { let prefs = json!({"preferences": {"includeInlayParameterNameHints": "literals", "includeInlayEnumMemberValueHints": true}}); match s.init.as_mut() { Some(i) => { for (k, v) in prefs.as_object().into_iter().flatten() { i[k] = v.clone(); } } None => s.init = Some(prefs) } }
         }

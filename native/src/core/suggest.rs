@@ -99,6 +99,29 @@ fn takes_something(call: &str) -> bool { call.find('(').is_some_and(|i| !call[i 
 /// A call without anything to fill in, of something that takes arguments one may leave out: the cursor goes between its brackets
 /// (engines put it behind them), where parameter help says what it takes.
 fn into_call(text: String) -> String { match text.strip_suffix("()$0").or(text.strip_suffix("()")) { Some(name) if !name.contains(['$', '(']) || name.replace("\\$", "").find(['$', '(']).is_none() => format!("{name}($0)"), _ => text } }
+/// The engines that name a function and leave its brackets to the editor (the others write them, `completeFunctionCalls` and the like).
+pub fn leaves_brackets(label: &str) -> bool { matches!(label, "Vue language server" | "Svelte language server" | "basedpyright") }
+/// They are put in, but not in an import or where the function itself is given (`onclick={add}`, `@add`), nor before brackets that
+/// are there. `above`: the text before the cursor, some of it.
+pub fn with_brackets(b: &mut Batch, line: &str, at: usize, above: &str) {
+    let word = |s: &str| s.chars().rev().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '$')).map(char::len_utf8).sum::<usize>();
+    let before = line[..at - word(&line[..at])].trim_end(); let next = line[at..].trim_start_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
+    let imports = |l: &str| ["import ", "import{", "from ", "export {", "def ", "async def "].iter().any(|w| l.trim_start().starts_with(w));
+    // (an import over several lines: the bracket that is still open began one)
+    let open = above.rfind(['{', '(']).filter(|i| !above[*i..].contains(['}', ')'])).is_some_and(|i| imports(above[..=i].rsplit('\n').next().unwrap_or("")));
+    if before.ends_with("={") || before.ends_with('@') || imports(line) || open || next.starts_with('(') { return }
+    // (some give the point before it too: `.toString`)
+    let bare = |t: &str| { let n = t.trim_start_matches(['?', '.']); !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$')) };
+    for i in b.items.iter_mut().filter(|i| matches!(i.kind, 2 | 3) && !i.snippet && bare(&i.text)) { i.text.push_str("()"); }
+}
+/// An import a helper adds to a script inside a page is indented as the line it comes before (the Svelte one takes four spaces where the
+/// project does not say). `below`: the text from where it is put in.
+pub fn import_as_below(ext: &str, new: &str, below: &str) -> Option<String> {
+    let lead = |l: &str| l.len() - l.trim_start_matches([' ', '\t']).len(); let full = |l: &&str| !l.trim().is_empty();
+    if !matches!(ext, "svelte" | "vue") || !new.lines().any(|l| full(&l)) || !new.lines().filter(full).all(|l| l.trim_start().starts_with("import ") && l.contains(" from ")) { return None }
+    let next = below.lines().find(full).filter(|l| !l.trim_start().starts_with("</"))?; let own = &next[..lead(next)];
+    Some(new.split_inclusive('\n').map(|l| if full(&l) { format!("{own}{}", &l[lead(l)..]) } else { l.to_string() }).collect())
+}
 /// Documentation (a text, or marked text) as text.
 pub fn doc_of(v: &Value) -> String { v.as_str().or(v["value"].as_str()).unwrap_or("").chars().take(6000).collect() }
 /// A row of Tern's own (a snippet, a name of the database), in the order it is given.
@@ -259,6 +282,16 @@ fn bracket(text: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Svelte: brackets for a function, not for one that is given on; its import is indented as the script is.
+    #[test]
+    fn a_script_in_a_page_is_written_as_the_others() {
+        let texts = |line: &str, at: usize| { let mut b = read(json!([{"label": "onMount", "kind": 3}, {"label": "count", "kind": 6}, {"label": "f", "kind": 3, "insertText": "f($1)", "insertTextFormat": 2}, {"label": "z", "kind": 2, "insertText": ".z"}]), 0, at, line, at, 0); with_brackets(&mut b, line, at, &line[..at]); b.items.iter().map(|i| i.text.clone()).collect::<Vec<_>>() };
+        assert_eq!(texts("  onMo", 6), ["count", "f($1)", "onMount()", ".z()"]); for (l, at) in [("<b onclick={onMo}>", 16), ("import { onMo } from 'svelte'", 13), ("  onMo(1)", 6)] { assert_eq!(texts(l, at)[2], "onMount", "{l}"); }
+        let mut b = read(json!([{"label": "onMount", "kind": 3}]), 0, 9, "  onM", 5, 0); with_brackets(&mut b, "  onM", 5, "import {\n  tick,\n  onM"); assert_eq!(b.items[0].text, "onMount"); with_brackets(&mut b, "  onM", 5, "import {\n  tick } from 'svelte'\nif (a) {\n  onM"); assert_eq!(b.items[0].text, "onMount()");
+        let new = "\n    import { onMount } from \"svelte\";\n";
+        assert_eq!(import_as_below("svelte", new, "\n  let a = 1\n").as_deref(), Some("\n  import { onMount } from \"svelte\";\n")); assert_eq!(import_as_below("svelte", new, "\n\tlet a\n").as_deref(), Some("\n\timport { onMount } from \"svelte\";\n"));
+        assert_eq!(import_as_below("svelte", new, "\n</script>"), None); assert_eq!(import_as_below("ts", new, "\n  let a"), None); assert_eq!(import_as_below("svelte", "\n    let b;\n", "\n  let a"), None);
+    }
     use serde_json::json;
     fn labels(all: &[Batch], before: &str) -> Vec<String> { rank(all, before, 0, word_start(before, "py")).iter().map(|(b, i)| all[*b as usize].items[*i as usize].label.clone()).collect() }
     fn accept(b: &Batch, label: &str, text: &str, cursors: &[usize], rest: bool) -> String {
