@@ -320,16 +320,17 @@ impl Server {
           p.insert(id, tx); }
         let m = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         if method == "initialize" { self.send(m); } else { self.say(m); }
-        // (0.18.1) it ended: who asks hears it now (looked at after it waits: an end meanwhile clears it, `let_go`)
-        if self.out.over() { self.forget(id); }
+        // (0.18.1) it ended or was stopped: who asks hears it now (looked at after it waits: an end meanwhile clears it)
+        if self.out.over() || self.stopping.load(Ordering::Relaxed) { self.forget(id); }
         rx
     }
     fn forget(&self, id: i64) { let w = self.pending.lock().unwrap().remove(&id); drop(w); self.asked.lock().unwrap().remove(&id); }
     /// (0.18.1) It ended: nothing waits for it any more, and what was to be sent goes.
     fn let_go(&self) {
         self.out.stop(); if let Some(v) = self.held.lock().unwrap().as_mut() { v.clear(); }
-        let w = std::mem::take(&mut *self.pending.lock().unwrap()); drop(w); self.asked.lock().unwrap().clear();
+        self.nobody_waits();
     }
+    fn nobody_waits(&self) { let w = std::mem::take(&mut *self.pending.lock().unwrap()); drop(w); self.asked.lock().unwrap().clear(); }
     /// Its answer to request `id`, for who waits. (0.9.1 review) Edits made for an older text than the editor's are never applied.
     fn answered(srv: &std::sync::Weak<Server>, pending: &Waiting, asked: &Mutex<HashMap<i64, Asked>>, id: i64, m: &Value) {
         let ctx = asked.lock().unwrap().remove(&id); let w = pending.lock().unwrap().remove(&id); let Some(w) = w else { return };
@@ -406,6 +407,9 @@ impl Server {
         self.stopping.store(true, Ordering::Relaxed);
         let _ = self.request("shutdown", Value::Null); self.notify("exit", Value::Null);
         self.kill();
+        // (0.18.1) a program behind a script goes on when it hangs, and its output stays open: its end may never come. What is in
+        // the queue still goes out (`shutdown`, `exit`)
+        self.nobody_waits();
     }
     fn kill(&self) {
         if let Some(c) = self.child.lock().unwrap().as_mut() { let _ = c.kill(); }
@@ -1266,6 +1270,21 @@ mod tests {
         assert!(heard(srv.request("textDocument/hover", json!({"textDocument": {"uri": uri_of(&a)}}))), "asked later"); srv.notify("x", json!({"y": 1}));
         assert!(srv.pending.lock().unwrap().is_empty() && srv.asked.lock().unwrap().is_empty() && srv.out.list.lock().unwrap().msgs.is_empty());
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+    /// (0.18.1) A server behind a script that waits for it, and that hangs: stopping it ends the script only, and its output stays
+    /// open. Who waits hears it all the same, and so does who asks later.
+    #[test]
+    fn who_waits_for_a_stopped_server_behind_a_script_hears_it() {
+        let bin = fake::server("wrapped"); let wrap = bin.with_file_name("wrapped-lsp"); let left = bin.with_file_name("pid");
+        std::fs::write(&wrap, format!("#!/bin/sh\nsleep 60 &\necho $! > '{}'\nwait\n", left.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = std::fs::canonicalize(bin.parent().unwrap()).unwrap().join("proj"); std::fs::create_dir_all(&dir).unwrap(); let root = dir.to_string_lossy().to_string(); let a = format!("{root}/a.php");
+        let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(wrap); let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let srv = started(&hub, &root, &a, &tx).expect("started"); let ask = || srv.request("textDocument/hover", json!({"textDocument": {"uri": uri_of(&a)}}));
+        let pid = { let mut p = String::new(); for _ in 0..1000 { p = std::fs::read_to_string(&left).unwrap_or_default(); if p.ends_with('\n') { break } std::thread::sleep(std::time::Duration::from_millis(5)); } p.trim().parse::<i32>().expect("it runs") };
+        let mut before = ask(); assert!(matches!(before.try_recv(), Ok(None)), "it hangs"); hub.stop_root(Some(&root));
+        assert!(before.try_recv().is_err() && ask().try_recv().is_err() && srv.pending.lock().unwrap().is_empty()); assert!(!srv.out.over(), "its output is still open");
+        unsafe { libc::kill(pid, libc::SIGKILL); } let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
     /// (0.18.1) A server that takes whole texts and stops reading: what waits for it stays small (the newest text only, but never
     /// past a request someone waits for, a save or a close), and when it grows all the same the server is ended and started again

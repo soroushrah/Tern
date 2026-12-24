@@ -121,7 +121,7 @@ fn answer_picture(t: &Theme, p: &PicLine, id: &str, cx: &mut App) -> AnyElement 
     let from = crate::ui::opener::Source::Chat(id.split(':').next().unwrap_or("").to_string());
     div().w_full().flex().child(div().id(SharedString::from(format!("apic:{id}"))).min_w_0().cursor_pointer().on_click(move |e, window, cx| { let Some(ws) = ws.as_ref() else { return };
         match &link { Some(l) => crate::ui::opener::on_text_link(ws, &from, l, e, window, cx), None => { if let Some(i) = pics::whole(&uri) { let _ = ws.update(cx, |w, cx| { w.popup = Some(("Picture".into(), i, 1.0)); cx.notify(); }); } } } })
-        .child(picture(im, crate::ui::picture::ANY, TALL).name(format!("apic:{id}")))).into_any_element()
+        .child(picture(im, crate::ui::picture::ANY, TALL).moving().name(format!("apic:{id}")))).into_any_element()
 }
 /// File names in a reply become links that open the file in Tern (Markdown.tsx FileLink): `path` and bare paths.
 pub fn link_files(md: &str) -> String { each_line(md, true) }

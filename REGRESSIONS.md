@@ -1339,9 +1339,11 @@ When a new bug is reported and fixed, add it here in the same change.
     `a_commit_during_a_comparison_is_seen`.
 308. **An answer of a language server and an edit never wait for each other** (0.18.1): the locks of a server are taken in one order
     (`core/lsp.rs`), none held in the head of an `if let` or `match` while another is taken. Who waits for a server that ended
-    hears it at once. Tests: `an_answer_during_an_edit_stops_nobody`, `who_waits_for_a_server_that_ended_hears_it`.
+    hears it at once. Tests: `an_answer_during_an_edit_stops_nobody`, `who_waits_for_a_server_that_ended_hears_it`,
+    `who_waits_for_a_stopped_server_behind_a_script_hears_it`.
 309. **A picture scrolled to comes by itself, and one that moves moves** (0.18.1): it stayed blank until the next drawing when its
-    size was looked at in the same one, and a GIF in an answer stood still. Tests: `a_picture_scrolled_to_comes_by_itself` (with
-    one drawing: more of them hide it), `a_moving_picture_moves`.
+    size was looked at in the same one, and a GIF in an answer stood still. One in a
+    sent message or in the box stands still and costs no drawing. Tests: `a_picture_scrolled_to_comes_by_itself` (with one
+    drawing: more of them hide it), `a_moving_picture_moves_in_an_answer_only`.
 310. **A word after a picture or a diagram is one drawing** (0.18.1), as in a plain text, while Claude writes: the whole message was
     read again for each. Test: `text_after_a_picture_comes_as_it_is_written`.

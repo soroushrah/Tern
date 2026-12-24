@@ -50,17 +50,19 @@ fn svg_size(start: &[u8]) -> Option<(f32, f32)> {
 /// (tests) A picture that moves was drawn: which of its frames is drawn depends on the time.
 #[cfg(test)] thread_local! { pub static MOVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 /// A picture in its box (`picture`).
-pub struct Picture { im: Pic, w: Pixels, h: Pixels, grow: bool, part: Option<f32>, round: Pixels, whole: bool, #[cfg(test)] name: String }
+pub struct Picture { im: Pic, w: Pixels, h: Pixels, grow: bool, part: Option<f32>, round: Pixels, whole: bool, moves: bool, #[cfg(test)] name: String }
 /// As large as there is room (a side of `picture`).
 pub const ANY: f32 = 1e6;
 /// At most `w` × `h`, and never wider than the room it is in.
-pub fn picture(im: impl Into<Pic>, w: f32, h: f32) -> Picture { let px = crate::ui::kit::px; Picture { im: im.into(), w: px(w), h: px(h), grow: false, part: None, round: px(0.), whole: false, #[cfg(test)] name: String::new() } }
+pub fn picture(im: impl Into<Pic>, w: f32, h: f32) -> Picture { let px = crate::ui::kit::px; Picture { im: im.into(), w: px(w), h: px(h), grow: false, part: None, round: px(0.), whole: false, moves: false, #[cfg(test)] name: String::new() } }
 impl Picture {
     /// A smaller picture fills the box.
     pub fn grow(mut self) -> Self { self.grow = true; self }
     /// As wide as this part of the room (1: all of it), as high as that makes it.
     pub fn part(mut self, part: f32) -> Self { self.part = Some(part); self }
     pub fn round(mut self, r: f32) -> Self { self.round = crate::ui::kit::px(r); self }
+    /// One that moves (a GIF) moves, as in a text: each of its steps is a drawing. Elsewhere it stands still.
+    pub fn moving(mut self) -> Self { self.moves = true; self }
     /// Drawn whole over the window: whoever shows it lets it go.
     pub fn whole(mut self) -> Self { self.whole = true; self }
     /// (tests) The name of the place it is drawn at (`probe`).
@@ -97,7 +99,7 @@ impl Element for Picture {
         };
         if at.size.width <= px(0.) || at.size.height <= px(0.) { return None }
         // (one that moves: the toolkit keeps where it is by an id; out of view it stands still)
-        let moves = match &of { ImageSource::Render(r) => Some(r.clone()), ImageSource::Image(i) => i.clone().get_render_image(window, cx), _ => None }.filter(|r| r.frame_count() > 1 && see.intersects(&at)).map(|r| r.id.0);
+        let moves = match &of { ImageSource::Render(r) if self.moves => Some(r), _ => None }.filter(|r| r.frame_count() > 1 && see.intersects(&at)).map(|r| r.id.0);
         #[cfg(test)] if moves.is_some() { MOVES.with(|m| m.set(true)); }
         let e = gpui_kit::img(of).w(at.size.width).h(at.size.height).object_fit(ObjectFit::Contain).rounded(self.round);
         let mut e = match moves { Some(n) => gpui_kit::InteractiveElement::id(e, ("moves", n)).into_any_element(), None => e.into_any_element() };

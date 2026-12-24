@@ -155,21 +155,28 @@ fn a_picture_scrolled_to_comes_by_itself(cx: &mut TestAppContext) {
     assert!(told && here(&p)); let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A picture that moves (a GIF) moves: in an answer, in a message, and it stands still out of view.
+/// A picture that moves (a GIF) moves in an answer. In a sent message and in the message box it stands still and asks for no
+/// drawing: each one would draw the chat again, at every frame of the screen, also while someone types.
 #[gpui_kit::test]
-fn a_moving_picture_moves(cx: &mut TestAppContext) {
-    use base64::Engine; let d = folder("gif"); let mut b = vec![];
-    { let mut e = image::codecs::gif::GifEncoder::new(&mut b); e.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap(); for c in [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]] { e.encode_frame(image::Frame::from_parts(image::RgbaImage::from_pixel(120, 80, image::Rgba(c)), 0, 0, image::Delay::from_numer_denom_ms(30, 1))).unwrap(); } }
-    let p = d.join("a.gif"); std::fs::write(&p, &b).unwrap(); let p = p.to_string_lossy().to_string(); let url = format!("data:image/gif;base64,{}", base64::engine::general_purpose::STANDARD.encode(&b));
-    let (h, _ws) = open(cx, state(json!([{"kind": "user", "text": "look", "images": [url]}, {"kind": "text", "text": format!("A\n\n![p]({p})\n\nB")}]), json!({})));
-    cx.update_window(h, |_, window, _| window.activate_window()).unwrap(); wait_for(cx, h, "both", |cx| cx.update(|_| here(&p) && pics::held().0 == 2)); rounds(cx, h, 2);
-    let (a, u) = (apics()[0].1, at("pic-0-0"));
-    // which of its pictures is drawn there
-    let tile = |cx: &mut TestAppContext, at: Bounds<Pixels>| cx.update_window(h, |_, window, _| { let k = window.scale_factor(); window.rendered_scene().polychrome_sprites.iter().filter(|q| at.contains(&gpui_kit::point(px((q.bounds.origin.x.as_f32() + q.bounds.size.width.as_f32() / 2.) / k), px((q.bounds.origin.y.as_f32() + q.bounds.size.height.as_f32() / 2.) / k)))).map(|q| format!("{:?}", q.tile.tile_id)).collect::<Vec<_>>().join(" ") }).unwrap();
-    let (mut seen, mut seen_u) = (std::collections::HashSet::new(), std::collections::HashSet::new());
-    // (nothing but the picture itself asks for the next drawing)
-    for _ in 0..30 { std::thread::sleep(std::time::Duration::from_millis(35)); cx.update_window(h, |_, window, cx| crate::uihands::Hands::app_frame(window, cx)).unwrap(); cx.run_until_parked(); seen.insert(tile(cx, a)); seen_u.insert(tile(cx, u)); }
-    assert_eq!((seen.len(), seen_u.len()), (3, 3), "{seen:?} {seen_u:?}"); let _ = std::fs::remove_dir_all(&d);
+fn a_moving_picture_moves_in_an_answer_only(cx: &mut TestAppContext) {
+    use base64::Engine; let d = folder("gif"); let gif = |w: u32| { let mut b = vec![];
+        { let mut e = image::codecs::gif::GifEncoder::new(&mut b); e.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap(); for c in [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]] { e.encode_frame(image::Frame::from_parts(image::RgbaImage::from_pixel(w, 80, image::Rgba(c)), 0, 0, image::Delay::from_numer_denom_ms(30, 1))).unwrap(); } } b };
+    let url = |b: &[u8]| format!("data:image/gif;base64,{}", base64::engine::general_purpose::STANDARD.encode(b));
+    let p = d.join("a.gif"); std::fs::write(&p, gif(120)).unwrap(); let p = p.to_string_lossy().to_string();
+    // which of its pictures is drawn there, over 30 frames that nothing but the pictures themselves asks for; and how often a part was built
+    let watch = |cx: &mut TestAppContext, h: AnyWindowHandle, at: &[Bounds<Pixels>]| { let mut seen = vec![std::collections::HashSet::new(); at.len()]; let built = || crate::ui::parts::BUILT.with(|b| b.borrow().values().sum::<u64>());
+        for _ in 0..5 { cx.update_window(h, |_, window, cx| crate::uihands::Hands::app_frame(window, cx)).unwrap(); cx.run_until_parked(); } let was = built();
+        for _ in 0..30 { std::thread::sleep(std::time::Duration::from_millis(35)); cx.update_window(h, |_, window, cx| crate::uihands::Hands::app_frame(window, cx)).unwrap(); cx.run_until_parked();
+            cx.update_window(h, |_, window, _| { let k = window.scale_factor(); for (a, s) in at.iter().zip(&mut seen) { for q in &window.rendered_scene().polychrome_sprites { let b = q.bounds; if a.contains(&gpui_kit::point(px((b.origin.x.as_f32() + b.size.width.as_f32() / 2.) / k), px((b.origin.y.as_f32() + b.size.height.as_f32() / 2.) / k))) { s.insert(format!("{:?}", q.tile.tile_id)); } } } }).unwrap(); }
+        (seen.iter().map(|s| s.len()).collect::<Vec<_>>(), built() - was) };
+    let start = |cx: &mut TestAppContext, text: &str| { let (h, ws) = open(cx, state(json!([{"kind": "user", "text": "look", "images": [url(&gif(100))]}, {"kind": "text", "text": text}]), json!({})));
+        cx.update_window(h, |_, window, _| window.activate_window()).unwrap(); cx.update(|cx| ws.update(cx, |w, cx| { w.panes_ui.get_mut("s").unwrap().imgs = vec![url(&gif(60))]; cx.notify(); })); h };
+    // sent, and in the box
+    let h = start(cx, "A"); wait_for(cx, h, "both", |cx| cx.update(|_| pics::held().0 == 2)); rounds(cx, h, 2); let places = [at("pic-0-0"), at("boxpic-0")];
+    assert_eq!(watch(cx, h, &places), (vec![1, 1], 0), "still, and nothing is drawn for them");
+    // in an answer: a file, and one written into it
+    let h = start(cx, &format!("A\n\n![p]({p})\n\n![q]({})\n\nB", url(&gif(90)))); wait_for(cx, h, "all", |cx| cx.update(|_| here(&p) && pics::held().0 == 4)); rounds(cx, h, 2);
+    let a = apics(); let places = [a[0].1, a[1].1, at("pic-0-0"), at("boxpic-0")]; let (seen, built) = watch(cx, h, &places); assert_eq!(seen, [3, 3, 1, 1]); assert!(built > 0); let _ = std::fs::remove_dir_all(&d);
 }
 
 /// While Claude writes: what comes after a picture or a diagram is on screen as it comes, each word with one drawing, and so is a text that joins the line
