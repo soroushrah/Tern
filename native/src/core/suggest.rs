@@ -84,6 +84,7 @@ pub fn read(v: Value, from: usize, offset: usize, line: &str, at: usize, row: u3
         let detail = if a.is_empty() || b.is_empty() || a.contains(b) { format!("{a}{}", if a.is_empty() { b } else { "" }) } else { format!("{a}  {b}") };
         let detail = if detail.is_empty() { s("detail").unwrap_or_default() } else { detail };
         let snippet = raw["insertTextFormat"].as_u64().or_else(|| defaults["insertTextFormat"].as_u64()) == Some(2);
+        let text = if snippet && (takes_something(&label) || takes_something(a)) { into_call(text) } else { text };
         let extra = serde_json::from_value(raw["additionalTextEdits"].clone()).unwrap_or_default();
         Some(Item { detail: detail.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect(), kind: raw["kind"].as_u64().unwrap_or(0) as u8, low: filter.to_lowercase(), filter, sort: s("sortText").unwrap_or_else(|| label.clone()), text, snippet, range: r, extra, doc: doc_of(&raw["documentation"]),
             old: raw["deprecated"] == true || raw["tags"].as_array().is_some_and(|t| t.iter().any(|x| x == 1)), first: raw["preselect"] == true, label, raw })
@@ -93,6 +94,11 @@ pub fn read(v: Value, from: usize, offset: usize, line: &str, at: usize, row: u3
     items.sort_by(|a, b| a.sort.cmp(&b.sort).then_with(|| a.label.cmp(&b.label)));
     Batch { from, at: offset, lead: line[..at].to_string(), items, incomplete: incomplete || over, whole: false }
 }
+/// Whether a call as an engine writes it takes something: `find($page = …)`, not `all()`.
+fn takes_something(call: &str) -> bool { call.find('(').is_some_and(|i| !call[i + 1..].trim_start().starts_with(')') && call[i + 1..].contains(')')) }
+/// A call without anything to fill in, of something that takes arguments one may leave out: the cursor goes between its brackets
+/// (engines put it behind them), where parameter help says what it takes.
+fn into_call(text: String) -> String { match text.strip_suffix("()$0").or(text.strip_suffix("()")) { Some(name) if !name.contains(['$', '(']) || name.replace("\\$", "").find(['$', '(']).is_none() => format!("{name}($0)"), _ => text } }
 /// Documentation (a text, or marked text) as text.
 pub fn doc_of(v: &Value) -> String { v.as_str().or(v["value"].as_str()).unwrap_or("").chars().take(6000).collect() }
 /// A row of Tern's own (a snippet, a name of the database), in the order it is given.
@@ -329,6 +335,12 @@ mod tests {
         assert_eq!((&l[1].label[l[1].args[0].0.clone()], &l[1].label[l[1].args[1].0.clone()]), ("ü😀", "x"));
         let one = |v: Value| calls(&json!({"signatures": [v]})).unwrap().0.remove(0).arg; assert_eq!((one(json!({"label": "f()"})), one(json!({"label": "f(a)", "parameters": [{"label": "a"}]})), one(json!({"label": "f(a)", "activeParameter": 3, "parameters": [{"label": "a"}]}))), (None, Some(0), None));
         assert!(calls(&Value::Null).is_none() && calls(&json!({"signatures": []})).is_none());
+    }
+    #[test]
+    fn a_call_with_only_optional_arguments_keeps_the_cursor_inside() {
+        let put = |label: &str, detail: &str, text: &str| read(json!([{"label": label, "labelDetails": {"detail": detail}, "insertText": text, "insertTextFormat": 2}]), 0, 0, "", 0, 0).items[0].text.clone();
+        assert_eq!(put("findLatest($page = ..., $tag = ...)", ": Page", "findLatest()$0"), "findLatest($0)"); assert_eq!(put("get", "(a?: number)", "get()"), "get($0)");
+        for (l, d, t) in [("all()", ": list<Post>", "all()$0"), ("find($id)", "", "find(${1:\\$id})$0"), ("map", "", "map()$0"), ("f(int)", "", "g(${1:a})()$0")] { assert_eq!(put(l, d, t), t); }
     }
     #[test]
     fn the_bracket_of_the_call_around_the_cursor() {

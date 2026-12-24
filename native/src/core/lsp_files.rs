@@ -115,6 +115,18 @@ pub fn exact_at(root: &str, path: &str, text: &str, line: u32, col: u32) -> Vec<
     }
 }
 
+/// (0.18.2) Places in packages of types, each as the code it is about (`resolve::py_source`), where there is one. Where the project is; waits.
+pub fn in_code(root: &str, places: Vec<super::lsp_ask::Place>) -> Vec<super::lsp_ask::Place> {
+    if !places.iter().any(|p| p.path.ends_with(".pyi") && p.path.contains("-stubs/")) { return places }
+    match super::remote::split(root) {
+        Some((id, _)) => { let far: Vec<(String, u32, u32)> = places.iter().map(|p| (super::remote::host_path(&p.path), p.line, p.col)).collect();
+            // (an older Tern there: as the engine said)
+            super::remote::call_as::<Vec<(String, u32, u32)>>(root, "lsp_source", json!({"root": root, "places": far})).map(|v| v.into_iter().map(|(p, line, col)| super::lsp_ask::Place { path: super::remote::join(id, &p), line, col }).collect()).unwrap_or(places) }
+        None => in_code_here(root, places.into_iter().map(|p| (p.path, p.line, p.col)).collect()).into_iter().map(|(path, line, col)| super::lsp_ask::Place { path, line, col }).collect(),
+    }
+}
+pub fn in_code_here(root: &str, places: Vec<(String, u32, u32)>) -> Vec<(String, u32, u32)> { places.into_iter().map(|p| if p.0.ends_with(".pyi") { super::resolve::py_source(std::path::Path::new(root), std::path::Path::new(&p.0), p.1).map(|(f, l, c)| (f.to_string_lossy().into_owned(), l, c)).unwrap_or(p) } else { p }).collect() }
+
 /// Find Usages without a language server: the name as a whole word, case and all, in the project's files (Find in
 /// Files' search, where the project is), at most `max`. Waits.
 pub fn text_usages(root: &str, word: &str, max: usize) -> Result<Vec<super::textfind::Hit>, String> {

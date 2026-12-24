@@ -28,7 +28,9 @@ pub fn folder_here(group: &str, root: &str, path: &str) -> String {
     let mut parts: Vec<&str> = rel.split('/').collect(); parts.pop();
     if let Some(i) = parts.iter().position(|p| LIBS.contains(p)) { parts.truncate(i); }
     let dir = |n: usize| if n == 0 { root.to_string() } else { format!("{root}/{}", parts[..n].join("/")) };
-    for m in marks(group) { if m.is_empty() { continue } for n in (0..=parts.len()).rev() { let d = dir(n); if m.iter().any(|f| Path::new(&d).join(f).is_file()) { return d } } }
+    // (a PHP program that starts with an `index.php` above that folder has it as a part: a WordPress plugin with its own composer.json uses WordPress)
+    let whole = |n: usize| if group == "php" { (0..n).find(|i| Path::new(&dir(*i)).join("index.php").is_file()).unwrap_or(n) } else { n };
+    for m in marks(group) { if m.is_empty() { continue } for n in (0..=parts.len()).rev() { let d = dir(n); if m.iter().any(|f| Path::new(&d).join(f).is_file()) { return dir(whole(n)) } } }
     root.into()
 }
 
@@ -107,6 +109,16 @@ mod tests {
         assert_eq!(folder_here("php", &r, "/elsewhere/a.php"), r);
         let mut l = langs_here(&r); l.sort(); assert_eq!(l, [("go".to_string(), format!("{r}/tools")), ("php".into(), format!("{r}/api")), ("py".into(), format!("{r}/ml"))], "a package.json without JavaScript is no JavaScript project");
         let _ = std::fs::remove_dir_all(&r);
+    }
+    /// A WordPress and its plugins are one program: the plugin's own composer.json (and lock file) starts no engine that knows no WordPress.
+    #[test]
+    fn a_plugin_belongs_to_the_program_it_is_in() {
+        let r = tree("plugin", &["index.php", "wp-load.php", "wp-content/plugins/shop/composer.json", "wp-content/plugins/shop/composer.lock", "wp-content/plugins/shop/index.php", "wp-content/plugins/shop/src/Cart.php", "wp-includes/lib/composer.json", "wp-content/themes/x/package.json"]);
+        for p in ["index.php", "wp-content/plugins/shop/src/Cart.php", "wp-includes/lib/a.php"] { assert_eq!(folder_here("php", &r, &format!("{r}/{p}")), r, "{p}"); }
+        assert_eq!(folder_here("ts", &r, &format!("{r}/wp-content/themes/x/a.js")), format!("{r}/wp-content/themes/x")); assert_eq!(langs_here(&r), [("php".to_string(), r.clone())]);
+        // an app's own start page is in it
+        let a = tree("app", &["api/composer.lock", "api/public/index.php", "api/app/User.php"]); for p in ["public/index.php", "app/User.php"] { assert_eq!(folder_here("php", &a, &format!("{a}/api/{p}")), format!("{a}/api")); }
+        for d in [r, a] { let _ = std::fs::remove_dir_all(d); }
     }
     #[test]
     fn an_engines_key_names_its_folder() {

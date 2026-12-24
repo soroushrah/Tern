@@ -2167,6 +2167,7 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         // ⌘-click without a server (Composer's rules, imports) and a file's structure, read here
         "lsp_resolve" => { let (root, path) = (s("root"), s("path")); let text = a["text"].as_str().map(str::to_string).or_else(|| std::fs::read_to_string(&path).ok()).unwrap_or_default();
             json!(crate::core::resolve::at(&root, &path, &text, a["line"].as_u64().unwrap_or(0) as u32, a["col"].as_u64().unwrap_or(0) as u32)) }
+        "lsp_source" => json!(crate::core::lsp_files::in_code_here(&s("root"), serde_json::from_value(a["places"].clone()).unwrap_or_default())),
         "outline" => json!(crate::core::outline::outline_kept(&s("path"), a["text"].as_str())?),
         // (0.9.1) a file's structure after an edit of the unsaved text this machine was given (only the edit comes)
         "outline_edit" => json!(crate::core::outline::outline_edit(&s("path"), &s("base"), a["start"].as_u64().unwrap_or(0) as usize, a["end"].as_u64().unwrap_or(0) as usize, a["text"].as_str().unwrap_or(""))?),

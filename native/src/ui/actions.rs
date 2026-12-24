@@ -395,13 +395,13 @@ impl Workspace {
     }
     /// What to say when a language feature has no server yet: starting (here or on the other machine), or none.
     pub(crate) fn lsp_missing_text(&self, root: &str, path: &str) -> &'static str {
-        if !self.lsp.starting(root, path) { "No language server for this file (see Settings ⌘,)" }
-        else if crate::core::remote::is_remote(root) { "The language server is starting on the other machine…" }
-        else { "The language server is starting… try again in a moment" }
+        if !self.lsp.starting(root, path) { "No language helper for this file (see Settings ⌘,)" }
+        else if crate::core::remote::is_remote(root) { "The language helper is starting on the other machine…" }
+        else { "The language helper is starting… try again in a moment" }
     }
     fn lsp_cmd(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let Some(info) = crate::core::lsp::lang_info(path) else { self.flash("No language server for this file (see Settings ⌘,)", cx); return };
+        let Some(info) = crate::core::lsp::lang_info(path) else { self.flash("No language helper for this file (see Settings ⌘,)", cx); return };
         // (ui/paramsui.rs: what the call at the cursor takes, or the name's documentation)
         if id != "RenameElement" { self.par_ask(path.to_string(), st, id == "ParameterInfo", true, None, cx); return }
         // asked for now: one stopped when idle (or after a crash) starts again
@@ -417,15 +417,14 @@ impl Workspace {
         let Some((path, line, ch)) = self.rename_at.take() else { return };
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let Some(info) = crate::core::lsp::lang_info(&path) else { return };
-        let Some(crate::core::lsp::Soon::Now(srv)) = self.lsp.soon_for(&root, &path, "textDocument/rename", &self.lsp_tx) else { let t = self.lsp_missing_text(&root, &path); self.flash(t, cx); return };
+        let engines = self.lsp.renamers(&root, &path, &self.lsp_tx); if engines.is_empty() { let t = self.lsp_missing_text(&root, &path); self.flash(t, cx); return }
         // the server knows every open file's text as shown (it computes positions on it)
         let open: Vec<(String, String)> = self.editors.docs.iter().filter(|(p, _)| crate::core::lsp::lang_info(p).is_some_and(|i| i.group == info.group)).map(|(p, d)| (p.clone(), d.state.read(cx).text().to_string())).collect();
-        for (p, t) in &open { if let Some(i) = crate::core::lsp::lang_info(p) { srv.sync(p, i.lang_id, t); } }
-        let rx = srv.request("textDocument/rename", json!({"textDocument": {"uri": crate::core::lsp::uri_of(&path)}, "position": {"line": line, "character": ch}, "newName": new_name}));
+        for (p, t) in &open { if let Some(i) = crate::core::lsp::lang_info(p) { for s in &engines { s.sync(p, i.lang_id, t); } } }
         cx.spawn_in(window, async move |w, cx| {
-            let r = rx.await;
+            let r = crate::core::lsp_ask::rename(engines, &path, line, ch, &new_name).await;
             let _ = w.update_in(cx, |w, window, cx| {
-                let v = match r { Ok(Ok(v)) => v, Ok(Err(e)) => { w.flash(&e, cx); return } Err(_) => return };
+                let v = match r { Ok(v) => v, Err(e) => { w.flash(&e, cx); return } };
                 // open files in their editors, the others (and the files it renames) where the project is: one Undo for all
                 w.edit_project(&v, "Renamed", window, cx, |_, _, _| {});
             });

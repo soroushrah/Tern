@@ -82,6 +82,9 @@ impl Ask {
     pub async fn places(self, text: &Text, line: u32, col: u32, word: &str) -> Result<Found, String> {
         let mut p = json!({"textDocument": {"uri": lsp::uri_of(&self.path)}, "position": {"line": line, "character": col}}); if self.what == What::Usages { p["context"] = json!({"includeDeclaration": true}); }
         let mut reading: Option<String> = None; let mut err = None; let mut knew = false;
+        // (usages: every engine's together. Each of Python's two misses some: ty those through Django's managers, Pyrefly others; a
+        // usage that is not told is a rename that breaks the code)
+        let mut all: Vec<Place> = vec![]; let mut had = std::collections::HashSet::new();
         for s in self.soon {
             let Some(s) = s.get().await else { continue };
             // (one that did not say yet what it can: asked, it answers when it runs)
@@ -90,8 +93,9 @@ impl Ask {
             knew = true;
             let (r, words) = answer(&s, s.request(self.what.method(), p.clone())).await;
             if let Some(w) = words { reading.get_or_insert(w); }
-            match r { Some(Ok(v)) => { let list = places_of(&v); if !list.is_empty() { return Ok(Found::Places { list, by: By::Engine, part: self.what == What::Usages && reading.is_some() }) } } Some(Err(e)) => { err.get_or_insert(e); } None => {} }
+            match r { Some(Ok(v)) => { let list = places_of(&v); if self.what == What::Usages { all.extend(list.into_iter().filter(|p| had.insert(p.clone()))); } else if !list.is_empty() { return Ok(Found::Places { list: lsp_files::in_code(&self.root, list), by: By::Engine, part: false }) } } Some(Err(e)) => { err.get_or_insert(e); } None => {} }
         }
+        if !all.is_empty() { return Ok(Found::Places { list: all, by: By::Engine, part: reading.is_some() }) }
         let of = |d: Vec<lsp_files::Def>| -> Vec<Place> { d.into_iter().map(|d| Place { path: d.path, line: d.line.saturating_sub(1) as u32, col: 0 }).collect() };
         match self.what {
             What::Definition => {
@@ -159,7 +163,33 @@ async fn answer(s: &Server, a: Answer) -> (Option<Result<Value, String>>, Option
     if words(s).is_none() { return (Some(gone(a.await)), words(s)) }
     match futures::future::select(a, after(PATIENCE)).await { futures::future::Either::Left((r, _)) => (Some(gone(r)), words(s)), futures::future::Either::Right((_, a)) => { let w = words(s); if w.is_none() { return (Some(gone(a.await)), None) } (None, w) } }
 }
+/// Two engines' edits for one rename: the first's, and what the second changes besides (the same place once; one that overlaps: the first's).
+pub fn both_edits(a: Value, b: Value) -> Value {
+    let plan = super::lsp_edit::plan(&a); if plan.is_empty() { return b } let mut a = a; let mut more = vec![];
+    for (p, edits) in super::lsp_edit::plan(&b).texts {
+        let have: Vec<_> = plan.texts.iter().filter(|x| x.0 == p).flat_map(|x| x.1.iter().map(|e| (e.range.start, e.range.end))).collect();
+        let new: Vec<Value> = edits.into_iter().filter(|e| have.iter().all(|(s, t)| e.range.end <= *s && e.range.start < *s || e.range.start >= *t && e.range.end > *t)).map(|e| json!(e)).collect();
+        if !new.is_empty() { more.push(json!({"textDocument": {"uri": lsp::uri_of(&p), "version": null}, "edits": new})); }
+    }
+    if more.is_empty() { return a }
+    if let Some(o) = a.as_object_mut() { let mut dc: Vec<Value> = o.remove("changes").and_then(|c| c.as_object().cloned()).into_iter().flatten().map(|(u, e)| json!({"textDocument": {"uri": u, "version": null}, "edits": e})).collect();
+        // (before what it does with files: an edit names a file as it is called at its place in the list)
+        dc.extend(more); dc.extend(o.remove("documentChanges").and_then(|d| d.as_array().cloned()).unwrap_or_default()); o.insert("documentChanges".into(), json!(dc)); }
+    a
+}
+/// A rename at a place whose texts the engines were told: every engine of the language that can, together.
+pub async fn rename(engines: Vec<Arc<Server>>, path: &str, line: u32, col: u32, name: &str) -> Result<Value, String> {
+    let asked: Vec<Answer> = engines.iter().map(|s| s.request("textDocument/rename", json!({"textDocument": {"uri": lsp::uri_of(path)}, "position": {"line": line, "character": col}, "newName": name}))).collect();
+    let (mut out, mut err) = (Value::Null, None);
+    for r in futures::future::join_all(asked).await { match r { Ok(Ok(v)) => out = if out.is_null() { v } else { both_edits(out, v) }, Ok(Err(e)) => { err.get_or_insert(e); } Err(_) => {} } }
+    match err { Some(e) if super::lsp_edit::plan(&out).is_empty() => Err(e), _ => Ok(out) }
+}
 impl Hub {
+    /// The engines of a file that rename, the better one first (none is started for it but the file's own).
+    pub fn renamers(self: &Arc<Self>, root: &str, path: &str, tx: &futures::channel::mpsc::UnboundedSender<Event>) -> Vec<Arc<Server>> {
+        let Some(g) = lsp::lang_info(path).map(|i| i.group) else { return vec![] }; let m = "textDocument/rename"; let Some(Soon::Now(main)) = self.server_soon(root, path, tx) else { return vec![] };
+        let (mut a, b): (Vec<_>, Vec<_>) = self.extras(root, path, tx).into_iter().filter(|s| helps(s.group, m) && s.can("renameProvider")).partition(|s| Some(s.group) == better(g, m)); a.push(main); a.extend(b); a
+    }
     /// The engine to ask for something of a file that only one can answer (a rename, callers): the better one when it runs.
     pub fn soon_for(self: &Arc<Self>, root: &str, path: &str, method: &str, tx: &futures::channel::mpsc::UnboundedSender<Event>) -> Option<Soon> {
         let main = self.server_soon(root, path, tx); let Some(g) = lsp::lang_info(path).and_then(|i| better(i.group, method)) else { return main };
@@ -172,6 +202,14 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_rename_is_what_both_engines_know() {
+        let e = |l: u32, a: u32, b: u32| json!({"range": {"start": {"line": l, "character": a}, "end": {"line": l, "character": b}}, "newText": "x"});
+        let ty = json!({"documentChanges": [{"textDocument": {"uri": "file:///m.py", "version": 4}, "edits": [e(1, 4, 9)]}]}); let py = json!({"changes": {"file:///m.py": [e(1, 4, 9), e(1, 2, 6), e(7, 0, 5)], "file:///v.py": [e(3, 1, 6)]}});
+        let sorted = |v: &Value| { let mut p: Vec<(String, u32, u32)> = super::super::lsp_edit::plan(v).texts.into_iter().flat_map(|(f, l)| l.into_iter().map(move |e| (f.clone(), e.range.start.line, e.range.start.character))).collect(); p.sort(); p };
+        let both = both_edits(ty.clone(), py.clone()); assert_eq!(sorted(&both), [("/m.py".to_string(), 1, 4), ("/m.py".into(), 7, 0), ("/v.py".into(), 3, 1)]); assert_eq!(both["documentChanges"].as_array().unwrap().iter().filter(|d| d["textDocument"]["version"] == 4).count(), 1, "made for that text");
+        assert_eq!(both_edits(ty.clone(), json!(null)), ty); assert_eq!(both_edits(json!(null), py.clone()), py); assert_eq!(both_edits(ty.clone(), ty.clone()), ty); assert_eq!(sorted(&both_edits(py.clone(), ty)), [("/m.py".to_string(), 1, 2), ("/m.py".into(), 1, 4), ("/m.py".into(), 7, 0), ("/v.py".into(), 3, 1)]);
+    }
     #[test]
     fn two_engines_of_a_language_never_answer_the_same_twice() {
         for m in ["textDocument/completion", "textDocument/codeAction", "textDocument/formatting", "textDocument/hover"] { assert!(!helps("ty", m) && helps("ruff", m) && helps("laravel", m) && better("py", m).is_none(), "{m}"); }
@@ -204,7 +242,11 @@ mod tests {
     #[test] #[ignore = "needs the real engines and projects"]
     fn real_engines_answer_through_terns_client() {
         let f = std::env::var("TERN_REAL_ASK").unwrap(); let q: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap(); let root = q["root"].as_str().unwrap().to_string();
-        let hub = Arc::new(Hub::default()); let (tx, _rx) = futures::channel::mpsc::unbounded(); let t0 = std::time::Instant::now(); let mut out = vec![]; let mut n = 0u32;
+        let hub = Arc::new(Hub::default()); let (tx, mut rx) = futures::channel::mpsc::unbounded(); let t0 = std::time::Instant::now(); let mut out = vec![]; let mut n = 0u32;
+        // what engines send by themselves: problems, and edits a command of theirs asks for (said to be done, and kept)
+        let (diags, edits) = (Arc::new(std::sync::Mutex::new(std::collections::HashMap::<String, Vec<lsp_types::Diagnostic>>::new())), Arc::new(std::sync::Mutex::new(Vec::<Value>::new())));
+        { let (d, e) = (diags.clone(), edits.clone()); std::thread::spawn(move || while let Some(ev) = futures::executor::block_on(futures::StreamExt::next(&mut rx)) { match ev { Event::Diagnostics(u, l) => { d.lock().unwrap().insert(lsp::path_of(&u), l); } Event::ApplyEdit(v, r) => { e.lock().unwrap().push(v); r.applied(None); } _ => {} } }); }
+        hub.own_list.store(true, std::sync::atomic::Ordering::Relaxed); // (as the window does)
         if let Some(t) = q["tags"].as_str() { hub.go_tags.lock().unwrap().insert(root.clone(), t.into()); }
         if q["open_project"] == true { hub.open_project(&root, &tx); }
         let mut one = |a: &Value| {
@@ -216,14 +258,37 @@ mod tests {
             let r = match a["what"].as_str() {
                 Some(w) => { let w = match w { "def" => What::Definition, "type" => What::Type, "impl" => What::Implementation, _ => What::Usages };
                     match futures::executor::block_on(Ask::new(&hub, &root, path, w, &tx).places(&text, line, col, a["word"].as_str().unwrap_or(""))) { Ok(Found::Places { list, by, part }) => json!({"by": format!("{by:?}"), "part": part, "places": list.iter().map(|p| json!([p.path, p.line, p.col])).collect::<Vec<_>>()}), Ok(Found::Reading(w)) => json!({"reading": w}), Ok(Found::Nothing) => json!({"places": []}), Err(e) => json!({"error": e}) } }
-                None => { let m = a["method"].as_str().unwrap(); let mut p = a["params"].as_object().cloned().unwrap_or_default(); if m.starts_with("textDocument/") { p.insert("textDocument".into(), json!({"uri": lsp::uri_of(path)})); p.insert("position".into(), json!({"line": line, "character": col})); }
-                    match hub.soon_for(&root, path, m, &tx).and_then(|s| futures::executor::block_on(s.get())) { None => json!({"error": "none runs"}), Some(s) => { let ask = |m: &str, p: Value| futures::executor::block_on(s.ask(path, lsp::lang_info(path).unwrap().lang_id, &text, m, p)); let mut r = ask(m, Value::Object(p));
-                        if m.ends_with("prepareCallHierarchy") { if let Some(i) = r.as_ref().ok().and_then(|v| v.get(0)).cloned() { r = ask("callHierarchy/incomingCalls", json!({"item": i})); } } json!({"by": s.label, "value": r.as_ref().ok(), "error": r.as_ref().err()}) } } }
+                None => { let m = a["method"].as_str().unwrap(); let mut p = a["params"].as_object().cloned().unwrap_or_default(); if m.starts_with("textDocument/") && a["raw"] != true { p.insert("textDocument".into(), json!({"uri": lsp::uri_of(path)})); p.insert("position".into(), json!({"line": line, "character": col})); }
+                    match hub.soon_for(&root, path, m, &tx).and_then(|s| futures::executor::block_on(s.get())) { None => json!({"error": "none runs"}), Some(s) => {
+                        let id = lsp::lang_info(path).unwrap().lang_id; let ask = |m: &str, p: Value| futures::executor::block_on(s.ask(path, id, &text, m, p));
+                        // (`settle`: the text is told and its problems waited for, as long as that; a code action is asked with those on its lines)
+                        if let Some(ms) = a["settle"].as_u64() { let before = diags.lock().unwrap().remove(path); s.sync(path, id, &text); let end = std::time::Instant::now() + Duration::from_millis(ms); while std::time::Instant::now() < end && (a["whole"] == true || diags.lock().unwrap().get(path).is_none_or(|d| d.is_empty())) { std::thread::sleep(Duration::from_millis(50)); } if let Some(b) = before { diags.lock().unwrap().entry(path.to_string()).or_insert(b); } }
+                        let found = diags.lock().unwrap().get(path).cloned().unwrap_or_default();
+                        if m == "problems" { return json!({"id": a["id"], "ms": t.elapsed().as_millis() as u64, "at": t0.elapsed().as_millis() as u64, "r": {"by": s.label, "value": found}}) }
+                        if let Some(r) = a.get("range") { p.insert("range".into(), r.clone()); }
+                        if m.ends_with("codeAction") && a["raw"] != true { let (x, y) = (a["range"]["start"]["line"].as_u64().unwrap() as u32, a["range"]["end"]["line"].as_u64().unwrap() as u32); let mut c = a["context"].clone(); if !c.is_object() { c = json!({}); } c["triggerKind"] = json!(1); c["diagnostics"] = json!(found.iter().filter(|d| d.range.start.line <= y && d.range.end.line >= x).collect::<Vec<_>>()); p.insert("context".into(), c); }
+                        // (a rename as the window does it: every engine of the language)
+                        let mut r = if m == "textDocument/rename" { let l = hub.renamers(&root, path, &tx); for s in &l { s.sync(path, id, &text); } futures::executor::block_on(rename(l, path, line, col, a["params"]["newName"].as_str().unwrap_or("renamed_xyz"))) } else { ask(m, Value::Object(p)) };
+                        // `then`: the next question about the first of the answer, or about the one whose name has `pick` in it
+                        let all = r.as_ref().ok().cloned(); for n in a["then"].as_array().into_iter().flatten() { let l = r.as_ref().ok().cloned().unwrap_or_default(); let l = l.as_array().or(l["items"].as_array()).cloned().unwrap_or_else(|| vec![l]);
+                            let Some(i) = l.into_iter().find(|i| n["pick"].as_str().is_none_or(|w| ["title", "label", "name"].iter().any(|k| i[*k].as_str().is_some_and(|t| t.to_lowercase().contains(&w.to_lowercase()))))).filter(|i| !i.is_null()) else { r = Err("not in the answer".into()); break };
+                            r = match n["method"].as_str().unwrap() {
+                                "edit" => { let mut i = i; if i["edit"].is_null() && s.caps.lock().unwrap()["codeActionProvider"]["resolveProvider"] == true { if let Ok(x) = ask("codeAction/resolve", i.clone()) { i = x; } }
+                                    if i["edit"].is_null() && !i["command"].is_null() { let c = if i["command"].is_string() { i.clone() } else { i["command"].clone() }; edits.lock().unwrap().clear(); let said = ask("workspace/executeCommand", json!({"command": c["command"], "arguments": c["arguments"]})); let e = edits.lock().unwrap().pop(); i["edit"] = json!(e); i["said"] = json!(format!("{said:?}")); }
+                                    Ok(i) }
+                                "completionItem/resolve" => ask("completionItem/resolve", i), m => ask(m, json!({"item": i})) }; }
+                        if m.ends_with("prepareCallHierarchy") && a["then"].is_null() && a["raw"] != true { if let Some(i) = r.as_ref().ok().and_then(|v| v.get(0)).cloned() { r = ask("callHierarchy/incomingCalls", json!({"item": i})); } }
+                        let titles: Vec<Value> = all.as_ref().filter(|_| !a["then"].is_null()).and_then(|v| v.as_array()).map(|v| v.iter().filter_map(|i| i.get("title").map(|t| json!([t, i["kind"]]))).collect()).unwrap_or_default();
+                        json!({"by": s.label, "value": r.as_ref().ok(), "error": r.as_ref().err(), "titles": titles}) } } }
             };
             json!({"id": a["id"], "ms": t.elapsed().as_millis() as u64, "at": t0.elapsed().as_millis() as u64, "r": r})
         };
         for a in q["ready"].as_array().into_iter().flatten() { for _ in 0..120 { let r = one(a); let ok = r["r"]["by"] == "Engine" && r["r"]["part"] != true; out.push(r); if ok { break } std::thread::sleep(Duration::from_millis(250)); } }
-        for a in q["ask"].as_array().unwrap() { out.push(one(a)); }
+        for a in q["ask"].as_array().into_iter().flatten() { out.push(one(a)); }
+        // `live`: two pipes; one question a line in, its answer a line out (with what the engine sent by itself)
+        if let Some([i, o]) = q["live"].as_array().map(|v| [v[0].as_str().unwrap(), v[1].as_str().unwrap()]) { use std::io::{BufRead, Write};
+            let (r, mut w) = (std::io::BufReader::new(std::fs::File::open(i).unwrap()), std::fs::OpenOptions::new().write(true).open(o).unwrap());
+            for l in r.lines() { let a: Value = serde_json::from_str(&l.unwrap()).unwrap(); let mut v = one(&a); v["diags"] = json!(a["path"].as_str().and_then(|p| diags.lock().unwrap().get(p).cloned())); v["edits"] = json!(std::mem::take(&mut *edits.lock().unwrap())); writeln!(w, "{v}").unwrap(); w.flush().unwrap(); } }
         let run = hub.running(&root); let kb = lsp::memory_of(&run.iter().map(|x| x.1.clone()).collect::<Vec<_>>());
         let engines: Vec<Value> = run.iter().zip(kb).map(|((k, s), kb)| json!([k, s.label, kb, s.reading().words()])).collect();
         std::fs::write(format!("{f}.out"), serde_json::to_vec_pretty(&json!({"engines": engines, "status": hub.status.lock().unwrap().iter().map(|(k, v)| json!([k, v.0, format!("{:?}", v.1)])).collect::<Vec<_>>(), "answers": out})).unwrap()).unwrap(); hub.stop_root(None); std::thread::sleep(Duration::from_millis(500));
