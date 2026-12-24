@@ -70,7 +70,7 @@ hold no names, paths or ids, because this repo is public.
 
 Commit on a branch named `claude-cli-<version>` with a message a user would understand, for example
 "Checked with Claude Code 2.1.341: /new-thing added, /status reads its new format". Push it and open a pull request
-against `main`. Do not create a `v*` tag; releasing is the maintainer's decision (see RELEASING.md).
+against `main`. Do not create a `v*` tag; releasing is the maintainer's decision (see CLAUDE.md).
 
 Then tell the user, in plain words: which Claude Code version was checked, what was new or broken, what you changed,
 and which `wanted` screens are still to build (the check lists them).

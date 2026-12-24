@@ -43,5 +43,6 @@ Its download buttons always point at the newest release's files.
 
 ## Releases
 
-Only maintainers make releases, by creating a `v*` tag. Pushing or merging never releases anything.
-See [RELEASING.md](RELEASING.md).
+Only maintainers make releases: the maintainer's pull request that carries a new version is published once it passed CI
+and is merged. A contribution never releases anything.
+See "Release" in [CLAUDE.md](CLAUDE.md).

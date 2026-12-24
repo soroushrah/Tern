@@ -1,0 +1,57 @@
+# CI passed on the owner's pull request: merge it and, when it carries a new version, tag it and publish the files that run
+# built. Nothing is compiled here and no code of the pull request runs: the script is main's (.github/scripts/publish.py).
+# The owner's token (RELEASE_TOKEN) is in the `release` environment, readable only by runs on main.
+# Publishing failed? Run this job again, or Actions → Merge and publish → Run workflow with the pull request's number (also
+# for a draft marked ready after its CI). It uses the same files, kept for 14 days; a published version is never touched.
+name: Merge and publish
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pull:
+        description: "Number of the pull request"
+        required: true
+
+permissions:
+  contents: read
+  actions: read   # the CI run and its files
+
+jobs:
+  publish:
+    # a fork's pull request never reaches the job that holds the token
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 20
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    env:
+      SET_UP: ${{ secrets.RELEASE_TOKEN != '' }}
+    steps:
+      - name: Set up?
+        if: env.SET_UP != 'true'
+        run: echo "::notice::No RELEASE_TOKEN in the release environment. Nothing merged or published."
+      - uses: actions/checkout@v4
+        if: env.SET_UP == 'true'
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN }}
+      - name: Merge, tag, publish
+        if: env.SET_UP == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          RUNS_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: soroushrah
+          DIST: ${{ runner.temp }}/dist
+          WHAT: ${{ inputs.pull || github.event.workflow_run.head_sha }}
+        run: python3 .github/scripts/publish.py "$WHAT"

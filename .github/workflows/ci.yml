@@ -1,81 +1,97 @@
-# Every pull request runs the tests (every test, on every system: nothing is skipped to save time). A push to main does
-# not run them a second time: it only compiles them, to save the build cache pull requests read.
-# Fast because of cargo-nextest (each test its own process, many at once; native/.config/nextest.toml: no retries) and
-# because a pull request only reads the build cache main saves (saving it took ~2 minutes on every run).
-# Every run also builds the release app (a pull request's release build is checked before it merges); on main that build
-# saves the cache a release tag uses (a tag can only read caches saved on the default branch): a release then compiles
-# only Tern's own code.
+# Every pull request: one Mac job and one Linux job. Each runs all its tests, then builds what a release would publish, and
+# keeps those files. publish.yml merges and publishes exactly these files: nothing is tested or built a second time.
+# cargo-nextest runs each test as its own process, many at once (native/.config/nextest.toml: no retries). The build cache
+# is only read here; cache.yml refreshes it on main.
 name: CI
 
 on:
   pull_request:
-  push:
-    branches: [main]
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # the app: all tests with the window, then Tern.app and its installers
   test:
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      - name: The tree this run tests
+        id: tree
+        run: echo "id=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: native
-          shared-key: native-test
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: native-mac
+          save-if: false
       - uses: taiki-e/install-action@nextest
       # DuckDB's engine, through Tern's own checked download (once, before the tests that use it run in parallel)
       - name: DuckDB's engine
-        if: github.event_name == 'pull_request'
         working-directory: native
         run: TERN_DUCKDB_DOWNLOAD=1 cargo nextest run --profile ci --locked -E 'test(=core::db::duck::tests::duckdb_browse_tables_describe)'
       - name: Test
         working-directory: native
-        run: cargo nextest run --profile ci --locked ${{ github.event_name == 'push' && '--no-run' || '' }}
+        run: cargo nextest run --profile ci --locked
+      - name: The app and its installers
+        working-directory: native
+        env:
+          RELEASES_REPO: ${{ github.repository }}
+        run: |
+          rm -rf target/debug   # the tests' build: the disk is small
+          ./scripts/make-installer.sh
+          ./scripts/package-release.sh
+          rm dist/Tern.dmg dist/Tern.pkg   # copies under fixed names: publish.py makes them again
+          echo "${{ steps.tree.outputs.id }}" > dist/tree
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app
+          path: native/dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true
 
-  # Tern's engine without the window (what Tern Server runs) on Linux, Intel and ARM: it builds, and its tests pass
+  # Tern's engine without the window (what Tern Server runs): all its tests, then both server downloads
   test-linux:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    name: test-linux (ubuntu-24.04)   # the name GitHub's rule "CI must pass" asks for
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - name: The tree this run tests
+        id: tree
+        run: echo "id=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: native
-          shared-key: native-linux-${{ matrix.runner }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: native-linux
+          save-if: false
       - uses: taiki-e/install-action@nextest
       - name: DuckDB's engine
-        if: github.event_name == 'pull_request'
         working-directory: native
         run: TERN_DUCKDB_DOWNLOAD=1 cargo nextest run --profile ci --locked --no-default-features -E 'test(=core::db::duck::tests::duckdb_browse_tables_describe)'
       - name: Engine tests (no window)
         working-directory: native
-        run: cargo nextest run --profile ci --locked --no-default-features ${{ github.event_name == 'push' && '--no-run' || '' }}
-
-  # The release build, on every pull request too: code compiled only in tests (or only in release) once broke only the
-  # release build (0.14.2). It reads the dependencies main compiled; on main it saves them for release tags.
-  release-build:
-    runs-on: macos-26
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: native
-          shared-key: native-release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Release build
+        run: cargo nextest run --profile ci --locked --no-default-features
+      - name: Tern Server for Intel and ARM
         working-directory: native
-        run: cargo build --release --locked
+        run: |
+          rm -rf target/debug
+          ./scripts/build-servers.sh
+          cp ../site/install-server.sh server-dist/
+          echo "${{ steps.tree.outputs.id }}" > server-dist/tree
+      - uses: actions/upload-artifact@v4
+        with:
+          name: servers
+          path: native/server-dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true

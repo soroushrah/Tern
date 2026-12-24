@@ -1,0 +1,82 @@
+# The build cache pull requests read (they can only read what main saved). Compiled again only when the dependencies
+# (Cargo.toml, Cargo.lock; Tern's own version does not count) or the Rust toolchain changed; else this ends in seconds.
+name: Build cache
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache
+  cancel-in-progress: true
+
+jobs:
+  changed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      same: ${{ steps.mark.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        id: rust
+      - id: key
+        run: echo "key=built-${{ steps.rust.outputs.cachekey }}-$(cat native/Cargo.toml native/Cargo.lock .github/workflows/cache.yml native/scripts/build-servers.sh | grep -v '^version = ' | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - id: mark
+        uses: actions/cache/restore@v4
+        with:
+          path: built
+          key: ${{ steps.key.outputs.key }}
+
+  mac:
+    needs: changed
+    if: needs.changed.outputs.same != 'true'
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          shared-key: native-mac
+      - uses: taiki-e/install-action@nextest
+      - working-directory: native
+        run: |
+          cargo nextest run --profile ci --locked --no-run
+          cargo build --release --locked
+
+  linux:
+    needs: changed
+    if: needs.changed.outputs.same != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          shared-key: native-linux
+      - uses: taiki-e/install-action@nextest
+      - working-directory: native
+        run: |
+          cargo nextest run --profile ci --locked --no-default-features --no-run
+          ./scripts/build-servers.sh
+
+  # both are saved: the next push with the same dependencies compiles nothing
+  mark:
+    needs: [changed, mac, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: date > built
+      - uses: actions/cache/save@v4
+        with:
+          path: built
+          key: ${{ needs.changed.outputs.key }}

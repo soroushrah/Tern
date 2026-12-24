@@ -1,6 +1,7 @@
 #!/bin/sh
 # Packages a built Tern for release: dist/Tern-<v>.zip (what the in-app updater installs), dist/Tern-<v>.pkg (first install)
-# and dist/latest.json (what Tern checks). Used by the GitHub workflow and by `release.sh --local`.
+# and dist/latest.json (what Tern checks). CI runs it on every pull request (ci.yml);
+# publish.py adds the notes and Tern Server and publishes.
 #   scripts/package-release.sh [notes-file]        (run after make-installer.sh)
 # RELEASES_REPO (default tern-ide/Tern) and TERN_DL_BASE (a different download base, for tests) can be set.
 set -e

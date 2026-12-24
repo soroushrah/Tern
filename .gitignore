@@ -12,3 +12,4 @@ installer
 .claude-session/
 native/target/
 native/dist/
+native/server-dist/
