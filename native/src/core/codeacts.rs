@@ -19,10 +19,12 @@ impl Family {
     pub fn takes(self, title: &str, kind: &str) -> bool {
         let t = title.trim().to_lowercase(); let has = |l: &[&str]| l.iter().any(|w| t.contains(w)); let begins = |l: &[&str]| l.iter().any(|w| t.starts_with(w)); let k = |p: &str| kind == p || kind.strip_prefix(p).is_some_and(|r| r.starts_with('.'));
         let named = |l: &[&str]| t.split(|c: char| !c.is_alphanumeric()).any(|w| l.contains(&w));
-        let extract = k("refactor.extract") || begins(&["extract", "introduce"]);
+        // (a type, a file or a parameter made from code is neither a variable nor a method: they stay in Show Context Actions)
+        let other = begins(&["convert ", "extract interface", "extract superclass", "extract class", "introduce parameter", "extract declarations"]);
+        let extract = (k("refactor.extract") || begins(&["extract", "introduce"])) && !other;
         // (`refactor.extract.function` says it by its kind; the others by the words of the title)
-        let value = kind.ends_with(".constant") || kind.ends_with(".variable") || kind.ends_with(".field") || named(&["variable", "constant", "local", "field", "property", "parameter", "static", "subexpression", "let", "const"]);
-        let made = kind.ends_with(".function") || kind.ends_with(".method") || named(&["method", "function", "closure", "fn", "module"]);
+        let value = kind.ends_with(".constant") || kind.ends_with(".variable") || kind.ends_with(".field") || named(&["variable", "constant", "local", "field", "property", "static", "subexpression", "let", "const"]);
+        let made = kind.ends_with(".function") || kind.ends_with(".method") || named(&["method", "function", "closure", "fn", "module", "helper"]);
         match self {
             Self::Implement => has(&["implement ", "unimplemented", "missing method", "missing member", "abstract method", "inherited abstract", "method stub"]) && !has(&["go to", "show "]),
             Self::Override => has(&["override"]) || Self::Implement.takes(title, kind),
@@ -30,7 +32,7 @@ impl Family {
             Self::Variable => extract && value && !kind.ends_with(".function") && !kind.ends_with(".method"),
             Self::Method => extract && made && !(value && !made) && !kind.ends_with(".constant") && !kind.ends_with(".variable") && !kind.ends_with(".field"),
             Self::Inline => k("refactor.inline") || begins(&["inline "]),
-            Self::Move => k("refactor.move") || begins(&["move to ", "move symbol", "move function", "move class", "move static"]),
+            Self::Move => k("refactor.move") || kind == "refactor.extract.toNewFile" || begins(&["move to ", "move symbol", "move function", "move class", "move static"]),
         }
     }
 }
@@ -206,6 +208,13 @@ mod tests {
             ("Extract function", "refactor.extract.function", &[Family::Method]), ("Extract variable", "refactor.extract.variable", &[Family::Variable]), ("Inline call to f", "refactor.inline.call", &[Family::Inline]), ("Inline variable", "refactor.inline", &[Family::Inline]), ("Extract subexpression to variable", "refactor", &[Family::Variable]),
             ("Move to a new file", "refactor.move.newFile", &[Family::Move]), ("Move to file", "refactor.move.file", &[Family::Move]), ("Add PHPDoc", "refactor.rewrite", &[Family::Generate]), ("Generate constructor", "refactor.rewrite", &[Family::Generate]), ("Implement missing methods", "quickfix", &[Family::Generate, Family::Implement, Family::Override]),
             ("Import class 'Foo'", "quickfix", &[]), ("Organize Imports", "source.organizeImports", &[]), ("Convert to arrow function", "refactor.rewrite.arrow", &[]), ("Remove unused variable", "quickfix", &[]), ("Rename to _x", "quickfix", &[]),
+            // read from the engines themselves on small classes: PHPantom 1.1.0, Pyrefly 1.5.3, gopls 0.25.0, vtsls 0.2.9
+            ("Implement 2 missing methods", "quickfix", &[Family::Generate, Family::Implement, Family::Override]), ("Inline variable $x", "refactor.inline", &[Family::Inline]), ("Convert $x to instance variable", "refactor.extract", &[]), ("Extract interface", "refactor.extract", &[]), ("Extract function", "refactor.extract", &[Family::Method]), ("Extract variable", "refactor.extract", &[Family::Variable]),
+            ("Generate promoted constructor", "refactor.rewrite", &[Family::Generate]), ("Generate getter and setter", "refactor", &[Family::Generate]), ("Generate get hook", "refactor", &[Family::Generate]), ("Make private", "refactor.rewrite", &[]), ("Remove unused property App\\Box::$w", "quickfix", &[]), ("Sort use statements", "source.organizeImports", &[]),
+            ("Extract into variable `extracted_value`", "refactor.extract", &[Family::Variable]), ("Extract into helper `extracted_function`", "refactor.extract", &[Family::Method]), ("Extract into method `extracted_method` on `Box`", "refactor.extract", &[Family::Method]), ("Extract superclass `BaseBox`", "refactor.extract", &[]), ("Introduce parameter `param`", "refactor.extract", &[]),
+            ("Pull `sum` up to `Shape`", "refactor.move", &[Family::Move]), ("Move `Box` to new file", "refactor.move", &[Family::Move]), ("Implement abstract members", "quickfix", &[Family::Generate, Family::Implement, Family::Override]), ("Generate class `Path`", "quickfix", &[Family::Generate]), ("Insert inferred type `: int`", "quickfix", &[]), ("Invert boolean `x`", "refactor.rewrite", &[]),
+            ("Declare missing methods of Shape", "quickfix", &[Family::Generate, Family::Implement, Family::Override]), ("Extract method", "refactor.extract.method", &[Family::Method]), ("Extract declarations to new file", "refactor.extract.toNewFile", &[Family::Move]), ("Add test for Sum", "source.addTest", &[Family::Generate]), ("Fill Box", "refactor.rewrite.fillStruct", &[Family::Generate]), ("Split package \"act\"", "source.splitPackage", &[]),
+            ("Extract to inner function in method 'sum'", "refactor.extract.function", &[Family::Method]), ("Extract to method in class 'Box'", "refactor.extract.function", &[Family::Method]), ("Convert parameters to destructured object", "refactor.rewrite.parameters.toDestructured", &[]), ("Convert named export to default export", "refactor.rewrite.export.default", &[]),
         ];
         for (t, k, want) in all { for f in [Family::Generate, Family::Implement, Family::Override, Family::Method, Family::Variable, Family::Inline, Family::Move] { assert_eq!(f.takes(t, k), want.contains(&f), "{t} ({k}) as {f:?}"); } }
     }

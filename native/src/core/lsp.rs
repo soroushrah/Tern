@@ -1451,7 +1451,9 @@ while True:
         t = docs.get(td['uri'], ''); ed = []
         for n, l in enumerate(t.split('\n')):
             for mm in re.finditer(r'UNSORTED', l): ed.append({'range': {'start': {'line': n, 'character': u16(l[:mm.start()])}, 'end': {'line': n, 'character': u16(l[:mm.end()])}}, 'newText': 'SORTED'})
-        send({'jsonrpc': '2.0', 'id': m['id'], 'result': [{'title': 'Organize Imports', 'kind': 'source.organizeImports', 'edit': {'changes': {td['uri']: ed}}}] if ed else []})
+        # (0.18.2) as PHPantom: a second action, made for the same text, takes the lines with `UNUSED` out
+        gone = [{'range': {'start': {'line': n, 'character': 0}, 'end': {'line': n + 1, 'character': 0}}, 'newText': ''} for n, l in enumerate(t.split('\n')) if 'UNUSED' in l]
+        send({'jsonrpc': '2.0', 'id': m['id'], 'result': [{'title': n, 'kind': 'source.organizeImports', 'edit': {'changes': {td['uri']: e}}} for n, e in [('Remove all unused imports', gone), ('Organize Imports', ed)] if e]})
     elif meth == 'textDocument/codeAction':
         # a quick fix for every `oops` on the asked lines: replace it with `fixed`
         t = docs.get(td['uri'], ''); r = p['range']; res = []

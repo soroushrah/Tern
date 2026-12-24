@@ -190,7 +190,45 @@ pub async fn rename(engines: Vec<Arc<Server>>, path: &str, line: u32, col: u32, 
     if !super::lsp_edit::plan(&out).is_empty() { return Ok(out) }
     Err(err.unwrap_or_else(|| format!("{} cannot rename this", engines.first().map_or("The language helper", |s| s.label))))
 }
+/// What organizing a file's imports came to: its new text, or a command of the engine that sends the change itself.
+pub enum Organized { Same, Text(String), Command(Arc<Server>, Value) }
+/// Organize Imports, by hand and on save: the first engine that changes something does it, all its parts one after the other (one has
+/// "Remove all unused imports" and "Sort use statements", each made for the text before the other).
+pub async fn organize(engines: &[Arc<Server>], path: &str, lang_id: &str, text: &str) -> Result<Organized, String> {
+    const OF: &str = "source.organizeImports"; let mut err = None;
+    for s in engines.iter().filter(|s| s.can("codeActionProvider")) {
+        let (mut now, mut done) = (text.to_string(), std::collections::HashSet::new());
+        while done.len() < 4 {
+            s.sync(path, lang_id, &now); let (line, col) = now.rsplit('\n').next().map_or((0, 0), |l| (now.matches('\n').count(), l.encode_utf16().count()));
+            let p = json!({"textDocument": {"uri": lsp::uri_of(path)}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": line, "character": col}}, "context": {"diagnostics": [], "only": [OF], "triggerKind": 1}});
+            let v = match s.request("textDocument/codeAction", p).await { Ok(Ok(v)) => v, Ok(Err(e)) => { err.get_or_insert(e); break } Err(_) => break };
+            // (an engine may answer with more than asked for)
+            let ours = |a: &Value| a["disabled"].is_null() && match a["kind"].as_str() { Some(k) => k.starts_with(OF), None => a["title"].as_str().is_some_and(|t| t.to_lowercase().contains("import")) };
+            let Some(mut a) = v.as_array().into_iter().flatten().find(|a| ours(a) && !done.contains(a["title"].as_str().unwrap_or(""))).cloned() else { break };
+            done.insert(a["title"].as_str().unwrap_or("").to_string());
+            if a["edit"].is_null() && !a["command"].is_string() { if let Ok(Ok(v)) = s.request("codeAction/resolve", a.clone()).await { a = v; } }
+            if a["edit"].is_null() {
+                let c = if a["command"].is_string() { a } else { a["command"].take() };
+                if c["command"].is_string() && now == text { return Ok(Organized::Command(s.clone(), json!({"command": c["command"], "arguments": c["arguments"]}))) } continue
+            }
+            for (_, e) in super::lsp_edit::plan(&a["edit"]).texts.into_iter().filter(|(p, _)| p == path) { now = lsp_files::apply_edits(&now, &e).0; }
+        }
+        if now != text { return Ok(Organized::Text(now)) }
+    }
+    err.map_or(Ok(Organized::Same), Err)
+}
+/// Two texts as the one place where they differ: from, to, and what is there now.
+pub fn differs<'a>(was: &str, now: &'a str) -> Option<(usize, usize, &'a str)> {
+    if was == now { return None }
+    let mut a = was.bytes().zip(now.bytes()).take_while(|(x, y)| x == y).count(); while !was.is_char_boundary(a) || !now.is_char_boundary(a) { a -= 1; }
+    let mut b = was[a..].bytes().rev().zip(now[a..].bytes().rev()).take_while(|(x, y)| x == y).count(); while !was.is_char_boundary(was.len() - b) || !now.is_char_boundary(now.len() - b) { b -= 1; }
+    Some((a, was.len() - b, &now[a..now.len() - b]))
+}
 impl Hub {
+    /// The engines of a file whose own work is on its text (its own one, then the ones next to it: Ruff).
+    pub fn workers(self: &Arc<Self>, root: &str, path: &str, tx: &futures::channel::mpsc::UnboundedSender<Event>) -> Vec<Arc<Server>> {
+        self.server(root, path, tx).into_iter().chain(self.extras(root, path, tx).into_iter().filter(|s| helps(s.group, "textDocument/formatting"))).collect()
+    }
     /// The engines of a file that rename, the better one first (none is started for it but the file's own).
     pub fn renamers(self: &Arc<Self>, root: &str, path: &str, tx: &futures::channel::mpsc::UnboundedSender<Event>) -> Vec<Arc<Server>> {
         let Some(g) = lsp::lang_info(path).map(|i| i.group) else { return vec![] }; let m = "textDocument/rename"; let Some(Soon::Now(main)) = self.server_soon(root, path, tx) else { return vec![] };
@@ -215,6 +253,10 @@ mod tests {
         let sorted = |v: &Value| { let mut p: Vec<(String, u32, u32)> = super::super::lsp_edit::plan(v).texts.into_iter().flat_map(|(f, l)| l.into_iter().map(move |e| (f.clone(), e.range.start.line, e.range.start.character))).collect(); p.sort(); p };
         let both = both_edits(ty.clone(), py.clone()); assert_eq!(sorted(&both), [("/m.py".to_string(), 1, 4), ("/m.py".into(), 7, 0), ("/v.py".into(), 3, 1)]); assert_eq!(both["documentChanges"].as_array().unwrap().iter().filter(|d| d["textDocument"]["version"] == 4).count(), 1, "made for that text");
         assert_eq!(both_edits(ty.clone(), json!(null)), ty); assert_eq!(both_edits(json!(null), py.clone()), py); assert_eq!(both_edits(ty.clone(), ty.clone()), ty); assert_eq!(sorted(&both_edits(py.clone(), ty)), [("/m.py".to_string(), 1, 2), ("/m.py".into(), 1, 4), ("/m.py".into(), 7, 0), ("/v.py".into(), 3, 1)]);
+    }
+    #[test]
+    fn two_texts_differ_in_one_place() {
+        assert_eq!(differs("a\nb\nc", "a\nx\nc"), Some((2, 3, "x"))); assert_eq!(differs("aa", "a"), Some((1, 2, ""))); assert_eq!(differs("é", "è"), Some((0, 2, "è"))); assert_eq!(differs("a", "a"), None);
     }
     #[test]
     fn two_engines_of_a_language_never_answer_the_same_twice() {

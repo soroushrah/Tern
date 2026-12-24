@@ -12,7 +12,6 @@ use crate::ui::shell::{Center, Workspace};
 use gpui_component::input::{EditorState, GutterDecoration, GutterDecorationCollection, RopeExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, AnyElement, Context, Entity, EntityId, FocusHandle, FontWeight, SharedString, Window};
-use serde_json::json;
 use std::collections::HashMap;
 
 /// Commands of the code editor (bound where the editor has the keyboard, like actions::EDITOR_IDS).
@@ -337,28 +336,28 @@ impl Workspace {
     }
 
     // -------------------------------------------------------------------------------------------- language server
-    /// Organize Imports (VS Code ⇧⌥O, JetBrains ⌃⌥O): the language server's `source.organizeImports` action, applied.
+    /// Organize Imports (VS Code ⇧⌥O, JetBrains ⌃⌥O): `lsp_ask::organize`, by the file's helpers.
     fn organize_imports(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let Some(info) = crate::core::lsp::lang_info(path) else { self.flash("No language helper for this file (see Settings ⌘,)", cx); return };
-        let Some(srv) = self.lsp.server(&root, path, &self.lsp_tx) else { self.flash(if crate::core::remote::is_remote(&root) { "The language helper is starting on the other machine…" } else { "The language helper is starting… try again in a moment" }, cx); return };
-        let text = st.read(cx).text().clone(); srv.sync(path, info.lang_id, &crate::ui::lspui::text_now(&text));
-        let p_sent = (path.to_string(), text.to_string());
-        let end = crate::ui::lspui::lsp_pos(&text, text.len());
-        let rx = srv.request("textDocument/codeAction", json!({"textDocument": {"uri": crate::core::lsp::uri_of(path)}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": end.line, "character": end.character}}, "context": {"diagnostics": [], "only": ["source.organizeImports"], "triggerKind": 1}}));
+        let engines = self.lsp.workers(&root, path, &self.lsp_tx);
+        if engines.is_empty() { self.flash(if crate::core::remote::is_remote(&root) { "The language helper is starting on the other machine…" } else { "The language helper is starting… try again in a moment" }, cx); return }
+        let (path, sent) = (path.to_string(), st.read(cx).text().to_string());
         cx.spawn_in(window, async move |w, cx| {
-            let v = match rx.await { Ok(Ok(v)) => v, Ok(Err(e)) => { let _ = w.update(cx, |w, cx| w.flash(&e, cx)); return } Err(_) => return };
-            // (a server may answer with more than asked for: only its organize-imports action)
-            let Some(mut a) = crate::ui::lspui::code_actions_of(&v).into_iter().find(|a| a.kind.as_ref().is_some_and(|k| k.as_str().starts_with("source.organizeImports")) || a.kind.is_none() && a.title.to_lowercase().contains("import")) else { let _ = w.update(cx, |w, cx| w.flash("Nothing to organize (or the language server cannot organize imports)", cx)); return };
-            if a.edit.is_none() && a.command.is_none() { if let Ok(Ok(v)) = srv.request("codeAction/resolve", serde_json::to_value(&a).unwrap_or_default()).await { if let Ok(x) = serde_json::from_value(v) { a = x; } } }
-            // (typed in meanwhile: the helper's places are for the older text, nothing is changed)
-            if let Some(e) = &a.edit { let e = serde_json::to_value(e).unwrap_or_default(); let _ = w.update_in(cx, |w, window, cx| {
-                let same = w.editors.docs.get(&p_sent.0).is_some_and(|d| d.state.read(cx).text().to_string() == p_sent.1);
-                if !same || !w.lsp_edit_fits(&e, cx) { w.flash(crate::core::lsp::STALE_EDIT, cx); return }
-                w.apply_workspace_edit(&e, window, cx); w.flash("Imports organized", cx);
-            }); }
-            if let Some(c) = &a.command { let _ = srv.request("workspace/executeCommand", json!({"command": c.command, "arguments": c.arguments})).await; if a.edit.is_none() { let _ = w.update(cx, |w, cx| w.flash("Imports organized", cx)); } }
+            use crate::core::lsp_ask::{organize, Organized};
+            let got = organize(&engines, &path, info.lang_id, &sent).await;
+            if let Ok(Organized::Command(s, c)) = &got { let _ = s.request("workspace/executeCommand", c.clone()).await; }
+            let _ = w.update_in(cx, |w, window, cx| match got {
+                Ok(Organized::Text(now)) => { let ok = w.put_organized(&path, &sent, &now, window, cx); w.flash(if ok { "Imports organized" } else { crate::core::lsp::STALE_EDIT }, cx) }
+                Ok(Organized::Command(..)) => w.flash("Imports organized", cx), Ok(Organized::Same) => w.flash("No imports to organize", cx), Err(e) => w.flash(&e, cx),
+            });
         }).detach();
+    }
+    /// A file's text with its imports organized, in place of the text it was made from (false: something was typed since, nothing is changed).
+    pub(crate) fn put_organized(&mut self, path: &str, sent: &str, now: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) else { return false }; let text = st.read(cx).text().clone(); if text.to_string() != sent { return false }
+        if let Some((a, b, new)) = crate::core::lsp_ask::differs(sent, now) { let at = |o| crate::ui::lspui::lsp_pos(&text, o); let e = lsp_types::TextEdit { range: lsp_types::Range { start: at(a), end: at(b) }, new_text: new.into() }; self.edit_buffer(path, &[e], window, cx); }
+        true
     }
     /// Peek Definition (VS Code ⌥F12, JetBrains ⌥Space / ⌘Y): the lines there in a small popup; Enter opens it. A file of
     /// another machine is read there.

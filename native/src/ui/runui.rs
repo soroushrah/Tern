@@ -300,30 +300,19 @@ impl Workspace {
         let (org, fmt) = (self.saved.settings.organize_imports_on_save, self.saved.settings.format_on_save);
         let tern_fmt = tern_formats(&path);
         let (Some(root), Some(st), Some(info)) = (self.project().map(|p| p.root.clone()), self.editors.docs.get(&path).map(|d| d.state.clone()), crate::core::lsp::lang_info(&path)) else { if fmt { self.reformat_saved(path, cx); } return };
-        let mut servers: Vec<std::sync::Arc<crate::core::lsp::Server>> = self.lsp.server(&root, &path, &self.lsp_tx).into_iter().collect();
-        servers.extend(self.lsp.extras(&root, &path, &self.lsp_tx).into_iter().filter(|s| crate::core::lsp_ask::helps(s.group, "textDocument/formatting")));
+        let servers = self.lsp.workers(&root, &path, &self.lsp_tx);
         let organizers: Vec<_> = if org { servers.iter().filter(|s| s.can("codeActionProvider")).cloned().collect() } else { vec![] };
         let formatter = if fmt && !tern_fmt { servers.iter().find(|s| s.can("documentFormattingProvider")).cloned() } else { None };
         if organizers.is_empty() && formatter.is_none() { if fmt && tern_fmt { self.reformat_saved(path, cx); } return }
-        let text = st.read(cx).text().clone(); let t = text.to_string();
-        for s in &servers { s.sync(&path, info.lang_id, &t); }
-        let end = crate::ui::lspui::lsp_pos(&text, text.len());
-        let params = json!({"textDocument": {"uri": crate::core::lsp::uri_of(&path)}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": end.line, "character": end.character}}, "context": {"diagnostics": [], "only": ["source.organizeImports"], "triggerKind": 1}});
-        let lang_id = info.lang_id;
+        let t = st.read(cx).text().to_string(); let lang_id = info.lang_id;
         cx.spawn_in(window, async move |w, cx| {
-            let mut edit = None;
-            for s in organizers {
-                let Ok(Ok(v)) = s.request("textDocument/codeAction", params.clone()).await else { continue };
-                let Some(mut a) = crate::ui::lspui::code_actions_of(&v).into_iter().find(|a| a.kind.as_ref().is_some_and(|k| k.as_str().starts_with("source.organizeImports"))) else { continue };
-                if a.edit.is_none() { if let Ok(Ok(v)) = s.request("codeAction/resolve", serde_json::to_value(&a).unwrap_or_default()).await { if let Ok(x) = serde_json::from_value(v) { a = x; } } }
-                if let Some(e) = a.edit { edit = Some(serde_json::to_value(e).unwrap_or_default()); break }
-            }
+            let organized = match crate::core::lsp_ask::organize(&organizers, &path, lang_id, &t).await { Ok(crate::core::lsp_ask::Organized::Text(n)) => Some(n), _ => None };
             let save = |w: &mut Workspace, cx: &mut Context<Workspace>| { if w.editors.is_dirty(&path, cx) { let _ = w.editors.save(&path, cx); if let Some(s) = w.lsp.server_of(&path) { s.saved(&path); } } };
             let now = |w: &Workspace, cx: &App| w.editors.docs.get(&path).map(|d| d.state.read(cx).value().to_string());
             let p2 = path.clone();
             let text = w.update_in(cx, |w, window, cx| {
                 // the helper's places are for the text it was given: typed since, they would land in the wrong place
-                if let Some(e) = edit { if answer_applies(&t, now(w, cx).as_deref()) { if w.apply_workspace_edit(&e, window, cx) > 0 { save(w, cx); } } else { w.flash(SKIPPED, cx); return None } }
+                if let Some(n) = organized { if w.put_organized(&path, &t, &n, window, cx) { save(w, cx); } else { w.flash(SKIPPED, cx); return None } }
                 if fmt && tern_fmt { w.reformat_saved(p2.clone(), cx); }
                 now(w, cx)
             }).ok().flatten();
@@ -557,11 +546,11 @@ mod tests {
     #[gpui_kit::test]
     fn saving_organizes_imports_and_formats_with_the_helper(cx: &mut TestAppContext) {
         let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let text = "package main\n\nimport \"UNSORTED\"\n\nfunc main() {}   \n";
+        let text = "package main\n\nimport \"UNUSED\"\nimport \"UNSORTED\"\n\nfunc main() {}   \n";
         let (h, ws, root, file, bin) = local(cx, "orgsave", &[("go.mod", "module m\n"), ("main.go", text)], "main.go", json!({"organizeImportsOnSave": true, "formatOnSave": true}));
         wait_local(cx, h, "the helper has the file", |_| crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/didOpen"));
         cx.update(|cx| ws.update(cx, |w, cx| w.save_active(cx)));
-        wait_local(cx, h, "organized and formatted, saved", |_| std::fs::read_to_string(&file).is_ok_and(|t| t.contains("\"SORTED\"") && t.contains("func main() {}\n")));
+        wait_local(cx, h, "organized and formatted, saved", |_| std::fs::read_to_string(&file).is_ok_and(|t| t.contains("\"SORTED\"") && !t.contains("UNUSED") && t.contains("func main() {}\n")));
         assert!(!cx.read(|cx| ws.read(cx).editors.is_dirty(&file, cx)), "nothing left unsaved");
         assert!(crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/formatting"));
         cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(None))); let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
