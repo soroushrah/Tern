@@ -44,7 +44,7 @@ pub struct Cfg {
     /// the address devices reach it at (host or IP, with :port), for a server behind NAT (most cloud machines): put in
     /// pairing strings instead of the address of its own network card
     #[serde(default)] pub address: Option<String>,
-    /// a browser for Claude (Playwright MCP, headless): every Claude session started here gets it (0.7.1)
+    /// the browser on the server (Playwright MCP, headless): every session started here gets it (0.7.1)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub browser: bool,
 }
 fn default_port() -> u16 { DEFAULT_PORT }
@@ -157,7 +157,7 @@ const HELP: &str = "Tern Server: your projects, terminals and Claude Code on thi
   tern-server update               the newest version, checked and swapped in
   tern-server port <number>        the UDP port it listens on (default 47490)
   tern-server hooks <number>       the TCP port webhooks of automations come in on (default 47491)
-  tern-server browser on|off       a browser for Claude here (Playwright, headless): Claude opens and checks pages
+  tern-server browser on|off       the browser on the server (Playwright, headless): sessions open and check pages
   tern-server relays on|off        n0's lookup and relays (reachable by ID alone, and through firewalls)
   tern-server address <host:port>  the address put in pairing strings (a server behind NAT: its public one; auto: its own)
   tern-server run                  serve now, in this terminal (what the service runs)";
@@ -265,9 +265,9 @@ fn run() -> Result<(), String> {
     // runs (Agents → Runs): their queue and path move on here, with no device connected
     crate::core::remote::serverruns::start_beat(host.inner_arc());
     crate::core::remote::serverauto2::start_beat(host.inner_arc());
-    // Claude's browser is on, but it is the one of an older Tern: this one's is set up (the older goes on until then)
+    // the browser on the server is on, but it is the one of an older Tern: this one's is set up (the older goes on until then)
     if cfg.browser && !crate::core::browser::current() {
-        std::thread::spawn(|| { eprintln!("tern: installing Chromium for Claude's browser (Playwright {})", crate::core::browser::PLAYWRIGHT_VERSION); match crate::core::browser::install(&|_| {}) { Ok(()) => eprintln!("tern: Claude's browser is ready"), Err(e) => eprintln!("tern: Claude's browser could not be installed: {e}") } });
+        std::thread::spawn(|| { eprintln!("tern: installing Chromium for the browser on the server (Playwright {})", crate::core::browser::PLAYWRIGHT_VERSION); match crate::core::browser::install(&|_| {}) { Ok(()) => eprintln!("tern: the browser on the server is ready"), Err(e) => eprintln!("tern: the browser on the server could not be installed: {e}") } });
     }
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
     let _ = std::fs::write(dir().join("version"), crate::core::update::current());
@@ -490,7 +490,7 @@ fn doctor() -> Result<(), String> {
     for (c, why) in [("docker", "the Docker view"), ("node", "JavaScript projects, Claude Code by npm")] { match have(c) { Some(p) => line(true, c, p), None => println!("– {c:<14} not found ({why})") } }
     line(true, "service", crate::core::server_svc::service_state());
     match (cfg.browser, crate::core::browser::missing()) {
-        (false, _) => println!("– {:<14} off (tern-server browser on: Claude opens and checks pages here)", "browser"),
+        (false, _) => println!("– {:<14} off (tern-server browser on: sessions open and check pages here)", "browser"),
         (true, None) => line(true, "browser", "on: Playwright MCP with headless Chromium for every session".into()),
         (true, Some(m)) => line(false, "browser", format!("on, but {m}")),
     }
@@ -503,17 +503,17 @@ fn doctor() -> Result<(), String> {
     Ok(())
 }
 fn set_port(p: &str) -> Result<(), String> { let n: u16 = p.parse().map_err(|_| "tern-server port <1024–65535>".to_string())?; if n < 1024 { return Err("Use a port of 1024 or more".into()) } let mut c = load_cfg(); c.port = n; save_cfg(&c)?; println!("Port {n} (UDP). Restart Tern Server to use it: tern-server service restart"); Ok(()) }
-/// Turn Claude's browser on (Playwright's Chromium installed first) or off. New sessions get it.
+/// Turn the browser on the server on (Playwright's Chromium installed first) or off. New sessions get it.
 pub fn set_browser(on: bool, on_line: impl Fn(String)) -> Result<String, String> {
     if on && !crate::core::browser::installed() { crate::core::browser::install(&|l| on_line(l.to_string()))?; }
     let mut c = load_cfg(); c.browser = on; save_cfg(&c)?;
-    Ok(if on { format!("Claude has a browser here: sessions started from now on get it (headless Chromium, nothing kept). {}", if cfg!(target_os = "linux") { crate::core::browser::DEPS_HINT } else { "" }) } else { "Claude's browser is off here (from the next session on)".into() })
+    Ok(if on { format!("Browser on the server: on. Sessions started from now on get it (headless Chromium, nothing kept). {}", if cfg!(target_os = "linux") { crate::core::browser::DEPS_HINT } else { "" }) } else { "Browser on the server: off (from the next session on)".into() })
 }
 fn browser_cmd(v: &str) -> Result<(), String> {
     match v {
-        "on" => { println!("Installing Playwright's Chromium for Claude (as this user)…"); println!("{}", set_browser(true, |l| println!("  {l}"))?); Ok(()) }
+        "on" => { println!("Installing Playwright's Chromium for the browser on the server (as this user)…"); println!("{}", set_browser(true, |l| println!("  {l}"))?); Ok(()) }
         "off" => { println!("{}", set_browser(false, |_| {})?); Ok(()) }
-        _ => { let on = load_cfg().browser; println!("Claude's browser: {}{}", if on { "on" } else { "off" }, crate::core::browser::missing().map(|m| format!(" ({m})")).unwrap_or_default()); Ok(()) }
+        _ => { let on = load_cfg().browser; println!("Browser on the server: {}{}", if on { "on" } else { "off" }, crate::core::browser::missing().map(|m| format!(" ({m})")).unwrap_or_default()); Ok(()) }
     }
 }
 /// The TCP port webhooks of automations come in on.
@@ -936,7 +936,7 @@ fn team_cmd(a: &[&str]) -> Result<(), String> {
     println!("idle                {}  (stop sessions idle this many minutes)", if t.idle_min == 0 { "never".into() } else { format!("{} min", t.idle_min) });
     println!("members-skip        {}  (members may skip permissions)", on(t.members_skip));
     println!("members-update      {}  (members may update or restart the server)", on(t.members_update));
-    println!("members-switches    {}  (members may change Docker Auto, Claude's browser, members' network)", on(t.members_switches));
+    println!("members-switches    {}  (members may change Docker Auto, the browser on the server, members' network)", on(t.members_switches));
     println!("members-everything  {}  (members may set an automation to Everything)", on(t.members_everything));
     Ok(())
 }

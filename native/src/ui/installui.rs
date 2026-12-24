@@ -26,7 +26,7 @@ type Asker = Arc<dyn Fn(&str, &str, Value) -> Result<Value, String> + Send + Syn
 pub struct Q { pub root: String, pub lang: String, pub name: String, /** asked for this tool, not for the language */ pub tool: Option<String>, pub parts: Vec<Value>, pub older: bool, pub pick: Vec<String>, pub choose: bool, pub error: Option<String>, /** "Not now" and "Don't ask again" are kept (not for a tool that was needed just now) */ keep: bool, /** opened by the person: a card in the middle, not the bar */ card: bool, then: Option<Then> }
 /// What is being installed after a yes.
 pub struct Run { id: u64, q: Q, pub step: String }
-pub struct InstUi { /** the languages' questions, one shown at a time */ pub qs: Vec<Q>, /** one tool a person needs now */ pub dlg: Option<Q>, asked: HashSet<(String, String)>, /** files being formatted because they were saved */ pub saves: HashSet<String>, pub runs: Vec<Run>, next: u64,
+pub struct InstUi { /** the languages' questions, one shown at a time */ pub qs: Vec<Q>, /** one tool a person needs now */ pub dlg: Option<Q>, pub asked: HashSet<(String, String)>, /** files being formatted because they were saved */ pub saves: HashSet<String>, pub runs: Vec<Run>, next: u64,
     pub list: Option<(String, Instant, Result<Value, String>)>, busy: bool, pub search: Option<(Entity<InputState>, Subscription)>,
     /// (tests put their own answers here; without one a test installs nothing)
     pub ask: Asker }

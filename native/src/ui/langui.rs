@@ -234,13 +234,13 @@ impl Workspace {
         // (0.18.2) being installed: its own item says how far it is
         if lang.is_some_and(|l| self.inst_runs(&root, l)) { return None }
         // "PHP: not installed": a tap asks again, Install takes what the question suggests
-        if let (Some(Status::Missing(_)), Some(lang)) = (&st, lang.filter(|_| lsp::installable(li.group))) {
+        if let (Some(Status::Missing(_)), Some(lang)) = (&st, lang.filter(|l| lsp::installable(li.group) && !crate::core::installs::GENERAL.contains(l))) {
             let r2 = root.clone();
             return Some(div().flex().items_center().gap(px(8.)).child(div().id("st-lsp").relative().child(probe("st-lsp")).cursor_pointer().flex().items_center().gap(px(8.)).hover(|s| s.text_color(t.tx)).child(div().size(px(7.)).rounded(px(4.)).bg(t.fa)).child(format!("{}: not installed", crate::core::installs::lang_name(lang)))
                     .on_click(cx.listener(move |w, _, _, cx| w.inst_ask(&root, lang, None, true, None, cx))))
                 .when(!self.inst_asks(lang), |d| d.child(div().id("st-lsp-install").relative().child(probe("st-lsp-install")).cursor_pointer().px(px(8.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(12.)).child("Install").on_click(cx.listener(move |w, _, _, cx| w.inst_quick(&r2, lang, cx))))).into_any_element())
         }
-        let dot = match &st { Some(Status::Running) => t.green, Some(Status::Starting | Status::Installing(_)) => t.amber, Some(Status::Missing(_) | Status::Error(_)) => t.red, _ => t.fa };
+        let dot = match &st { Some(Status::Running) => t.green, Some(Status::Starting | Status::Installing(_)) => t.amber, Some(Status::Error(_)) => t.red, Some(Status::Missing(_)) if !lang.is_some_and(|l| crate::core::installs::GENERAL.contains(&l)) => t.red, _ => t.fa };
         let tail = match &st { Some(Status::Missing(_)) => " · not installed".to_string(), Some(Status::Starting) => " · starting".into(), Some(Status::Installing(_)) => " · installing…".into(), Some(Status::Error(_)) => " · error".into(), Some(Status::Off) => " · off".into(), _ => String::new() };
         Some(div().id("st-lsp").relative().child(probe("st-lsp")).cursor_pointer().flex().items_center().gap(px(8.)).hover(|s| s.text_color(t.tx))
             .child(if matches!(st, Some(Status::Installing(_))) { div().child(spin(11., t.amber)).into_any_element() } else { div().size(px(7.)).rounded(px(4.)).bg(dot).into_any_element() })
@@ -264,7 +264,7 @@ impl Workspace {
                 if w.overlay.as_ref().is_some_and(|o| o.kind == "lsphelpers") { cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(2100)).await; let _ = w.update(cx, |w, cx| w.redraw(OVER, cx)); }).detach(); } });
         }).detach();
     }
-    /// The helpers' menu: Install asks (what, how big, from whom); Try again is for one the person said yes to already.
+    /// The helpers' menu: Install asks (what, how big, from whom); Try again is for one that may be set up already.
     fn helper_again(&mut self, group: &str, failed: bool, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return }; let Some(r) = crate::core::lsp_recipes::recipe(group) else { return };
         if failed { self.lsp.tools_changed(&root, &self.lsp_tx); return }

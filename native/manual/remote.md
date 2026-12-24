@@ -313,8 +313,8 @@ From the file tree (see also the files topic):
 - The Connect dialog's ID box and password box have "Paste" beside them (so does the API key box in Settings → Remote).
 - The globe's menu shows, under each connected machine, how busy it is ("idle", "working", "busy"), the memory it has
   left and the free space of its disk ("almost full" in amber: under 1 GB, under 5%, or under 5 GB when that is also under 15%). It is read when the menu opens.
-- A Tern Server's row also has a "Browser on" / "Browser off" chip: Claude's own browser there (topic server, "A
-  browser for Claude"); a tap turns it on or off (owners).
+- A Tern Server's row also has a "Browser on" / "Browser off" chip: the browser on the server (topic server,
+  "Browser on the server"); a tap turns it on or off (owners).
 - A machine whose disk is almost full says so itself, in the notices of every project there (once every 6 hours while
   it stays so), with or without a window open: Claude, git and builds fail when it is full.
 - Behind the scenes (0.7.0): the machine builds Claude's start arguments itself from what a session wants, and serves

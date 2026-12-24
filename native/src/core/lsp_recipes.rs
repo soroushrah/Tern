@@ -44,7 +44,7 @@ pub enum Pack { Gz, Zip, TarGz, /** (0.9.1) the file itself (a .jar): kept as it
 pub struct Runtime { pub cmd: &'static str, pub name: &'static str, pub min: (u32, u32), pub url: &'static str }
 pub const NODE: Runtime = Runtime { cmd: "node", name: "Node", min: (18, 0), url: "https://nodejs.org" };
 pub const PYTHON: Runtime = Runtime { cmd: "python3", name: "Python", min: (3, 8), url: "https://www.python.org/downloads/" };
-/// (0.18.2: what gopls v0.25 and Delve v1.28 are written for. An older Go fetched a newer one by itself to build them; now that is asked)
+/// (0.18.2: what gopls v0.25 and Delve v1.28 are written for. An older Go fetched a newer one by itself to build them; now a newer Go is offered)
 pub const GO: Runtime = Runtime { cmd: "go", name: "Go", min: (1, 27), url: "https://go.dev/dl/" };
 pub const GO_DELVE: Runtime = Runtime { min: (1, 26), ..GO };
 pub const PHP: Runtime = Runtime { cmd: "php", name: "PHP", min: (8, 2), url: "https://www.php.net/downloads" };
@@ -165,11 +165,6 @@ pub const PARTS: &[Recipe] = &[
     Recipe { id: "django-stubs", group: "django-stubs", language: "Django", label: "Django types", bins: &[], install: Install::Download(DJANGO_STUBS), runtime: None, note: "" },
     Recipe { id: "golangci-lint", group: super::golint::GROUP, language: "Go", label: "golangci-lint", bins: &[("golangci-lint", &["run"])], install: Install::Download(GOLANGCI), runtime: None, note: "" },
 ];
-/// What setting a group's helper up downloads, as the question says it: every one is asked first (0.18.2).
-pub fn download_words(group: &str) -> Option<String> {
-    let l: Vec<String> = with_companions(recipe(group_of_lang(group))?.id).into_iter().filter_map(installs::part_of).map(|p| format!("{} ({}, from {})", p.label, p.size, p.from)).collect();
-    (!l.is_empty()).then(|| l.join(" and "))
-}
 /// The engine Tern suggests for a group.
 pub fn recipe(group: &str) -> Option<&'static Recipe> { RECIPES.iter().find(|r| r.group == group) }
 pub fn recipe_id(id: &str) -> Option<&'static Recipe> { RECIPES.iter().chain(PARTS).find(|r| r.id == id) }
@@ -266,7 +261,12 @@ pub fn off_by_default(group: &str, root: &Path) -> bool { group == "ruff" && !us
 // ---------------------------------------------------------------------------------------------------- places
 pub fn home() -> String { std::env::var("HOME").unwrap_or_default() }
 /// Tern's folder for servers (tests: their own, through TERN_SERVERS_DIR).
-pub fn servers_dir() -> PathBuf { std::env::var("TERN_SERVERS_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(home()).join(".tern/servers")) }
+pub fn servers_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("TERN_SERVERS_DIR") { return d.into() }
+    // (tests set up and remove helpers: never the person's)
+    if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-servers-{}", std::process::id())) }
+    PathBuf::from(home()).join(".tern/servers")
+}
 /// The login shell's PATH, read once (an app started from the Dock or a service has a bare one: node from nvm, brew,
 /// asdf would not be found), with Tern's usual places in front.
 static LOGIN_PATH: OnceLock<String> = OnceLock::new();
@@ -625,7 +625,7 @@ pub fn broken_venv(root: &Path) -> Option<(PathBuf, String)> {
 /// An install, as the window shows it: running (with its step), done, or failed (with what to do).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InstallState { pub group: String, pub label: String, pub state: String, pub step: String, #[serde(default)] pub error: Option<String> }
-/// Start setting up a group's server here (core/installs.rs: once at a time, refused without the person's yes); its
+/// Start setting up a group's server here (core/installs.rs: once at a time, only when it may be set up); its
 /// steps are read with `install_state`. Each call is one more waiter for `install_cancel`.
 pub fn install_start(group: &str, root: &str) -> Result<InstallState, String> {
     let mut l = with_companions(recipe_here(group)?.id).into_iter(); let first = installs::start(l.next().unwrap_or(""), root)?; for i in l { if !installs::ours(i) { installs::start(i, root)?; } } Ok(first)
@@ -714,6 +714,8 @@ fn folder_lock(folder: &Path) -> Arc<Mutex<()>> {
 pub(in crate::core) fn run(cmd: &str, args: &[&str], cwd: &Path, env: &[(&str, String)], cancel: &std::sync::atomic::AtomicBool) -> Result<String, String> {
     let mut c = Command::new(cmd); c.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     for (k, v) in env { c.env(k, v); }
+    // (in the background: never in the way of the window or of the person's own work)
+    unsafe { std::os::unix::process::CommandExt::pre_exec(&mut c, || { libc::setpriority(libc::PRIO_PROCESS, 0, 10); Ok(()) }); }
     let mut child = c.spawn().map_err(|e| format!("{cmd}: {e}"))?;
     let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
     let t = std::thread::spawn(move || { let mut s = String::new(); let mut e = String::new(); if let Some(o) = out.as_mut() { let _ = std::io::Read::read_to_string(o, &mut s); } if let Some(x) = err.as_mut() { let _ = std::io::Read::read_to_string(x, &mut e); } (s, e) });
@@ -729,13 +731,16 @@ fn tail(s: &str, n: usize) -> String { let t = s.trim(); let k = t.char_indices(
 pub fn system() -> (&'static str, &'static str) { (if cfg!(target_os = "macos") { "macos" } else { "linux" }, if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" }) }
 
 /// Set up a recipe's server in `dir` (Tern's folder), with `path_env` as PATH. The program set up.
-/// (0.18.2) Only with the person's yes to it (`permit`).
+/// (0.18.2) Only when it may be set up (`permit`).
 pub fn install(permit: &Permit, r: &Recipe, dir: &Path, path_env: &str, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<PathBuf, String> {
     if let Some(rt) = &r.runtime { if r.group != "java" && !matches!(r.install, Install::Go(_)) { runtime_ok(rt, r.label, path_env)?; } }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     // another set-up into the same folder runs: this one waits for it (npm's helpers share one folder)
     let lock = folder_lock(&folder_of(r, dir));
     let _one = match lock.try_lock() { Ok(g) => g, Err(_) => { step(&format!("Waiting for another helper's set-up to finish before {}…", r.label)); lock.lock().unwrap_or_else(|e| e.into_inner()) } };
+    // (also one of another Tern on this machine: a second window, its background engine, a Tern Server)
+    let theirs = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".lock")).map_err(|e| format!("{}: {e}", dir.display()))?;
+    while let Err(std::fs::TryLockError::WouldBlock) = theirs.try_lock() { if cancel.load(std::sync::atomic::Ordering::Relaxed) { break } step(&format!("Waiting for another Tern's set-up to finish before {}…", r.label)); std::thread::sleep(std::time::Duration::from_millis(300)); }
     if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("Cancelled".into()) }
     let env = [("PATH", path_env.to_string())];
     let found = |dir: &Path| tern_copy(r, dir);
@@ -931,12 +936,10 @@ mod tests {
     use super::*;
     /// Every language Tern highlights with a common server has a recipe; the defaults are the light ones the plan
     /// chose (Intelephense, vtsls, basedpyright, gopls…), with the runtime each needs.
-    /// (0.18.2) Every helper is asked first, with what it downloads and from whom: none is set up by opening a file.
+    /// (0.18.2) What every helper downloads, and from whom, can be said.
     #[test]
     fn every_helper_says_what_it_downloads() {
-        for r in RECIPES { let w = download_words(r.group).unwrap_or_else(|| panic!("{}", r.group)); assert!(w.contains("MB") && w.contains(", from "), "{w}"); }
-        assert_eq!(download_words("c").as_deref(), Some("clangd (117 MB, from GitHub: clangd)"));
-        assert_eq!(download_words("py").as_deref(), Some("Pyrefly (16 MB, 32 MB on disk, from GitHub: pyrefly-org) and ty (15 MB, 31 MB on disk, from GitHub: Astral)"), "both are said, as both are set up");
+        for r in RECIPES { let p = installs::part_of(r.id).unwrap_or_else(|| panic!("{}", r.id)); assert!(p.size.contains("MB") && !p.from.is_empty(), "{}", p.id); }
     }
     #[test]
     fn every_common_language_has_a_recipe() {
@@ -1221,7 +1224,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
     /// 0.9.1: the Kotlin LSP is set up by Tern: the standalone archive for this system, pinned with the
-    /// release's own SHA-256, asked first (a big download), run with `--stdio` from where its archive unpacks, and given
+    /// release's own SHA-256 (a big download: offered), run with `--stdio` from where its archive unpacks, and given
     /// the project's JDK for importing Gradle / Maven projects (it brings its own Java to run).
     #[test]
     fn kotlin_lsp_is_set_up_by_tern() {
@@ -1233,7 +1236,7 @@ mod tests {
             assert!(a.url.starts_with("https://download.jetbrains.com/language-server/kotlin-server/271.3588.0/") && a.sha256.len() == 64 && a.bin == "kotlin-server-271.3588.0/bin/intellij-server", "{a:?}");
             assert_eq!(a.pack, if os == "macos" { Pack::Zip } else { Pack::TarGz }, "the .sit files are zip archives");
         }
-        assert!(download_words("kt").is_some_and(|w| w.contains("375 MB")), "its size is said");
+        assert!(installs::part_of("kotlin-lsp").is_some_and(|p| p.size.contains("375 MB")), "its size is said");
         assert!(r.runtime.is_none() && runtime_of(r) == Some("jdk"));
         // set up: found where it unpacked, with --stdio, the project's JDK as JAVA_HOME
         let d = std::env::temp_dir().join(format!("tern-recipes-kt-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);

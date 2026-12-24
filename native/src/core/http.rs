@@ -58,7 +58,7 @@ pub fn send(r: Req) -> Result<Reply, String> { send_with(r, |_, _| {}) }
 /// Download `url` (redirects followed) into `dest`, piece by piece (never whole in memory: a language helper can be
 /// hundreds of MB). It gives up only when nothing arrives for a minute, or when `cancel` is set; a failed or cancelled
 /// download leaves no file.
-/// (0.18.2) Whatever Tern puts on a machine comes through here, with the person's yes to it (core/installs.rs).
+/// (0.18.2) Whatever Tern puts on a machine comes through here, when it may (core/installs.rs).
 pub fn download(permit: &super::installs::Permit, url: &str, dest: &std::path::Path, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<(), String> { download_with(permit, url, dest, cancel, &|_, _| {}) }
 /// (0.15.0) The same, telling `progress` (bytes so far, size when known) about every quarter second, on the caller's
 /// own thread.

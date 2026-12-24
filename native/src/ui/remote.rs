@@ -679,9 +679,9 @@ impl Workspace {
             }).detach();
         }
     }
-    /// Turn Claude's browser on a server on or off (its Chromium is set up there first: a minute).
+    /// Turn the browser on a server on or off (its Chromium is set up there first: a minute).
     pub fn remote_browser(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
-        self.flash(if on { "Turning on Claude's browser there…" } else { "Turning off Claude's browser there…" }, cx);
+        self.flash(if on { "Turning on the browser on the server…" } else { "Turning off the browser on the server…" }, cx);
         let i2 = id.to_string();
         cx.spawn(async move |w, cx| {
             let i3 = i2.clone();
@@ -723,7 +723,7 @@ impl Workspace {
             let denied = match &st { Some(LinkState::Denied(w)) => Some(w.clone()), _ => None };
             // how it is doing (a disk almost full in amber)
             let lw = self.remote.loads.get(&m.id).filter(|_| online).map(Self::load_words);
-            // a Tern Server: Claude's browser there, on or off by a tap (0.7.1)
+            // a Tern Server: the browser there, on or off by a tap (0.7.1)
             let br = self.remote.loads.get(&m.id).filter(|v| online && v["server"] == true).map(|v| v["browser"] == true);
             let id1 = m.id.clone();
             let kind = if !m.codespace.is_empty() { if online && m.stop_at_ms > crate::core::claude::now_ms() { format!("codespace · {}GitHub stops it at {}", up_words(m.up_ms), crate::core::codespaces::clock(m.stop_at_ms)) } else { format!("codespace · {}", crate::core::codespaces::stop_short(m.idle_min)) } } else if m.server { "server".to_string() } else { remote::short(&m.id) };

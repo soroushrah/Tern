@@ -2866,7 +2866,7 @@ while read l; do :; done
             assert!(args.contains("--permission-mode plan") && args.contains("--model opus") && args.contains("--effort high") && args.contains("--add-dir /srv/shared") && args.contains("stream-json"), "{args}");
             assert!(!args.contains("--OLD-STYLE"), "{args}");
             a.stop("ty1").await;
-            // Claude's browser on this machine (0.7.1): the next start gets Playwright's server in its one config
+            // the browser on the server (0.7.1): the next start gets Playwright's server in its one config
             crate::core::browser::TEST_ON.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = std::fs::remove_file(&log);
             a.start_typed("ty2", vec![], root.clone(), String::new(), Some(super::proto::StartSpec { db_tools: true, ..Default::default() })).await.unwrap();
@@ -3260,7 +3260,7 @@ while read l; do :; done
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
 
-    /// Live (re-check of 0.7.1): Claude's browser on a release Tern Server on Linux, this test as a device.
+    /// Live (re-check of 0.7.1): the browser on a release Tern Server on Linux, this test as a device.
     ///   TERN_LIVE_PAIRING=… TERN_LIVE_KEYS=/keys TERN_LIVE_DEVICE=a|b TERN_LIVE_PHASE=pair|start|machine|off|on \
     ///     cargo test --no-default-features recheck_071_live -- --ignored --nocapture
     #[test]

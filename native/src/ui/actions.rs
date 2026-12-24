@@ -285,9 +285,12 @@ impl Workspace {
     }
     /// The same after a save (Settings: Reformat on save).
     pub fn reformat_saved(&mut self, path: String, cx: &mut Context<Self>) { self.inst.saves.insert(path.clone()); self.reformat_path(path, cx); }
-    /// Not formatted: its formatter is missing (asked, and formatted once it is there), or why.
+    /// Not formatted: its formatter is missing (offered, and formatted once it is there), or why. A save says once that
+    /// something is missing, not at every save.
     fn not_formatted(&mut self, root: &str, path: &str, e: &str, cx: &mut Context<Self>) {
-        let p = path.to_string(); let soft = self.inst.saves.remove(path); if !self.tool_missing(root, e, soft, move |w, _, cx| w.reformat_path(p, cx), cx) || soft { self.flash(&e.chars().take(140).collect::<String>(), cx); }
+        let p = path.to_string(); let soft = self.inst.saves.remove(path);
+        if soft && (crate::core::installs::wanted(e).is_some() || e.contains(" is needed for ")) && !self.inst.asked.insert((root.to_string(), e.to_string())) { return }
+        if !self.tool_missing(root, e, soft, move |w, _, cx| w.reformat_path(p, cx), cx) || soft { self.flash(&e.chars().take(140).collect::<String>(), cx); }
     }
 
     fn editor_cmd(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {

@@ -358,7 +358,7 @@ fn launch(p: &Arc<Proj>, id: &str, cfg: Value, ctx: Ctx) -> Result<(), String> {
             Ok(l) => l,
             Err(Missing::Manual(m)) => return Err(m),
             Err(Missing::Install { adapter }) => {
-                // (0.18.2) every one is asked first; the yes is the machine's (core/installs.rs)
+                // (0.18.2) a debugger is offered at the first debugging; the yes is the machine's (core/installs.rs)
                 if !ad::adapter(adapter).is_some_and(|a| installs::allowed(a.recipe.id)) {
                     let what = ad::set_up_words(adapter);
                     p.edit(|st| { st.ask = Some(Ask { adapter: adapter.into(), text: format!("Install the debugger for {}? {what}.", ad::adapter(adapter).map(|a| a.language).unwrap_or("")) }); if let Some(s) = st.sess.as_mut().filter(|s| s.id == id) { s.status = "waiting".into(); s.text = format!("Waiting for you: install {what}?"); } });
@@ -818,7 +818,7 @@ fn stop_live(p: &Proj, live: &Arc<Live>, why: &str) {
 pub fn stop(root: &str, why: &str) {
     let p = proj(root);
     let live = p.live.lock().unwrap().clone();
-    // (no debugger yet: setting one up, building, waiting for Set Up) the session gets a new id, so the start under
+    // (no debugger yet: setting one up, building, waiting for Install) the session gets a new id, so the start under
     // way is no longer current: its set-up is cancelled, its build ended, and nothing is started after it
     match live { Some(l) => stop_live(&p, &l, why), None => { p.edit(|st| { st.ask = None; if let Some(s) = st.sess.as_mut().filter(|s| !matches!(s.status.as_str(), "ended" | "failed")) { s.id = crate::core::store::uid() + "-stopped"; s.status = "ended".into(); s.text = "Stopped".into(); } }); } }
 }
@@ -941,11 +941,11 @@ pub fn host_call(a: &Value) -> Result<Value, String> {
         "bp_clear" => { clear_bps(&root, a["path"].as_str()); snap() }
         "watch_add" => { add_watch(&root, &s("expr")); snap() }
         "watch_remove" => { remove_watch(&root, a["i"].as_u64().unwrap_or(u64::MAX) as usize); snap() }
-        // the big download's question: Set Up (the session goes on) or Not Now
+        // the offer's answer: Install (the session goes on) or Not now
         "install_ok" => { let p = proj(&root); let ad = s("adapter"); p.edit(|st| st.ask = None); installs::allow(&[ad::adapter(&ad).ok_or("Tern has no such debugger")?.recipe.id])?; let last = p.st.lock().unwrap().last.clone(); start(&root, last.as_deref(), None, a["file"].as_str().filter(|f| !f.is_empty()), None, None).map(|x| json!(x)) }
         "install_no" => { let p = proj(&root); p.edit(|st| { st.ask = None; if let Some(s) = st.sess.as_mut() { s.status = "ended".into(); s.text = "Not set up".into(); } }); snap() }
         "debuggers" => Ok(ad::report(&root)),
-        // (0.9.1) Java: java-debug set up here (about 3 MB, checked; no question) for the Java helper to load; waits
+        // (0.9.1) Java: java-debug set up here (offered; about 3 MB, checked) for the Java helper to load; waits
         "java_setup" => {
             if let Some(j) = ad::java_debug_jar() { return Ok(json!({"jar": j.to_string_lossy(), "new": false})) }
             ad::install_start("java", &root)?;

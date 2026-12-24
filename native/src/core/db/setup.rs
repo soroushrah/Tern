@@ -1,6 +1,6 @@
 //! (0.15.0) What a database type needs on the machine that opens its connections before the first one: DuckDB's
 //! engine (core/db/duckget.rs), Oracle's Instant Client on macOS (core/db/ora.rs); the other types need nothing.
-//! (0.18.2) It is set up through core/installs.rs, only after the person's yes on that machine: without it a connection
+//! (0.18.2) It is set up through core/installs.rs, when the person takes the offer on that machine: without it a connection
 //! says what is missing (`installs::wanted` finds the tool in those words, and the window offers Install). Its steps
 //! ("Downloading DuckDB… 12 of 26 MB") are what the connection shows while it waits, on any device.
 use super::config::Engine;

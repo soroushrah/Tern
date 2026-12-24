@@ -1,4 +1,4 @@
-//! A browser for Claude on a Tern Server (0.7.1): Claude opens and checks pages there, with no laptop connected.
+//! The browser on the server (0.7.1): a session on a Tern Server opens and checks pages there, with no laptop connected.
 //!
 //! The standard way (plans/research-0.7.1-browser.md): Microsoft's Playwright MCP server, headless and isolated (its
 //! profile in memory, nothing kept on disk), with Playwright's own Chromium (Chrome does not exist for Linux ARM64).
@@ -55,7 +55,7 @@ pub fn version_here() -> Option<String> { version_in(&crate::core::server::dir()
 fn version_in(dir: &Path) -> Option<String> { if !all_there(dir) { return None } std::fs::read_to_string(marker(dir)).ok()?.lines().next().map(|l| l.trim().to_string()).filter(|v| !v.is_empty()) }
 /// It is here in the versions of this Tern.
 pub fn current() -> bool { version_here().as_deref() == Some(PLAYWRIGHT_VERSION) }
-/// Everything Claude's browser needs is in Tern's folder (one set up before 0.18.2 has no copy of Playwright MCP there).
+/// Everything the browser needs is in Tern's folder (one set up before 0.18.2 has no copy of Playwright MCP there).
 pub fn installed() -> bool {
     #[cfg(test)] { if TEST_ON.load(std::sync::atomic::Ordering::SeqCst) { return true } }
     all_there(&crate::core::server::dir())
@@ -85,7 +85,7 @@ pub fn node_ok() -> Result<(), String> {
     // (asked at every open of a device's globe menu: starting node each time is too much; kept for a minute)
     static LAST: std::sync::Mutex<Option<(std::time::Instant, Result<(), String>)>> = std::sync::Mutex::new(None);
     if let Some((t, v)) = &*LAST.lock().unwrap_or_else(|e| e.into_inner()) { if t.elapsed() < std::time::Duration::from_secs(60) { return v.clone() } }
-    let v = lsp_recipes::runtime_ok(&NODE, "Claude's browser", &lsp_recipes::login_path());
+    let v = lsp_recipes::runtime_ok(&NODE, "the browser on the server", &lsp_recipes::login_path());
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), v.clone()));
     v
 }
@@ -99,8 +99,8 @@ pub fn install(step: &dyn Fn(&str)) -> Result<(), String> {
 }
 fn install_in(dir: &Path, path_env: &str, step: &dyn Fn(&str)) -> Result<(), String> {
     let cancel = &AtomicBool::new(false);
-    lsp_recipes::runtime_ok(&NODE, "Claude's browser", path_env)?;
-    let bin = |n: &str| lsp_recipes::on_path(path_env, n).map(|p| p.to_string_lossy().to_string()).ok_or_else(|| format!("{n} is needed for Claude's browser — Install Node ({})", NODE.url));
+    lsp_recipes::runtime_ok(&NODE, "the browser on the server", path_env)?;
+    let bin = |n: &str| lsp_recipes::on_path(path_env, n).map(|p| p.to_string_lossy().to_string()).ok_or_else(|| format!("{n} is needed for the browser on the server — Install Node ({})", NODE.url));
     let to = copy(dir); std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
     let env = [("PATH", path_env.to_string()), ("PLAYWRIGHT_BROWSERS_PATH", browsers(dir).to_string_lossy().to_string())];
     step("Installing Playwright with npm…");
@@ -115,7 +115,7 @@ fn install_in(dir: &Path, path_env: &str, step: &dyn Fn(&str)) -> Result<(), Str
 /// What is missing for the browser, in a few words (None: ready).
 pub fn missing() -> Option<String> {
     if let Err(e) = node_ok() { return Some(e) }
-    if !installed() { return Some("Claude's browser is not installed (tern-server browser on installs it)".into()) }
+    if !installed() { return Some("The browser on the server is not installed (tern-server browser on installs it)".into()) }
     let libs = missing_libs();
     if !libs.is_empty() { return Some(format!("Chromium's system libraries are missing ({}): run once as root: sudo npx playwright@{PLAYWRIGHT_VERSION} install-deps chromium", libs.iter().take(3).cloned().collect::<Vec<_>>().join(", "))) }
     None

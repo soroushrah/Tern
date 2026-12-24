@@ -62,7 +62,7 @@ Tern has a built-in database client for MariaDB, MySQL, PostgreSQL, Oracle, SQL 
 - PostgreSQL: TLS like psql sslmode=prefer (encrypted if offered, certificate not checked); connect timeout 15 s; application_name "Tern". Schema changes are transactional. Inside an open transaction each statement runs behind a savepoint, so an error does not lose the waiting changes.
 - (0.15.0) DuckDB: a file, like SQLite (no host, no Connect: it opens where it is), and SQL over CSV, Parquet and JSON
   files (`SELECT * FROM 'sales.csv'`, `read_parquet('x.parquet')`, `read_json_auto('x.json')`). Its engine is not in the
-  app: after your yes on a machine (0.18.2: without it a connection says that DuckDB is not installed there), Tern downloads DuckDB's official library for that
+  app: (0.18.2) offered at the first connection on a machine ("DuckDB is not installed on this machine", with Install); Tern then downloads DuckDB's official library for that
   machine (DuckDB 2.0.1 from DuckDB's GitHub release, 18–26 MB; macOS, Linux Intel and ARM), checks it against the
   SHA-256 written in Tern (a wrong one is never kept), puts it in `~/.tern/duckdb/2.0.1/` only once complete, and loads it
   then (never at start). Meanwhile the connection's row says the step ("Downloading DuckDB… 12 of 26 MB"), and the
@@ -71,7 +71,7 @@ Tern has a built-in database client for MariaDB, MySQL, PostgreSQL, Oracle, SQL 
   Autocompletion, the time chart, transactions (manual commit as SQLite) and Claude's database tools work as for the
   other types; for Claude, COPY and EXPORT are changes and ATTACH, INSTALL, LOAD and IMPORT schema changes; a read is one
   statement DuckDB itself calls a SELECT, run in a transaction that is rolled back.
-- Oracle: needs Oracle's free Instant Client. After your yes Tern downloads it (48 MB from oracle.com, through Tern's own HTTPS since 0.15.0, its steps shown as DuckDB's are) into `~/.tern/oracle/instantclient`, and it is used only if `codesign` confirms Oracle's signature. Connect string `//host:port/service`. PL/SQL blocks (BEGIN, DECLARE, CREATE PROCEDURE/FUNCTION/PACKAGE/TRIGGER/TYPE) end at a line with only `/`. No BEGIN statement: in manual mode Tern stops auto-committing until Commit / Roll back.
+- Oracle: needs Oracle's free Instant Client. (0.18.2) It is offered at the first connection; after Install Tern downloads it (48 MB from oracle.com, through Tern's own HTTPS since 0.15.0, its steps shown as DuckDB's are) into `~/.tern/oracle/instantclient`, and it is used only if `codesign` confirms Oracle's signature. Connect string `//host:port/service`. PL/SQL blocks (BEGIN, DECLARE, CREATE PROCEDURE/FUNCTION/PACKAGE/TRIGGER/TYPE) end at a line with only `/`. No BEGIN statement: in manual mode Tern stops auto-committing until Commit / Roll back.
 - Error texts are reworded, e.g. "The database refused the user or password. (…)", "Nothing answered at that host and port (is the database running? is the port right?)", "That database does not exist on the server. (…)", "Stopped: it ran longer than the time limit (or you cancelled it)."
 
 ## The new types (0.14.0)

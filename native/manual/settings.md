@@ -93,14 +93,18 @@ Lets other machines open this device's folders (topic remote). Only the first Te
 
 (0.18.2; before: "Languages", "Language servers".) Everything Tern can install for the project's machine, and the choices that go with it. For a project on another machine it says "On <machine>": that machine's tools, installed and removed there. "Search tools" narrows all of it by name, language, category or source.
 
-**These are extras**: Tern installs none by itself, small or big, new or an update; each is asked first, with its size and where it comes from. A yes counts for every project on that machine (kept there in `~/.tern/installs.json`; another machine asks for itself); a new version is asked again. The question ("This project uses PHP. Install PHP support?") is in the editor topic.
+Two kinds:
+- **General helpers** come by themselves, without a question: CSS, HTML and JSON, YAML, Shell scripts and Prettier (about 150 MB). Once per machine, quietly in the background a few seconds after Tern opened; on another machine when a project there is first opened. They need Node 18 or newer: until it is there Tern waits (the row says "Needs Node"), and does not install Node itself. Without a network it tries again later. A new version comes with an update of Tern. One you removed here stays removed until you press Install.
+- **Each language's tools, debuggers and database clients** are offered, once, when you open something that uses them: "This project uses PHP. Install PHP support?" (see the editor topic), with the size and where it comes from. A yes counts for every project on that machine (kept there in `~/.tern/installs.json`; another machine is asked for itself); a new version is offered again.
+
+
 Looking whether a tool is here, or which version, downloads nothing (rustup, corepack, mise and uv would). A helper that works in your project works as you set it up: with the project's own Rust, Go, Node or Python, and its packages.
 
 Editing:
 - "Suggestions while typing": On / Off (default On). Off: the list opens only with Complete Code (⌃Space).
 - "Parameter help": On / Off (default On). What a call takes shows by itself after `(`; Off: only with Parameter Info.
 - "Inlay hints": On / Off (default On). Parameter names and types from the language helper, shown in the code (not part of the file); Off removes them from every open editor at once.
-- "PHP engine": PHPantom / Intelephense, and "Python engine": Pyrefly / basedpyright. Which one this machine uses from now on (it deletes nothing). One that is not installed is asked about first.
+- "PHP engine": PHPantom / Intelephense, and "Python engine": Pyrefly / basedpyright. Which one this machine uses from now on (it deletes nothing). One that is not installed is offered first.
 - "Python: type problems": Few / All (default Few). Few: what Pyrefly is sure of. All: also attributes it cannot see, such as those Django adds while the program runs; most of them are no mistakes in a Django project.
 - "Go: inlay hints": On / Off (default Off, saved as `goHints`).
 - "Go: build tags": this project's tags, with commas (`integration,e2e`): gopls then reads the files behind them.
@@ -110,9 +114,9 @@ Then the tools by category (the languages of the open files first): Languages (e
 - "Not installed", with "Install" (the size is on the row; the press is the yes). While it comes the row and the status bar say how far it is, with "Cancel". A failure says why, with "Try again".
 - "Installed 1.1.0"; "Installed 0.20.0 · 0.25.0 is out" with "Update". "Your own: /opt/homebrew/bin/gopls": a copy you installed; Tern uses it and never changes or removes it. "· in use" where a language has two engines.
 - "Off in this project" / "Off", with "Turn on". "Not needed in this project": Laravel's helper without an `artisan` file, Ruff in a project that does not configure it.
-- "⋯" has the rest: "Use this one", "Turn off here" (this project), "Turn off everywhere" (this device's setting, saved as `lspOff`), "Turn on everywhere" (Ruff, in every Python project: `lspOn`), "Remove" (Tern's copy goes from that machine; its language is not asked about again by itself).
+- "⋯" has the rest: "Use this one", "Turn off here" (this project), "Turn off everywhere" (this device's setting, saved as `lspOff`), "Turn on everywhere" (Ruff, in every Python project: `lspOn`), "Remove" (Tern's copy goes from that machine and does not come back by itself).
 
-A machine with an older Tern shows its language helpers only; to install there, update its Tern (what that Tern would install by itself is asked here first).
+A machine with an older Tern shows its language helpers only; to install there, update its Tern (what that Tern would install by itself is offered here first).
 
 ## Shortcuts
 

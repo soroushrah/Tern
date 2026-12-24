@@ -123,7 +123,7 @@ impl Workspace {
             // stopping one stops what runs there (Claude and terminals, also other devices'): asked too
             // (what the card shows comes from GitHub, never from Claude's own arguments)
             "codespace_create" | "codespace_delete" | "codespace_stop" => { let mut a = a.clone(); if let Some(o) = a.as_object_mut() { o.remove("_cs"); } self.cs_claude_asks(n, a, cx) }
-            // Claude's browser on a server: on or off (owners; its Chromium is set up there first)
+            // the browser on a server: on or off (owners; its Chromium is set up there first)
             "browser" => {
                 let Some(id) = a["machine"].as_str().and_then(|m| find(self, m)) else { return reply(Err("No such machine (op list shows them)".into())) };
                 let on = a["on"].as_bool().unwrap_or(true);

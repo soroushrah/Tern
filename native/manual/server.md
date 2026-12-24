@@ -28,7 +28,7 @@ is the Tern app started as `Tern --server`.
 - Claude can do it too: `tern_remote` op install with `target` (keys only; a server that wants a password is left to
   the dialog), then it connects by itself.
 
-## A browser for Claude (0.7.1)
+## Browser on the server (0.7.1; before 0.18.2: "Claude's browser")
 
 - `tern-server browser on` (or the globe's menu → the server's "Browser off" chip, owners only; or ask Claude:
   `tern_remote` op browser) gives every Claude session started there a browser, also the ones the server starts
@@ -127,7 +127,7 @@ Codespaces and Coder do). Tern keeps a team safe from accidents and gives the ow
     Never / 30 min / 1 hour / 4 hours (idle = no turn, no question and nobody watching; the conversation stays and goes
     on at the next message), "Members may skip permissions" (No: a member's session cannot start in or switch to skip
     permissions), "Members may update the server" (default No: only the owner updates or restarts it; before an update every connected device is told "<server> restarts in 5 minutes for an update (it waits for running work)", and it still waits for Claude's turns, and for terminals that printed in the last 2 minutes for 30 minutes at most), "Members may
-    change machine switches" (Docker Auto, Claude's browser, members' network; default No), "Members may set an
+    change machine switches" (Docker Auto, the browser on the server, members' network; default No), "Members may set an
     automation to Everything" (default No); **Activity**.
   - The same from the command line: `tern-server team` (shows them), `tern-server team cap 50`, `team sessions 4`,
     `team idle 60`, `team members-skip off`, `team members-update on`, `team members-switches on`,

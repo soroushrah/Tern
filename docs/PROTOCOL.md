@@ -49,8 +49,8 @@ Words never change meaning. Current words: `tolerant`, `caps`, `fs_changes`, `wr
 conversation), `machine_load` (it says its load and disk), `agents2` (runs and automations: the machine's queue, its
 automations and connectors), `auto2_set_on` (On / Off alone), `mcp_connectors` (0.13.0: connectors are plain MCP
 servers, added from a pasted entry; "Tell me while I am away" is a webhook; an automation can start when a session
-finishes), `asks_installs` (0.18.2: the destination installs no tool without a person's yes and answers `installs`; a
-device asks the person itself before it sends one without this word a request that could install). `server_auto` (the older automations of steps) is no longer said since 0.13.0; its calls are gone.
+finishes), `asks_installs` (0.18.2: the destination answers `installs`: it brings the general helpers itself and sets an offered tool up only after a person's yes; a
+device asks the person itself before it sends one without this word a request that could install an offered one). `server_auto` (the older automations of steps) is no longer said since 0.13.0; its calls are gone.
 
 ## Letting a device in
 
@@ -143,7 +143,7 @@ Paths are the destination's own (absolute). `text_hash(t)` = `"s1:" + hex(SHA-25
   client shows each message it knows and skips a kind it does not (a newer machine may add kinds).
 - **The machine's health:** `machine` (load, processors, memory, the home folder's disk and `disk_low`, sessions
   running and working; on a Tern Server also `server`, `browser` and `browser_missing`).
-- **Claude's browser (0.7.1):** `browser_set` {on} (a Tern Server's owners: Playwright MCP with headless Chromium for
+- **Browser on the server (0.7.1):** `browser_set` {on} (a Tern Server's owners: Playwright MCP with headless Chromium for
   every session started there; the install goes on in the background and is announced in the projects' notices).
 - **The person:** `my_key` (their Claude API key, held in memory only), `my_zone` (their time zone), `usage`.
 - **The machine:** `health` (Claude Code installed, version, signed in), `update`, `run_info`, `shell`, `trust`,

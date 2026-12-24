@@ -538,7 +538,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let typed = opts.is_some();
             let model = match &opts { Some(o) => o.model.clone(), _ => model };
             let args = match &opts { Some(o) => { let mut a = crate::core::engine::spec_args(o, &sid, &own_exe()); if !o.db_tools && (known.as_ref().is_some_and(|e| run_role(&e.role)) || run_role(&o.role)) { a.retain(|x| x != "--allow-dangerously-skip-permissions"); } a } None => args };
-            // Claude's browser here (0.7.1), when this machine has it on
+            // the browser on the server (0.7.1), when this machine has it on
             let args = if crate::core::browser::enabled() && crate::core::browser::installed() && !sid.contains('~') { crate::core::browser::with_browser(args) } else { args };
             // one start at a time (two devices writing into a stopped session start one Claude)
             let _one = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -630,10 +630,10 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         // how this machine is doing (0.7.0): load, memory, disk; devices show it, and warn before the disk is full
         Op::Call { f, .. } if f == "machine" => { let i2 = inner.clone(); json!(blocking(move || Ok(machine_load(&i2))).await?) }
-        // Claude's browser on this server (0.7.1): owners turn it on or off from a device; it is set up here
+        // the browser on this server (0.7.1): owners turn it on or off from a device; it is set up here
         Op::Call { f, args } if f == "browser_set" => {
-            if !inner.cfg.lock().unwrap().server { return Err("Claude's browser is a Tern Server's setting".into()) }
-            if !is_owner(inner, guest) && !inner.cfg.lock().unwrap().team.members_switches { return Err("Only the server's owner can change Claude's browser".into()) }
+            if !inner.cfg.lock().unwrap().server { return Err("The browser on the server is a Tern Server's setting".into()) }
+            if !is_owner(inner, guest) && !inner.cfg.lock().unwrap().team.members_switches { return Err("Only the server's owner can change the browser on the server".into()) }
             let on = args["on"].as_bool().unwrap_or(true);
             // setting it up takes a minute or more: it goes on here, and every project's people hear when it is ready
             if on && !crate::core::browser::installed() {
@@ -641,12 +641,12 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
                 let i2 = inner.clone();
                 std::thread::spawn(move || {
                     let r = crate::core::server::set_browser(true, |_| {});
-                    let (title, text) = match r { Ok(m) => (format!("Claude's browser is ready on {}", i2.name), m), Err(e) => (format!("Claude's browser could not be installed on {}", i2.name), e) };
+                    let (title, text) = match r { Ok(m) => (format!("The browser on the server is ready on {}", i2.name), m), Err(e) => (format!("The browser on the server could not be installed on {}", i2.name), e) };
                     let roots: std::collections::BTreeSet<String> = reg_load(&i2.dir).into_iter().map(|e| if e.project.is_empty() { e.cwd } else { e.project }).collect();
                     if roots.is_empty() { notify_ui(&i2, &title, &text); }
                     for r in roots { super::serverteam::notice(&i2, &r, &title, &text, ""); }
                 });
-                json!("Installing Chromium for Claude there (a minute or two): you get a notice when the browser is ready")
+                json!("Installing Chromium there (a minute or two): you get a notice when the browser is ready")
             } else { json!(blocking(move || crate::core::server::set_browser(on, |_| {})).await?) }
         }
         // (0.8.2) connectors and automations: cards from anywhere become runs; results go back through the outbox
@@ -1530,7 +1530,7 @@ pub(crate) fn start_session(inner: &Arc<Inner>, sid: &str) -> Result<(), String>
     let run = e.role == "run" || e.role == "review";
     if run { args.retain(|a| a != "--allow-dangerously-skip-permissions"); } else { args.extend(crate::core::db::mcp::session_args(&own_exe(), false, sid)); }
     args.extend(e.extra.iter().cloned());
-    // Claude's browser here also for sessions the machine starts itself (automations, team tasks): no laptop needed
+    // the browser on the server also for sessions the machine starts itself (automations, team tasks): no laptop needed
     if crate::core::browser::enabled() && crate::core::browser::installed() { args = crate::core::browser::with_browser(args); }
     let (tx, _) = mpsc::unbounded_channel::<Msg>();
     // (0.9.10) its project's own account when it had one, else the machine's choice for its device; (0.10.0) the choice

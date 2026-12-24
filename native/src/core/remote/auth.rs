@@ -109,7 +109,7 @@ pub struct TeamCfg {
     #[serde(default = "yes")] pub members_skip: bool,
     /// members may update or restart the server (default: the owner only)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub members_update: bool,
-    /// members may change machine-wide switches (Docker Auto, Claude's browser, members' network)
+    /// members may change machine-wide switches (Docker Auto, the browser on the server, members' network)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub members_switches: bool,
     /// members may set an automation to "Everything" (skip permissions)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub members_everything: bool,

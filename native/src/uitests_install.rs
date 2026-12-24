@@ -153,7 +153,7 @@ fn settings_has_every_tool_and_what_can_be_done_with_it(cx: &mut TestAppContext)
     }
 }
 
-/// Claude's browser on a server is no extra: turned on by a tap or by Claude, Tern asks nothing and goes on with it.
+/// The browser on a server is no extra: turned on by a tap or by Claude, Tern asks nothing and goes on with it.
 #[gpui_kit::test]
 fn a_servers_browser_is_turned_on_with_no_question(cx: &mut TestAppContext) {
     let (h, ws, _, root) = php_project(cx, "claude-browser", 1200., Book::default()); let id = "ab".repeat(32);

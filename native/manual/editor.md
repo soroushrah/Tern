@@ -190,7 +190,7 @@ These act only in the Editor view on the active file:
 
 ## Reformat Code
 
-"Reformat Code" (⌘⌥L) saves the file and runs the project's formatter: Pint (PHP), Prettier (JS / TS / CSS / HTML…), ruff or black (Python), rustfmt (Rust). (0.18.2) Without a formatter there it says what is missing ("Prettier is not installed on this machine (12 MB on disk, from npm: Prettier). …"): Tern installs none by itself. Then the file reloads and a toast says "Formatted with <tool>", or shows the error (first 140 characters). "Reformat on save" (Settings → Editor, off by default) does it on every ⌘S. In a project on another machine (another Mac, a Tern Server, a codespace) the toast says "Formatting on the other machine…": the save goes there first, the formatter of that machine runs there (never on this device), and the editor shows the formatted text (if you typed meanwhile, your text stays; saving it then asks which version to keep).
+"Reformat Code" (⌘⌥L) saves the file and runs the project's formatter: Pint (PHP), Prettier (JS / TS / CSS / HTML…), ruff or black (Python), rustfmt (Rust). (0.18.2) Prettier is set up by Tern itself (it needs Node); a language's own formatter that is missing is offered in a card. Then the file reloads and a toast says "Formatted with <tool>", or shows the error (first 140 characters). "Reformat on save" (Settings → Editor, off by default) does it on every ⌘S. In a project on another machine (another Mac, a Tern Server, a codespace) the toast says "Formatting on the other machine…": the save goes there first, the formatter of that machine runs there (never on this device), and the editor shows the formatted text (if you typed meanwhile, your text stays; saving it then asks which version to keep).
 
 (0.8.4) When the project has no formatter of its own (no `vendor/bin/pint`, no project Prettier…; asked where the
 project is) and the file's language helper can format (gopls, clangd, jdtls, PHPantom, the CSS / HTML / JSON / YAML
@@ -269,7 +269,7 @@ A ▶ beside runnable code:
   Languages & Tools (off there: never; a project without Ruff config shows it Off): Ruff's lint
   problems, its quick fixes ("Fix: …", "Disable for this line") in Show Context Actions with the other helper's, Organize
   Imports; the project's virtualenv's Ruff first (0.5 or newer), else Tern installs Ruff with pip into its own folder
-  (asked first); Settings → Languages & Tools lists it as "Ruff — Python (lint, fixes,
+  (offered first); Settings → Languages & Tools lists it as "Ruff — Python (lint, fixes,
   format)"; Go → gopls; Rust → rust-analyzer (the heaviest: 1.5–3 GB on a medium
   workspace); Java → Eclipse JDT LS (needs JDK 21 or newer: the project's JDK of Settings → Runtimes, else the JDK path
   of Settings → Runtimes, else one found here); Kotlin → Kotlin LSP (0.9.1: set up by Tern, see below; it
@@ -289,7 +289,7 @@ A ▶ beside runnable code:
   when "Go: inlay hints" is on (off by default). Reading a big Go project the
   first time takes some seconds and up to 3.9 GB for a short time; after that it is kept on disk.
 - (0.18.2) golangci-lint after a save: when the Go project has its config (`.golangci.yml`, `.yaml`, `.toml` or `.json`) and
-  golangci-lint is there (yours, or Tern's after your yes: 15 MB, version 2), a saved Go file's package is checked and what it
+  golangci-lint is there (yours, or Tern's: 15 MB, version 2), a saved Go file's package is checked and what it
   finds stands with the other problems, named golangci-lint. One check at a time; a newer save ends the older. Without the
   config nothing runs. "Turn off here" / "Turn off everywhere" is at its row in Settings → Languages & Tools.
 - (0.18.2) What a helper says is shown: an error or a warning in a card in the corner (20 seconds, or until closed), a question
@@ -318,18 +318,19 @@ A ▶ beside runnable code:
   LSP PHP, gopls Go, rust-analyzer Rust. A change made in this window is seen at once; one made elsewhere (Claude on the
   project's machine) within 20 seconds while a helper runs. In a project on another machine the choice and the
   runtime's version are read there.
-- **Asked first** (0.18.2): helpers, debuggers, formatters and database clients are extras; opening a file or a project installs none. The packages a project itself names (Rust crates, `@types`) are fetched by its helper as in any editor. When a helper is missing, a bar above
+- **General helpers** (0.18.2: CSS, HTML, JSON, YAML, Shell, Prettier) come by themselves, once per machine, in the background; there is no question. They need Node (see Settings → Languages & Tools).
+- **A language's helper is offered** (0.18.2). The packages a project itself names (Rust crates, `@types`) are fetched by its helper as in any editor. When the helper of PHP, Python, Go, JavaScript / TypeScript, Vue, Svelte, Rust, Java, Kotlin or C / C++ is missing, a bar above
   the editor asks once per language: "This project uses PHP. Install PHP support?", with what comes, how big it is, from whom and its
   licence ("PHPantom 1.1.0 · 19 MB, 61 MB on disk · GitHub: PHPantom-dev · MIT"; "On <machine>" for a project elsewhere).
   "Install" installs that; "Choose…" shows everything there is for the language (the other engine, the debugger, the formatter) to tick;
   "Not now" is for this project (another project asks once); "Don't ask again" is for the language on that machine. After either the
   status bar says "PHP: not installed": a tap on it asks again, "Install" next to it (not while the bar asks) installs what is suggested. The yes
-  is that machine's and counts for every project on it; a new version of a helper is asked again, never fetched by itself.
-- (0.18.2) A tool you need just now (Reformat Code's formatter, the Java debugger) is asked about in a
-  card: "Prettier is not installed. Install it?" (one question at a time: the bar waits behind it); after Install what you asked for goes on by itself. A database type that needs a
+  is that machine's and counts for every project on it; a new version of a helper is offered again.
+- (0.18.2) A tool you need just now (Pint for Reformat Code, the Java debugger) is offered in a
+  card: "Laravel Pint is not installed. Install it?" (one question at a time: the bar waits behind it); after Install what you asked for goes on by itself. A database type that needs a
   client (DuckDB, Oracle) has "Install" next to the error. A save that formats asks once ("Not now" is kept). On a machine with an older Tern,
   which would install by itself, the same question comes first and says "Its Tern is older: update Tern on <machine>".
-- Set up by Tern after your yes: the helper is installed where the project is, into `~/.tern/servers` (never system-wide, never with sudo): npm packages
+- How a helper is set up: it is installed where the project is, into `~/.tern/servers` (never system-wide, never with sudo): npm packages
   (`npm install --prefix ~/.tern/servers …`), basedpyright with pip into its own virtualenv there, gopls with
   `go install` (its program into Tern's folder), PHPantom, Pyrefly, ty, Django's types and Go as release downloads checked
   against their SHA-256 (each in its own folder: a helper you had is never written over), Laravel LSP with `composer global require` (Composer's home in

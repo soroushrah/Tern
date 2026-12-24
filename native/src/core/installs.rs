@@ -1,9 +1,13 @@
-//! (0.18.2) The one place through which Tern puts a tool on a machine: language helpers, debuggers, formatters,
-//! database engines, and new versions of them. They are extras: the licence is the person's own choice, and Tern stays
-//! light. (Not here: Claude's own work, Claude's browser, a project's own packages, which helpers fetch as they always do.) **Nothing is downloaded or
-//! installed without the person's yes:** the code that downloads (`http::download*`) and the code that runs a package
-//! manager (`lsp_recipes::install`) want a `Permit`, and only `permit` here gives one, for a tool
-//! the person said yes to, in the version they said yes to. A new version is a new question.
+//! (0.18.2) The one place through which Tern puts a tool on a machine, in two kinds (`GENERAL` says which is which):
+//!
+//! - **By itself:** the small helpers every project has files for (CSS / HTML / JSON, YAML, Shell, Prettier), once per
+//!   machine, in the background (`bring_general`), and their new versions with Tern's own.
+//! - **Offered:** a language's helpers, its debugger, formatter and linter, and the database engines. The licence is the
+//!   person's own choice, and Tern stays light: one question per language, Install / Not now.
+//!
+//! The code that downloads (`http::download*`) and the code that runs a package manager (`lsp_recipes::install`) want a
+//! `Permit`, and only `permit` here gives one. (Not here: the browser on a server, set up when it is turned on, and a
+//! project's own packages, which its helpers fetch as they always do.)
 //!
 //! The answers are the machine's, in `~/.tern/installs.json` where the tools run: yes counts for every project there,
 //! "Not now" for one project, "Don't ask again" for the language. A project on another machine asks that machine (the
@@ -41,7 +45,7 @@ const fn part(id: &'static str, lang: &'static str, kind: Kind, label: &'static 
 pub const LANGS: &[(&str, &str)] = &[("php", "PHP"), ("ts", "TypeScript / JavaScript"), ("vue", "Vue"), ("svelte", "Svelte"), ("py", "Python"), ("go", "Go"), ("rs", "Rust"), ("java", "Java"), ("kt", "Kotlin"),
     ("c", "C / C++"), ("web", "CSS, HTML and JSON"), ("yaml", "YAML"), ("sh", "Shell"), ("prettier", "Prettier"), ("duckdb", "DuckDB"), ("oracle", "Oracle")];
 use Kind::*;
-/// Everything Tern can set up. The sizes were measured on 2026-12-24 (what the servers send; an npm helper's folder).
+/// Every tool Tern can set up. The sizes were measured on 2026-12-24 (what the servers send; an npm helper's folder).
 pub const PARTS: &[Part] = &[
     part("phpantom", "php", Language, "PHPantom", "1.1.0", "19 MB, 61 MB on disk", "GitHub: PHPantom-dev", "MIT"),
     part("intelephense", "php", Language, "Intelephense", "1.18.5", "141 MB on disk", "npm: Ben Mewburn", "Proprietary, free to use"),
@@ -78,6 +82,9 @@ pub const PARTS: &[Part] = &[
     part("duckdb", "duckdb", Database, "DuckDB", super::db::duckget::VERSION, "28 MB", "GitHub: DuckDB", "MIT"),
     part("oracle", "oracle", Database, "Oracle Instant Client", "basic light", "48 MB", "oracle.com", "Oracle Free Distribution"),
 ];
+/// The languages whose tools come with Tern: installed by itself, never asked about.
+pub const GENERAL: &[&str] = &["web", "yaml", "sh", "prettier"];
+pub fn general(id: &str) -> bool { part_of(id).is_some_and(|p| GENERAL.contains(&p.lang)) }
 pub fn part_of(id: &str) -> Option<&'static Part> { PARTS.iter().find(|p| p.id == id) }
 /// A question's name ("PHP"); the key itself for an unknown one.
 pub fn lang_name(lang: &str) -> &str { LANGS.iter().find(|l| l.0 == lang).map_or(lang, |l| l.1) }
@@ -98,7 +105,9 @@ pub struct Book {
     #[serde(default)] pub have: BTreeMap<String, String>,
     /// the tool chosen where a language has several (its group → the tool)
     #[serde(default)] pub engine: BTreeMap<String, String>,
-    /// other machines with an older Tern, which installs by itself: the tools the person said yes to there (`gate`)
+    /// tools that come with Tern the person removed: not brought again
+    #[serde(default)] pub gone: BTreeSet<String>,
+    /// other machines with an older Tern, which installs all of them by itself: the tools the person said yes to there (`gate`)
     #[serde(default)] pub there: BTreeMap<String, BTreeSet<String>>,
 }
 /// (a list of projects never grows without end: the oldest go)
@@ -125,7 +134,7 @@ fn change<T>(f: impl FnOnce(&mut Book) -> T) -> Result<T, String> {
 }
 /// The person said yes to these tools here (Install, Update, Set up): the versions Tern sets up now.
 pub fn allow(ids: &[&str]) -> Result<(), String> {
-    change(|b| for p in ids.iter().filter_map(|i| part_of(i)) { b.yes.insert(p.id.into(), p.version.into()); b.never.remove(p.lang); b.not_now.remove(p.lang); })
+    change(|b| for p in ids.iter().filter_map(|i| part_of(i)) { b.gone.remove(p.id); b.yes.insert(p.id.into(), p.version.into()); b.never.remove(p.lang); b.not_now.remove(p.lang); })
 }
 /// (0.18.2) The yes to a language helper's group: the engine that is set up here for it, and what comes with it.
 pub fn allow_group(group: &str) -> Result<(), String> { allow(&group_ids(group)) }
@@ -135,8 +144,9 @@ pub fn use_engine(id: &str) -> Result<(), String> {
     let r = lsp_recipes::recipe_id(id).filter(|r| lsp_recipes::has_choice(r.group)).ok_or_else(|| format!("{id} is no choice"))?;
     change(|b| { b.engine.insert(r.group.into(), r.id.into()); })
 }
-/// Whether the person said yes to this tool, in the version Tern would set up now.
-pub fn allowed(id: &str) -> bool { part_of(id).is_some_and(|p| book().yes.get(id).is_some_and(|v| v == p.version)) }
+/// Whether this tool may be set up here: it comes with Tern (and was not removed), or the person said yes to the
+/// version Tern would set up now.
+pub fn allowed(id: &str) -> bool { part_of(id).is_some_and(|p| { let b = book(); if general(id) { !b.gone.contains(id) } else { b.yes.get(id).is_some_and(|v| v == p.version) } }) }
 /// "Not now": this project is not asked again for the language; another one is.
 pub fn not_now(lang: &str, root: &str) -> Result<(), String> { change(|b| add_to(b.not_now.entry(lang.into()).or_default(), root)) }
 /// "Don't ask for PHP again", on this machine.
@@ -148,7 +158,7 @@ pub fn set_off(id: &str, root: &str, off: bool) -> Result<(), String> {
 pub fn is_off(id: &str, root: &str) -> bool { book().off.get(id).is_some_and(|l| l.iter().any(|r| r == root)) }
 
 // ---------------------------------------------------------------------------------------------------- the permit
-/// The person's yes to one tool. Whatever downloads or installs wants one; only this module makes them.
+/// That one tool may be set up. Whatever downloads or installs wants one; only this module makes them.
 #[derive(Debug)]
 pub struct Permit { what: String }
 impl Permit {
@@ -157,13 +167,13 @@ impl Permit {
     pub(in crate::core) fn tern_itself() -> Permit { Permit { what: "tern".into() } }
     #[cfg(test)] pub fn test() -> Permit { Permit { what: "test".into() } }
 }
-/// The yes to a tool; Err: it was not given, in words for the person (`wanted` finds the tool in them again).
+/// That for a tool; Err: it is offered and there was no yes, in words for the person (`wanted` finds the tool in them again).
 pub fn permit(id: &str) -> Result<Permit, String> {
     let p = part_of(id).ok_or_else(|| format!("Tern has no tool \"{id}\""))?;
     if allowed(id) { Ok(Permit { what: id.into() }) } else { Err(not_here(p)) }
 }
 /// What is said where a tool is missing that the person was not asked for, or said no to.
-pub fn not_here(p: &Part) -> String { format!("{} is not installed on this machine ({}, from {}). Tern installs nothing by itself: Settings → Languages & Tools → {}", p.label, p.size, p.from, p.label) }
+pub fn not_here(p: &Part) -> String { format!("{} is not installed on this machine ({}, from {}). Install it in Settings → Languages & Tools → {}", p.label, p.size, p.from, p.label) }
 /// The tool an error of `permit` is about: the window offers Install for it.
 pub fn wanted(err: &str) -> Option<&'static Part> { PARTS.iter().find(|p| err.contains(&not_here(p)) || err.contains(&older_there(p))) }
 
@@ -174,11 +184,11 @@ struct Job { st: InstallState, cancel: Arc<AtomicBool>, waiters: usize, /** its 
 static JOBS: Mutex<Option<HashMap<String, Job>>> = Mutex::new(None);
 fn jobs<T>(f: impl FnOnce(&mut HashMap<String, Job>) -> T) -> T { f(JOBS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new)) }
 fn set_job(key: &str, f: impl FnOnce(&mut InstallState)) { jobs(|m| if let Some(j) = m.get_mut(key) { f(&mut j.st) }) }
-/// What a set-up does, given the yes: (cancel, step) → done.
+/// What a set-up does, when it may: (cancel, step) → done.
 pub type Work = Box<dyn FnOnce(&Permit, &AtomicBool, &dyn Fn(&str)) -> Result<(), String> + Send>;
 
 /// Set a tool up here, for a project (its runtimes are on PATH), in the background, once at a time; a failed or
-/// cancelled one starts again. Refused without the person's yes.
+/// cancelled one starts again. Refused when it is not `allowed`.
 pub fn start(id: &str, root: &str) -> Result<InstallState, String> {
     let (i, r) = (id.to_string(), root.to_string());
     start_with(id, Box::new(move |p, cancel, step| set_up(p, &i, &r, cancel, step)))
@@ -203,6 +213,45 @@ pub fn start_with(id: &str, work: Work) -> Result<InstallState, String> {
         set_job(&key, |st| match r { Ok(()) => { st.state = "done".into(); st.step = format!("{} is set up", st.label); } Err(e) => { st.state = "failed".into(); st.error = Some(e); } });
     }).map_err(|e| e.to_string())?;
     Ok(state(id))
+}
+// ---------------------------------------------------------------------------------------------------- what comes with Tern
+/// How long after a project opened the general helpers are brought, how often Node is looked for while there is none, and
+/// how long after a failure (no network) they are tried again.
+const BRING_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+const LOOK_FOR_NODE: std::time::Duration = std::time::Duration::from_secs(300);
+const BRING_AGAIN: std::time::Duration = std::time::Duration::from_secs(1800);
+/// The general helpers this machine does not have in this Tern's version (`off`: turned off everywhere). The person's
+/// own copy is as good; what they removed stays removed.
+fn general_due(b: &Book, off: &[String], path_env: &str, here: &dyn Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    PARTS.iter().filter(|p| general(p.id) && !b.gone.contains(p.id)).filter(|p| {
+        let r = recipe(p.id).map(|x| x.0); if r.is_some_and(|r| off.iter().any(|g| g == r.group)) { return false }
+        match here(p.id) { Some(v) => v != p.version, None => !r.is_some_and(|r| r.bins.iter().any(|b| lsp_recipes::on_path(path_env, b.0).is_some())) }
+    }).map(|p| p.id).collect()
+}
+/// One try: how long until the next one; None: nothing is left to do.
+fn bring_round(due: &[&'static str], node: bool, cancelled: &mut BTreeSet<&'static str>, set_up: &dyn Fn(&'static str) -> Result<(), String>) -> Option<std::time::Duration> {
+    let due: Vec<&'static str> = due.iter().filter(|i| !cancelled.contains(*i)).copied().collect(); if due.is_empty() { return None }
+    // (Tern does not install Node; it waits for it and says nothing)
+    if !node { return Some(LOOK_FOR_NODE) }
+    let mut left = false;
+    for i in due { match set_up(i) { Ok(()) => {} Err(e) if e == "Cancelled" => { cancelled.insert(i); } Err(_) => { left = true; break } } }
+    left.then_some(BRING_AGAIN)
+}
+/// A project of this machine was opened: the general helpers come in the background, once per machine; whether they are
+/// there is looked at once per run of Tern. Quiet: a failure is only in Settings, and tried again later.
+pub fn bring_general(off: Vec<String>) {
+    static ON: AtomicBool = AtomicBool::new(false);
+    // (tests, the tour and the measuring scripts run on a made-up home: nothing is fetched for them)
+    if cfg!(test) || std::env::var_os("TERN_NO_ENGINE").is_some() || ON.swap(true, Ordering::Relaxed) { return }
+    let _ = std::thread::Builder::new().name("tern-general".into()).spawn(move || {
+        super::findex::low_priority(); std::thread::sleep(BRING_AFTER); let mut cancelled = BTreeSet::new();
+        loop {
+            let path = lsp_recipes::login_path();
+            let due = general_due(&book(), &off, &path, &version_here); let node = lsp_recipes::runtime_ok(&lsp_recipes::NODE, "", &path).is_ok();
+            let set_up = |id: &'static str| { let mut s = start(id, "")?; while s.state == "running" { std::thread::sleep(std::time::Duration::from_millis(500)); s = state(id); } s.error.map_or(Ok(()), Err) };
+            match bring_round(&due, node, &mut cancelled, &set_up) { Some(t) => std::thread::sleep(t), None => return }
+        }
+    });
 }
 /// A tool was set up: its version is kept, and the first time an engine is the one its language uses from then on.
 fn set_up_now(b: &mut Book, id: &str, version: &str, first: bool) {
@@ -257,7 +306,7 @@ pub fn version_here(id: &str) -> Option<String> {
     if let Some(v) = recipe(id).and_then(|(r, dir)| lsp_recipes::version_of_copy(r, &dir)) { return Some(v) }
     Some(match id { "duckdb" => super::db::duckget::version_here().unwrap_or_default(), _ => String::new() })
 }
-/// Take a tool of Tern's off this machine. The yes goes with it, and its language is not asked for again by itself
+/// Take a tool of Tern's off this machine. It is not brought again, and its language is not asked about again by itself
 /// (the status bar and Settings still offer it). The person's own copies are never touched.
 pub fn remove(id: &str) -> Result<(), String> {
     let p = part_of(id).ok_or_else(|| format!("Tern has no tool \"{id}\""))?;
@@ -265,7 +314,7 @@ pub fn remove(id: &str) -> Result<(), String> {
     if let Some((r, dir)) = recipe(id) { lsp_recipes::uninstall(r, &dir)?; }
     else { match id { "duckdb" => super::db::duckget::remove()?, "oracle" => super::db::ora::remove()?, _ => {} } }
     jobs(|m| m.remove(id));
-    change(|b| { b.yes.remove(id); b.have.remove(id); b.engine.retain(|_, e| e != id); b.never.insert(p.lang.into()); })
+    change(|b| { b.yes.remove(id); b.have.remove(id); b.engine.retain(|_, e| e != id); if general(id) { b.gone.insert(id.into()); } else { b.never.insert(p.lang.into()); } })
 }
 
 /// A tool as the question and Settings show it.
@@ -296,6 +345,8 @@ pub fn list(root: &str, java_home: &str) -> Value {
             Database | Formatter => None,
         };
         if let Some(m) = mine { v["yours"] = json!(m); }
+        // (one that comes with Tern and is not here: what it waits for)
+        if general(p.id) && v["here"].is_null() && v["yours"].is_null() { if let Err(e) = lsp_recipes::runtime_ok(&lsp_recipes::NODE, p.label, &path) { v["why"] = json!(e); } }
         v
     }).collect())
 }
@@ -316,8 +367,8 @@ pub fn question(root: &str, lang: &str, again: bool) -> Value {
     let parts: Vec<Value> = PARTS.iter().filter(|p| p.lang == lang && !ours(p.id)).map(|p| { let mut v = row(p, &b, root); v["suggested"] = json!(want.contains(&p.id)); v }).collect();
     json!({"lang": lang, "name": lang_name(lang), "parts": parts})
 }
-/// "Not now" here, or "Don't ask again".
-fn answered(b: &Book, root: &str, lang: &str) -> bool { b.never.contains(lang) || b.not_now.get(lang).is_some_and(|l| l.iter().any(|r| r == root)) }
+/// "Not now" here, or "Don't ask again"; what comes with Tern is never a question.
+fn answered(b: &Book, root: &str, lang: &str) -> bool { GENERAL.contains(&lang) || b.never.contains(lang) || b.not_now.get(lang).is_some_and(|l| l.iter().any(|r| r == root)) }
 /// The question for one tool that is missing (a debugger, a formatter), with the language's others under Choose….
 fn question_of(root: &str, id: &str) -> Value {
     let (b, lang) = (book(), part_of(id).map_or("", |p| p.lang));
@@ -348,12 +399,12 @@ pub fn ask(root: &str, what: &str, mut args: Value) -> Result<Value, String> {
     if !super::remote::is_remote(root) { return host_call(&args) }
     if super::remote::has_cap(root, "asks_installs")? { super::remote::call(root, "installs", args) } else { older(root, what, &args) }
 }
-/// (0.18.2) **An older Tern on another machine installs by itself** what a request needs (a debugger, a formatter, a
-/// database engine). Asked before every such request: Ok on this machine, on one whose Tern asks itself, and where the
+/// (0.18.2) **An older Tern on another machine installs by itself** what a request needs, also what is offered now (a
+/// debugger, a formatter, a database engine). Asked before every such request: Ok on this machine, on one whose Tern asks itself, and where the
 /// person said yes here; else the question's words (`wanted` finds the tool, as after a refusal of the machine's own).
 pub fn gate(root: &str, id: &str) -> Result<(), String> {
     let (Some((machine, _)), Some(p)) = (super::remote::split(root), part_of(id)) else { return Ok(()) };
-    if super::remote::has_cap(root, "asks_installs")? || book().there.get(machine).is_some_and(|l| l.contains(id)) { return Ok(()) }
+    if general(id) || super::remote::has_cap(root, "asks_installs")? || book().there.get(machine).is_some_and(|l| l.contains(id)) { return Ok(()) }
     Err(older_there(p))
 }
 fn older_there(p: &Part) -> String { format!("{} may be missing on that machine, and its older Tern would install it by itself ({}, from {}): update Tern there, or press Install", p.label, p.size, p.from) }
@@ -369,7 +420,7 @@ fn older(root: &str, what: &str, a: &Value) -> Result<Value, String> {
     match what {
         "question" => {
             let b = book();
-            if a["again"] != true && (b.never.contains(&never_key) || b.not_now.get(lang).is_some_and(|l| l.iter().any(|r| r == root))) { return Ok(Value::Null) }
+            if a["again"] != true && (GENERAL.contains(&lang) || b.never.contains(&never_key) || b.not_now.get(lang).is_some_and(|l| l.iter().any(|r| r == root))) { return Ok(Value::Null) }
             let want: Vec<&str> = match s("id") { "" => lsp_recipes::groups().filter(|g| older_engine(g).and_then(part_of).is_some_and(|p| p.lang == lang)).filter_map(older_engine).collect(), id => vec![id] };
             let parts: Vec<Value> = want.iter().filter_map(|i| part_of(i)).map(|p| { let mut v = row(p, &b, root); v["here"] = Value::Null; v["job"] = Value::Null; v["suggested"] = json!(true); v }).collect();
             Ok(if parts.is_empty() { Value::Null } else { json!({"lang": lang, "name": lang_name(lang), "parts": parts, "older": true}) })
@@ -391,7 +442,7 @@ fn older(root: &str, what: &str, a: &Value) -> Result<Value, String> {
                 if u["found"].is_string() { v["yours"] = u["found"].clone(); } v["job"] = u["install"].clone(); Some(v)
             }).collect()))
         }
-        "allowed" => Ok(json!(older_engine(s("group")).is_some_and(|e| book().there.get(&machine).is_some_and(|l| l.contains(e))))),
+        "allowed" => Ok(json!(older_engine(s("group")).is_some_and(|e| general(e) || book().there.get(&machine).is_some_and(|l| l.contains(e))))),
         _ => Err(OLDER.into()),
     }
 }
@@ -412,9 +463,10 @@ pub fn host_call(a: &Value) -> Result<Value, String> {
             x => return Err(format!("\"{x}\" is no answer")),
         },
         "allow" => { if s("group").is_empty() { allow(&[id])? } else { allow_group(s("group"))? } json!(true) }
-        "allowed" => { let l = group_ids(s("group")); json!(!l.is_empty() && l.iter().all(|i| allowed(i))) }
+        // whether a helper may be set up for a file now (what comes with Tern is brought by `bring_general`: only waited for)
+        "allowed" => { let l = group_ids(s("group")); json!(!l.is_empty() && l.iter().all(|i| if general(i) { state(i).state == "running" } else { allowed(i) })) }
+        "general" => { bring_general(a["off"].as_array().into_iter().flatten().filter_map(|g| g.as_str().map(str::to_string)).collect()); json!(true) }
         "engine" => { use_engine(id)?; json!(true) }
-        // set up what the person already said yes to
         "start" => json!(start(id, root)?),
         "state" => json!(state(id)),
         "cancel" => { cancel(id, a["now"] == true); json!(true) }
@@ -461,27 +513,63 @@ mod tests {
         }
     }
 
-    /// Without the yes nothing runs; with it, once; Not now is for one project, never is for all, a new version is a new
-    /// question; Remove takes the yes away.
+    /// The owner's list (2026-12-25): which tool comes by itself; every other one is offered.
     #[test]
-    fn nothing_is_set_up_without_a_yes() {
+    fn the_list_of_what_comes_by_itself() {
+        let l: Vec<&str> = PARTS.iter().filter(|p| general(p.id)).map(|p| p.id).collect(); assert_eq!(l, ["css-ls", "html-ls", "json-ls", "yaml-ls", "bash-ls", "prettier"]);
+        // (all of them npm packages: they need Node, which Tern does not install)
+        for i in l { assert!(matches!(recipe(i).unwrap().0.install, lsp_recipes::Install::Npm(_)), "{i}"); }
+        for g in GENERAL { assert!(LANGS.iter().any(|l| l.0 == *g), "{g}"); }
+    }
+    /// A general helper comes without a question, once: not the person's own, not one turned off or removed; a new version
+    /// comes too. Without Node, or after a failure, later and quietly; a cancelled one not again.
+    #[test]
+    fn a_general_helper_comes_without_a_question() {
+        let d = std::env::temp_dir().join(format!("tern-general-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); std::fs::write(d.join("yaml-language-server"), "").unwrap(); let own = d.to_string_lossy().to_string();
+        let none = |_: &str| None; let mut b = Book::default();
+        assert_eq!(general_due(&b, &[], "/nowhere", &none), ["css-ls", "html-ls", "json-ls", "yaml-ls", "bash-ls", "prettier"]);
+        assert_eq!(general_due(&b, &["sh".into()], &own, &none), ["css-ls", "html-ls", "json-ls", "prettier"], "off; the person's own");
+        let old = |i: &str| Some(if i == "css-ls" { "4.8.0".to_string() } else { part_of(i).unwrap().version.to_string() }); assert_eq!(general_due(&b, &[], "/nowhere", &old), ["css-ls"], "a new version");
+        b.gone.insert("prettier".into()); assert!(!general_due(&b, &[], "/nowhere", &none).contains(&"prettier"), "removed stays removed");
+        let ran = std::cell::RefCell::new(vec![]); let mut c = BTreeSet::new(); let due = ["css-ls", "yaml-ls"];
+        assert_eq!(bring_round(&due, false, &mut c, &|_| panic!("no Node")), Some(LOOK_FOR_NODE));
+        assert_eq!(bring_round(&due, true, &mut c, &|i| { ran.borrow_mut().push(i); Err("no network".into()) }), Some(BRING_AGAIN)); assert_eq!(ran.take(), ["css-ls"], "the others are not tried without a network");
+        assert_eq!(bring_round(&due, true, &mut c, &|i| { ran.borrow_mut().push(i); if i == "css-ls" { Err("Cancelled".into()) } else { Ok(()) } }), None); assert_eq!(ran.take(), due);
+        assert_eq!(bring_round(&due[..1], true, &mut c, &|_| panic!("cancelled")), None); assert_eq!(bring_round(&[], false, &mut c, &|_| panic!()), None);
+        // no question for it, and it may be set up; a language's helper is asked about and may not
+        for l in GENERAL { assert!(question("/p", l, false).is_null(), "{l}"); assert!(host_call(&json!({"do": "question", "lang": l, "id": PARTS.iter().find(|p| p.lang == *l).unwrap().id, "root": "/p"})).unwrap().is_null()); }
+        assert!(allowed("html-ls") && permit("html-ls").is_ok()); let _ = std::fs::remove_dir_all(&d);
+    }
+    /// An installs.json of an earlier build of 0.18.2 loads (what it does not know is left out).
+    #[test]
+    fn an_earlier_builds_answers_load() {
+        let b: Book = serde_json::from_str(r#"{"yes": {"browser": "1.66.0", "css-ls": "4.10.0", "gopls": "0.25.0"}, "never": ["browser", "web"], "not_now": {"php": ["/p"]}, "off": {}, "have": {"browser": "1"}, "engine": {"php": "phpantom"}, "there": {"m": ["duckdb"]}, "older": 1}"#).unwrap();
+        assert!(b.yes.contains_key("gopls") && b.gone.is_empty() && general_due(&b, &[], "/nowhere", &|_| None).len() == 6 && part_of("browser").is_none());
+    }
+
+    /// What is offered: without the yes nothing runs; with it, once; Not now is for one project, never is for all, a new
+    /// version is a new question; Remove takes the yes away.
+    #[test]
+    fn a_languages_helper_does_not_come_without_a_yes() {
         let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let work = |ok: bool| -> Work { let r = ran.clone(); Box::new(move |p, _, step| { assert_eq!(p.what(), "bash-ls"); step("Working…"); r.fetch_add(1, Ordering::SeqCst); if ok { Ok(()) } else { Err("no network".into()) } }) };
-        let e = start_with("bash-ls", work(true)).unwrap_err();
-        assert!(e.contains("is not installed on this machine (18 MB on disk, from npm: bash-lsp)"), "{e}");
-        assert_eq!((wanted(&e).map(|p| p.id), wanted("npm: not found").map(|p| p.id), state("bash-ls").state.as_str(), ran.load(Ordering::SeqCst)), (Some("bash-ls"), None, "none", 0));
-        allow(&["bash-ls"]).unwrap();
-        start_with("bash-ls", work(false)).unwrap();
-        assert_eq!(wait_for("bash-ls").error.as_deref(), Some("no network"));
-        start_with("bash-ls", work(true)).unwrap();
-        assert_eq!((wait_for("bash-ls").state.as_str(), ran.load(Ordering::SeqCst)), ("done", 2));
-        assert_eq!(book().have.get("bash-ls").map(String::as_str), Some("5.8.1"));
+        let work = |ok: bool| -> Work { let r = ran.clone(); Box::new(move |p, _, step| { assert_eq!(p.what(), "codelldb"); step("Working…"); r.fetch_add(1, Ordering::SeqCst); if ok { Ok(()) } else { Err("no network".into()) } }) };
+        let e = start_with("codelldb", work(true)).unwrap_err();
+        assert!(e.contains("is not installed on this machine (55 MB, 180 MB on disk, from GitHub: vadimcn)"), "{e}");
+        assert_eq!((wanted(&e).map(|p| p.id), wanted("npm: not found").map(|p| p.id), state("codelldb").state.as_str(), ran.load(Ordering::SeqCst)), (Some("codelldb"), None, "none", 0));
+        allow(&["codelldb"]).unwrap();
+        start_with("codelldb", work(false)).unwrap();
+        assert_eq!(wait_for("codelldb").error.as_deref(), Some("no network"));
+        start_with("codelldb", work(true)).unwrap();
+        assert_eq!((wait_for("codelldb").state.as_str(), ran.load(Ordering::SeqCst)), ("done", 2));
+        assert_eq!(book().have.get("codelldb").map(String::as_str), Some("1.12.3"));
         // a yes to an older version is no yes to this one
-        change(|b| { b.yes.insert("bash-ls".into(), "4.0.0".into()); }).unwrap();
-        assert!(!allowed("bash-ls") && permit("bash-ls").is_err() && permit("no-such-tool").is_err());
-        allow(&["bash-ls"]).unwrap();
-        remove("bash-ls").unwrap();
-        assert!(!allowed("bash-ls") && book().never.contains("sh"), "removed: not set up again, not asked for again by itself");
+        change(|b| { b.yes.insert("codelldb".into(), "4.0.0".into()); }).unwrap();
+        assert!(!allowed("codelldb") && permit("codelldb").is_err() && permit("no-such-tool").is_err());
+        allow(&["codelldb"]).unwrap();
+        remove("codelldb").unwrap();
+        assert!(!allowed("codelldb") && book().never.contains("c"), "removed: not set up again, not asked for again by itself");
+        // one that comes with Tern, removed, is not brought again; Install brings it back
+        remove("bash-ls").unwrap(); assert!(!allowed("bash-ls") && book().gone.contains("bash-ls") && !book().never.contains("sh")); allow(&["bash-ls"]).unwrap(); assert!(allowed("bash-ls"));
     }
 
     /// (0.18.2) The engine set up for the first time is the one that is used from then on; a new version of one changes no choice; the
@@ -532,9 +620,10 @@ mod tests {
         let e = gate(&root, "duckdb").unwrap_err(); assert_eq!(wanted(&e).map(|p| p.id), Some("duckdb"), "{e}");
         let cfg: crate::core::db::config::DbConn = serde_json::from_value(json!({"id": "d", "name": "d", "engine": "duckdb", "host": "x.duckdb"})).unwrap();
         assert_eq!(crate::core::db::ops::call_there(&root, &cfg, &crate::core::db::ops::DbOp::Connect).unwrap_err(), e, "the machine never hears of it");
-        std::fs::create_dir_all(home.dir.join("p")).unwrap(); std::fs::write(home.dir.join("p/a.css"), "a{}").unwrap();
-        let css = format!("{root}/p/a.css"); let format = || crate::core::files::formatters::format_there(&format!("{root}/p"), &css);
-        if remote::call(&css, "formatter_here", json!({"root": format!("{root}/p"), "path": css})).is_ok_and(|v| v.is_null()) { assert_eq!(wanted(&format().unwrap_err()).map(|p| p.id), Some("prettier")); }
+        std::fs::create_dir_all(home.dir.join("p")).unwrap(); std::fs::write(home.dir.join("p/a.php"), "<?php\n").unwrap();
+        let php = format!("{root}/p/a.php"); let format = || crate::core::files::formatters::format_there(&format!("{root}/p"), &php);
+        if remote::call(&php, "formatter_here", json!({"root": format!("{root}/p"), "path": php})).is_ok_and(|v| v.is_null()) { assert_eq!(wanted(&format().unwrap_err()).map(|p| p.id), Some("pint")); }
+        assert_eq!(gate(&root, "prettier"), Ok(()), "a general helper is no question there either");
         let q = ask(&root, "question", json!({"lang": "duckdb", "id": "duckdb"})).unwrap();
         assert_eq!((q["older"].as_bool(), q["parts"][0]["id"].as_str()), (Some(true), Some("duckdb")));
         assert_eq!(ask(&root, "question", json!({"lang": "php"})).unwrap()["parts"][0]["id"], "intelephense", "what that Tern would set up");
@@ -549,7 +638,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home.dir);
     }
 
-    /// **The owner's strictest rule:** no code downloads or installs a tool past this module. The compiler holds most of
+    /// No code downloads or installs a tool past this module. The compiler holds most of
     /// it (`http::download*`, `lsp_recipes::install` want a `Permit`); this looks for a new way
     /// around: a package manager or a downloader started from any other file. A place that only shows a command to the
     /// person, or runs the one they pressed in a terminal they see, is on the list with its reason.
@@ -559,7 +648,7 @@ mod tests {
         const KNOWN: &[(&str, &str)] = &[
             ("core/installs.rs", "the gate"),
             ("core/lsp_recipes.rs", "its package managers: `install` wants the Permit"),
-            ("core/browser.rs", "part of turning Claude's browser on, no extra"),
+            ("core/browser.rs", "part of turning the browser on a server on"),
             ("core/dap_adapters.rs", "recipes; the words of what to do by hand"),
             ("core/files/formatters.rs", "recipes"),
             ("core/update.rs", "Update Tern: the person's click"), ("core/server_svc.rs", "Tern Server's own update: asked for, or Settings' switch"),

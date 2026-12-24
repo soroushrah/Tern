@@ -37,7 +37,7 @@ const CODELLDB: &[Asset] = &[
 const JAVA_DEBUG: &[Asset] = &[Asset { os: "", arch: "", url: "https://repo1.maven.org/maven2/com/microsoft/java/com.microsoft.java.debug.plugin/0.53.1/com.microsoft.java.debug.plugin-0.53.1.jar", sha256: "4f4778d452a6a0665536f43ce4e32403a24be6593336b80dc85a322912859e24", pack: Pack::File, bin: "com.microsoft.java.debug.plugin-0.53.1.jar" }];
 
 /// One debugger: its id, its name, the launch.json `type`s it serves, how Tern sets it up (an lsp_recipes recipe,
-/// installed into Tern's debuggers folder, asked first: core/installs.rs).
+/// installed into Tern's debuggers folder, offered: core/installs.rs).
 #[derive(Clone, Copy, Debug)]
 pub struct Adapter { pub id: &'static str, pub label: &'static str, pub language: &'static str, pub types: &'static [&'static str], pub recipe: Recipe }
 pub const ADAPTERS: &[Adapter] = &[
@@ -90,7 +90,7 @@ pub fn path_for(root: &str) -> String { crate::core::runtimes::path_with(root, &
 /// How a debugger is started: its program and arguments (`{port}` is put in for a server), over stdio or TCP.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Launch { pub bin: PathBuf, pub args: Vec<String>, pub tcp: bool, pub label: String }
-/// Why a debugger cannot start yet: Tern can set it up (asked first), or the user must.
+/// Why a debugger cannot start yet: Tern can set it up (offered), or the user must.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Missing { Install { adapter: &'static str }, Manual(String) }
 
@@ -178,7 +178,7 @@ pub fn report(root: &str) -> Value {
     Value::Array(ADAPTERS.iter().map(|a| {
         let f = find(a.id, root);
         json!({"id": a.id, "label": a.label, "language": a.language, "found": f.as_ref().ok().map(|l| l.bin.to_string_lossy().to_string()),
-            "missing": match &f { Err(Missing::Manual(m)) => Some(m.clone()), Err(Missing::Install { .. }) => Some(format!("Not installed: asked first ({})", set_up_words(a.id))), Ok(_) => None }})
+            "missing": match &f { Err(Missing::Manual(m)) => Some(m.clone()), Err(Missing::Install { .. }) => Some(format!("Not installed ({})", set_up_words(a.id))), Ok(_) => None }})
     }).collect())
 }
 
@@ -749,7 +749,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// What is missing is said with what to do; the big set-ups are asked first; Delve needs Go.
+    /// What is missing is said with what to do; every set-up is offered; Delve needs Go.
     #[test]
     fn missing_debuggers_say_what_to_do() {
         let d = tmp("miss");
@@ -757,7 +757,7 @@ mod tests {
         assert!(matches!(find_in("go", &d, "/nonexistent"), Err(Missing::Manual(m)) if m.contains("Go is needed")));
         let bin = d.join("bin"); std::fs::create_dir_all(&bin).unwrap();
         { use std::os::unix::fs::PermissionsExt; for n in ["go", "dlv-not"] { let p = bin.join(n); std::fs::write(&p, "#!/bin/sh\n").unwrap(); std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); } }
-        assert!(matches!(find_in("go", &d, &bin.to_string_lossy()), Err(Missing::Install { adapter: "go" })), "Delve is built with go install: asked first");
+        assert!(matches!(find_in("go", &d, &bin.to_string_lossy()), Err(Missing::Install { adapter: "go" })), "Delve is built with go install: offered");
         { use std::os::unix::fs::PermissionsExt; let p = bin.join("dlv"); std::fs::write(&p, "#!/bin/sh\n").unwrap(); std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
         let l = find_in("go", &d, &bin.to_string_lossy()).unwrap();
         assert!(l.tcp && l.args.iter().any(|a| a == "--listen=127.0.0.1:{port}"), "the user's own dlv: dlv dap over TCP");

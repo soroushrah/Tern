@@ -3,7 +3,7 @@ use std::{fs, path::{Path, PathBuf}, process::Command};
 use crate::backend::extras::{home, full_path};
 use crate::core::installs;
 use crate::core::lsp_recipes::{servers_dir, Install, Recipe, NODE};
-/// (0.18.2) The formatters Tern can set up when a project has none, through core/installs.rs (asked first), into
+/// (0.18.2) The formatters Tern can set up when a project has none, through core/installs.rs (Prettier comes with Tern, the others are offered), into
 /// Tern's folder: never into the system or the person's Python. Python's is Ruff, the language helper's.
 pub const RECIPES: &[Recipe] = &[
     Recipe { id: "prettier", group: "prettier", language: "Prettier", label: "Prettier", bins: &[("prettier", &["--write"])], install: Install::Npm(&["prettier@3.10.3"]), runtime: Some(NODE), note: "" },
@@ -63,7 +63,7 @@ fn formatter_tool(ext: &str) -> Option<&'static str> {
     Some(match ext { "php" => "pint", "ts" | "tsx" | "js" | "jsx" | "mjs" | "json" | "css" | "scss" | "md" | "yml" | "yaml" | "html" | "vue" => "prettier", "py" => "ruff", "rs" => "rustfmt", _ => return None })
 }
 
-/// Format a file on this machine. Without a formatter: set up when the person said yes to it, else an error that says
+/// Format a file on this machine. Without a formatter: set up when it may be, else an error that says
 /// what is missing (`installs::wanted` finds the tool in it, and the window offers Install).
 pub async fn format_file(root: String, path: String) -> Result<String, String> {
     let ext = Path::new(&path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -98,7 +98,7 @@ pub fn formatter_name(root: String, path: String) -> Option<String> {
 
 #[cfg(test)]
 mod install_tests {
-    /// (0.18.2) Reformat Code without a formatter here says what is missing; it installs none by itself.
+    /// (0.18.2) Reformat Code without a formatter that is offered says what is missing.
     #[test]
     fn reformat_never_installs_a_formatter_by_itself() {
         let d = std::env::temp_dir().join(format!("tern-fmt-ask-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
