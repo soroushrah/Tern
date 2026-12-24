@@ -689,7 +689,7 @@ impl Workspace {
     }
     /// After a file is written: tell its language server, and reformat it when "Reformat on save" is on (an explicit ⌘S).
     pub fn saved_file(&mut self, path: &str, explicit: bool, cx: &mut Context<Self>) {
-        if let (Some(root), Some(info)) = (self.project().map(|p| p.root.clone()), crate::core::lsp::lang_info(path)) { if let Some(s) = self.lsp.servers.lock().unwrap().get(&format!("{root}::{}", info.group)) { s.saved(path); } }
+        if let (Some(root), Some(info)) = (self.project().map(|p| p.root.clone()), crate::core::lsp::lang_info(path)) { let s = self.lsp.servers.lock().unwrap().get(&format!("{root}::{}", info.group)).cloned(); if let Some(s) = s { s.saved(path); } }
         // (0.9.1) imports organized first when Settings → Editor says so (then reformatted: ui/runui.rs)
         // and a file Tern has no formatter for (Go, C, Java…) is formatted by its language helper and saved again
         if explicit && crate::ui::runui::after_save_here(path, self.saved.settings.organize_imports_on_save, self.saved.settings.format_on_save) { self.runx.organize.push(path.to_string()); }

@@ -23,7 +23,9 @@ fn shown(window: &Window) -> Shown {
     // (a spinner's place is the same whatever its step; its turn is not compared)
     for q in &s.monochrome_sprites { v.push((r(&q.bounds), h(3, &[format!("{:?}{:?}{:?}", q.tile.tile_id, q.color, cut(&q.bounds, &q.content_mask.bounds))]))); }
     for q in &s.subpixel_sprites { v.push((r(&q.bounds), h(4, &[format!("{:?}{:?}{:?}", q.tile.tile_id, q.color, cut(&q.bounds, &q.content_mask.bounds))]))); }
-    for q in &s.polychrome_sprites { v.push((r(&q.bounds), h(5, &[format!("{:?}{:?}", q.tile.tile_id, q.opacity)]))); }
+    // (nor is the frame of a picture that moves)
+    let moves = crate::ui::picture::MOVES.with(|m| m.get());
+    for q in &s.polychrome_sprites { v.push((r(&q.bounds), h(5, &[format!("{:?}{:?}", (!moves).then_some(q.tile.tile_id), q.opacity)]))); }
     v.sort_unstable();
     v
 }

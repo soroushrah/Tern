@@ -3,7 +3,7 @@
 use crate::ui::shell::Workspace;
 use crate::uitests::*;
 use crate::ui::{picture::Pic, pics::{self, Key}};
-use gpui_kit::{AnyWindowHandle, Bounds, Entity, Pixels, TestAppContext, px};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, Entity, Pixels, TestAppContext, px};
 use serde_json::json;
 
 /// A picture of this size, as a message has it.
@@ -137,4 +137,61 @@ fn pictures_out_of_view_are_let_go(cx: &mut TestAppContext) {
     cx.update(|_| pics::let_go_over(0)); assert_eq!(pics::held(), (n, b), "in view: they stay");
     to(cx, false); rounds(cx, h, 6); cx.update(|_| pics::let_go_over(0)); assert_eq!(pics::held(), (0, 0), "out of view: they go");
     to(cx, true); rounds(cx, h, 15); assert!(pics::held().0 >= 1); assert_eq!(at("pic-0-0"), was);
+}
+
+/// A picture whose size is known and that is not decoded: scrolled to, it is there after the one drawing it asks for, also when
+/// its size is looked at again in that same drawing (the file is as it was: that says nothing).
+#[gpui_kit::test]
+fn a_picture_scrolled_to_comes_by_itself(cx: &mut TestAppContext) {
+    let d = folder("jump"); let p = save(&d.join("one.png"), 300, 200); let key = Key::File(p.clone().into());
+    let mut m = vec![json!({"kind": "user", "text": "look"}), json!({"kind": "text", "text": format!("![p]({p})")})]; for i in 0..60 { m.push(json!({"kind": "text", "text": format!("line {i}\n\nand more\n\nand more")})); }
+    let (h, ws) = open(cx, state(json!(m), json!({}))); let to = |cx: &mut TestAppContext, top: bool| cx.update(|cx| ws.update(cx, |w, cx| { let s = &w.panes_ui["s"].scroller; s.update(cx, |s, cx| if top { s.scroll_to_item(0, cx) } else { s.scroll_to_end(cx) }); cx.notify(); }));
+    // seen once, then let go
+    to(cx, true); wait_for(cx, h, "the picture", |cx| cx.update(|_| here(&p))); to(cx, false); rounds(cx, h, 6); cx.update(|_| pics::let_go_over(0)); assert!(!here(&p) && cx.update(|_| pics::size_of(&key)).is_some());
+    std::thread::sleep(std::time::Duration::from_millis(400)); cx.update(|_| { pics::test_pump(); }); std::thread::sleep(std::time::Duration::from_millis(300));
+    // one drawing: what it asked for comes, and says that there is something to draw
+    to(cx, true); clear_probes(); cx.update_window(h, |_, window, cx| crate::uihands::Hands::app_frame(window, cx)).unwrap();
+    let mut told = false; for _ in 0..200 { std::thread::sleep(std::time::Duration::from_millis(5)); told |= cx.update(|_| pics::test_pump()); if told { break } }
+    assert!(told && here(&p)); let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A picture that moves (a GIF) moves: in an answer, in a message, and it stands still out of view.
+#[gpui_kit::test]
+fn a_moving_picture_moves(cx: &mut TestAppContext) {
+    use base64::Engine; let d = folder("gif"); let mut b = vec![];
+    { let mut e = image::codecs::gif::GifEncoder::new(&mut b); e.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap(); for c in [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]] { e.encode_frame(image::Frame::from_parts(image::RgbaImage::from_pixel(120, 80, image::Rgba(c)), 0, 0, image::Delay::from_numer_denom_ms(30, 1))).unwrap(); } }
+    let p = d.join("a.gif"); std::fs::write(&p, &b).unwrap(); let p = p.to_string_lossy().to_string(); let url = format!("data:image/gif;base64,{}", base64::engine::general_purpose::STANDARD.encode(&b));
+    let (h, _ws) = open(cx, state(json!([{"kind": "user", "text": "look", "images": [url]}, {"kind": "text", "text": format!("A\n\n![p]({p})\n\nB")}]), json!({})));
+    cx.update_window(h, |_, window, _| window.activate_window()).unwrap(); wait_for(cx, h, "both", |cx| cx.update(|_| here(&p) && pics::held().0 == 2)); rounds(cx, h, 2);
+    let (a, u) = (apics()[0].1, at("pic-0-0"));
+    // which of its pictures is drawn there
+    let tile = |cx: &mut TestAppContext, at: Bounds<Pixels>| cx.update_window(h, |_, window, _| { let k = window.scale_factor(); window.rendered_scene().polychrome_sprites.iter().filter(|q| at.contains(&gpui_kit::point(px((q.bounds.origin.x.as_f32() + q.bounds.size.width.as_f32() / 2.) / k), px((q.bounds.origin.y.as_f32() + q.bounds.size.height.as_f32() / 2.) / k)))).map(|q| format!("{:?}", q.tile.tile_id)).collect::<Vec<_>>().join(" ") }).unwrap();
+    let (mut seen, mut seen_u) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    // (nothing but the picture itself asks for the next drawing)
+    for _ in 0..30 { std::thread::sleep(std::time::Duration::from_millis(35)); cx.update_window(h, |_, window, cx| crate::uihands::Hands::app_frame(window, cx)).unwrap(); cx.run_until_parked(); seen.insert(tile(cx, a)); seen_u.insert(tile(cx, u)); }
+    assert_eq!((seen.len(), seen_u.len()), (3, 3), "{seen:?} {seen_u:?}"); let _ = std::fs::remove_dir_all(&d);
+}
+
+/// While Claude writes: what comes after a picture or a diagram is on screen as it comes, each word with one drawing, and so is a text that joins the line
+/// above it.
+#[gpui_kit::test]
+fn text_after_a_picture_comes_as_it_is_written(cx: &mut TestAppContext) {
+    use crate::core::engine::EngineEv; let d = folder("stream"); let p = save(&d.join("one.png"), 90, 60);
+    let (h, ws) = open(cx, state(json!([{"kind": "user", "text": "look"}]), json!({})));
+    let line = |v: serde_json::Value| EngineEv::Line(v.to_string()); let say = |cx: &mut TestAppContext, e: EngineEv| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.on_engine("s".into(), e, window, cx))).unwrap(); };
+    let delta = |t: &str| line(json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": t}}}));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Working; cx.notify(); }));
+    say(cx, line(json!({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}})));
+    let mut all = String::new();
+    // (as the app draws, without building the window from scratch: that would hide what came late)
+    frame(cx, h);
+    for t in ["First ", "words.", "\n\n", &format!("![p]({p})"), "\n", "\nAfter ", "the ", "picture.", "\n\n```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"50\" height=\"40\"/>\n", "```\n", "\nAfter ", "the ", "drawing.\n\n", &format!("![q]({p})\n"), "joined ", "to it"] {
+        let built = || crate::ui::parts::BUILT.with(|b| b.borrow().iter().filter(|x| x.0.1 == crate::ui::parts::Part::Talk).map(|x| *x.1).sum::<u64>()); let was = built();
+        all.push_str(t); say(cx, delta(t)); for _ in 0..3 { cx.run_until_parked(); cx.update_window(h, |_, window, cx| crate::uihands::Hands::app_frame(window, cx)).unwrap(); }
+        let last = all.rsplit("\n\n").next().unwrap().trim(); if last.starts_with(['!', '`']) || last.is_empty() { continue }
+        let said = cx.update(|cx| crate::ui::chat::rows::drawn_text("s", 1, cx)); assert!(said.ends_with(last), "after {t:?}: {said:?}");
+        // (a word more is one drawing, also after a picture)
+        if !t.contains('\n') && !last.starts_with(t.trim()) { assert_eq!(built() - was, 1, "after {t:?}"); }
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }

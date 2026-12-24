@@ -1337,3 +1337,11 @@ When a new bug is reported and fixed, add it here in the same change.
 307. **A key that changes nothing for the ▶ marks reads nothing again** (0.18.1), and a commit during a comparison is seen without a
     drawing. Tests: `an_edit_that_says_the_same_changes_nothing`, `a_key_in_a_plain_line_reads_no_marks_again`,
     `a_commit_during_a_comparison_is_seen`.
+308. **An answer of a language server and an edit never wait for each other** (0.18.1): the locks of a server are taken in one order
+    (`core/lsp.rs`), none held in the head of an `if let` or `match` while another is taken. Who waits for a server that ended
+    hears it at once. Tests: `an_answer_during_an_edit_stops_nobody`, `who_waits_for_a_server_that_ended_hears_it`.
+309. **A picture scrolled to comes by itself, and one that moves moves** (0.18.1): it stayed blank until the next drawing when its
+    size was looked at in the same one, and a GIF in an answer stood still. Tests: `a_picture_scrolled_to_comes_by_itself` (with
+    one drawing: more of them hide it), `a_moving_picture_moves`.
+310. **A word after a picture or a diagram is one drawing** (0.18.1), as in a plain text, while Claude writes: the whole message was
+    read again for each. Test: `text_after_a_picture_comes_as_it_is_written`.

@@ -165,6 +165,12 @@ fn segments(text: &str) -> Vec<Seg> {
     if !md.trim().is_empty() || out.is_empty() { out.push(Seg::Md(md)); }
     out
 }
+/// The parts a message is drawn as: how many, and all of them but the text at its end (more is said there).
+fn shape(segs: &[Seg]) -> u64 {
+    use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); segs.len().hash(&mut h);
+    for (i, s) in segs.iter().enumerate() { match s { Seg::Md(m) => { 0.hash(&mut h); if i + 1 < segs.len() { m.hash(&mut h); } } Seg::Rich(k, c) => (1, k, c).hash(&mut h), Seg::Pic(p) => (2, &p.alt, &p.uri, &p.link).hash(&mut h) } }
+    h.finish()
+}
 #[derive(Clone)]
 enum RichState { Pending, Image(std::sync::Arc<gpui_kit::Image>, String), Err(String) }
 thread_local! {
@@ -222,7 +228,7 @@ pub fn rich_block(t: &Theme, kind: &'static str, code: &str, id: &str) -> AnyEle
         .into_any_element()
 }
 pub fn markdown(id: ElementId, text: &str, t: &Theme, size: f32, cx: &mut App) -> AnyElement {
-    let segs = segments(text);
+    let segs = segments(text); if format!("{id}").ends_with(":md") { MD_SHAPES.with(|m| m.borrow_mut().insert(format!("{id}"), shape(&segs))); }
     if segs.iter().any(|s| !matches!(s, Seg::Md(_))) {
         let sid = format!("{id}");
         return div().w_full().flex().flex_col().gap(px(10.)).children(segs.into_iter().enumerate().map(|(i, s)| match s {
@@ -236,6 +242,8 @@ pub fn markdown(id: ElementId, text: &str, t: &Theme, size: f32, cx: &mut App) -
 thread_local! {
     /// Each reply's text view, kept while it is on screen (a reply streaming in is extended, not re-parsed).
     static MD_STATES: std::cell::RefCell<HashMap<String, (gpui_kit::Entity<gpui_component::text::TextViewState>, String, u64, String)>> = Default::default();
+    /// What each reply was drawn as (`shape`).
+    static MD_SHAPES: std::cell::RefCell<HashMap<String, u64>> = Default::default();
     static MD_FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The chat search: matches are painted in place.
     pub static FIND_Q: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
@@ -244,7 +252,7 @@ thread_local! {
 /// scrolled out of view, it came back empty, then suddenly tall, and the chat jumped to its start). Only when there are
 /// very many are the ones not drawn for the longest let go.
 pub fn md_new_frame() {
-    MD_FRAME.with(|f| f.set(f.get() + 1));
+    MD_FRAME.with(|f| f.set(f.get() + 1)); MD_SHAPES.with(|m| { let mut m = m.borrow_mut(); if m.len() > 4000 { m.clear(); } });
     MD_STATES.with(|m| { let mut m = m.borrow_mut(); if m.len() > 4000 { let mut ages: Vec<u64> = m.values().map(|v| v.2).collect(); ages.sort_unstable(); let cut = ages[m.len() - 3000]; m.retain(|_, v| v.2 >= cut); } });
 }
 /// Whether a message's text is laid out: a long text is parsed in the background, and until then it has no height.
@@ -253,13 +261,21 @@ pub fn row_ready(sid: &str, idx: usize, cx: &App) -> bool {
     MD_STATES.with(|m| { let m = m.borrow(); ["md", "u"].iter().all(|k| m.get(&format!("{sid}:{idx}:{k}")).is_none_or(|(st, src, _, _)| src.trim().is_empty() || !st.read(cx).rendered_text().as_str().is_empty())) })
 }
 /// What Claude just said in message `idx`: its text view on screen gets it now, outside a drawing. The view reads it in
-/// the background and has the conversation drawn when it is there: nothing else needs to. False: it has no view yet.
+/// the background and has the conversation drawn when it is there: nothing else needs to. False: it has no view yet, or the
+/// message is not made of the same parts any more (a picture or a diagram came to stand between its texts): to be drawn.
 pub fn md_said(sid: &str, idx: usize, text: &str, cx: &mut App) -> bool {
-    let Some((st, old)) = MD_STATES.with(|m| m.borrow().get(&format!("{sid}:{idx}:md")).map(|x| (x.0.clone(), x.1.clone()))) else { return false };
+    let id = format!("{sid}:{idx}:md"); let segs = segments(text); if MD_SHAPES.with(|m| m.borrow().get(&id).copied()) != Some(shape(&segs)) { return false }
+    // (what comes is at its end: the last text's view)
+    let n = segs.len(); let Some(Seg::Md(text)) = segs.last() else { return true }; let id = if n == 1 { id } else { format!("{id}-{}", n - 1) };
+    let Some((st, old)) = MD_STATES.with(|m| m.borrow().get(&id).map(|x| (x.0.clone(), x.1.clone()))) else { return false };
     let new = limit_pictures(&link_files(text)).into_owned(); if old == new { return true }
     st.update(cx, |s, cx| s.set_text(&new, cx));
-    MD_STATES.with(|m| if let Some(x) = m.borrow_mut().get_mut(&format!("{sid}:{idx}:md")) { x.1 = new; if !x.3.is_empty() { x.3 = "\0".into(); } /* (what is searched is marked again) */ });
+    MD_STATES.with(|m| if let Some(x) = m.borrow_mut().get_mut(&id) { x.1 = new; if !x.3.is_empty() { x.3 = "\0".into(); } /* (what is searched is marked again) */ });
     true
+}
+/// (tests) What the texts of message `idx` that the last frame drew say, one after the other.
+#[cfg(test)] pub fn drawn_text(sid: &str, idx: usize, cx: &App) -> String {
+    let (f, id) = (MD_FRAME.with(|f| f.get()), format!("{sid}:{idx}:md")); MD_STATES.with(|m| { let m = m.borrow(); let mut v: Vec<(usize, String)> = m.iter().filter(|(k, x)| k.starts_with(&id) && x.2 == f).map(|(k, x)| (k[id.len()..].trim_start_matches('-').parse().unwrap_or(0), x.0.read(cx).rendered_text().as_str().trim().to_string())).collect(); v.sort(); v.into_iter().map(|x| x.1).collect::<Vec<_>>().join("\n") })
 }
 /// (`ui/measure.rs`) The text of message `idx` is on screen.
 #[cfg(feature = "measure")]

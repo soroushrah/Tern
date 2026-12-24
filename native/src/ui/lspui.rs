@@ -427,7 +427,8 @@ impl Workspace {
                 // a server (started again) runs: every open file of its project and language is opened in it, so
                 // its errors show and its answers know them (a tab opened before it stopped included)
                 if st == Status::Running {
-                    if let (Some((root, group)), Some(srv)) = (key.rsplit_once("::"), self.lsp.servers.lock().unwrap().get(&key).cloned()) {
+                    let srv = self.lsp.servers.lock().unwrap().get(&key).cloned();
+                    if let (Some((root, group)), Some(srv)) = (key.rsplit_once("::"), srv) {
                         let pre = format!("{}/", root.trim_end_matches('/'));
                         for (p, d) in self.editors.docs.iter().filter(|(p, _)| p.starts_with(&pre)) { if let Some(i) = lsp::lang_info(p).filter(|i| i.group == group).or_else(|| lsp::extra_info(root, p).into_iter().find(|i| i.group == group)) { srv.sync(p, i.lang_id, &d.state.read(cx).text().to_string());
                             // (0.9.1) its inlay hints, now that it runs

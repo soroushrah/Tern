@@ -47,6 +47,8 @@ fn svg_size(start: &[u8]) -> Option<(f32, f32)> {
     match (n(of("width")), n(of("height")), b.as_slice()) { (Some(w), Some(h), _) => Some((w, h)), (Some(w), None, [_, _, bw, bh]) => Some((w, w * bh / bw)), (None, Some(h), [_, _, bw, bh]) => Some((h * bw / bh, h)), (_, _, [_, _, bw, bh]) => Some((*bw, *bh)), _ => None }
 }
 
+/// (tests) A picture that moves was drawn: which of its frames is drawn depends on the time.
+#[cfg(test)] thread_local! { pub static MOVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 /// A picture in its box (`picture`).
 pub struct Picture { im: Pic, w: Pixels, h: Pixels, grow: bool, part: Option<f32>, round: Pixels, whole: bool, #[cfg(test)] name: String }
 /// As large as there is room (a side of `picture`).
@@ -94,7 +96,11 @@ impl Element for Picture {
             Pic::Ready(i) => { if !self.whole && let Some(r) = i.clone().use_render_image(window, cx) { crate::ui::pics::drawing(i, &r, cx); } ImageSource::Image(i.clone()) }
         };
         if at.size.width <= px(0.) || at.size.height <= px(0.) { return None }
-        let mut e = gpui_kit::img(of).w(at.size.width).h(at.size.height).object_fit(ObjectFit::Contain).rounded(self.round).into_any_element();
+        // (one that moves: the toolkit keeps where it is by an id; out of view it stands still)
+        let moves = match &of { ImageSource::Render(r) => Some(r.clone()), ImageSource::Image(i) => i.clone().get_render_image(window, cx), _ => None }.filter(|r| r.frame_count() > 1 && see.intersects(&at)).map(|r| r.id.0);
+        #[cfg(test)] if moves.is_some() { MOVES.with(|m| m.set(true)); }
+        let e = gpui_kit::img(of).w(at.size.width).h(at.size.height).object_fit(ObjectFit::Contain).rounded(self.round);
+        let mut e = match moves { Some(n) => gpui_kit::InteractiveElement::id(e, ("moves", n)).into_any_element(), None => e.into_any_element() };
         e.prepaint_as_root(at.origin, at.size.into(), window, cx); Some(e)
     }
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), e: &mut Option<AnyElement>, window: &mut Window, cx: &mut App) { if let Some(e) = e { e.paint(window, cx); } }

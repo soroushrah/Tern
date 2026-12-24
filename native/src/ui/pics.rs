@@ -24,10 +24,10 @@ pub const TALL: f32 = 420.;
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Key { Data(u64, bool), File(PathBuf), Web(Arc<str>) }
 enum State { /** not decoded: not asked for yet, or let go */ No, Here(Arc<RenderImage>), /** the toolkit decodes it (a drawing) */ Drawing(Arc<Image>, Arc<RenderImage>), /** no picture Tern draws */ Never }
-struct Kept { state: State, size: Option<Size<Pixels>>, /** the file when its size was read, and when the picture was */ stamp: String, drawn: String, looked: Option<Instant>, reading: bool, bytes: usize, seen: HashMap<EntityId, u64>, last: u64 }
-impl Kept { fn new() -> Self { Kept { state: State::No, size: None, stamp: String::new(), drawn: String::new(), looked: None, reading: false, bytes: 0, seen: HashMap::new(), last: 0 } } }
+struct Kept { state: State, size: Option<Size<Pixels>>, /** the file when its size was read, and when the picture was */ stamp: String, drawn: String, looked: Option<Instant>, /** its size is looked at; it is read to be drawn */ looking: bool, reading: bool, bytes: usize, seen: HashMap<EntityId, u64>, last: u64 }
+impl Kept { fn new() -> Self { Kept { state: State::No, size: None, stamp: String::new(), drawn: String::new(), looked: None, looking: false, reading: false, bytes: 0, seen: HashMap::new(), last: 0 } } }
 #[cfg(not(test))] fn arrived() -> Vec<Got> { GOT.with(|g| std::mem::take(&mut *g.lock().unwrap_or_else(|e| e.into_inner()))) }
-struct Got { key: Key, stamp: String, /** None: as it was */ new: Option<(Option<Size<Pixels>>, Option<Arc<RenderImage>>, bool)> }
+struct Got { key: Key, stamp: String, /** only its size was asked for */ look: bool, /** None: as it was */ new: Option<(Option<Size<Pixels>>, Option<Arc<RenderImage>>, bool)> }
 /// What was read and is not taken in yet (the window's thread has it; a test's threads each have their own).
 type Inbox = Arc<Mutex<Vec<Got>>>;
 thread_local! { static GOT: Inbox = Default::default(); }
@@ -55,7 +55,7 @@ impl Shelf {
     fn take_in(&mut self, got: Vec<Got>) {
         for g in got {
             let Some(k) = self.kept.get_mut(&g.key) else { continue };
-            (k.reading, k.looked, k.stamp) = (false, Some(Instant::now()), g.stamp);
+            if g.look { k.looking = false; } else { k.reading = false; } (k.looked, k.stamp) = (Some(Instant::now()), g.stamp);
             let Some((size, im, never)) = g.new else { continue };
             if size.is_some() || never { k.size = size; }
             // (only its size: the picture that is here stays until the new one is read, where it is drawn)
@@ -78,7 +78,7 @@ impl Shelf {
             }
         }
         // (what is known of a picture is small, but not for ever)
-        if self.kept.len() > 4000 { let old: Vec<Key> = self.kept.iter().filter(|(_, k)| k.bytes == 0 && !k.reading && !self.in_view(k)).map(|x| x.0.clone()).collect(); for k in old { self.kept.remove(&k); } }
+        if self.kept.len() > 4000 { let old: Vec<Key> = self.kept.iter().filter(|(_, k)| k.bytes == 0 && !k.reading && !k.looking && !self.in_view(k)).map(|x| x.0.clone()).collect(); for k in old { self.kept.remove(&k); } }
         let draws = &self.draws; for k in self.kept.values_mut() { if k.seen.len() > 8 { k.seen.retain(|v, _| draws.contains_key(v)); } }
     }
 }
@@ -147,15 +147,15 @@ fn file_format(p: &Path) -> Option<ImageFormat> { Some(match p.extension()?.to_s
 /// A file looked at: read only when it changed, or when it is to be drawn and is not here. Without `draw`: only its size.
 fn read_file(p: PathBuf, had: Option<String>, draw: Option<gpui_kit::SvgRenderer>) -> Got {
     let key = Key::File(p.clone()); let p = if p.to_string_lossy().contains('%') && !p.exists() { PathBuf::from(crate::core::opener::percent_decode(&p.to_string_lossy())) } else { p };
-    let stamp = crate::core::memo::stamp(&[&p]);
-    if had.as_deref() == Some(&stamp) { return Got { key, stamp, new: None } }
+    let (stamp, look) = (crate::core::memo::stamp(&[&p]), draw.is_none());
+    if had.as_deref() == Some(&stamp) { return Got { key, stamp, look, new: None } }
     let r = (|| { use std::io::Read;
         let f = file_format(&p)?; let mut o = std::fs::File::open(&p).ok()?; if !o.metadata().ok()?.is_file() || o.metadata().ok()?.len() as usize > FILE_MOST { return None }
         let mut b = vec![]; o.by_ref().take(picture::HEAD as u64).read_to_end(&mut b).ok()?; let mut own = picture::size_in(f, &b);
         if draw.is_some() || own.is_none() { o.read_to_end(&mut b).ok()?; own = own.or_else(|| picture::size_in(f, &b)); }
         let Some(svg) = draw else { return Some((own, None, false)) };
         let im = decode(f, b, own, false, svg)?; Some((own, Some(im), false)) })();
-    Got { key, stamp, new: Some(r.unwrap_or((None, None, true))) }
+    Got { key, stamp, look, new: Some(r.unwrap_or((None, None, true))) }
 }
 
 // ------------------------------------------------------------------------------------------- asking
@@ -169,7 +169,7 @@ pub fn of_url(url: &str, answer: bool, cx: &App) -> Option<Pic> {
     let state = state?;
     if go { let (u, svg) = (url.to_string(), cx.svg_renderer()); later(move || {
         use base64::Engine; let im = url_parts(&u).and_then(|(f, b)| decode(f, base64::engine::general_purpose::STANDARD.decode(b).ok()?, size, !answer, svg));
-        let own = size.or_else(|| im.as_ref().map(|i| { let s = i.size(0); gpui_kit::size(px(s.width.0 as f32), px(s.height.0 as f32)) })); let never = im.is_none(); Got { key, stamp: String::new(), new: Some((own, im, never)) } }); }
+        let own = size.or_else(|| im.as_ref().map(|i| { let s = i.size(0); gpui_kit::size(px(s.width.0 as f32), px(s.height.0 as f32)) })); let never = im.is_none(); Got { key, stamp: String::new(), look: false, new: Some((own, im, never)) } }); }
     Some(match state { Some(i) => Pic::Small(i, size.unwrap_or_default()), None => Pic::Soon(size) })
 }
 /// The whole picture of a message.
@@ -179,7 +179,7 @@ pub fn whole(url: &str) -> Option<Arc<Image>> { use base64::Engine; let (f, b) =
 pub fn size_of(key: &Key) -> Option<Option<Size<Pixels>>> {
     let (r, go) = SHELF.with(|s| { let mut s = s.borrow_mut(); s.take(); let k = s.kept.entry(key.clone()).or_insert_with(Kept::new);
         // (a file is looked at again when it is drawn again)
-        let go = matches!(key, Key::File(_)) && !k.reading && k.looked.is_none_or(|t| t.elapsed() > Duration::from_millis(250)); if go { k.reading = true; }
+        let go = matches!(key, Key::File(_)) && !k.looking && !k.reading && k.looked.is_none_or(|t| t.elapsed() > Duration::from_millis(250)); if go { k.looking = true; }
         // (one that changed is read whole again only where it is drawn)
         (if matches!(k.state, State::Never) { Some(None) } else { k.size.map(Some) }, go.then(|| k.looked.map(|_| k.stamp.clone()))) });
     if let (Some(had), Key::File(p)) = (go, key) { let p = p.clone(); later(move || read_file(p, had, None)); }
@@ -202,18 +202,23 @@ pub fn source_of(uri: &gpui_kit::SharedUri) -> gpui_kit::ImageSource {
 /// The picture itself, for a place in view or nearly. None: being read. Some(None): it cannot be drawn.
 pub fn want(key: &Key, cx: &mut App) -> Option<Option<Arc<RenderImage>>> {
     let (r, go) = SHELF.with(|s| { let mut s = s.borrow_mut(); s.take(); let k = s.kept.entry(key.clone()).or_insert_with(Kept::new);
+        // (also while its size is looked at: that says nothing when the file is as it was, and nothing would draw it)
         let here = !matches!(k.state, State::No); // (`size_of` found that the file was written again: now)
         let old = k.stamp != k.drawn || k.looked.is_none_or(|t| t.elapsed() > Duration::from_millis(250));
+        // (its size comes first, which has it drawn again: without one, all of an answer's pictures are in one place, in view)
+        let sized = k.size.is_some() || k.looked.is_some() || !matches!(key, Key::File(_));
+        if !sized { s.mark(key); return (None, Err(())) }
         let go = !k.reading && (!here || old && matches!(key, Key::File(_))); if go { k.reading = true; }
         let r = match &k.state { State::Here(i) => Some(Some(i.clone())), State::Never => Some(None), _ => None };
-        let had = go.then(|| here.then(|| k.drawn.clone())); s.mark(key); (r, had) });
+        let had = go.then(|| here.then(|| k.drawn.clone())); s.mark(key); (r, Ok(had)) });
+    let Ok(go) = go else { size_of(key); return None };
     if let Some(had) = go { let svg = cx.svg_renderer(); match key {
         Key::File(p) => { let p = p.clone(); later(move || read_file(p, had, Some(svg))); }
         Key::Web(u) => { use gpui_kit::http_client::HttpClient as _; let to_here = GOT.with(|g| g.clone()); let (u, key) = (u.clone(), key.clone()); let get = cx.http_client().get(&u, ().into(), true); let told = super::chat::rows::RICH_READY.with(|r| r.borrow().clone());
             cx.background_executor().spawn(async move { use futures::AsyncReadExt as _;
                 let body = async { let mut r = get.await.ok()?; if !r.status().is_success() { return None } let mut b = vec![]; r.body_mut().read_to_end(&mut b).await.ok()?; Some(b) }.await;
                 let r = body.and_then(|b| { let f = format_of(&b); let own = picture::size_in(f, &b); let im = decode(f, b, own, false, svg)?; let s = im.size(0); Some((own.or(Some(size(px(s.width.0 as f32), px(s.height.0 as f32)))), Some(im), false)) });
-                came(Got { key, stamp: String::new(), new: Some(r.unwrap_or((None, None, true))) }, &to_here, told); }).detach(); }
+                came(Got { key, stamp: String::new(), look: false, new: Some(r.unwrap_or((None, None, true))) }, &to_here, told); }).detach(); }
         Key::Data(..) => {} } }
     settle(cx); r
 }
