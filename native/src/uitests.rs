@@ -9446,6 +9446,10 @@ fn the_waiting_window_quits_with_its_keys(cx: &mut TestAppContext) {
     cx.update(|cx| crate::app::waiting_menu(cx, move |_| q.set(q.get() + 1)));
     let h: gpui_kit::AnyWindowHandle = cx.add_window(|_, _| crate::app::Waiting).into();
     press(cx, h, "cmd-q"); assert_eq!(quit.get(), 1);
+    // Tern itself opens then, in the same program: its own ⌘Q answers, and asks while database changes are not committed
+    cx.update(crate::app::app_menu); let (h, ws) = open(cx, state(json!([]), json!({}))); frame(cx, h);
+    cx.update(|cx| { let w = ws.downgrade(); cx.set_global(crate::ui::shell::WsHandle(w)); ws.update(cx, |w, _| w.db.tx.insert("c".into(), (false, 2))); });
+    press(cx, h, "cmd-q"); assert_eq!(quit.get(), 1, "the waiting window's Quit does not answer any more"); assert!(cx.read(|cx| ws.read(cx).db.confirm.as_ref().is_some_and(|c| c.title == "2 changes not committed")), "asked, nothing is lost");
 }
 
 /// Add Package…: the name, Dev dependency, and the manager's own command in a terminal tab; the scripts of an open

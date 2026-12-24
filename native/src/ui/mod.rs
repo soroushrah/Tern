@@ -18,6 +18,7 @@ pub mod gitgutter;
 pub mod snippetsui;
 pub mod terminal;
 pub mod termclose;
+pub mod projclose;
 pub mod termsurface;
 pub mod overlays;
 pub mod search;

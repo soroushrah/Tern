@@ -817,7 +817,7 @@ fn closing_a_project_saves_its_files_and_never_drops_work(cx: &mut TestAppContex
     frame(cx, h);
     click(cx, h, "pclose-p2"); frame(cx, h);
     assert!(drawn("close-confirm"), "asked: Close “proj2”?");
-    assert!(cx.read(|cx| ws.read(cx).wins.close_ask.as_ref().is_some_and(|a| a.1.contains("Claude is working in “Busy one”"))));
+    assert!(cx.read(|cx| ws.read(cx).wins.close_ask.as_ref().is_some_and(|a| a.running == [("Busy one".to_string(), "Claude is working".to_string())])));
     click(cx, h, "close-cancel"); frame(cx, h);
     assert!(cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.id == "p2")), "Cancel: it stays open, as it was");
     click(cx, h, "pclose-p2"); frame(cx, h); click(cx, h, "close-confirm"); frame(cx, h);
@@ -833,6 +833,24 @@ fn closing_a_project_saves_its_files_and_never_drops_work(cx: &mut TestAppContex
     assert!(!cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.id == "p3")), "p3 closed");
     assert!(cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.root == r)), "and the new project opened in its place");
     let _ = std::fs::remove_dir_all(&r);
+    for r in roots { let _ = std::fs::remove_dir_all(r); }
+}
+/// (0.18.1) The unsaved file of the split's other group is saved too (only the group in use was), and a file that needs
+/// the person keeps the project and everything in it.
+#[gpui_kit::test]
+fn closing_a_project_saves_the_files_of_every_editor_group(cx: &mut TestAppContext) {
+    let (st, roots) = three_projects("closegroups");
+    let (h, ws) = open(cx, st);
+    let (a, b) = (format!("{}/f0.txt", roots[0]), format!("{}/f1.txt", roots[0]));
+    std::fs::write(&b, "1").unwrap();
+    for f in [&a, &b] { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(f, window, cx); let st = w.editors.docs.get(f).unwrap().state.clone(); st.update(cx, |s, cx| s.set_value("kept", window, cx)); })).unwrap(); frame(cx, h); }
+    cx.update(|cx| ws.update(cx, |w, cx| { let p = w.saved.projects.iter_mut().find(|p| p.id == "p1").unwrap(); crate::core::editx::split_open(p, false, &[]).unwrap(); assert_eq!(crate::core::editx::group_count(p), 2); cx.notify(); }));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.editx_focus_group(0, window, cx); w.close_tab(&b, cx); })).unwrap(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let st = w.editors.docs.get(&b).expect("the other group shows it").state.clone(); st.update(cx, |s, cx| s.set_value("kept there", window, cx)); })).unwrap();
+    click(cx, h, "pclose-p1");
+    assert_eq!((std::fs::read_to_string(&a).unwrap().as_str(), std::fs::read_to_string(&b).unwrap().as_str()), ("kept", "kept there"));
+    assert!(cx.read(|cx| { let w = ws.read(cx); !w.saved.projects.iter().any(|p| p.id == "p1") && !w.editors.docs.contains_key(&b) }), "closed, and nothing of it is kept");
     for r in roots { let _ = std::fs::remove_dir_all(r); }
 }
 

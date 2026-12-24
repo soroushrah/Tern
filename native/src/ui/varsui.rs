@@ -156,9 +156,16 @@ impl Workspace {
     pub fn vars_fields(&self, ask: &str) -> Vec<Entity<InputState>> {
         let pre = format!("{ask}:"); self.vars.inputs.iter().filter(|(k, _)| k.starts_with(&pre)).map(|x| x.1.clone()).collect()
     }
-    /// The cards for what waits for the person: on these machines (None: all).
-    pub fn vars_cards(&mut self, t: &Theme, only: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        self.vars_open(only).map(|(m, a)| (m.clone(), a.id.clone())).collect::<Vec<_>>().into_iter().filter_map(|(m, i)| self.vars_card(t, &m, &i, window, cx)).collect()
+    /// The cards for what waits for the person on machine `mid`, above session `sid`'s message box: as high as they are, up to a part of
+    /// the window, then they scroll (only those in view are built).
+    pub fn vars_cards(&mut self, t: &Theme, sid: &str, mid: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ids: Vec<(String, String)> = self.vars_open(Some(mid)).map(|(m, a)| (m.clone(), a.id.clone())).collect();
+        if ids.is_empty() { return None }
+        // (a value typed or pasted into a card out of view still goes there)
+        let fields: Vec<(usize, gpui_kit::FocusHandle)> = ids.iter().enumerate().flat_map(|(at, (_, a))| self.vars_fields(a).into_iter().map(move |i| (at, i))).map(|(at, i)| (at, gpui_kit::Focusable::focus_handle(i.read(cx), cx))).collect();
+        let (tt, last) = (*t, ids.len() - 1);
+        let list = crate::ui::kit::long_rows(SharedString::from(format!("vars-{sid}")), ids, 120., move |w, i, (m, a), window, cx| div().w_full().when(i < last, |d| d.pb(px(8.))).children(w.vars_card(&tt, m, a, window, cx)).into_any_element(), window, cx).typed_in(&fields, window);
+        Some(div().w_full().flex().flex_col().max_h(window.viewport_size().height * 0.4).child(list.w_full()).into_any_element())
     }
     /// One of them.
     pub fn vars_card(&mut self, t: &Theme, mid: &str, ask: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {

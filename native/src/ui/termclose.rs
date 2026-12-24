@@ -18,10 +18,10 @@ pub struct TermAsk { pub ids: Vec<String>, pub running: Vec<(String, String)>, p
 impl TermAsk { /// (the screen tour's picture)
     pub fn picture() -> TermAsk { TermAsk { ids: vec!["tc1".into(), "tc2".into(), "tc3".into()], running: vec![("Terminal 1".into(), "ssh deploy@staging.example.com".into()), ("npm run dev".into(), String::new())], win: MAIN, keep: None } } }
 /// A shell to look at: its tab, its process here, or its folder on another machine.
-struct Look { id: String, title: String, pid: Option<u32>, far: Option<String> }
+pub struct Look { id: String, title: String, pid: Option<u32>, far: Option<String> }
 
 /// What runs in each shell; a machine that does not answer (away, an older Tern) may still run something: asked about.
-fn look(v: Vec<Look>) -> Vec<(String, String, String)> {
+pub fn look(v: Vec<Look>) -> Vec<(String, String, String)> {
     let mut out = vec![];
     let here: Vec<&Look> = v.iter().filter(|l| l.far.is_none()).collect();
     if !here.is_empty() {
@@ -58,14 +58,15 @@ impl Workspace {
         let Some(proj) = self.terms.iter().find(|t| t.id == one).map(|t| t.proj.clone()) else { return };
         if others { if self.terms_of(&proj).len() < 2 { self.flash("There is only one terminal", cx); return } self.close_other_terms(&one, cx); } else { self.close_all_terms(&proj, cx); }
     }
+    /// The shells among these terminals, for `look`.
+    pub fn shells_to_look_at(&self, which: impl Fn(&crate::ui::terminal::TermTab) -> bool) -> Vec<Look> {
+        self.terms.iter().filter(|t| t.cmd.is_none() && t.run != Some(RunState::Running) && which(t)).filter_map(|t| t.pty.as_ref().map(|p| Look { id: t.id.clone(), title: t.title.clone(), pid: p.pid, far: p.remote.as_ref().map(|_| t.cwd.clone()) })).collect()
+    }
     /// Close these terminals; what still runs in them is asked about first. `keep`: the one that stays is shown.
     pub fn close_terms(&mut self, ids: Vec<String>, keep: Option<String>, cx: &mut Context<Self>) {
         let win = self.wins.cur_id();
-        let (mut busy, mut shells) = (vec![], vec![]);
-        for t in self.terms.iter().filter(|t| ids.contains(&t.id)) {
-            if t.run == Some(RunState::Running) { busy.push((t.id.clone(), t.title.clone(), t.cmd.clone().unwrap_or_default())); }
-            else if let Some(p) = t.pty.as_ref().filter(|_| t.cmd.is_none()) { shells.push(Look { id: t.id.clone(), title: t.title.clone(), pid: p.pid, far: p.remote.as_ref().map(|_| t.cwd.clone()) }); }
-        }
+        let mut busy: Vec<(String, String, String)> = self.terms.iter().filter(|t| ids.contains(&t.id) && t.run == Some(RunState::Running)).map(|t| (t.id.clone(), t.title.clone(), t.cmd.clone().unwrap_or_default())).collect();
+        let shells = self.shells_to_look_at(|t| ids.contains(&t.id));
         if shells.is_empty() { self.close_terms_asked(ids, busy, keep, win, cx); return }
         cx.spawn(async move |w, cx| {
             let found = cx.background_executor().spawn(async move { look(shells) }).await;
@@ -101,21 +102,28 @@ impl Workspace {
     pub fn term_ask_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let a = self.term_ask.as_ref()?;
         let title = match (a.ids.len(), a.running.first()) { (1, Some((name, _))) => format!("Close “{name}”?"), (n, _) => format!("Close {n} terminals?") };
-        let btn = |id: &'static str, label: &'static str, main: bool| div().id(id).relative().child(probe(id)).cursor_pointer().h(px(32.)).px(px(14.)).flex().items_center().rounded(px(8.)).text_size(px(13.5)).font_weight(FontWeight::MEDIUM)
-            .when(main, |d| d.bg(t.red).text_color(t.on_clay)).when(!main, |d| d.bg(t.island2).text_color(t.tx).border_1().border_color(t.bd2)).child(label);
-        let row = |i: usize, (name, what): &(String, String)| div().id(SharedString::from(format!("tclose-r-{i}"))).relative().child(probe(format!("tclose-r-{i}"))).flex().items_center().gap(px(8.)).h(px(24.)).text_size(px(13.))
-            .child(icon("term", 13., t.mu)).child(div().flex_none().max_w(px(180.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone()))
-            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.fa).font_family(crate::theme::MONO).text_size(px(12.)).child(what.clone()));
-        Some(div().absolute().inset_0().occlude().flex().items_center().justify_center().bg(gpui_kit::rgba(0x00000066))
-            .child(div().w(px(420.)).max_w_full().p(px(18.)).flex().flex_col().gap(px(12.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
-                .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
-                .child(div().text_size(px(13.)).text_color(t.mu).child("Still running, stops if you close:"))
-                .child(div().id("tclose-list").max_h(px(220.)).overflow_y_scroll().flex().flex_col().children(a.running.iter().enumerate().map(|(i, r)| row(i, r))))
-                .child(div().flex().flex_wrap().justify_end().gap(px(8.))
-                    .child(btn("tclose-cancel", "Cancel", false).on_click(cx.listener(|w, _, _, cx| { w.term_ask = None; w.redraw(OVER, cx); })))
-                    .child(btn("tclose-confirm", "Close", true).on_click(cx.listener(|w, _, _, cx| w.close_terms_confirmed(cx))))))
-            .into_any_element())
+        Some(running_card(t, "tclose", title, a.running.clone(), "Close", cx.listener(|w, _, _, cx| { w.term_ask = None; w.redraw(OVER, cx); }), cx.listener(|w, _, _, cx| w.close_terms_confirmed(cx))))
     }
+}
+
+/// The question before something that runs is closed (terminals, projects): what runs (its name, its program), Cancel and
+/// the button that closes. `id` begins the names of its parts.
+pub fn running_card(t: &Theme, id: &'static str, title: String, running: Vec<(String, String)>, close: &'static str, on_cancel: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static, on_close: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static) -> AnyElement {
+    const ROW: f32 = 24.;
+    let btn = |name: &str, label: &'static str, main: bool| { let name = format!("{id}-{name}"); div().id(SharedString::from(name.clone())).relative().child(probe(name)).cursor_pointer().h(px(32.)).px(px(14.)).flex().items_center().rounded(px(8.)).text_size(px(13.5)).font_weight(FontWeight::MEDIUM)
+        .when(main, |d| d.bg(t.red).text_color(t.on_clay)).when(!main, |d| d.bg(t.island2).text_color(t.tx).border_1().border_color(t.bd2)).child(label) };
+    let (n, t2) = (running.len(), t.clone());
+    let list = gpui_kit::uniform_list(SharedString::from(format!("{id}-list")), n, move |range, _, _| range.map(|i| { let (name, what) = &running[i]; let t = &t2;
+        div().id(SharedString::from(format!("{id}-r-{i}"))).relative().child(probe(format!("{id}-r-{i}"))).w_full().flex().items_center().gap(px(8.)).h(px(ROW)).text_size(px(13.))
+            .child(icon("play", 13., t.mu)).child(div().flex_none().max_w(px(180.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone()))
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.fa).font_family(crate::theme::MONO).text_size(px(12.)).child(what.clone())) }).collect::<Vec<_>>());
+    div().absolute().inset_0().occlude().flex().items_center().justify_center().bg(gpui_kit::rgba(0x00000066))
+        .child(div().w(px(420.)).max_w_full().p(px(18.)).flex().flex_col().gap(px(12.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
+            .child(div().text_size(px(13.)).text_color(t.mu).child("Still running, stops if you close:"))
+            .child(list.h(px((n as f32 * ROW).min(220.))))
+            .child(div().flex().flex_wrap().justify_end().gap(px(8.)).child(btn("cancel", "Cancel", false).on_click(on_cancel)).child(btn("confirm", close, true).on_click(on_close))))
+        .into_any_element()
 }
 
 /// A finger held on a terminal's tab opens its menu, as a right-click does (the whole name of a tab that is cut shows in

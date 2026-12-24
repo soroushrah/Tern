@@ -934,7 +934,10 @@ impl Workspace {
             RemoteUi::Slash { root, list } => { self.slash_cache.insert(root, list); }
             RemoteUi::Pty { tid, data, code } => self.term_remote(&tid, data, code.filter(|c| *c >= 0).map(|c| c as u32)),
             RemoteUi::Changed => cx.notify(),
-            RemoteUi::RunInfo { root, info, tasks } => { self.remote.tasks.insert(root.clone(), tasks); self.run_info.insert(root, *info); }
+            RemoteUi::RunInfo { root, info, tasks } => {
+                // (an older Tern there sends a task's `${…}` as it is written: filled in, or refused, before it goes back to run)
+                let there = remote::host_path(&root); let tasks = tasks.into_iter().map(|(n, c, g)| (n, crate::core::taskvars::checked(&there, &c), g)).collect();
+                self.remote.tasks.insert(root.clone(), tasks); self.run_info.insert(root, *info); }
             RemoteUi::Browse { id, path, entries } => { if let Some(d) = self.remote.dlg.as_mut() { if d.target.as_deref() == Some(&id) && d.browse.as_ref().is_some_and(|b| b.0 == path) { d.browse = Some((path, Some(entries))); } } }
             RemoteUi::Host(e) => match e {
                 HostEv::Ask { ask, name, id } => {

@@ -194,6 +194,13 @@ pub fn touch_known(root: &str) -> bool {
     match p { Some(p) => { p.touch(); true } None => false }
 }
 
+/// The configuration a project's program is debugged with now, on this machine (none: no session). Nothing is made for
+/// a project not known.
+pub fn active(root: &str) -> Option<String> {
+    let p = MGR.lock().unwrap().as_ref().and_then(|m| m.get(&norm(root)).cloned())?;
+    let st = p.st.lock().unwrap(); st.sess.as_ref().filter(|s| !matches!(s.status.as_str(), "ended" | "failed")).map(|s| s.name.clone())
+}
+
 // breakpoints and watches are kept on this machine (not in the project)
 fn store_file() -> PathBuf {
     if let Ok(d) = std::env::var("TERN_DEBUG_DIR") { return PathBuf::from(d).join("debug.json") }
@@ -288,10 +295,12 @@ pub fn start(root: &str, name: Option<&str>, cfg: Option<Value>, file: Option<&s
         None => {
             let (list, err) = ad::configs(Path::new(&p.root), file);
             let want = name.map(str::to_string).or_else(|| p.st.lock().unwrap().last.clone());
-            match want {
-                Some(n) => list.iter().find(|c| c.name == n).map(|c| c.json.clone()).ok_or_else(|| format!("No configuration \"{n}\" in this project{}", err.map(|e| format!(" ({e})")).unwrap_or_default()))?,
-                None => list.first().map(|c| c.json.clone()).ok_or_else(|| err.unwrap_or_else(|| "No debug configuration for this project: open the file to debug, or add one (Run → Add Configuration…)".into()))?,
-            }
+            let c = match want {
+                Some(n) => list.iter().find(|c| c.name == n).ok_or_else(|| format!("No configuration \"{n}\" in this project{}", err.map(|e| format!(" ({e})")).unwrap_or_default()))?,
+                None => list.first().ok_or_else(|| err.unwrap_or_else(|| "No debug configuration for this project: open the file to debug, or add one (Run → Add Configuration…)".into()))?,
+            };
+            if let Some(bad) = ad::hidden(Path::new(&p.root), c) { return Err(bad) }
+            c.json.clone()
         }
     };
     stop(&p.root, "restarted");

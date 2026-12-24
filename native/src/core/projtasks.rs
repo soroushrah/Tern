@@ -21,6 +21,7 @@ use crate::core::jsonlist;
 use crate::core::taskvars::{quote as q, refusal, Vars};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 pub const FILE: &str = ".tern/tasks.json";
 const OTHER: &str = ".vscode/tasks.json";
@@ -72,6 +73,8 @@ fn others(root: &str) -> Vec<Task> {
 }
 impl Task { /// Whether this one is meant by a name (its own, or the one it had in the other editor's file).
     fn is(&self, name: &str) -> bool { self.name == name || self.replaces.iter().any(|r| r == name) } }
+/// The task a name means: the one called so, else the one that had the name before.
+fn named<'a>(all: impl Iterator<Item = &'a Task> + Clone, name: &str) -> Option<&'a Task> { all.clone().find(|t| t.name == name).or_else(|| { let mut all = all; all.find(|t| t.is(name)) }) }
 /// The tasks of the project: its own, then the other editor's it has none for.
 pub fn list(root: &str) -> Vec<Task> {
     let mut v = own(root).0;
@@ -90,7 +93,8 @@ fn hidden(root: &str, name: &str) -> Option<String> {
 /// or a refusal. None: they have no such task, and nothing against one from elsewhere.
 pub fn by_name(root: &str, name: &str, found: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     if let Some(bad) = hidden(root, name) { return Some(refusal(&bad)) }
-    lines(root, found).into_iter().find(|(t, _)| t.is(name)).map(|x| x.1)
+    let v = lines(root, found); let t = named(v.iter().map(|x| &x.0), name)?;
+    v.iter().find(|x| std::ptr::eq(&x.0, t)).map(|x| x.1.clone())
 }
 
 /// A task as one command line, for the project's folder: the tasks it wants first, then its folder, environment and
@@ -103,23 +107,33 @@ fn line(root: &str, t: &Task, all: &[Task], found: &dyn Fn(&str) -> Option<Strin
     let mut parts: Vec<String> = vec![];
     for n in &t.first {
         if let Some(bad) = hidden(root, n) { return Err(bad) }
-        match all.iter().find(|x| x.is(n)) {
+        match named(all.iter(), n) {
             // (one that goes to a folder of its own does so in a shell of its own: the next starts where it should)
-            Some(x) => if let Some(l) = line(root, x, all, found, on)? { parts.push(if l.contains("cd ") { format!("({l})") } else { l }) },
+            Some(x) => if let Some(l) = line(root, x, all, found, on)? { parts.push(if l.contains("cd ") && !l.starts_with('(') { format!("({l})") } else { l }) },
             None => parts.extend(found(n)),
         }
     }
     on.pop();
     if !t.command.trim().is_empty() {
-        let vars = Vars { root, set: t.env.iter().map(|x| x.0.as_str()).collect(), command: &t.command };
+        let vars = Vars { root, set: t.env.iter().map(|x| x.0.as_str()).collect() };
         let say = |e: String| format!("\"{}\": {e}", t.name);
         let cmd = vars.command(&t.command).map_err(say)?;
-        let env = t.env.iter().map(|(k, v)| vars.one(v, "").map(|v| format!("{k}={v}"))).collect::<Result<Vec<_>, _>>().map_err(say)?.join(" ");
-        let folder = if t.folder.is_empty() || t.folder == "." { String::new() } else { vars.one(&t.folder, &format!("{root}/")).map_err(say)? };
-        let cd = if folder.is_empty() || folder == root { String::new() } else { format!("cd {folder} && ") };
-        // (before one program the values are its own; a line of several, or one that uses them itself, has them exported)
-        let run = if env.is_empty() { cmd } else if format!("{cmd}{env}").contains(['&', '|', ';', '\n', '$', '`', '(', '#']) { format!("(export {env}; {cmd}{})", if cmd.contains('#') { "\n" } else { "" }) } else { format!("{env} {cmd}") };
-        parts.push(format!("{cd}{run}"));
+        // (a value may use the ones before it)
+        let (mut env, mut had): (Vec<String>, HashSet<String>) = (vec![], HashSet::new());
+        for (k, v) in &t.env { env.push(format!("{k}={}", Vars { root, set: HashSet::new() }.one(v, "", &had).map_err(say)?)); had.insert(k.clone()); }
+        let folder = if t.folder.is_empty() || t.folder == "." { String::new() } else { vars.one(&t.folder, &format!("{root}/"), &HashSet::new()).map_err(say)? };
+        let folder = if folder == root { String::new() } else { folder };
+        // one program, with its environment before it; or a script, which gets a shell of its own (what is before or behind it
+        // counts for all of it, whatever it ends with: a note, a here-document)
+        let script = cmd.replace("&&", "").contains(['&', '|', ';', '\n', '`', '#']);
+        let uses = !env.is_empty() && (script || cmd.contains("&&") || format!("{cmd}{}{folder}", env.join("")).contains(['$', '(']));
+        if uses || script && (!folder.is_empty() || !parts.is_empty() || !on.is_empty()) {
+            let sets = if env.iter().any(|e| e.contains('$')) { env.iter().map(|e| format!("export {e}; ")).collect() } else if env.is_empty() { String::new() } else { format!("export {}; ", env.join(" ")) };
+            parts.push(format!("({sets}{}{cmd}\n)", if folder.is_empty() { String::new() } else { format!("cd {folder} || exit 1; ") }));
+        } else {
+            if !folder.is_empty() { parts.push(format!("cd {folder}")); }
+            parts.push(if env.is_empty() { cmd } else { format!("{} {cmd}", env.join(" ")) });
+        }
     }
     Ok((!parts.is_empty()).then(|| parts.join(" && ")))
 }
@@ -132,7 +146,7 @@ pub fn lines(root: &str, found: &dyn Fn(&str) -> Option<String>) -> Vec<(Task, S
     }).collect()
 }
 /// Whether a task is one that keeps running (a server, a watcher).
-pub fn keeps_running(root: &str, name: &str) -> bool { list(root).iter().any(|t| t.is(name) && t.keeps_running) }
+pub fn keeps_running(root: &str, name: &str) -> bool { named(list(root).iter(), name).is_some_and(|t| t.keeps_running) }
 
 /// Add Task… and the pencil: a task saved to `.tern/tasks.json`. `was`: the name of the task edited (None: a new one).
 /// One of the other editor's file becomes the project's own, with everything it had; that file stays as it is.
@@ -267,8 +281,26 @@ mod tests {
         assert_eq!(cmd(&r, "clean"), format!("rm -rf {r}/dist")); assert_eq!(cmd(&r, "home"), "ls ${HOME}");
         for n in ["typo", "after", "bad env", "bad folder"] { let why = refused(&cmd(&r, n)).unwrap_or_else(|| panic!("{n} would run: {}", cmd(&r, n))); assert!(why.contains(if n.starts_with("bad") { "${nope}" } else { "${workspaceFoldr}" }), "{why}"); }
         // numbers and true / false are values too; `env` is there for the command's own `${port}`
-        assert_eq!(cmd(&r, "env"), "(export port=8080 FAST=true; echo ${port})");
+        assert_eq!(cmd(&r, "env"), "(export port=8080 FAST=true; echo ${port}\n)");
         assert_eq!(std::process::Command::new("/bin/sh").args(["-c", &cmd(&r, "env")]).output().unwrap().stdout, b"8080\n");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+    /// (0.18.1, review) Whatever a task's command ends with, its environment, folder and the tasks around it hold: run with a
+    /// real shell. A default works in a value and a folder as in a command.
+    #[test]
+    fn a_script_runs_whole_with_its_folder_environment_and_neighbours() {
+        let r = project("scripts"); std::fs::create_dir_all(format!("{r}/.tern")).unwrap(); std::fs::create_dir_all(format!("{r}/web")).unwrap();
+        std::fs::write(format!("{r}/{FILE}"), r##"{ "tasks": [
+            {"name": "doc", "command": "cat <<EOF\nport ${PORT}\nEOF", "env": {"PORT": "${port_of_x:-80}", "URL": "http://x:${PORT}"}},
+            {"name": "url", "command": "echo $URL", "env": {"PORT": 81, "URL": "http://x:${PORT}"}}, {"name": "where", "command": "basename $PWD", "folder": "${folder_of_x:-web}"},
+            {"name": "note", "command": "echo one # a note", "folder": "web"}, {"name": "both", "command": "echo two; echo three", "first": ["note", "doc"]},
+            {"name": "fails", "command": "false"}, {"name": "not after", "command": "echo a; echo b", "first": ["fails"]}, {"name": "nowhere", "command": "echo a; echo b", "folder": "gone"}, {"name": "nested", "command": "x=1; echo ${x}", "first": ["both"], "env": {"A": "b"}},
+        ] }"##).unwrap();
+        for sh in ["/bin/sh", "/bin/bash", "/bin/zsh"] { if !std::path::Path::new(sh).exists() { continue }
+            let run = |n: &str| { let c = cmd(&r, n); let o = std::process::Command::new(sh).args(["-c", &c]).current_dir(&r).output().unwrap(); assert!(!String::from_utf8_lossy(&o.stderr).contains("syntax"), "{sh} {c}"); String::from_utf8_lossy(&o.stdout).replace('\n', " ") };
+            assert_eq!([run("doc"), run("url"), run("where"), run("both"), run("nested")], ["port 80 ", "http://x:81 ", "web ", "one port 80 two three ", "one port 80 two three 1 "], "{sh}");
+            assert_eq!([run("not after"), run("nowhere")], ["", ""], "{sh}: nothing of it runs when what it needs failed");
+        }
         let _ = std::fs::remove_dir_all(&r);
     }
     /// (0.18.1) While `.tern/tasks.json` does not read, the other file's task of the same name is not run instead.
@@ -289,6 +321,10 @@ mod tests {
         save(&r, Some("serve"), "web", "./web").unwrap();
         assert_eq!(names(), ["web", "build", "npm: lint"]);
         assert!(crate::core::tasks::resolve_task(&r, "serve").unwrap().ends_with("./web") && keeps_running(&r, "serve"));
+        // a new task takes the old name back: it is the one the name means, before one that only had it
+        save(&r, None, "serve", "./new").unwrap(); assert_eq!(names(), ["web", "serve", "build", "npm: lint"]);
+        assert!(crate::core::tasks::resolve_task(&r, "serve").unwrap().ends_with("./new") && !keeps_running(&r, "serve")); save(&r, None, "then", "x").unwrap(); let f = text(&r, FILE).unwrap(); let v = jsonlist::set(&f, FILE, "tasks", "then", &[("first", json!(["serve"]))]).unwrap(); std::fs::write(format!("{r}/{FILE}"), v).unwrap();
+        assert_eq!(cmd(&r, "then"), "./new && x"); remove(&r, "then").unwrap(); remove(&r, "serve").unwrap();
         // edited first, renamed later, and once more
         save(&r, Some("build"), "build", "make").unwrap(); save(&r, Some("build"), "make it", "make").unwrap(); save(&r, Some("make it"), "all", "make").unwrap();
         assert_eq!(names(), ["web", "all", "npm: lint"]); assert_eq!(cmd(&r, "web"), format!("make && cd {r}/web && MODE=dev ./web"), "wanted first by its old name");

@@ -912,7 +912,7 @@ When a new bug is reported and fixed, add it here in the same change.
     with changes not committed or a running task without a word). One `project_close` for the ✕, the menu, a project
     window's red button and This Window; work going on is asked about (Close Project / Cancel), never dropped
     silently. Tests:
-    `closing_a_project_saves_its_files_and_never_drops_work`, `this_tab_replaces_and_new_tab_adds`.
+    `closing_a_project_saves_its_files_and_never_drops_work`, `this_tab_replaces_and_new_tab_adds` (0.18.1: item 279).
 225. **The model chip never flips at a turn's end** (the manager, 0.14.0: Opus during a turn, Sonnet after it). Which
     model answered comes from the session's start (init) and its main replies' `model` only, never from a result's
     `modelUsage`, which lists every model the turn used (subagents, web search, titles) and serves only per-model
@@ -1228,3 +1228,22 @@ When a new bug is reported and fixed, add it here in the same change.
 278. **What is said about something in a popup is said in that popup** (0.18.1, found by its test): Undo of a deleted
     task stood in the bar at the window's bottom, behind Run: a tap on it closed Run instead
     (`run_and_debug_write_only_into_the_projects_tern_folder`).
+279. **A closed project leaves nothing running out of reach** (0.18.1, found while its terminals got their question): its
+    shells and the programs in them, idle Claude processes, a debug session and its web pages went on with no way to see
+    them; only the first reason was named, a window with two busy projects asked about one, and an unsaved file in the
+    other half of a split editor was lost. All of it ends with the project (`ui/projclose.rs`), after one question that
+    names everything still running; Cancel leaves everything as it was. On another machine the work goes on, and the
+    shells' tabs come back when the project is opened again. Whatever a project can start is added to `project_at_work`
+    and `project_ends` in the same change. Tests: `uitests_projclose`,
+    `closing_a_project_saves_the_files_of_every_editor_group`,
+    `closing_the_project_asks_about_its_debug_session_and_ends_it`.
+280. **A `${name}` counts as set only by a real assignment, before it is used** (0.18.1, review: `echo out=1`, a flag
+    `--out=x` or an assignment after the use let `rm -rf ${out}/dist` through). The start of a command, `export` and the
+    like, `for x in` and `read x`; text in single quotes is the shell's. The tasks an older Tern on another machine sends
+    are checked here. Tests: `core::taskvars`, `core::projtasks` (with sh, bash and zsh).
+281. **The name asked for is looked for first, a renamed one's old name after it** (0.18.1, review: a task that `replaces`
+    "build" was run although one named "build" was there). And a broken `.tern/debug.json` never starts another file's
+    configuration of the same name: it is said. Tests: `core::projtasks`, `core::dap_adapters`.
+282. **The cards above the message box are built as they come into view** (0.18.1, review: every open value, sign-in and
+    approval card was built each time that part was drawn). They scroll together, each can be reached, and a field being
+    typed in stays. Test: `the_cards_above_the_message_box_are_built_as_they_come_into_view`.

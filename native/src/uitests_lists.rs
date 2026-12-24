@@ -156,6 +156,24 @@ fn needs_you_builds_only_the_cards_in_view_and_keeps_the_field_typed_in(cx: &mut
     for _ in 0..6 { wheel(cx, h, mid, -300_000.); } assert!(seen("ag-now", "va-k").contains(&109), "the last one is reached: {:?}", rows("va-k").keys());
 }
 
+/// (0.18.1, review) The cards Claude waits on above the message box: only those in view are built, all are reached, and the box below stays on
+/// screen; the field typed in keeps the keyboard while it is out of view.
+#[gpui_kit::test]
+fn the_cards_above_the_message_box_are_built_as_they_come_into_view(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({})); own_folder(&mut st, "lists-cards"); st["projects"][0]["root"] = json!("tern://m/tmp/x");
+    let (h, ws) = open(cx, st); frame(cx, h); let sid = cx.read(|cx| ws.read(cx).project().unwrap().sessions[0].id.clone());
+    let ask = |i: usize| ("m".to_string(), serde_json::from_value(json!({"id": format!("k{i}"), "kind": "vars", "state": "open", "why": "", "fields": [{"name": "TOKEN", "secret": true}]})).unwrap());
+    change(cx, h, &ws, |w, _, _| w.vars.asks = vec![ask(0)]); let list = format!("list:vars-{sid}");
+    clear_probes(); frame(cx, h); let one = at(&list); assert!(drawn("va-save-k0") && one.size.height < px(260.), "one card is as high as it is: {one:?}");
+    change(cx, h, &ws, |w, _, _| w.vars.asks = (0..80).map(ask).collect());
+    LONG_ROWS.with(|c| c.set(0)); clear_probes(); frame(cx, h); let n = LONG_ROWS.with(|c| c.get()); assert!((2..30).contains(&n), "{n} cards built of 80");
+    let win = cx.update_window(h, |_, window, _| window.viewport_size()).unwrap(); let b = at(&list); assert!(b.size.height <= win.height * 0.4 + px(1.) && b.bottom() < win.height - px(40.), "the message box stays: {b:?} in {win:?}");
+    let f = cx.read(|cx| ws.read(cx).vars.inputs["k1:TOKEN"].clone()); change(cx, h, &ws, |_, window, cx| f.update(cx, |f, cx| f.focus(window, cx)));
+    for _ in 0..6 { wheel(cx, h, b.center(), -100_000.); } assert!(rows("va-save-k").contains_key(&79), "the last one is reached: {:?}", rows("va-save-k").keys());
+    cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("secret".into()))); press(cx, h, "cmd-v");
+    assert_eq!(cx.read(|cx| f.read(cx).value().to_string()), "secret", "what is pasted goes where the keyboard is");
+}
+
 /// The arrow keys choose a row, then the person scrolls away: a change of the list (new problems found) leaves the place
 /// alone, until a key is used again.
 #[gpui_kit::test]

@@ -223,6 +223,13 @@ fn saved_configs(root: &Path) -> (Vec<Config>, Option<String>) {
     }
     (v, (!bad.is_empty()).then(|| bad.join("\n")))
 }
+/// Why a configuration found elsewhere under this name is not started: `.tern/debug.json`, which comes first, does not
+/// read and names it (or may: written with `\u…`).
+pub fn hidden(root: &Path, c: &Config) -> Option<String> {
+    if c.source == "debug.json" { return None }
+    let text = std::fs::read_to_string(root.join(DEBUG_FILE)).ok()?; let bad = jsonlist::read(&text, DEBUG_FILE).err()?;
+    (text.contains(&json!(c.name).to_string()) || text.contains("\\u")).then_some(bad)
+}
 /// Add Configuration…: a configuration (one Tern made) saved to `.tern/debug.json`; one of the same name already
 /// there stays as it is. Gives the file's path.
 pub fn save_config(root: &Path, cfg: &Value) -> Result<String, String> {
@@ -549,6 +556,11 @@ mod tests {
         let (cs, err) = configs(&d, None); assert!(err.is_none());
         assert_eq!((cs[0].name.as_str(), cs[0].source.as_str(), cs[1].name.as_str(), cs[1].source.as_str()), ("Py", "debug.json", "Launch Program", "launch.json"));
         assert_eq!(cs.iter().filter(|c| c.name == "Py").count(), 1);
+        // while it does not read, no other one of the same name is started instead (the others are)
+        std::fs::write(d.join(DEBUG_FILE), r#"{ "configurations": [ {"name": "Py" "type": "debugpy"} ] }"#).unwrap();
+        let (cs, err) = configs(&d, None); assert!(err.unwrap().contains(DEBUG_FILE)); let c = |n: &str| cs.iter().find(|c| c.name == n).unwrap();
+        assert!(hidden(&d, c("Py")).unwrap().contains(DEBUG_FILE) && hidden(&d, c("Launch Program")).is_none());
+        assert!(crate::core::dap::start(&d.to_string_lossy(), Some("Py"), None, None, None, None).unwrap_err().contains(DEBUG_FILE), "said, not started");
         std::fs::remove_dir_all(d.join(".tern")).unwrap();
         // a launch.json that does not parse: said, Tern's own still listed
         std::fs::write(d.join(".vscode/launch.json"), "{ \"configurations\": [ { \"type\": ").unwrap();

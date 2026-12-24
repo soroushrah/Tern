@@ -954,6 +954,24 @@ mod tests {
         assert!(cx.read(|cx| ws.read(cx).dbg.gutter.borrow().at.is_none()), "no stopped line any more");
     }
 
+    /// (0.18.1) Closing the project asks about its debug session, and ends it (it went on for hours, out of reach).
+    #[gpui_kit::test]
+    fn closing_the_project_asks_about_its_debug_session_and_ends_it(cx: &mut TestAppContext) {
+        let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (h, ws, root, prog) = open_project(cx, "closes");
+        dap::toggle(&root, &prog, 4);
+        tap(cx, h, "rail-debug"); frame(cx, h); tap(cx, h, "dbg-start");
+        wait(cx, h, &ws, "stopped at the breakpoint", |w| stopped_at(w, 4));
+        let asked = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).wins.close_ask.as_ref().map(|a| a.running.clone()));
+        tap(cx, h, "pclose-p"); frame(cx, h);
+        let a = asked(cx).expect("asked"); assert_eq!((a.len(), a[0].1.as_str()), (1, "Debugging")); assert!(!a[0].0.is_empty(), "the configuration's name");
+        tap(cx, h, "close-cancel"); assert!(dap::active(&root).is_some() && cx.read(|cx| ws.read(cx).project().is_some()), "Cancel: it goes on");
+        tap(cx, h, "pclose-p"); frame(cx, h); tap(cx, h, "close-confirm");
+        assert!(cx.read(|cx| ws.read(cx).saved.projects.is_empty()));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while dap::active(&root).is_some() { assert!(std::time::Instant::now() < until, "the session ends"); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    }
+
     /// The keys: F9 toggles the cursor's line, F5 starts and continues, F10 steps (VS Code keys); Claude's tool
     /// stopping the session shows in the window too.
     #[gpui_kit::test]
