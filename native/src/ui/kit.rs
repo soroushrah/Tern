@@ -104,7 +104,8 @@ pub fn clocks_due(now: u64) -> (Vec<gpui_kit::EntityId>, u64) {
 pub fn sdot(color: Hsla) -> gpui_kit::Div { div().size(px(7.)).rounded(px(4.)).bg(color).flex_none() }
 
 #[cfg(test)]
-thread_local! { pub static PROBES: std::cell::RefCell<std::collections::HashMap<String, gpui_kit::Bounds<gpui_kit::Pixels>>> = Default::default(); }
+thread_local! { /// (in order of their names: a test that looks for one by a part of its name finds the same one every time)
+    pub static PROBES: std::cell::RefCell<std::collections::BTreeMap<String, gpui_kit::Bounds<gpui_kit::Pixels>>> = Default::default(); }
 /// In UI tests, records where an element was drawn (its parent's bounds) under a name; nothing in the app.
 #[allow(unused_variables)]
 pub fn probe(name: impl Into<String>) -> gpui_kit::AnyElement {

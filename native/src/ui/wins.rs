@@ -214,7 +214,7 @@ impl Default for Wins {
 /// (0.14.1) What comes after a project closes once its work going on was confirmed: nothing (its ✕, Close project), or
 /// opening another one in its place (This Tab).
 #[derive(Clone, Debug, PartialEq)]
-pub enum AfterClose { Nothing, Open { root: String, here: u64, slot: Option<usize> } }
+pub enum AfterClose { Nothing, /** a window's red button: its terminals next */ Terms(u64), /** … then the rest of it */ Rest(u64), Open { root: String, here: u64, slot: Option<usize> } }
 
 /// The main window's values while another window's are in.
 pub struct Entered {
@@ -949,25 +949,37 @@ impl Workspace {
     pub fn win_should_close_pub(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> bool { self.win_should_close(id, window, cx) }
     fn win_should_close(&mut self, id: u64, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.ctx_leave(false);
-        let pieces = self.wins.get(id).map(|w| w.pieces.clone()).unwrap_or_default();
-        // (0.18.1) its terminals together: one question for what still runs in them
-        let terms: Vec<String> = pieces.iter().filter(|p| p.kind == "term").map(|p| p.id.clone()).collect();
-        // (0.18.1) its projects together too
-        let projects: Vec<String> = pieces.iter().filter(|p| p.kind == "project").map(|p| p.id.clone()).collect();
-        if !projects.is_empty() { self.projects_close(projects, AfterClose::Nothing, cx); if self.wins.get(id).is_none() { return true } }
-        for p in pieces.iter().filter(|p| !matches!(p.kind.as_str(), "term" | "project")) { self.piece_close(p, cx); }
-        if !terms.is_empty() { self.wins.closing.insert(id); self.close_terms(terms, None, cx); if self.wins.get(id).is_none() { return true } self.wins.closing.remove(&id); }
-        let left: Vec<Piece> = pieces.into_iter().filter(|p| p.kind != "view" && self.piece_alive(p)).collect();
-        // (0.13.0) a project window: its views (panels torn out of it) belong to the main window then
-        if left.is_empty() {
-            self.wins.closing.insert(id);
-            self.win_remove(id, cx);
-            cx.notify();
-            return true
+        // (0.18.1) its projects together, then its terminals together: one question for what still runs in them, and
+        // nothing of the window changes before the answer
+        let projects = self.win_pieces(id, "project");
+        self.wins.closing.insert(id);
+        if projects.is_empty() { self.after_close(AfterClose::Terms(id), true, cx); } else { self.projects_close(projects, AfterClose::Terms(id), cx); }
+        // (asked, or its shells are looked at first: it closes then)
+        if self.wins.get(id).is_some() { self.wins.closing.remove(&id); return false }
+        true
+    }
+    fn win_pieces(&self, id: u64, kind: &str) -> Vec<String> { self.wins.get(id).map(|w| w.pieces.iter().filter(|p| p.kind == kind).map(|p| p.id.clone()).collect()).unwrap_or_default() }
+    /// What was asked for goes on after projects or terminals closed (`all`: none of them stayed open).
+    pub fn after_close(&mut self, then: AfterClose, all: bool, cx: &mut Context<Self>) {
+        match then {
+            AfterClose::Nothing => {}
+            AfterClose::Open { root, here, slot } => if all { self.open_project_put(&root, here, slot, cx); },
+            AfterClose::Terms(id) => match self.win_pieces(id, "term") {
+                v if v.is_empty() => self.after_close(AfterClose::Rest(id), all, cx),
+                v => self.close_terms_then(v, None, AfterClose::Rest(id), cx),
+            },
+            AfterClose::Rest(id) => {
+                let Some(pieces) = self.wins.get(id).map(|w| w.pieces.clone()) else { return };
+                let was = self.wins.cur_id(); self.ctx_leave(false);
+                for p in pieces.iter().filter(|p| !matches!(p.kind.as_str(), "term" | "project")) { self.piece_close(p, cx); }
+                let left: Vec<Piece> = pieces.into_iter().filter(|p| p.kind != "view" && self.piece_alive(p)).collect();
+                // (0.13.0) a project window: its views (panels torn out of it) belong to the main window then
+                if left.is_empty() { self.win_remove(id, cx); }
+                else if let Some(w) = self.wins.get_mut(id) { w.pieces = left; w.active = 0; }
+                if was != MAIN { self.ctx_enter(was); }
+                cx.notify();
+            }
         }
-        if let Some(w) = self.wins.get_mut(id) { w.pieces = left; w.active = 0; }
-        cx.notify();
-        false
     }
     /// Close a piece as its tab's ✕ would.
     pub fn piece_close(&mut self, p: &Piece, cx: &mut Context<Self>) {

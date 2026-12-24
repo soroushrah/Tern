@@ -221,7 +221,8 @@ impl Workspace {
     /// What a tab runs on: a console its own session (its database, its commit mode), a table the connection's.
     pub fn db_tab_cfg(&self, tab: &str) -> Option<DbConn> {
         let t = self.db.tabs.iter().find(|t| t.id == tab)?;
-        let mut c = self.db_conn(&t.conn)?;
+        // (its own project's connection: that one need not be the project shown)
+        let mut c = match self.saved.projects.iter().find(|p| p.id == t.project) { Some(p) => self.db_conns_of(p), None => self.db_conns() }.into_iter().find(|c| c.id == t.conn)?;
         if let TabKind::Console { db } = &t.kind { c.session = Some(format!("{}#{}", t.conn, t.id)); c.schema = Some(db.clone()); if t.auto.is_some() { c.auto_commit = t.auto; } }
         Some(c)
     }

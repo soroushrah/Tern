@@ -9412,11 +9412,11 @@ fn run_and_debug_write_only_into_the_projects_tern_folder(cx: &mut TestAppContex
     let after = all(); let tern = format!("{r}/.tern/");
     assert_eq!(after.keys().filter(|k| k.starts_with(&tern)).map(|k| &k[tern.len()..]).collect::<Vec<_>>(), ["debug.json", "tasks.json"]);
     assert_eq!(after.iter().filter(|(k, _)| !k.starts_with(&tern)).collect::<Vec<_>>(), before.iter().collect::<Vec<_>>(), "nothing else in the project changed");
-    // a task with a variable nobody knows: its row says so, and it is not run
-    std::fs::write(format!("{r}/.tern/tasks.json"), r#"{"tasks": [{"name": "clean", "command": "rm -rf ${nobody}/dist"}]}"#).unwrap();
+    // a task that wants a file: its row says so, and it is not run
+    std::fs::write(format!("{r}/.tern/tasks.json"), r#"{"tasks": [{"name": "clean", "command": "rm -rf ${fileDirname}/dist"}]}"#).unwrap();
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("run", window, cx))).unwrap();
     wait_for(cx, h, "the task", |cx| tasks(cx).first().is_some_and(|t| t.1 == "clean")); let terms = cx.read(|cx| ws.read(cx).terms.len()); press(cx, h, "enter"); frame(cx, h);
-    assert!(cx.read(|cx| ws.read(cx).toast.as_ref().is_some_and(|t| t.contains("${nobody}"))), "said: {:?}", cx.read(|cx| ws.read(cx).toast.clone())); assert_eq!(cx.read(|cx| ws.read(cx).terms.len()), terms, "no tab ran it");
+    assert!(cx.read(|cx| ws.read(cx).toast.as_ref().is_some_and(|t| t.contains("${fileDirname}"))), "said: {:?}", cx.read(|cx| ws.read(cx).toast.clone())); assert_eq!(cx.read(|cx| ws.read(cx).terms.len()), terms, "no tab ran it");
     // a file that does not read
     std::fs::write(format!("{r}/.tern/tasks.json"), "{ \"tasks\": [").unwrap();
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("run", window, cx))).unwrap(); clear_probes();

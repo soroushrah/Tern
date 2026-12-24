@@ -84,7 +84,9 @@ pub async fn exec(cfg: DbConn, op: DbOp) -> Result<Value, String> {
 pub fn runs_remote(root: &str, cfg: &DbConn) -> bool { crate::core::remote::is_remote(root) && !cfg.from_here }
 
 /// Ask in the background; the answer comes to the window as RemoteUi::Db { tag, r }.
+#[cfg(test)] thread_local! { /** the sessions let go: (the project's folder, the session) */ pub static LET_GO: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(vec![]) }; }
 pub fn request(tag: String, root: String, cfg: DbConn, op: DbOp) {
+    #[cfg(test)] if let DbOp::Disconnect = op { LET_GO.with(|v| v.borrow_mut().push((root.clone(), cfg.key()))); }
     let remote = runs_remote(&root, &cfg);
     let rt = crate::core::remote::rt();
     if remote {

@@ -829,8 +829,8 @@ impl Workspace {
     pub(crate) fn status(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let p = self.project();
         let working = p.map(|p| p.sessions.iter().filter(|s| s.convo.status == crate::core::session::Status::Working).count()).unwrap_or(0);
-        let running = self.terms.iter().filter(|x| x.run == Some(crate::ui::terminal::RunState::Running)).count();
-        let queued = self.terms.iter().filter(|x| x.run == Some(crate::ui::terminal::RunState::Queued)).count();
+        let here = |x: &&crate::ui::terminal::TermTab| !crate::ui::projclose::is_put_away(&x.proj); let running = self.terms.iter().filter(here).filter(|x| x.run == Some(crate::ui::terminal::RunState::Running)).count();
+        let queued = self.terms.iter().filter(here).filter(|x| x.run == Some(crate::ui::terminal::RunState::Queued)).count();
         let active = p.and_then(|p| p.active.clone());
         let li = active.as_deref().and_then(crate::core::lsp::lang_info);
         let ls = p.zip(li.as_ref()).and_then(|(p, li)| self.lsp_status.get(&format!("{}::{}", p.root, li.group)).cloned());

@@ -677,8 +677,8 @@ mod tests {
         // numbers and true / false in `env` are values too
         let p = go(base("env", json!({"PORT": 3000, "DEBUG": true, "NAME": "x"}))).unwrap(); assert_eq!((p.args["env"]["PORT"].as_str(), p.args["env"]["DEBUG"].as_str(), p.args["env"]["NAME"].as_str()), (Some("3000"), Some("true"), Some("x")), "{}", p.args);
         // a task before it that must not be run is known as such
-        std::fs::write(d.join(".tern/tasks.json"), r#"{"tasks": [{"name": "clean", "command": "rm -rf ${nobody}/dist"}]}"#).unwrap();
-        let t = go(base("preLaunchTask", json!("clean"))).unwrap().pre_task.unwrap(); assert!(crate::core::taskvars::refused(t.1.as_deref().unwrap()).is_some_and(|w| w.contains("${nobody}")), "{t:?}");
+        std::fs::write(d.join(".tern/tasks.json"), r#"{"tasks": [{"name": "clean", "command": "rm -rf ${fileDirname}/dist"}]}"#).unwrap();
+        let t = go(base("preLaunchTask", json!("clean"))).unwrap().pre_task.unwrap(); assert!(crate::core::taskvars::refused(t.1.as_deref().unwrap()).is_some_and(|w| w.contains("${fileDirname}")), "{t:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
     #[test]

@@ -1228,19 +1228,21 @@ When a new bug is reported and fixed, add it here in the same change.
 278. **What is said about something in a popup is said in that popup** (0.18.1, found by its test): Undo of a deleted
     task stood in the bar at the window's bottom, behind Run: a tap on it closed Run instead
     (`run_and_debug_write_only_into_the_projects_tern_folder`).
-279. **A closed project leaves nothing running out of reach** (0.18.1, found while its terminals got their question): its
-    shells and the programs in them, idle Claude processes, a debug session and its web pages went on with no way to see
-    them; only the first reason was named, a window with two busy projects asked about one, and an unsaved file in the
-    other half of a split editor was lost. All of it ends with the project (`ui/projclose.rs`), after one question that
-    names everything still running; Cancel leaves everything as it was. On another machine the work goes on, and the
-    shells' tabs come back when the project is opened again. Whatever a project can start is added to `project_at_work`
-    and `project_ends` in the same change. Tests: `uitests_projclose`,
-    `closing_a_project_saves_the_files_of_every_editor_group`,
+279. **A closed project leaves nothing of this window running, and stops nothing that runs elsewhere** (0.18.1, found
+    while its terminals got their question): its shells and the programs in them, idle Claude processes, a debug session
+    and its web pages went on with no way to reach them; only the first reason was named, a window with two busy projects
+    asked about one, an unsaved file in the other half of a split editor was lost, and changes not committed were dropped
+    unasked when another project was shown. What this window runs ends with the project (`ui/projclose.rs`), after one
+    question that names all of it (queued tasks too); what began while it stood is asked about before anything stops;
+    Cancel changes nothing, also of the window. Sessions of the background engine, and everything of a project on another
+    machine (a working Claude and a Run task too: 0.18.0 stopped them), are never named and never stopped, and are there when the
+    project is opened again. Whatever a window can run for a project is added to `project_at_work` and `project_ends` in
+    the same change. Tests: `uitests_projclose`, `closing_a_project_saves_the_files_of_every_editor_group`,
     `closing_the_project_asks_about_its_debug_session_and_ends_it`.
-280. **A `${name}` counts as set only by a real assignment, before it is used** (0.18.1, review: `echo out=1`, a flag
-    `--out=x` or an assignment after the use let `rm -rf ${out}/dist` through). The start of a command, `export` and the
-    like, `for x in` and `read x`; text in single quotes is the shell's. The tasks an older Tern on another machine sends
-    are checked here. Tests: `core::taskvars`, `core::projtasks` (with sh, bash and zsh).
+280. **Tern never judges a shell's text** (0.18.1, review: telling by reading a command whether `${out}` has a value let
+    `echo web | read out; rm -rf ${out}/x` through and refused `. ./env.sh; echo ${out}`). A `${name}` is told apart by its
+    name alone: those of an editor's fixed list are put in or stop the task, in any quotes; every other one goes to the shell
+    as it is written. Tests: `core::taskvars` (put in with a real shell), `core::projtasks` (sh, bash and zsh).
 281. **The name asked for is looked for first, a renamed one's old name after it** (0.18.1, review: a task that `replaces`
     "build" was run although one named "build" was there). And a broken `.tern/debug.json` never starts another file's
     configuration of the same name: it is said. Tests: `core::projtasks`, `core::dap_adapters`.

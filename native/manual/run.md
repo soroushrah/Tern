@@ -33,14 +33,14 @@ To debug a program instead (breakpoints, stepping, variables): the Run menu → 
   until it reads, a task it names is not run from anywhere else (another file, a package script by that name).
 - (0.18.1) `${name}` in a task's command, folder and `env`: `${projectFolder}` is the project's folder
   (`${workspaceFolder}`, `${workspaceRoot}` and `${cwd}` too), `${workspaceFolderBasename}` its name, `${userHome}` your
-  home folder, `${env:NAME}` a variable of the environment. The shell's own work as always: a name in capitals
-  (`${HOME}`), one set in `env`, one with a default (`${port:-80}`, in `folder` and `env` too), and one the command itself
-  sets before it is used (`out=dist; rm -rf ${out}`, `export`, `for x in …`, `read x`). Text in single quotes is left as it
-  is, as the shell does. A task with any other `${name}` is not run (it would be empty: `rm -rf ${typo}/dist` is
-  `rm -rf /dist`): its row says so in red, and so do a tap, tern_run and a debug configuration that wants it first; the
-  tasks of a machine with an older Tern are checked the same way. For a small-letter variable of your own shell write
-  `$name`. A name in capitals and `${env:NAME}` are not checked: one that is not set is empty, so `rm -rf ${OUT}/dist` is
-  then `rm -rf /dist`. Write `${OUT:?}` and the shell stops there instead.
+  home folder, `${env:NAME}` a variable of the environment (empty when it is not set). They are put in wherever they
+  stand, in quotes too, and a folder's name with spaces stays one word. An editor's name a task has nothing for (`${file}`,
+  `${fileDirname}`, `${relativeFile}`, `${selectedText}`, `${lineNumber}`, `${config:…}`, `${input:…}`, `${command:…}`)
+  stops the task before it runs: its row says so in red, and so do a tap, tern_run and a debug configuration that wants it
+  first; the tasks of a machine with an older Tern are checked the same way. One the command sets itself is its own
+  (`for file in *; do echo ${file}`).
+- (0.18.1) Every other `${name}` is the shell's, as in a terminal: one that is not set is empty, so `rm -rf ${out}/dist` is
+  then `rm -rf /dist`. Write `${out:?}` and the shell stops there instead.
 - (0.11.1) A project that already has a `.vscode/tasks.json`: its tasks are listed under "TASKS.JSON", each by its label,
   and run: shell and process tasks (`command` and `args`), npm tasks (`script`), `options.cwd`, `options.env`, and
   `dependsOn` (those first). Tern only reads that file. The pencil on such a task saves it to `.tern/tasks.json`, with

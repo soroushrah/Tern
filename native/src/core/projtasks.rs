@@ -10,7 +10,7 @@
 //!
 //! Only `name` and `command` are needed. `folder` is inside the project, `first` are tasks to run before it (its own,
 //! or any other in Run), `keepsRunning` says it does not end by itself (a server, a watcher). `${projectFolder}` is the
-//! project's folder; a `${name}` nobody knows stops the task (core/taskvars.rs). Comments are allowed, and an edit in
+//! project's folder; a name of an editor (`${file}`) that Tern cannot fill in stops the task (core/taskvars.rs). Comments are allowed, and an edit in
 //! Run leaves them.
 //!
 //! Tasks a project already has for another editor (`.vscode/tasks.json`) are listed and run too, but that file is only
@@ -119,9 +119,9 @@ fn line(root: &str, t: &Task, all: &[Task], found: &dyn Fn(&str) -> Option<Strin
         let say = |e: String| format!("\"{}\": {e}", t.name);
         let cmd = vars.command(&t.command).map_err(say)?;
         // (a value may use the ones before it)
-        let (mut env, mut had): (Vec<String>, HashSet<String>) = (vec![], HashSet::new());
-        for (k, v) in &t.env { env.push(format!("{k}={}", Vars { root, set: HashSet::new() }.one(v, "", &had).map_err(say)?)); had.insert(k.clone()); }
-        let folder = if t.folder.is_empty() || t.folder == "." { String::new() } else { vars.one(&t.folder, &format!("{root}/"), &HashSet::new()).map_err(say)? };
+        let (mut env, mut had): (Vec<String>, HashSet<&str>) = (vec![], HashSet::new());
+        for (k, v) in &t.env { env.push(format!("{k}={}", Vars { root, set: had.clone() }.one(v, "").map_err(say)?)); had.insert(k); }
+        let folder = if t.folder.is_empty() || t.folder == "." { String::new() } else { vars.one(&t.folder, &format!("{root}/")).map_err(say)? };
         let folder = if folder == root { String::new() } else { folder };
         // one program, with its environment before it; or a script, which gets a shell of its own (what is before or behind it
         // counts for all of it, whatever it ends with: a note, a here-document)
@@ -273,13 +273,13 @@ mod tests {
         use crate::core::taskvars::refused;
         let r = project("vars"); std::fs::create_dir_all(format!("{r}/.tern")).unwrap();
         std::fs::write(format!("{r}/{FILE}"), r#"{ "tasks": [
-            {"name": "clean", "command": "rm -rf ${workspaceFolder}/dist"}, {"name": "typo", "command": "rm -rf ${workspaceFoldr}/dist"},
-            {"name": "after", "command": "echo x", "first": ["typo"]}, {"name": "home", "command": "ls ${HOME}"},
+            {"name": "clean", "command": "rm -rf ${workspaceFolder}/dist"}, {"name": "file", "command": "rm -rf ${fileDirname}/dist"},
+            {"name": "after", "command": "echo x", "first": ["file"]}, {"name": "home", "command": "ls ${HOME}"},
             {"name": "env", "command": "echo ${port}", "env": {"port": 8080, "FAST": true, "N": null}},
-            {"name": "bad env", "command": "x", "env": {"A": "${nope}"}}, {"name": "bad folder", "command": "x", "folder": "${nope}"},
+            {"name": "bad env", "command": "x", "env": {"A": "${file}"}}, {"name": "bad folder", "command": "x", "folder": "${file}"},
         ] }"#).unwrap();
         assert_eq!(cmd(&r, "clean"), format!("rm -rf {r}/dist")); assert_eq!(cmd(&r, "home"), "ls ${HOME}");
-        for n in ["typo", "after", "bad env", "bad folder"] { let why = refused(&cmd(&r, n)).unwrap_or_else(|| panic!("{n} would run: {}", cmd(&r, n))); assert!(why.contains(if n.starts_with("bad") { "${nope}" } else { "${workspaceFoldr}" }), "{why}"); }
+        for n in ["file", "after", "bad env", "bad folder"] { let why = refused(&cmd(&r, n)).unwrap_or_else(|| panic!("{n} would run: {}", cmd(&r, n))); assert!(why.contains(if n.starts_with("bad") { "${file}" } else { "${fileDirname}" }), "{why}"); }
         // numbers and true / false are values too; `env` is there for the command's own `${port}`
         assert_eq!(cmd(&r, "env"), "(export port=8080 FAST=true; echo ${port}\n)");
         assert_eq!(std::process::Command::new("/bin/sh").args(["-c", &cmd(&r, "env")]).output().unwrap().stdout, b"8080\n");

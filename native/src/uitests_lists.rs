@@ -12,9 +12,12 @@ fn change<R>(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>
     let r = cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let r = f(w, window, cx); cx.notify(); r })).unwrap(); clear_probes(); frame(cx, h); r
 }
 fn at(name: &str) -> Bounds<Pixels> { PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("no {name}: {:?}", PROBES.with(|p| p.borrow().keys().filter(|k| k.starts_with("list:")).cloned().collect::<Vec<_>>()))) }
-/// The rows built whose names start so, by the number in the name.
+/// The rows built whose names start so, by the number in the name. What lies in a row can have the same number (its ✕ is
+/// `pick-x-3`, the row `pick-3`): the shortest name is the row.
 fn rows(start: &str) -> BTreeMap<usize, Bounds<Pixels>> {
-    PROBES.with(|p| p.borrow().iter().filter_map(|(k, b)| Some((k.strip_prefix(start)?.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().ok()?, *b))).collect())
+    let mut all: Vec<(String, Bounds<Pixels>)> = PROBES.with(|p| p.borrow().iter().filter_map(|(k, b)| Some((k.strip_prefix(start)?.to_string(), *b))).collect());
+    all.sort_by(|a, b| (b.0.len(), &b.0).cmp(&(a.0.len(), &a.0)));
+    all.into_iter().filter_map(|(k, b)| Some((k.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().ok()?, b))).collect()
 }
 /// The rows a person sees whole in the list.
 fn seen(list: &str, start: &str) -> Vec<usize> { let l = at(&format!("list:{list}")); rows(start).into_iter().filter(|(_, b)| b.top() >= l.top() - px(0.5) && b.bottom() <= l.bottom() + px(0.5)).map(|x| x.0).collect() }
@@ -48,6 +51,12 @@ pub(crate) fn keys(cx: &mut TestAppContext, h: AnyWindowHandle, list: &str, star
     cx.update_window(h, |_, window, cx| { window.dispatch_event(PlatformInput::MouseMove(gpui_kit::MouseMoveEvent { position: p, ..Default::default() }), cx); }).unwrap();
     clear_probes(); frame(cx, h); let after = rows(start);
     assert!(before.iter().all(|(i, b)| after.get(i).is_none_or(|a| (a.top() - b.top()).abs() < px(0.5))), "{list}: it moved under the pointer");
+}
+#[test]
+fn a_row_is_never_mistaken_for_a_button_in_it() {
+    let b = |y: f32| Bounds::new(point(px(0.), px(y)), gpui_kit::size(px(9.), px(9.)));
+    PROBES.with(|p| *p.borrow_mut() = [("pick-x-3", b(9.)), ("pick-3", b(1.)), ("pick-x-4", b(29.)), ("pick-4", b(20.))].map(|(k, b)| (k.to_string(), b)).into());
+    assert_eq!(rows("pick-"), BTreeMap::from([(3, b(1.)), (4, b(20.))]));
 }
 fn ov_sel(ws: &Entity<Workspace>) -> impl Fn(&mut TestAppContext) -> usize + '_ { move |cx| cx.read(|cx| ws.read(cx).overlay.as_ref().unwrap().sel) }
 fn touch(cx: &mut TestAppContext, h: AnyWindowHandle, phase: TouchPhase, position: Point<Pixels>) {

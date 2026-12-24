@@ -6,17 +6,21 @@ use crate::theme::Theme;
 use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
 use crate::ui::terminal::RunState;
-use crate::ui::wins::MAIN;
+use crate::ui::wins::{AfterClose, MAIN};
 use crate::core::store::Piece;
 use gpui_kit::prelude::*;
 use gpui_kit::{div, AnyElement, Context, FontWeight, SharedString};
 use crate::ui::kit::px;
 
 /// The question before terminals close: which, what still runs in them (tab, program), and the window it was asked in.
-pub struct TermAsk { pub ids: Vec<String>, pub running: Vec<(String, String)>, pub win: u64, keep: Option<String> }
+pub struct TermAsk { pub ids: Vec<String>, pub running: Vec<(String, String)>, pub win: u64, keep: Option<String>, then: AfterClose, /** the tabs it names */ seen: Vec<String> }
 #[cfg(feature = "tour")]
 impl TermAsk { /// (the screen tour's picture)
-    pub fn picture() -> TermAsk { TermAsk { ids: vec!["tc1".into(), "tc2".into(), "tc3".into()], running: vec![("Terminal 1".into(), "ssh deploy@staging.example.com".into()), ("npm run dev".into(), String::new())], win: MAIN, keep: None } } }
+    pub fn picture() -> TermAsk { TermAsk { ids: vec!["tc1".into(), "tc2".into(), "tc3".into()], running: vec![("Terminal 1".into(), "ssh deploy@staging.example.com".into()), ("npm run dev".into(), String::new())], win: MAIN, keep: None, then: AfterClose::Nothing, seen: vec![] } } }
+/// What a tab with a task does now, for the question (none: it ended, or it is a shell).
+pub fn task_at_work(t: &crate::ui::terminal::TermTab) -> Option<String> {
+    match t.run? { RunState::Running => Some(t.cmd.as_deref().filter(|c| *c != t.title).map(crate::core::termbusy::shown).unwrap_or_default()), RunState::Queued => Some("Waiting its turn".into()), _ => None }
+}
 /// A shell to look at: its tab, its process here, or its folder on another machine.
 pub struct Look { id: String, title: String, pid: Option<u32>, far: Option<String> }
 
@@ -60,31 +64,30 @@ impl Workspace {
     }
     /// The shells among these terminals, for `look`.
     pub fn shells_to_look_at(&self, which: impl Fn(&crate::ui::terminal::TermTab) -> bool) -> Vec<Look> {
-        self.terms.iter().filter(|t| t.cmd.is_none() && t.run != Some(RunState::Running) && which(t)).filter_map(|t| t.pty.as_ref().map(|p| Look { id: t.id.clone(), title: t.title.clone(), pid: p.pid, far: p.remote.as_ref().map(|_| t.cwd.clone()) })).collect()
+        self.terms.iter().filter(|t| t.cmd.is_none() && task_at_work(t).is_none() && which(t)).filter_map(|t| t.pty.as_ref().map(|p| Look { id: t.id.clone(), title: t.title.clone(), pid: p.pid, far: p.remote.as_ref().map(|_| t.cwd.clone()) })).collect()
     }
     /// Close these terminals; what still runs in them is asked about first. `keep`: the one that stays is shown.
-    pub fn close_terms(&mut self, ids: Vec<String>, keep: Option<String>, cx: &mut Context<Self>) {
-        let win = self.wins.cur_id();
-        let mut busy: Vec<(String, String, String)> = self.terms.iter().filter(|t| ids.contains(&t.id) && t.run == Some(RunState::Running)).map(|t| (t.id.clone(), t.title.clone(), t.cmd.clone().unwrap_or_default())).collect();
+    pub fn close_terms(&mut self, ids: Vec<String>, keep: Option<String>, cx: &mut Context<Self>) { let win = self.wins.cur_id(); self.terms_look(ids, keep, vec![], win, AfterClose::Nothing, cx); }
+    pub fn close_terms_then(&mut self, ids: Vec<String>, keep: Option<String>, then: AfterClose, cx: &mut Context<Self>) { let win = self.wins.cur_id(); self.terms_look(ids, keep, vec![], win, then, cx); }
+    /// `seen`: those the person already said to close.
+    fn terms_look(&mut self, ids: Vec<String>, keep: Option<String>, seen: Vec<String>, win: u64, then: AfterClose, cx: &mut Context<Self>) {
         let shells = self.shells_to_look_at(|t| ids.contains(&t.id));
-        if shells.is_empty() { self.close_terms_asked(ids, busy, keep, win, cx); return }
+        if shells.is_empty() { self.close_terms_asked(ids, vec![], keep, seen, win, then, cx); return }
         cx.spawn(async move |w, cx| {
             let found = cx.background_executor().spawn(async move { look(shells) }).await;
-            busy.extend(found);
-            let _ = w.update(cx, |w, cx| w.close_terms_asked(ids, busy, keep, win, cx));
+            let _ = w.update(cx, |w, cx| w.close_terms_asked(ids, found, keep, seen, win, then, cx));
         }).detach();
     }
-    fn close_terms_asked(&mut self, ids: Vec<String>, busy: Vec<(String, String, String)>, keep: Option<String>, win: u64, cx: &mut Context<Self>) {
-        if busy.is_empty() { self.close_terms_now(&ids, keep, win, cx); return }
+    #[allow(clippy::too_many_arguments)]
+    fn close_terms_asked(&mut self, ids: Vec<String>, shells: Vec<(String, String, String)>, keep: Option<String>, seen: Vec<String>, win: u64, then: AfterClose, cx: &mut Context<Self>) {
         // in the order of their tabs
-        let mut running = vec![];
-        for t in &self.terms { if let Some((_, _, what)) = busy.iter().find(|b| b.0 == t.id) { running.push((t.title.clone(), if *what == t.title { String::new() } else { crate::core::termbusy::shown(what) })); } }
-        if running.is_empty() { self.close_terms_now(&ids, keep, win, cx); return }
-        self.term_ask = Some(TermAsk { ids, running, win, keep });
+        let busy: Vec<(String, String, String)> = self.terms.iter().filter(|t| ids.contains(&t.id)).filter_map(|t| task_at_work(t).or_else(|| shells.iter().find(|b| b.0 == t.id).map(|b| crate::core::termbusy::shown(&b.2))).map(|what| (t.id.clone(), t.title.clone(), what))).collect();
+        if busy.iter().all(|b| seen.contains(&b.0)) { self.close_terms_now(&ids, keep, win, cx); self.after_close(then, true, cx); return }
+        self.term_ask = Some(TermAsk { ids, seen: busy.iter().map(|b| b.0.clone()).collect(), running: busy.into_iter().map(|b| (b.1, b.2)).collect(), win, keep, then });
         self.redraw(OVER, cx);
     }
-    /// "Close" in the question.
-    pub fn close_terms_confirmed(&mut self, cx: &mut Context<Self>) { if let Some(a) = self.term_ask.take() { self.close_terms_now(&a.ids, a.keep, a.win, cx); } cx.notify(); }
+    /// "Close" in the question. (Looked at once more: what began since is asked about too.)
+    pub fn close_terms_confirmed(&mut self, cx: &mut Context<Self>) { if let Some(a) = self.term_ask.take() { self.terms_look(a.ids, a.keep, a.seen, a.win, a.then, cx); } cx.notify(); }
     /// With the window's own project, panel and shown terminal in (it may have changed or gone while it was looked at).
     fn close_terms_now(&mut self, ids: &[String], keep: Option<String>, win: u64, cx: &mut Context<Self>) {
         let was = self.wins.cur_id();

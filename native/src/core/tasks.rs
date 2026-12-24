@@ -180,8 +180,8 @@ fn by_name(v: &[(String, String, String)], name: &str) -> Option<String> {
     let script = name.strip_prefix("npm:").map(str::trim);
     v.iter().find(|(t, _, _)| t == name).or_else(|| script.and_then(|s| v.iter().find(|(t, _, g)| t == s && g == "Scripts"))).map(|x| x.1.clone())
 }
-/// Any task of Run by its name, as one command line: the project's own first. One that must not be run (a `${name}`
-/// nobody knows, a `.tern/tasks.json` that does not read) is a refusal (core/taskvars.rs).
+/// Any task of Run by its name, as one command line: the project's own first. One that must not be run (a `${file}`
+/// it has nothing for, a `.tern/tasks.json` that does not read) is a refusal (core/taskvars.rs).
 pub fn resolve_task(root: &str, name: &str) -> Option<String> {
     use crate::core::projtasks;
     let v = detect_tasks(root);

@@ -884,6 +884,9 @@ pub fn session_send(sid: &str, line: &str) -> Result<(), String> {
     let g = RSESS.lock().unwrap(); let tx = g.as_ref().and_then(|m| m.get(sid)).ok_or("not-running")?;
     tx.send(Cmd::Send(line.to_string())).map_err(|_| "not-running".to_string())
 }
+/// This window no longer shows a session of another machine: it goes on there (what was written to it still goes), and
+/// is joined again when it is shown again.
+pub fn session_leave(sid: &str) { forget_rsess(sid); }
 pub fn session_stop(sid: &str) { if let Some(tx) = RSESS.lock().unwrap().as_mut().and_then(|m| m.remove(sid)) { let _ = tx.send(Cmd::Stop); } }
 
 #[cfg(test)]

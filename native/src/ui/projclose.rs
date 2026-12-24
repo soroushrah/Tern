@@ -1,70 +1,79 @@
 //! (0.18.1) Closing projects: a project tab's ✕, "Close project", This Tab and a project window's red button. Its files
-//! close as their tabs would (saved; one with an open question keeps its project open and says why), and what ran for it on this
-//! machine ends with it: its terminals, Claude, a debug session, its pages and language servers. What still works is
-//! asked about first, one question that names all of it; Cancel leaves everything as it was.
+//! close as their tabs would (saved; one with an open question keeps its project open and says why), and what this window runs
+//! for it ends with it: its terminals, the Claudes of this window, a debug session, its pages and language servers. What
+//! still works is asked about first, one question that names all of it; Cancel leaves everything as it was.
 //!
-//! A project of another machine: what runs there goes on (its terminals, a debug session, Claude waiting for a message),
-//! as when no device is connected, and is back when the project is opened again. Only what is at work for this window
-//! (Claude working, a Run task, a console's changes) is asked about, and stopped, as always.
+//! What runs elsewhere goes on, and is never named: sessions of the background engine, and everything of a project of another
+//! machine (its terminals and Run tasks, Claude, also while it works, a debug session), as when no device is
+//! connected. It is there again when the project is opened again. Only what would be lost is asked about there: a
+//! console's changes not committed.
 use crate::core::remote;
 use crate::ui::parts::OVER;
 use crate::ui::shell::Workspace;
 use crate::ui::terminal::RunState;
+use crate::ui::termclose::task_at_work;
 use crate::ui::wins::{AfterClose, MAIN};
 use crate::theme::Theme;
 use gpui_kit::{AnyElement, Context};
 
 /// The question before projects close: which, what still runs in them (its name, what it is), and the window it was
 /// asked in.
-pub struct CloseAsk { pub ids: Vec<String>, pub running: Vec<(String, String)>, pub win: u64, then: AfterClose }
+pub struct CloseAsk { pub ids: Vec<String>, pub running: Vec<(String, String)>, pub win: u64, then: AfterClose, /** what it names */ seen: Vec<String> }
+/// Something at work in a project: what it is known by, its name, what it does.
+struct Work { key: String, title: String, what: String }
 
 /// The project a terminal of another machine belongs to while that project is closed here.
 fn put_away(root: &str) -> String { format!("closed:{root}") }
+pub fn is_put_away(proj: &str) -> bool { proj.starts_with("closed:") }
 
 impl Workspace {
     fn project_root(&self, id: &str) -> Option<String> { self.saved.projects.iter().find(|p| p.id == id).map(|p| p.root.clone()) }
-    /// What is at work in a project now, but for programs in its shells (they are looked at apart: `termclose::look`).
-    fn project_at_work(&self, id: &str) -> Vec<(String, String)> {
+    /// What this window runs for a project now and what would be lost with it, but for programs in its shells (they are
+    /// looked at apart: `termclose::look`).
+    fn project_at_work(&self, id: &str) -> Vec<Work> {
         let Some(p) = self.saved.projects.iter().find(|q| q.id == id) else { return vec![] };
         let far = remote::is_remote(&p.root);
+        let work = |key: String, title: &str, what: &str| Work { key, title: title.into(), what: what.into() };
         let mut v = vec![];
-        for s in &p.sessions {
-            if crate::ui::chat::logic::is_busy(s) { v.push((s.title.clone(), "Claude is working".to_string())); }
-            // (a shell or an agent Claude left running ends with it; on another machine it goes on)
-            else if !remote::is_remote(&self.cwd_for(&s.id)) && self.bg_work(&s.id) { v.push((s.title.clone(), "Claude works in the background".into())); }
+        for s in p.sessions.iter().filter(|s| !remote::is_remote(&self.cwd_for(&s.id))) {
+            if crate::ui::chat::logic::is_busy(s) { v.push(work(s.id.clone(), &s.title, "Claude is working")); }
+            // (a shell or an agent Claude left running ends with it)
+            else if self.bg_work(&s.id) { v.push(work(s.id.clone(), &s.title, "Claude works in the background")); }
         }
-        for t in self.db.tabs.iter().filter(|t| t.project == id) { if self.db.tx.get(&self.db_tab_key(&t.id)).is_some_and(|x| x.1 > 0) { v.push((t.title.clone(), "Changes not committed".into())); } }
-        for t in self.terms.iter().filter(|t| t.proj == id && t.run == Some(RunState::Running)) { v.push((t.title.clone(), t.cmd.as_deref().filter(|c| *c != t.title).map(crate::core::termbusy::shown).unwrap_or_default())); }
-        if !far { if let Some(n) = crate::core::dap::active(&p.root) { v.push((n, "Debugging".into())); } }
+        for t in self.db.tabs.iter().filter(|t| t.project == id) { if self.db.tx.get(&self.db_tab_key(&t.id)).is_some_and(|x| x.1 > 0) { v.push(work(t.id.clone(), &t.title, "Changes not committed")); } }
+        if far { return v }
+        v.extend(self.terms.iter().filter(|t| t.proj == id).filter_map(|t| task_at_work(t).map(|what| work(t.id.clone(), &t.title, &what))));
+        if let Some(n) = crate::core::dap::active(&p.root) { v.push(work(format!("debug:{n}"), &n, "Debugging")); }
         v
     }
     /// Close a project. True: it is closed now (else something is asked, or its shells are looked at first).
     pub fn project_close(&mut self, id: &str, cx: &mut Context<Self>) -> bool { self.projects_close(vec![id.to_string()], AfterClose::Nothing, cx) }
     /// Close these projects, then go on with `then` (Cancel: neither).
-    pub fn projects_close(&mut self, ids: Vec<String>, then: AfterClose, cx: &mut Context<Self>) -> bool {
-        let win = self.wins.cur_id();
+    pub fn projects_close(&mut self, ids: Vec<String>, then: AfterClose, cx: &mut Context<Self>) -> bool { let win = self.wins.cur_id(); self.projects_look(ids, vec![], win, then, cx) }
+    /// `seen`: what the person already said to stop.
+    fn projects_look(&mut self, ids: Vec<String>, seen: Vec<String>, win: u64, then: AfterClose, cx: &mut Context<Self>) -> bool {
         let here: Vec<&String> = ids.iter().filter(|i| self.project_root(i).is_some_and(|r| !remote::is_remote(&r))).collect();
         let shells = self.shells_to_look_at(|t| here.contains(&&t.proj));
-        if shells.is_empty() { return self.projects_close_asked(ids, vec![], win, then, cx) }
+        if shells.is_empty() { return self.projects_close_asked(ids, vec![], seen, win, then, cx) }
         cx.spawn(async move |w, cx| {
             let found = cx.background_executor().spawn(async move { crate::ui::termclose::look(shells) }).await;
-            let _ = w.update(cx, |w, cx| { w.projects_close_asked(ids, found, win, then, cx); });
+            let _ = w.update(cx, |w, cx| { w.projects_close_asked(ids, found, seen, win, then, cx); });
         }).detach();
         false
     }
-    fn projects_close_asked(&mut self, ids: Vec<String>, shells: Vec<(String, String, String)>, win: u64, then: AfterClose, cx: &mut Context<Self>) -> bool {
-        let mut running = vec![];
+    fn projects_close_asked(&mut self, ids: Vec<String>, shells: Vec<(String, String, String)>, seen: Vec<String>, win: u64, then: AfterClose, cx: &mut Context<Self>) -> bool {
+        let mut work = vec![];
         for id in &ids {
-            running.extend(self.project_at_work(id));
-            for t in self.terms.iter().filter(|t| t.proj == *id) { if let Some((_, _, what)) = shells.iter().find(|s| s.0 == t.id) { running.push((t.title.clone(), what.clone())); } }
+            work.extend(self.project_at_work(id));
+            for t in self.terms.iter().filter(|t| t.proj == *id) { if let Some((_, _, what)) = shells.iter().find(|s| s.0 == t.id) { work.push(Work { key: t.id.clone(), title: t.title.clone(), what: what.clone() }); } }
         }
-        if running.is_empty() { return self.projects_close_now(&ids, win, then, cx) }
-        self.wins.close_ask = Some(CloseAsk { ids, running, win, then });
+        if work.iter().all(|w| seen.contains(&w.key)) { return self.projects_close_now(&ids, win, then, cx) }
+        self.wins.close_ask = Some(CloseAsk { ids, seen: work.iter().map(|w| w.key.clone()).collect(), running: work.into_iter().map(|w| (w.title, w.what)).collect(), win, then });
         self.redraw(OVER, cx);
         false
     }
-    /// "Close Project" in the question.
-    pub fn projects_close_confirmed(&mut self, cx: &mut Context<Self>) { if let Some(a) = self.wins.close_ask.take() { self.projects_close_now(&a.ids, a.win, a.then, cx); } cx.notify(); }
+    /// "Close Project" in the question. (Looked at once more: what began since is asked about too.)
+    pub fn projects_close_confirmed(&mut self, cx: &mut Context<Self>) { if let Some(a) = self.wins.close_ask.take() { self.projects_look(a.ids, a.seen, a.win, a.then, cx); } cx.notify(); }
     /// In the window it was asked in (another may be in use by now).
     fn projects_close_now(&mut self, ids: &[String], win: u64, then: AfterClose, cx: &mut Context<Self>) -> bool {
         let was = self.wins.cur_id();
@@ -72,7 +81,7 @@ impl Workspace {
         let mut all = true;
         for id in ids { all &= self.project_ends(id, cx); }
         if was != win { self.ctx_leave(false); if was != MAIN { self.ctx_enter(was); } }
-        if all { if let AfterClose::Open { root, here, slot } = then { self.open_project_put(&root, here, slot, cx); } }
+        self.after_close(then, all, cx);
         self.wins_changed(cx); cx.notify();
         all
     }
@@ -89,21 +98,22 @@ impl Workspace {
             self.group_tab_close(i, &f, false, cx);
             if open(self) == before { stays.push((i, f)); }
         }
-        self.saved.active_id = was;
-        if !stays.is_empty() { self.flash(&format!("{name} stays open: a file there needs you"), cx); return false }
+        if !stays.is_empty() { self.saved.active_id = was; self.flash(&format!("{name} stays open: a file there needs you"), cx); return false }
         let far = remote::is_remote(&root);
-        let asked = !self.project_at_work(id).is_empty();
         let sids: Vec<String> = self.saved.projects.iter().find(|q| q.id == id).map(|q| q.sessions.iter().map(|s| s.id.clone()).collect()).unwrap_or_default();
-        // (Claude on another machine only when something was at work, and asked about: else it waits there, as with no
-        // device connected)
-        for s in &sids { if asked || !remote::is_remote(&self.cwd_for(s)) { self.kill(s); } }
-        let consoles: Vec<String> = self.db.tabs.iter().filter(|t| t.project == id && self.db.tx.get(&self.db_tab_key(&t.id)).is_some_and(|x| x.1 > 0)).map(|t| t.id.clone()).collect();
-        for t in consoles { self.db_close_tab(&t, false, cx); }
-        let terms: Vec<String> = self.terms.iter().filter(|t| t.proj == id && (!far || t.run == Some(RunState::Running))).map(|t| t.id.clone()).collect();
+        // (one that runs elsewhere goes on there: this window only leaves it, and joins it when the project is back)
+        for s in &sids { if remote::is_remote(&self.cwd_for(s)) { self.chat.live.remove(s); remote::session_leave(s); } else { self.kill(s); } }
+        // its consoles leave their databases (asked for in this project: it says which machine)
+        let tabs: Vec<String> = self.db.tabs.iter().filter(|t| t.project == id).map(|t| t.id.clone()).collect();
+        for t in tabs { self.db_close_tab(&t, false, cx); }
+        self.saved.active_id = was;
+        let terms: Vec<String> = self.terms.iter().filter(|t| t.proj == id && !far).map(|t| t.id.clone()).collect();
         for t in &terms { self.close_term(t, cx); self.term_left(t, cx); }
-        // those of another machine go on there, out of sight, until the project is opened again (one that ended has nothing left)
-        self.terms.retain(|t| t.proj != id || t.pty.is_some() || t.id.starts_with("srv-"));
+        // those of another machine go on, out of sight, until the project is opened again (one that ended has nothing left)
+        self.terms.retain(|t| t.proj != id || t.pty.is_some() || t.run == Some(RunState::Queued));
         for t in self.terms.iter_mut().filter(|t| t.proj == id) { t.proj = put_away(&root); }
+        // (its sessions elsewhere are asked for at once when it is opened again)
+        self.remote.synced.retain(|r, _| crate::ui::thismac::target_root(r) != root);
         self.term_last.remove(id);
         if !far && crate::core::dap::active(&root).is_some() { let r = root.clone(); std::thread::spawn(move || crate::core::dap::stop(&r, "stopped")); }
         let pages: Vec<String> = self.web.tabs.iter().filter(|t| t.project == id).map(|t| t.id.clone()).collect();
