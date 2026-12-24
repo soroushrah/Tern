@@ -179,6 +179,8 @@ pub struct Settings {
     #[serde(rename = "paramHelp", default = "yes")] pub param_help: bool,
     /// (0.18.2) Go: hints in the text (parameter names, field names); off unless turned on
     #[serde(rename = "goHints", default, skip_serializing_if = "std::ops::Not::not")] pub go_hints: bool,
+    /// (0.18.2) Python: every type problem, not only the sure ones
+    #[serde(rename = "pyAll", default, skip_serializing_if = "std::ops::Not::not")] pub py_all: bool,
     /// (0.9.1) your snippets (Settings → Snippets), per language (core/snippets.rs)
     #[serde(rename = "userSnippets", default, skip_serializing_if = "Vec::is_empty")] pub user_snippets: Vec<crate::core::snippets::UserSnippet>,
     /// (0.9.1) Settings → Files: where "Download to This Mac" puts files ("" = the Mac's Downloads folder), and whether

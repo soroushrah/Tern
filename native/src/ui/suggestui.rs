@@ -29,7 +29,8 @@ const SHOWN: usize = 10;
 
 /// What an engine told later about a row (its text, its import).
 #[derive(Clone, Default)]
-struct More { detail: String, doc: String, extra: Vec<lsp_types::TextEdit> }
+struct More { detail: String, doc: String, extra: Vec<lsp_types::TextEdit>, /// the text that goes in, with a call's brackets (TypeScript's engines say them only here)
+    put: Option<(String, bool)> }
 pub struct List {
     id: u64, pub src: Src, st: WeakEntity<EditorState>,
     /// where its line starts, the line's text before the word, and the whole of it up to the cursor
@@ -52,6 +53,8 @@ pub struct SugUi {
     quiet: Option<(gpui_kit::EntityId, usize)>,
     /// the last accepted row's import, on its way
     late: Option<Task<()>>,
+    /// the `)` of calls that were put in: typing it steps over it (the editor, how much text is after it)
+    ends: Vec<(gpui_kit::EntityId, usize)>,
     snips: Option<(String, u64, std::rc::Rc<Vec<snippets::Snippet>>)>,
 }
 
@@ -243,10 +246,10 @@ impl Workspace {
         let Some(l) = self.sug.list.as_ref() else { return }; let Some(r) = l.rows.get(l.sel).copied() else { return };
         let (key, id) = (l.key(r), l.id); if key.0 == SNIPS || l.more.contains_key(&key) || l.resolving.as_ref().is_some_and(|x| x.0 == key) { return }
         let raw = l.item(r).raw.clone(); let Some(srv) = self.sug_engine(key.0) else { return };
-        let k2 = key.clone();
+        let (k2, held) = (key.clone(), l.picked);
         let task = cx.spawn(async move |w, cx| {
-            // (a moment: an arrow held down asks for the row it stops at)
-            cx.background_executor().timer(std::time::Duration::from_millis(40)).await;
+            // (an arrow held down asks for the row it stops at)
+            if held { cx.background_executor().timer(std::time::Duration::from_millis(40)).await; }
             let got = cx.background_executor().spawn(async move { srv.request("completionItem/resolve", raw).await.ok()?.ok().map(|v| more_of(&v)) }).await;
             let _ = w.update(cx, |w, cx| if let Some(l) = w.sug.list.as_mut().filter(|l| l.id == id) { if l.resolving.as_ref().is_some_and(|x| x.0 == k2) { l.resolving = None; } if l.more.len() > 500 { l.more.clear(); } l.more.insert(k2, got.unwrap_or_default()); w.redraw(OVER, cx); });
         });
@@ -265,6 +268,14 @@ impl Workspace {
         self.sug_start(src, st, true, cx); let Some(l) = self.sug.list.as_ref() else { return };
         if console && l.names.is_none() && l.rows.len() == 1 { self.sug_accept(false, window, cx); return }
         if l.asked.is_empty() && l.names.is_none() && !l.shown() { self.sug.list = None; self.flash("No suggestions here", cx); }
+    }
+    /// `)` typed at the end of a call that a suggestion put in: over the one that is there. True: done.
+    pub fn sug_over(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(st) = self.sug.ends.last().map(|x| x.0).and_then(|id| self.editors.docs.values().find(|d| d.state.entity_id() == id)).map(|d| d.state.clone()) else { return false };
+        let s = st.read(cx); if !s.focus_handle(cx).is_focused(window) || s.selections().len() != 1 || !s.selected_range().is_empty() { return false }
+        let (cur, after) = (s.cursor(), s.text().len() - s.cursor()); if s.text().char_at(cur) != Some(')') { return false }
+        let Some(i) = self.sug.ends.iter().rposition(|x| *x == (st.entity_id(), after)) else { return false };
+        self.sug.ends.remove(i); self.sug_close(cx); st.update(cx, |s, cx| s.set_selected_range(cur + 1..cur + 1, cx)); true
     }
     /// The keys the open list takes. True: taken.
     pub fn sug_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -286,6 +297,7 @@ impl Workspace {
         let Some(l) = self.sug.list.take() else { return }; self.redraw(OVER, cx);
         let (Some(st), Some(r)) = (l.st.upgrade(), l.rows.get(l.sel).copied()) else { return };
         let (batch, item, key) = (&l.batches[r.0 as usize], l.item(r).clone(), l.key(r)); let more = l.more.get(&key).cloned();
+        let mut item = item; if let Some((t, s)) = more.as_ref().and_then(|m| m.put.clone()) { item.text = t; item.snippet = s; }
         let (text, sels) = { let s = st.read(cx); (s.text().clone(), s.selections()) };
         let (path, ext) = match &l.src { Src::File(p) => (p.clone(), ext_of(p)), Src::Console(_) => (String::new(), "sql".to_string()) };
         let cursors: Vec<usize> = sels.iter().map(|(r, rev)| if *rev { r.start } else { r.end }).collect();
@@ -314,6 +326,9 @@ impl Workspace {
         let stops: Vec<snippets::Stop> = e.stops.iter().map(|s| snippets::Stop { idx: s.idx, choices: s.choices.clone(), ranges: starts.iter().flat_map(|b| s.ranges.iter().map(move |r| b + r.start..b + r.end)).collect() }).collect();
         if stops.len() == 1 || path.is_empty() { let to = stops.last().map(|s| s.ranges.iter().map(|r| (r.clone(), false)).collect()).unwrap_or_default(); st.update(cx, |s, cx| s.set_selections(to, cx)); } else { self.snip_start(&path, &st, stops, window, cx); }
         self.act_done(act, cx);
+        // (a call with brackets of its own: typing `)` at its end steps over that one)
+        self.sug.ends.retain(|x| x.0 == st.entity_id()); if self.sug.ends.len() > 20 { self.sug.ends.remove(0); }
+        if at.len() == 1 && e.text.ends_with(')') && (e.stops.len() > 1 || e.stops[0].ranges[0].end < e.text.len()) { let after = st.read(cx).text().len() - (starts[0] + e.text.len() - 1); self.sug.ends.push((st.entity_id(), after)); }
         if path.is_empty() { return }
         // an import its engine had not told yet
         if item.extra.is_empty() && more.is_none() && key.0 != SNIPS { self.sug_late(&path, &st, key.0, item.raw.clone(), text.slice(0..line).to_string(), window, cx); }
@@ -365,7 +380,7 @@ impl Workspace {
         let (under, over) = (view.height - place.bottom() - gap, place.top() - gap); let below = under >= h || under >= over;
         // what is known of the chosen row: beside the list, or under it when there is no room beside
         let r = l.rows[l.sel.min(l.rows.len() - 1)]; let item = l.item(r); let more = l.more.get(&l.key(r));
-        let full = more.map(|m| m.detail.clone()).filter(|d| !d.is_empty() && *d != item.label).unwrap_or_default();
+        let full = more.map(|m| m.detail.clone()).filter(|d| !d.is_empty()).or_else(|| item.raw["detail"].as_str().map(str::to_string)).map(|d| d.trim().chars().take(600).collect::<String>()).filter(|d| *d != item.label && (*d != item.detail || d.len() > 36)).unwrap_or_default();
         let doc = if item.snippet && l.batches[r.0 as usize].from == SNIPS { format!("```\n{}\n```", snippets::preview(&item.text)) } else { let d = more.map(|m| m.doc.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| item.doc.clone()); if full.is_empty() { d } else { format!("```{}\n{full}\n```\n{d}", match &l.src { Src::File(p) => ext_of(p), _ => "sql".into() }) } };
         let dw = px(340.); let (right, before) = (view.width - left - w - gap, left - gap); let side = if right >= dw { Some(left + w + px(4.)) } else if before >= dw { Some(left - dw - px(4.)) } else { None };
         let (tt, scroll, n) = (*t, l.scroll.clone(), l.rows.len());
@@ -384,7 +399,8 @@ impl Workspace {
     }
 }
 fn signs(caps: &Value) -> Vec<char> { caps["completionProvider"]["triggerCharacters"].as_array().into_iter().flatten().filter_map(|x| x.as_str()?.chars().next()).collect() }
-fn more_of(v: &Value) -> More { More { detail: v["detail"].as_str().unwrap_or("").chars().take(600).collect(), doc: suggest::doc_of(&v["documentation"]), extra: serde_json::from_value(v["additionalTextEdits"].clone()).unwrap_or_default() } }
+fn more_of(v: &Value) -> More { More { detail: v["detail"].as_str().unwrap_or("").chars().take(600).collect(), doc: suggest::doc_of(&v["documentation"]), extra: serde_json::from_value(v["additionalTextEdits"].clone()).unwrap_or_default(),
+    put: v["textEdit"]["newText"].as_str().or(v["insertText"].as_str()).map(|t| (t.to_string(), v["insertTextFormat"] == 2)) } }
 
 /// The sign of a row's kind (LSP's CompletionItemKind): a letter and its colour.
 fn sign_of(t: &Theme, kind: u8) -> (&'static str, gpui_kit::Hsla) {

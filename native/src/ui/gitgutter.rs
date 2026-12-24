@@ -103,6 +103,7 @@ impl Workspace {
             // lets Enter go on after choosing, so it was also typed; it is taken here and only the list's action is sent.
             let plain = !(m.platform || m.control || m.alt || m.shift);
             let Some(ws) = weak.upgrade() else { return };
+            if !(m.platform || m.control || m.alt) && k.key_char.as_deref() == Some(")") && ws.update(cx, |w, cx| w.sug_over(window, cx)) { cx.stop_propagation(); return }
             if plain && matches!(k.key.as_str(), "enter" | "tab" | "escape" | "up" | "down" | "pageup" | "pagedown") {
                 if ws.update(cx, |w, cx| w.sug_key(&k.key, window, cx)) { cx.stop_propagation(); return }
                 if k.key == "enter" { if ws.read(cx).fixes_open(window, cx) { cx.stop_propagation(); window.dispatch_action(Box::new(gpui_component::input::Enter { secondary: false, shift: false }), cx); } return }

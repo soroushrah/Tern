@@ -91,6 +91,7 @@ impl Workspace {
         *self.lsp.off_groups.lock().unwrap() = self.saved.settings.lsp_off.iter().cloned().collect();
         crate::core::lsp_recipes::set_user_on(&self.saved.settings.lsp_on);
         self.lsp.own_list.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.lsp.py_all.store(self.saved.settings.py_all, std::sync::atomic::Ordering::Relaxed);
         self.lsp.go_hints.store(self.saved.settings.go_hints, std::sync::atomic::Ordering::Relaxed);
         *self.lsp.go_tags.lock().unwrap() = self.saved.projects.iter().filter_map(|p| Some((p.root.clone(), p.go_tags.clone()?))).collect();
         let global = self.saved.settings.java_home.clone();

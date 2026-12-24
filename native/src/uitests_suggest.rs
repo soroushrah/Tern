@@ -143,3 +143,13 @@ fn a_snippet_in_a_snippet_comes_back_to_it(cx: &mut TestAppContext) {
     e.typed(cx, "1"); e.press(cx, "tab"); e.typed(cx, "2"); e.press(cx, "tab"); e.press(cx, "tab"); e.typed(cx, "3"); assert_eq!(e.text(cx), "\nouter(inner(1, 2), 3)");
     e.press(cx, "tab"); e.typed(cx, ";"); assert_eq!(e.text(cx), "\nouter(inner(1, 2), 3);"); assert!(cx.read(|cx| e.ws.read(cx).gx.snip.session.is_none()));
 }
+
+/// An engine that says a call's brackets only when asked about the row (TypeScript's): they are in, and `)` typed at the call's end goes over the one there.
+#[gpui_kit::test]
+fn a_calls_brackets_are_never_doubled(cx: &mut TestAppContext) {
+    let e = ed_with(cx, "over", "a.py", "\n", caps(), json!({COMP: [{"label": "join_all", "kind": 3}], "completionItem/resolve": {"label": "join_all", "insertText": "join_all(${1:a})$0", "insertTextFormat": 2}}));
+    e.typed(cx, "jo"); e.wait(cx, "asked about it", |e, cx| e.open(cx) && e.log("ask:completionItem/resolve") > 0); e.idle(cx, 150); e.press(cx, "enter"); assert_eq!(e.text(cx), "\njoin_all(a)");
+    e.press(cx, "1"); e.press(cx, "shift-)"); e.typed(cx, ";"); assert_eq!(e.text(cx), "\njoin_all(1);");
+    // the brackets are there already: only the name
+    e.press(cx, "home"); e.typed(cx, "x(2)"); for _ in 0..3 { e.press(cx, "left"); } e.press(cx, "backspace"); e.typed(cx, "jo"); e.wait(cx, "again", |e, cx| e.open(cx)); e.idle(cx, 150); e.press(cx, "enter"); assert_eq!(e.text(cx), "\njoin_all(2)join_all(1);");
+}

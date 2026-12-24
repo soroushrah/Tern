@@ -514,6 +514,8 @@ pub struct Hub { /** (0.18.2) who waits for a remote project's folder to be know
     /// (0.18.2) Go: hints in the text (off unless turned on), and each project's build tags
     pub go_hints: std::sync::atomic::AtomicBool,
     pub go_tags: Mutex<HashMap<String, String>>,
+    /// (0.18.2) Python: every type problem (`py_all`)
+    pub py_all: std::sync::atomic::AtomicBool,
     /// the diagnostics of every file, per server (the Problems list; an editor shows all of a file's)
     pub diags: Mutex<HashMap<String, HashMap<String, Vec<lsp_types::Diagnostic>>>>,
     /// when a server was found missing or failed to start (it is looked for again after a while: installed meanwhile,
@@ -547,9 +549,17 @@ pub fn rust_clippy_on(s: &mut super::lsp_recipes::Start) {
 /// (0.18.2) gopls: hints in the text only when they are turned on (Settings), and the project's build tags: without them it reads no
 /// file behind a tag (`//go:build integration`), as Go itself does.
 pub fn go_settings(s: &mut super::lsp_recipes::Start, hints: bool, tags: &str) {
-    let mut g = json!({}); if hints { g["hints"] = json!({"parameterNames": true, "compositeLiteralFields": true}); }
+    // (an accepted call has its arguments as places to fill in)
+    let mut g = json!({"usePlaceholders": true}); if hints { g["hints"] = json!({"parameterNames": true, "compositeLiteralFields": true}); }
     let tags: Vec<&str> = tags.split([',', ' ']).filter(|t| !t.is_empty()).collect(); if !tags.is_empty() { g["buildFlags"] = json!([format!("-tags={}", tags.join(","))]); }
     s.settings = json!({"gopls": g.clone()}); s.init = Some(g);
+}
+/// (0.18.2) Python's type problems, all of them (Settings: Few / All), in a project that sets nothing itself. Few, unless asked
+/// for: in five files of a big Django project the engines name 33 to 37 types they cannot follow, and none is a mistake.
+pub fn py_all(s: &mut super::lsp_recipes::Start) {
+    if s.settings["basedpyright"].is_object() { for k in ["python", "basedpyright"] { s.settings[k]["analysis"]["typeCheckingMode"] = json!("recommended"); } return }
+    if !s.settings["python"].is_object() { return }
+    s.settings["python"]["pyrefly"]["typeCheckingMode"] = json!("default"); if let Some(i) = s.init.as_mut() { i["pyrefly"]["typeCheckingMode"] = json!("default"); }
 }
 /// Which other servers a remote folder's files get, as its machine said (asked again when its engine is another one).
 static THERE: Mutex<Option<HashMap<String, Option<Vec<String>>>>> = Mutex::new(None);
@@ -765,6 +775,7 @@ impl Hub {
             if !still() { me.fail_waiters(&key); return }
             if info.group == "rs" && me.rust_clippy.load(Ordering::Relaxed) { rust_clippy_on(&mut start); }
             if info.group == "go" { go_settings(&mut start, me.go_hints.load(Ordering::Relaxed), me.go_tags.lock().unwrap().get(&root).map_or("", String::as_str)); }
+            if info.group == "py" && me.py_all.load(Ordering::Relaxed) { py_all(&mut start); }
             match &start.rt { Some(rt) => { me.started_rt.lock().unwrap().insert(key.clone(), rt.clone()); } None => { me.started_rt.lock().unwrap().remove(&key); } }
             if remote {
                 // its group in the name: the other machine tells it about changes on its disk (`lsp-<group>-…`)

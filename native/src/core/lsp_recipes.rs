@@ -431,7 +431,7 @@ fn find_inner(group: &str, top: &str, root: &str, java_home: &str, dir: &Path, b
             let types = if uses_django(top, root) { django_types(&dir, env.as_ref()) } else { None };
             match r.id {
                 "pyrefly" => {
-                    let mut py = json!({"analysis": {"diagnosticMode": "openFilesOnly"}});
+                    let mut py = json!({"analysis": {"diagnosticMode": "openFilesOnly", "completeFunctionParens": true}});
                     if let Some(e) = &env { py["pythonPath"] = json!(e.interpreter.to_string_lossy()); }
                     if let Some(t) = types { py["pyrefly"] = json!({"extraSearchPaths": [t]}); }
                     s.settings = json!({"python": py.clone()}); s.init = Some(py); return Ok(s)
@@ -456,7 +456,7 @@ fn find_inner(group: &str, top: &str, root: &str, java_home: &str, dir: &Path, b
         "ts" => {
             let hints = json!({"parameterNames": {"enabled": "literals"}, "enumMemberValues": {"enabled": true}});
             // (a move is asked about before it is done, `Hub::will_rename`: no second time after it)
-            let one = json!({"inlayHints": hints, "updateImportsOnFileMove": {"enabled": "never"}}); s.settings = json!({"typescript": one.clone(), "javascript": one});
+            let one = json!({"inlayHints": hints, "updateImportsOnFileMove": {"enabled": "never"}, "suggest": {"completeFunctionCalls": true}}); s.settings = json!({"typescript": one.clone(), "javascript": one, "completions": {"completeFunctionCalls": true}});
             if name == "typescript-language-server" { let prefs = json!({"preferences": {"includeInlayParameterNameHints": "literals", "includeInlayEnumMemberValueHints": true}}); match s.init.as_mut() { Some(i) => { i["preferences"] = prefs["preferences"].clone(); } None => s.init = Some(prefs) } }
         }
         // Kotlin LSP brings its own Java; Gradle and Maven projects import with the project's JDK
@@ -1051,8 +1051,16 @@ mod tests {
     }
     /// gopls: no hints in the text unless turned on; the project's build tags as Go takes them.
     #[test]
+    fn pythons_problems_are_few_unless_asked_for() {
+        let few = json!({"python": {"analysis": {"diagnosticMode": "openFilesOnly"}, "pyrefly": {"extraSearchPaths": ["/types"]}}});
+        let mut s = Start { settings: few.clone(), init: Some(few["python"].clone()), ..Default::default() }; crate::core::lsp::py_all(&mut s);
+        for p in [&s.settings["python"], s.init.as_ref().unwrap()] { assert_eq!((&p["pyrefly"]["typeCheckingMode"], &p["pyrefly"]["extraSearchPaths"][0]), (&json!("default"), &json!("/types"))); }
+        let mut s = Start { settings: json!({"python": {"analysis": {"typeCheckingMode": "standard"}}, "basedpyright": {"analysis": {"typeCheckingMode": "standard"}}}), ..Default::default() }; crate::core::lsp::py_all(&mut s);
+        assert_eq!((&s.settings["basedpyright"]["analysis"]["typeCheckingMode"], &s.settings["python"]["pyrefly"]), (&json!("recommended"), &serde_json::Value::Null));
+    }
+    #[test]
     fn go_settings_follow_the_person() {
-        let mut s = Start::default(); crate::core::lsp::go_settings(&mut s, false, ""); assert_eq!(s.settings, json!({"gopls": {}}));
+        let mut s = Start::default(); crate::core::lsp::go_settings(&mut s, false, ""); assert_eq!(s.settings, json!({"gopls": {"usePlaceholders": true}}));
         crate::core::lsp::go_settings(&mut s, true, "integration, linux"); assert_eq!((&s.settings["gopls"]["buildFlags"], &s.init.unwrap()["hints"]["parameterNames"]), (&json!(["-tags=integration,linux"]), &json!(true)));
     }
     /// (0.9.1 review) Ruff starts by itself only in projects that configure it (it was set up with pip and started for

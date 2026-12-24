@@ -80,11 +80,12 @@ pub fn read(v: Value, from: usize, offset: usize, line: &str, at: usize, row: u3
         let text = edit["newText"].as_str().map(str::to_string).or_else(|| s("textEditText").filter(|_| r.is_some())).or_else(|| s("insertText")).unwrap_or_else(|| label.clone());
         let filter = s("filterText").unwrap_or_else(|| label.clone());
         let ld = &raw["labelDetails"];
-        let detail = [ld["detail"].as_str().unwrap_or("").trim(), ld["description"].as_str().unwrap_or("").trim()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join("  ");
+        let (a, b) = (ld["detail"].as_str().unwrap_or("").trim(), ld["description"].as_str().unwrap_or("").trim());
+        let detail = if a.is_empty() || b.is_empty() || a.contains(b) { format!("{a}{}", if a.is_empty() { b } else { "" }) } else { format!("{a}  {b}") };
         let detail = if detail.is_empty() { s("detail").unwrap_or_default() } else { detail };
         let snippet = raw["insertTextFormat"].as_u64().or_else(|| defaults["insertTextFormat"].as_u64()) == Some(2);
         let extra = serde_json::from_value(raw["additionalTextEdits"].clone()).unwrap_or_default();
-        Some(Item { detail: detail.lines().next().unwrap_or("").chars().take(200).collect(), kind: raw["kind"].as_u64().unwrap_or(0) as u8, low: filter.to_lowercase(), filter, sort: s("sortText").unwrap_or_else(|| label.clone()), text, snippet, range: r, extra, doc: doc_of(&raw["documentation"]),
+        Some(Item { detail: detail.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect(), kind: raw["kind"].as_u64().unwrap_or(0) as u8, low: filter.to_lowercase(), filter, sort: s("sortText").unwrap_or_else(|| label.clone()), text, snippet, range: r, extra, doc: doc_of(&raw["documentation"]),
             old: raw["deprecated"] == true || raw["tags"].as_array().is_some_and(|t| t.iter().any(|x| x == 1)), first: raw["preselect"] == true, label, raw })
     }).collect();
     if let Some(d) = defaults.get("data").filter(|d| !d.is_null()) { for i in items.iter_mut() { if i.raw["data"].is_null() { i.raw["data"] = d.clone(); } } }
@@ -260,6 +261,10 @@ mod tests {
         let i = &b.items[0]; assert_eq!((i.text.as_str(), i.snippet, i.range, i.old, &i.raw["data"]), ("abc($0)", true, Some((1, 0)), true, &json!(7)));
         assert_eq!((without_call(i, Some('(')), without_call(i, Some(' '))), ("abc".into(), "abc($0)".into()));
         assert_eq!(indented("a\n  b", "  "), "a\n    b");
+        // as Pyrefly and PHPantom say them
+        let b = read(json!([{"label": "f", "detail": "\n@overload\ndef f(\n    a: int\n) -> str"}, {"label": "j", "labelDetails": {"detail": " (import helpers)", "description": "helpers"}}, {"label": "p", "labelDetails": {"detail": ": void", "description": "Widget"}}]), 0, 0, "", 0, 0);
+        assert_eq!(b.items.iter().map(|i| i.detail.as_str()).collect::<Vec<_>>(), ["@overload def f( a: int ) -> str", "(import helpers)", ": void Widget"]);
+        assert_eq!(crate::core::snippets::preview("drawIt(${1:\\$size})$0"), "drawIt($size)");
         assert_eq!((word_start("a.b-c", "css"), word_start("a.b-c", "py"), word_start("$foo", "php"), word_start("$foo", "py")), (2, 4, 0, 1));
         assert!(read(Value::Null, 0, 0, "", 0, 0).items.is_empty());
     }

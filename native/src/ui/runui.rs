@@ -342,12 +342,12 @@ impl Workspace {
             });
         }).detach();
     }
-    /// "Rust: check with Clippy" changed: each rust-analyzer starts again with it (an open Rust file starts its own).
-    pub fn rust_clippy_changed(&mut self) {
-        self.lsp.rust_clippy.store(self.saved.settings.rust_clippy, std::sync::atomic::Ordering::Relaxed);
-        let keys: Vec<String> = self.lsp.servers.lock().unwrap().keys().filter(|k| k.ends_with("::rs")).cloned().collect();
+    /// A setting an engine reads at its start changed (Clippy, Go's hints and tags, Python's problems): it starts again.
+    pub fn engine_setting_changed(&mut self, group: &str) {
+        self.lang_setup(); self.lsp.rust_clippy.store(self.saved.settings.rust_clippy, std::sync::atomic::Ordering::Relaxed);
+        let keys: Vec<String> = self.lsp.servers.lock().unwrap().keys().filter(|k| crate::core::lsp_project::parts(k).is_some_and(|p| p.2 == group)).cloned().collect(); if keys.is_empty() { return }
         for k in keys { self.lsp.stop_key(&k); }
-        if let Some(p) = self.project() { let root = p.root.clone(); if let Some(f) = p.tabs.iter().map(|t| t.path.clone()).find(|t| t.ends_with(".rs") && self.editors.docs.contains_key(t)) { let _ = self.lsp.server(&root, &f, &self.lsp_tx); } }
+        if let Some(root) = self.project().map(|p| p.root.clone()) { self.lsp.open_project(&root, &self.lsp_tx); if let Some(p) = self.project().and_then(|p| p.active.clone()) { let _ = self.lsp.server(&root, &p, &self.lsp_tx); } }
     }
 
     // --------------------------------------------------------------------------------------------- new files
