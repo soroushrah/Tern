@@ -8598,14 +8598,17 @@ fn a_project_in_front_starts_its_languages_helpers(cx: &mut TestAppContext) {
 /// (0.18.2) A file renamed in the tree: the language helper changes the names in the project's other files, open or not, in one
 /// step with the rename, and one Undo puts the name and every text back. Its own renames of files are done too.
 #[gpui_kit::test]
-fn a_renamed_file_and_its_imports_are_one_step_and_one_undo(cx: &mut TestAppContext) { renamed_with_imports(cx, false) }
+fn a_renamed_file_and_its_imports_are_one_step_and_one_undo(cx: &mut TestAppContext) { renamed_with_imports(cx, "imports", false) }
 /// (the same, its tab not shown between the rename and the undo)
 #[gpui_kit::test]
-fn a_renamed_file_that_was_not_shown_again_is_undone_too(cx: &mut TestAppContext) { renamed_with_imports(cx, true) }
-fn renamed_with_imports(cx: &mut TestAppContext, undo_unseen: bool) {
+fn a_renamed_file_that_was_not_shown_again_is_undone_too(cx: &mut TestAppContext) { renamed_with_imports(cx, "imports2", true) }
+/// (the same with a helper that says a move's changes only when asked its own way, as TypeScript's)
+#[gpui_kit::test]
+fn a_renamed_files_imports_follow_with_typescripts_way_too(cx: &mut TestAppContext) { renamed_with_imports(cx, "ts-moves", false) }
+fn renamed_with_imports(cx: &mut TestAppContext, name: &str, undo_unseen: bool) {
     let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (st, root) = lsp_proj(if undo_unseen { "imports2" } else { "imports" }, &[("User.php", "<?php\nclass User {}\n"), ("a.php", "<?php\nuse User;\n"), ("b.php", "<?php\nnew User;\n")]); let f = |n: &str| format!("{root}/{n}"); let disk = |n: &str| std::fs::read_to_string(f(n)).unwrap_or_default();
-    let (h, ws) = open(cx, st); let bin = with_fake_lsp(cx, &ws, if undo_unseen { "imports2" } else { "imports" });
+    let (st, root) = lsp_proj(name, &[("User.php", "<?php\nclass User {}\n"), ("a.php", "<?php\nuse User;\n"), ("b.php", "<?php\nnew User;\n")]); let f = |n: &str| format!("{root}/{n}"); let disk = |n: &str| std::fs::read_to_string(f(n)).unwrap_or_default();
+    let (h, ws) = open(cx, st); let bin = with_fake_lsp(cx, &ws, name); if name == "ts-moves" { std::fs::write(bin.with_file_name("ts-moves"), "").unwrap(); }
     for n in ["User.php", "a.php"] { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&f(n), window, cx))).unwrap(); frame(cx, h); }
     wait_for(cx, h, "the open files in the helper", |_| crate::core::lsp::fake::log(&bin).iter().filter(|m| m["m"] == "textDocument/didOpen").count() >= 2);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.files_start_rename(&f("User.php"), window, cx); })).unwrap(); edit_value(cx, h, &ws, "Person.php");

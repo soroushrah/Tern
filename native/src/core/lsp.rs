@@ -121,6 +121,8 @@ pub struct Answer { rx: oneshot::Receiver<Result<Value, String>>, srv: std::sync
 impl Answer {
     /// The answer if it is there (None: not yet).
     pub fn try_recv(&mut self) -> Result<Option<Result<Value, String>>, oneshot::Canceled> { self.rx.try_recv() }
+    /// The answer, waited for until `end` (not for the window's thread). None: none by then, or an error.
+    fn within(mut self, end: std::time::Instant) -> Option<Value> { loop { match self.try_recv() { Ok(None) if std::time::Instant::now() < end => std::thread::sleep(std::time::Duration::from_millis(5)), Ok(Some(Ok(v))) => return Some(v), _ => return None } } }
 }
 impl std::future::Future for Answer {
     type Output = Result<Result<Value, String>, oneshot::Canceled>;
@@ -460,6 +462,10 @@ impl Server {
     /// or with 1 (Full): the whole text.
     pub fn incremental(&self) -> bool { let c = self.caps.lock().unwrap(); let t = &c["textDocumentSync"]; t.as_u64() == Some(2) || t["change"].as_u64() == Some(2) }
     /// The server has this file open (it was told its text).
+    /// Whether a file of this folder is open in it.
+    fn any_under(&self, dir: &str) -> bool { let pre = format!("{}/", uri_of(dir)); self.docs.lock().unwrap().keys().any(|u| u.starts_with(&pre)) }
+    /// Whether it runs a command of this name.
+    fn runs(&self, command: &str) -> bool { self.caps.lock().unwrap()["executeCommandProvider"]["commands"].as_array().is_some_and(|c| c.iter().any(|c| c == command)) }
     pub fn has(&self, path: &str) -> bool { self.docs.lock().unwrap().contains_key(&uri_of(path)) }
     pub fn close(&self, path: &str) { let uri = uri_of(path); let mut d = self.docs.lock().unwrap(); if d.remove(&uri).is_some() && self.held.lock().unwrap().is_none() { self.notify("textDocument/didClose", json!({"textDocument": {"uri": uri}})); self.pull.closed(&uri); } }
     pub fn saved(&self, path: &str) { let uri = uri_of(path); let d = self.docs.lock().unwrap(); if d.contains_key(&uri) && self.held.lock().unwrap().is_none() { self.notify("textDocument/didSave", json!({"textDocument": {"uri": uri}})); for u in d.keys() { self.pull.due(u); } } }
@@ -582,6 +588,31 @@ fn files_param(s: &Server, op: &str, moves: &[(String, String, bool)]) -> Option
     let files: Vec<Value> = moves.iter().filter(|(f, _, dir)| { let p = super::remote::split(f).map_or(f.as_str(), |x| x.1); globs.iter().any(|(d, g)| d.is_none_or(|d| d == *dir) && g.is_match(p)) }).map(|(f, t, _)| json!({"oldUri": uri_of(f), "newUri": uri_of(t)})).collect();
     (!files.is_empty()).then(|| json!({"files": files}))
 }
+/// How TypeScript's helper is asked what a move changes: it says it only afterwards by itself, and after a question of its own.
+const TS_ASK: &str = "typescript.tsserverRequest";
+/// The changes TypeScript wants for files about to move, as a workspace edit. It knows a project by a file of it that is open: when
+/// none is, one is opened for the question. Waits: not for the window's thread.
+fn ts_moves(s: &Server, moves: &[(String, String, bool)], end: std::time::Instant) -> Option<Value> {
+    let wanted = files_param(s, "didRename", moves)?; let mut ch = serde_json::Map::new();
+    for (from, to) in wanted["files"].as_array()?.iter().filter_map(|f| Some((path_of(f["oldUri"].as_str()?), path_of(f["newUri"].as_str()?)))) {
+        let dir = moves.iter().any(|m| m.0 == from && m.2); let code = |p: &String| lang_info(p).is_some_and(|i| i.group == "ts");
+        let mine = if !dir { Some(from.clone()) } else if s.any_under(&from) { None } else { super::files::search_files(&from, 500).into_iter().find(code) };
+        let opened = mine.filter(|p| !s.has(p)).filter(|p| {
+            let text = if super::remote::is_remote(p) { super::remote::text_get(p).ok().flatten() } else { super::fsx::read_file(std::path::Path::new(p)).ok() };
+            lang_info(p).zip(text).is_some_and(|(i, t)| s.sync(p, i.lang_id, &t)) });
+        let here = |p: &str| super::remote::host_path(p); let far = |p: &str| super::remote::split(&from).map_or(p.to_string(), |(id, _)| super::remote::join(id, p));
+        let v = s.request("workspace/executeCommand", json!({"command": TS_ASK, "arguments": ["getEditsForFileRename", {"oldFilePath": here(&from), "newFilePath": here(&to)}]})).within(end);
+        if let Some(p) = opened { s.close(&p); }
+        for f in v.iter().flat_map(|v| v["body"].as_array().into_iter().flatten()) {
+            let Some(name) = f["fileName"].as_str() else { continue };
+            let at = |p: &Value| Some(json!({"line": p["line"].as_u64()?.checked_sub(1)?, "character": p["offset"].as_u64()?.checked_sub(1)?}));
+            let list = ch.entry(uri_of(&far(name))).or_insert_with(|| json!([])).as_array_mut()?;
+            // (two files that move may both name the same import)
+            for e in f["textChanges"].as_array().into_iter().flatten() { if let (Some(a), Some(b)) = (at(&e["start"]), at(&e["end"])) { let r = json!({"start": a, "end": b}); if !list.iter().any(|x| x["range"] == r) { list.push(json!({"range": r, "newText": e["newText"]})); } } }
+        }
+    }
+    (!ch.is_empty()).then(|| json!({"changes": ch}))
+}
 /// The problems a server was asked for are kept beside the ones it sends by itself (rust-analyzer does both).
 fn asked_key(key: &str) -> String { format!("{key}#asked") }
 /// A server's (errors, warnings) in a list of diagnostics (no severity counts as an error, as the Problems list sorts).
@@ -659,7 +690,7 @@ impl Hub {
             }
         }
     }
-    /// The server of a group in a folder of the project (started on first use; set up first when missing and Tern may).
+    /// The server of a group in a folder of the project (started on first use; set up first when missing and the person said yes).
     fn start(self: &Arc<Self>, root: &str, folder: &str, info: Lang, tx: &UnboundedSender<Event>, force: bool) -> Option<Arc<Server>> {
         let key = super::lsp_project::name(root, folder, info.group);
         // (setting it up is for the whole project)
@@ -1047,13 +1078,26 @@ impl Hub {
         m.iter().filter(|(k, _)| super::lsp_project::parts(k).is_some_and(|(r, rel, gr)| gr == g && path.strip_prefix(r.trim_end_matches('/')).and_then(|p| p.strip_prefix('/')).is_some_and(|p| rel.is_empty() || p.strip_prefix(rel).is_some_and(|x| x.starts_with('/'))))).max_by_key(|(k, s)| (s.has(path), k.len())).map(|(_, s)| s.clone())
     }
     /// (0.18.2) Files that are about to be renamed or moved (from, to, is a folder): the engines that want to change the project's
-    /// texts for it (imports) are asked first. None: none of them does, nothing is waited for. The answer waits up to 5 s: not for
+    /// texts for it (imports) are asked first. None: none of them does, nothing is waited for. The answer waits up to 10 s: not for
     /// the window's thread.
     pub fn will_rename(&self, root: &str, moves: &[(String, String, bool)]) -> Option<impl FnOnce() -> Option<Value> + Send + use<>> {
-        let asked: Vec<Answer> = self.running(root).into_iter().filter_map(|(_, s)| { let f = files_param(&s, "willRename", moves)?; Some(s.request("workspace/willRenameFiles", f)) }).collect();
-        (!asked.is_empty()).then(|| move || { let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            // (the first one that has changes: two engines of one language would make them twice)
-            asked.into_iter().find_map(|mut a| loop { match a.try_recv() { Ok(None) if std::time::Instant::now() < end => std::thread::sleep(std::time::Duration::from_millis(5)), Ok(Some(Ok(v))) => return (!edit_versions(&v).is_empty()).then_some(v), _ => return None } })
+        let asked: Vec<(Arc<Server>, Option<Answer>)> = self.running(root).into_iter().filter_map(|(_, s)| match files_param(&s, "willRename", moves) {
+            Some(f) => { let a = s.request("workspace/willRenameFiles", f); Some((s, Some(a))) }
+            None => (s.runs(TS_ASK) && files_param(&s, "didRename", moves).is_some()).then_some((s, None)),
+        }).collect();
+        let moves = moves.to_vec();
+        (!asked.is_empty()).then(|| move || {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            // each file from the first engine that changes it: two that know the same language would make its changes twice, and one of
+            // them may know files the other does not (a .vue file that imports a .ts file)
+            let mut out: Vec<Value> = vec![]; let mut had: Vec<String> = vec![];
+            for (s, a) in asked {
+                let Some(v) = (match a { Some(a) => a.within(end), None => ts_moves(&s, &moves, end) }) else { continue };
+                let new: Vec<Value> = v["changes"].as_object().into_iter().flatten().map(|(u, e)| json!({"textDocument": {"uri": u, "version": null}, "edits": e})).chain(v["documentChanges"].as_array().cloned().unwrap_or_default())
+                    .filter(|d| d["textDocument"]["uri"].as_str().is_none_or(|u| !had.contains(&path_of(u)))).collect();
+                had.extend(new.iter().filter_map(|d| d["textDocument"]["uri"].as_str().map(path_of))); out.extend(new);
+            }
+            (!had.is_empty()).then(|| json!({"documentChanges": out}))
         })
     }
     /// They were renamed or moved.
@@ -1199,7 +1243,8 @@ while True:
     if meth == 'test/never': continue
     if meth == 'initialize':
         sync = 1 if os.path.exists(os.path.join(os.path.dirname(LOG), 'sync-full')) else 2
-        root = path(p['rootUri']); send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'capabilities': {'textDocumentSync': {'openClose': True, 'change': sync}, 'definitionProvider': True, 'renameProvider': True, 'referencesProvider': True, 'codeActionProvider': True, 'documentFormattingProvider': True, 'typeDefinitionProvider': True, 'callHierarchyProvider': True, 'inlayHintProvider': True, **({'diagnosticProvider': {'interFileDependencies': True, 'workspaceDiagnostics': False}} if os.path.exists(os.path.join(os.path.dirname(LOG), 'pull')) else {}), 'workspace': {'fileOperations': {k: {'filters': [{'scheme': 'file', 'pattern': {'glob': '**/*.{php,inc}', 'matches': 'file'}}]} for k in ('willRename', 'didRename')}}}}})
+        TS = os.path.exists(os.path.join(os.path.dirname(LOG), 'ts-moves'))
+        root = path(p['rootUri']); send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'capabilities': {'textDocumentSync': {'openClose': True, 'change': sync}, 'definitionProvider': True, 'renameProvider': True, 'referencesProvider': True, 'codeActionProvider': True, 'documentFormattingProvider': True, 'typeDefinitionProvider': True, 'callHierarchyProvider': True, 'inlayHintProvider': True, **({'diagnosticProvider': {'interFileDependencies': True, 'workspaceDiagnostics': False}} if os.path.exists(os.path.join(os.path.dirname(LOG), 'pull')) else {}), 'workspace': {'fileOperations': {k: {'filters': [{'scheme': 'file', 'pattern': {'glob': '**/*.{php,inc}', 'matches': 'file'}}]} for k in (('didRename',) if TS else ('willRename', 'didRename'))}}, **({'executeCommandProvider': {'commands': ['typescript.tsserverRequest']}} if TS else {})}}})
     elif meth == 'textDocument/didOpen':
         docs[td['uri']] = td['text']
         send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {'uri': uri(path(td['uri'])), 'diagnostics': [{'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 1}}, 'message': 'seen'}]}})
@@ -1253,6 +1298,14 @@ while True:
                     e = [{'range': r, 'newText': b} for r in occ(open(os.path.join(dp, n), encoding='utf-8').read(), a)] if n.endswith('.php') else []
                     if e: ch.setdefault(uri(os.path.join(dp, n)), []).extend(e)
         send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'changes': ch} if ch else None})
+    elif meth == 'workspace/executeCommand' and p['command'] == 'typescript.tsserverRequest':
+        # as TypeScript's own: lines and columns from 1, plain paths, and nothing while no file is open
+        g = p['arguments'][1]; a, b = [os.path.splitext(os.path.basename(g[k]))[0] for k in ('oldFilePath', 'newFilePath')]; body = []
+        for dp, _, fs in os.walk(root) if docs else []:
+            for n in fs:
+                e = [{'start': {'line': r['start']['line'] + 1, 'offset': r['start']['character'] + 1}, 'end': {'line': r['end']['line'] + 1, 'offset': r['end']['character'] + 1}, 'newText': b} for r in occ(open(os.path.join(dp, n), encoding='utf-8').read(), a)] if n.endswith('.php') else []
+                if e: body.append({'fileName': os.path.join(dp, n), 'textChanges': e})
+        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'type': 'response', 'success': True, 'body': body}})
     elif meth == 'textDocument/didClose': docs.pop(td['uri'], None)
     elif meth == 'test/crash': sys.exit(3)
     elif meth == 'exit': sys.exit(0)

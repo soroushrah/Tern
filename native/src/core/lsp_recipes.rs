@@ -439,7 +439,8 @@ fn find_inner(group: &str, top: &str, root: &str, java_home: &str, dir: &Path, b
                 // (the problems are Pyrefly's: two checkers would say each twice)
                 "ty" => {
                     let mut c = json!({}); if let Some(e) = &env { c["python"] = json!(e.venv.to_string_lossy()); } if let Some(t) = types { c["extra-paths"] = json!([t]); }
-                    let i = json!({"diagnosticMode": "off", "configuration": {"environment": c}}); s.settings = json!({"ty": i.clone()}); s.init = Some(i); return Ok(s)
+                    // (a project's own list of folders to check, `[tool.ty.src] include`, would hide the usages in all the others)
+                    let i = json!({"diagnosticMode": "off", "configuration": {"environment": c, "src": {"include": ["**"]}}}); s.settings = json!({"ty": i.clone()}); s.init = Some(i); return Ok(s)
                 }
                 _ => {}
             }
@@ -454,7 +455,8 @@ fn find_inner(group: &str, top: &str, root: &str, java_home: &str, dir: &Path, b
         // unless asked for; Settings → Editor "Inlay hints" turns them off in the editor)
         "ts" => {
             let hints = json!({"parameterNames": {"enabled": "literals"}, "enumMemberValues": {"enabled": true}});
-            s.settings = json!({"typescript": {"inlayHints": hints.clone()}, "javascript": {"inlayHints": hints}});
+            // (a move is asked about before it is done, `Hub::will_rename`: no second time after it)
+            let one = json!({"inlayHints": hints, "updateImportsOnFileMove": {"enabled": "never"}}); s.settings = json!({"typescript": one.clone(), "javascript": one});
             if name == "typescript-language-server" { let prefs = json!({"preferences": {"includeInlayParameterNameHints": "literals", "includeInlayEnumMemberValueHints": true}}); match s.init.as_mut() { Some(i) => { i["preferences"] = prefs["preferences"].clone(); } None => s.init = Some(prefs) } }
         }
         // Kotlin LSP brings its own Java; Gradle and Maven projects import with the project's JDK
