@@ -1879,6 +1879,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         let mut note: Option<(u64, String, bool)> = None;
         let mut answered_here = false;
         let mut turn_end: Option<(bool, bool)> = None;
+        let mut goes_on = false;
         let mut turn = TurnDone::default();
         let ended = matches!(ev, SessEv::Exited(_));
         let mut waiting_alone: Option<String> = None;
@@ -1892,16 +1893,19 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
                 for e in crate::core::claude::parse(l, &cwd) {
                     if let crate::core::claude::Ev::Blocks { touched, .. } = &e { for f in touched { if !s.touched.contains(f) { s.touched.push(f.clone()); } } }
                     if let crate::core::claude::Ev::Result { error, interrupted, .. } = &e { turn_end = Some((*error, *interrupted)); }
+                    let interrupted = matches!(&e, crate::core::claude::Ev::Result { interrupted: true, .. });
                     // (0.15.0) the plan windows of its account: kept here, the machine that runs it (any device asks)
                     if let crate::core::claude::Ev::Rate { five, week } = &e { rates.push((s.acct.clone(), crate::core::usage::Seen { five: five.clone(), week: week.clone(), at: now })); }
                     let c = s.convo.get_or_insert_with(Default::default);
                     let before = c.cost;
                     crate::core::session::reduce(c, e, now);
+                    // (0.18.2) interrupted to read a message that waits: Claude goes on with it, and so does its task
+                    goes_on = !c.waits.is_empty(); if interrupted && goes_on { turn_end = None; }
                     if c.cost > before { cost_now += c.cost - before; }
                     if c.msgs.len() > 600 { let n = c.msgs.len() - 400; c.msgs.drop_first(n); }
                 }
             }
-            if ours && l.contains("\"type\":\"result\"") { s.busy = false; }
+            if ours && l.contains("\"type\":\"result\"") { s.busy = goes_on; }
             if ours && super::proto::turn_line(l) { s.rev += 1; s.mark = seq; note = Some((s.rev, String::new(), l.contains("\"type\":\"result\""))); }
             if ours && l.contains("\"subtype\":\"init\"") { if let Some(id) = serde_json::from_str::<serde_json::Value>(l).ok().and_then(|j| j["session_id"].as_str().map(String::from)) { note = Some((s.rev, id, true)); } }
             // a question Claude waits on: shown to a device that joins later, until someone answers

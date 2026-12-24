@@ -1812,6 +1812,60 @@ fn finished_agents_leave_the_list_after_your_next_message(cx: &mut TestAppContex
     assert!(probe_at("ag-fin").is_none() && probe_at("ag-ta").is_none(), "after your next message: gone from the list");
 }
 
+/// (0.18.2) Send now (⌃Enter as in the CLI, ⌘Enter, the button on a queued message): what is in the box and what waits is
+/// read at once. A running command goes to the background; only what cannot is interrupted. Nothing is ended or lost.
+#[gpui_kit::test]
+fn send_now_has_claude_read_what_waits_at_once(cx: &mut TestAppContext) {
+    let kinds = |cx: &mut TestAppContext, ws: &Entity<Workspace>| -> Vec<String> { let v = sent(cx, ws); cx.update(|cx| ws.update(cx, |w, _| w.chat.test_sent.clear())); v.iter().filter_map(|v| match v["type"].as_str() { Some("user") => Some("message".to_string()), Some("control_request") => Some(format!("{}{}", v["request"]["subtype"].as_str().unwrap_or(""), if v["request"]["send_now"] == true { " now" } else { "" })), _ => None }).filter(|k| k == "message" || k.starts_with("interrupt") || k == "background_tasks").collect() };
+    let put = |cx: &mut TestAppContext, ws: &Entity<Workspace>, t: &str| { let t = t.to_string(); cx.update(|cx| ws.update(cx, |w, cx| w.set_draft("s", t, cx))); };
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"long job"}]), json!({"status": "working"})));
+    frame(cx, h); focus_box(cx, h, &ws); kinds(cx, &ws);
+    // Claude writes: the message goes first, then the turn makes way
+    put(cx, &ws, "stop, do this"); frame(cx, h); press(cx, h, "ctrl-enter");
+    assert_eq!(kinds(cx, &ws), ["message", "interrupt now"]); assert_eq!(draft(cx, &ws), "");
+    // with an empty box: what waits already; ⌘Enter and the button do the same
+    press(cx, h, "cmd-enter"); assert_eq!(kinds(cx, &ws), ["interrupt now"]);
+    click(cx, h, "qnow-0"); assert_eq!(kinds(cx, &ws), ["interrupt now"]);
+    // a plain Enter only queues
+    put(cx, &ws, "later"); frame(cx, h); press(cx, h, "enter"); assert_eq!(kinds(cx, &ws), ["message"]);
+    // a command runs: it is moved to the background, and nothing is interrupted when Claude then takes the messages in
+    let tool = |cx: &mut TestAppContext, ws: &Entity<Workspace>| cx.update(|cx| ws.update(cx, |w, cx| { let s = w.sess_mut("s").unwrap();
+        for e in crate::core::claude::parse(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"make"}}]}}"#, "/p") { crate::core::session::reduce(&mut s.convo, e, 1); } cx.notify(); }));
+    tool(cx, &ws); cx.update(|cx| ws.update(cx, |w, _| { w.chat.test_answers.insert("background_tasks".into(), json!({"backgrounded": true})); }));
+    press(cx, h, "ctrl-enter"); assert_eq!(kinds(cx, &ws), ["background_tasks"]);
+    cx.update(|cx| ws.update(cx, |w, _| w.sess_mut("s").unwrap().convo.queued.clear())); cx.executor().advance_clock(std::time::Duration::from_secs(4)); cx.run_until_parked();
+    assert_eq!(kinds(cx, &ws), [""; 0], "taken in: no interrupt");
+    // moved, but the message is still not read after 3 s: the turn makes way
+    put(cx, &ws, "and this"); frame(cx, h); press(cx, h, "ctrl-enter"); assert_eq!(kinds(cx, &ws), ["message", "background_tasks"]);
+    cx.executor().advance_clock(std::time::Duration::from_secs(4)); cx.run_until_parked(); assert_eq!(kinds(cx, &ws), ["interrupt now"]);
+    // a command that just began cannot be moved yet: asked again for 6 s, and only then interrupted
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.test_answers.insert("background_tasks".into(), json!({"backgrounded": false})); }));
+    press(cx, h, "ctrl-enter"); for _ in 0..13 { cx.executor().advance_clock(std::time::Duration::from_millis(501)); cx.run_until_parked(); }
+    let k = kinds(cx, &ws); assert_eq!(k.last().map(String::as_str), Some("interrupt now")); assert!(k.len() == 13 && k[..12].iter().all(|k| k == "background_tasks"), "{k:?}");
+    // nothing runs: an ordinary message
+    cx.update(|cx| ws.update(cx, |w, _| { let s = w.sess_mut("s").unwrap(); s.convo.queued.clear(); s.convo.status = crate::core::session::Status::Done; }));
+    put(cx, &ws, "next"); frame(cx, h); press(cx, h, "ctrl-enter"); cx.run_until_parked();
+    assert!(!kinds(cx, &ws).iter().any(|k| k.starts_with("interrupt"))); assert!(cx.read(|cx| matches!(ws.read(cx).sess("s").unwrap().convo.msgs.last(), Some(crate::core::claude::Msg::User { text, .. }) if text == "next")));
+}
+
+/// (0.18.2) A turn interrupted while a message waits: Claude goes on with the message at once. It is not a finished turn,
+/// its task is not stopped, and Stop's 3 seconds are over (it ended Claude in the middle of the message's answer before).
+#[gpui_kit::test]
+fn a_turn_that_makes_way_for_a_message_goes_on(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"long job"}]), json!({"status": "working"})));
+    frame(cx, h);
+    let feed = |cx: &mut TestAppContext, l: serde_json::Value| cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| for e in crate::core::claude::parse(&l.to_string(), "/p") { w.apply_ev("s", e, window, cx); })).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.live.insert("s".into()); w.send("a correction".into(), Some("s".into()), vec![], cx); }));
+    let u = cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.queued[0].uuid.clone());
+    feed(cx, json!({"type":"command_lifecycle","command_uuid":u,"state":"queued"}));
+    cx.update(|cx| ws.update(cx, |w, cx| w.stop("s", cx)));
+    feed(cx, json!({"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools","result":""}));
+    assert!(cx.read(|cx| !ws.read(cx).sess("s").unwrap().unread && !ws.read(cx).chat.user_stopped.contains("s")), "not over");
+    feed(cx, json!({"type":"command_lifecycle","command_uuid":u,"state":"started"}));
+    cx.executor().advance_clock(std::time::Duration::from_secs(4)); cx.run_until_parked();
+    cx.read(|cx| { let w = ws.read(cx); let s = w.sess("s").unwrap(); assert!(crate::ui::chat::logic::is_busy(s) && w.chat.live.contains("s"), "Claude was ended while it answered: {:?}", s.convo.status); assert!(s.convo.waits.is_empty() && s.convo.queued.is_empty()); });
+}
+
 /// A message sent while Claude works goes to Claude at once and shows as queued (Claude reads it at its next step, not
 /// after the whole turn); ↑ in the empty box takes it back to edit; when Claude takes it in, it moves into the conversation.
 #[gpui_kit::test]

@@ -57,6 +57,8 @@ impl Live {
         self.eng.write(&self.id, &line.to_string()).expect("written");
         self.c.queued.push(session::Queued { text: text.into(), images: vec![], uuid });
     }
+    /// Send now, as Tern does (logic::send_now).
+    fn send_now(&mut self) { let _ = self.eng.write(&self.id, &json!({ "type": "control_request", "request_id": format!("t{}", claude::now_ms()), "request": { "subtype": "interrupt", "send_now": true } }).to_string()); }
     fn control(&mut self, subtype: &str) { let _ = self.eng.write(&self.id, &json!({ "type": "control_request", "request_id": format!("t{}", claude::now_ms()), "request": { "subtype": subtype } }).to_string()); }
     /// Take what Claude sent so far, as Tern does.
     fn pump(&mut self) {
@@ -317,6 +319,43 @@ fn live_stream_message_while_working() {
     assert!(!l.c.msgs.iter().any(|m| matches!(m, Msg::Notice { .. })), "no note for an ordinary command");
     assert!(!l.tools().iter().any(|t| t.bg_task().is_some()), "an ordinary command is not shown as a background one");
     l.report();
+}
+
+/// Send now (⌃Enter): a message waiting behind a command is read at once. The command goes on in the background and the
+/// turn goes on with the message; while Claude only writes, the turn ends and the message is next. Never lost.
+#[test]
+#[ignore]
+fn live_stream_send_now() {
+    if !on() { return }
+    let mut l = Live::start("sendnow", "acceptEdits"); needs_mcp_time();
+    l.send("Run this Bash command in the foreground: python3 -c \"import time; time.sleep(40); print(40)\"  Then reply with: first done.");
+    l.until(90, "its question", |c| c.msgs.iter().any(|m| matches!(m, Msg::Perm { state: PermState::Pending, .. })));
+    l.answer(Some("allow"), None);
+    l.send_queued("Reply now with exactly: BANANA");
+    let t0 = Instant::now();
+    // the command first goes to the background, asked again until Claude Code can (as logic::read_now does)
+    let id = l.c.msgs.iter().find_map(|m| if let Msg::Tool(t) = m { Some(t.id.clone()) } else { None }).unwrap();
+    for n in 0..12 {
+        if l.c.queued.is_empty() || !l.c.tasks.is_empty() { break }
+        l.eng.write(&l.id, &json!({ "type": "control_request", "request_id": format!("bg{n}"), "request": { "subtype": "background_tasks", "tool_use_id": id } }).to_string()).unwrap();
+        std::thread::sleep(Duration::from_millis(500)); l.pump();
+    }
+    l.until(40, "the answer", |c| c.msgs.iter().any(|m| matches!(m, Msg::Text { text, .. } if text.contains("BANANA"))));
+    eprintln!("answered after {:?}, status {:?}", t0.elapsed(), l.c.status);
+    assert!(l.c.queued.is_empty(), "taken in");
+    let stopped = l.c.msgs.iter().any(|m| matches!(m, Msg::Notice { text } if text == "Interrupted"));
+    assert!(!stopped, "the turn goes on"); assert!(!l.c.tasks.is_empty(), "and so does the command, in the background");
+    l.until(90, "the turn to end", |c| matches!(c.status, Status::Done | Status::Idle | Status::Error)); l.dump();
+    // while Claude only writes
+    l.send("Write the numbers from 1 to 400 in words, one per line. No tools.");
+    l.until(60, "it to write", |c| matches!(c.msgs.last(), Some(Msg::Text { text, .. }) if text.contains("five")));
+    l.send_queued("Stop that. Reply with exactly: CHERRY");
+    let t0 = Instant::now();
+    l.send_now();
+    l.until(40, "the second answer", |c| c.msgs.iter().any(|m| matches!(m, Msg::Text { text, .. } if text.contains("CHERRY"))));
+    eprintln!("answered after {:?}", t0.elapsed());
+    assert!(l.c.queued.is_empty());
+    l.idle(60); l.dump(); l.report();
 }
 
 /// Stop with a message still queued: what Claude Code does with it (printed).

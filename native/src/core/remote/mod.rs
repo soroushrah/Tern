@@ -4886,6 +4886,8 @@ while read l; do
     *control_request*) :;;
     *SILENT*) echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":""}';;
     *STOPME*) sleep 1; edit "half way there"; echo '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools","result":""}';;
+    *READNOW*) sleep 1; edit "half way"; echo '{"type":"command_lifecycle","command_uuid":"u1","state":"queued"}'; echo '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools","result":""}'
+      echo '{"type":"command_lifecycle","command_uuid":"u1","state":"started"}'; sleep 2; edit "done with the correction"; ok;;
     *DIE*) exit 3;;
     *SLOW*) sleep 4; say "slow work done"; ok;;
     *SHELL*) echo changed > b.txt; echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"echo changed > b.txt"}},{"type":"text","text":"done by a shell command"}]}}'; ok;;
@@ -4976,6 +4978,20 @@ done
             assert_ne!(d1["status"], "done", "a stopped turn is finished work: {d1}");
             assert!(!titles.iter().any(|t| t.starts_with("Fix the checks")), "a fix round went to the worker the user stopped: {titles:?}");
             assert_eq!(d2["status"], "sent", "the next task started though the user stopped this worker: {d2}");
+        });
+    }
+
+    /// (0.18.2) A message read now (Send now, or Stop with a message waiting) interrupts the worker's turn, and Claude goes
+    /// on with it at once: the task goes on too, and its report is the last answer (it ended as stopped before).
+    #[test]
+    fn a_task_goes_on_when_its_turn_makes_way_for_a_message() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, _ev, root, bin) = rv65("rv182-now").await;
+            let t = rv65_send(&a, &root, "m1", "w1", "Corrected", "READNOW").await;
+            let d = rv65_task(&a, &root, &t, END, 15).await;
+            rv65_end(&p, &a, &bin);
+            assert_eq!(d["status"], "done", "{d}"); assert!(d["report"].as_str().unwrap_or("").contains("with the correction"), "{d}");
         });
     }
 

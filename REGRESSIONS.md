@@ -78,7 +78,7 @@ Only bugs a new feature can bring back, one short line each. A bug that its own 
 53. Trust, permission and sign-in questions show in the chat, and are answered there.
 54. A run or test is green only when it did its work; a failure says why.
 55. The chat stays where you read, and follows new output at the bottom.
-56. A finished turn's files and answer are kept, also when it ended by a budget or Stop.
+56. A turn's files and answer are kept, also after a budget or Stop; a message that waits is then answered in full.
 57. An automation never starts itself, and runs at the person's own time of day.
 58. How Claude is started changed: run the live tests with the real Claude. (By hand.)
 

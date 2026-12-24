@@ -27,12 +27,13 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-gpui_kit::actions!(chat, [CEnter, CNewline, CUp, CDown, CTab, CShiftTab, CEsc, CRight, CStop, CExpand, CBg, CImprove, CChordX, CChordS]);
+gpui_kit::actions!(chat, [CEnter, CNewline, CUp, CDown, CTab, CShiftTab, CEsc, CRight, CStop, CExpand, CBg, CImprove, CChordX, CChordS, CNow]);
 pub fn bind_keys(cx: &mut App) {
     use gpui_kit::KeyBinding as K; let c = Some("Composer > Input");
     cx.bind_keys([K::new("enter", CEnter, c), K::new("alt-enter", CNewline, c), K::new("up", CUp, c), K::new("down", CDown, c), K::new("tab", CTab, c), K::new("shift-tab", CShiftTab, c),
         K::new("escape", CEsc, c), K::new("right", CRight, c), K::new("ctrl-c", CStop, Some("Pane")), K::new("ctrl-o", CExpand, c), K::new("ctrl-b", CBg, c), K::new("cmd-shift-i", CImprove, c),
-        K::new("ctrl-x", CChordX, c), K::new("ctrl-s", CChordS, c)]);
+        K::new("ctrl-x", CChordX, c), K::new("ctrl-s", CChordS, c),
+        K::new("ctrl-enter", CNow, c), K::new("cmd-enter", CNow, c)]);
 }
 
 const MODE_ORDER: [&str; 5] = ["manual", "acceptEdits", "auto", "plan", "bypassPermissions"];
@@ -523,7 +524,8 @@ impl Workspace {
             "bg" => { let t = self.sess(sid).and_then(|s| running_tool(&s.convo.msgs, true).map(|t| t.id.clone())); match t { Some(id) => self.background_tool(sid, &id, cx), None => self.flash("No command is running", cx) } }
             "improve" => self.improve(sid, cx),
             "chordx" => { if let Some(u) = self.ui(sid) { u.chord_x = crate::core::claude::now_ms(); } }
-            "chords" if crate::core::claude::now_ms() - self.panes_ui.get(sid).map(|u| u.chord_x).unwrap_or(0) < 1500 => { if let Some(u) = self.ui(sid) { u.chord_x = 0; } let t = self.draft(sid).trim().to_string(); if !t.is_empty() { self.set_text(sid, "", window, cx); self.send_now(sid, t, cx); } }
+            "chords" if crate::core::claude::now_ms() - self.panes_ui.get(sid).map(|u| u.chord_x).unwrap_or(0) < 1500 => { if let Some(u) = self.ui(sid) { u.chord_x = 0; } self.send_now(sid, window, cx); }
+            "now" => self.send_now(sid, window, cx),
             _ => handled = false,
         }
         if !handled { cx.propagate(); }
@@ -1047,7 +1049,9 @@ impl Workspace {
                 div().id(SharedString::from(format!("queued-{i}"))).relative().child(probe(format!("queued-{i}"))).flex().items_center().gap(px(8.)).px(px(12.)).py(px(6.)).rounded(px(10.)).bg(t.island2).border_1().border_color(t.bd).text_size(px(13.)).text_color(t.mu)
                     .child(spin(11., t.fa)).child(div().flex_none().text_color(t.fa).child("Queued"))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).child(format!("{}{}", if imgs.is_empty() { String::new() } else { format!("🖼 {} · ", imgs.len()) }, q.lines().next().unwrap_or(""))))
-                    .child(div().flex_none().text_size(px(12.)).text_color(t.fa).child("Claude reads it at its next step · ↑ to edit"))
+                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.)).text_color(t.fa).child("Claude reads it at its next step · ↑ to edit"))
+                    .child(div().id(SharedString::from(format!("qnow-{i}"))).relative().child(probe(format!("qnow-{i}"))).flex_none().px(px(6.)).rounded(px(6.)).text_size(px(12.)).text_color(t.blue).hover(|s| s.bg(t.hover)).child("Send now")
+                        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Send now (⌃↩)").build(window, cx)).on_click(cx.listener({ let s3 = sid.clone(); move |w, _, _, cx| w.read_now(&s3, cx) })))
                     .child(div().id(SharedString::from(format!("qedit-{i}"))).relative().child(probe(format!("qedit-{i}"))).flex_none().px(px(6.)).rounded(px(6.)).text_size(px(12.)).text_color(t.blue).hover(|s| s.bg(t.hover)).child("Edit")
                         .on_click(cx.listener(move |w, _, _, cx| w.take_back(&s1, Some(u1.clone()), true, cx))))
                     .child(div().id(SharedString::from(format!("qx-{i}"))).relative().child(probe(format!("qx-{i}"))).flex_none().px(px(4.)).rounded(px(6.)).text_color(t.fa).hover(|s| s.bg(t.hover)).child("✕")
@@ -1166,7 +1170,7 @@ impl Workspace {
             })).capture_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, window, cx| { if w.vim_key(&s_v, &e.keystroke, window, cx) { cx.stop_propagation(); } })).flex().flex_col().gap(px(8.)).p(px(10.)).rounded(px(14.)).bg(t.island2).border_1().border_color(match (mode_col, focused) { (Some(c), true) => c.opacity(0.75), (Some(c), false) => c.opacity(0.4), (None, true) => t.clay.opacity(0.5), (None, false) => t.bd2 })
             .on_action(act_key!(CEnter, "enter")).on_action(act_key!(CNewline, "newline")).on_action(act_key!(CUp, "up")).on_action(act_key!(CDown, "down")).on_action(act_key!(CTab, "tab"))
             .on_action(act_key!(CShiftTab, "shifttab")).on_action(act_key!(CEsc, "esc")).on_action(act_key!(CRight, "right")).on_action(act_key!(CExpand, "expand")).on_action(act_key!(CBg, "bg"))
-            .on_action(act_key!(CImprove, "improve")).on_action(act_key!(CChordX, "chordx")).on_action(act_key!(CChordS, "chords"))
+            .on_action(act_key!(CImprove, "improve")).on_action(act_key!(CChordX, "chordx")).on_action(act_key!(CChordS, "chords")).on_action(act_key!(CNow, "now"))
             .when(!imgs.is_empty(), |d| d.child(div().flex().gap(px(6.)).flex_wrap().px(px(8.)).pt(px(6.)).children(imgs.iter().enumerate().map(|(i, u)| { let s1 = sid.clone(); div().relative().h(px(48.)).rounded(px(7.)).min_w(px(48.)).bg(t.chip).flex().items_center().justify_center().when_some(crate::ui::pics::of_url(u, false, cx), |d, im| d.child(crate::ui::picture::picture(im, 160., 48.).grow().round(7.).name(format!("boxpic-{i}"))))
                 .child(div().id(SharedString::from(format!("rmimg-{i}"))).absolute().top(px(-5.)).right(px(-5.)).size(px(16.)).rounded(px(8.)).bg(t.bg).flex().items_center().justify_center().text_size(px(11.)).child("✕").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { if i < u.imgs.len() { u.imgs.remove(i); } } w.redraw(w.chat_parts(), cx); }))) }))))
             .child(div().relative().font_family(chat_font(&self.saved.settings.chat_font)).text_size(px(size)).line_height(px(size * 1.6))

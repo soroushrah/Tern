@@ -45,6 +45,11 @@ pub fn card_response(card: &Msg, decision: Option<&str>, note: Option<String>, a
         _ => return None,
     })
 }
+/// The tools the turn waits on now, and whether each can go on in the background (a command, an agent).
+fn foreground(l: &Msgs) -> Vec<(String, bool)> {
+    l.iter().rev().take_while(|m| !matches!(m, Msg::User { .. })).filter_map(|m| match m {
+        Msg::Tool(t) if t.state == ToolState::Run && !t.id.starts_with("sh-") && !t.agent.as_ref().is_some_and(|a| a.background) => Some((t.id.clone(), t.name == "Bash" || t.is_agent())), _ => None }).collect()
+}
 pub fn is_busy(s: &Session) -> bool { matches!(s.convo.status, Status::Working | Status::Waiting) }
 
 pub const IMPROVE_PROMPT: &str = "Rewrite the draft message below into a clear, correct prompt for you (Claude Code) to act on in this project. Fix grammar and spelling. Make it precise, the way a senior engineer would ask: the goal, the relevant files or context you already know from this session (only if clearly relevant), constraints, and what done looks like. Keep the user's intent, language and every specific (names, paths, numbers, commands). Do not invent requirements and do not answer or do the task. Keep it about as short as the task needs. Reply with ONLY the rewritten prompt text: no preamble, no quotes, no code fences.\n\nDraft:\n";
@@ -693,15 +698,37 @@ impl Workspace {
         let rx = self.ctl(sid, "stop_task", json!({ "task_id": task_id }));
         cx.spawn(async move |w, cx| { if let Ok(Err(e)) = rx.await { let _ = w.update(cx, |w, cx| w.flash(&e, cx)); } }).detach();
     }
-    /// Ctrl+X Ctrl+S: interrupt and send this message now instead of queueing it.
-    pub fn send_now(&mut self, sid: &str, text: String, cx: &mut Context<Self>) {
-        if !self.sess(sid).is_some_and(is_busy) { self.send(text, Some(sid.to_string()), vec![], cx); return }
-        self.stop(sid, cx); let sid = sid.to_string();
+    /// Send now (⌃Enter as in the CLI, ⌘Enter, ⌃X ⌃S, the button on a queued message): what is in the box and every message
+    /// that waits is read at once. A command or agent that runs goes on in the background and the turn takes the messages
+    /// in; what cannot go there, a question or an answer being written is interrupted and the messages are next.
+    pub fn send_now(&mut self, sid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit(sid, window, cx);
+        self.read_now(sid, cx);
+    }
+    pub fn read_now(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let waits = |w: &Self, sid: &str| w.sess(sid).is_some_and(|s| is_busy(s) && !s.convo.queued.is_empty());
+        if !waits(self, sid) { return }
+        // what the turn waits on: None when something there cannot go to the background
+        let runs = |w: &Self, sid: &str| w.sess(sid).filter(|s| s.convo.status != Status::Waiting).and_then(|s| foreground(&s.convo.msgs).into_iter().map(|(id, can)| can.then_some(id)).collect::<Option<Vec<_>>>());
+        if runs(self, sid).is_none_or(|r| r.is_empty()) { self.cut_in(sid); return }
+        let sid = sid.to_string();
         cx.spawn(async move |w, cx| {
-            for _ in 0..50 { cx.background_executor().timer(std::time::Duration::from_millis(100)).await; if w.read_with(cx, |w, _| !w.sess(&sid).is_some_and(is_busy)).unwrap_or(true) { break } }
-            let _ = w.update(cx, |w, cx| w.send(text, Some(sid), vec![], cx));
+            let clock = cx.background_executor().clone(); let nap = |ms| clock.timer(std::time::Duration::from_millis(ms));
+            // (Claude Code can move a command only once it ran for about 3 s: asked again until then)
+            for _ in 0..12 {
+                let Ok(asked) = w.update(cx, |w, _| if waits(w, &sid) { runs(w, &sid).map(|r| r.into_iter().map(|id| w.ctl(&sid, "background_tasks", json!({ "tool_use_id": id }))).collect::<Vec<_>>()) } else { Some(vec![]) }) else { return };
+                let Some(asked) = asked else { break };
+                let mut moved = true;
+                for rx in asked { moved &= matches!(rx.await, Ok(Ok(v)) if v["backgrounded"] == true); }
+                // (moved, or done by itself: Claude takes the messages in at its next step, which is now)
+                if moved { nap(3000).await; break }
+                nap(500).await;
+            }
+            let _ = w.update(cx, |w, _| if waits(w, &sid) { w.cut_in(&sid) });
         }).detach();
     }
+    /// The turn makes way for the messages that wait (they stay; a Claude Code older than 2.1.275 reads it as Esc).
+    fn cut_in(&mut self, sid: &str) { drop(self.ctl(sid, "interrupt", json!({ "send_now": true }))); }
     /// `!command`: run it in the session's folder and show the output as a tool card (Claude is not involved).
     pub fn run_shell_in_chat(&mut self, sid: &str, cmd: String, cx: &mut Context<Self>) {
         let id = format!("sh-{}", store::uid()); let cwd = self.cwd_for(sid);
@@ -982,6 +1009,10 @@ impl Workspace {
         let reports_model = matches!(ev, Ev::Init { .. } | Ev::Model { .. });
         if let Some(s) = self.sess_mut(id) { session::reduce(&mut s.convo, ev, claude::now_ms()); }
         if reports_model { self.model_check(id, cx); }
+        // a turn ended: Stop's wait is over, also when the next one began at once with a message that waited
+        if after.is_some() { *self.chat.turn_gen.entry(id.to_string()).or_insert(0) += 1; }
+        // (0.18.2) interrupted to read a message that waits: the work goes on with it, nothing is finished or stopped yet
+        if after.is_some_and(|(_, stopped)| stopped) && self.sess(id).is_some_and(|s| !s.convo.waits.is_empty()) { after = None; }
         if let Some(rid) = db_auto { self.answer_card(id, &rid, Some("allow"), Some("auto (database setting)".into()), None, cx); }
         if let Some((failed, stopped)) = after { self.on_turn_end(id, failed, cx); self.team_turn_end_ex(id, failed, stopped, cx); }
     }
