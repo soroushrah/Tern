@@ -107,19 +107,38 @@ impl Workspace {
         self.files.sel = self.files.sel.iter().map(|p| fix(p)).collect();
         self.persist(); cx.notify();
     }
-    pub(crate) fn files_gone(&mut self, paths: &[String], cx: &mut Context<Self>) {
-        let open: Vec<String> = self.project().map(|p| p.tabs.iter().map(|t| t.path.clone()).filter(|t| paths.iter().any(|g| t == g || t.starts_with(&format!("{g}/")))).collect()).unwrap_or_default();
+    /// Text of these files (or of files in these folders) that is not saved: typed in an open one, waiting for its tab,
+    /// refused by its machine.
+    pub(crate) fn files_unsaved(&self, paths: &[String], cx: &gpui_kit::App) -> Vec<String> {
+        let (e, r) = (&self.editors, &self.remote.refused);
+        let mut v: Vec<String> = e.docs.keys().filter(|p| e.is_dirty(p, cx)).chain(e.carry.keys()).chain(r.keys()).filter(|t| paths.iter().any(|g| *t == g || t.starts_with(&format!("{g}/")))).cloned().collect(); v.sort(); v.dedup(); v
+    }
+    /// The person deleted them, or put others in their place: a text that waited goes with its file (saved later it made the
+    /// file again).
+    pub(crate) fn files_deleted(&mut self, paths: &[String], cx: &mut Context<Self>) {
+        self.files_gone(paths, &[], cx);
+        let gone = |t: &str| paths.iter().any(|g| t == g || t.starts_with(&format!("{g}/")));
+        self.editors.carry.retain(|p, _| !gone(p)); self.editors.unsaved.retain(|p, _| !gone(p)); self.editors.changed.retain(|p| !gone(p)); self.remote.refused.retain(|p, _| !gone(p));
+    }
+    /// They were dragged out of the window (Finder has them now): text that is not saved stays in its tab, and saving it makes
+    /// the file again.
+    pub(crate) fn files_dragged_out(&mut self, paths: &[String], cx: &mut Context<Self>) {
+        let kept = self.files_unsaved(paths, cx); self.files_gone(paths, &kept, cx);
+        for k in kept.iter().filter(|k| self.editors.docs.contains_key(*k)) { self.editors.gone.insert(k.clone()); }
+        match kept.as_slice() { [] => {} [one] => self.flash(&format!("{} was moved out · its unsaved text is still in its tab", xfer::base(one)), cx), many => self.flash(&format!("Moved out · the unsaved text of {} files is still in their tabs", many.len()), cx) }
+    }
+    /// These files are not there any more: their tabs, their places in a split and their bookmarks go, but not of the `kept`.
+    pub(crate) fn files_gone(&mut self, paths: &[String], kept: &[String], cx: &mut Context<Self>) {
+        let gone = |t: &str| !kept.iter().any(|k| k == t) && paths.iter().any(|g| t == g || t.starts_with(&format!("{g}/")));
+        let open: Vec<String> = self.project().map(|p| p.tabs.iter().map(|t| t.path.clone()).filter(|t| gone(t)).collect()).unwrap_or_default();
         for t in open { self.editors.close(&t); self.md_forget(&t, cx); if let Some(p) = self.project_mut() { p.tabs.retain(|x| x.path != t); if p.active.as_deref() == Some(t.as_str()) { p.active = p.tabs.last().map(|x| x.path.clone()); } } }
         // (0.9.1) the split editor's other groups and the bookmarks lose them too
-        let gone = |t: &str| paths.iter().any(|g| t == g || t.starts_with(&format!("{g}/")));
         let mut far = vec![];
         if let Some(p) = self.project_mut() {
             if let Some(sp) = p.editor_split.as_mut() { for g in sp.groups.iter_mut() { far.extend(g.tabs.iter().filter(|t| gone(t)).cloned()); g.tabs.retain(|t| !gone(t)); } }
             p.bookmarks.retain(|b| !gone(&b.path)); crate::core::editx::normalize(p);
         }
         for t in far { self.editors.close(&t); self.md_forget(&t, cx); }
-        // (0.18.1) a text that waited for its tab goes with its file: saved later it made the file again
-        self.editors.carry.retain(|p, _| !gone(p)); self.editors.unsaved.retain(|p, _| !gone(p)); self.editors.changed.retain(|p| !gone(p)); self.remote.refused.retain(|p, _| !gone(p));
         self.files.sel.retain(|s| !paths.contains(s));
         self.persist(); cx.notify();
     }
@@ -286,7 +305,7 @@ impl Workspace {
             let old: Vec<String> = match xfer::taken(&dir, &old.iter().map(|p| xfer::base(p)).collect::<Vec<_>>()) { Ok(t) => old.into_iter().filter(|p| t.contains(&xfer::base(p))).collect(), Err(_) => vec![] };
             if !old.is_empty() {
                 match xfer::op(&old[0], json!({"op": "trash", "paths": old})).and_then(|v| serde_json::from_value::<Vec<(String, String)>>(v).map_err(|e| e.to_string())) {
-                    Ok(done) => { self.files.undo.push(done); self.files_gone(&old, cx); }
+                    Ok(done) => { self.files.undo.push(done); self.files_deleted(&old, cx); }
                     Err(e) => { self.flash(&format!("Could not replace: {e}"), cx); return }
                 }
             }
@@ -334,7 +353,7 @@ impl Workspace {
             if paths.len() > 1 || paths.iter().any(|p| self.is_dir(p)) || !refs.is_empty() { self.files.ask = Some(Ask::Delete { paths, refs }); self.files.menu = None; self.redraw(OVER, cx); return }
         }
         match xfer::op(&paths[0], json!({"op": "trash", "paths": paths})).and_then(|v| serde_json::from_value::<Vec<(String, String)>>(v).map_err(|e| e.to_string())) {
-            Ok(done) => { let n = done.len(); self.files.undo.push(done); self.files_gone(&paths, cx); self.reload_dirs(&paths.iter().map(|p| parent(p)).collect::<Vec<_>>()); self.flash_undo(&format!("Moved {n} item{} to the Trash · ⌘Z in the tree puts {} back", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" }), cx); }
+            Ok(done) => { let n = done.len(); self.files.undo.push(done); self.files_deleted(&paths, cx); self.reload_dirs(&paths.iter().map(|p| parent(p)).collect::<Vec<_>>()); self.flash_undo(&format!("Moved {n} item{} to the Trash · ⌘Z in the tree puts {} back", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" }), cx); }
             Err(e) => self.flash(&e, cx),
         }
     }

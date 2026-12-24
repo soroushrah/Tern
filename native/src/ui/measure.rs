@@ -98,6 +98,15 @@ impl Workspace {
                 if let Some(u) = w.panes_ui.values().next() { let k = k2.clone(); cx.subscribe(&u.input.clone(), move |_, _, ev: &InputEvent, _| if matches!(ev, InputEvent::Change) { k.lock().unwrap().handled.push(Instant::now()); }).detach(); }
             });
             let sid = w.read_with(cx, |w, _| w.project().and_then(|p| p.active_session.clone())).ok().flatten().unwrap_or_default();
+            // (`TERN_MEASURE_SCROLL=<ms>`: through the whole chat, a message every so many ms, then its end stays on screen; memory is
+            // measured from outside)
+            if let Some(ms) = std::env::var("TERN_MEASURE_SCROLL").ok().and_then(|v| v.parse::<u64>().ok()) {
+                let go = |cx: &mut gpui_kit::AsyncWindowContext, i: Option<usize>| w.update_in(cx, |w, _, cx| { let Some(u) = w.panes_ui.get(&sid) else { return 0 }; let s = u.scroller.clone(); s.update(cx, |s, cx| { match i { Some(i) => s.scroll_to_item(i, cx), None => s.scroll_to_end(cx) } s.item_count() }) }).unwrap_or(0);
+                // (a key now and then has it drawn, also behind a locked screen)
+                let _ = w.update_in(cx, |w, window, cx| if let Some(u) = w.panes_ui.get(&sid) { let f = gpui_kit::Focusable::focus_handle(u.input.read(cx), cx); window.focus(&f, cx); }); let mut k = 0u32;
+                let n = go(cx, None); for i in 0..n { go(cx, Some(i)); for _ in 0..4 { post_key(win, k % 2 == 1); k += 1; wait(cx, ms / 4).await; } }
+                let _ = std::fs::write(&out, "seen\n"); go(cx, None); wait(cx, 12_000).await; let _ = cx.update(|_, cx| cx.quit()); return
+            }
             if let Ok(loads) = std::env::var("TERN_MEASURE_MOVES") {
                 for l in loads.split(';') { let busy = l == "busy"; let (stop, tab) = if busy { Self::measure_busy(&w, cx, "s0") } else { Default::default() };
                     if busy { wait(cx, 2000).await; }

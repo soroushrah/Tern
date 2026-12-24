@@ -4,7 +4,7 @@
 //! largest height was applied, so a very tall picture ran out of the message it was in, over what came below. Here one
 //! function says the size (`fit`), and the layout, the row it is in and the drawing all use that one. It is known
 //! before the picture is read (from its first bytes), so nothing moves when it appears.
-use gpui_kit::{AnyElement, App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId, Image, ImageFormat, ImageSource, InspectorElementId, IntoElement as _, LayoutId, Length, ObjectFit, Pixels, Size, Styled, StyledImage, Window, px, size};
+use gpui_kit::{AnyElement, App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId, Image, ImageFormat, ImageSource, InspectorElementId, IntoElement as _, LayoutId, Length, ObjectFit, Pixels, Size, Styled, StyledImage, RenderImage, Window, px, size};
 use std::sync::Arc;
 
 /// `of` in a box of at most `w` × `h`, its shape kept. `grow`: a smaller one fills the box.
@@ -34,10 +34,9 @@ pub fn size_in(f: ImageFormat, b: &[u8]) -> Option<Size<Pixels>> {
     };
     s.filter(|s| s.0 > 0. && s.1 > 0.).map(|(w, h)| size(px(w), px(h)))
 }
-/// A picture to draw: read, or being read in the background (its size, when its start says it).
+/// A picture to draw (`ui/pics.rs`): read, or being read in the background (its size, when its start says it).
 #[derive(Clone)]
-pub enum Pic { Ready(Arc<Image>), Soon(Option<Size<Pixels>>) }
-impl Pic { pub fn ready(&self) -> Option<Arc<Image>> { match self { Pic::Ready(i) => Some(i.clone()), Pic::Soon(_) => None } } }
+pub enum Pic { Ready(Arc<Image>), /** made as small as it is drawn, and its own size */ Small(Arc<RenderImage>, Size<Pixels>), Soon(Option<Size<Pixels>>), /** read when its place is in view, or nearly */ Late(crate::ui::pics::Key, Option<Size<Pixels>>) }
 impl From<Arc<Image>> for Pic { fn from(i: Arc<Image>) -> Self { Pic::Ready(i) } }
 /// What an SVG's own tag says: its width and height, or its viewBox.
 fn svg_size(start: &[u8]) -> Option<(f32, f32)> {
@@ -49,17 +48,19 @@ fn svg_size(start: &[u8]) -> Option<(f32, f32)> {
 }
 
 /// A picture in its box (`picture`).
-pub struct Picture { im: Pic, w: Pixels, h: Pixels, grow: bool, part: Option<f32>, round: Pixels, #[cfg(test)] name: String }
+pub struct Picture { im: Pic, w: Pixels, h: Pixels, grow: bool, part: Option<f32>, round: Pixels, whole: bool, #[cfg(test)] name: String }
 /// As large as there is room (a side of `picture`).
 pub const ANY: f32 = 1e6;
 /// At most `w` × `h`, and never wider than the room it is in.
-pub fn picture(im: impl Into<Pic>, w: f32, h: f32) -> Picture { let px = crate::ui::kit::px; Picture { im: im.into(), w: px(w), h: px(h), grow: false, part: None, round: px(0.), #[cfg(test)] name: String::new() } }
+pub fn picture(im: impl Into<Pic>, w: f32, h: f32) -> Picture { let px = crate::ui::kit::px; Picture { im: im.into(), w: px(w), h: px(h), grow: false, part: None, round: px(0.), whole: false, #[cfg(test)] name: String::new() } }
 impl Picture {
     /// A smaller picture fills the box.
     pub fn grow(mut self) -> Self { self.grow = true; self }
     /// As wide as this part of the room (1: all of it), as high as that makes it.
     pub fn part(mut self, part: f32) -> Self { self.part = Some(part); self }
     pub fn round(mut self, r: f32) -> Self { self.round = crate::ui::kit::px(r); self }
+    /// Drawn whole over the window: whoever shows it lets it go.
+    pub fn whole(mut self) -> Self { self.whole = true; self }
     /// (tests) The name of the place it is drawn at (`probe`).
     pub fn name(self, _n: impl Into<String>) -> Self { #[cfg(test)] { let mut s = self; s.name = _n.into(); s } #[cfg(not(test))] self }
 }
@@ -70,7 +71,7 @@ impl Element for Picture {
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
     fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
         // (one whose bytes do not say its size: once it is read, which draws the part it is in again)
-        let of = match &self.im { Pic::Soon(s) => *s, Pic::Ready(im) => own_size(im).or_else(|| { let r = im.clone().use_render_image(window, cx)?; let s = r.size(0); let k = if im.format() == ImageFormat::Svg { 2. } else { 1. }; Some(size(px(s.width.0 as f32 / k), px(s.height.0 as f32 / k))) }) }.unwrap_or_default();
+        let of = match &self.im { Pic::Soon(s) | Pic::Late(_, s) => *s, Pic::Small(_, s) => Some(*s), Pic::Ready(im) => own_size(im).or_else(|| { let r = im.clone().use_render_image(window, cx)?; let s = r.size(0); let k = if im.format() == ImageFormat::Svg { 2. } else { 1. }; Some(size(px(s.width.0 as f32 / k), px(s.height.0 as f32 / k))) }) }.unwrap_or_default();
         let (w, h, grow, part) = (self.w, self.h, self.grow, self.part);
         let mut style = gpui_kit::Style::default(); style.flex_shrink = 0.; style.max_size.width = Length::Definite(gpui_kit::relative(1.));
         if let Some(p) = part { style.size.width = Length::Definite(gpui_kit::relative(p)); }
@@ -84,8 +85,16 @@ impl Element for Picture {
     }
     fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, at: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         #[cfg(test)] if !self.name.is_empty() { crate::ui::kit::probe_at(&self.name, at); }
+        crate::ui::pics::in_view_of(window);
+        // (one screen away: here before it is scrolled to)
+        let see = window.content_mask().bounds; let near = at.top() <= see.bottom() + window.viewport_size().height && at.bottom() >= see.top() - window.viewport_size().height;
+        let of = match &self.im {
+            Pic::Small(i, _) => ImageSource::Render(i.clone()), Pic::Soon(_) => return None,
+            Pic::Late(k, _) => { if !near { return None } ImageSource::Render(crate::ui::pics::want(k, cx)??) }
+            Pic::Ready(i) => { if !self.whole && let Some(r) = i.clone().use_render_image(window, cx) { crate::ui::pics::drawing(i, &r, cx); } ImageSource::Image(i.clone()) }
+        };
         if at.size.width <= px(0.) || at.size.height <= px(0.) { return None }
-        let mut e = gpui_kit::img(ImageSource::Image(self.im.ready()?)).w(at.size.width).h(at.size.height).object_fit(ObjectFit::Contain).rounded(self.round).into_any_element();
+        let mut e = gpui_kit::img(of).w(at.size.width).h(at.size.height).object_fit(ObjectFit::Contain).rounded(self.round).into_any_element();
         e.prepaint_as_root(at.origin, at.size.into(), window, cx); Some(e)
     }
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), e: &mut Option<AnyElement>, window: &mut Window, cx: &mut App) { if let Some(e) = e { e.paint(window, cx); } }

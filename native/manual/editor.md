@@ -113,6 +113,7 @@ unsaved text).
   the cursor was when Find Action opened (the file, the message box, any text box; "Nothing to act on" otherwise).
   It also lists Close Other Tabs, and shows every action (no longer only the first 30). Find, Replace and Go to Line
   started from it open as with their keys.
+- (0.18.1) A language helper that stops taking what is typed (it hangs) is ended and started again by itself, with the open files as they are then; typing never waits for it.
 - Quick Documentation (⌃J, or Find Action): what the language server says about the symbol at the cursor (what a
   mouse hover shows), in a popup a tap closes.
 

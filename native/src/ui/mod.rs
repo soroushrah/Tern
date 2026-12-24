@@ -1,5 +1,6 @@
 pub mod kit;
 pub mod picture;
+pub mod pics;
 pub mod shell;
 // (0.18.1) the window in parts: each keeps its drawing until it changes
 pub mod parts;

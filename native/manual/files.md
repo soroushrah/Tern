@@ -91,7 +91,7 @@ Copies the first selected item (or the open file) next to itself with a free Fin
 - Drag files or folders from Finder or the desktop onto a folder row, file row or empty space: they are copied there (never moved).
 - Dropping files from Finder on any other part of the window adds them as `@path` references in the Claude message box instead.
 - Out of Tern (0.9.1), as from Finder: drag a row (several selected rows drag together) past the window's edge (0.12.0: a file tab no longer does this: dragged out of its bar it gets a window of its own, topic app) and it becomes a macOS drag. Drop it on the Desktop, a Finder window, Mail, a browser's upload box or any app that takes files. While the pointer stays in Tern's window it is Tern's own drag as before; brought back and dropped on the tree it still moves the rows into that folder. Under the pointer: each file's icon and name (macOS shows how many for several).
-  - This Mac's files: Finder copies them (the green +); with ⌘ held Finder moves them (Finder's own rule), and the tree and the tabs of the moved files let go of them.
+  - This Mac's files: Finder copies them (the green +); with ⌘ held Finder moves them (Finder's own rule), and the tree and the tabs of the moved files let go of them. (0.18.1) A moved file with text that is not saved keeps its tab and its text, and the status bar says so ("… was moved out · its unsaved text is still in its tab"); saving makes the file again at its old place.
   - A project on another machine (another Mac, a Tern Server, a codespace): Finder gets a file promise (as from a browser or Mail): it names the place, then the files come from the other machine into it, folders whole, with "Downloading <name>… X%" under the tree and the message "Downloaded to <folder>: <name>" with "Show in Finder" and "Open". A name taken where it is dropped is never replaced ("name (2)"); a folder of the other machine comes only with plain names inside it (a path with `..`, or one that would lead out through a link, is refused and the download stops with an error). Always a copy (⌘ does not move another machine's files).
   - Limits: Tern's window must stay open until such a download is done; dropping another machine's rows back on Tern's own window outside the tree does nothing.
 
@@ -158,6 +158,7 @@ Claude should prefer the tool tern_files to `mv` / `rm` for the user's files: op
 - Paths may be relative to the project or absolute; everything (also `to`) must be inside the project, and the project folder itself cannot be trashed.
 - A target name that exists is refused ("X exists already"); there is no clash card. tern_files does not run the mentions check and does not show the "Update references" bar: after moving or renaming code, Claude should update imports and references itself, and before trashing code check for uses.
 - It asks the user first (an Allow card) unless allowed. In a project on another Mac it acts on that Mac with that Mac's paths.
+- (0.18.1) A file (or a folder with one) that has text the user did not save is not trashed: tern_files answers "Not moved to the Trash: the user has unsaved text in …". With Auto-save on, what waits is saved first. Ask the user to save or discard it, then trash it.
 - New files and copies are not part of tern_files: Claude writes files with its normal tools.
 
 ## Reload from Disk (0.9.1)

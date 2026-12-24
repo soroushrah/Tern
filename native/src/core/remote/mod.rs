@@ -747,10 +747,15 @@ pub fn pty_open(tid: &str, cwd: &str, cmd: Option<String>, rows: u16, cols: u16,
 }
 // Programs with plain pipes on another Mac (language servers): input in order, output into a pipe read here.
 static PROCS: Mutex<Option<HashMap<String, (tokio::sync::mpsc::UnboundedSender<Option<Vec<u8>>>, std::io::PipeWriter)>>> = Mutex::new(None);
-/// Input to a program on another Mac.
-pub struct ProcIn(String);
+/// Input to a program on another Mac, and how many bytes of it are not sent yet.
+pub struct ProcIn(String, Arc<std::sync::atomic::AtomicUsize>);
 impl std::io::Write for ProcIn {
+    /// (0.18.1) Waits while much is on its way already, as a pipe to a program here does: what is written faster than it goes
+    /// stays with the writer (`lsp::Queue`), which notices a program that hangs.
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        while self.1.load(Relaxed) > 4 << 20 && PROCS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&self.0)) { std::thread::sleep(std::time::Duration::from_millis(20)); }
+        self.1.fetch_add(b.len(), Relaxed);
         let g = PROCS.lock().unwrap();
         match g.as_ref().and_then(|m| m.get(&self.0)) { Some((tx, _)) => { let _ = tx.send(Some(b.to_vec())); Ok(b.len()) } None => Err(std::io::Error::other("ended")) }
     }
@@ -764,7 +769,7 @@ pub fn proc_open(tid: &str, cwd: &str, bin: &str, args: &[String]) -> Result<(Pr
     let (ctx, mut crx) = tokio::sync::mpsc::unbounded_channel::<Option<Vec<u8>>>();
     PROCS.lock().unwrap().get_or_insert_with(HashMap::new).insert(tid.to_string(), (ctx, w));
     let key = format!("proc:{tid}");
-    let (bin, args, hp, tid2) = (bin.to_string(), args.to_vec(), hp.to_string(), tid.to_string());
+    let (bin, args, hp, tid2) = (bin.to_string(), args.to_vec(), hp.to_string(), tid.to_string()); let left = Arc::new(std::sync::atomic::AtomicUsize::new(0)); let l2 = left.clone();
     let started = rt().block_on(async { l.online(std::time::Duration::from_secs(5)).await?; l.inner.sess.lock().unwrap().entry(key.clone()).or_insert(0); l.call(Op::ProcOpen { tid: key.clone(), bin, args, cwd: hp }).await });
     if let Err(e) = started { PROCS.lock().unwrap().as_mut().map(|m| m.remove(&tid2)); return Err(e) }
     rt().spawn(async move {
@@ -775,11 +780,13 @@ pub fn proc_open(tid: &str, cwd: &str, bin: &str, args: &[String]) -> Result<(Pr
                 // what was written while the last part was on its way goes in one message (as typing in a terminal)
                 Some(mut b) => {
                     while b.len() < 256 * 1024 { match crx.try_recv() { Ok(Some(more)) => b.extend(more), Ok(None) => { ended = true; break } Err(_) => break } }
+                    let n = b.len();
                     #[cfg(test)] let dropped = TEST_DROP_PROC_IN.swap(false, std::sync::atomic::Ordering::SeqCst);
                     #[cfg(not(test))] let dropped = false;
                     let sent = if dropped { Err("dropped (test)".to_string()) } else { l.call(Op::PtyIn { tid: key.clone(), data: base64::engine::general_purpose::STANDARD.encode(b) }).await.map(|_| ()) };
                     // (0.9.1 review) a lost send is counted: a language server's copy of a file may be wrong now, and
                     // its next sync sends the whole texts again (lsp::Server::sync)
+                    l2.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
                     if sent.is_err() { *PROC_LOST.lock().unwrap().get_or_insert_with(HashMap::new).entry(tid2.clone()).or_insert(0) += 1; }
                     if ended { l.stop(&key).await; return }
                 }
@@ -787,7 +794,7 @@ pub fn proc_open(tid: &str, cwd: &str, bin: &str, args: &[String]) -> Result<(Pr
             }
         }
     });
-    Ok((ProcIn(tid.to_string()), r))
+    Ok((ProcIn(tid.to_string(), left), r))
 }
 /// (0.9.1 review) How many sends to a program on another machine were lost (the connection dropped while they went).
 static PROC_LOST: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);

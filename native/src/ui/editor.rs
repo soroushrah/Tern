@@ -7,12 +7,13 @@ use gpui_component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, AnyElement, App, Context, Entity, FontWeight, SharedString, Subscription, Window};
 use crate::ui::kit::px;
+use crate::ui::shell::Workspace;
 use std::collections::HashMap;
 
 /// The editor's grammar for a file (tree-sitter grammars bundled with gpui-component: core/fsx.rs language_of).
 pub fn language_for(path: &str) -> &'static str { fsx::language_of(path).0 }
 
-pub struct Doc { pub state: Entity<EditorState>, pub saved: String, _sub: Subscription,
+pub struct Doc { pub state: Entity<EditorState>, pub saved: String, _subs: [Subscription; 2],
     /** whether the text differs from `saved`, known for this very text (the editor's rope, shared: any edit or new
     text makes another one) and forgotten when `saved` changes: the frame asks for every tab, so it never compares
     (or copies) whole texts each time */
@@ -47,9 +48,14 @@ pub struct View { pub kind: crate::core::filetypes::Kind, pub size: Option<u64>,
     /** why the editor cannot take it, when its name says text ("Larger than 5 MB…", "Not UTF-8 text") */ pub why: Option<String>,
     /** the file's size and change time when it was read (it is read again only when they change) */ pub stamp: Option<(u64, u128)> }
 
+/// Each edit of a file's text, with the text before it (what is kept about its lines moves along).
+fn edits_of(path: &str, state: &Entity<EditorState>, cx: &mut Context<Workspace>) -> Subscription {
+    let (p, mut last) = (path.to_string(), state.read(cx).text().clone());
+    cx.subscribe(state, move |w: &mut Workspace, _, ev: &gpui_component::input::InputEditsEvent, _| w.run_edits(&p, &mut last, ev))
+}
 impl Editors {
     /// The document for a file, opened (read from disk) the first time.
-    pub fn open<V: 'static>(&mut self, path: &str, window: &mut Window, cx: &mut Context<V>, on_change: impl Fn(&mut V, &str, &mut Context<V>) + 'static) -> Result<(), String> {
+    pub fn open(&mut self, path: &str, window: &mut Window, cx: &mut Context<Workspace>, on_change: impl Fn(&mut Workspace, &str, &mut Context<Workspace>) + 'static) -> Result<(), String> {
         if self.docs.contains_key(path) { return Ok(()) }
         let text = fsx::read_file(std::path::Path::new(path))?;
         let lang = language_for(path);
@@ -57,18 +63,20 @@ impl Editors {
         let state = cx.new(|cx| EditorState::new(window, cx).language(lang).default_value(t2));
         let p = path.to_string(); let dirty: std::rc::Rc<std::cell::RefCell<Option<(gpui_component::input::Rope, bool)>>> = Default::default();
         let sub = cx.subscribe(&state, move |v, _st, ev: &InputEvent, cx| { if matches!(ev, InputEvent::Change) { on_change(v, &p, cx); } });
-        self.docs.insert(path.to_string(), Doc { state, saved: text, _sub: sub, dirty });
+        let edits = edits_of(path, &state, cx);
+        self.docs.insert(path.to_string(), Doc { state, saved: text, _subs: [edits, sub], dirty });
         Ok(())
     }
     /// Open a file whose text came from elsewhere (another Mac).
-    pub fn open_text<V: 'static>(&mut self, path: &str, text: String, window: &mut Window, cx: &mut Context<V>, on_change: impl Fn(&mut V, &str, &mut Context<V>) + 'static) {
+    pub fn open_text(&mut self, path: &str, text: String, window: &mut Window, cx: &mut Context<Workspace>, on_change: impl Fn(&mut Workspace, &str, &mut Context<Workspace>) + 'static) {
         if self.docs.contains_key(path) { return }
         let lang = language_for(path);
         let t2 = text.clone();
         let state = cx.new(|cx| EditorState::new(window, cx).language(lang).default_value(t2));
         let p = path.to_string(); let dirty: std::rc::Rc<std::cell::RefCell<Option<(gpui_component::input::Rope, bool)>>> = Default::default();
         let sub = cx.subscribe(&state, move |v, _st, ev: &InputEvent, cx| { if matches!(ev, InputEvent::Change) { on_change(v, &p, cx); } });
-        self.docs.insert(path.to_string(), Doc { state, saved: text, _sub: sub, dirty });
+        let edits = edits_of(path, &state, cx);
+        self.docs.insert(path.to_string(), Doc { state, saved: text, _subs: [edits, sub], dirty });
     }
     /// New text of a file from another Mac: shown unless you have unsaved edits in it.
     /// The file's text from disk or the other machine, for an editor with no unsaved edits and no open question.

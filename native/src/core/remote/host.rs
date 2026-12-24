@@ -233,12 +233,18 @@ fn with_exe(args: &[String], me: &str) -> Vec<String> {
 
 /// Input for a program, written by a thread of its own: a program that is busy and not reading (a language server
 /// indexing) must never hold up anything else here (it used to block the lock every session and terminal needs).
-fn input(mut w: Box<dyn Write + Send>) -> std::sync::mpsc::Sender<Vec<u8>> {
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || { while let Ok(b) = rx.recv() { if w.write_all(&b).and_then(|_| w.flush()).is_err() { break } } });
-    tx
+fn input(mut w: Box<dyn Write + Send>) -> Input {
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>(); let left = Arc::new(std::sync::atomic::AtomicUsize::new(0)); let l = left.clone();
+    std::thread::spawn(move || { while let Ok(b) = rx.recv() { if w.write_all(&b).and_then(|_| w.flush()).is_err() { break } l.fetch_sub(b.len(), Ordering::Relaxed); } drop(rx); l.store(0, Ordering::Relaxed); });
+    Input { tx, left }
 }
-struct HostSess { /** its folder (Claude's, a terminal's) */ cwd: String, /** a guest's Claude is in a turn (a message sent, no result yet) */ busy: bool, pid: u32, stdin: Option<std::sync::mpsc::Sender<Vec<u8>>>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, /** every device showing it (a session belongs to the machine, not to the device that started it) */ sinks: Vec<(u64, mpsc::UnboundedSender<Msg>)>, done: bool, /** Claude's whole messages so far ([`super::proto::turn_line`]) */ rev: u64, /** the seq of the last whole message: a device that joins gets what came after it */ mark: u64, /** questions Claude waits on (request id, seq) */ waiting: Vec<(String, u64)>, /** the device that wrote into it last: Tern's tool questions go to it */ last_writer: Option<u64>, /** this start of its program (random: process ids repeat after a restart of the machine) */ epoch: u32, /** a Claude session: its conversation, read from its output (the same reader as the window's) */ convo: Option<Box<crate::core::session::Convo>>, /** files its current turn changed */ touched: Vec<String>, /** bytes kept in `log` */ bytes: usize, /** keep only a small tail (language servers) */ small_log: bool, ended: Option<std::time::SystemTime>, /** (0.15.0) the account its Claude runs with (`usage::acct_key`): its plan windows are kept under it */ acct: String }
+#[derive(Clone)]
+struct Input { tx: std::sync::mpsc::Sender<Vec<u8>>, /** bytes the program has not taken yet */ left: Arc<std::sync::atomic::AtomicUsize> }
+impl Input { fn send(&self, b: Vec<u8>) -> Result<(), std::sync::mpsc::SendError<Vec<u8>>> { let n = b.len(); self.left.fetch_add(n, Ordering::Relaxed); self.tx.send(b).inspect_err(|_| { self.left.fetch_sub(n, Ordering::Relaxed); }) } }
+/// (0.18.1) A language server that does not read: the device that writes to it is answered later while this much waits here, so
+/// what it types waits there, where a server that hangs is noticed (`lsp::Queue`).
+const INPUT_WAITS: usize = 4 << 20;
+struct HostSess { /** its folder (Claude's, a terminal's) */ cwd: String, /** a guest's Claude is in a turn (a message sent, no result yet) */ busy: bool, pid: u32, stdin: Option<Input>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, /** every device showing it (a session belongs to the machine, not to the device that started it) */ sinks: Vec<(u64, mpsc::UnboundedSender<Msg>)>, done: bool, /** Claude's whole messages so far ([`super::proto::turn_line`]) */ rev: u64, /** the seq of the last whole message: a device that joins gets what came after it */ mark: u64, /** questions Claude waits on (request id, seq) */ waiting: Vec<(String, u64)>, /** the device that wrote into it last: Tern's tool questions go to it */ last_writer: Option<u64>, /** this start of its program (random: process ids repeat after a restart of the machine) */ epoch: u32, /** a Claude session: its conversation, read from its output (the same reader as the window's) */ convo: Option<Box<crate::core::session::Convo>>, /** files its current turn changed */ touched: Vec<String>, /** bytes kept in `log` */ bytes: usize, /** keep only a small tail (language servers) */ small_log: bool, ended: Option<std::time::SystemTime>, /** (0.15.0) the account its Claude runs with (`usage::acct_key`): its plan windows are kept under it */ acct: String }
 
 /// A device's name as the machine knows it (who set a variable, who asked), else the start of its ID.
 pub fn guest_name(inner: &Inner, guest: &str) -> String { inner.cfg.lock().unwrap().trusted.iter().find(|t| t.id == guest).map(|t| t.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| guest.chars().take(10).collect()) }
@@ -1092,9 +1098,12 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             use base64::Engine;
             let b = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| e.to_string())?;
             let key = skey(inner, guest, &tid);
-            let mut m = inner.sess.lock().unwrap();
-            let s = m.get_mut(&key).filter(|s| !s.done).ok_or("not-running")?;
-            s.stdin.as_ref().ok_or("not-running")?.send(b).map_err(|_| "not-running".to_string())?;
+            let left = {
+                let mut m = inner.sess.lock().unwrap();
+                let s = m.get_mut(&key).filter(|s| !s.done).ok_or("not-running")?;
+                let i = s.stdin.as_ref().ok_or("not-running")?; i.send(b).map_err(|_| "not-running".to_string())?; i.left.clone()
+            };
+            if tid.starts_with("proc:") { let t = std::time::Instant::now(); while left.load(Ordering::Relaxed) > INPUT_WAITS && t.elapsed() < std::time::Duration::from_secs(2) { tokio::time::sleep(std::time::Duration::from_millis(20)).await; } }
             json!(true)
         }
         Op::PtyResize { tid, rows, cols } => {

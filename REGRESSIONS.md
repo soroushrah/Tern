@@ -1323,5 +1323,17 @@ When a new bug is reported and fixed, add it here in the same change.
 302. **A picture is never read or decoded while drawing** (0.18.1): its place has its size at once, the rest comes from the
     background. Test: `a_large_picture_has_its_place_before_it_is_read`.
 303. **A text that waits for its tab goes with its file** (0.18.1): renamed again it went to the middle name, deleted it made the
-    file again. Test: `a_waiting_text_follows_its_file`. The older text kept in `state.json` goes at the next save:
-    `an_older_text_leaves_the_state_file`.
+    file again. Test: `a_waiting_text_follows_its_file`. The older text kept in `state.json` goes in the
+    same step as the save that finds it: `an_older_text_leaves_the_state_file`, `an_older_text_leaves_the_state_file_at_once`.
+304. **Text that is not saved never goes without the person's word** (0.18.1): only deleting or replacing a file themselves takes it
+    along. Dragged out of the window it stays in its tab, and Claude's trash is refused while it waits. Tests:
+    `a_waiting_text_follows_its_file`, `unsaved_text_stays_when_its_file_goes`.
+305. **Pictures of a chat are read near view, once, and let go** (0.18.1): over 64 in one answer they were read again without end, and
+    none was ever let go. One in view is never let go; a file written again shows its new picture. All kinds of pictures in an
+    answer have the largest height. Tests: `an_answer_with_many_pictures_reads_only_those_near`,
+    `pictures_out_of_view_are_let_go`, `a_tall_picture_in_an_answer_has_a_largest_height`.
+306. **What waits for a language server is limited** (0.18.1): only a file's newest whole text waits, and a server that does not read
+    is started again. Test: `a_server_that_stops_reading_is_started_again`.
+307. **A key that changes nothing for the ▶ marks reads nothing again** (0.18.1), and a commit during a comparison is seen without a
+    drawing. Tests: `an_edit_that_says_the_same_changes_nothing`, `a_key_in_a_plain_line_reads_no_marks_again`,
+    `a_commit_during_a_comparison_is_seen`.

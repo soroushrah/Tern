@@ -90,7 +90,7 @@ impl Workspace {
                 let paths: Vec<String> = serde_json::from_value(v["paths"].clone()).unwrap_or_default();
                 if v["mv"].as_bool().unwrap_or(false) && !paths.is_empty() {
                     let dirs: Vec<String> = paths.iter().map(|p| p.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default()).collect();
-                    self.files_gone(&paths, cx); self.reload_dirs(&dirs);
+                    self.files_dragged_out(&paths, cx); self.reload_dirs(&dirs);
                 }
             }
             _ => return false,

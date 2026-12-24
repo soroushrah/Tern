@@ -43,6 +43,21 @@ pub fn outline(path: &str, text: &str) -> Vec<Item> {
     items
 }
 
+/// (0.18.1) What a line says to a file's structure and its ▶ (core/runnables.rs): how far it is indented, and its braces,
+/// quotes, comment marks and `;` with "something" between them. An edit inside one line that leaves this as it was changes
+/// neither, so nothing is read again for it (most keys: a word, a number, a comment). None: the line has more to say (a name
+/// in it, an attribute, a character literal…), the file is to be read again.
+pub fn line_says(path: &str, line: &str) -> Option<String> {
+    // (an empty line: as the last one it is none yet)
+    let t = line.trim(); if t.is_empty() { return (!line.is_empty()).then(String::new) }
+    let ext = super::symscan::ext_of(path).to_ascii_lowercase();
+    // (what is looked for by its words: attributes and headings, `package main`, `if __name__`, Java's routes and the class after them, `end`)
+    if line.len() > 900 || line.contains(['\'', '#', '@', '~', '\u{b}', '\u{c}', '\r']) || ["__", "class", "interface"].iter().any(|w| line.contains(w)) || ["package", "end", ")"].iter().any(|w| t.starts_with(w)) || !super::symscan::scan(path, line).is_empty() { return None }
+    if matches!(ext.as_str(), "md" | "markdown" | "mdx") && t.starts_with('`') { return None }
+    let mut out: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+    for c in t.chars() { if "{}\"`/*\\;".contains(c) { out.push(c); } else if !out.ends_with('.') { out.push('.'); } }
+    Some(out)
+}
 /// The entries that hold a line (1-based), outermost first: the breadcrumbs at the cursor.
 pub fn path_at(items: &[Item], line: u32) -> Vec<&Item> {
     let mut out: Vec<&Item> = vec![];
@@ -220,6 +235,39 @@ mod tests {
     use super::*;
     fn names(v: &[Item]) -> Vec<(String, u32, u32, u8)> { v.iter().map(|i| (i.name.clone(), i.line, i.end, i.depth)).collect() }
     /// File Structure and breadcrumbs without a server: nesting and block ends from braces, indentation, headings.
+    /// Whatever is typed or deleted inside a line: when the line says the same as before, the structure and the ▶ are the same.
+    #[test]
+    fn an_edit_that_says_the_same_changes_nothing() {
+        let files = [
+            ("/p/src/main.rs", "//! it's here\nuse a::b;\n/* a { block */\nconst MAX: u32 = 5;\n#[cfg(test)]\nmod tests {\n    // helps \"it\n    #[test]\n    // between\n    fn adds() {\n        let c = '{'; let s = \"a \\\" } b\\\\\";\n        if x { y } else { z }\n    }\n\n    #[bench]\n    fn fast<'a>(\n        x: &'a str,\n    ) {\n        call(x) / 2;\n    }\n}\nfn main() {\n    run();\n}\n"),
+            ("/p/a_test.go", "package main\n\nimport \"testing\"\n\nfunc main() {\n\tx := `raw {\n}`\n}\n// TestB is\nfunc TestA(t *testing.T) {\n\tt.Log(\"a\") // {\n}\nfunc ExampleB() {\n}\n"),
+            ("/p/test_a.py", "import os\n\nMAX = 3\nclass TestX(unittest.TestCase):\n    def test_y(self):\n        x = \"a\"\n        return x\n\n    # note\n    def helper(self):\n        pass\ndef test_z():\n    y = 1\n    return y\nif __name__ == \"__main__\":\n    main()\n"),
+            ("/p/a.ts", "export class A {\n  run(a: number) {\n    const t = `x ${a} {\n    `;\n    return a / 2; // }\n  }\n}\nconst f = (x) => {\n  go(x);\n};\n"),
+            ("/p/a.php", "<?php\nclass Order {\n    private int $note = 1;\n    # comment {\n    public function pay()\n    {\n        $this->go(\"a\");\n    }\n}\n"),
+            ("/p/A.java", "@RequestMapping(\"/api\")\npublic class A {\n    @GetMapping(\"/orders\")\n    public int all() {\n        return go(\"x\");\n    }\n}\n"),
+            ("/p/a.rb", "class A\n  def go\n    x = 1\n    run x\n  end\nend\n"),
+            ("/p/a.md", "# One\n\ntext\n```\n# not\n```\n## Two\nmore\n"),
+        ];
+        let put: Vec<char> = "a1 {}\"'`/*\\;#@()=:.,_~\tdfn".chars().collect(); let mut n = 7u64; let mut rnd = |m: usize| { n ^= n << 13; n ^= n >> 7; n ^= n << 17; (n % m as u64) as usize };
+        let (mut same, mut all) = (0, 0);
+        for (path, src) in files {
+            let read = |t: &str| (outline(path, t), crate::core::runnables::scan(path, t));
+            for _ in 0..3000 {
+                let mut ls: Vec<String> = src.split('\n').map(str::to_string).collect(); let i = rnd(ls.len());
+                // (from a line somewhere on its way, as typing leaves it)
+                for step in 0..2 {
+                    let was = (ls[i].clone(), ls.join("\n")); let mut c: Vec<char> = ls[i].chars().collect(); let at = rnd(c.len() + 1);
+                    if rnd(3) == 0 && at < c.len() { c.remove(at); } else { let w = put[rnd(put.len())]; c.insert(at, w); }
+                    ls[i] = c.into_iter().collect(); if step == 0 { continue }
+                    all += 1; let (a, b) = (line_says(path, &was.0), line_says(path, &ls[i]));
+                    if a.is_some() && a == b { same += 1; assert_eq!(read(&was.1), read(&ls.join("\n")), "{path}:{} {:?} -> {:?}", i + 1, was.0, ls[i]); }
+                }
+            }
+        }
+        assert!(same * 6 > all, "worth it: {same} of {all}");
+        // plain typing
+        for (p, a, b) in [("/p/a.rs", "    let total = su", "    let total = sum"), ("/p/a.rs", "// a note", "// a note m"), ("/p/a.rs", "    f(\"text\");", "    f(\"texts\");"), ("/p/a.py", "    y = 1", "    y = 12")] { assert!(line_says(p, a).is_some() && line_says(p, a) == line_says(p, b), "{a}"); }
+    }
     #[test]
     fn outlines_nest_and_know_where_blocks_end() {
         let php = "<?php\nnamespace App;\n\nclass Order\n{\n    public const PAID = 'paid'; // {\n    private string $note = \"}\";\n\n    public function pay(): void\n    {\n        if ($x) { y(); }\n    }\n\n    abstract protected function cancel();\n}\n\nfunction helper() {\n}\n";

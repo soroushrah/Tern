@@ -14,7 +14,7 @@ use crate::theme::Theme;
 use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
 use crate::ui::terminal::RunState;
-use gpui_component::input::{EditorState, GutterColumn, InputHitArea, LineDecoration, LineDecorationCollection, LineDecorationProvider, InputEditsEvent, Rope};
+use gpui_component::input::{EditorState, GutterColumn, InputHitArea, LineDecoration, LineDecorationCollection, LineDecorationProvider, InputEditsEvent, Rope, RopeExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, AnyElement, App, Context, Entity, EntityId, Hsla, Pixels, Point, SharedString, Window};
 use serde_json::json;
@@ -38,7 +38,6 @@ pub struct RunUi {
     scans: HashMap<String, (Rope, Vec<Runnable>)>,
     /// files being read again for theirs (in the background)
     reading: HashSet<String>,
-    subs: HashMap<EntityId, gpui_kit::Subscription>,
     pub(crate) colls: HashMap<EntityId, LineDecorationCollection>,
     /// what each test did the last time it ran: file → test key → passed (None: no test ran)
     pub results: HashMap<String, HashMap<String, Option<bool>>>,
@@ -136,11 +135,9 @@ impl Workspace {
                 let c = st.update(cx, |s, cx| s.create_line_decorations_collection(prov, cx));
                 // (closed files' go)
                 let open: HashSet<EntityId> = self.editors.docs.values().map(|d| d.state.entity_id()).collect();
-                self.runx.colls.retain(|i, _| open.contains(i)); self.runx.subs.retain(|i, _| open.contains(i));
+                self.runx.colls.retain(|i, _| open.contains(i));
                 { let RunUi { scans, pending, .. } = &mut self.runx; scans.retain(|p, _| self.editors.docs.contains_key(p) || pending.iter().any(|x| x.path == *p)); }
                 self.runx.colls.insert(id, c);
-                let sub = cx.subscribe(&st, move |w: &mut Workspace, st, ev: &InputEditsEvent, _| w.run_edits(st.entity_id(), ev));
-                self.runx.subs.insert(id, sub);
             }
             let text = st.read(cx).text().clone();
             match self.runx.scans.get(&path) {
@@ -156,14 +153,26 @@ impl Workspace {
         }
     }
     /// The text was edited: the ▶ below move with their lines at once, one whose line is gone goes.
-    fn run_edits(&mut self, id: EntityId, ev: &InputEditsEvent) {
-        let Some(path) = self.editors.docs.iter().find(|(_, d)| d.state.entity_id() == id).map(|x| x.0) else { return };
-        let Some((_, list)) = self.runx.scans.get_mut(path) else { return };
+    /// An edit inside one line that says the same to them as before (`outline::line_says`): they, and the file's structure, are
+    /// those of the new text as they are, and nothing is read. `last`: the text before.
+    pub(crate) fn run_edits(&mut self, path: &str, last: &mut Rope, ev: &InputEditsEvent) {
+        let is = |a: &Rope, b: &Rope| ropey::extra::esoterica::ropes_are_instances(a, b);
         for (e, text) in ev.edits() {
+            let was = std::mem::replace(last, text.clone()); let (row, one) = (e.start_position.row, e.old_end_position.row == e.start_position.row && e.new_end_position.row == e.start_position.row);
+            let mut outlines = self.lang.outlines.borrow_mut(); let (o, s) = (outlines.get_mut(path).filter(|o| is(&o.text, &was)), self.runx.scans.get_mut(path));
+            let line = |t: &Rope| (t.line_len(row) < 1000).then(|| t.slice_line(row).to_string()).and_then(|l| crate::core::outline::line_says(path, l.trim_end_matches('\n')));
+            let same = one && was.len() + e.new_end_byte == text.len() + e.old_end_byte && (o.is_some() || s.as_ref().is_some_and(|s| is(&s.0, &was))) && line(&was).is_some_and(|l| line(text) == Some(l));
+            if same && let Some(o) = o { o.text = text.clone(); }
+            let Some((of, list)) = s else { continue };
+            if same && is(of, &was) { *of = text.clone(); continue }
             // (the whole text replaced, a reload: they stay until the new one is read)
             if e.start_byte == 0 && e.new_end_byte == text.len() { continue }
-            moved_by(list, (e.start_position.row, e.start_position.column), e.old_end_position.row, e.new_end_position.row);
+            moved_by(list, (row, e.start_position.column), e.old_end_position.row, e.new_end_position.row);
         }
+    }
+    /// (tests) A file's ▶ are those of its text as it is now, and whether they are being read again.
+    #[cfg(test)] pub fn run_known(&self, path: &str, cx: &gpui_kit::App) -> (bool, bool) {
+        let t = self.editors.docs[path].state.read(cx).text().clone(); (self.runx.scans.get(path).is_some_and(|s| ropey::extra::esoterica::ropes_are_instances(&s.0, &t)), self.runx.reading.contains(path))
     }
     /// Find a file's ▶ again, in the background; typed in meanwhile, once more.
     fn run_read(&mut self, path: String, cx: &mut Context<Self>) {

@@ -296,6 +296,7 @@ impl Workspace {
     /// Tests: the events of this window's terminals that waited for the test's thread (`termsurface::TEST_WAKES`).
     #[cfg(test)]
     pub fn pump_test_terms(&mut self, cx: &mut Context<Self>) {
+        if crate::ui::pics::test_pump() { for u in self.panes_ui.values_mut() { u.ui_ver += 1; } cx.notify(); }
         crate::ui::termsurface::test_pumping();
         let mine: Vec<TermEv> = { let mut q = crate::ui::termsurface::TEST_WAKES.lock().unwrap(); let (m, rest): (Vec<TermEv>, Vec<TermEv>) = q.drain(..).partition(|e| { let id = match e { TermEv::Changed(i, _) | TermEv::Exit(i, _) => i }; self.terms.iter().any(|t| &t.id == id) }); *q = rest; m };
         for ev in mine { self.on_term(ev, cx); }

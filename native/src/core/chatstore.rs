@@ -289,6 +289,9 @@ impl Saver {
         super::store::tell(format!("Some chats could not be read; Claude's history brings them back. The file was kept: {}", db_path(&to).to_string_lossy()));
         self.db = connect(&f).ok();
     }
+    /// (tests) The state file has older texts, as after a time without the database; whether it still has.
+    #[cfg(test)] pub fn older_texts(&mut self) { self.told_json = true; self.json = None; }
+    #[cfg(test)] pub fn has_older_texts(&self) -> bool { self.told_json }
     /// Everything in the database on the disk itself (a power loss keeps it), its -wal file emptied into it.
     fn seal(&self) -> rusqlite::Result<()> {
         let Some(db) = &self.db else { return Err(rusqlite::Error::InvalidQuery) };

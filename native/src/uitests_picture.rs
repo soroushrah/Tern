@@ -2,6 +2,7 @@
 //! what came below.
 use crate::ui::shell::Workspace;
 use crate::uitests::*;
+use crate::ui::{picture::Pic, pics::{self, Key}};
 use gpui_kit::{AnyWindowHandle, Bounds, Entity, Pixels, TestAppContext, px};
 use serde_json::json;
 
@@ -75,25 +76,65 @@ fn a_wide_drawing_is_never_cut_off(cx: &mut TestAppContext) {
 fn a_large_picture_has_its_place_before_it_is_read(cx: &mut TestAppContext) {
     use base64::Engine; let mut n = 7u32; let im = image::RgbImage::from_fn(300, 1200, |_, _| { let mut b = || { n ^= n << 13; n ^= n >> 17; n ^= n << 5; n as u8 }; image::Rgb([b(), b(), b()]) });
     let mut b = std::io::Cursor::new(vec![]); im.write_to(&mut b, image::ImageFormat::Png).unwrap(); let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(b.get_ref())); assert!(url.len() > 1_000_000);
-    let first = cx.update(|_| crate::ui::chat::rows::image_of(&url).unwrap()); assert!(first.ready().is_none(), "not decoded while drawing");
+    assert!(matches!(cx.update(|cx| pics::of_url(&url, false, cx)), Some(Pic::Soon(Some(_)))), "not decoded while drawing");
     let (h, _ws) = open(cx, state(json!([{"kind": "user", "text": "big", "images": [url.clone()]}, {"kind": "text", "text": "one"}]), json!({}))); again(cx, h);
     let was = (at("pic-0-0"), at("ub-0")); assert_eq!(shape(was.0), (60., 240.));
-    wait_for(cx, h, "the picture", |cx| cx.update(|_| crate::ui::chat::rows::image_of(&url).unwrap().ready().is_some())); again(cx, h); assert_eq!((at("pic-0-0"), at("ub-0")), was, "nothing moves");
+    wait_for(cx, h, "the picture", |cx| cx.update(|cx| matches!(pics::of_url(&url, false, cx), Some(Pic::Small(..))))); again(cx, h); assert_eq!((at("pic-0-0"), at("ub-0")), was, "nothing moves");
 }
 
-/// A very tall picture file in an answer has a largest height, as a drawing has, and a click opens it whole.
+fn folder(n: &str) -> std::path::PathBuf { let d = std::env::temp_dir().join(format!("tern-pics-{n}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
+fn save(p: &std::path::Path, w: u32, h: u32) -> String { image::DynamicImage::new_rgb8(w, h).save(p).unwrap(); p.to_string_lossy().to_string() }
+fn here(p: &str) -> bool { pics::is_here(&Key::File(p.into())) }
+fn apics() -> Vec<(String, Bounds<Pixels>)> { let mut v: Vec<(String, Bounds<Pixels>)> = crate::ui::kit::PROBES.with(|p| p.borrow().iter().filter(|(n, _)| n.starts_with("apic:")).map(|(n, b)| (n.to_string(), *b)).collect()); v.sort_by(|a, b| a.1.top().partial_cmp(&b.1.top()).unwrap()); v }
+fn rounds(cx: &mut TestAppContext, h: AnyWindowHandle, n: usize) { for _ in 0..n { cx.run_until_parked(); again(cx, h); std::thread::sleep(std::time::Duration::from_millis(20)); } }
+
+/// A very tall picture in an answer has a largest height, as a drawing has: a file, one written into the answer, one in a
+/// line of text or in a list; code that names a picture stays code.
 #[gpui_kit::test]
 fn a_tall_picture_in_an_answer_has_a_largest_height(cx: &mut TestAppContext) {
-    let d = std::env::temp_dir().join(format!("tern-tall-pic-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
-    let save = |n: &str, w, h| { let p = d.join(n); image::DynamicImage::new_rgb8(w, h).save(&p).unwrap(); p.to_string_lossy().to_string() };
-    let (tall, small) = (save("tall one.png", 200, 6000), save("small.png", 90, 60)); let md = format!("Here:\n\n![a \"tall\" one](<{tall}>)\n\n![s]({small}) and `![x]({tall})`\n");
+    let d = folder("tall"); let (tall, small) = (save(&d.join("tall one.png"), 200, 6000), save(&d.join("small.png"), 90, 60)); let data = pic(300, 6000);
+    let md = format!("Here:\n\n![a \"tall\" one](<{tall}>)\n\n![d]({data})\n\nin a line ![a \"b\"](<{tall}>)\n\n- ![e]({data})\n\n![s]({small}) and `![x]({tall})`\n\n~~~\n\n![code]({small})\n\n~~~\n");
     let (h, _ws) = open(cx, state(json!([{"kind": "user", "text": "look"}, {"kind": "text", "text": md}, {"kind": "text", "text": "after"}]), json!({})));
-    let read = |cx: &mut TestAppContext| cx.update(|_| [&tall, &small].iter().all(|p| crate::ui::chat::rows::image_at(std::path::Path::new(p.as_str())).flatten().is_some()));
-    wait_for(cx, h, "the pictures", read);
+    wait_for(cx, h, "the pictures", |cx| cx.update(|_| here(&tall) && here(&small)));
     let out = cx.update(|_| crate::ui::chat::rows::limit_pictures(&md).into_owned());
-    assert!(out.contains("width=\"14\" height=\"420\"") && out.contains("alt=\"a &quot;tall&quot; one\"") && out.contains(&format!("tern-file:{}", tall.replace(' ', "%20"))), "{out}");
-    assert!(out.contains(&format!("![s]({small}) and `![x]({tall})`")), "a small one and code stay: {out}");
-    for _ in 0..10 { cx.run_until_parked(); again(cx, h); std::thread::sleep(std::time::Duration::from_millis(20)); }
-    let b = at("s:1:md"); assert!(b.size.height > px(420.) && b.size.height < px(700.), "{b:?}");
+    assert!(out.contains("in a line <a href=\"tern-file:") && out.contains("alt=\"a &quot;b&quot;\" width=\"14\" height=\"420\""), "a file: {}", out.replace(&data, "DATA"));
+    assert!(out.contains(&format!("- <img src=\"{data}\" alt=\"e\" width=\"21\" height=\"420\"")), "one in the text: {}", out.replace(&data, "DATA"));
+    assert!(out.contains(&format!("![s]({small}) and `![x]({tall})`")), "a small one and code stay");
+    rounds(cx, h, 10); let a = apics(); assert_eq!(a.iter().map(|x| shape(x.1)).collect::<Vec<_>>(), [(14., 420.), (21., 420.)], "paragraphs of their own; the one in a block of code is code");
+    assert!(a[0].1.bottom() <= a[1].1.top());
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An answer with very many pictures reads those near what is on screen, each once, and lets go of the others; one written
+/// again is read again, and its older version goes.
+#[gpui_kit::test]
+fn an_answer_with_many_pictures_reads_only_those_near(cx: &mut TestAppContext) {
+    let d = folder("many"); let all: Vec<String> = (0..120).map(|i| save(&d.join(format!("p{i}.png")), 300, 200 + i)).collect();
+    let md = all.iter().map(|p| format!("![p]({p})")).collect::<Vec<_>>().join("\n\n");
+    let (h, _ws) = open(cx, state(json!([{"kind": "user", "text": "look"}, {"kind": "text", "text": md}]), json!({})));
+    wait_for(cx, h, "the last ones", |cx| cx.update(|_| here(&all[119]))); rounds(cx, h, 15);
+    let n = cx.update(|_| all.iter().filter(|p| here(p)).count()); assert!((2..30).contains(&n), "{n} of 120 read"); assert!(!here(&all[40]) && !here(&all[80]));
+    // nothing is read again without end
+    let was = pics::read(); for _ in 0..3 { std::thread::sleep(std::time::Duration::from_millis(300)); rounds(cx, h, 5); } assert_eq!(pics::read(), was); assert!(was < 40, "{was} read");
+    // over the limit: the ones on screen stay, whatever the limit is
+    let seen: Vec<String> = all.iter().filter(|p| here(p)).cloned().collect(); cx.update(|_| pics::let_go_over(0)); assert_eq!(all.iter().filter(|p| here(p)).cloned().collect::<Vec<_>>(), seen);
+    // written again
+    std::thread::sleep(std::time::Duration::from_millis(20)); save(&d.join("p119.png"), 300, 100);
+    wait_for(cx, h, "the new one", |cx| cx.update(|_| pics::size_of(&Key::File(all[119].clone().into())).flatten().is_some_and(|s| s.height == px(100.)))); rounds(cx, h, 25);
+    let s = apics().last().map(|x| shape(x.1)).unwrap(); assert!((s.0 / s.1 - 3.).abs() < 0.05, "its new shape: {s:?}");
+    // (each once: of the one written again only the new version)
+    let sum: usize = all.iter().enumerate().filter(|(_, p)| here(p)).map(|(i, _)| 300 * 4 * if i == 119 { 100 } else { 200 + i }).sum(); assert_eq!(pics::held().1, sum);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Pictures scrolled out of view go when there are too many; back in view they are there again, in the same places.
+#[gpui_kit::test]
+fn pictures_out_of_view_are_let_go(cx: &mut TestAppContext) {
+    let urls: Vec<String> = (0..12).map(|i| pic(1200, 700 + i)).collect(); let mut m: Vec<serde_json::Value> = urls.iter().map(|u| json!({"kind": "user", "text": "one", "images": [u]})).collect();
+    for i in 0..60 { m.push(json!({"kind": "text", "text": format!("line {i}\n\nand more\n\nand more")})); }
+    let (h, ws) = open(cx, state(json!(m), json!({}))); let to = |cx: &mut TestAppContext, top: bool| { cx.update(|cx| ws.update(cx, |w, cx| { let s = &w.panes_ui["s"].scroller; s.update(cx, |s, cx| if top { s.scroll_to_item(0, cx) } else { s.scroll_to_end(cx) }); cx.notify(); })); };
+    to(cx, true); rounds(cx, h, 15); let (n, b) = pics::held(); assert!(n >= 1 && b > 100_000, "{n} pictures, {b} bytes"); let was = at("pic-0-0");
+    cx.update(|_| pics::let_go_over(0)); assert_eq!(pics::held(), (n, b), "in view: they stay");
+    to(cx, false); rounds(cx, h, 6); cx.update(|_| pics::let_go_over(0)); assert_eq!(pics::held(), (0, 0), "out of view: they go");
+    to(cx, true); rounds(cx, h, 15); assert!(pics::held().0 >= 1); assert_eq!(at("pic-0-0"), was);
 }

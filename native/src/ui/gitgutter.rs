@@ -122,7 +122,7 @@ impl Workspace {
     pub fn gx_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _ = window;
         self.gx.docs.retain(|p, d| d.state.upgrade().is_some() && self.editors.docs.contains_key(p));
-        if self.gx.head_dirty { self.gx.head_dirty = false; for d in self.gx.docs.values_mut() { d.stale = true; } }
+        self.gx_mark_stale();
         if self.center != Center::Editor && self.center != Center::Review { return }
         let Some(path) = self.project().and_then(|p| p.active.clone()) else { return };
         let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) else { return };
@@ -132,6 +132,10 @@ impl Workspace {
         self.snip_frame(&path, &st, cx);
     }
 
+    /// (tests) Nothing waits for a comparison.
+    #[cfg(test)] pub fn gx_settled(&self, path: &str) -> bool { !self.gx.head_dirty && self.gx.docs.get(path).is_some_and(|d| !d.stale && !d.busy) }
+    /// git's state may have changed: every file is to be compared again.
+    fn gx_mark_stale(&mut self) { if std::mem::take(&mut self.gx.head_dirty) { for d in self.gx.docs.values_mut() { d.stale = true; } } }
     fn gx_attach(&mut self, path: &str, st: &Entity<EditorState>, cx: &mut Context<Self>) {
         let (gutter, ruler) = st.update(cx, |s, cx| {
             // from the text outward: fold marks, change bars, line numbers, then the icons (breakpoints) at the edge
@@ -178,6 +182,8 @@ impl Workspace {
                 if let Ok(h) = r { if d.ver == g { moved = d.hunks != h; d.hunks = h; d.gen_at = g; w.gx_draw(&p, cx); } }
                 let again = w.gx.docs.get_mut(&p).map(|d| std::mem::take(&mut d.again) || d.ver != g).unwrap_or(false);
                 if again { w.gx_refresh(&p, cx); }
+                // (a commit meanwhile: compared again now, a drawing may not come)
+                else { w.gx_mark_stale(); if w.gx.docs.get_mut(&p).is_some_and(|d| std::mem::take(&mut d.stale)) { w.gx_refresh(&p, cx); } }
                 // (0.18.1) the same changes as before, which is most of the time: nothing to draw
                 if moved { w.redraw(CENTER.and(STATUS).and(OVER), cx); }
             });

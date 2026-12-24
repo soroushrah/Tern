@@ -31,6 +31,7 @@ for i in range(300):
     open(os.path.join(d, f"part{i}.rs"), "w").write(f"pub fn part{i}() -> u32 {{ {i} }}\n")
 big = os.path.join(root, "src", "main.rs")
 with open(big, "w") as f:
+    f.write("use std::collections::HashMap;\n\n") # (the keys go into this line)
     for i in range(400): f.write(f"/// Order number {i}: its lines are added up here.\npub fn total_{i}(lines: &[(u32, f64)], discount: f64) -> f64 {{\n    let sum: f64 = lines.iter().map(|(n, price)| *n as f64 * price).sum();\n    if discount > 0.0 {{ sum * (1.0 - discount) }} else {{ sum }}\n}}\n\n")
 if os.environ.get("TERN_MEASURE_FILE"):
     n = int(os.environ["TERN_MEASURE_FILE"]); text = open(big).read(); text = (text * (n // len(text) + 1))[:n]; open(big, "w").write(text[:text.rindex("\n") + 1])

@@ -75,7 +75,7 @@ pub const ALL: Parts = Parts(u16::MAX);
 pub const VIEW: Parts = Parts::of(Part::Side).and(CENTER).and(BARS);
 
 /// One part of one window (`sid`: of which session, for those a session has).
-pub struct PartView { ws: WeakEntity<Workspace>, win: u64, part: Part, sid: String, /// the next drawing is only for the pointer (`pointer_leaves`)
+pub struct PartView { id: EntityId, ws: WeakEntity<Workspace>, win: u64, part: Part, sid: String, /// the next drawing is only for the pointer (`pointer_leaves`)
     settle: Rc<Cell<bool>>,
     /// (a conversation) the version it shows (`Workspace::talk_ver`): one that did not change is not built again
     ver: Cell<u64>,
@@ -84,13 +84,14 @@ pub struct PartView { ws: WeakEntity<Workspace>, win: u64, part: Part, sid: Stri
     again: Cell<bool>, _subs: Vec<Subscription> }
 impl Render for PartView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::ui::kit::drawing(cx.entity_id());
+        crate::ui::kit::drawing(cx.entity_id()); crate::ui::pics::view_draws(cx.entity_id());
         let (win, part, sid, id) = (self.win, self.part, self.sid.clone(), cx.entity_id());
         let hover = pointer_leaves(cx.entity_id(), self.settle.clone());
         let hover = if matches!(part, Part::Find | Part::Box) { div().absolute().inset_0().child(hover).child(self.measure(id)).into_any_element() } else { hover };
         match self.ws.upgrade() { Some(ws) => ws.update(cx, |w, cx| { let el = w.part_draw(win, part, &sid, id, hover, window, cx); if part == Part::Talk { self.ver.set(w.talk_ver(&sid)); } el }), None => div().into_any_element() }
     }
 }
+impl Drop for PartView { fn drop(&mut self) { crate::ui::pics::view_gone(self.id); } }
 impl PartView {
     /// What it shows is not what `w` has now (only a conversation can say so; the others are always built when told).
     fn behind(&self, w: &Workspace) -> bool { self.part != Part::Talk || w.talk_ver(&self.sid) != self.ver.get() }
@@ -157,7 +158,7 @@ impl Workspace {
         if agents { CLAUDE.and(VIEW) } else { CLAUDE }
     }
     /// A window's own view is drawn (its root): what is around the parts is told through it.
-    pub fn parts_begin(&mut self, win: u64, root: EntityId) { self.parts.roots.insert(win, root); self.parts.fresh = 0; self.parts.shown = 0; crate::ui::dropdown::drawing_in(win, 0, None); }
+    pub fn parts_begin(&mut self, win: u64, root: EntityId, cx: &mut App) { self.parts.roots.insert(win, root); self.parts.fresh = 0; self.parts.shown = 0; crate::ui::pics::window_begins(win, cx); crate::ui::dropdown::drawing_in(win, 0, None); }
     /// A change found while the window draws (before its parts do): these parts are built in this frame.
     pub fn parts_fresh(&mut self, parts: Parts) { self.parts.fresh |= parts.0; }
     /// What the checks at the start of a frame can change (`full_root`): what is shown, which file, session or tab is on.
@@ -169,12 +170,15 @@ impl Workspace {
          (self.editors.docs.len(), self.editors.views.len(), self.editors.failed.len(), self.wins.list.len(), self.gx.docs.len(), self.runx.results.len(), self.runx.colls.len(), self.dbg.colls.len()))
     }
     /// Window `win` is gone.
-    pub fn parts_closed(&mut self, win: u64) { self.parts.views.retain(|(w, ..), _| *w != win); self.parts.roots.remove(&win); self.parts.status.remove(&win); self.term_drawn.remove(&win); }
+    pub fn parts_closed(&mut self, win: u64) { self.parts.views.retain(|(w, ..), _| *w != win); self.parts.roots.remove(&win); self.parts.status.remove(&win); crate::ui::pics::window_closed(win); self.term_drawn.remove(&win); }
 
     /// The session `sid` is closed: its parts go.
     pub fn parts_forget(&mut self, sid: &str) { self.parts.views.retain(|(.., s), _| s != sid); }
     /// The view of part `part` in window `win` (of the session `sid`).
     fn part_of(&mut self, win: u64, part: Part, sid: &str, cx: &mut Context<Self>) -> Entity<PartView> {
+        let v = self.part_made(win, part, sid, cx); crate::ui::pics::placed(win, v.entity_id()); v
+    }
+    fn part_made(&mut self, win: u64, part: Part, sid: &str, cx: &mut Context<Self>) -> Entity<PartView> {
         self.parts.shown |= Parts::of(part).0;
         let key = (win, part, sid.to_string());
         if let Some(v) = self.parts.views.get(&key) { return v.clone() }
@@ -182,7 +186,7 @@ impl Workspace {
         let v = cx.new(|cx| {
             let mut subs = vec![cx.observe(&ws, |v: &mut PartView, ws, cx| if v.behind(ws.read(cx)) { cx.notify() }), cx.observe_self(|v: &mut PartView, _| v.changed.set(true))];
             if let Some(s) = scroller { subs.push(cx.subscribe(&s, |_, _, _: &crate::ui::chat::scroller::Moved, cx| cx.notify())); }
-            PartView { ws: ws.downgrade(), win, part, sid: sid.to_string(), settle: Default::default(), ver: Cell::new(0), high: Default::default(), room: Cell::new(0), changed: Rc::new(Cell::new(true)), again: Cell::new(false), _subs: subs }
+            PartView { id: cx.entity_id(), ws: ws.downgrade(), win, part, sid: sid.to_string(), settle: Default::default(), ver: Cell::new(0), high: Default::default(), room: Cell::new(0), changed: Rc::new(Cell::new(true)), again: Cell::new(false), _subs: subs }
         });
         self.parts.views.insert(key, v.clone()); v
     }
