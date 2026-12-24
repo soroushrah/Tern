@@ -14,12 +14,12 @@ use crate::theme::Theme;
 use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
 use crate::ui::terminal::RunState;
-use gpui_component::input::{EditorState, GutterColumn, InputHitArea, LineDecoration, LineDecorationCollection, LineDecorationProvider, Rope};
+use gpui_component::input::{EditorState, GutterColumn, InputHitArea, LineDecoration, LineDecorationCollection, LineDecorationProvider, InputEditsEvent, Rope};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, AnyElement, App, Context, Entity, EntityId, Hsla, Pixels, Point, SharedString, Window};
 use serde_json::json;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// What the gutters draw: each file's ▶ rows (0-based) and their state (0: not run, 1: passed, 2: failed, 3: ran but
@@ -36,6 +36,9 @@ pub struct RunUi {
     view: Rc<RefCell<View>>,
     /// each open file's runnables, for the text they were found in
     scans: HashMap<String, (Rope, Vec<Runnable>)>,
+    /// files being read again for theirs (in the background)
+    reading: HashSet<String>,
+    subs: HashMap<EntityId, gpui_kit::Subscription>,
     pub(crate) colls: HashMap<EntityId, LineDecorationCollection>,
     /// what each test did the last time it ran: file → test key → passed (None: no test ran)
     pub results: HashMap<String, HashMap<String, Option<bool>>>,
@@ -98,6 +101,15 @@ fn answer_applies(sent: &str, now: Option<&str>) -> bool { now == Some(sent) }
 pub fn indent_of(root: &str, path: &str, text: &str) -> crate::core::indent::Indent {
     crate::core::indent::for_file(root, path, text, |p| if crate::core::remote::is_remote(p) { crate::core::remote::text_get(p).ok().flatten() } else { std::fs::read_to_string(p).ok() })
 }
+/// The ▶ after an edit from `start` (row, column) to row `old_end`, whose new text ends on row `new_end` (rows from 0).
+fn moved_by(list: &mut Vec<Runnable>, start: (usize, usize), old_end: usize, new_end: usize) {
+    list.retain_mut(|r| {
+        let row = r.line as usize - 1;
+        // in front of the line, or on a line above it that it is joined to: it goes along
+        if row > old_end || row == old_end && (start.0 < row || start.1 == 0) { r.line = (row + new_end - old_end) as u32 + 1; return true }
+        row < start.0 || row == start.0 && (start.1 > 0 || old_end == row)
+    });
+}
 /// What a ▶ is called in its menu: the test, the module or class, the program's file.
 fn label_of(r: &Runnable, path: &str) -> String {
     match r.kind.as_str() { "main" => path.rsplit('/').next().unwrap_or(path).to_string(), _ => r.name.clone() }
@@ -122,17 +134,54 @@ impl Workspace {
             if !self.runx.colls.contains_key(&id) {
                 let prov = Rc::new(RunGutter { path: path.clone(), view: self.runx.view.clone() });
                 let c = st.update(cx, |s, cx| s.create_line_decorations_collection(prov, cx));
+                // (closed files' go)
+                let open: HashSet<EntityId> = self.editors.docs.values().map(|d| d.state.entity_id()).collect();
+                self.runx.colls.retain(|i, _| open.contains(i)); self.runx.subs.retain(|i, _| open.contains(i));
+                { let RunUi { scans, pending, .. } = &mut self.runx; scans.retain(|p, _| self.editors.docs.contains_key(p) || pending.iter().any(|x| x.path == *p)); }
                 self.runx.colls.insert(id, c);
+                let sub = cx.subscribe(&st, move |w: &mut Workspace, st, ev: &InputEditsEvent, _| w.run_edits(st.entity_id(), ev));
+                self.runx.subs.insert(id, sub);
             }
             let text = st.read(cx).text().clone();
-            let fresh = self.runx.scans.get(&path).is_some_and(|(r, _)| ropey::extra::esoterica::ropes_are_instances(r, &text));
-            if !fresh { let list = runnables::scan(&path, &text.to_string()); self.runx.scans.insert(path.clone(), (text, list)); }
+            match self.runx.scans.get(&path) {
+                None => { let list = runnables::scan(&path, &text.to_string()); self.runx.scans.insert(path.clone(), (text, list)); }
+                // (0.18.1) the whole file is read, so not here, at every key: its marks have moved with the text already
+                Some((r, _)) => if !ropey::extra::esoterica::ropes_are_instances(r, &text) { self.run_read(path.clone(), cx); }
+            }
             let res = self.runx.results.get(&path);
             let marks: Vec<(usize, u8)> = self.runx.scans[&path].1.iter().filter(|r| !taken.iter().any(|(bp, l)| *bp == path && *l == r.line))
                 .map(|r| (r.line as usize - 1, match res.and_then(|m| m.get(&r.key)) { Some(Some(true)) => 1, Some(Some(false)) => 2, Some(None) => 3, None => 0 })).collect();
             let same = self.runx.view.borrow().marks.get(&path) == Some(&marks);
             if !same { self.runx.view.borrow_mut().marks.insert(path, marks); self.parts_fresh(CENTER); }
         }
+    }
+    /// The text was edited: the ▶ below move with their lines at once, one whose line is gone goes.
+    fn run_edits(&mut self, id: EntityId, ev: &InputEditsEvent) {
+        let Some(path) = self.editors.docs.iter().find(|(_, d)| d.state.entity_id() == id).map(|x| x.0) else { return };
+        let Some((_, list)) = self.runx.scans.get_mut(path) else { return };
+        for (e, text) in ev.edits() {
+            // (the whole text replaced, a reload: they stay until the new one is read)
+            if e.start_byte == 0 && e.new_end_byte == text.len() { continue }
+            moved_by(list, (e.start_position.row, e.start_position.column), e.old_end_position.row, e.new_end_position.row);
+        }
+    }
+    /// Find a file's ▶ again, in the background; typed in meanwhile, once more.
+    fn run_read(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self.runx.reading.insert(path.clone()) { return }
+        cx.spawn(async move |w, cx| loop {
+            let Ok(Some(text)) = w.update(cx, |w, cx| { let t = w.editors.docs.get(&path).map(|d| d.state.read(cx).text().clone()); if t.is_none() { w.runx.reading.remove(&path); w.runx.scans.remove(&path); } t }) else { return };
+            let (p, t) = (path.clone(), text.clone());
+            let list = cx.background_executor().spawn(async move { runnables::scan(&p, &t.to_string()) }).await;
+            let done = w.update(cx, |w, cx| {
+                if !w.editors.docs.get(&path).is_some_and(|d| ropey::extra::esoterica::ropes_are_instances(d.state.read(cx).text(), &text)) { return false }
+                w.runx.reading.remove(&path);
+                let same = w.runx.scans.get(&path).is_some_and(|(_, l)| *l == list);
+                w.runx.scans.insert(path.clone(), (text, list));
+                if !same { w.redraw(CENTER, cx); }
+                true
+            });
+            if done.unwrap_or(true) { return }
+        }).detach();
     }
     /// The runs started from a ▶ that ended: each test's result from the output, the ▶'s own from it (or from how the
     /// run ended: a module, a class, a test whose line the output does not have).
@@ -541,6 +590,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
 
+    /// (0.18.1) The ▶ go along with their lines at every edit, before the file is read again, and are right after it.
+    #[test]
+    fn the_marks_move_with_the_text() {
+        let list = |v: &[(u32, &str)]| -> Vec<Runnable> { v.iter().map(|(l, n)| Runnable { line: *l, kind: "test".into(), name: n.to_string(), key: n.to_string() }).collect() };
+        let after = |start: (usize, usize), old_end: usize, new_end: usize| { let mut v = list(&[(3, "a"), (5, "b"), (9, "c")]); moved_by(&mut v, start, old_end, new_end); v.iter().map(|r| (r.line, r.name.clone())).collect::<Vec<_>>() };
+        let is = |got: Vec<(u32, String)>, want: &[(u32, &str)]| assert_eq!(got, want.iter().map(|(l, n)| (*l, n.to_string())).collect::<Vec<_>>());
+        is(after((4, 7), 4, 4), &[(3, "a"), (5, "b"), (9, "c")]); // a letter in b's line
+        is(after((4, 7), 4, 5), &[(3, "a"), (5, "b"), (10, "c")]); // Enter in it
+        is(after((4, 0), 4, 5), &[(3, "a"), (6, "b"), (10, "c")]); // Enter before it
+        is(after((3, 4), 4, 3), &[(3, "a"), (4, "b"), (8, "c")]); // joined to the line above
+        is(after((4, 0), 5, 4), &[(3, "a"), (8, "c")]); // the line deleted
+        is(after((1, 2), 6, 1), &[(4, "c")]); // a piece deleted with a and b in it
+    }
+    #[gpui_kit::test]
+    fn the_marks_are_right_after_typing(cx: &mut TestAppContext) {
+        let rs = "pub fn add() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {}\n}\n"; let (h, ws, r) = crate::uitests::ex_open(cx, "marks", &[("src/lib.rs", rs)], "classic"); let f = format!("{r}/src/lib.rs");
+        let rows = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).runx.view.borrow().marks.get(&f).map(|m| m.iter().map(|x| x.0 + 1).collect::<Vec<_>>()).unwrap_or_default());
+        assert_eq!(rows(cx), [4, 6]);
+        let put = |cx: &mut TestAppContext, at: usize, t: &str| { cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&f].state.clone(); s.update(cx, |s, cx| { s.set_selected_range(at..at, cx); s.replace(t.to_string(), window, cx); }); }).unwrap(); };
+        put(cx, 0, "\n"); assert_eq!(cx.read(|cx| ws.read(cx).runx.scans[&f].1.iter().map(|r| r.line).collect::<Vec<_>>()), [5, 7], "with the edit itself");
+        put(cx, 1, "\n");
+        frame(cx, h); cx.run_until_parked(); frame(cx, h); assert_eq!(rows(cx), [6, 8]); assert!(ws.read_with(cx, |w, _| w.runx.reading.is_empty()));
+        // a new test
+        let at = rs.find("}\n}").unwrap() + 2 + 2; put(cx, at, "    #[test]\n    fn more() {}\n"); frame(cx, h); cx.run_until_parked(); frame(cx, h); assert_eq!(rows(cx), [6, 8, 10]);
+        let _ = std::fs::remove_dir_all(r);
+    }
     /// (0.9.1 review) A language helper's formatting (Reformat on save) is applied only to the text it was asked for:
     /// typed in meanwhile, it is skipped with a note (its places would land in the wrong spot).
     #[test]

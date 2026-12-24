@@ -34,6 +34,8 @@ pub struct DocGit {
     gutter: GutterDecorationCollection, ruler: OverviewRulerDecorationCollection,
     /// the changes against HEAD, for the text of `gen_at`
     pub hunks: Vec<Hunk>,
+    /// the colours its marks were drawn with
+    drawn: Vec<Hsla>,
     ver: u64, gen_at: u64, busy: bool, again: bool,
     /// HEAD may have moved since the last look (a commit, a checkout): looked at when it is shown again
     stale: bool,
@@ -142,7 +144,7 @@ impl Workspace {
             cx.subscribe(st, move |w: &mut Workspace, _, ev: &InputEvent, cx| { if matches!(ev, InputEvent::Change) { w.gx_changed(&p1, cx); } }),
             cx.subscribe(st, move |w: &mut Workspace, st, ev: &InputEditsEvent, cx| { w.snip_edits(&p2, &st, ev, cx); }),
         ];
-        self.gx.docs.insert(path.to_string(), DocGit { state: st.downgrade(), gutter, ruler, hunks: vec![], ver: 0, gen_at: u64::MAX, busy: false, again: false, stale: false, blame: None, blame_gen: u64::MAX, blame_busy: false, _subs: subs });
+        self.gx.docs.insert(path.to_string(), DocGit { state: st.downgrade(), gutter, ruler, hunks: vec![], drawn: vec![], ver: 0, gen_at: u64::MAX, busy: false, again: false, stale: false, blame: None, blame_gen: u64::MAX, blame_busy: false, _subs: subs });
         self.gx_refresh(path, cx);
     }
 
@@ -172,19 +174,25 @@ impl Workspace {
                 let Some(d) = w.gx.docs.get_mut(&p) else { return };
                 d.busy = false;
                 // (a project on another machine that is away keeps its last bars)
-                if let Ok(h) = r { if d.ver == g { d.hunks = h; d.gen_at = g; w.gx_draw(&p, cx); } }
+                let mut moved = false;
+                if let Ok(h) = r { if d.ver == g { moved = d.hunks != h; d.hunks = h; d.gen_at = g; w.gx_draw(&p, cx); } }
                 let again = w.gx.docs.get_mut(&p).map(|d| std::mem::take(&mut d.again) || d.ver != g).unwrap_or(false);
                 if again { w.gx_refresh(&p, cx); }
-                w.redraw(CENTER.and(STATUS).and(OVER), cx);
+                // (0.18.1) the same changes as before, which is most of the time: nothing to draw
+                if moved { w.redraw(CENTER.and(STATUS).and(OVER), cx); }
             });
         }).detach();
     }
 
     fn gx_draw(&mut self, path: &str, cx: &mut Context<Self>) {
         let t = self.theme();
-        let Some(d) = self.gx.docs.get(path) else { return };
+        let Some(d) = self.gx.docs.get_mut(path) else { return };
         let Some(st) = d.state.upgrade() else { return };
         let text = st.read(cx).text().clone();
+        // (they moved with the text as it was typed in: already where they belong, nothing to draw)
+        let (at, colors): (Vec<_>, Vec<Hsla>) = d.hunks.iter().map(|h| (hunk_range(&text, h), bar_color(&t, h.kind))).unzip();
+        if d.drawn == colors && d.gutter.get_ranges(cx) == at { return }
+        d.drawn = colors;
         let marks: Vec<GutterDecoration> = d.hunks.iter().map(|h| GutterDecoration::new(hunk_range(&text, h)).with_color(bar_color(&t, h.kind))).collect();
         let ruler: Vec<OverviewRulerDecoration> = d.hunks.iter().map(|h| OverviewRulerDecoration::new(hunk_range(&text, h)).with_lane(OverviewRulerLane::Left).with_color(bar_color(&t, h.kind))).collect();
         let (g, r) = (d.gutter.clone(), d.ruler.clone());

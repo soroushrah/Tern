@@ -10,6 +10,8 @@
 # language servers (TERN_NO_ENGINE=1); a made-up HOME. The window is drawn at its full size with only a strip of it on
 # the screen's edge, and never takes the keyboard: the computer can be used meanwhile, but not too busily (it counts).
 # TERN_MEASURE_ONLY="silent running tab;idle" picks some.
+# TERN_MEASURE_FILE=1000000: the open file is that many bytes. TERN_MEASURE_LSP=1: with its language server (rust-analyzer
+# of the Rust toolchain on the PATH). TERN_MEASURE_AUTOSAVE=1: with Auto-save on, as people have it. TERN_SAMPLE=<file>: what every thread does, for 5 seconds from TERN_SAMPLE_AT.
 # TERN_MEASURE_MOVES="idle;busy": instead, how long a click takes to show the new content (projects, files, chats,
 # terminals, views, menus, a big folder) and what frames take while something scrolls or is dragged; "busy" with a silent tab, a server
 # that prints and Claude writing.
@@ -20,6 +22,7 @@ SECS="${2:-10}"; NAME="${3:-}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/tern-redraw.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/home"
+[ -n "${TERN_MEASURE_LSP:-}" ] && printf 'export PATH="%s:$PATH"\n' "$(dirname "$(command -v rust-analyzer)")" | tee "$TMP/home/.zprofile" > "$TMP/home/.bash_profile"
 python3 - "$TMP" <<'PY'
 import json, os, subprocess, sys
 tmp = sys.argv[1]; root = os.path.join(tmp, "shop")
@@ -29,6 +32,9 @@ for i in range(300):
 big = os.path.join(root, "src", "main.rs")
 with open(big, "w") as f:
     for i in range(400): f.write(f"/// Order number {i}: its lines are added up here.\npub fn total_{i}(lines: &[(u32, f64)], discount: f64) -> f64 {{\n    let sum: f64 = lines.iter().map(|(n, price)| *n as f64 * price).sum();\n    if discount > 0.0 {{ sum * (1.0 - discount) }} else {{ sum }}\n}}\n\n")
+if os.environ.get("TERN_MEASURE_FILE"):
+    n = int(os.environ["TERN_MEASURE_FILE"]); text = open(big).read(); text = (text * (n // len(text) + 1))[:n]; open(big, "w").write(text[:text.rindex("\n") + 1])
+if os.environ.get("TERN_MEASURE_LSP"): open(os.path.join(root, "Cargo.toml"), "w").write('[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n')
 env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
 for c in (["git", "init", "-q"], ["git", "add", "-A"], ["git", "-c", "commit.gpgsign=false", "commit", "-qm", "init"]): subprocess.run(c, cwd=root, env=env, check=True)
 if os.environ.get("TERN_MEASURE_MOVES"):
@@ -51,7 +57,7 @@ def sess(i): return {"id": f"s{i}", "title": f"Session {i}", "mode": "acceptEdit
 def proj(i, r, ss, tabs): return {"id": f"p{i}", "name": os.path.basename(r), "root": r, "color": "#7aa2ff", "tabs": [{"path": t} for t in tabs], "active": tabs[0] if tabs else None, "expanded": {os.path.join(r, "src"): True, os.path.join(r, "src", "area0"): True, os.path.join(r, "src", "area1"): True}, "sessions": ss, "activeSession": ss[0]["id"], "split": "1", "panes": [ss[0]["id"]]}
 other = os.path.join(tmp, "docs"); os.makedirs(other); open(os.path.join(other, "a.md"), "w").write("# docs\n")
 st = {"projects": [proj(0, root, [sess(i) for i in range(6)], [big]), proj(1, other, [sess(i) for i in range(6, 12)], [])], "activeId": "p0",
-      "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "autoSave": False}, "layout": {"tree": 264, "claude": 520, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": True}, "showTree": True}
+      "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "autoSave": bool(os.environ.get("TERN_MEASURE_AUTOSAVE"))}, "layout": {"tree": 264, "claude": 520, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": True}, "showTree": True}
 json.dump(st, open(os.path.join(tmp, "state.json"), "w"))
 PY
 HOME="$TMP/home" TERN_NATIVE_STATE="$TMP/state.json" TERN_NO_ENGINE=1 TERN_MEASURE="$TMP/out.jsonl" TERN_MEASURE_SECS="$SECS" TERN_MEASURE_NAME="$NAME" "$BIN" >"$TMP/log" 2>&1 &
@@ -67,9 +73,9 @@ if "move" in rows[0]:
     print(f"{'load':5} {'':34} {'p50 ms':>7} {'p95 ms':>7} {'max':>7} {'first':>7}  frames over 16.7 ms / dropped, frames a second, CPU %")
     for d in rows: print(f"{d['load']:5} {d['move']:34} {d['p50']:7} {d['p95']:7} {d['max']:7} {d.get('first', ''):>7}  " + (f"{d['over']} / {d['dropped']:.0f}, {d['fps']}, {d['cpu_pct']}" + ("" if d["hit"] else "  (NOTHING WAS DRAGGED)") if "fps" in d else f"{d['n']} times" + (f", {d['lost']} not seen" if d["lost"] else "")))
     sys.exit()
-print(f"{'scenario':40} {'CPU %':>6} {'progs %':>7} {'main %':>6} {'draws/s':>7} {'draw ms':>8} {'key p50':>8} {'key p95':>8} {'max':>7} {'KB/s':>7}  keys")
+print(f"{'scenario':40} {'CPU %':>6} {'Minstr/s':>8} {'progs %':>7} {'main %':>6} {'draws/s':>7} {'draw ms':>8} {'key p50':>8} {'key p95':>8} {'max':>7} {'KB/s':>7}  keys")
 for l in open(sys.argv[1]):
     d = json.loads(l)
-    print(f"{d['scenario']:40} {d['cpu_pct']:6} {d['children_cpu_pct']:7} {d['main_thread_pct']:6} {d['draws_per_s']:7} {d['draw_ms_p50']:8} {d['key_ms_p50']:8} {d['key_ms_p95']:8} {d['key_ms_max']:7} {d['written_kb_per_s']:7.0f}  {d['keys_shown']}/{d['keys']}" + ("" if d["visible"] else "  (window hidden)"))
+    print(f"{d['scenario']:40} {d['cpu_pct']:6} {d.get('minstr_per_s', 0):8} {d['children_cpu_pct']:7} {d['main_thread_pct']:6} {d['draws_per_s']:7} {d['draw_ms_p50']:8} {d['key_ms_p50']:8} {d['key_ms_p95']:8} {d['key_ms_max']:7} {d['written_kb_per_s']:7.0f}  {d['keys_shown']}/{d['keys']}" + ("" if d["visible"] else "  (window hidden)"))
     if d["scenario"] == "after it is closed": print("   key ms, second by second:", d["key_ms_each_second"])
 PY

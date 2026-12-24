@@ -138,11 +138,14 @@ thread_local! { /// How often each part was built (of which session, for those a
 
 impl Workspace {
     /// These parts changed (in every window that shows them); the rest keeps its drawing.
+    #[cfg_attr(feature = "measure", track_caller)]
     pub fn redraw(&mut self, parts: Parts, cx: &mut Context<Self>) {
+        #[cfg(feature = "measure")] crate::ui::measure::told(std::panic::Location::caller());
         self.redraw_of(None, parts, cx);
     }
     /// These parts changed for the session `sid` (what is not one session's is told too).
-    pub fn redraw_in(&mut self, sid: &str, parts: Parts, cx: &mut Context<Self>) { self.redraw_of(Some(sid), parts, cx); }
+    #[cfg_attr(feature = "measure", track_caller)]
+    pub fn redraw_in(&mut self, sid: &str, parts: Parts, cx: &mut Context<Self>) { #[cfg(feature = "measure")] crate::ui::measure::told(std::panic::Location::caller()); self.redraw_of(Some(sid), parts, cx); }
     fn redraw_of(&mut self, sid: Option<&str>, parts: Parts, cx: &mut Context<Self>) {
         let mut ids: Vec<EntityId> = self.parts.views.iter().filter(|((_, p, s), v)| parts.has(*p) && (s.is_empty() || sid.is_none_or(|x| x == s)) && v.read(cx).behind(self)).map(|(_, v)| v.entity_id()).collect();
         if parts.0 & OVER.0 != 0 { ids.extend(self.parts.roots.values()); }

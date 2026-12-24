@@ -48,4 +48,52 @@ fn a_tall_or_wide_picture_fits_the_box_and_an_answer(cx: &mut TestAppContext) {
     assert_eq!([0, 1, 2].map(|i| shape(at(&format!("boxpic-{i}")))), [(6., 48.), (160., 8.), (48., 48.)]);
     let mut d: Vec<Bounds<Pixels>> = crate::ui::kit::PROBES.with(|p| p.borrow().iter().filter(|(n, _)| n.starts_with("dpic:")).map(|x| *x.1).collect()); d.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap()); assert_eq!(d.len(), 2);
     assert_eq!(shape(d[0]), (11., 420.)); let (w, hh) = shape(d[1]); assert!((hh - w / 90.).abs() <= 1. && w > 200., "{w} x {hh}");
+    drawings_inside();
+}
+/// Every drawing lies in its own block.
+fn drawings_inside() {
+    let all: Vec<(String, Bounds<Pixels>)> = crate::ui::kit::PROBES.with(|p| p.borrow().iter().filter_map(|(n, b)| n.strip_prefix("dpic:").map(|n| (n.to_string(), *b))).collect()); assert!(!all.is_empty());
+    for (n, b) in all { let d = at(&format!("diagram:{n}")); assert!(inside(b, d) && b.size.width > px(8.), "{b:?} in {d:?}"); }
+}
+
+/// A drawing or a page's preview wider than the chat is made smaller, not cut off, also in a narrow panel.
+#[gpui_kit::test]
+fn a_wide_drawing_is_never_cut_off(cx: &mut TestAppContext) {
+    let html = "<p>wide</p>\n"; let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2400\" height=\"600\"><rect width=\"2400\" height=\"600\"/></svg>";
+    let png = { let mut b = std::io::Cursor::new(vec![]); image::DynamicImage::new_rgb8(1800, 560).write_to(&mut b, image::ImageFormat::Png).unwrap(); b.into_inner() };
+    cx.update(|_| crate::ui::chat::rows::rich_drawn("html", html, std::sync::Arc::new(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png))));
+    let (h, ws) = open(cx, state(json!([{"kind": "user", "text": "draw"}, {"kind": "text", "text": format!("```html\n{html}```\n\nand\n\n```svg\n{svg}\n```")}]), json!({})));
+    for wide in [300., 420., 900.] {
+        cx.update(|cx| gpui_kit::AppContext::update_entity(cx, &ws, |w: &mut Workspace, cx| { w.saved.layout.claude = wide; cx.notify(); })); again(cx, h); again(cx, h); drawings_inside();
+        let mut s: Vec<f32> = crate::ui::kit::PROBES.with(|p| p.borrow().iter().filter(|(n, _)| n.starts_with("dpic:")).map(|(_, b)| f32::from(b.size.width) / f32::from(b.size.height)).collect()); s.sort_by(f32::total_cmp);
+        assert!(s.len() == 2 && (s[0] - 1800. / 560.).abs() < 0.1 && (s[1] - 4.).abs() < 0.1, "their own shapes: {s:?}");
+    }
+}
+
+/// A large picture is decoded in the background: its place has its size from the start, and a drawing never reads all of it.
+#[gpui_kit::test]
+fn a_large_picture_has_its_place_before_it_is_read(cx: &mut TestAppContext) {
+    use base64::Engine; let mut n = 7u32; let im = image::RgbImage::from_fn(300, 1200, |_, _| { let mut b = || { n ^= n << 13; n ^= n >> 17; n ^= n << 5; n as u8 }; image::Rgb([b(), b(), b()]) });
+    let mut b = std::io::Cursor::new(vec![]); im.write_to(&mut b, image::ImageFormat::Png).unwrap(); let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(b.get_ref())); assert!(url.len() > 1_000_000);
+    let first = cx.update(|_| crate::ui::chat::rows::image_of(&url).unwrap()); assert!(first.ready().is_none(), "not decoded while drawing");
+    let (h, _ws) = open(cx, state(json!([{"kind": "user", "text": "big", "images": [url.clone()]}, {"kind": "text", "text": "one"}]), json!({}))); again(cx, h);
+    let was = (at("pic-0-0"), at("ub-0")); assert_eq!(shape(was.0), (60., 240.));
+    wait_for(cx, h, "the picture", |cx| cx.update(|_| crate::ui::chat::rows::image_of(&url).unwrap().ready().is_some())); again(cx, h); assert_eq!((at("pic-0-0"), at("ub-0")), was, "nothing moves");
+}
+
+/// A very tall picture file in an answer has a largest height, as a drawing has, and a click opens it whole.
+#[gpui_kit::test]
+fn a_tall_picture_in_an_answer_has_a_largest_height(cx: &mut TestAppContext) {
+    let d = std::env::temp_dir().join(format!("tern-tall-pic-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+    let save = |n: &str, w, h| { let p = d.join(n); image::DynamicImage::new_rgb8(w, h).save(&p).unwrap(); p.to_string_lossy().to_string() };
+    let (tall, small) = (save("tall one.png", 200, 6000), save("small.png", 90, 60)); let md = format!("Here:\n\n![a \"tall\" one](<{tall}>)\n\n![s]({small}) and `![x]({tall})`\n");
+    let (h, _ws) = open(cx, state(json!([{"kind": "user", "text": "look"}, {"kind": "text", "text": md}, {"kind": "text", "text": "after"}]), json!({})));
+    let read = |cx: &mut TestAppContext| cx.update(|_| [&tall, &small].iter().all(|p| crate::ui::chat::rows::image_at(std::path::Path::new(p.as_str())).flatten().is_some()));
+    wait_for(cx, h, "the pictures", read);
+    let out = cx.update(|_| crate::ui::chat::rows::limit_pictures(&md).into_owned());
+    assert!(out.contains("width=\"14\" height=\"420\"") && out.contains("alt=\"a &quot;tall&quot; one\"") && out.contains(&format!("tern-file:{}", tall.replace(' ', "%20"))), "{out}");
+    assert!(out.contains(&format!("![s]({small}) and `![x]({tall})`")), "a small one and code stay: {out}");
+    for _ in 0..10 { cx.run_until_parked(); again(cx, h); std::thread::sleep(std::time::Duration::from_millis(20)); }
+    let b = at("s:1:md"); assert!(b.size.height > px(420.) && b.size.height < px(700.), "{b:?}");
+    let _ = std::fs::remove_dir_all(&d);
 }

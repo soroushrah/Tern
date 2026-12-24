@@ -4,7 +4,7 @@
 use crate::core::claude::{AgentStatus, AskState, Msg, Msgs, PermState, PlanState, Question, Tool, ToolState};
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
-use crate::ui::picture::picture;
+use crate::ui::picture::{Pic, picture};
 use crate::ui::shell::Workspace;
 use gpui_component::text::TextView;
 use gpui_kit::prelude::*;
@@ -67,6 +67,33 @@ fn spaced_link(l: &str) -> String {
 }
 /// A file's Markdown: `[x](a path with spaces.md)` made a link; nothing else changes.
 pub fn fix_links(md: &str) -> String { each_line(md, false) }
+/// (0.18.1) A picture file in Markdown that is higher than a drawing may be gets that height (the text view knows only a
+/// largest width, so it ran over many screens), and a click opens it whole. One not read yet stays as it is until then.
+pub fn limit_pictures(md: &str) -> std::borrow::Cow<'_, str> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    if !md.contains("![") { return md.into() }
+    let re = RE.get_or_init(|| regex::Regex::new(r#"`[^`\n]*`|(\[)?!\[([^\]\n]*)\]\((?:<([^>\n]+)>|([^\s()<>]+))(?:\s+"[^"\n]*")?\)"#).unwrap());
+    let esc = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+    let mut out = String::with_capacity(md.len()); let mut fence = false;
+    for line in md.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") { fence = !fence; out.push_str(line); continue }
+        if fence || line.starts_with("    ") || !line.contains("![") { out.push_str(line); continue }
+        out.push_str(&re.replace_all(line, |c: &regex::Captures| {
+            let whole = c[0].to_string(); let Some(p) = c.get(3).or(c.get(4)).map(|x| x.as_str()) else { return whole };
+            if p.starts_with("http") || p.starts_with("data:") { return whole }
+            let file = p.trim_start_matches("file://");
+            let Some(s) = image_at(std::path::Path::new(file)).flatten().and_then(|i| crate::ui::picture::own_size(&i)) else { return whole };
+            if s.height <= gpui_kit::px(TALL) { return whole }
+            let f = crate::ui::picture::fit(s, gpui_kit::px(crate::ui::picture::ANY), gpui_kit::px(TALL), false);
+            let im = format!("<img src=\"{}\" alt=\"{}\" width=\"{}\" height=\"{}\">", esc(p), esc(&c[2]), f32::from(f.width).round().max(1.), f32::from(f.height).round());
+            // (a picture that is a link already keeps its own)
+            if c.get(1).is_some() { format!("[{im}") } else { format!("<a href=\"tern-file:{}\">{im}</a>", esc(&file.replace(' ', "%20"))) }
+        }));
+    }
+    out.into()
+}
+/// The largest height of a picture in an answer, as a drawing's.
+const TALL: f32 = 420.;
 /// File names in a reply become links that open the file in Tern (Markdown.tsx FileLink): `path` and bare paths.
 pub fn link_files(md: &str) -> String { each_line(md, true) }
 fn each_line(md: &str, files: bool) -> String {
@@ -134,6 +161,8 @@ fn rich_state(kind: &'static str, code: &str) -> RichState {
     }
     RichState::Pending
 }
+/// (tests) A drawing that is ready.
+#[cfg(test)] pub fn rich_drawn(kind: &str, code: &str, im: std::sync::Arc<gpui_kit::Image>) { for dark in [true, false] { RICH.with(|r| r.borrow_mut().insert(h64(&format!("{kind}{dark}{code}")), RichState::Image(im.clone(), String::new()))); } }
 /// A diagram / preview block (Rich.tsx Diagram and Preview): header with Open larger, Copy, Code; the picture.
 pub fn rich_block(t: &Theme, kind: &'static str, code: &str, id: &str) -> AnyElement {
     let st = rich_state(kind, code); let k = h64(&format!("{kind}{code}"));
@@ -151,7 +180,7 @@ pub fn rich_block(t: &Theme, kind: &'static str, code: &str, id: &str) -> AnyEle
         .child(btn(format!("{id}-code"), if show_code { "Hide code" } else { "Code" }).on_click(move |_, _, _| { RICH_CODE.with(|c| { let mut c = c.borrow_mut(); if !c.remove(&k) { c.insert(k); } }); ready(); }));
     let body: AnyElement = match st {
         RichState::Pending => div().p(px(10.)).text_size(px(12.5)).text_color(t.mu).child(if kind == "mermaid" { "Drawing diagram…" } else { "Drawing preview…" }).into_any_element(),
-        RichState::Image(img, _) => div().p(px(8.)).flex().justify_center().bg(if kind == "html" { gpui_kit::rgb(0xffffff).into() } else { gpui_kit::transparent_black() }).child(picture(img, crate::ui::picture::ANY, if kind == "html" { 280. } else { 420. }).name(format!("dpic:{id}"))).into_any_element(),
+        RichState::Image(img, _) => div().p(px(8.)).flex().justify_center().bg(if kind == "html" { gpui_kit::rgb(0xffffff).into() } else { gpui_kit::transparent_black() }).child(picture(img, crate::ui::picture::ANY, if kind == "html" { 280. } else { TALL }).name(format!("dpic:{id}"))).into_any_element(),
         RichState::Err(e) => div().p(px(10.)).text_size(px(12.5)).text_color(t.red).child(format!("Could not draw this {}: {e}", if kind == "mermaid" { "diagram" } else { "preview" })).into_any_element(),
     };
     div().relative().child(probe(format!("diagram:{id}"))).w_full().rounded(px(10.)).border_1().border_color(t.bd).bg(t.island2).overflow_hidden().flex().flex_col().child(head).child(body)
@@ -192,7 +221,7 @@ pub fn row_ready(sid: &str, idx: usize, cx: &App) -> bool {
 /// the background and has the conversation drawn when it is there: nothing else needs to. False: it has no view yet.
 pub fn md_said(sid: &str, idx: usize, text: &str, cx: &mut App) -> bool {
     let Some((st, old)) = MD_STATES.with(|m| m.borrow().get(&format!("{sid}:{idx}:md")).map(|x| (x.0.clone(), x.1.clone()))) else { return false };
-    let new = link_files(text); if old == new { return true }
+    let new = limit_pictures(&link_files(text)).into_owned(); if old == new { return true }
     st.update(cx, |s, cx| s.set_text(&new, cx));
     MD_STATES.with(|m| if let Some(x) = m.borrow_mut().get_mut(&format!("{sid}:{idx}:md")) { x.1 = new; if !x.3.is_empty() { x.3 = "\0".into(); } /* (what is searched is marked again) */ });
     true
@@ -222,7 +251,7 @@ fn markdown_plain(id: ElementId, text: &str, t: &Theme, size: f32, cx: &mut App)
     // the session it is in: the ids are "session:message:md…"
     let from = crate::ui::opener::Source::Chat(format!("{id}").split(':').next().unwrap_or("").to_string());
     let q = FIND_Q.with(|f| f.borrow().clone());
-    let st = md_state(&format!("{id}"), &link_files(text), &q, t, cx);
+    let st = md_state(&format!("{id}"), &limit_pictures(&link_files(text)), &q, t, cx);
     div().relative().child(probe(format!("{id}"))).w_full().text_size(px(size)).line_height(px(size * 1.6)).text_color(t.ai_tx)
         .child(md_text_view(&st, ws, from))
         .into_any_element()
@@ -231,7 +260,7 @@ fn markdown_plain(id: ElementId, text: &str, t: &Theme, size: f32, cx: &mut App)
 pub fn md_text_view(st: &gpui_kit::Entity<gpui_component::text::TextViewState>, ws: Option<WeakEntity<Workspace>>, from: crate::ui::opener::Source) -> TextView {
     let (ws2, from2) = (ws.clone(), from.clone());
     TextView::new(st).selectable(true)
-            .image_source(|uri: &gpui_kit::SharedUri| { let u = uri.to_string(); if u.starts_with("http") || u.starts_with("data:") { gpui_kit::ImageSource::from(u) } else { match image_at(std::path::Path::new(u.trim_start_matches("file://"))) { Some(i) => gpui_kit::ImageSource::Image(i), None => gpui_kit::ImageSource::from(u) } } })
+            .image_source(|uri: &gpui_kit::SharedUri| { let u = uri.to_string(); if u.starts_with("http") || u.starts_with("data:") { gpui_kit::ImageSource::from(u) } else { match image_at(std::path::Path::new(u.trim_start_matches("file://"))) { Some(Some(i)) => gpui_kit::ImageSource::Image(i), Some(None) => gpui_kit::ImageSource::from(u), None => gpui_kit::ImageSource::Custom(std::sync::Arc::new(|_, _| None)) } } })
             // (0.18.0) every link the same way (ui/opener.rs); the pointer over it says the full path
             .link_tooltip(move |url, _, cx| crate::ui::opener::link_tip(ws2.as_ref(), &from2, url, cx))
             .on_link_click(move |url, e, window, cx| if let Some(w) = ws.as_ref() { crate::ui::opener::on_text_link(w, &from, url, e, window, cx) } else { cx.open_url(url) })
@@ -280,7 +309,7 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
                     .text_size(px(size)).line_height(px(size * 1.6)).text_color(t.tx)
                     // (small; a click shows one whole)
                     .when(!images.is_empty(), |d| d.child(div().flex().flex_wrap().gap(px(6.)).mb(px(6.)).children(images.iter().filter_map(|u| image_of(u)).enumerate().map(|(i, im)| { let (ws, im2) = (c.ws.clone(), im.clone());
-                        div().id(eid(&c.sid, idx, &format!("pic{i}"))).flex_none().cursor_pointer().on_click(act(&ws, move |w, _, cx| { w.popup = Some(("Picture".into(), im2.clone(), 1.0)); cx.notify(); })).child(picture(im, 180., 240.).round(8.).name(format!("pic-{idx}-{i}"))) }))))
+                        div().id(eid(&c.sid, idx, &format!("pic{i}"))).flex_none().cursor_pointer().on_click(act(&ws, move |w, _, cx| { if let Some(i) = im2.ready() { w.popup = Some(("Picture".into(), i, 1.0)); cx.notify(); } })).child(picture(im, 180., 240.).round(8.).name(format!("pic-{idx}-{i}"))) }))))
                     .child(div().relative().child(probe(format!("{}:{}:u", c.sid, idx))).child(TextView::new(&md_state(&format!("{}:{}:u", c.sid, idx), &literal_md(text), &FIND_Q.with(|f| f.borrow().clone()), t, cx)).selectable(true)))
                     )
                 // always in the layout (the mouse reaches it without leaving the message), seen on hover or after a tap
@@ -622,33 +651,82 @@ pub fn data_url(fmt: gpui_kit::ImageFormat, bytes: &[u8]) -> String {
     let mime = match fmt { gpui_kit::ImageFormat::Jpeg => "image/jpeg", gpui_kit::ImageFormat::Gif => "image/gif", gpui_kit::ImageFormat::Webp => "image/webp", gpui_kit::ImageFormat::Svg => "image/svg+xml", _ => "image/png" };
     format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
 }
-thread_local! { static IMGS: std::cell::RefCell<HashMap<u64, std::sync::Arc<gpui_kit::Image>>> = Default::default(); }
-pub fn image_of(url: &str) -> Option<std::sync::Arc<gpui_kit::Image>> {
-    use base64::Engine; use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new(); url.hash(&mut h); let k = h.finish();
-    if let Some(i) = IMGS.with(|m| m.borrow().get(&k).cloned()) { return Some(i) }
+/// Which picture a data: URL is: its length, its start, its end (a PNG's checksums are there) and pieces in between. The whole
+/// of it is megabytes, and it is asked for at every drawing.
+fn url_id(url: &str) -> u64 {
+    use std::hash::{Hash, Hasher}; let b = url.as_bytes(); let n = b.len(); let mut h = std::collections::hash_map::DefaultHasher::new(); n.hash(&mut h);
+    if n <= 8192 { b.hash(&mut h); return h.finish() }
+    b[..1024].hash(&mut h); b[n - 1024..].hash(&mut h); for i in 1..64 { let at = n / 64 * i; b[at..(at + 32).min(n)].hash(&mut h); }
+    h.finish()
+}
+/// What a picture file was the last time it was looked at.
+#[derive(Clone)]
+struct FilePic { stamp: String, im: Option<std::sync::Arc<gpui_kit::Image>>, at: std::time::Instant }
+type Read = Box<dyn FnOnce() -> Got + Send>;
+enum Got { Url(u64, Option<std::sync::Arc<gpui_kit::Image>>), File(std::path::PathBuf, FilePic, bool) }
+/// (0.18.1) Pictures are read and decoded one after the other on a thread of their own; what came is taken in at the next
+/// drawing, which it asks for.
+static GOT: std::sync::Mutex<Vec<Got>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+    static IMGS: std::cell::RefCell<HashMap<u64, Option<Pic>>> = Default::default();
+    static FILES: std::cell::RefCell<HashMap<std::path::PathBuf, FilePic>> = Default::default();
+    static READING: std::cell::RefCell<std::collections::HashSet<std::path::PathBuf>> = Default::default();
+}
+fn read_later(f: Read) {
+    static TO: std::sync::OnceLock<std::sync::mpsc::Sender<(Read, Option<futures::channel::mpsc::UnboundedSender<()>>)>> = std::sync::OnceLock::new();
+    let to = TO.get_or_init(|| { let (tx, rx) = std::sync::mpsc::channel::<(Read, Option<futures::channel::mpsc::UnboundedSender<()>>)>();
+        std::thread::spawn(move || for (f, told) in rx { let g = f(); let new = !matches!(g, Got::File(_, _, false)); GOT.lock().unwrap_or_else(|e| e.into_inner()).push(g); // (a test has one thread: it draws again itself)
+            if new && !cfg!(test) && let Some(t) = told { let _ = t.unbounded_send(()); } }); tx });
+    let _ = to.send((f, RICH_READY.with(|r| r.borrow().clone())));
+}
+fn take_read() {
+    for g in std::mem::take(&mut *GOT.lock().unwrap_or_else(|e| e.into_inner())) { match g {
+        Got::Url(k, i) => IMGS.with(|m| { let mut m = m.borrow_mut(); if m.len() > 64 { m.retain(|_, p| matches!(p, Some(Pic::Soon(_)))); } m.insert(k, i.map(Pic::Ready)); }),
+        Got::File(p, f, _) => { READING.with(|r| r.borrow_mut().remove(&p)); FILES.with(|m| { let mut m = m.borrow_mut(); if m.len() > 64 { m.clear(); } m.insert(p, f); }); }
+    } }
+}
+/// A picture in a message (a data: URL): decoded once. A large one in the background, its size known at once. None: not one.
+pub fn image_of(url: &str) -> Option<Pic> {
+    take_read();
+    let k = url_id(url);
+    if let Some(i) = IMGS.with(|m| m.borrow().get(&k).cloned()) { return i }
+    let (fmt, b64) = url_parts(url)?;
+    let p = if b64.len() < 64 * 1024 { decode(fmt, b64).map(Pic::Ready) } else {
+        use base64::Engine; let u = url.to_string();
+        read_later(Box::new(move || Got::Url(k, url_parts(&u).and_then(|(f, b)| decode(f, b)))));
+        // (whole groups of four letters)
+        let head = b64.as_bytes().get(..(crate::ui::picture::HEAD / 3 * 4).min(b64.len() / 4 * 4)).and_then(|h| base64::engine::general_purpose::STANDARD.decode(h).ok());
+        Some(Pic::Soon(head.and_then(|h| crate::ui::picture::size_in(fmt, &h))))
+    };
+    IMGS.with(|m| m.borrow_mut().insert(k, p.clone())); p
+}
+fn url_parts(url: &str) -> Option<(gpui_kit::ImageFormat, &str)> {
     let (mime, b64) = url.strip_prefix("data:")?.split_once(";base64,")?;
-    let fmt = match mime { "image/jpeg" => gpui_kit::ImageFormat::Jpeg, "image/gif" => gpui_kit::ImageFormat::Gif, "image/webp" => gpui_kit::ImageFormat::Webp, "image/svg+xml" => gpui_kit::ImageFormat::Svg, _ => gpui_kit::ImageFormat::Png };
-    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-    let img = std::sync::Arc::new(gpui_kit::Image::from_bytes(fmt, bytes));
-    IMGS.with(|m| { let mut m = m.borrow_mut(); if m.len() > 64 { m.clear(); } m.insert(k, img.clone()); });
-    Some(img)
+    Some((match mime { "image/jpeg" => gpui_kit::ImageFormat::Jpeg, "image/gif" => gpui_kit::ImageFormat::Gif, "image/webp" => gpui_kit::ImageFormat::Webp, "image/svg+xml" => gpui_kit::ImageFormat::Svg, _ => gpui_kit::ImageFormat::Png }, b64))
 }
-/// (0.11.3) A picture file in a message, decoded once and kept while the file stays the same (it is asked for on every
-/// frame: never read and decode it again each time).
-pub fn image_at(path: &std::path::Path) -> Option<std::sync::Arc<gpui_kit::Image>> {
-    thread_local! { static AT: std::cell::RefCell<std::collections::HashMap<std::path::PathBuf, (String, Option<std::sync::Arc<gpui_kit::Image>>)>> = Default::default(); }
-    let st = crate::core::memo::stamp(&[path]);
-    if let Some((s, i)) = AT.with(|m| m.borrow().get(path).cloned()) && s == st { return i }
-    let i = image_file(path).and_then(|d| image_of(&d));
-    AT.with(|m| { let mut m = m.borrow_mut(); if m.len() > 64 { m.clear(); } m.insert(path.to_path_buf(), (st, i.clone())); });
-    i
+fn decode(fmt: gpui_kit::ImageFormat, b64: &str) -> Option<std::sync::Arc<gpui_kit::Image>> { use base64::Engine; Some(std::sync::Arc::new(gpui_kit::Image::from_bytes(fmt, base64::engine::general_purpose::STANDARD.decode(b64).ok()?))) }
+/// (0.11.3) A picture file in a message, kept while the file stays the same. (0.18.1) Read, and looked at again when it is
+/// drawn again, in the background. None: not read yet; Some(None): not a picture Tern draws.
+pub fn image_at(path: &std::path::Path) -> Option<Option<std::sync::Arc<gpui_kit::Image>>> {
+    take_read();
+    let had = FILES.with(|m| m.borrow().get(path).cloned());
+    if had.as_ref().is_none_or(|h| h.at.elapsed() > std::time::Duration::from_millis(250)) && READING.with(|r| r.borrow_mut().insert(path.to_path_buf())) {
+        let (p, had) = (path.to_path_buf(), had.clone());
+        read_later(Box::new(move || {
+            let stamp = crate::core::memo::stamp(&[&p]); let at = std::time::Instant::now();
+            match had { Some(h) if h.stamp == stamp => Got::File(p, FilePic { at, ..h }, false), _ => { let im = image_bytes(&p).map(|(f, b)| std::sync::Arc::new(gpui_kit::Image::from_bytes(f, b))); Got::File(p, FilePic { stamp, im, at }, true) } }
+        }));
+    }
+    had.map(|h| h.im)
 }
-pub fn image_file(path: &std::path::Path) -> Option<String> {
+fn image_bytes(path: &std::path::Path) -> Option<(gpui_kit::ImageFormat, Vec<u8>)> {
     let ext = path.extension()?.to_str()?.to_lowercase();
     let fmt = match ext.as_str() { "png" => gpui_kit::ImageFormat::Png, "jpg" | "jpeg" => gpui_kit::ImageFormat::Jpeg, "gif" => gpui_kit::ImageFormat::Gif, "webp" => gpui_kit::ImageFormat::Webp, _ => return None };
     let b = std::fs::read(path).ok()?; if b.len() > 8_000_000 { return None }
-    Some(data_url(fmt, &b))
+    Some((fmt, b))
+}
+pub fn image_file(path: &std::path::Path) -> Option<String> {
+    let (fmt, b) = image_bytes(path)?; Some(data_url(fmt, &b))
 }
 
 #[cfg(test)]

@@ -1309,3 +1309,19 @@ When a new bug is reported and fixed, add it here in the same change.
     `an_edited_connection_lets_go_of_its_consoles`.
 298. **A locked chat database loses no text that was not sent** (0.18.1): it is kept beside it until the database opens. Test:
     `a_locked_database_keeps_what_was_not_sent`.
+299. **A key in the editor does only what the key needs** (0.18.1): the whole file was read for the ▶ marks while drawing, Auto-save
+    wrote (and asked git) seven times a second, and the change bars and the file's structure drew the window when they said
+    the same as before. Whole-file work goes to the background and its marks move with the text meanwhile; an answer that
+    changes nothing draws nothing. Tests: `the_marks_move_with_the_text`, `the_marks_are_right_after_typing`,
+    `auto_save_writes_once_for_many_keys_and_never_late`, `bars_and_structure_end_with_the_last_text`.
+300. **Nobody waits for a language server that does not read** (0.18.1): the window waited up to 0.6 s for one that was starting. What
+    goes to a server is written by a thread of its own, and nothing but `initialize` is sent before it answered that. Test:
+    `a_server_that_does_not_read_yet_keeps_nobody_waiting`.
+301. **A drawing or preview wider than the chat is made smaller, not cut off** (0.18.1), also in a narrow panel, and a turned
+    photo has its sides as it is shown. Tests: `a_wide_drawing_is_never_cut_off`, `a_turned_photo_has_its_sides_as_shown`,
+    `a_tall_picture_in_an_answer_has_a_largest_height`.
+302. **A picture is never read or decoded while drawing** (0.18.1): its place has its size at once, the rest comes from the
+    background. Test: `a_large_picture_has_its_place_before_it_is_read`.
+303. **A text that waits for its tab goes with its file** (0.18.1): renamed again it went to the middle name, deleted it made the
+    file again. Test: `a_waiting_text_follows_its_file`. The older text kept in `state.json` goes at the next save:
+    `an_older_text_leaves_the_state_file`.

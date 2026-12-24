@@ -76,6 +76,15 @@ impl Workspace {
         for t in self.project().and_then(|p| p.editor_split.as_ref()).map(|s| s.groups.iter().flat_map(|g| g.tabs.clone()).collect::<Vec<_>>()).unwrap_or_default() { if (t == from || t.starts_with(&pre)) && !tabs.contains(&t) { tabs.push(t); } }
         // open editors (unsaved edits included) and views follow the file to its new name
         let fix0 = |p: &str| if p == from { to.to_string() } else if let Some(r) = p.strip_prefix(&pre) { format!("{to}/{r}") } else { p.to_string() };
+        // (0.18.1) a text that waits for its tab to be shown goes along too (renamed twice before that, or a save its machine
+        // refused), with why it is not saved
+        let held: Vec<String> = self.editors.carry.keys().chain(self.remote.refused.keys()).filter(|p| *p == from || p.starts_with(&pre)).cloned().collect();
+        for p in held {
+            let n = fix0(&p);
+            if let Some(t) = self.editors.carry.remove(&p) { self.editors.carry.insert(n.clone(), t); }
+            if let Some(t) = self.remote.refused.remove(&p) { self.remote.refused.insert(n.clone(), t); self.editors.changed.remove(&p); self.editors.changed.insert(n.clone()); }
+            if let Some(w) = self.editors.unsaved.remove(&p) { self.editors.unsaved.insert(n, w); }
+        }
         // each editor opens again under its new name (its saving, language server and colours follow the name); unsaved
         // edits are carried over to it, never written to the old name
         for t in &tabs {
@@ -109,6 +118,8 @@ impl Workspace {
             p.bookmarks.retain(|b| !gone(&b.path)); crate::core::editx::normalize(p);
         }
         for t in far { self.editors.close(&t); self.md_forget(&t, cx); }
+        // (0.18.1) a text that waited for its tab goes with its file: saved later it made the file again
+        self.editors.carry.retain(|p, _| !gone(p)); self.editors.unsaved.retain(|p, _| !gone(p)); self.editors.changed.retain(|p| !gone(p)); self.remote.refused.retain(|p, _| !gone(p));
         self.files.sel.retain(|s| !paths.contains(s));
         self.persist(); cx.notify();
     }

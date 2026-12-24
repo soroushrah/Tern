@@ -651,8 +651,11 @@ impl Workspace {
         for path in mine { let Some((why, text)) = self.remote.homeless.remove(&path) else { continue }; self.keep_text(&path, why, text); self.tab_at_home(pid, &path); }
     }
     pub fn schedule_save_pub(&mut self, path: String, cx: &mut Context<Self>) { self.schedule_save(path, cx) }
+    /// Auto-save: the file is written 900 ms after an edit, with every edit made until then (0.18.1: each key had a save of its
+    /// own, seven a second while typing, each with git's status, the change bars and the watcher after it).
     pub fn schedule_save(&mut self, path: String, cx: &mut Context<Self>) {
-        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(900)).await; let _ = w.update(cx, |w, cx| { if w.editors.is_dirty(&path, cx) { if w.editors.save(&path, cx).is_ok() { w.saved_file(&path, false, cx); w.refresh_git(); } w.redraw(CENTER, cx); } }); }).detach();
+        if !self.editors.due.insert(path.clone()) { return }
+        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(900)).await; let _ = w.update(cx, |w, cx| { w.editors.due.remove(&path); if w.editors.is_dirty(&path, cx) { if w.editors.save(&path, cx).is_ok() { w.saved_file(&path, false, cx); w.refresh_git(); } w.redraw(CENTER, cx); } }); }).detach();
     }
     pub fn save_active(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.project().and_then(|p| p.active.clone()) else { return };

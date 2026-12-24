@@ -118,11 +118,14 @@ impl Workspace {
             let Ok(Some((rope, dirty))) = w.update(cx, |w, cx| w.editors.docs.get(&path).map(|d| (d.state.read(cx).text().clone(), w.editors.is_dirty(&path, cx)))) else { let _ = w.update(cx, |w, _| { w.lang.pending.borrow_mut().remove(&path); }); return };
             let remote = crate::core::remote::is_remote(&path);
             // where the project is; a file of another machine as saved there, or its unsaved text
-            let (p2, text) = (path.clone(), if remote && !dirty { None } else { Some(rope.to_string()) });
-            let items = cx.background_executor().spawn(async move { crate::core::outline::outline_any(&p2, text.as_deref()) }).await.unwrap_or_default();
+            let (p2, text) = (path.clone(), if remote && !dirty { None } else { Some(rope.clone()) });
+            let items = cx.background_executor().spawn(async move { let text = text.map(|t| t.to_string()); crate::core::outline::outline_any(&p2, text.as_deref()) }).await.unwrap_or_default();
             let _ = w.update(cx, |w, cx| {
                 w.lang.pending.borrow_mut().remove(&path);
                 let items = Arc::new(items);
+                // (0.18.1) the same structure as before, which is most of the time while typing: nothing to draw
+                let same = w.lang.outlines.borrow().get(&path).is_some_and(|o| o.items == items);
+                let moved = w.editors.docs.get(&path).is_some_and(|d| !ropey::extra::esoterica::ropes_are_instances(d.state.read(cx).text(), &rope));
                 { let mut o = w.lang.outlines.borrow_mut(); o.insert(path.clone(), Outline { text: rope, items: items.clone() });
                   // closed tabs' structures go (each holds its text)
                   o.retain(|p, _| w.editors.docs.contains_key(p)); }
@@ -131,7 +134,9 @@ impl Workspace {
                     let line = w.editors.docs.get(&path).map(|d| d.state.read(cx).cursor_position().line + 1).unwrap_or(1);
                     if let Some(o) = w.overlay.as_mut() { o.sel = items.iter().rposition(|i| i.line <= line && line <= i.end).unwrap_or(0); }
                 }
-                w.redraw(CENTER, cx);
+                if !same { w.redraw(CENTER, cx); }
+                // typed in meanwhile: read again, whether something draws it or not
+                if moved && w.lang.pending.borrow_mut().insert(path.clone()) { w.read_outline(path.clone(), true, cx); }
             });
         }).detach();
     }

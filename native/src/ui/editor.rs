@@ -33,6 +33,8 @@ pub struct Editors { pub docs: HashMap<String, Doc>,
     pub unsaved: HashMap<String, String>,
     /// unsaved edits of a file that was renamed or moved: put back in its editor when it opens under the new name
     pub carry: HashMap<String, String>,
+    /// (0.18.1) files that Auto-save writes in a moment: what is typed until then goes with that save
+    pub due: std::collections::HashSet<String>,
     /// the texts sent to another machine for each file and not answered yet, oldest first (an answer with one of them
     /// is this editor's own save, not another writer)
     pub sent: HashMap<String, Vec<String>>,

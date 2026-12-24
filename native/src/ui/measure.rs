@@ -16,12 +16,14 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 struct Keys { posted: Vec<Instant>, handled: Vec<Instant> }
 
-fn rusage() -> (f64, u64) {
+/// Processor time, KB written, and the instructions the processor did for Tern (the same work is the same number, however
+/// fast the processor runs just then: the time of one key differs three times between a slow and a fast core).
+fn rusage() -> (f64, u64, u64) {
     let mut r: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
     unsafe { libc::proc_pid_rusage(std::process::id() as i32, libc::RUSAGE_INFO_V4, &mut r as *mut _ as *mut libc::rusage_info_t); }
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u); }
-    (cpu(&u), r.ri_logical_writes)
+    (cpu(&u), r.ri_logical_writes, r.ri_instructions)
 }
 fn cpu(u: &libc::rusage) -> f64 { let s = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6; s(u.ru_utime) + s(u.ru_stime) }
 /// Processor time of the programs Tern started and that ended (what it asks the system again and again costs too).
@@ -78,6 +80,8 @@ impl Workspace {
         let only = std::env::var("TERN_MEASURE_ONLY").unwrap_or_default();
         let version = std::env::var("TERN_MEASURE_NAME").unwrap_or_default();
         gpui_kit::profiler::set_trace_enabled(true);
+        // (the language server of the open file runs too: `TERN_NO_ENGINE` keeps it off otherwise)
+        if std::env::var_os("TERN_MEASURE_LSP").is_some() { self.lsp.off.store(false, std::sync::atomic::Ordering::Relaxed); }
         let keys: Arc<Mutex<Keys>> = Default::default();
         cx.spawn_in(window, async move |w, cx| {
             // (a clock of its own: Tern's timers may wait behind its background work, which is one of the things measured)
@@ -88,6 +92,9 @@ impl Workspace {
             let k2 = keys.clone();
             let _ = w.update_in(cx, |w, _, cx| {
                 if let Some(d) = w.project().and_then(|p| p.active.clone()).and_then(|p| w.editors.docs.get(&p)) { let k = k2.clone(); cx.subscribe(&d.state.clone(), move |_, _, ev: &InputEvent, _| if matches!(ev, InputEvent::Change) { k.lock().unwrap().handled.push(Instant::now()); }).detach(); }
+                // (who asks for drawings: the open file's editor itself, and "anything may have changed")
+                if let Some(d) = w.project().and_then(|p| p.active.clone()).and_then(|p| w.editors.docs.get(&p)) { cx.observe(&d.state.clone(), |_, _, _| told_by("the editor itself".into())).detach(); }
+                cx.observe_self(|_, _| told_by("the whole window".into())).detach();
                 if let Some(u) = w.panes_ui.values().next() { let k = k2.clone(); cx.subscribe(&u.input.clone(), move |_, _, ev: &InputEvent, _| if matches!(ev, InputEvent::Change) { k.lock().unwrap().handled.push(Instant::now()); }).detach(); }
             });
             let sid = w.read_with(cx, |w, _| w.project().and_then(|p| p.active_session.clone())).ok().flatten().unwrap_or_default();
@@ -103,9 +110,9 @@ impl Workspace {
             let server = "i=0; while :; do i=$((i+1)); echo \"[$(date +%T)] GET /api/items/$i 200 in 12ms\"; sleep 0.05; done";
             // (name, where the keys go, what starts in a terminal tab, Claude works, seconds before measuring, seconds measured, the tab stays for the next one)
             let list: Vec<(&str, &str, Option<&str>, bool, u64, u64, bool)> = vec![
-                ("idle", "editor", None, false, 1, secs, false),
+                ("idle", "editor", None, false, 3, secs, false),
                 // (a chat of 66 long turns is at the side in all of them; here the letters go to it)
-                ("idle, typing in the chat", "chat", None, false, 1, secs, false),
+                ("idle, typing in the chat", "chat", None, false, 3, secs, false),
                 // (hands off: what Tern costs by itself; in the others someone types about seven keys a second)
                 ("idle, no typing", "none", None, false, 3, secs, false),
                 ("silent running tab, no typing", "none", Some("sleep 600"), false, 3, secs, false),
@@ -138,11 +145,11 @@ impl Workspace {
                 if before > 0 { wait(cx, before * 1000).await; }
                 *keys.lock().unwrap() = Keys::default();
                 let mut frames = FrameTimingCollector::new();
-                let (c0, d0) = rusage(); let ch0 = children_cpu(); let m0 = cx.update(|_, _| thread_cpu()).unwrap_or(0.); let _ = built_take(); let t0 = Instant::now();
+                let (c0, d0, i0) = rusage(); let ch0 = children_cpu(); let m0 = cx.update(|_, _| thread_cpu()).unwrap_or(0.); let _ = (built_take(), told_take()); let t0 = Instant::now();
                 let (s2, k) = (stop.clone(), keys.clone());
                 let typist = std::thread::spawn(move || { let mut i = 0u64; while types && t0.elapsed() < Duration::from_secs(secs) { k.lock().unwrap().posted.push(Instant::now()); post_key(win, i % 2 == 1); i += 1; std::thread::sleep(Duration::from_millis(110 + (i * 37) % 45)); } let _ = s2; });
                 wait(cx, secs * 1000).await;
-                let (c1, d1) = rusage(); let ch1 = children_cpu(); let m1 = cx.update(|_, _| thread_cpu()).unwrap_or(0.); let wall = t0.elapsed().as_secs_f64();
+                let (c1, d1, i1) = rusage(); let ch1 = children_cpu(); let m1 = cx.update(|_, _| thread_cpu()).unwrap_or(0.); let wall = t0.elapsed().as_secs_f64();
                 let _ = typist.join(); wait(cx, 300).await;
                 // frames of this window
                 let evs = frames.collect_unseen();
@@ -162,8 +169,8 @@ impl Workspace {
                 let mut dms: Vec<f64> = draws.iter().filter(|d| d.0 < t0 + Duration::from_secs(secs)).map(|d| d.1.duration_since(d.0).as_secs_f64() * 1000.).collect();
                 let seen = cx.update(|_, _| visible(win)).unwrap_or(false);
                 let r1 = |x: f64| (x * 10.).round() / 10.;
-                let line = serde_json::json!({ "tern": version, "scenario": name, "visible": seen, "secs": secs, "cpu_pct": r1((c1 - c0) / wall * 100.), "children_cpu_pct": r1((ch1 - ch0) / wall * 100.), "main_thread_pct": r1((m1 - m0) / wall * 100.), "draws_per_s": r1(dms.len() as f64 / wall), "presents_per_s": r1(shown.len() as f64 / wall), "draw_ms_p50": r1(pct(&mut dms, 0.5)), "draw_ms_p95": r1(pct(&mut dms, 0.95)),
-                    "keys": k.posted.len(), "keys_shown": lat.len(), "key_ms_p50": r1(pct(&mut lat, 0.5)), "key_ms_p95": r1(pct(&mut lat, 0.95)), "key_ms_max": r1(pct(&mut lat, 1.0)), "key_ms_each_second": by_s, "slowest_key": worst, "written_kb_per_s": ((d1 - d0) as f64 / 1024. / wall).round(), "built": built_take() });
+                let line = serde_json::json!({ "tern": version, "scenario": name, "visible": seen, "secs": secs, "cpu_pct": r1((c1 - c0) / wall * 100.), "minstr_per_s": r1((i1 - i0) as f64 / wall / 1e6), "children_cpu_pct": r1((ch1 - ch0) / wall * 100.), "main_thread_pct": r1((m1 - m0) / wall * 100.), "draws_per_s": r1(dms.len() as f64 / wall), "presents_per_s": r1(shown.len() as f64 / wall), "draw_ms_p50": r1(pct(&mut dms, 0.5)), "draw_ms_p95": r1(pct(&mut dms, 0.95)),
+                    "keys": k.posted.len(), "keys_shown": lat.len(), "key_ms_p50": r1(pct(&mut lat, 0.5)), "key_ms_p95": r1(pct(&mut lat, 0.95)), "key_ms_max": r1(pct(&mut lat, 1.0)), "key_ms_each_second": by_s, "slowest_key": worst, "written_kb_per_s": ((d1 - d0) as f64 / 1024. / wall).round(), "built": built_take(), "told": told_take() });
                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&out) { let _ = writeln!(f, "{line}"); }
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 if hide { let _ = cx.update(|_, _| order(win, true)); }
@@ -178,10 +185,15 @@ impl Workspace {
     }
 }
 
+thread_local! { static TOLD: std::cell::RefCell<std::collections::BTreeMap<String, u64>> = Default::default(); }
 thread_local! { /// Each part's builds and their time (µs), since the last scenario.
     static BUILT: std::cell::RefCell<std::collections::BTreeMap<String, (u64, u64)>> = Default::default(); }
 pub fn built(part: crate::ui::parts::Part, d: std::time::Duration) { BUILT.with(|b| { let mut b = b.borrow_mut(); let e = b.entry(format!("{part:?}")).or_default(); e.0 += 1; e.1 += d.as_micros() as u64; }); }
 /// "Term 512× 0.4 ms" of each part built, and start again.
+/// Who asked for a drawing, and how often: a `redraw` by its place in the code.
+pub fn told(at: &std::panic::Location<'static>) { told_by(format!("{}:{}", at.file().rsplit('/').next().unwrap_or(""), at.line())); }
+fn told_by(k: String) { TOLD.with(|b| *b.borrow_mut().entry(k).or_default() += 1); }
+fn told_take() -> std::collections::BTreeMap<String, u64> { TOLD.with(|b| std::mem::take(&mut *b.borrow_mut())) }
 pub fn built_take() -> Vec<String> { BUILT.with(|b| std::mem::take(&mut *b.borrow_mut()).into_iter().map(|(k, (n, us))| format!("{k} {n}x {:.2}ms", us as f64 / n as f64 / 1000.)).collect()) }
 
 // ---- Part C: a click to the new content on screen, and frames while something scrolls (`TERN_MEASURE_MOVES`)
@@ -286,12 +298,12 @@ impl Workspace {
             let at = gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
             let _ = cx.update(|window, cx| window.dispatch_event(gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent { position: at, pressed_button: None, modifiers: Default::default() }), cx)); wait(200).await;
             let _ = built_take(); let mut frames = FrameTimingCollector::new(); let (tx, mut rx) = futures::channel::mpsc::unbounded::<i32>();
-            let (c0, _) = rusage(); let t0 = Instant::now();
+            let (c0, ..) = rusage(); let t0 = Instant::now();
             std::thread::spawn(move || { let t = Instant::now(); let mut i = 0; while t.elapsed() < Duration::from_secs(3) { if tx.unbounded_send(i).is_err() { break } i += 1; let next = Duration::from_micros(8333 * i as u64); std::thread::sleep(next.saturating_sub(t.elapsed())); } });
             while let Some(mut i) = futures::StreamExt::next(&mut rx).await { let mut n = 1; while let Ok(j) = rx.try_recv() { i = j; n += 1; } // (AppKit joins wheel events that wait)
                 let d = if i < 180 { step } else { -step } * n as f32;
                 let _ = cx.update(|window, cx| window.dispatch_event(gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent { position: at, delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(d))), ..Default::default() }), cx)); }
-            let end = Instant::now(); let (c1, _) = rusage(); wait(100).await;
+            let end = Instant::now(); let (c1, ..) = rusage(); wait(100).await;
             say(smooth(&version, load, name, true, &frames.collect_unseen(), t0, end, (c1 - c0) / end.duration_since(t0).as_secs_f64() * 100.));
         }
         // ---- dragging: a panel's edge and a file's tab, 120 moves a second for 3 seconds
@@ -321,10 +333,10 @@ impl Workspace {
             }
             let at = |k: f32| point(x - dx * k, y - dy * k); let mv = |k: f32, b| moved(at(k), b);
             let _ = built_take(); let mut frames = FrameTimingCollector::new(); let (tx, mut rx) = futures::channel::mpsc::unbounded::<i32>();
-            let (c0, _) = rusage(); let t0 = Instant::now();
+            let (c0, ..) = rusage(); let t0 = Instant::now();
             std::thread::spawn(move || { let t = Instant::now(); let mut i = 0; while t.elapsed() < Duration::from_secs(3) { if tx.unbounded_send(i).is_err() { break } i += 1; let next = Duration::from_micros(8333 * i as u64); std::thread::sleep(next.saturating_sub(t.elapsed())); } });
             while let Some(mut i) = futures::StreamExt::next(&mut rx).await { while let Ok(j) = rx.try_recv() { i = j; } send(cx, mv(0.5 - 0.45 * (i as f32 / 30.).cos(), Some(left))); }
-            let end = Instant::now(); let (c1, _) = rusage(); wait(100).await;
+            let end = Instant::now(); let (c1, ..) = rusage(); wait(100).await;
             send(cx, mv(0., Some(left))); send(cx, up(at(0.))); wait(400).await;
             say(smooth(&version, load, name, hit, &frames.collect_unseen(), t0, end, (c1 - c0) / end.duration_since(t0).as_secs_f64() * 100.));
         }

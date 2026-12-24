@@ -10330,7 +10330,7 @@ fn reload_from_disk_on_a_folder_and_on_the_project(cx: &mut TestAppContext) {
 // ------------------------------------------------------------------ 0.9.1: git in the editor, Local History, snippets
 
 /// A project in a git repository with one committed file, open in the editor at its first line.
-fn gx_open(cx: &mut TestAppContext, name: &str, file: &str, body: &str, git: bool) -> (AnyWindowHandle, Entity<Workspace>, String, std::path::PathBuf) {
+pub(crate) fn gx_open(cx: &mut TestAppContext, name: &str, file: &str, body: &str, git: bool) -> (AnyWindowHandle, Entity<Workspace>, String, std::path::PathBuf) {
     let root = std::env::temp_dir().join(format!("tern-uitest-gx-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&root); std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join(file), body).unwrap();
     if git {

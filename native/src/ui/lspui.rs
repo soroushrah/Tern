@@ -404,12 +404,14 @@ impl Workspace {
     pub fn lsp_changed(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(info) = lsp::lang_info(path) else { return };
         let Some(d) = self.editors.docs.get(path) else { return };
-        let text = d.state.read(cx).text().to_string();
-        if let Some(srv) = self.lsp.server_of(path) { srv.sync(path, info.lang_id, &text); }
         // the other servers that have it open (Laravel LSP)
         let key_root = self.project().map(|p| format!("{}::", p.root)).unwrap_or_default();
         let others: Vec<Arc<lsp::Server>> = self.lsp.servers.lock().unwrap().iter().filter(|(k, s)| k.starts_with(&key_root) && s.group != info.group && s.has(path)).map(|x| x.1.clone()).collect();
-        for s in others { s.sync(path, info.lang_id, &text); }
+        let all: Vec<Arc<lsp::Server>> = self.lsp.server_of(path).into_iter().chain(others).collect();
+        // (the text is only copied when a server is told)
+        if all.is_empty() { return }
+        let text = d.state.read(cx).text().to_string();
+        for s in all { s.sync(path, info.lang_id, &text); }
     }
     pub fn on_lsp(&mut self, ev: Event, cx: &mut Context<Self>) {
         match ev {

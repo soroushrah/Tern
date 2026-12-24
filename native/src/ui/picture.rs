@@ -16,14 +16,29 @@ pub fn fit(of: Size<Pixels>, w: Pixels, h: Pixels, grow: bool) -> Size<Pixels> {
     size(px((ow * k).max(1.)).min(w.max(px(1.))), px((oh * k).max(1.)).min(h.max(px(1.))))
 }
 /// Its own size, from its first bytes (kept by the picture: a drawing asks for it each time).
-fn own_size(im: &Image) -> Option<Size<Pixels>> {
+pub fn own_size(im: &Image) -> Option<Size<Pixels>> {
     thread_local! { static KEPT: std::cell::RefCell<std::collections::HashMap<u64, Option<Size<Pixels>>>> = Default::default(); }
     if let Some(s) = KEPT.with(|m| m.borrow().get(&im.id()).copied()) { return s }
-    let s = if im.format() == ImageFormat::Svg { svg_size(&im.bytes()[..im.bytes().len().min(4096)]) }
-        else { image::ImageReader::new(std::io::Cursor::new(im.bytes())).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok()).map(|(w, h)| (w as f32, h as f32)) };
-    let s = s.filter(|s| s.0 > 0. && s.1 > 0.).map(|(w, h)| size(px(w), px(h)));
+    let b = im.bytes(); let s = size_in(im.format(), &b[..b.len().min(HEAD)]).or_else(|| (b.len() > HEAD).then(|| size_in(im.format(), b)).flatten());
     KEPT.with(|m| { let mut m = m.borrow_mut(); if m.len() > 512 { m.clear(); } m.insert(im.id(), s); }); s
 }
+/// So much of a picture's start says its size (a camera's own notes come first).
+pub const HEAD: usize = 96 * 1024;
+/// A picture's size as it is shown, from its bytes or the start of them: a photo that says it was taken with the camera
+/// turned is shown upright, so its sides change places.
+pub fn size_in(f: ImageFormat, b: &[u8]) -> Option<Size<Pixels>> {
+    use image::{ImageDecoder, metadata::Orientation::*};
+    let s = if f == ImageFormat::Svg { svg_size(&b[..b.len().min(4096)]) } else {
+        let mut d = image::ImageReader::new(std::io::Cursor::new(b)).with_guessed_format().ok()?.into_decoder().ok()?; let (w, h) = d.dimensions();
+        let turned = matches!(d.orientation(), Ok(Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH)); Some(if turned { (h as f32, w as f32) } else { (w as f32, h as f32) })
+    };
+    s.filter(|s| s.0 > 0. && s.1 > 0.).map(|(w, h)| size(px(w), px(h)))
+}
+/// A picture to draw: read, or being read in the background (its size, when its start says it).
+#[derive(Clone)]
+pub enum Pic { Ready(Arc<Image>), Soon(Option<Size<Pixels>>) }
+impl Pic { pub fn ready(&self) -> Option<Arc<Image>> { match self { Pic::Ready(i) => Some(i.clone()), Pic::Soon(_) => None } } }
+impl From<Arc<Image>> for Pic { fn from(i: Arc<Image>) -> Self { Pic::Ready(i) } }
 /// What an SVG's own tag says: its width and height, or its viewBox.
 fn svg_size(start: &[u8]) -> Option<(f32, f32)> {
     let t = String::from_utf8_lossy(start); let tag = &t[t.find("<svg")?..]; let tag = &tag[..tag.find('>')?];
@@ -34,11 +49,11 @@ fn svg_size(start: &[u8]) -> Option<(f32, f32)> {
 }
 
 /// A picture in its box (`picture`).
-pub struct Picture { im: Arc<Image>, w: Pixels, h: Pixels, grow: bool, part: Option<f32>, round: Pixels, #[cfg(test)] name: String }
+pub struct Picture { im: Pic, w: Pixels, h: Pixels, grow: bool, part: Option<f32>, round: Pixels, #[cfg(test)] name: String }
 /// As large as there is room (a side of `picture`).
 pub const ANY: f32 = 1e6;
 /// At most `w` × `h`, and never wider than the room it is in.
-pub fn picture(im: Arc<Image>, w: f32, h: f32) -> Picture { let px = crate::ui::kit::px; Picture { im, w: px(w), h: px(h), grow: false, part: None, round: px(0.), #[cfg(test)] name: String::new() } }
+pub fn picture(im: impl Into<Pic>, w: f32, h: f32) -> Picture { let px = crate::ui::kit::px; Picture { im: im.into(), w: px(w), h: px(h), grow: false, part: None, round: px(0.), #[cfg(test)] name: String::new() } }
 impl Picture {
     /// A smaller picture fills the box.
     pub fn grow(mut self) -> Self { self.grow = true; self }
@@ -55,13 +70,14 @@ impl Element for Picture {
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
     fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
         // (one whose bytes do not say its size: once it is read, which draws the part it is in again)
-        let of = own_size(&self.im).or_else(|| { let r = self.im.clone().use_render_image(window, cx)?; let s = r.size(0); let k = if self.im.format() == ImageFormat::Svg { 2. } else { 1. }; Some(size(px(s.width.0 as f32 / k), px(s.height.0 as f32 / k))) }).unwrap_or_default();
+        let of = match &self.im { Pic::Soon(s) => *s, Pic::Ready(im) => own_size(im).or_else(|| { let r = im.clone().use_render_image(window, cx)?; let s = r.size(0); let k = if im.format() == ImageFormat::Svg { 2. } else { 1. }; Some(size(px(s.width.0 as f32 / k), px(s.height.0 as f32 / k))) }) }.unwrap_or_default();
         let (w, h, grow, part) = (self.w, self.h, self.grow, self.part);
-        let mut style = gpui_kit::Style::default(); style.flex_shrink = 0.;
+        let mut style = gpui_kit::Style::default(); style.flex_shrink = 0.; style.max_size.width = Length::Definite(gpui_kit::relative(1.));
         if let Some(p) = part { style.size.width = Length::Definite(gpui_kit::relative(p)); }
         let id = window.request_measured_layout(style, move |known, room, _, _| {
             if part.is_some() { let w = known.width.unwrap_or(match room.width { AvailableSpace::Definite(w) => w, _ => of.width }); return fit(of, w, px(ANY), true) }
-            let w = match room.width { AvailableSpace::Definite(r) => w.min(r), _ => w };
+            // (narrower than it asked for: as high as that width makes it)
+            let w = w.min(known.width.unwrap_or(match room.width { AvailableSpace::Definite(r) => r, _ => w }));
             fit(of, w, h, grow)
         });
         (id, ())
@@ -69,7 +85,7 @@ impl Element for Picture {
     fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, at: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         #[cfg(test)] if !self.name.is_empty() { crate::ui::kit::probe_at(&self.name, at); }
         if at.size.width <= px(0.) || at.size.height <= px(0.) { return None }
-        let mut e = gpui_kit::img(ImageSource::Image(self.im.clone())).w(at.size.width).h(at.size.height).object_fit(ObjectFit::Contain).rounded(self.round).into_any_element();
+        let mut e = gpui_kit::img(ImageSource::Image(self.im.ready()?)).w(at.size.width).h(at.size.height).object_fit(ObjectFit::Contain).rounded(self.round).into_any_element();
         e.prepaint_as_root(at.origin, at.size.into(), window, cx); Some(e)
     }
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), e: &mut Option<AnyElement>, window: &mut Window, cx: &mut App) { if let Some(e) = e { e.paint(window, cx); } }
@@ -84,6 +100,16 @@ mod tests {
         assert_eq!(f(1500., 9000., false), (40., 240.)); assert_eq!(f(9000., 1500., false), (180., 30.)); assert_eq!(f(1800., 1000., false), (180., 100.));
         assert_eq!(f(40., 20., false), (40., 20.), "never larger than it is"); assert_eq!(f(40., 20., true), (180., 90.)); assert_eq!(f(0., 5., false), (0., 0.));
         assert_eq!(f(100_000., 10., false), (180., 1.));
+    }
+    /// A photo taken with the camera turned: its sides as it is shown.
+    #[test]
+    fn a_turned_photo_has_its_sides_as_shown() {
+        let mut j = std::io::Cursor::new(vec![]); image::DynamicImage::new_rgb8(40, 30).write_to(&mut j, image::ImageFormat::Jpeg).unwrap(); let j = j.into_inner();
+        for (o, want) in [(1u8, (40., 30.)), (3, (40., 30.)), (5, (30., 40.)), (6, (30., 40.)), (7, (30., 40.)), (8, (30., 40.))] {
+            let mut tiff = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec(); tiff.extend([o, 0, 0, 0, 0, 0, 0, 0]);
+            let mut b = vec![0xff, 0xd8, 0xff, 0xe1]; b.extend(((tiff.len() + 8) as u16).to_be_bytes()); b.extend(b"Exif\0\0"); b.extend(&tiff); b.extend(&j[2..]);
+            assert_eq!(size_in(ImageFormat::Jpeg, &b).map(|s| (f32::from(s.width), f32::from(s.height))), Some(want), "orientation {o}");
+        }
     }
     #[test]
     fn its_size_is_known_before_it_is_read() {

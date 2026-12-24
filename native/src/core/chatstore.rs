@@ -92,6 +92,8 @@ pub struct Saver {
     drafts: HashMap<String, String>, typed: HashSet<String>,
     /// the state file on disk has messages: they must be on the disk elsewhere before it goes without them
     in_json: bool,
+    /// it has texts typed and not sent (`Saved::texts`): older than the next ones the database takes, so they go from it then
+    told_json: bool,
     /// a database made anew: on the disk itself at its first save
     seal: bool,
     /// another Tern has these files: nothing is written
@@ -197,9 +199,9 @@ impl Saver {
     pub fn open(path: &Path, s: &mut Saved, well: bool) -> Saver {
         let f = db_path(path);
         let in_json = s.projects.iter().flat_map(|p| &p.sessions).any(|x| !x.convo.msgs.is_empty());
-        let mut me = Saver { path: path.to_path_buf(), db: None, kept: HashMap::new(), json: None, named: s.projects.iter().flat_map(|p| &p.sessions).map(|x| x.id.clone()).collect(), closed: std::mem::take(&mut s.closed), drafts: HashMap::new(), typed: HashSet::new(), in_json, seal: false, other: false, last: 0, #[cfg(test)] wrote: Wrote::default(), #[cfg(test)] wrote_drafts: 0 };
+        let mut me = Saver { path: path.to_path_buf(), db: None, kept: HashMap::new(), json: None, named: s.projects.iter().flat_map(|p| &p.sessions).map(|x| x.id.clone()).collect(), closed: std::mem::take(&mut s.closed), drafts: HashMap::new(), typed: HashSet::new(), in_json, told_json: false, seal: false, other: false, last: 0, #[cfg(test)] wrote: Wrote::default(), #[cfg(test)] wrote_drafts: 0 };
         // (typed while the database could not be used: newer than what it has, and written into it at the next save)
-        for (sid, t) in std::mem::take(&mut s.texts) { if !t.is_empty() { me.drafts.insert(sid.clone(), t); } me.typed.insert(sid); me.seal = true; }
+        for (sid, t) in std::mem::take(&mut s.texts) { if !t.is_empty() { me.drafts.insert(sid.clone(), t); } me.typed.insert(sid); me.seal = true; me.told_json = true; }
         if !hold(path) {
             me.other = true; super::store::tell("These sessions are open in another Tern: changes here are not saved".into());
             if let Ok(db) = Connection::open_with_flags(&f, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) { let _ = db.busy_timeout(std::time::Duration::from_secs(2)); me.db = Some(db); let _ = me.read(s, false); me.db = None; }
@@ -298,12 +300,12 @@ impl Saver {
     }
     /// Write snapshot number `n` (they are numbered as they are taken), unless a newer one is written already: one that
     /// waited in the background never puts an older state over the one saved at quit. `s` None: only what stands in the
-    /// message boxes (`drafts`) changed. false: that could not be written (the database is damaged or cannot be used);
-    /// everything is to be saved now.
+    /// message boxes (`drafts`) changed. false: that could not be written (the database is damaged or cannot be used), or
+    /// the state file still has older ones; everything is to be saved now.
     pub fn save_at(&mut self, n: u64, s: Option<Saved>, drafts: Vec<(String, String)>) -> bool {
         if n < self.last || self.other { return true }
         self.last = n; self.take(drafts);
-        match s { Some(s) => { self.save(s); true } None => { #[cfg(test)] { self.wrote = Wrote::default(); self.wrote_drafts = 0; } self.save_msgs(&[]).is_ok() } }
+        match s { Some(s) => { self.save(s); true } None => { #[cfg(test)] { self.wrote = Wrote::default(); self.wrote_drafts = 0; } self.save_msgs(&[]).is_ok() && !self.told_json } }
     }
     /// Write what changed since the last save.
     pub fn save(&mut self, mut s: Saved) {
@@ -332,7 +334,7 @@ impl Saver {
         s.closed = self.closed.clone();
         let Ok(t) = serde_json::to_string(&s) else { return };
         let h = hash(&t);
-        if self.json != Some(h) && super::store::write_private(&self.path, t.as_bytes(), self.in_json && !in_json).is_ok() { self.json = Some(h); self.in_json = in_json; #[cfg(test)] { self.wrote.json = true; } }
+        if self.json != Some(h) && super::store::write_private(&self.path, t.as_bytes(), self.in_json && !in_json).is_ok() { self.json = Some(h); self.in_json = in_json; self.told_json = !s.texts.is_empty(); #[cfg(test)] { self.wrote.json = true; } }
         if cut("named") { return }
         // their messages go once the state file no longer has the sessions
         if self.json == Some(h) { self.forget(); }
@@ -736,6 +738,16 @@ mod tests {
         let (b, mut v) = open(&p); assert_eq!(has(&v), all); v.save_at(1, Some(b), vec![]); drop(v);
         assert!(!std::fs::read_to_string(&p).unwrap().contains("typed meanwhile"), "in the database now"); assert_eq!(has(&open(&p).1), all);
         let _ = std::fs::remove_dir_all(&d);
+    }
+    /// What the state file kept meanwhile goes from it with the next save of the boxes: a crash after that brought the older
+    /// text back.
+    #[test]
+    fn an_older_text_leaves_the_state_file() {
+        let d = dir("drafts-older"); let p = d.join("state.json"); store::save_to(&p, &state(1, 1)); let (mut s, v) = open(&p); drop(v);
+        s.texts.insert("s0".into(), "older".into()); std::fs::write(&p, serde_json::to_string(&s).unwrap()).unwrap(); let put = |t: &str| vec![("s0".to_string(), t.to_string())];
+        let (b, mut v) = open(&p); assert_eq!(v.drafts()["s0"], "older"); assert!(!v.save_at(1, None, put("newer")), "a full save is asked for"); assert!(v.save_at(2, Some(b), vec![]));
+        assert!(!std::fs::read_to_string(&p).unwrap().contains("older")); assert!(v.save_at(3, None, put("newest")), "and once only"); drop(v);
+        assert_eq!(open(&p).1.drafts()["s0"], "newest"); let _ = std::fs::remove_dir_all(&d);
     }
     /// A database damaged while Tern runs: what stands in the boxes goes into the new one too.
     #[test]
