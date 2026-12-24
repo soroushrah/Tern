@@ -16,9 +16,9 @@ pub struct RunAction { pub id: String }
 
 /// The Edit menu's command for an id of Find Action's list.
 fn edit_action(id: &str) -> Option<Box<dyn gpui_kit::Action>> { match id { "EditCopy" => Some(Box::new(gpui_component::input::Copy)), "EditCut" => Some(Box::new(gpui_component::input::Cut)), "EditPaste" => Some(Box::new(gpui_component::input::Paste)), "EditUndo" => Some(Box::new(gpui_component::input::Undo)), "EditRedo" => Some(Box::new(gpui_component::input::Redo)), "EditSelectAll" => Some(Box::new(gpui_component::input::SelectAll)), _ => None } }
-pub const EDITOR_IDS: [&str; 31] = ["QuickJavaDoc", "Find", "Replace", "GotoLine", "CommentByLineComment", "EditorDuplicate", "EditorDeleteLine", "EditorSelectWord", "EditorUnSelectWord", "SelectNextOccurrence", "AddCursorAbove", "AddCursorBelow", "MoveLineUp", "MoveLineDown", "MoveStatementUp", "MoveStatementDown",
+pub const EDITOR_IDS: [&str; 32] = ["QuickJavaDoc", "Find", "Replace", "GotoLine", "CommentByLineComment", "EditorDuplicate", "EditorDeleteLine", "EditorSelectWord", "EditorUnSelectWord", "SelectNextOccurrence", "AddCursorAbove", "AddCursorBelow", "MoveLineUp", "MoveLineDown", "MoveStatementUp", "MoveStatementDown",
     "GotoDeclaration", "GotoImplementation", "FindUsages", "RenameElement", "ParameterInfo", "CodeCompletion", "GotoNextError", "GotoPreviousError", "EditorJoinLines", "CollapseRegion", "ExpandRegion",
-    "FileStructurePopup", "ShowIntentionActions", "GotoTypeDeclaration", "CallHierarchy"];
+    "FileStructurePopup", "ShowIntentionActions", "GotoTypeDeclaration", "CallHierarchy", "TypeHierarchy"];
 
 /// Bind the keymap: editor commands inside the code editor; the rest everywhere (and inside the editor too, so its
 /// own keys never hide one of yours).
@@ -356,7 +356,7 @@ impl Workspace {
             "ShowIntentionActions" => self.context_actions(path, st, window, cx),
             "GotoTypeDeclaration" => self.goto_type(path, st, window, cx),
             // (0.9.1, ui/langui.rs) who calls it, what it calls
-            "CallHierarchy" => self.call_hierarchy(path, st, window, cx),
+            "CallHierarchy" | "TypeHierarchy" => self.hierarchy(id == "TypeHierarchy", path, st, window, cx),
             // (0.9.1, ui/editx.rs) block comment, all occurrences, cursors at line ends, case, sort, transpose, bookmarks,
             // Organize Imports, Peek Definition
             _ => self.editx_cmd(id, path, st, window, cx),

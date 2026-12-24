@@ -156,7 +156,7 @@ fn vscode_action(c: &str) -> Option<&'static str> {
         "workbench.action.previousEditor" => "PreviousTab", "workbench.action.nextEditor" => "NextTab", "workbench.action.navigateBack" => "Back", "workbench.action.navigateForward" => "Forward",
         "editor.action.revealDefinition" | "editor.action.goToDeclaration" => "GotoDeclaration", "editor.action.goToImplementation" => "GotoImplementation",
         "editor.action.goToReferences" | "editor.action.referenceSearch.trigger" | "references-view.findReferences" => "FindUsages", "editor.action.rename" => "RenameElement",
-        "editor.showCallHierarchy" | "references-view.showCallHierarchy" | "editor.showIncomingCalls" => "CallHierarchy",
+        "editor.showCallHierarchy" | "references-view.showCallHierarchy" | "editor.showIncomingCalls" => "CallHierarchy", "editor.showTypeHierarchy" | "editor.showSupertypes" | "editor.showSubtypes" => "TypeHierarchy",
         "editor.action.triggerParameterHints" => "ParameterInfo", "editor.action.showHover" => "QuickJavaDoc", "editor.action.triggerSuggest" => "CodeCompletion", "editor.action.formatDocument" => "ReformatCode",
         "editor.action.marker.nextInFiles" | "editor.action.marker.next" => "GotoNextError", "editor.action.marker.prevInFiles" | "editor.action.marker.prev" => "GotoPreviousError",
         "workbench.action.toggleSidebarVisibility" => "ActivateProjectToolWindow", "workbench.action.terminal.toggleTerminal" => "ActivateTerminalToolWindow",
@@ -440,7 +440,7 @@ mod tests {
         assert_eq!(zed_action("project_symbols::Toggle"), Some("GotoSymbol"));
         assert_eq!(zed_action("editor::ToggleCodeActions"), Some("ShowIntentionActions"));
         assert_eq!(zed_action("diagnostics::Deploy"), Some("ActivateProblemsViewToolWindow"));
-        for id in ["ShowIntentionActions", "FileStructurePopup", "ActivateProblemsViewToolWindow", "GotoTypeDeclaration", "CallHierarchy"] { assert_eq!(jb_action(id), Some(id), "JetBrains {id} straight through"); }
+        for id in ["ShowIntentionActions", "FileStructurePopup", "ActivateProblemsViewToolWindow", "GotoTypeDeclaration", "CallHierarchy", "TypeHierarchy"] { assert_eq!(jb_action(id), Some(id), "JetBrains {id} straight through"); }
         assert_eq!(vscode_action("editor.showCallHierarchy"), Some("CallHierarchy"));
         // (0.9.1) the editor actions come along from each editor
         assert_eq!(vscode_action("workbench.action.reopenClosedEditor"), Some("ReopenClosedTab")); assert_eq!(vscode_action("editor.action.blockComment"), Some("CommentByBlockComment"));

@@ -37,6 +37,8 @@ pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     ("GotoTypeDeclaration", "Go to Type Declaration", &["ctrl+shift+b"]), ("ActivateProblemsViewToolWindow", "Problems", &["meta+6"]),
     // (0.9.1) who calls a function and what it calls (IntelliJ's ⌃⌥H; VS Code's ⇧⌥H in its preset)
     ("CallHierarchy", "Call Hierarchy", &["ctrl+alt+h"]),
+    // (0.18.2) what a type is made of and what is made of it (IntelliJ's ⌃H, in its preset)
+    ("TypeHierarchy", "Type Hierarchy", &[]),
     // (0.8.5) packages and runtimes (Project menu, Find Action)
     ("Tern.InstallDependencies", "Install Dependencies", &[]), ("Tern.AddPackage", "Add Package…", &[]), ("Tern.RemovePackage", "Remove Package…", &[]),
     ("Tern.OutdatedPackages", "Check for Outdated Packages", &[]), ("Tern.Runtimes", "Runtimes…", &[]),
@@ -127,7 +129,7 @@ const JETBRAINS: &[(&str, &[&str])] = &[
     ("FindUsages", &["alt+f7", "ctrl+alt+u"]), ("RenameElement", &["shift+f6", "ctrl+alt+n"]), ("GotoNextError", &["f2", "ctrl+alt+e"]), ("GotoPreviousError", &["shift+f2", "ctrl+alt+shift+e"]),
     ("ActivateTerminalToolWindow", &["alt+f12", "ctrl+`"]), ("Tern.ToggleClaude", &["meta+escape", "meta+2"]),
     // (0.9.1) IntelliJ's macOS keymap: Debug is ⌃D (Run ⌃R)
-    ("Debug", &["ctrl+d", "ctrl+alt+d"]),
+    ("Debug", &["ctrl+d", "ctrl+alt+d"]), ("TypeHierarchy", &["ctrl+h"]),
     // (add a cursor: also double-tap ⌥ and hold it, then ↑ / ↓)
 ];
 const SUBLIME: &[(&str, &[&str])] = &[
@@ -367,11 +369,11 @@ mod tests {
     }
     /// (0.9.1) ⌃D started debugging in Tern classic (and Sublime's preset), so it no longer deleted forward in the
     /// editor: a ⌃-letter text key of macOS is never newly taken, except where that preset's editor binds it itself
-    /// (IntelliJ's ⌃D Debug; VS Code's, Sublime's and Zed's ⌃T is Transpose, the same as macOS's).
+    /// (IntelliJ's ⌃D Debug and ⌃H Type Hierarchy; VS Code's, Sublime's and Zed's ⌃T is Transpose, the same as macOS's).
     #[test]
     fn text_ctrl_keys_stay_text_keys() {
         let old: HashSet<String> = BEFORE_PRESETS.iter().flat_map(|(_, ks)| ks.iter().map(|k| canon(k))).collect();
-        let own: &[(&str, &str, &str)] = &[("jetbrains", "ctrl+d", "Debug"), ("vscode", "ctrl+t", "Tern.Transpose"), ("sublime", "ctrl+t", "Tern.Transpose"), ("zed", "ctrl+t", "Tern.Transpose")];
+        let own: &[(&str, &str, &str)] = &[("jetbrains", "ctrl+d", "Debug"), ("jetbrains", "ctrl+h", "TypeHierarchy"), ("vscode", "ctrl+t", "Tern.Transpose"), ("sublime", "ctrl+t", "Tern.Transpose"), ("zed", "ctrl+t", "Tern.Transpose")];
         for (p, name, _) in PRESETS {
             let m = build_for(p, &HashMap::new());
             for k in TEXT_CTRL_KEYS {

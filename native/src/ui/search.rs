@@ -59,6 +59,8 @@ pub struct Sr {
     /// a number per query: an answer for an older one is dropped
     pub generation: u64,
     pub rows: Vec<Row>,
+    /// (0.18.2) what the project's language engines find for the words asked last, and that question
+    engine: (String, Vec<crate::core::lsp_ask::Symbol>), engine_ask: Option<gpui_kit::Task<()>>,
     /// the answer for what is typed has not come yet
     pub pending: bool,
     /// the project's list: "indexing", "ready" or "error"; the symbols: "none", "indexing", "ready"
@@ -91,6 +93,18 @@ pub struct Sr {
     pub first_ms: Option<u64>,
 }
 
+impl Sr {
+    /// The engines' rows that are not there yet, after Tern's own and before the actions: (where, how many).
+    fn join_engines(&mut self, root: &str, tab: &str) -> (usize, usize) {
+        let at = self.rows.iter().position(|r| matches!(r.kind, "action" | "setting")).unwrap_or(self.rows.len()); if self.engine.1.is_empty() { return (at, 0) }
+        let there: HashSet<(&str, u32)> = self.rows.iter().filter(|r| r.kind == "sym").filter_map(|r| Some((r.path.as_deref()?, r.line?))).collect(); let pre = format!("{root}/");
+        let more: Vec<Row> = self.engine.1.iter().filter(|s| (tab == "all" || (tab == "classes") == matches!(s.kind, 5 | 10 | 11 | 23)) && !there.contains(&(s.at.path.as_str(), s.at.line + 1))).take(ROWS).map(|s| {
+            let kind = crate::ui::langui::sym_kind(s.kind); let inside = if s.inside.is_empty() { String::new() } else { format!(" in {}", s.inside) };
+            Row { kind: "sym", title: s.name.clone(), sub: format!("{kind}{inside} · {}:{}", s.at.path.strip_prefix(&pre).unwrap_or(&s.at.path), s.at.line + 1), path: Some(s.at.path.clone()), line: Some(s.at.line + 1), sk: kind.into(), hl: crate::core::suggest::hits(&s.name, &self.engine.0).unwrap_or_default().into_iter().map(|i| i as u32).collect(), ..Default::default() }
+        }).collect();
+        let n = more.len(); self.rows.splice(at..at, more); (at, n)
+    }
+}
 thread_local! {
     /// Find in Files' options, kept while Tern runs (Match Case, Words, Regex, the file mask)
     static OPTS: std::cell::RefCell<(bool, bool, bool, String)> = const { std::cell::RefCell::new((false, false, false, String::new())) };
@@ -177,6 +191,7 @@ impl Workspace {
         // Find Action: nothing to ask the project for
         if tab == "actions" { o.sr.rows = actions; o.sr.pending = false; o.sr.state = "ready".into(); self.redraw(OVER, cx); return }
         o.sr.pending = true; o.sr.err = None;
+        self.search_engines(&root, &tab, &q, cx);
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn({ let (root, ask) = (root.clone(), ask.clone()); async move { findex::rank_any(&root, scope, &ask) } }).await;
             let again = w.update(cx, |w, cx| w.search_answer(generation, &root, &tab, r, actions, cx)).unwrap_or(false);
@@ -186,6 +201,21 @@ impl Workspace {
                 let _ = w.update(cx, |w, cx| { if w.overlay.as_ref().is_some_and(|o| o.sr.generation == generation) { w.search_query(cx); } });
             }
         }).detach();
+    }
+    /// (0.18.2) The project's running language engines are asked too, once typing pauses: they know names Tern's own reading does
+    /// not (members, what is generated, other libraries). Their rows come after Tern's, each place once.
+    fn search_engines(&mut self, root: &str, tab: &str, q: &str, cx: &mut Context<Self>) {
+        // (the same words again, while Tern still reads the project: they are asked already)
+        let some = !self.lsp.running(root).is_empty(); let Some(o) = self.overlay.as_mut() else { return }; if o.sr.engine.0 == q { return }
+        o.sr.engine = Default::default(); o.sr.engine_ask = None; if !some || !matches!(tab, "all" | "classes" | "symbols") || q.chars().count() < 2 || q.contains(['/', ':', ' ']) { return }
+        o.sr.engine.0 = q.to_string();
+        let (hub, root, q) = (self.lsp.clone(), root.to_string(), q.to_string());
+        let ask = cx.spawn(async move |w, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(150)).await; let (r, q2) = (root.clone(), q.clone());
+            let got = cx.background_executor().spawn(async move { crate::core::lsp_ask::symbols(&hub, &r, &q2).await }).await; if got.is_empty() { return }
+            let _ = w.update(cx, |w, cx| { let Some(o) = w.overlay.as_mut().filter(|o| o.sr.engine.0 == q) else { return }; o.sr.engine.1 = got; let (tab, sel) = (o.tab.clone(), o.sel); let n = o.sr.join_engines(&root, &tab); if n.0 <= sel && o.sr.picked { o.sel += n.1; } w.redraw(OVER, cx); });
+        });
+        if let Some(o) = self.overlay.as_mut() { o.sr.engine_ask = Some(ask); }
     }
     /// An answer came: its rows (if it is still the query shown). True: ask again (the lists are still being read).
     fn search_answer(&mut self, generation: u64, root: &str, tab: &str, r: Result<serde_json::Value, String>, actions: Vec<Row>, cx: &mut Context<Self>) -> bool {
@@ -207,7 +237,7 @@ impl Workspace {
             _ => { rows.extend(list("recent").iter().map(|x| file_row(x, true))); rows.extend(list("classes").iter().map(sym_row)); rows.extend(list("files").iter().map(|x| file_row(x, false))); rows.extend(list("syms").iter().map(sym_row)); rows.extend(actions); }
         }
         let s = &mut o.sr;
-        s.rows = rows; s.err = v["error"].as_str().map(str::to_string);
+        s.rows = rows; if matches!(tab, "all" | "classes" | "symbols") { s.join_engines(root, tab); } s.err = v["error"].as_str().map(str::to_string);
         s.state = v["state"].as_str().unwrap_or("ready").into(); s.syms_state = v["syms_state"].as_str().unwrap_or("none").into();
         s.count = v["count"].as_u64().unwrap_or(0) as usize; s.capped = v["capped"] == true; s.syms_capped = v["syms_capped"] == true;
         s.goto = v["line"].as_u64().map(|l| (l as u32, v["col"].as_u64().map(|c| c as u32)));

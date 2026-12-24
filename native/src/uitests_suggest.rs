@@ -223,3 +223,27 @@ fn the_same_name_is_marked_where_the_cursor_rests(cx: &mut TestAppContext) {
     e.press(cx, "right"); e.idle(cx, 300); assert_eq!((e.sem(cx).1, n()), (marks.clone(), 1), "still on it"); e.press(cx, "right"); assert!(e.sem(cx).1.is_empty(), "left it");
     caret_to(cx, e.h, &e.ws, &e.path, 10); e.wait(cx, "marked again", |e, cx| e.sem(cx).1 == marks); e.typed(cx, "c"); assert!(e.sem(cx).1.is_empty(), "another name now");
 }
+/// What a type is made of and what is made of it, in the tree Call Hierarchy has; an engine without it says so.
+#[gpui_kit::test]
+fn a_types_hierarchy_opens_both_ways(cx: &mut TestAppContext) {
+    let e = ed_with(cx, "types", "a.py", "class Dog: pass\n", json!({"typeHierarchyProvider": true}), json!({}));
+    let ty = |n: &str, l: u32| json!({"name": n, "kind": 5, "uri": crate::core::lsp::uri_of(&e.path), "range": edit_at(0, 1, "")["range"], "selectionRange": {"start": {"line": l, "character": 0}, "end": {"line": l, "character": 1}}});
+    std::fs::write(e.dir.join("answers.json"), json!({"textDocument/prepareTypeHierarchy": [ty("Dog", 0)], "typeHierarchy/subtypes": {"in": [[ty("Puppy", 1)], []]}, "typeHierarchy/supertypes": [ty("Animal", 0)]}).to_string()).unwrap();
+    caret_to(cx, e.h, &e.ws, &e.path, 7); cx.update_window(e.h, |_, window, cx| e.ws.update(cx, |w, cx| w.run_keymap_action("TypeHierarchy", window, cx))).unwrap();
+    let names = |cx: &mut TestAppContext| cx.read(|cx| e.ws.read(cx).lang.calls.as_ref().map(|c| c.rows.iter().map(|r| r.item["name"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>()).unwrap_or_default());
+    e.wait(cx, "what is made of it", |_, cx| names(cx) == ["Dog", "Puppy"]); click(cx, e.h, "ch-outgoing"); e.wait(cx, "what it is made of", |_, cx| names(cx) == ["Dog", "Animal"]);
+    click(cx, e.h, "ch-row-1"); assert!(cx.read(|cx| e.ws.read(cx).overlay.is_none()));
+}
+/// Search Everywhere has the engine's names after Tern's own, each place once, and a chosen row stays the chosen one.
+#[gpui_kit::test]
+fn the_engines_symbols_are_in_search(cx: &mut TestAppContext) {
+    const M: &str = "workspace/symbol"; let e = ed_with(cx, "wsym", "a.py", "class Widget:\n    pass\n", json!({"workspaceSymbolProvider": true}), json!({}));
+    let sym = |n: &str, k: u32, p: &str, l: u32| json!({"name": n, "kind": k, "containerName": "Widget", "location": {"uri": crate::core::lsp::uri_of(p), "range": {"start": {"line": l, "character": 0}, "end": {"line": l, "character": 1}}}});
+    std::fs::write(e.dir.join("answers.json"), json!({M: [sym("Widget", 5, &e.path, 0), sym("widget_size", 8, &e.path, 1), sym("WidgetLib", 5, "/lib/w.py", 4)]}).to_string()).unwrap();
+    cx.update_window(e.h, |_, window, cx| e.ws.update(cx, |w, cx| w.run_keymap_action("SearchEverywhere", window, cx))).unwrap(); frame(cx, e.h); e.typed(cx, "Widget");
+    let rows = |cx: &mut TestAppContext| cx.read(|cx| e.ws.read(cx).overlay.as_ref().unwrap().sr.rows.iter().map(|r| (r.title.clone(), r.sub.clone())).collect::<Vec<_>>());
+    let row = |a: &str, b: &str| (a.to_string(), b.to_string()); let want = [row("Widget", "class · a.py:1"), row("widget_size", "property in Widget · a.py:2"), row("WidgetLib", "class in Widget · /lib/w.py:5")];
+    e.wait(cx, "all of them", |_, cx| rows(cx) == want); assert_eq!(e.log(&format!("ask:{M}")), 1, "asked once, when typing paused");
+    cx.update_window(e.h, |_, window, cx| e.ws.update(cx, |w, cx| { w.overlay.as_mut().unwrap().tab = "classes".into(); w.search_start(cx); let _ = window; })).unwrap(); e.wait(cx, "only types", |_, cx| rows(cx).iter().map(|r| r.0.as_str()).eq(["Widget", "WidgetLib"]));
+    cx.update_window(e.h, |_, window, cx| e.ws.update(cx, |w, cx| { w.overlay.as_mut().unwrap().tab = "symbols".into(); w.search_start(cx); let _ = window; })).unwrap(); e.wait(cx, "only the others", |_, cx| rows(cx).iter().map(|r| r.0.as_str()).eq(["widget_size"]));
+}

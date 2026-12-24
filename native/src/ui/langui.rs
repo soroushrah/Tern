@@ -58,19 +58,20 @@ pub struct LangUi {
     pub rt_ask: Vec<lsp::RtChange>, rt_at: Option<std::time::Instant>, rt_rev: u64, rt_pending: bool, pub rt_later: HashMap<String, Option<String>>,
 }
 
-/// (0.9.1) Call Hierarchy: one row of its tree (a function, its depth, whether it is open, the calls it stands for).
+/// (0.9.1) Call Hierarchy: one row of its tree (a function, its depth, whether it is open, the calls it stands for); (0.18.2) Type
+/// Hierarchy is the same tree of types (`types`; `incoming`: what is made of it, else what it is made of).
 #[derive(Clone, Debug)]
 pub struct CallRow { pub id: u64, pub item: Value, pub depth: usize, pub open: bool, pub loading: bool, pub leaf: bool,
     /// incoming: where this caller calls its parent (in its own file); outgoing: where the parent calls it
     pub from: Vec<Value> }
-pub struct CallTree { pub incoming: bool, pub roots: Vec<Value>, pub rows: Vec<CallRow>, pub srv: Arc<lsp::Server>, next: u64, pub name: String }
+pub struct CallTree { pub types: bool, pub incoming: bool, pub roots: Vec<Value>, pub rows: Vec<CallRow>, pub srv: Arc<lsp::Server>, next: u64, pub name: String }
 impl CallTree {
     fn row(&mut self, item: Value, depth: usize, from: Vec<Value>) -> CallRow { self.next += 1; CallRow { id: self.next, item, depth, open: false, loading: false, leaf: false, from } }
     /// Its roots again, for the other direction (Incoming / Outgoing Calls).
     fn reset(&mut self, incoming: bool) { self.incoming = incoming; let roots = self.roots.clone(); self.rows = vec![]; for r in roots { let x = self.row(r, 0, vec![]); self.rows.push(x); } }
 }
 /// A server's SymbolKind as File Structure's letters name it.
-fn sym_kind(k: u64) -> &'static str { match k { 5 => "class", 6 | 9 => "method", 10 => "enum", 11 => "interface", 12 => "function", 13 | 14 => "constant", 7 | 8 => "property", 2 => "mod", 23 => "struct", _ => "function" } }
+pub fn sym_kind(k: u64) -> &'static str { match k { 5 => "class", 6 | 9 => "method", 10 => "enum", 11 => "interface", 12 => "function", 13 | 14 => "constant", 7 | 8 => "property", 2 => "mod", 23 => "struct", _ => "function" } }
 
 /// One letter for a kind (File Structure, breadcrumbs), as editors mark them.
 fn kind_letter(k: &str) -> (&'static str, u32) {
@@ -679,26 +680,27 @@ impl Workspace {
     /// (Incoming Calls) or what it calls (Outgoing Calls), each level opened by a tap, a tap on a row goes there. Asked
     /// of the file's language helper (`textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`,
     /// `outgoingCalls`); a project on another machine: its helper there.
-    pub fn call_hierarchy(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn hierarchy(&mut self, types: bool, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let Some(info) = lsp::lang_info(path) else { self.flash("No language helper for this file: no call hierarchy here (see Settings → Language servers)", cx); return };
-        let Some(soon) = self.lsp.soon_for(&root, path, "textDocument/prepareCallHierarchy", &self.lsp_tx) else { self.flash("The language helper is not running for this file (see the status bar)", cx); return };
+        let Some(info) = lsp::lang_info(path) else { self.flash("No language helper for this file", cx); return };
+        let (method, cap, what) = if types { ("textDocument/prepareTypeHierarchy", "typeHierarchyProvider", "type hierarchy") } else { ("textDocument/prepareCallHierarchy", "callHierarchyProvider", "call hierarchy") };
+        let Some(soon) = self.lsp.soon_for(&root, path, method, &self.lsp_tx) else { self.flash("The language helper is not running for this file (see the status bar)", cx); return };
         let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
         let pos = lsp_pos(&text, off); let (t, p) = (crate::ui::lspui::text_now(&text), path.to_string());
         let ask = cx.background_spawn(async move {
             let Some(srv) = soon.get().await else { return Err("The language helper did not start".to_string()) };
-            if !srv.can("callHierarchyProvider") { return Err(format!("{} has no call hierarchy", srv.label)) }
-            let v = srv.ask(&p, info.lang_id, &t, "textDocument/prepareCallHierarchy", json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}})).await?;
+            if !srv.can(cap) { return Err(format!("{} has no {what}", srv.label)) }
+            let v = srv.ask(&p, info.lang_id, &t, method, json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}})).await?;
             Ok((srv, v.as_array().cloned().unwrap_or_default()))
         });
         cx.spawn_in(window, async move |w, cx| {
             let r = ask.await;
             let _ = w.update_in(cx, |w, window, cx| match r {
                 Err(e) => w.flash(&e, cx),
-                Ok((_, items)) if items.is_empty() => w.flash("No function here: put the cursor on a function or method name", cx),
+                Ok((_, items)) if items.is_empty() => w.flash(if types { "No type here: put the cursor on a class or type name" } else { "No function here: put the cursor on a function or method name" }, cx),
                 Ok((srv, items)) => {
                     let name = items[0]["name"].as_str().unwrap_or("").to_string();
-                    let mut tree = CallTree { incoming: true, roots: items, rows: vec![], srv, next: 0, name };
+                    let mut tree = CallTree { types, incoming: true, roots: items, rows: vec![], srv, next: 0, name };
                     tree.reset(true);
                     w.lang.calls = Some(tree);
                     w.open_overlay("callhier", window, cx);
@@ -729,8 +731,8 @@ impl Workspace {
             c.rows.drain(i + 1..end); c.rows[i].open = false; self.redraw(OVER, cx); return
         }
         c.rows[i].loading = true;
-        let (srv, incoming, id) = (c.srv.clone(), c.incoming, r.id);
-        let rx = srv.request(if incoming { "callHierarchy/incomingCalls" } else { "callHierarchy/outgoingCalls" }, json!({"item": r.item}));
+        let (srv, incoming, id, types) = (c.srv.clone(), c.incoming, r.id, c.types);
+        let rx = srv.request(match (types, incoming) { (false, true) => "callHierarchy/incomingCalls", (false, false) => "callHierarchy/outgoingCalls", (true, true) => "typeHierarchy/subtypes", (true, false) => "typeHierarchy/supertypes" }, json!({"item": r.item}));
         cx.spawn(async move |w, cx| {
             let got = rx.await;
             let _ = w.update(cx, |w, cx| {
@@ -741,7 +743,7 @@ impl Workspace {
                 c.rows[i].loading = false;
                 let list = match got { Ok(Ok(v)) => v.as_array().cloned().unwrap_or_default(), Ok(Err(e)) => { w.flash(&e, cx); return } Err(_) => vec![] };
                 let depth = c.rows[i].depth + 1;
-                let kids: Vec<CallRow> = list.into_iter().filter_map(|x| { let it = x[if incoming { "from" } else { "to" }].clone(); if it.is_null() { return None } let from = x["fromRanges"].as_array().cloned().unwrap_or_default(); Some((it, from)) }).collect::<Vec<_>>().into_iter().map(|(it, from)| c.row(it, depth, from)).collect();
+                let kids: Vec<CallRow> = list.into_iter().filter_map(|x| { let it = if types { x.clone() } else { x[if incoming { "from" } else { "to" }].clone() }; if it.is_null() { return None } let from = x["fromRanges"].as_array().cloned().unwrap_or_default(); Some((it, from)) }).collect::<Vec<_>>().into_iter().map(|(it, from)| c.row(it, depth, from)).collect();
                 if kids.is_empty() { c.rows[i].leaf = true; } else { c.rows[i].open = true; }
                 let at = i + 1; c.rows.splice(at..at, kids);
                 w.redraw(OVER, cx);
@@ -766,11 +768,11 @@ impl Workspace {
     fn calls_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         let Some(c) = self.lang.calls.as_ref() else { return div().into_any_element() };
-        let incoming = c.incoming;
+        let (incoming, types) = (c.incoming, c.types);
         let seg = |id: &'static str, label: &'static str, on: bool, inc: bool| div().id(id).relative().child(probe(id)).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM)
             .when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(label).on_click(cx.listener(move |w, _, _, cx| w.calls_direction(inc, cx)));
-        let ways = div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2).child(seg("ch-incoming", "Incoming Calls", incoming, true)).child(seg("ch-outgoing", "Outgoing Calls", !incoming, false));
-        let (title, empty) = (format!("Call Hierarchy — {}", c.name), c.rows.iter().all(|r| r.leaf) && c.rows.len() == c.roots.len());
+        let ways = div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2).child(seg("ch-incoming", if types { "Subtypes" } else { "Incoming Calls" }, incoming, true)).child(seg("ch-outgoing", if types { "Supertypes" } else { "Outgoing Calls" }, !incoming, false));
+        let (title, empty) = (format!("{} Hierarchy — {}", if types { "Type" } else { "Call" }, c.name), c.rows.iter().all(|r| r.leaf) && c.rows.len() == c.roots.len());
         let tt = *t;
         let rows = long_column("ch-list", c.rows.len(), 30., cx.processor(move |w: &mut Workspace, i: usize, _window, cx| {
             let t = &tt; let sel = w.overlay.as_ref().map(|o| o.sel).unwrap_or(0);
@@ -800,8 +802,7 @@ impl Workspace {
                 .child(ways)
                 .child(kbd(t, "esc")))
             .child(rows)
-            .when(empty, |d| d.child(div().px(px(16.)).pb(px(12.)).text_size(px(13.)).text_color(t.mu).child(if incoming { "Nothing calls it (that the language helper knows of)." } else { "It calls nothing (that the language helper knows of)." })))
-            .child(div().px(px(16.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.)).text_color(t.fa).child(if incoming { "▸ opens who calls that one · a tap on a row goes to the call" } else { "▸ opens what that one calls · a tap on a row goes to the function" }))
+            .when(empty, |d| d.child(div().px(px(16.)).pb(px(12.)).text_size(px(13.)).text_color(t.mu).child(match (types, incoming) { (false, true) => "Nothing calls it.", (false, false) => "It calls nothing.", (true, true) => "Nothing is made of it.", (true, false) => "It is made of nothing else." })))
             .into_any_element()
     }
 

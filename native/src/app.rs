@@ -140,6 +140,7 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         run("Go to Type Declaration", "GotoTypeDeclaration"),
         run("Find Usages", "FindUsages"),
         run("Call Hierarchy", "CallHierarchy"),
+        run("Type Hierarchy", "TypeHierarchy"),
         run("Go to Test", "GotoTest"),
         MenuItem::separator(),
         run("Toggle Bookmark", "ToggleBookmark"),
