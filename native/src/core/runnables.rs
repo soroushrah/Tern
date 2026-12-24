@@ -409,7 +409,7 @@ fn go_tasks(root: &Path) -> Found {
         v.push(g(format!("Test all packages{at}"), format!("{cd}go test ./...")));
         v.push(g(format!("Build all packages{at}"), format!("{cd}go build ./...")));
         v.push(g(format!("Vet{at}"), format!("{cd}go vet ./...")));
-        if [".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json"].iter().any(|f| m.join(f).is_file() || root.join(f).is_file()) || on_path("golangci-lint") { v.push(g(format!("Lint (golangci-lint){at}"), format!("{cd}golangci-lint run"))); }
+        if super::golint::CONFIGS.iter().any(|f| m.join(f).is_file() || root.join(f).is_file()) || on_path("golangci-lint") { v.push(g(format!("Lint (golangci-lint){at}"), format!("{cd}golangci-lint run"))); }
     }
     v
 }

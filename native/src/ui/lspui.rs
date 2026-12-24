@@ -27,15 +27,17 @@ pub fn lsp_pos(text: &Rope, offset: usize) -> lsp_types::Position {
     lsp_types::Position { line: row as u32, character: (text.offset_to_offset_utf16(offset) - text.offset_to_offset_utf16(ls)) as u32 }
 }
 /// The editor's text of now, for its engines (the copy is made off the window's thread).
-pub fn text_now(text: &Rope) -> lsp::Text { let t = text.clone(); lsp::Text::later(move || t.to_string()) }
+pub fn text_now(text: &Rope) -> lsp::Text { lsp::Text::of(text) }
 /// The byte offset of a server's position (UTF-16 columns); past a line's end: its end.
 pub fn lsp_offset(text: &Rope, p: &lsp_types::Position) -> usize {
     if p.line as usize >= text.lines_len() { return text.len() }
     let (ls, le) = (text.line_start_offset(p.line as usize), text.line_end_offset(p.line as usize));
     text.offset_utf16_to_offset(text.offset_to_offset_utf16(ls) + p.character as usize).clamp(ls, le)
 }
+/// An engine's answer with more edits than this in one file goes in as one.
+const MANY_EDITS: usize = 60;
 /// A server's position as the editor counts it (characters).
-fn editor_pos(text: &Rope, p: &lsp_types::Position) -> lsp_types::Position { text.offset_to_position(lsp_offset(text, p)) }
+pub(crate) fn editor_pos(text: &Rope, p: &lsp_types::Position) -> lsp_types::Position { text.offset_to_position(lsp_offset(text, p)) }
 pub(crate) fn as_spots(l: Vec<Place>) -> Vec<Spot> { l.into_iter().map(|p| (p.path, p.line, p.col)).collect() }
 
 /// One open editor's provider: completion, hover and definitions from its language's server (asked for each time:
@@ -205,9 +207,9 @@ impl Workspace {
         self.lang_setup();
         let info = lsp::lang_info(path);
         // started now (diagnostics come), told the file's text
-        if let (Some(info), Some(srv)) = (info, info.and_then(|_| self.lsp.server(&root, path, &self.lsp_tx))) { srv.sync(path, info.lang_id, &state.read(cx).text().to_string()); }
+        if let (Some(info), Some(srv)) = (info, info.and_then(|_| self.lsp.server(&root, path, &self.lsp_tx))) { srv.sync(path, info.lang_id, &text_now(state.read(cx).text())); }
         // and the project's other servers for it (Laravel LSP): they hear the file too
-        for x in self.lsp.extras(&root, path, &self.lsp_tx) { if let Some(i) = info { x.sync(path, i.lang_id, &state.read(cx).text().to_string()); } }
+        for x in self.lsp.extras(&root, path, &self.lsp_tx) { if let Some(i) = info { x.sync(path, i.lang_id, &text_now(state.read(cx).text())); } }
         self.lang.hints_on.set(self.saved.settings.inlay_hints);
         let p = Rc::new(Provider { hub: self.lsp.clone(), tx: self.lsp_tx.clone(), root, own: self.worktree_at(path), path: path.to_string(), lang_id: info.map(|i| i.lang_id), seen: self.go.seen.clone(), ws: cx.weak_entity(),
             hints: self.lang.hints_on.clone(), state: state.downgrade(), hint_rows: Default::default() });
@@ -273,17 +275,19 @@ impl Workspace {
     /// A server's edits applied to an open editor (one undo; the cursor stays on its text). How many were applied.
     pub fn edit_buffer(&mut self, path: &str, edits: &[lsp_types::TextEdit], window: &mut Window, cx: &mut Context<Self>) -> usize {
         let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) else { return 0 };
-        st.update(cx, |s, cx| {
-            let text = s.text().clone(); let cur = s.cursor();
-            // from the end back, several at one place in the server's order (lsp_files::edit_order)
-            let keep = lsp_files::edit_order(edits.iter().map(|e| (lsp_offset(&text, &e.range.start), lsp_offset(&text, &e.range.end), e.new_text.as_str())).collect());
-            let shift: isize = keep.iter().filter(|(_, b, _)| *b <= cur).map(|(a, b, t)| t.len() as isize - (b - a) as isize).sum();
-            let as_editor: Vec<lsp_types::TextEdit> = keep.iter().map(|(a, b, t)| lsp_types::TextEdit { range: lsp_types::Range { start: text.offset_to_position(*a), end: text.offset_to_position(*b) }, new_text: t.to_string() }).collect();
-            s.apply_lsp_edits(&as_editor, window, cx);
-            let c = (cur as isize + shift).max(0) as usize; let c = c.min(s.text().len());
-            s.set_selected_range(c..c, cx);
-            keep.len()
-        })
+        let (text, cur) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
+        // from the end back, several at one place in the server's order (lsp_files::edit_order)
+        let mut keep: Vec<(std::ops::Range<usize>, String)> = lsp_files::edit_order(edits.iter().map(|e| (lsp_offset(&text, &e.range.start), lsp_offset(&text, &e.range.end), e.new_text.as_str())).collect()).into_iter().map(|(a, b, t)| (a..b, t.to_string())).collect();
+        if keep.is_empty() { return 0 }
+        let shift: isize = keep.iter().filter(|(r, _)| r.end <= cur).map(|(r, t)| t.len() as isize - r.len() as isize).sum(); let n = keep.len();
+        // (0.18.2) one ⌘Z takes all of it back (ui/edits.rs); a whole file reformatted: one edit from the first place to the last
+        if n > MANY_EDITS {
+            let (from, to) = (keep[n - 1].0.start, keep.iter().map(|k| k.0.end).max().unwrap_or(0)); let mut new = text.slice(from..to).to_string();
+            for (r, t) in &keep { new.replace_range(r.start - from..r.end - from, t); } keep = vec![(from..to, new)];
+        }
+        let mut act = crate::ui::edits::Act::start(&st, cx); act.edits(&keep, window, cx);
+        st.update(cx, |s, cx| { let c = ((cur as isize + shift).max(0) as usize).min(s.text().len()); s.set_selected_range(c..c, cx); });
+        self.act_done(act, cx); n
     }
     /// Keep the server's copy in step after an edit (cheap: only when the text changed), and on save.
     pub fn lsp_changed(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -293,20 +297,17 @@ impl Workspace {
         let key_root = self.project().map(|p| format!("{}::", p.root)).unwrap_or_default();
         let others: Vec<Arc<lsp::Server>> = self.lsp.servers.lock().unwrap().iter().filter(|(k, s)| k.starts_with(&key_root) && s.group != info.group && s.has(path)).map(|x| x.1.clone()).collect();
         let all: Vec<Arc<lsp::Server>> = self.lsp.server_of(path).into_iter().chain(others).collect();
-        // (the text is only copied when a server is told)
         if all.is_empty() { return }
-        let text = d.state.read(cx).text().to_string();
-        for s in all { s.sync(path, info.lang_id, &text); }
+        // (the server's copy shares its pieces with the editor's text: only what this key changed is read and sent. One that wants the
+        // whole text at each change gets it off the window's thread; an older text never comes after a newer one, `Text`)
+        let text = text_now(d.state.read(cx).text());
+        for s in all { if s.incremental() { s.sync(path, info.lang_id, &text); } else { let (p, t) = (path.to_string(), text.clone()); cx.background_executor().spawn(async move { s.sync(&p, info.lang_id, &t); }).detach(); } }
     }
     pub fn on_lsp(&mut self, ev: Event, cx: &mut Context<Self>) {
         match ev {
             Event::Diagnostics(uri, diags) => {
                 let path = lsp::path_of(&uri);
-                // the server counts columns in UTF-16, the editor in characters
-                // every server's problems for the file (two for a Laravel project's PHP)
-                let _ = diags; let all = self.lsp.file_diags(&path);
-                if let Some(d) = self.editors.docs.get(&path) { d.state.update(cx, |s, cx| { let text = s.text().clone(); if let Some(set) = s.diagnostics_mut() { set.clear(); for mut x in all { x.range.start = editor_pos(&text, &x.range.start); x.range.end = editor_pos(&text, &x.range.end); set.push(x); } } cx.notify(); }); }
-                self.lsp_diag.insert(path, 0);
+                let _ = diags; self.show_problems(&path, cx); return
             }
             Event::Status(key, label, st) => {
                 // a server (started again) runs: every open file of its project and language is opened in it, so
@@ -315,24 +316,24 @@ impl Workspace {
                     let srv = self.lsp.servers.lock().unwrap().get(&key).cloned();
                     if let (Some((root, _, group)), Some(srv)) = (crate::core::lsp_project::parts(&key), srv) {
                         let pre = format!("{}/", root.trim_end_matches('/'));
-                        for (p, d) in self.editors.docs.iter().filter(|(p, _)| p.starts_with(&pre)) { let Some(own) = lsp::lang_info(p) else { continue }; let at = crate::core::lsp_project::known(own.group, root, p); if crate::core::lsp_project::name(root, &at, group) != key { continue } if let Some(i) = Some(own).filter(|i| i.group == group).or_else(|| lsp::extra_info(&at, p).into_iter().find(|i| i.group == group)) { srv.sync(p, i.lang_id, &d.state.read(cx).text().to_string());
+                        for (p, d) in self.editors.docs.iter().filter(|(p, _)| p.starts_with(&pre)) { let Some(own) = lsp::lang_info(p) else { continue }; let at = crate::core::lsp_project::known(own.group, root, p); if crate::core::lsp_project::name(root, &at, group) != key { continue } if let Some(i) = Some(own).filter(|i| i.group == group).or_else(|| lsp::extra_info(&at, p).into_iter().find(|i| i.group == group)) { srv.sync(p, i.lang_id, &text_now(d.state.read(cx).text()));
                             // (0.9.1) its inlay hints, now that it runs
                             if lsp::lang_info(p).is_some_and(|i| i.group == group) { d.state.update(cx, |s, cx| s.refresh(cx)); } } }
                     }
                 }
-                let runs = st == Status::Running; if matches!(st, Status::Missing(_)) { self.inst_missing(&key, cx); } if st == Status::Stopped { self.lsp_status.remove(&key); } else { self.lsp_status.insert(key, (label, st)); }
+                let runs = st == Status::Running; if matches!(st, Status::Missing(_)) { self.inst_missing(&key, cx); } if !matches!(st, Status::Running | Status::Starting) { self.says_ended(&key); } if st == Status::Stopped { self.lsp_status.remove(&key); } else { self.lsp_status.insert(key, (label, st)); }
                 // Settings' list shows the change
                 self.inst_list_old();
                 if runs { self.sem_again(None, cx); }
+                // (the status bar, the question over the editor, the helpers' menu and Settings: nothing else shows it)
+                self.redraw(crate::ui::parts::STATUS.and(crate::ui::parts::CENTER).and(crate::ui::parts::OVER), cx); return
             }
             // a server asks the editor to change files (a quick fix's command)
-            Event::ApplyEdit(edit, reply) => { self.lang.edits.push(crate::ui::langui::HelperEdit { edit, said: "", then: Box::new(move |r, _, _| reply.applied(r.err().as_deref())) }); Self::helpers_soon(cx); }
+            Event::ApplyEdit(edit, reply) => { self.lang.edits.push(crate::ui::langui::HelperEdit { edit, said: String::new(), then: Box::new(move |r, _, _| reply.applied(r.err().as_deref())) }); Self::helpers_soon(cx); }
             // (0.18.2) a page or a file it asks to show (ui/langui.rs, helpers_now)
             Event::Show(p, reply) => { self.lang.shows.push((p, reply)); Self::helpers_soon(cx); }
-            // (its messages and how far it is are kept: Hub::said, Hub::message, Hub::reading. A question with choices is answered
-            // here as closed until the window shows them)
-            Event::Said(id) => { self.lsp.answer(id, None); return }
-            Event::Reading(_) => { self.redraw(crate::ui::parts::STATUS, cx); return }
+            Event::Said(id) => { self.helper_said(id, cx); return }
+            Event::Reading => { self.redraw(crate::ui::parts::STATUS, cx); return }
             Event::Refresh(key, what) => {
                 let g = self.lsp.servers.lock().unwrap().get(&key).cloned();
                 if let Some(s) = g { if what == "inlayHint" { for (p, d) in self.editors.docs.iter() { if s.has(p) { d.state.update(cx, |s, cx| s.refresh(cx)); } } } else { self.sem_again(Some(&s), cx); } }

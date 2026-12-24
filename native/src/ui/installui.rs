@@ -275,7 +275,7 @@ impl Workspace {
         let options = self.inst_options(t, &root, &list, &hit, window, cx); if !options.is_empty() { out.push(head("Editing")); out.extend(options); }
         let used: HashSet<&str> = self.editors.docs.keys().filter_map(|p| crate::core::lsp::lang_info(p)).filter_map(|i| lang_of_group(i.group)).collect();
         let mut any = false;
-        for (kinds, title) in [(&["language", "runtime"][..], "Languages"), (&["debugger"], "Debuggers"), (&["formatter"], "Formatters"), (&["database"], "Databases"), (&["browser"], "Claude's browser")] {
+        for (kinds, title) in [(&["language", "runtime"][..], "Languages"), (&["debugger"], "Debuggers"), (&["formatter"], "Formatters, linters"), (&["database"], "Databases"), (&["browser"], "Claude's browser")] {
             let mut rows: Vec<&Value> = list.iter().filter(|r| kinds.contains(&text(r, "kind")) && hit(&format!("{} {} {} {title} {}", text(r, "language"), text(r, "label"), text(r, "id"), text(r, "from")))).collect();
             // the languages of the open files first
             rows.sort_by_key(|r| !used.contains(text(r, "lang"))); if rows.is_empty() { continue }

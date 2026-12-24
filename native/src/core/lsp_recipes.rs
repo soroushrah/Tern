@@ -120,6 +120,13 @@ const GO_SDK: &[Asset] = &[
     Asset { os: "linux", arch: "aarch64", url: "https://go.dev/dl/go1.27.5.linux-arm64.tar.gz", sha256: "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb", pack: Pack::TarGz, bin: "go/bin/go" },
     Asset { os: "linux", arch: "x86_64", url: "https://go.dev/dl/go1.27.5.linux-amd64.tar.gz", sha256: "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91", pack: Pack::TarGz, bin: "go/bin/go" },
 ];
+/// (0.18.2) golangci-lint, for projects with its config (core/golint.rs).
+const GOLANGCI: &[Asset] = &[
+    Asset { os: "macos", arch: "aarch64", url: "https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-darwin-arm64.tar.gz", sha256: "8f3104e0d219eab74e020263cc3b7a19f5b8868bbf4778ccce2eaaa86bfe5bcf", pack: Pack::TarGz, bin: "golangci-lint-2.16.0-darwin-arm64/golangci-lint" },
+    Asset { os: "macos", arch: "x86_64", url: "https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-darwin-amd64.tar.gz", sha256: "7710ab59de86192b35ec8426689c2f872a76ee4bd9bb32d1b5250a46bcdbe073", pack: Pack::TarGz, bin: "golangci-lint-2.16.0-darwin-amd64/golangci-lint" },
+    Asset { os: "linux", arch: "aarch64", url: "https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-linux-arm64.tar.gz", sha256: "528fd13315d32c624407cbd1f8e0193cbb469c3911ff5c998fbc5a40091e1066", pack: Pack::TarGz, bin: "golangci-lint-2.16.0-linux-arm64/golangci-lint" },
+    Asset { os: "linux", arch: "x86_64", url: "https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-linux-amd64.tar.gz", sha256: "9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758", pack: Pack::TarGz, bin: "golangci-lint-2.16.0-linux-amd64/golangci-lint" },
+];
 /// (0.18.2) What Django's own code does not say about its models, for Pyrefly and ty: given to them, never put into the project.
 const DJANGO_STUBS: &[Asset] = &[
     Asset { os: "", arch: "", url: "https://files.pythonhosted.org/packages/04/47/9da25128418f78b87bffc5559340391d4377a9e9de6b4177794306828d1a/django_stubs-6.1.3-py3-none-any.whl", sha256: "e23bc1b9e700817d1f369bfea62016c55c1d9ad7bc9ba73d3a21fc2008797816", pack: Pack::Zip, bin: "django-stubs/__init__.pyi" },
@@ -152,10 +159,11 @@ pub const RECIPES: &[Recipe] = &[
     Recipe { id: "yaml-ls", group: "yaml", language: "YAML", label: "YAML language server", bins: &[("yaml-language-server", &["--stdio"])], install: Install::Npm(&["yaml-language-server@1.25.0"]), runtime: Some(NODE), note: "under 0.2 GB" },
     Recipe { id: "bash-ls", group: "sh", language: "Bash / Shell", label: "Bash language server", bins: &[("bash-language-server", &["start"])], install: Install::Npm(&["bash-language-server@5.8.1"]), runtime: Some(NODE), note: "under 0.1 GB" },
 ];
-/// (0.18.2) What an engine works with that is no engine: Go itself, Django's types.
+/// (0.18.2) What an engine works with that is no engine: Go itself, Django's types; and what works beside one after a save.
 pub const PARTS: &[Recipe] = &[
     Recipe { id: "go-sdk", group: "go-sdk", language: "Go", label: "Go", bins: &[("go", &["version"])], install: Install::Download(GO_SDK), runtime: None, note: "" },
     Recipe { id: "django-stubs", group: "django-stubs", language: "Django", label: "Django types", bins: &[], install: Install::Download(DJANGO_STUBS), runtime: None, note: "" },
+    Recipe { id: "golangci-lint", group: super::golint::GROUP, language: "Go", label: "golangci-lint", bins: &[("golangci-lint", &["run"])], install: Install::Download(GOLANGCI), runtime: None, note: "" },
 ];
 /// What setting a group's helper up downloads, as the question says it: every one is asked first (0.18.2).
 pub fn download_words(group: &str) -> Option<String> {

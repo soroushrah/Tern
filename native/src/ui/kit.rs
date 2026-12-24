@@ -2,10 +2,19 @@
 use crate::theme::{Theme, SANS};
 use gpui_kit::{div, svg, AnyElement, Hsla, IntoElement, ParentElement, SharedString, Styled};
 
-static ZOOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f800000); // 1.0
+#[cfg(not(test))] static ZOOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f800000); // 1.0
+// (tests: each its own, as they run side by side: one that zooms moved the others' windows)
+#[cfg(test)] thread_local! { static ZOOM_HERE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) }; }
 /// The interface size (Settings → Interface size), like today's web view zoom: every size goes through it.
-pub fn set_zoom(z: f32) { ZOOM.store(z.clamp(0.7, 2.0).to_bits(), std::sync::atomic::Ordering::Relaxed); }
-pub fn zoom() -> f32 { f32::from_bits(ZOOM.load(std::sync::atomic::Ordering::Relaxed)) }
+pub fn set_zoom(z: f32) {
+    let z = z.clamp(0.7, 2.0);
+    #[cfg(not(test))] ZOOM.store(z.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)] ZOOM_HERE.with(|h| h.set(z));
+}
+pub fn zoom() -> f32 {
+    #[cfg(not(test))] { f32::from_bits(ZOOM.load(std::sync::atomic::Ordering::Relaxed)) }
+    #[cfg(test)] { ZOOM_HERE.with(|h| h.get()) }
+}
 pub fn px(v: f32) -> gpui_kit::Pixels { gpui_kit::px(v * zoom()) }
 thread_local! { static VIEW_W: std::cell::Cell<gpui_kit::Pixels> = const { std::cell::Cell::new(gpui_kit::px(100000.)) }; }
 /// The window's width, set at the start of every frame (popups size themselves to it).

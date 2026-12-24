@@ -51,7 +51,7 @@ pub struct View { pub kind: crate::core::filetypes::Kind, pub size: Option<u64>,
 /// Each edit of a file's text, with the text before it (what is kept about its lines moves along).
 fn edits_of(path: &str, state: &Entity<EditorState>, cx: &mut Context<Workspace>) -> Subscription {
     let (p, mut last) = (path.to_string(), state.read(cx).text().clone());
-    cx.subscribe(state, move |w: &mut Workspace, _, ev: &gpui_component::input::InputEditsEvent, _| w.run_edits(&p, &mut last, ev))
+    cx.subscribe(state, move |w: &mut Workspace, _, ev: &gpui_component::input::InputEditsEvent, cx| { w.problems_move(&p, &last, ev, cx); w.run_edits(&p, &mut last, ev) })
 }
 impl Editors {
     /// The document for a file, opened (read from disk) the first time.
@@ -115,7 +115,7 @@ impl Editors {
     /// other machine, a choice in the bar).
     fn told(&self, path: &str, cx: &App) {
         let (Some(h), Some(d), Some(info)) = (self.lsp.as_ref(), self.docs.get(path), crate::core::lsp::lang_info(path)) else { return };
-        if let Some(s) = h.server_of(path).filter(|s| s.has(path)) { s.sync(path, info.lang_id, &d.state.read(cx).text().to_string()); }
+        if let Some(s) = h.server_of(path).filter(|s| s.has(path)) { s.sync(path, info.lang_id, &crate::ui::lspui::text_now(d.state.read(cx).text())); }
     }
     pub fn save(&mut self, path: &str, cx: &App) -> Result<(), String> {
         let Some(d) = self.docs.get_mut(path) else { return Ok(()) };

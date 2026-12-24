@@ -66,6 +66,7 @@ pub mod lsp_ask;
 pub mod lsp_project;
 pub mod lsp_edit;
 pub mod installs;
+pub mod golint;
 pub mod textfind;
 pub mod indent;
 pub mod editx;

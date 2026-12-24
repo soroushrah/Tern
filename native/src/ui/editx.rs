@@ -341,7 +341,7 @@ impl Workspace {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let Some(info) = crate::core::lsp::lang_info(path) else { self.flash("No language server for this file (see Settings ⌘,)", cx); return };
         let Some(srv) = self.lsp.server(&root, path, &self.lsp_tx) else { self.flash(if crate::core::remote::is_remote(&root) { "The language server is starting on the other machine…" } else { "The language server is starting… try again in a moment" }, cx); return };
-        let text = st.read(cx).text().clone(); srv.sync(path, info.lang_id, &text.to_string());
+        let text = st.read(cx).text().clone(); srv.sync(path, info.lang_id, &crate::ui::lspui::text_now(&text));
         let p_sent = (path.to_string(), text.to_string());
         let end = crate::ui::lspui::lsp_pos(&text, text.len());
         let rx = srv.request("textDocument/codeAction", json!({"textDocument": {"uri": crate::core::lsp::uri_of(path)}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": end.line, "character": end.character}}, "context": {"diagnostics": [], "only": ["source.organizeImports"], "triggerKind": 1}}));

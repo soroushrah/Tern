@@ -73,6 +73,7 @@ pub const PARTS: &[Part] = &[
     part("prettier", "prettier", Formatter, "Prettier", "3.10.3", "12 MB on disk", "npm: Prettier", "MIT"),
     part("pint", "php", Formatter, "Laravel Pint", "1", "under 20 MB", "Composer: Laravel", "MIT"),
     part("rustfmt", "rs", Formatter, "rustfmt", "stable", "under 10 MB", "Your rustup", "MIT, Apache-2.0"),
+    part("golangci-lint", "go", Formatter, "golangci-lint", "2.16.0", "15 MB", "GitHub: golangci", "GPL-3.0"),
     part("duckdb", "duckdb", Database, "DuckDB", super::db::duckget::VERSION, "28 MB", "GitHub: DuckDB", "MIT"),
     part("oracle", "oracle", Database, "Oracle Instant Client", "basic light", "48 MB", "oracle.com", "Oracle Free Distribution"),
     part("browser", "browser", Browser, "Chromium with Playwright", super::browser::PLAYWRIGHT_VERSION, "about 200 MB", "npm and Microsoft's Playwright", "Apache-2.0, BSD-3-Clause"),
@@ -292,6 +293,7 @@ pub fn list(root: &str, java_home: &str) -> Value {
             Language => { let u = of(&used, "id", p.id); let y = yours(&u["found"]); add_report(&mut v, &u); y }
             Debugger => { let id = super::dap_adapters::ADAPTERS.iter().find(|a| a.recipe.id == p.id).map_or("", |a| a.id); yours(&of(&debug, "id", id)["found"]) }
             Runtime => lsp_recipes::go_for(&lsp_recipes::Runtime { min: (1, 21), ..lsp_recipes::GO }, "gopls", &path).ok().filter(|_| v["here"].is_null()).map(|p| p.to_string_lossy().into()),
+            Formatter if p.id == super::golint::ID => { v["no_need"] = json!(!super::golint::wanted(root)); lsp_recipes::on_path(&path, p.id).filter(|_| v["here"].is_null()).map(|p| p.to_string_lossy().into()) }
             Database | Formatter | Browser => None,
         };
         if let Some(m) = mine { v["yours"] = json!(m); }
@@ -331,6 +333,7 @@ fn needed(root: &str, lang: &str) -> Vec<&'static str> {
     }
     // (0.18.2) Go itself, when none here can run or build its helper; what Django does not say about its own models
     if lang == "go" { let path = super::runtimes::path_with(root, &lsp_recipes::login_path()); let any = lsp_recipes::Runtime { min: (1, 21), ..lsp_recipes::GO }; if lsp_recipes::go_for(if out.is_empty() { &any } else { &lsp_recipes::GO }, "gopls", &path).is_err() { out.insert(0, "go-sdk"); } }
+    if lang == "go" && super::golint::wanted(root) && super::golint::program(&super::runtimes::path_with(root, &lsp_recipes::login_path())).is_none() { out.push(super::golint::ID); }
     if lang == "py" && lsp_recipes::wants_django_types(root) { out.push("django-stubs"); }
     match lang { "duckdb" if !super::db::duckget::installed() => out.push("duckdb"), "oracle" if !super::db::ora::client_ready() => out.push("oracle"), "browser" if !super::browser::installed() => out.push("browser"), _ => {} }
     out

@@ -64,6 +64,7 @@ pub mod paramsui;
 pub mod semui;
 pub mod gotoui;
 pub mod installui;
+pub mod saysui;
 pub mod wins;
 pub mod desk;
 pub mod drag;

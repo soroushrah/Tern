@@ -176,5 +176,6 @@ Folder listings and every file operation (new, rename, duplicate, trash and put 
 - Renaming or moving a file that is open in a tab (⇧F6, drag, Move to…): its editor opens again under the new name (saving, language server and colours follow the name) with its unsaved edits carried over; a picture or card follows it too. A tab whose file was missing shows it as soon as the file is there again.
 - (0.18.2) Renaming or moving a file or folder of the project also changes the imports that name it, when its language helper can
   (Python's do, and TypeScript / JavaScript's; PHP's PHPantom and Go's gopls do not), as one step: the move and the changed files have one "Undo"
-  in the message. All of it happens or nothing. No helper running, or nothing to change: the file is only moved. The same on another
+  in the message. All of it happens or nothing. While the helper is asked, "Asking for the import changes…" shows; one that does not answer
+  within 10 seconds is not waited for: "Renamed, but <helper> did not answer: check the imports", with "Undo". No helper running, or nothing to change: the file is only moved. The same on another
   machine, and when Claude moves a file with tern_files.

@@ -27,7 +27,6 @@ pub enum Found {
     Reading(String),
     Nothing,
 }
-impl Found { pub fn list(self) -> Vec<Place> { match self { Found::Places { list, .. } => list, _ => vec![] } } }
 
 /// The engine of a language that answers this better than its main one (measured on 86 questions in three projects: usages,
 /// implementations, renames and callers of Python are right more often with ty, everything else with Pyrefly).

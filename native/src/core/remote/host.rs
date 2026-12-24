@@ -2147,6 +2147,7 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         // whether the project has a formatter of its own here (else Reformat Code uses the language helper)
         // (0.9.1) what a ▶ of the editor's gutter runs here (a test, a program): its command and debug configuration
         "runnable_spec" => crate::core::runnables::host_call(a)?,
+        "go_lint" => crate::core::golint::lint_here(&s("root"), &s("path"))?,
         "formatter_here" => json!(files::formatters::formatter_for(std::path::Path::new(&s("root")), std::path::Path::new(&s("path"))).map(|x| x.0)),
         "lsp_install" => json!(crate::core::lsp_recipes::install_start(&s("group"), &s("root"))?),
         // (0.18.2) the tools of this machine: what is here, the question, the person's answer (core/installs.rs)

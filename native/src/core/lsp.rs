@@ -3,6 +3,7 @@
 //! project and language group; it gets the open files and answers completion, hover, go-to-definition; its
 //! diagnostics are shown in the editor.
 use futures::channel::{mpsc::UnboundedSender, oneshot};
+use ropey::Rope;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -94,8 +95,8 @@ pub enum Status { Starting, Running, Missing(String), Error(String), Stopped,
 pub enum Event { Diagnostics(String, Vec<lsp_types::Diagnostic>), Status(String, String, Status), ApplyEdit(Value, Reply),
     /// (0.18.2) a page or a file a server asks to show (`window/showDocument`'s params)
     Show(Value, Reply),
-    /// how far it is with the project changed (key; `Hub::reading`)
-    Reading(String),
+    /// how far it is with the project changed (`Hub::reading`)
+    Reading,
     /// it said something (`Hub::message`)
     Said(u64),
     /// its answers changed: inlay hints (`inlayHint`), colours (`semanticTokens`) are to be asked for again (key, which)
@@ -106,20 +107,25 @@ pub use super::lsp_state::{Reading, Reply};
 /// from several threads, and an older one never takes the place of a newer one.
 #[derive(Clone)]
 pub struct Text { s: Arc<Late>, n: u64 }
-/// The text itself, made when it is first read: the window hands over its editor's (which costs nothing to keep), and whoever sends
-/// or compares it, off the window's thread, makes the copy.
-struct Late { s: std::sync::OnceLock<String>, make: Mutex<Option<Box<dyn FnOnce() -> String + Send>>> }
+/// The editor's own pieces of text, which cost nothing to keep; whoever reads it as one string, off the window's thread, makes the copy.
+struct Late { rope: Rope, s: std::sync::OnceLock<String> }
 static MOMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+fn moment() -> u64 { MOMENT.fetch_add(1, Ordering::Relaxed) }
 impl Text {
-    pub fn new(s: String) -> Self { Self { s: Arc::new(Late { s: s.into(), make: Mutex::new(None) }), n: MOMENT.fetch_add(1, Ordering::Relaxed) } }
-    pub fn later(make: impl FnOnce() -> String + Send + 'static) -> Self { Self { s: Arc::new(Late { s: Default::default(), make: Mutex::new(Some(Box::new(make))) }), n: MOMENT.fetch_add(1, Ordering::Relaxed) } }
+    pub fn of(rope: &Rope) -> Self { Self { s: Arc::new(Late { rope: rope.clone(), s: Default::default() }), n: moment() } }
+    #[cfg(test)] pub fn new(s: String) -> Self { Self::of(&Rope::from_str(&s)) }
 }
-impl std::ops::Deref for Text { type Target = str; fn deref(&self) -> &str { self.s.s.get_or_init(|| self.s.make.lock().unwrap().take().map(|f| f()).unwrap_or_default()) } }
+impl std::ops::Deref for Text { type Target = str; fn deref(&self) -> &str { self.s.s.get_or_init(|| self.s.rope.to_string()) } }
 /// What `sync` takes: a text of now, or one of a moment (`Text`).
-pub trait Told { fn told(&self) -> (&str, u64); }
-impl Told for str { fn told(&self) -> (&str, u64) { (self, MOMENT.fetch_add(1, Ordering::Relaxed)) } }
-impl Told for String { fn told(&self) -> (&str, u64) { (self, MOMENT.fetch_add(1, Ordering::Relaxed)) } }
-impl Told for Text { fn told(&self) -> (&str, u64) { (self, self.n) } }
+pub enum Src<'a> { Str(&'a str), Rope(&'a Rope) }
+impl Src<'_> {
+    fn is(&self, t: &Rope) -> bool { match self { Src::Str(s) => t.len() == s.len() && *t == **s, Src::Rope(r) => rope_change(t, r).is_none() } }
+    fn rope(&self) -> Rope { match self { Src::Str(s) => Rope::from_str(s), Src::Rope(r) => (*r).clone() } }
+}
+pub trait Told { fn told(&self) -> (Src<'_>, u64); }
+impl Told for str { fn told(&self) -> (Src<'_>, u64) { (Src::Str(self), moment()) } }
+impl Told for String { fn told(&self) -> (Src<'_>, u64) { (Src::Str(self), moment()) } }
+impl Told for Text { fn told(&self) -> (Src<'_>, u64) { (Src::Rope(&self.s.rope), self.n) } }
 
 /// (0.18.2) An answer on its way. Dropped before it came (the next key, a closed box), the server is told that nobody waits
 /// (`$/cancelRequest`), or never asked when the question had not gone out yet.
@@ -240,7 +246,7 @@ fn map_uris(v: Value, f: &dyn Fn(&str) -> Option<String>) -> Value {
     }
 }
 /// What a server was told about one open file.
-struct Doc { version: i32, text: String, lang: String, /** the moment of its text (`Text`) */ n: u64,
+struct Doc { version: i32, /** shares its pieces with the editor's */ text: Rope, lang: String, /** the moment of its text (`Text`) */ n: u64,
     /// ranged edits sent since the whole text last went (to a server on another machine: the whole text again now
     /// and then, so a copy that went wrong somehow is put right)
     ranged: u32, full_at: std::time::Instant }
@@ -279,6 +285,43 @@ pub fn byte_change<'a>(old: &str, new: &'a str) -> Option<(usize, usize, &'a str
     if k > 0 && e > 0 && ob[e - 1] == b'\r' && ob[e] == b'\n' { k -= 1; }
     let e = ob.len() - k;
     Some((p, e, &new[p..nb.len() - k]))
+}
+/// (0.18.2) The same for two texts kept in pieces, as bytes (start and end in `old`, end in `new`). An edit leaves nearly all pieces as
+/// they are, the very same ones in both: those are not read.
+pub fn rope_change(old: &Rope, new: &Rope) -> Option<(usize, usize, usize)> {
+    /// How many bytes two walks over pieces have alike, from their start (`back`: from their end).
+    fn alike<'a>(mut a: impl FnMut() -> Option<&'a str>, mut b: impl FnMut() -> Option<&'a str>, back: bool, most: usize) -> usize {
+        let (mut x, mut y): (&[u8], &[u8]) = (&[], &[]); let mut n = 0;
+        while n < most {
+            if x.is_empty() { match a() { Some(s) => { x = s.as_bytes(); continue } None => break } } if y.is_empty() { match b() { Some(s) => { y = s.as_bytes(); continue } None => break } }
+            let k = x.len().min(y.len()); let (p, q) = if back { (&x[x.len() - k..], &y[y.len() - k..]) } else { (&x[..k], &y[..k]) };
+            if !std::ptr::eq(p, q) && p != q { n += if back { p.iter().rev().zip(q.iter().rev()).take_while(|(a, b)| a == b).count() } else { p.iter().zip(q).take_while(|(a, b)| a == b).count() }; break }
+            n += k; (x, y) = if back { (&x[..x.len() - k], &y[..y.len() - k]) } else { (&x[k..], &y[k..]) };
+        }
+        n.min(most)
+    }
+    if ropey::extra::esoterica::ropes_are_instances(old, new) { return None }
+    let (o, n) = (old.len(), new.len()); let (mut a, mut b) = (old.chunks(), new.chunks());
+    let mut p = alike(|| a.next(), || b.next(), false, o.min(n));
+    if p == o && p == n { return None }
+    while !old.is_char_boundary(p) || !new.is_char_boundary(p) { p -= 1; }
+    let crlf = |i: usize| i > 0 && i < o && old.byte(i) == b'\n' && old.byte(i - 1) == b'\r';
+    if crlf(p) { p -= 1; }
+    let (mut a, mut b) = (old.chunks_at(o).0, new.chunks_at(n).0);
+    let mut k = alike(|| a.prev(), || b.prev(), true, (o - p).min(n - p));
+    while !old.is_char_boundary(o - k) || !new.is_char_boundary(n - k) { k -= 1; }
+    if k > 0 && crlf(o - k) { k -= 1; }
+    Some((p, o - k, n - k))
+}
+/// That edit as `didChange` sends it.
+fn edit_of(old: &Rope, new: &Rope) -> Option<Value> {
+    let (p, e, e2) = rope_change(old, new)?; let (a, b) = (place(old, p), place(old, e));
+    Some(json!({"range": {"start": {"line": a.0, "character": a.1}, "end": {"line": b.0, "character": b.1}}, "text": new.slice(p..e2).to_string()}))
+}
+/// The (line, UTF-16 column) of a byte of a text, as servers count them.
+fn place(t: &Rope, at: usize) -> (u32, u32) {
+    let line = t.byte_to_line_idx(at, ropey::LineType::LF_CR); let start = t.line_to_byte_idx(line, ropey::LineType::LF_CR);
+    (line as u32, (t.byte_to_utf16_idx(at) - t.byte_to_utf16_idx(start)) as u32)
 }
 /// The (line, UTF-16 column) of two byte offsets of a text (`a` ≤ `b`), in one pass.
 fn positions(t: &str, a: usize, b: usize) -> ((u32, u32), (u32, u32)) {
@@ -359,7 +402,7 @@ impl Server {
             note("initialized", json!({}));
             if !self.settings.is_null() { note("workspace/didChangeConfiguration", json!({"settings": self.settings})); }
         }
-        for (u, doc) in d.iter() { note("textDocument/didOpen", json!({"textDocument": {"uri": u, "languageId": doc.lang, "version": doc.version, "text": doc.text}})); self.pull.due(u); }
+        for (u, doc) in d.iter() { note("textDocument/didOpen", json!({"textDocument": {"uri": u, "languageId": doc.lang, "version": doc.version, "text": doc.text.to_string()}})); self.pull.due(u); }
         for m in waited { self.send(m); }
     }
     pub fn notify(&self, method: &str, params: Value) { self.say(json!({"jsonrpc": "2.0", "method": method, "params": params})); }
@@ -415,13 +458,13 @@ impl Server {
     pub fn sync<T: Told + ?Sized>(&self, path: &str, lang_id: &str, text: &T) -> bool {
         let uri = uri_of(path); let (text, n) = text.told();
         let mut d = self.docs.lock().unwrap();
-        if let Some(doc) = d.get_mut(&uri) { if doc.text == text { doc.n = doc.n.max(n); } else if doc.n > n { return false } else { doc.n = n; } }
+        if let Some(doc) = d.get_mut(&uri) { if text.is(&doc.text) { doc.n = doc.n.max(n); } else if doc.n > n { return false } else { doc.n = n; } }
         if self.held.lock().unwrap().is_some() {
             let now = std::time::Instant::now();
             match d.get_mut(&uri) {
-                None => { d.insert(uri, Doc { version: 1, text: text.to_string(), lang: lang_id.to_string(), n, ranged: 0, full_at: now }); }
+                None => { d.insert(uri, Doc { version: 1, text: text.rope(), lang: lang_id.to_string(), n, ranged: 0, full_at: now }); }
                 // (a new version: an answer asked for the older text is not taken for this one)
-                Some(doc) if doc.text != text => { doc.version += 1; doc.text = text.to_string(); doc.full_at = now; }
+                Some(doc) if !text.is(&doc.text) => { doc.version += 1; doc.text = text.rope(); doc.full_at = now; }
                 _ => {}
             }
             return true
@@ -434,18 +477,23 @@ impl Server {
                 for (u, doc) in d.iter_mut() {
                     doc.version += 1; doc.ranged = 0; doc.full_at = std::time::Instant::now();
                     self.notify("textDocument/didClose", json!({"textDocument": {"uri": u}}));
-                    self.notify("textDocument/didOpen", json!({"textDocument": {"uri": u, "languageId": doc.lang, "version": doc.version, "text": doc.text}}));
+                    self.notify("textDocument/didOpen", json!({"textDocument": {"uri": u, "languageId": doc.lang, "version": doc.version, "text": doc.text.to_string()}}));
                 }
             }
         }
         match d.get_mut(&uri) {
-            None => { d.insert(uri.clone(), Doc { version: 1, text: text.to_string(), lang: lang_id.to_string(), n, ranged: 0, full_at: std::time::Instant::now() }); self.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": lang_id, "version": 1, "text": text}})); self.pull.due(&uri); }
-            Some(doc) if doc.text != text => {
-                let full_due = self.remote.is_some() && (doc.ranged >= FULL_EVERY || doc.full_at.elapsed() >= FULL_AFTER);
-                let change = if self.incremental() && !full_due { text_change(&doc.text, text) } else { None };
-                doc.version += 1; let nv = doc.version; doc.text = text.to_string();
+            None => {
+                let text = text.rope(); let whole = text.to_string();
+                d.insert(uri.clone(), Doc { version: 1, text, lang: lang_id.to_string(), n, ranged: 0, full_at: std::time::Instant::now() });
+                self.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": lang_id, "version": 1, "text": whole}})); self.pull.due(&uri);
+            }
+            Some(doc) if !text.is(&doc.text) => {
+                let full_due = self.remote.is_some() && (doc.ranged >= FULL_EVERY || doc.full_at.elapsed() >= FULL_AFTER); let text = text.rope();
+                // (only what changed is read, compared and sent)
+                let change = if self.incremental() && !full_due { edit_of(&doc.text, &text) } else { None };
+                doc.version += 1; let nv = doc.version;
                 if change.is_some() { doc.ranged += 1; } else { doc.ranged = 0; doc.full_at = std::time::Instant::now(); }
-                let changes = match change { Some(c) => json!([c]), None => json!([{"text": text}]) };
+                let changes = match change { Some(c) => json!([c]), None => json!([{"text": text.to_string()}]) }; doc.text = text;
                 self.notify("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": nv}, "contentChanges": changes}));
                 self.pull.due(&uri);
             }
@@ -462,7 +510,7 @@ impl Server {
     pub fn edits_fit(&self, path: &str, text: &str, version: Option<i64>) -> bool {
         let d = self.docs.lock().unwrap();
         let Some(doc) = d.get(&uri_of(path)) else { return true };
-        doc.text == text && version.is_none_or(|v| v == doc.version as i64)
+        doc.text.len() == text.len() && doc.text == text && version.is_none_or(|v| v == doc.version as i64)
     }
     /// Whether it takes edits as ranges (`textDocumentSync` 2, alone or as `change`); before it answered `initialize`,
     /// or with 1 (Full): the whole text.
@@ -520,6 +568,8 @@ pub struct Hub { /** (0.18.2) who waits for a remote project's folder to be know
     /// (0.18.2) Go: hints in the text (off unless turned on), and each project's build tags
     pub go_hints: std::sync::atomic::AtomicBool,
     pub go_tags: Mutex<HashMap<String, String>>,
+    /// (0.18.2) how long a move waits for the engines' import changes (0: 10 s; tests: less)
+    pub move_ms: std::sync::atomic::AtomicU64,
     /// (0.18.2) Python: every type problem (`py_all`)
     pub py_all: std::sync::atomic::AtomicBool,
     /// the diagnostics of every file, per server (the Problems list; an editor shows all of a file's)
@@ -831,6 +881,7 @@ impl Hub {
     /// (0.18.2) A tool was set up, removed, turned on or off, or another engine chosen: what runs and is no longer the one to use
     /// stops, what is here and does not run starts. In the background.
     pub fn tools_changed(self: &Arc<Self>, root: &str, tx: &UnboundedSender<Event>) {
+        if super::installs::is_off(super::golint::ID, root) { self.forget_lint(Some(root)); }
         let (me, root, tx) = (self.clone(), root.to_string(), tx.clone());
         std::thread::spawn(move || {
             let mut keys: Vec<String> = me.status.lock().unwrap().keys().chain(me.servers.lock().unwrap().keys()).filter(|k| super::lsp_project::parts(k).is_some_and(|p| p.0 == root)).cloned().collect(); keys.sort(); keys.dedup();
@@ -1014,7 +1065,7 @@ impl Hub {
                     drop(s);
                     // until the project is read once: what changes by the time alone (an engine that never said it) is said too
                     loop { let Some(s) = s3.upgrade().filter(|s| !s.stopping.load(Ordering::Relaxed)) else { return }; let (news, ready) = { let mut p = s.progress.lock().unwrap(); (p.news(), p.state() == Reading::Ready) }; drop(s);
-                        if news { let _ = tx3.unbounded_send(Event::Reading(key3.clone())); } if ready { return } std::thread::sleep(std::time::Duration::from_millis(200)); } }
+                        if news { let _ = tx3.unbounded_send(Event::Reading); } if ready { return } std::thread::sleep(std::time::Duration::from_millis(200)); } }
                 Ok(Err(e)) => { if let Some(s) = s3.upgrade() { s.begin(false); } let _ = tx3.unbounded_send(Event::Status(key3, label, Status::Error(e))); }
                 Err(_) => {}
             }
@@ -1033,15 +1084,15 @@ impl Hub {
             "$/progress" => g.told(&p["token"], &p["value"]),
             "indexingStarted" | "intelephense/indexingStarted" => g.own("own", true),
             "indexingEnded" | "intelephense/indexingEnded" => g.own("own", false),
-            "experimental/serverStatus" => { if let Some(q) = p["quiescent"].as_bool() { g.own("own", !q); } drop(g); if p["health"] == "error" { if let Some(t) = p["message"].as_str() { self.heard(key, s.label, 1, t, vec![], None, tx); } } return self.told_reading(s, key, tx) }
+            "experimental/serverStatus" => { if let Some(q) = p["quiescent"].as_bool() { g.own("own", !q); } drop(g); if p["health"] == "error" { if let Some(t) = p["message"].as_str() { self.heard(key, s.label, 1, t, vec![], None, tx); } } return self.told_reading(s, tx) }
             "language/status" => match p["type"].as_str() { Some("Starting") => g.own("own", true), Some("ServiceReady" | "Started") => g.own("own", false), Some("Error") => { drop(g); return self.heard(key, s.label, 1, p["message"].as_str().unwrap_or(""), vec![], None, tx) } _ => {} },
             "window/showMessage" => { drop(g); return self.heard(key, s.label, p["type"].as_u64().unwrap_or(3).clamp(1, 4) as u8, p["message"].as_str().unwrap_or(""), vec![], None, tx) }
             "window/logMessage" => { drop(g); return self.heard(key, s.label, 4, p["message"].as_str().unwrap_or(""), vec![], None, tx) }
             _ => return,
         }
-        drop(g); self.told_reading(s, key, tx);
+        drop(g); self.told_reading(s, tx);
     }
-    fn told_reading(&self, s: &Server, key: &str, tx: &UnboundedSender<Event>) { let news = s.progress.lock().unwrap().news(); if news { let _ = tx.unbounded_send(Event::Reading(key.to_string())); } }
+    fn told_reading(&self, s: &Server, tx: &UnboundedSender<Event>) { let news = s.progress.lock().unwrap().news(); if news { let _ = tx.unbounded_send(Event::Reading); } }
     /// (0.18.2) A server's question to the editor. One Tern does not know gets the protocol's error, never an empty answer.
     fn asked(self: &Arc<Self>, s: &Arc<Server>, key: &str, method: &str, m: &Value, tx: &UnboundedSender<Event>) {
         let p = &m["params"]; let reply = |none: Value| Reply::new(Arc::downgrade(s), m["id"].clone(), none);
@@ -1095,30 +1146,34 @@ impl Hub {
         m.iter().filter(|(k, _)| super::lsp_project::parts(k).is_some_and(|(r, rel, gr)| gr == g && path.strip_prefix(r.trim_end_matches('/')).and_then(|p| p.strip_prefix('/')).is_some_and(|p| rel.is_empty() || p.strip_prefix(rel).is_some_and(|x| x.starts_with('/'))))).max_by_key(|(k, s)| (s.has(path), k.len())).map(|(_, s)| s.clone())
     }
     /// (0.18.2) Files that are about to be renamed or moved (from, to, is a folder): the engines that want to change the project's
-    /// texts for it (imports) are asked first. None: none of them does, nothing is waited for. The answer waits up to 10 s: not for
-    /// the window's thread.
-    pub fn will_rename(&self, root: &str, moves: &[(String, String, bool)]) -> Option<impl FnOnce() -> Option<Value> + Send + use<>> {
+    /// texts for it (imports) are asked first. None: none of them does, nothing is waited for. The answer waits up to 10 s (not for the
+    /// window's thread): the changes, and the engines that did not answer in that time.
+    pub fn will_rename(&self, root: &str, moves: &[(String, String, bool)]) -> Option<impl FnOnce() -> (Option<Value>, Vec<&'static str>) + Send + use<>> {
         let asked: Vec<(Arc<Server>, Option<Answer>)> = self.running(root).into_iter().filter_map(|(_, s)| match files_param(&s, "willRename", moves) {
             Some(f) => { let a = s.request("workspace/willRenameFiles", f); Some((s, Some(a))) }
             None => (s.runs(TS_ASK) && files_param(&s, "didRename", moves).is_some()).then_some((s, None)),
         }).collect();
-        let moves = moves.to_vec();
+        let moves = moves.to_vec(); let limit = std::time::Duration::from_millis(match self.move_ms.load(Ordering::Relaxed) { 0 => 10_000, n => n });
         (!asked.is_empty()).then(|| move || {
-            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let end = std::time::Instant::now() + limit;
             // each file from the first engine that changes it: two that know the same language would make its changes twice, and one of
             // them may know files the other does not (a .vue file that imports a .ts file)
-            let mut out: Vec<Value> = vec![]; let mut had: Vec<String> = vec![];
+            let mut out: Vec<Value> = vec![]; let mut had: Vec<String> = vec![]; let mut late = vec![];
             for (s, a) in asked {
-                let Some(v) = (match a { Some(a) => a.within(end), None => ts_moves(&s, &moves, end) }) else { continue };
+                let got = match a { Some(a) => a.within(end), None => ts_moves(&s, &moves, end) };
+                if got.is_none() && std::time::Instant::now() >= end { late.push(s.label); }
+                let Some(v) = got else { continue };
                 let new: Vec<Value> = v["changes"].as_object().into_iter().flatten().map(|(u, e)| json!({"textDocument": {"uri": u, "version": null}, "edits": e})).chain(v["documentChanges"].as_array().cloned().unwrap_or_default())
                     .filter(|d| d["textDocument"]["uri"].as_str().is_none_or(|u| !had.contains(&path_of(u)))).collect();
                 had.extend(new.iter().filter_map(|d| d["textDocument"]["uri"].as_str().map(path_of))); out.extend(new);
             }
-            (!had.is_empty()).then(|| json!({"documentChanges": out}))
+            ((!had.is_empty()).then(|| json!({"documentChanges": out})), late)
         })
     }
     /// They were renamed or moved.
     pub fn did_rename(&self, root: &str, moves: &[(String, String, bool)]) { for (_, s) in self.running(root) { if let Some(f) = files_param(&s, "didRename", moves) { s.notify("workspace/didRenameFiles", f); } } }
+    /// The project's servers that have a file open.
+    pub fn having(&self, root: &str, path: &str) -> Vec<Arc<Server>> { let pre = format!("{root}::"); self.servers.lock().unwrap().iter().filter(|(k, s)| k.starts_with(&pre) && s.has(path)).map(|x| x.1.clone()).collect() }
     /// A file's tab closed: every server that has it open is told (didClose); it reads the file from disk again.
     pub fn closed(&self, path: &str) { let all: Vec<Arc<Server>> = self.servers.lock().unwrap().values().cloned().collect(); for s in all { s.close(path); } }
     /// A server's problems leave the list with it.
@@ -1132,6 +1187,34 @@ impl Hub {
         let new = sev_counts(&diags);
         if diags.is_empty() { if let Some(f) = d.get_mut(path) { f.remove(key); if f.is_empty() { d.remove(path); } } } else { d.entry(path.to_string()).or_default().insert(key.to_string(), diags); }
         if inside { let mut c = self.counts.lock().unwrap(); let e = c.entry(key.to_string()).or_default(); e.0 = (e.0 + new.0).saturating_sub(old.0); e.1 = (e.1 + new.1).saturating_sub(old.1); }
+    }
+    /// (0.18.2) A file was typed in: its problems move with their text, until its engines have looked at the new one (golangci-lint only
+    /// looks after the next save). `a`..`b` of the old text became `a`..`c`. How many it has.
+    pub fn moved_diags(&self, path: &str, a: lsp_types::Position, b: lsp_types::Position, c: lsp_types::Position) -> usize {
+        let mut d = self.diags.lock().unwrap(); let Some(by) = d.get_mut(path) else { return 0 };
+        // (a place inside what was replaced goes to its start; the end of one to the new end)
+        let to = |p: &mut lsp_types::Position, end: bool| {
+            if (p.line, p.character) < (a.line, a.character) || !end && (p.line, p.character) == (a.line, a.character) && a != b { return }
+            if (p.line, p.character) >= (b.line, b.character) { if p.line == b.line { p.character = c.character + (p.character - b.character); } p.line = c.line + (p.line - b.line); } else { *p = if end { c } else { a }; }
+        };
+        for x in by.values_mut().flatten() { let one = x.range.start == x.range.end; to(&mut x.range.start, false); to(&mut x.range.end, !one); if x.range.end < x.range.start { x.range.end = x.range.start; } }
+        by.values().map(Vec::len).sum()
+    }
+    /// (0.18.2) What golangci-lint said about a folder of the project (`core::golint`): it takes the place of what it said before.
+    /// The files whose problems changed.
+    pub fn set_lint(&self, root: &str, dir: &str, problems: Vec<(String, Vec<lsp_types::Diagnostic>)>) -> Vec<String> {
+        let key = format!("{root}::{}", super::golint::GROUP); let parent = |p: &str| p.rsplit_once('/').map(|x| x.0.to_string());
+        let mut files: Vec<String> = self.diags.lock().unwrap().iter().filter(|(p, by)| by.contains_key(&key) && parent(p).as_deref() == Some(dir)).map(|(p, _)| p.clone()).collect();
+        for (p, _) in &problems { if !files.contains(p) { files.push(p.clone()); } }
+        let mut new: HashMap<String, Vec<lsp_types::Diagnostic>> = problems.into_iter().collect();
+        for p in &files { self.set_diags(p, &key, new.remove(p).unwrap_or_default()); }
+        files
+    }
+    /// It is turned off, removed, or the project closed: its problems go.
+    pub fn forget_lint(&self, root: Option<&str>) {
+        let end = format!("::{}", super::golint::GROUP);
+        let keys: Vec<String> = self.counts.lock().unwrap().keys().filter(|k| k.ends_with(&end) && root.is_none_or(|r| k.strip_suffix(&end) == Some(r))).cloned().collect();
+        for k in keys { self.forget_diags(&k); }
     }
     /// The project's (errors, warnings), from the counts kept as diagnostics came (nothing copied or sorted).
     pub fn problem_counts(&self, root: &str) -> (usize, usize) {
@@ -1166,6 +1249,7 @@ impl Hub {
     }
     /// Stop a project's servers (when it closes or sleeps), or all.
     pub fn stop_root(&self, root: Option<&str>) {
+        self.forget_lint(root);
         let gone: Vec<(String, Arc<Server>)> = self.servers.lock().unwrap().extract_if(|k, _| root.is_none_or(|r| k.starts_with(&format!("{r}::")))).collect();
         for (k, s) in gone { s.stop(); self.status.lock().unwrap().remove(&k); self.forget_diags(&k); }
         // being started: not any more (the start sees it and does not go on)
@@ -1616,10 +1700,40 @@ mod tests {
         say(json!({"id": 505, "method": "window/showMessageRequest", "params": {"type": 2, "message": "Import the project?", "actions": [{"title": "Yes"}, {"title": "No"}]}}));
         let Some(Event::Said(id)) = event(&mut rx, |e| matches!(e, Event::Said(_))) else { panic!() }; let m = hub.message(id).unwrap(); assert_eq!((m.level, m.text.as_str(), m.choices.len()), (2, "Import the project?", 2)); hub.answer(id, Some("Yes")); assert_eq!(reply(505)["result"], json!({"title": "Yes"}));
         say(json!({"method": "window/logMessage", "params": {"type": 1, "message": "a detail"}})); say(json!({"method": "$/progress", "params": {"token": "t", "value": {"kind": "begin", "title": "Indexing", "percentage": 12}}}));
-        assert!((0..300).any(|_| { std::thread::sleep(std::time::Duration::from_millis(10)); srv.reading().words().as_deref() == Some("Reading project… 12 %") }), "{:?}", srv.reading()); assert!(event(&mut rx, |e| matches!(e, Event::Reading(_))).is_some());
+        assert!((0..300).any(|_| { std::thread::sleep(std::time::Duration::from_millis(10)); srv.reading().words().as_deref() == Some("Reading project… 12 %") }), "{:?}", srv.reading()); assert!(event(&mut rx, |e| matches!(e, Event::Reading)).is_some());
         assert_eq!((hub.said(&root, 3).len(), hub.said(&root, 4).iter().filter(|m| m.text == "a detail").count()), (1, 1), "a log is only shown when asked for");
         say(json!({"method": "$/progress", "params": {"token": "t", "value": {"kind": "end"}}})); assert!((0..300).any(|_| { std::thread::sleep(std::time::Duration::from_millis(10)); srv.reading() == Reading::Ready }));
         drop(srv); hub.stop_root(None); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+    /// (0.18.2) What a key changed, found from the pieces both texts share.
+    #[test]
+    fn an_edit_is_found_without_reading_the_whole_text() {
+        // (the same answer as for two whole strings, wherever pieces begin and end)
+        let mut seed = 7u64; let mut rnd = |n: usize| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as usize % n.max(1) };
+        let bits = ["a", "bb", "\n", "\r\n", "\r", "é", "😀", "    let x = 1;\n", "{", "}"];
+        let mut s = (0..4000).map(|_| bits[rnd(bits.len())]).collect::<String>(); let mut rope = Rope::from_str(&s);
+        for i in 0..600 {
+            let (old, was) = (s.clone(), rope.clone()); let snap = |t: &str, mut i: usize| { while !t.is_char_boundary(i) { i -= 1; } i };
+            for _ in 0..1 + rnd(2) { let a = snap(&s, rnd(s.len() + 1)); let b = snap(&s, (a + rnd(if i % 9 == 0 { 3000 } else { 4 })).min(s.len())).max(a); let new: String = (0..rnd(4)).map(|_| bits[rnd(bits.len())]).collect();
+                s.replace_range(a..b, &new); rope.remove(a..b); rope.insert(a, &new); }
+            assert_eq!(rope_change(&was, &rope).map(|(p, e, e2)| (p, e, s[p..e2].to_string())), byte_change(&old, &s).map(|(p, e, t)| (p, e, t.to_string())), "{i}"); assert_eq!(edit_of(&was, &rope), text_change(&old, &s), "{i}");
+            // (the same text built anew shares nothing with it)
+            assert_eq!(rope_change(&was, &Rope::from_str(&s)).is_none(), old == s);
+        }
+        let big = Rope::from_str(&"fn total() -> u32 { 1 }\n".repeat(200_000)); let mut now = big.clone(); now.insert(2_400_000, "x"); let t0 = std::time::Instant::now();
+        for _ in 0..20 { assert_eq!(rope_change(&big, &now).map(|c| c.2 - c.0), Some(1)); } let each = t0.elapsed() / 20; println!("4.8 MB, a letter: {each:?}"); assert!(each < std::time::Duration::from_millis(20), "{each:?}");
+    }
+    /// Problems stay at their text while it is typed in, until the engine has looked again.
+    #[test]
+    fn problems_move_with_their_text() {
+        let h = Hub::default(); let p = |line, character| lsp_types::Position { line, character }; let d = |a, b| lsp_types::Diagnostic { range: lsp_types::Range { start: a, end: b }, ..Default::default() };
+        h.set_diags("/p/a.go", "/p::golangci", vec![d(p(1, 4), p(1, 8)), d(p(3, 0), p(3, 5)), d(p(5, 2), p(5, 2))]); let at = |h: &Hub| h.file_diags("/p/a.go").iter().map(|x| (x.range.start.line, x.range.start.character, x.range.end.line, x.range.end.character)).collect::<Vec<_>>();
+        assert_eq!(h.moved_diags("/p/a.go", p(1, 2), p(1, 2), p(1, 3)), 3); assert_eq!(at(&h), [(1, 5, 1, 9), (3, 0, 3, 5), (5, 2, 5, 2)], "a letter before it");
+        h.moved_diags("/p/a.go", p(1, 7), p(1, 7), p(1, 8)); assert_eq!(at(&h)[0], (1, 5, 1, 10), "a letter in it");
+        h.moved_diags("/p/a.go", p(1, 5), p(1, 5), p(1, 6)); assert_eq!(at(&h)[0], (1, 6, 1, 11), "a letter right before it");
+        h.moved_diags("/p/a.go", p(2, 0), p(2, 0), p(4, 0)); assert_eq!(at(&h)[1..], [(5, 0, 5, 5), (7, 2, 7, 2)], "two lines above");
+        h.moved_diags("/p/a.go", p(4, 0), p(6, 0), p(4, 0)); assert_eq!(at(&h)[1..], [(4, 0, 4, 0), (5, 2, 5, 2)], "its lines deleted");
+        assert_eq!(h.moved_diags("/p/b.go", p(0, 0), p(0, 0), p(0, 1)), 0);
     }
     /// (0.18.2) A server that is asked for its problems (it never sent any to Tern before), and problems of an older text.
     #[test]

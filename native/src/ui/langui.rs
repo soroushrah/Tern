@@ -25,7 +25,7 @@ use std::sync::Arc;
 pub struct Outline { pub text: Rope, pub items: Arc<Vec<Item>> }
 
 /// (0.18.2) A helper's changes to make, what the message says ("Renamed"), and who hears what became of it.
-pub struct HelperEdit { pub edit: Value, pub said: &'static str, pub then: Box<dyn FnOnce(Result<usize, String>, &mut Workspace, &mut Context<Workspace>)> }
+pub struct HelperEdit { pub edit: Value, pub said: String, pub then: Box<dyn FnOnce(Result<usize, String>, &mut Workspace, &mut Context<Workspace>)> }
 #[derive(Default)]
 pub struct LangUi {
     /// each open file's structure (breadcrumbs, File Structure); read again a moment after an edit
@@ -111,7 +111,7 @@ impl Workspace {
     pub(crate) fn helpers_soon(cx: &mut gpui_kit::App) { crate::ui::shell::with_ws(cx, |w, window, cx| w.helpers_now(window, cx)); }
     fn helpers_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (p, reply) in std::mem::take(&mut self.lang.shows) { let ok = self.show_for_helper(&p, window, cx); reply.send(json!({"success": ok})); }
-        for e in std::mem::take(&mut self.lang.edits) { self.edit_project(&e.edit, e.said, window, cx, e.then); }
+        for e in std::mem::take(&mut self.lang.edits) { self.edit_project(&e.edit, &e.said, window, cx, e.then); }
     }
 
     // ------------------------------------------------------------------------------------------- structure
@@ -288,6 +288,7 @@ impl Workspace {
         let l = &mut self.saved.settings.lsp_off;
         l.retain(|g| g != group); if off { l.push(group.to_string()); }
         self.lang_setup();
+        if off && group == crate::core::golint::GROUP { self.lsp.forget_lint(None); }
         let keys: Vec<String> = self.lsp.status.lock().unwrap().keys().filter(|k| k.ends_with(&format!("::{group}"))).cloned().collect();
         for k in keys { self.lsp_status.remove(&k); self.lsp.status.lock().unwrap().remove(&k); }
         if off { let keys: Vec<String> = self.lsp.servers.lock().unwrap().keys().filter(|k| k.ends_with(&format!("::{group}"))).cloned().collect(); for k in keys { self.lsp.stop_key(&k); } }
@@ -421,6 +422,7 @@ impl Workspace {
                 .child(ghost(t).id(SharedString::from(id.clone())).relative().child(probe(id)).flex().items_center().child("Stop").on_click(cx.listener(move |w, _, _, cx| { w.lsp.stop_key(&k2); w.lsp_status.remove(&k2); w.lang.mem_at = None; w.flash("Stopped — it starts again when you work on a file of its language", cx); cx.notify(); })))
                 .into_any_element());
         }
+        body.extend(self.says_rows(t));
         body.push(div().px(px(14.)).py(px(10.)).flex().items_center().gap(px(8.)).child(div().flex_1().text_size(px(12.)).text_color(t.fa).child("Helpers stop by themselves after 10 minutes in another project."))
             .child(ghost(t).id("lh-settings").relative().child(probe("lh-settings")).flex().items_center().child("Settings…").on_click(cx.listener(|w, _, window, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "lsp".into(); } w.redraw(OVER, cx); }))).into_any_element());
         modal.child(div().h(px(48.)).flex_none().flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Language helpers")).child(kbd(t, "esc")))
@@ -512,7 +514,7 @@ impl Workspace {
                 Ok(a) => {
                     w.files_followed(&a.moved, &a.made, &a.gone, cx);
                     for m in mine.iter_mut() { if let Some((_, to)) = a.moved.iter().find(|x| x.0 == m.0) { m.0 = to.clone(); } }
-                    let all = n + a.places; let what = if said.is_empty() { "Changed" } else { &said }; let t = format!("{what} ({}, {files} file{})", places(all), if files == 1 { "" } else { "s" });
+                    let all = n + a.places; let what = if said.is_empty() { "Changed" } else { &said }; let files = format!("{files} file{}", if files == 1 { "" } else { "s" }); let t = if all == 0 { format!("{what} ({files})") } else { format!("{what} ({}, {files})", places(all)) };
                     if a.undo.is_some() { w.flash_with_undo(&t, Undo::Edit { root: root2, token: a.undo, open: mine }, cx); } else { w.flash(&t, cx); }
                     done(Ok(all), w, cx);
                 }
@@ -528,9 +530,16 @@ impl Workspace {
         let ask = if moves.iter().all(|(a, b)| a.starts_with(&pre) && b.starts_with(&pre)) { self.lsp.will_rename(&root, &list) } else { None };
         let Some(ask) = ask else { return plain(self, cx) };
         cx.spawn(async move |w, cx| {
-            let got = cx.background_executor().spawn(async move { ask() }).await;
+            let asked = cx.background_executor().spawn(async move { ask() });
+            // (waited for longer than a moment: what for)
+            let (done_tx, done_rx) = futures::channel::oneshot::channel::<()>();
+            let w2 = w.clone(); cx.spawn(async move |cx| { let t = cx.background_executor().timer(std::time::Duration::from_millis(700)); if let futures::future::Either::Left(_) = futures::future::select(t, done_rx).await { let _ = w2.update(cx, |w, cx| w.flash_for("Asking for the import changes…", 10, cx)); } }).detach();
+            let got = asked.await; let _ = done_tx.send(());
             let _ = w.update(cx, |w, cx| {
-                let Some(mut edit) = got else { return plain(w, cx) };
+                // (0.18.2) an engine that did not answer: moved without its changes, which is said, with an Undo
+                let (got, late) = got; if got.is_none() && late.is_empty() { return plain(w, cx) }
+                let mut edit = got.unwrap_or_else(|| json!({"documentChanges": []}));
+                let said = if late.is_empty() { said.to_string() } else { format!("{said}, but {} did not answer: check the imports", late.join(" and ")) };
                 let mut dc = edit["documentChanges"].as_array().cloned().unwrap_or_default();
                 dc.extend(moves.iter().map(|(a, b)| json!({"kind": "rename", "oldUri": lsp::uri_of(a), "newUri": lsp::uri_of(b)}))); edit["documentChanges"] = Value::Array(dc);
                 w.lang.edits.push(HelperEdit { edit, said, then: Box::new(move |r, w, cx| { if r.is_ok() { w.files.sel = moves.into_iter().map(|x| x.1).collect(); } done(r.map(|_| ()), w, cx) }) }); Self::helpers_soon(cx);
@@ -774,9 +783,4 @@ impl Workspace {
         self.flash(&format!("Restarting {label}…"), cx);
         cx.notify();
     }
-}
-
-/// The word at an offset (or just before it).
-pub fn word_at(text: &Rope, off: usize) -> String {
-    text.word_range(off.min(text.len())).or_else(|| text.word_range(off.saturating_sub(1))).map(|r| text.slice(r).to_string()).unwrap_or_default()
 }
