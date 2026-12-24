@@ -603,8 +603,9 @@ pub fn rust_clippy_on(s: &mut super::lsp_recipes::Start) {
 /// (0.18.2) gopls: hints in the text only when they are turned on (Settings), and the project's build tags: without them it reads no
 /// file behind a tag (`//go:build integration`), as Go itself does.
 pub fn go_settings(s: &mut super::lsp_recipes::Start, hints: bool, tags: &str) {
-    // (an accepted call has its arguments as places to fill in)
-    let mut g = json!({"usePlaceholders": true, "semanticTokens": true}); if hints { g["hints"] = json!({"parameterNames": true, "compositeLiteralFields": true}); }
+    // (no `method string` in the text as places to fill in: that is no Go, and gopls then sees no call to help with. The brackets come
+    // with the cursor in them, and what the call takes is shown over it)
+    let mut g = json!({"semanticTokens": true}); if hints { g["hints"] = json!({"parameterNames": true, "compositeLiteralFields": true}); }
     let tags: Vec<&str> = tags.split([',', ' ']).filter(|t| !t.is_empty()).collect(); if !tags.is_empty() { g["buildFlags"] = json!([format!("-tags={}", tags.join(","))]); }
     s.settings = json!({"gopls": g.clone()}); s.init = Some(g);
 }

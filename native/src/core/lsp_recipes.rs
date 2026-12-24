@@ -464,7 +464,8 @@ fn find_inner(group: &str, top: &str, root: &str, java_home: &str, dir: &Path, b
         "ts" => {
             let hints = json!({"parameterNames": {"enabled": "literals"}, "enumMemberValues": {"enabled": true}});
             // (a move is asked about before it is done, `Hub::will_rename`: no second time after it)
-            let one = json!({"inlayHints": hints, "updateImportsOnFileMove": {"enabled": "never"}, "suggest": {"completeFunctionCalls": true}});
+            // (one program that knows the project: the second, quick one answers from a single file while it is read: "(loading...) any", an import instead of the place)
+            let one = json!({"inlayHints": hints, "updateImportsOnFileMove": {"enabled": "never"}, "suggest": {"completeFunctionCalls": true}, "tsserver": {"useSyntaxServer": "never"}});
             s.settings = json!({"typescript": one.clone(), "javascript": one, "completions": {"completeFunctionCalls": true}});
             if name == "typescript-language-server" { let prefs = json!({"preferences": {"includeInlayParameterNameHints": "literals", "includeInlayEnumMemberValueHints": true}}); match s.init.as_mut() { Some(i) => { for (k, v) in prefs.as_object().into_iter().flatten() { i[k] = v.clone(); } } None => s.init = Some(prefs) } }
         }
@@ -1081,7 +1082,7 @@ mod tests {
     }
     #[test]
     fn go_settings_follow_the_person() {
-        let mut s = Start::default(); crate::core::lsp::go_settings(&mut s, false, ""); assert_eq!(s.settings, json!({"gopls": {"usePlaceholders": true, "semanticTokens": true}}));
+        let mut s = Start::default(); crate::core::lsp::go_settings(&mut s, false, ""); assert_eq!(s.settings, json!({"gopls": {"semanticTokens": true}}));
         crate::core::lsp::go_settings(&mut s, true, "integration, linux"); assert_eq!((&s.settings["gopls"]["buildFlags"], &s.init.unwrap()["hints"]["parameterNames"]), (&json!(["-tags=integration,linux"]), &json!(true)));
     }
     /// (0.9.1 review) Ruff starts by itself only in projects that configure it (it was set up with pip and started for

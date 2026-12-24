@@ -64,7 +64,8 @@ impl Workspace {
         let (id, path, call, again) = (p.id, p.path.clone(), p.call, p.told.is_some());
         let task = cx.spawn(async move |w, cx| {
             if !pause.is_zero() { cx.background_executor().timer(pause).await; }
-            let (text, pos) = cx.read_entity(&st, |s, _| (crate::ui::lspui::text_now(s.text()), crate::ui::lspui::lsp_pos(s.text(), s.cursor())));
+            // (a field to fill in is selected, the cursor at its end: an engine may see no call there while its text is no code yet)
+            let (text, pos) = cx.read_entity(&st, |s, _| (crate::ui::lspui::text_now(s.text()), crate::ui::lspui::lsp_pos(s.text(), if call { s.selected_range().start.min(s.cursor()) } else { s.cursor() })));
             let got = cx.background_executor().spawn(async move {
                 let srv = soon.get().await.ok_or("No language helper runs for this file")?; if !srv.can(if call { "signatureHelpProvider" } else { "hoverProvider" }) { return Err(format!("{} does not know this", srv.label)) }
                 let mut p = json!({"textDocument": {"uri": lsp::uri_of(&path)}, "position": {"line": pos.line, "character": pos.character}});

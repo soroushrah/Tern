@@ -41,10 +41,14 @@ const PATIENCE: Duration = Duration::from_millis(1500);
 pub fn places_of(v: &Value) -> Vec<Place> {
     let one = [v.clone()]; let list: &[Value] = match v { Value::Array(a) => a, Value::Object(_) => &one, _ => &[] };
     let mut out: Vec<Place> = vec![]; let mut seen = std::collections::HashSet::new();
-    for l in list { let Some(uri) = l["uri"].as_str().or(l["targetUri"].as_str()) else { continue }; let r = if l["targetSelectionRange"].is_object() { &l["targetSelectionRange"] } else { &l["range"] };
+    // (`new Basket()`: some engines give the class and its constructor. The one inside the other is where to go, not a choice)
+    let span = |l: &Value| Some((l["targetUri"].as_str()?.to_string(), lsp_at(&l["targetRange"]["start"])?, lsp_at(&l["targetRange"]["end"])?)); let spans: Vec<_> = if list.len() > 1 && list.len() <= 8 { list.iter().filter_map(span).collect() } else { vec![] };
+    let holds = |l: &Value| span(l).is_some_and(|(u, a, b)| spans.iter().any(|(v, c, d)| *v == u && a <= *c && *d <= b && (a, b) != (*c, *d)));
+    for l in list.iter().filter(|l| spans.len() < 2 || !holds(l)) { let Some(uri) = l["uri"].as_str().or(l["targetUri"].as_str()) else { continue }; let r = if l["targetSelectionRange"].is_object() { &l["targetSelectionRange"] } else { &l["range"] };
         let Some(line) = r["start"]["line"].as_u64() else { continue }; let p = Place { path: lsp::path_of(uri), line: line as u32, col: r["start"]["character"].as_u64().unwrap_or(0) as u32 }; if seen.insert(p.clone()) { out.push(p); } }
     out
 }
+fn lsp_at(p: &Value) -> Option<(u64, u64)> { Some((p["line"].as_u64()?, p["character"].as_u64()?)) }
 fn after(d: Duration) -> futures::channel::oneshot::Receiver<()> { let (tx, rx) = futures::channel::oneshot::channel(); std::thread::spawn(move || { std::thread::sleep(d); let _ = tx.send(()); }); rx }
 
 /// A symbol of the project by its name (Search Everywhere).
@@ -182,7 +186,9 @@ pub async fn rename(engines: Vec<Arc<Server>>, path: &str, line: u32, col: u32, 
     let asked: Vec<Answer> = engines.iter().map(|s| s.request("textDocument/rename", json!({"textDocument": {"uri": lsp::uri_of(path)}, "position": {"line": line, "character": col}, "newName": name}))).collect();
     let (mut out, mut err) = (Value::Null, None);
     for r in futures::future::join_all(asked).await { match r { Ok(Ok(v)) => out = if out.is_null() { v } else { both_edits(out, v) }, Ok(Err(e)) => { err.get_or_insert(e); } Err(_) => {} } }
-    match err { Some(e) if super::lsp_edit::plan(&out).is_empty() => Err(e), _ => Ok(out) }
+    // (one that says it renames and gives nothing: never "Renamed (0 places)")
+    if !super::lsp_edit::plan(&out).is_empty() { return Ok(out) }
+    Err(err.unwrap_or_else(|| format!("{} cannot rename this", engines.first().map_or("The language helper", |s| s.label))))
 }
 impl Hub {
     /// The engines of a file that rename, the better one first (none is started for it but the file's own).
@@ -220,6 +226,10 @@ mod tests {
         let r = |l: u32| json!({"start": {"line": l, "character": 3}, "end": {"line": l, "character": 5}});
         assert_eq!(places_of(&json!([{"uri": "file:///a.py", "range": r(1)}, {"uri": "file:///a.py", "range": r(1)}, {"targetUri": "file:///b.py", "targetRange": r(0), "targetSelectionRange": r(2)}])), [Place { path: "/a.py".into(), line: 1, col: 3 }, Place { path: "/b.py".into(), line: 2, col: 3 }]);
         assert_eq!(places_of(&json!({"uri": "file:///a.py", "range": r(1)})).len(), 1); assert!(places_of(&Value::Null).is_empty());
+        // a class and its constructor: the constructor; two of a kind next to each other stay
+        let l = |u: &str, a: u32, b: u32| json!({"targetUri": u, "targetRange": {"start": {"line": a, "character": 0}, "end": {"line": b, "character": 1}}, "targetSelectionRange": r(a)});
+        let at = |v: Value| places_of(&v).iter().map(|p| p.line).collect::<Vec<_>>();
+        assert_eq!(at(json!([l("file:///B.php", 4, 164), l("file:///B.php", 22, 30)])), [22]); assert_eq!(at(json!([l("file:///B.php", 4, 9), l("file:///B.php", 22, 30), l("file:///C.php", 0, 99)])), [4, 22, 0]);
     }
     /// While the engine reads the project, equal names are never the answer: what Tern can tell exactly is, else that it reads.
     /// With no engine the names are found, and said to be only that.

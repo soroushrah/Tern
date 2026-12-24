@@ -230,6 +230,13 @@ fn an_accepted_call_shows_its_forms(cx: &mut TestAppContext) {
     e.typed(cx, "1,"); e.par_is(cx, Some("c")); assert_eq!(e.par(cx).unwrap().0, "f(b, c)", "the chosen form stays");
     e.typed(cx, ")"); assert!(e.par(cx).is_none() && e.text(cx).trim() == "f(1,)", "over the bracket that came with it");
 }
+/// An accepted call whose arguments are fields to fill in is asked about at the field's start: at its end an engine may see no call.
+#[gpui_kit::test]
+fn a_call_with_fields_says_what_it_takes(cx: &mut TestAppContext) {
+    let e = ed_with(cx, "fields", "a.py", "", json!({"signatureHelpProvider": {"triggerCharacters": ["(", ","]}, "completionProvider": {"triggerCharacters": ["."]}}), json!({SIG: {"in": [sig(0), sig(0)]}, COMP: [{"label": "join", "kind": 3, "insertTextFormat": 2, "insertText": "join(${1:a str}, ${2:more})$0"}]}));
+    e.typed(cx, "j"); e.wait(cx, "the list", |e, cx| e.open(cx)); e.press(cx, "enter"); e.wait(cx, "the call", |e, cx| e.par(cx).is_some()); assert_eq!(e.text(cx).trim(), "join(a str, more)");
+    assert_eq!(e.asked(&format!("ask:{SIG}")).last().unwrap()["params"]["position"]["character"], 5);
+}
 
 impl Ed {
     /// The coloured names, and the marked ones (true: written there).
