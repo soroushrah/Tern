@@ -76,7 +76,7 @@ pub async fn format_file(root: String, path: String) -> Result<String, String> {
         found = formatter_for(Path::new(&root), Path::new(&path));
     }
     let Some((bin, args)) = found else { return Err("The formatter was set up, but Tern does not find it".into()) };
-    let o = Command::new(&bin).args(&args).current_dir(&root).env("PATH", full_path()).output().map_err(|e| e.to_string())?;
+    let o = crate::core::still::still_in(Command::new(&bin).args(&args).current_dir(&root).env("PATH", full_path()), Path::new(&root)).output().map_err(|e| e.to_string())?;
     let name = Path::new(&bin).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(bin);
     if o.status.success() { Ok(name) } else { Err(format!("{name}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))) }
 }

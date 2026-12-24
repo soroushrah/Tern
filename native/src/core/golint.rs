@@ -60,8 +60,8 @@ fn lint_with(bin: &Path, path_env: &str, root: &str, dir: &Path, config: &Path) 
     let me = newest(root, true);
     let mut c = Command::new(bin);
     // (no other Go is fetched for a project that wants a newer one: it is said)
-    c.arg("run").args(form).args(["--issues-exit-code=0", "--allow-parallel-runners"]).arg(format!("--concurrency={half}")).arg(&package)
-        .current_dir(module).env("PATH", path_env).env("GOTOOLCHAIN", "local").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    super::still::still_in(&mut c, module).arg("run").args(form).args(["--issues-exit-code=0", "--allow-parallel-runners"]).arg(format!("--concurrency={half}")).arg(&package)
+        .current_dir(module).env("PATH", path_env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     std::os::unix::process::CommandExt::process_group(&mut c, 0);
     let mut child = c.spawn().map_err(|e| format!("{}: {e}", bin.display()))?;
     let read = |r: Option<Box<dyn std::io::Read + Send>>| std::thread::spawn(move || { let mut b = vec![]; if let Some(r) = r { let _ = std::io::Read::read_to_end(&mut std::io::Read::take(r, MOST_BYTES), &mut b); } String::from_utf8_lossy(&b).to_string() });
@@ -119,7 +119,7 @@ mod tests {
     fn program_in(d: &Path, body: &str) -> PathBuf { use std::os::unix::fs::PermissionsExt; let p = d.join(ID); std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap(); std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); p }
     fn project(n: &str) -> (PathBuf, PathBuf, String) {
         let d = std::env::temp_dir().join(format!("tern-golint-{n}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); let root = d.join("proj"); std::fs::create_dir_all(root.join("svc/api")).unwrap(); let bin = d.join("bin"); std::fs::create_dir_all(&bin).unwrap();
-        for (f, t) in [(".golangci.yml", "version: \"2\"\n"), ("svc/go.mod", "module x\n"), ("svc/api/a.go", "package api\n\nfunc f() { /* ü */ open(\"x\") }\n"), ("svc/api/b.go", "package api\n")] { std::fs::write(root.join(f), t).unwrap(); }
+        for (f, t) in [(".golangci.yml", "version: \"2\"\n"), ("svc/go.mod", "module x\n\ngo 1.999.0\n"), ("svc/api/a.go", "package api\n\nfunc f() { /* ü */ open(\"x\") }\n"), ("svc/api/b.go", "package api\n")] { std::fs::write(root.join(f), t).unwrap(); }
         (d, bin, root.to_string_lossy().to_string())
     }
     /// Only a project with its config, only the saved file's package; names from the module or from the config's folder; columns are

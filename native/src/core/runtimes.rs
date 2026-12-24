@@ -371,7 +371,7 @@ pub fn version_of(bin: &Path, args: &[&str]) -> Option<String> {
 }
 fn run_out(bin: &Path, args: &[&str], secs: u64) -> Option<String> {
     use std::process::{Command, Stdio};
-    let mut c = Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).env("PATH", crate::backend::extras::full_path()).spawn().ok()?;
+    let mut c = super::still::still(Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).env("PATH", crate::backend::extras::full_path())).spawn().ok()?;
     let t0 = std::time::Instant::now();
     loop { match c.try_wait() { Ok(Some(_)) => break, Ok(None) if t0.elapsed().as_secs() < secs => std::thread::sleep(std::time::Duration::from_millis(15)), _ => { let _ = c.kill(); let _ = c.wait(); return None } } }
     let o = c.wait_with_output().ok()?;

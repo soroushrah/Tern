@@ -36,7 +36,7 @@ pub fn server_for(lang: &str, root: &str) -> Result<(PathBuf, Vec<String>), Stri
     super::lsp_recipes::find(lang, root, "").map(|s| (s.bin, s.args))
 }
 /// For Settings → Languages & Tools: what is missing for a language (None: installed), remembered for a few seconds
-/// (looking runs `rustup which` for Rust: never on every redraw).
+/// (looking runs programs for their versions: never on every redraw).
 #[allow(dead_code)]
 pub fn missing_cached(lang: &str, root: &str) -> Option<String> {
     static SEEN: Mutex<Option<HashMap<(String, String), (std::time::Instant, Option<String>)>>> = Mutex::new(None);
@@ -781,7 +781,7 @@ impl Hub {
         if matches!(self.status.lock().unwrap().get(&key).map(|x| x.1.clone()), Some(Status::Starting | Status::Installing(_))) { return None }
         let set = |st: Status| { if matches!(st, Status::Missing(_) | Status::Error(_) | Status::Off) { self.since.lock().unwrap().insert(key.clone(), std::time::Instant::now()); } self.status.lock().unwrap().insert(key.clone(), (info.label.to_string(), st.clone())); let _ = tx.unbounded_send(Event::Status(key.clone(), info.label.to_string(), st)); };
         set(Status::Starting);
-        // looked for, set up when missing, and started in the background (looking runs `rustup which` for Rust, ~45
+        // looked for, set up when missing, and started in the background (looking runs programs for their versions, ~45
         // ms; starting spawns a process; setting up downloads): never on the window's thread, which asks at every
         // hover and completion; the open files are given to it when it runs (Status::Running)
         let (me, root, folder, tx, label) = (self.clone(), root.to_string(), folder.to_string(), tx.clone(), info.label);
@@ -843,6 +843,7 @@ impl Hub {
                 return
             }
             let mut cmd = Command::new(&start.bin); cmd.args(&start.args).current_dir(&folder).env("PATH", super::lsp_recipes::login_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            super::still::still_in(&mut cmd, std::path::Path::new(&folder));
             for (k, v) in &start.env { cmd.env(k, v); }
             let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => { st(Status::Error(e.to_string())); return } };
             let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { let _ = child.kill(); st(Status::Error("no pipes to the server".into())); return };
@@ -1552,7 +1553,7 @@ mod tests {
         None
     }
     /// Review 0.8.2 #7 (REGRESSIONS #45): every hover and completion asks for its server on the window's thread; when it
-    /// was missing (looked for again every 30 s: `rustup which` for Rust, ~45 ms) or failed (a process started every
+    /// was missing (looked for again every 30 s, ~45 ms) or failed (a process started every
     /// 2 minutes), that ran there, and typing stuttered. Looking and starting run in the background.
     #[test]
     fn a_server_is_looked_for_and_started_off_the_callers_thread() {

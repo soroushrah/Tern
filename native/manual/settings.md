@@ -94,6 +94,7 @@ Lets other machines open this device's folders (topic remote). Only the first Te
 (0.18.2; before: "Languages", "Language servers".) Everything Tern can install for the project's machine, and the choices that go with it. For a project on another machine it says "On <machine>": that machine's tools, installed and removed there. "Search tools" narrows all of it by name, language, category or source.
 
 **Tern installs nothing by itself**, small or big, new or an update: every tool is asked first, with its size and where it comes from. A yes counts for every project on that machine (kept there in `~/.tern/installs.json`; another machine asks for itself); a new version is asked again. The question ("This project uses PHP. Install PHP support?") is in the editor topic.
+What Tern starts by itself (a language helper, a formatter, a look at a version) fetches nothing either: rustup, corepack, mise, uv and Go download no toolchain or version there, and the TypeScript helper no `@types` packages; what is missing is said. In your terminals and Run they work as you set them up.
 
 Editing:
 - "Suggestions while typing": On / Off (default On). Off: the list opens only with Complete Code (⌃Space).

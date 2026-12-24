@@ -464,8 +464,9 @@ fn find_inner(group: &str, top: &str, root: &str, java_home: &str, dir: &Path, b
         "ts" => {
             let hints = json!({"parameterNames": {"enabled": "literals"}, "enumMemberValues": {"enabled": true}});
             // (a move is asked about before it is done, `Hub::will_rename`: no second time after it)
-            let one = json!({"inlayHints": hints, "updateImportsOnFileMove": {"enabled": "never"}, "suggest": {"completeFunctionCalls": true}}); s.settings = json!({"typescript": one.clone(), "javascript": one, "completions": {"completeFunctionCalls": true}});
-            if name == "typescript-language-server" { let prefs = json!({"preferences": {"includeInlayParameterNameHints": "literals", "includeInlayEnumMemberValueHints": true}}); match s.init.as_mut() { Some(i) => { i["preferences"] = prefs["preferences"].clone(); } None => s.init = Some(prefs) } }
+            let one = json!({"inlayHints": hints, "updateImportsOnFileMove": {"enabled": "never"}, "suggest": {"completeFunctionCalls": true}}); let mut ts = one.clone(); ts["disableAutomaticTypeAcquisition"] = json!(true); // (it runs `npm install` for a JavaScript project's types)
+            s.settings = json!({"typescript": ts, "javascript": one, "completions": {"completeFunctionCalls": true}});
+            if name == "typescript-language-server" { let prefs = json!({"disableAutomaticTypingAcquisition": true, "preferences": {"includeInlayParameterNameHints": "literals", "includeInlayEnumMemberValueHints": true}}); match s.init.as_mut() { Some(i) => { for (k, v) in prefs.as_object().into_iter().flatten() { i[k] = v.clone(); } } None => s.init = Some(prefs) } }
         }
         // Kotlin LSP brings its own Java; Gradle and Maven projects import with the project's JDK
         "kt" => { if let Some(j) = chosen.get("jdk").map(String::as_str).or(Some(java_home)).filter(|j| !j.is_empty() && Path::new(j).join("bin/java").is_file()) { s.env.push(("JAVA_HOME".into(), j.to_string())); } }
@@ -486,7 +487,7 @@ fn program_of(r: &'static Recipe, top: &str, root: &str, dir: &Path, path_env: &
     // (0.18.2) and its Pyrefly or ty, for the same reason
     if matches!(r.id, "ruff" | "pyrefly" | "ty") { if let Some(e) = up_to(top, root).find_map(|d| python_env(d, &home())) { cands.insert(0, (e.venv.join("bin").join(r.id), r.bins[0].1)); } }
     // rust-analyzer of the user's toolchain; a download's program where its release unpacks (clangd, Kotlin LSP)
-    if group == "rs" { if let Ok(o) = Command::new("rustup").args(["which", "rust-analyzer"]).env("PATH", path_env).stderr(Stdio::null()).output() { let p = String::from_utf8_lossy(&o.stdout).trim().to_string(); if !p.is_empty() { cands.push((PathBuf::from(p), &[])); } } }
+    if group == "rs" && let Some(p) = super::still::rust_analyzer(Path::new(root)) { cands.push((p, &[])); }
     let first_args: &'static [&'static str] = r.bins.first().map(|b| b.1).unwrap_or(&[]);
     for a in assets_of(r) { cands.push((dir.join(own_folder(r)).join(a.bin), first_args)); }
     let own = cands.len();
@@ -542,7 +543,7 @@ pub fn parse_version(s: &str) -> Option<(u32, u32)> {
     re.captures(s).map(|c| { let (a, b) = (c[1].parse().unwrap_or(0), c[2].parse().unwrap_or(0)); if a == 1 && s.contains("java") || a == 1 && s.contains("jdk") { (b, 0) } else { (a, b) } })
 }
 fn version_of(cmd: &str, args: &[&str], path_env: &str) -> Option<(u32, u32)> {
-    let o = Command::new(cmd).args(args).env("PATH", path_env).stdin(Stdio::null()).output().ok()?;
+    let o = super::still::still(Command::new(cmd).args(args).env("PATH", path_env).stdin(Stdio::null())).output().ok()?;
     parse_version(&format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
 }
 /// Whether a runtime is here and new enough; Err: what to do, in plain words.
