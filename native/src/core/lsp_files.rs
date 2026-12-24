@@ -152,17 +152,17 @@ pub fn watched(group: &str, path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|x| x.1.to_ascii_lowercase()).unwrap_or_default();
     match group {
-        "php" => matches!(ext.as_str(), "php" | "phtml" | "inc") || matches!(name, "composer.json" | "composer.lock"),
-        "ts" => matches!(ext.as_str(), "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "vue" | "svelte") || matches!(name, "package.json" | "tsconfig.json" | "jsconfig.json"),
-        "py" => matches!(ext.as_str(), "py" | "pyi") || matches!(name, "pyproject.toml" | "setup.cfg" | "setup.py" | "pyrightconfig.json" | "requirements.txt"),
-        "rs" => ext == "rs" || matches!(name, "Cargo.toml" | "Cargo.lock"),
-        "laravel" => matches!(ext.as_str(), "php") || matches!(name, "composer.json" | ".env"),
+        "php" => matches!(ext.as_str(), "php" | "phtml" | "inc") || matches!(name, "composer.json" | "composer.lock" | "installed.json" | ".phpantom.toml" | "phpstan.neon" | "phpstan.neon.dist" | "phpunit.xml") || (matches!(ext.as_str(), "yaml" | "yml" | "xml") && path.contains("/config/")) || name.starts_with(".env"),
+        "ts" => matches!(ext.as_str(), "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "vue" | "svelte") || matches!(name, "package.json" | "jsconfig.json" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "bun.lock" | "pnpm-workspace.yaml") || (name.starts_with("tsconfig") && ext == "json"),
+        "py" | "ty" => matches!(ext.as_str(), "py" | "pyi" | "pth") || matches!(name, "pyproject.toml" | "setup.cfg" | "setup.py" | "pyrightconfig.json" | "pyrefly.toml" | "ty.toml" | "requirements.txt" | "uv.lock" | "poetry.lock" | "pdm.lock" | "Pipfile" | "Pipfile.lock" | "pyvenv.cfg"),
+        "rs" => ext == "rs" || matches!(name, "Cargo.toml" | "Cargo.lock" | "rust-project.json" | "rust-toolchain.toml" | "rust-toolchain"),
+        "laravel" => matches!(ext.as_str(), "php") || matches!(name, "composer.json" | "composer.lock") || name.starts_with(".env"),
         "ruff" => matches!(ext.as_str(), "py" | "pyi") || matches!(name, "pyproject.toml" | "ruff.toml" | ".ruff.toml"),
         "vue" => matches!(ext.as_str(), "vue" | "ts" | "js" | "tsx" | "jsx") || matches!(name, "package.json" | "tsconfig.json"),
         "svelte" => matches!(ext.as_str(), "svelte" | "ts" | "js") || matches!(name, "package.json" | "tsconfig.json"),
-        "go" => ext == "go" || matches!(name, "go.mod" | "go.sum" | "go.work"),
+        "go" => ext == "go" || matches!(name, "go.mod" | "go.sum" | "go.work" | "go.work.sum") || path.ends_with("/vendor/modules.txt"),
         "java" => ext == "java" || matches!(name, "pom.xml" | "build.gradle" | "build.gradle.kts" | "settings.gradle" | "settings.gradle.kts"),
-        "kt" => matches!(ext.as_str(), "kt" | "kts" | "java"),
+        "kt" => matches!(ext.as_str(), "kt" | "kts" | "java") || matches!(name, "build.gradle" | "settings.gradle" | "pom.xml" | "gradle.properties" | "libs.versions.toml"),
         "c" => matches!(ext.as_str(), "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "m" | "mm") || matches!(name, "compile_commands.json" | "compile_flags.txt" | ".clangd" | "CMakeLists.txt"),
         "css" => matches!(ext.as_str(), "css" | "scss" | "less"),
         "html" => matches!(ext.as_str(), "html" | "htm"),
@@ -176,8 +176,10 @@ pub fn watched(group: &str, path: &str) -> bool {
 /// as there before (a file not known and made a moment ago is "created", else "changed"; one gone is "deleted").
 pub fn changes_for(group: &str, paths: &[String], known: &mut std::collections::HashSet<String>) -> Option<Value> {
     let mut out = vec![];
-    for p in paths.iter().filter(|p| watched(group, p)) {
+    let all = with_folders(group, paths, known);
+    for p in all.iter() {
         let kind = match std::fs::metadata(p) {
+            // (a folder that is there again under the name of one that went)
             Ok(m) if m.is_dir() => continue,
             Ok(m) => {
                 let fresh = m.created().ok().and_then(|c| c.elapsed().ok()).is_some_and(|e| e < std::time::Duration::from_secs(60));
@@ -188,9 +190,50 @@ pub fn changes_for(group: &str, paths: &[String], known: &mut std::collections::
             Err(_) => { known.remove(p); 3 }
         };
         out.push(json!({"uri": super::lsp::uri_of(p), "type": kind}));
-        if out.len() >= 5000 { break }
     }
     (!out.is_empty()).then(|| json!({"changes": out}))
+}
+/// The most files of one new folder that are told one by one.
+const IN_FOLDER: usize = 20_000;
+/// (0.18.2) The changed paths a server wants to hear of, the folders among them as their files: a folder renamed, moved or unpacked
+/// (a branch, `composer install`, Finder) is one change of the folder on disk, and the engines know only files. A folder that went:
+/// the files told of before, the folder itself, and (renamed) the old names of the files that came in the same moment.
+fn with_folders(group: &str, paths: &[String], known: &std::collections::HashSet<String>) -> Vec<String> {
+    let mut out: Vec<String> = vec![]; let mut seen: std::collections::HashSet<String> = Default::default(); let (mut came, mut went) = (vec![], vec![]);
+    let mut add = |p: String, out: &mut Vec<String>| if seen.insert(p.clone()) { out.push(p); };
+    for p in paths {
+        if watched(group, p) { add(p.clone(), &mut out); continue }
+        match std::fs::symlink_metadata(p) { Ok(m) if m.is_dir() => came.push(p), Ok(_) => {} Err(_) if !p.rsplit('/').next().is_some_and(|n| n.contains('.')) || known.iter().any(|k| k.starts_with(&format!("{p}/"))) => went.push(p), Err(_) => {} }
+    }
+    for d in &went { for k in known.iter().filter(|k| k.starts_with(&format!("{d}/"))) { add(k.clone(), &mut out); } add((*d).clone(), &mut out); }
+    for d in came {
+        // (a folder that was there before and only had something put in it: that is told by itself)
+        let fresh = std::fs::metadata(d).ok().and_then(|m| m.created().ok()).and_then(|c| c.elapsed().ok()).is_some_and(|e| e < std::time::Duration::from_secs(60));
+        if !fresh && went.is_empty() { continue }
+        let mut n = 0;
+        for e in ignore::WalkBuilder::new(d).standard_filters(false).follow_links(false).filter_entry(|e| e.file_name() != ".git").build().flatten() {
+            let p = e.path().to_string_lossy().into_owned(); if !e.file_type().is_some_and(|t| t.is_file()) || !watched(group, &p) { continue }
+            if went.len() <= 4 { for w in &went { add(format!("{w}{}", &p[d.len()..]), &mut out); } }
+            add(p, &mut out); n += 1; if n >= IN_FOLDER { break }
+        }
+    }
+    out
+}
+/// After changes were lost: the packages put in place since (`composer install`, `pip`, `npm`): their folders are ignored by git, so
+/// the look at the project's files does not see them.
+fn new_packages(group: &str, root: &str, since: std::time::SystemTime) -> Vec<String> {
+    let base = std::path::Path::new(root); let newer = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|m| m >= since);
+    let subs = |p: &std::path::Path| -> Vec<std::path::PathBuf> { std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect() };
+    let dirs: Vec<std::path::PathBuf> = match group {
+        "php" | "laravel" => subs(&base.join("vendor")).iter().flat_map(|v| subs(v)).collect(),
+        "py" | "ty" => [".venv", "venv"].iter().flat_map(|v| subs(&base.join(v).join("lib"))).flat_map(|p| subs(&p.join("site-packages"))).collect(),
+        "ts" | "vue" | "svelte" => subs(&base.join("node_modules")).into_iter().flat_map(|p| if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('@')) { subs(&p) } else { vec![p] }).collect(),
+        _ => vec![],
+    };
+    let mut out = vec![]; let marks = ["vendor/composer/installed.json", "vendor/composer/autoload_classmap.php", "vendor/composer/autoload_psr4.php", "vendor/autoload.php"];
+    if matches!(group, "php" | "laravel") { out.extend(marks.iter().map(|m| base.join(m)).filter(|p| newer(p)).map(|p| p.to_string_lossy().into_owned())); }
+    for d in dirs.into_iter().filter(|d| newer(d)) { for e in ignore::WalkBuilder::new(&d).standard_filters(false).follow_links(false).build().flatten() { let p = e.path().to_string_lossy().into_owned(); if e.file_type().is_some_and(|t| t.is_file()) && watched(group, &p) { out.push(p); if out.len() >= IN_FOLDER { return out } } } }
+    out
 }
 /// Tell a server about files changed on this machine's disk in its project (by anyone: Claude, git, a terminal, the
 /// file tree), twice a second, while `alive`. Uses the project's file watcher (core/fswatch.rs), started if needed.
@@ -198,21 +241,23 @@ pub fn watch_for_server(root: String, group: &'static str, alive: impl Fn() -> b
     std::thread::spawn(move || {
         let root = root.trim_end_matches('/').to_string();
         // the folder's watcher, held while the server runs (shared with the window and the other machine's tree)
-        let Ok(hold) = super::fswatch::hold(&root) else { return };
+        // (0.18.2) an engine of a folder of the project hears from the project's watcher, not from one more
+        let top = super::fswatch::over(&root); let pre = format!("{root}/");
+        let Ok(hold) = super::fswatch::hold(&top) else { return };
         let mut seq: Option<u64> = None; let mut known = std::collections::HashSet::new();
         // when the changes were last read (a rescan looks at the files changed since)
         let mut last = std::time::SystemTime::now();
         while alive() {
             let Ok(restarted) = hold.renew() else { return };
             let now = std::time::SystemTime::now();
-            let c = super::fswatch::changes(&root, seq.unwrap_or(u64::MAX));
+            let mut c = super::fswatch::changes(&top, seq.unwrap_or(u64::MAX)); if top != root { c.paths.retain(|p| p.starts_with(&pre)); }
             match seq {
                 // the first look only marks where to start
                 None => seq = Some(c.seq),
                 // changes were lost (too many at once, the system asked for a rescan) or the watcher started again
                 // (its numbers from 0): the files changed since the last look are told, and the ones gone
                 Some(s) if restarted || c.seq < s || c.all => { seq = Some(c.seq); for p in rescan(group, &root, last, &mut known) { send(p); } }
-                Some(_) => { seq = Some(c.seq); if let Some(p) = changes_for(group, &c.paths, &mut known) { send(p); } }
+                Some(_) => { seq = Some(c.seq); let mut left = &c.paths[..]; while !left.is_empty() { let n = left.len().min(2000); if let Some(p) = changes_for(group, &left[..n], &mut known) { send(p); } left = &left[n..]; } }
             }
             last = now;
             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -232,6 +277,7 @@ pub fn rescan(group: &str, root: &str, since: std::time::SystemTime, known: &mut
         if !watched(group, &p) { continue }
         if e.metadata().ok().and_then(|m| m.modified().ok()).is_some_and(|m| m >= since) { paths.push(p); }
     }
+    paths.extend(new_packages(group, root, since));
     paths.chunks(5000).filter_map(|c| changes_for(group, c, known)).collect()
 }
 
@@ -321,6 +367,22 @@ mod tests {
         assert!(all.contains(&format!("{{\"type\":3,\"uri\":\"{}\"}}", super::super::lsp::uri_of(&gone))) || all.contains(&format!("{{\"uri\":\"{}\",\"type\":3}}", super::super::lsp::uri_of(&gone))), "{all}");
         assert!(!all.contains("Old.php") && !all.contains("notes.txt"), "{all}");
         assert!(!known.contains(&gone) && known.contains(&new));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// (0.18.2) A folder renamed, or one that came whole (another branch, a package), is one change on disk: the server hears of
+    /// every file in it, and of the names that went. Lock files count; a package's files are found after lost changes too.
+    #[test]
+    fn a_folder_reaches_the_server_as_its_files() {
+        let dir = std::env::temp_dir().join(format!("tern-lspfolders-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(dir.join("old/in")).unwrap();
+        let r = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string(); let f = |p: &str| format!("{r}/{p}");
+        std::fs::write(f("old/A.php"), "<?php").unwrap(); std::fs::write(f("old/in/B.php"), "<?php").unwrap(); std::fs::write(f("old/x.txt"), "x").unwrap(); std::fs::rename(f("old"), f("new")).unwrap();
+        let mut known = Default::default(); let v = changes_for("php", &[f("old"), f("new")], &mut known).unwrap();
+        let mut got: Vec<(i64, String)> = v["changes"].as_array().unwrap().iter().map(|c| (c["type"].as_i64().unwrap(), super::super::lsp::path_of(c["uri"].as_str().unwrap())[r.len() + 1..].to_string())).collect(); got.sort();
+        assert_eq!(got.iter().map(|(k, p)| (*k, p.as_str())).collect::<Vec<_>>(), [(1, "new/A.php"), (1, "new/in/B.php"), (3, "old"), (3, "old/A.php"), (3, "old/in/B.php")]);
+        std::fs::remove_dir_all(f("new")).unwrap(); let v = changes_for("php", &[f("new")], &mut known).unwrap().to_string(); assert!(v.contains("new/A.php") && v.contains("new/in/B.php"), "{v}");
+        assert!(watched("php", &f("composer.lock")) && watched("py", &f("uv.lock")) && watched("ts", &f("tsconfig.app.json")) && !watched("php", &f("notes.txt")));
+        std::fs::create_dir_all(f("vendor/acme/mail/src")).unwrap(); std::fs::write(f("vendor/acme/mail/src/Mail.php"), "<?php").unwrap(); std::fs::write(f(".gitignore"), "vendor/\n").unwrap();
+        let all = Value::Array(rescan("php", &r, std::time::SystemTime::now() - std::time::Duration::from_secs(30), &mut known)).to_string(); assert!(all.contains("vendor/acme/mail/src/Mail.php"), "{all}");
         let _ = std::fs::remove_dir_all(&dir);
     }
     /// A file made, changed and removed outside Tern reaches the server as created / changed / deleted; files of

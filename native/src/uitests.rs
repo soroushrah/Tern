@@ -8582,6 +8582,19 @@ fn rename_changes_the_editor_text_and_never_crashes_on_accents(cx: &mut TestAppC
     assert!(dirty, "the editor's change is unsaved, like any edit");
 }
 
+/// (0.18.2) A project that comes to the front starts the helpers of its languages, in the folders their manifests are in: before a
+/// file is opened, and once.
+#[gpui_kit::test]
+fn a_project_in_front_starts_its_languages_helpers(cx: &mut TestAppContext) {
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (st, root) = lsp_proj("atopen", &[("api/composer.json", "{}"), ("api/a.php", "<?php\n")]); let (h, ws) = open(cx, st); let bin = with_fake_lsp(cx, &ws, "atopen");
+    cx.update(|cx| ws.update(cx, |w, _| { w.lang.opened.clear(); w.engines_tick(); w.engines_tick(); }));
+    wait_for(cx, h, "PHP's helper", |cx| cx.read(|cx| ws.read(cx).lsp_status.get(&format!("{root}::api::php")).is_some_and(|s| s.1 == crate::core::lsp::Status::Running)));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&format!("{root}/api/a.php"), window, cx))).unwrap(); frame(cx, h);
+    wait_for(cx, h, "the file in it", |_| crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/didOpen")); assert_eq!(crate::core::lsp::fake::log(&bin).iter().filter(|m| m["m"] == "initialize").count(), 1);
+    cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(None))); let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}
+
 /// (0.18.2) A file renamed in the tree: the language helper changes the names in the project's other files, open or not, in one
 /// step with the rename, and one Undo puts the name and every text back. Its own renames of files are done too.
 #[gpui_kit::test]

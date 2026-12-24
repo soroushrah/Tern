@@ -263,6 +263,12 @@ pub fn code_actions_of(v: &Value) -> Vec<CodeAction> {
 }
 
 impl Workspace {
+    /// (0.18.2) Another project is in front (opened, or come back to): its languages' helpers start now, not with the first question.
+    /// Looked at once a second, after the window is up; all of it runs in the background.
+    pub(crate) fn engines_tick(&mut self) {
+        let root = self.project().map(|p| p.root.clone()).unwrap_or_default(); if root == self.lang.opened { return }
+        self.lang.opened = root.clone(); if root.is_empty() { return } self.lang_setup(); self.lsp.open_project(&root, &self.lsp_tx);
+    }
     /// Attach a newly opened file to its language server (started on first use); without one, ⌘-click uses the symbol reader.
     pub fn attach_lsp(&mut self, path: &str, state: &Entity<EditorState>, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
@@ -424,9 +430,9 @@ impl Workspace {
                 // its errors show and its answers know them (a tab opened before it stopped included)
                 if st == Status::Running {
                     let srv = self.lsp.servers.lock().unwrap().get(&key).cloned();
-                    if let (Some((root, group)), Some(srv)) = (key.rsplit_once("::"), srv) {
+                    if let (Some((root, _, group)), Some(srv)) = (crate::core::lsp_project::parts(&key), srv) {
                         let pre = format!("{}/", root.trim_end_matches('/'));
-                        for (p, d) in self.editors.docs.iter().filter(|(p, _)| p.starts_with(&pre)) { if let Some(i) = lsp::lang_info(p).filter(|i| i.group == group).or_else(|| lsp::extra_info(root, p).into_iter().find(|i| i.group == group)) { srv.sync(p, i.lang_id, &d.state.read(cx).text().to_string());
+                        for (p, d) in self.editors.docs.iter().filter(|(p, _)| p.starts_with(&pre)) { let Some(own) = lsp::lang_info(p) else { continue }; let at = crate::core::lsp_project::known(own.group, root, p); if crate::core::lsp_project::name(root, &at, group) != key { continue } if let Some(i) = Some(own).filter(|i| i.group == group).or_else(|| lsp::extra_info(&at, p).into_iter().find(|i| i.group == group)) { srv.sync(p, i.lang_id, &d.state.read(cx).text().to_string());
                             // (0.9.1) its inlay hints, now that it runs
                             if lsp::lang_info(p).is_some_and(|i| i.group == group) { d.state.update(cx, |s, cx| s.refresh(cx)); } } }
                     }

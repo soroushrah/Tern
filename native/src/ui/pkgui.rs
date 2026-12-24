@@ -386,7 +386,7 @@ impl Workspace {
         let p = self.project()?;
         let li = crate::core::lsp::lang_info(path)?;
         let what = crate::core::lsp_recipes::download_words(li.group)?;
-        let st = self.lsp_status.get(&format!("{}::{}", p.root, li.group))?;
+        let st = self.lsp_status.get(&self.lsp.key_of(&p.root, li.group, p.active.as_deref().unwrap_or("")))?;
         if !matches!(st.1, crate::core::lsp::Status::Missing(_)) || self.saved.settings.lsp_not_now.iter().any(|g| g == li.group) || self.saved.settings.lsp_off.iter().any(|g| g == li.group) { return None }
         let lang = crate::core::lsp_recipes::recipe(li.group).map(|r| r.language).unwrap_or(li.label);
         let (g1, g2) = (li.group.to_string(), li.group.to_string());

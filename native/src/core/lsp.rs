@@ -485,7 +485,8 @@ impl Server {
 }
 
 #[derive(Default)]
-pub struct Hub { /** (0.18.2) what the engines said, for the window */ pub(super) messages: Mutex<super::lsp_state::Messages>,
+pub struct Hub { /** (0.18.2) who waits for a remote project's folder to be known; the folder last asked in, per project and group */ asking: Mutex<HashMap<String, Vec<oneshot::Sender<Arc<Server>>>>>, last: Mutex<HashMap<String, String>>,
+    /** (0.18.2) what the engines said, for the window */ pub(super) messages: Mutex<super::lsp_state::Messages>,
     /// the window draws suggestions with snippets and semantic colours itself (`lsp_state::capabilities`): engines are told so
     pub own_list: std::sync::atomic::AtomicBool,
     pub servers: Mutex<HashMap<String, Arc<Server>>>, pub status: Mutex<HashMap<String, (String, Status)>>, pub off: std::sync::atomic::AtomicBool,
@@ -579,12 +580,48 @@ impl Hub {
     /// The server for a file (started on first use), or None when the language has none or it is not installed.
     pub fn server(self: &Arc<Self>, root: &str, path: &str, tx: &UnboundedSender<Event>) -> Option<Arc<Server>> {
         let info = lang_info(path)?;
-        self.server_group(root, info, tx)
+        let Some(folder) = self.folder(root, info.group, path) else { self.folder_soon(root, info, path, tx, None); return None };
+        self.start(root, &folder, info, tx, false)
+    }
+    /// (0.18.2) The folder an engine works in for a file (core/lsp_project.rs), never waited for (None: asked on its machine first).
+    /// A file outside the project (a library, the language's own) goes to the engine that was asked last: it led there.
+    fn folder(&self, root: &str, group: &str, path: &str) -> Option<String> {
+        use super::lsp_project as pr;
+        if !path.starts_with(&format!("{}/", root.trim_end_matches('/'))) { return Some(self.last.lock().unwrap().get(&pr::name(root, root, group)).cloned().unwrap_or_else(|| root.to_string())) }
+        let f = pr::folder(group, root, path)?;
+        let k = pr::name(root, root, group); let mut l = self.last.lock().unwrap(); if l.get(&k) != Some(&f) { l.insert(k, f.clone()); } Some(f)
+    }
+    /// A project on another machine: its folder is asked there once, then the engine starts; `who` waits for it.
+    fn folder_soon(self: &Arc<Self>, root: &str, info: Lang, path: &str, tx: &UnboundedSender<Event>, who: Option<oneshot::Sender<Arc<Server>>>) {
+        let k = format!("{root}\n{}\n{}", info.group, path.rsplit_once('/').map_or("", |x| x.0));
+        { let mut w = self.asking.lock().unwrap(); let first = !w.contains_key(&k); let l = w.entry(k.clone()).or_default(); l.extend(who); if !first { return } }
+        let (me, root, path, tx) = (self.clone(), root.to_string(), path.to_string(), tx.clone());
+        std::thread::spawn(move || {
+            super::lsp_project::ask(info.group, &root, &path);
+            let who = me.asking.lock().unwrap().remove(&k).unwrap_or_default();
+            let soon = me.server_soon(&root, &path, &tx); if who.is_empty() { return }
+            let s = soon.and_then(|s| futures::executor::block_on(s.get())); if let Some(s) = s { for w in who { let _ = w.send(s.clone()); } }
+        });
+    }
+    /// The key of a file's engine as far as it is known (the status bar; nothing is looked for).
+    pub fn key_of(&self, root: &str, group: &str, path: &str) -> String { super::lsp_project::name(root, &super::lsp_project::known(group, root, path), group) }
+    /// (0.18.2) A project opened: the engines of its languages that are here start now, so its first question finds them ready. The
+    /// one nearest its top of each language; the others with their first file.
+    pub fn open_project(self: &Arc<Self>, root: &str, tx: &UnboundedSender<Event>) {
+        #[cfg(test)] if self.off.load(Ordering::Relaxed) && self.test_bin.lock().unwrap().is_none() { return }
+        #[cfg(not(test))] if self.off.load(Ordering::Relaxed) { return }
+        let (me, root, tx) = (self.clone(), root.to_string(), tx.clone());
+        std::thread::spawn(move || for (g, f) in super::lsp_project::langs(&root) {
+            let Some(r) = super::lsp_recipes::RECIPES.iter().find(|r| r.group == g) else { continue };
+            let _ = me.start(&root, &f, Lang { lang: r.group, lang_id: r.group, group: r.group, label: r.label }, &tx, false);
+        });
     }
     /// The other servers a file is given, running (started on first use): Laravel LSP for a Laravel project's PHP.
     pub fn extras(self: &Arc<Self>, root: &str, path: &str, tx: &UnboundedSender<Event>) -> Vec<Arc<Server>> {
-        let list = if super::remote::is_remote(root) { self.remote_extras(root, path) } else { extra_info(root, path) };
-        list.into_iter().filter_map(|i| self.server_group(root, i, tx)).collect()
+        // (they work in the folder of the file's own engine)
+        let Some(folder) = lang_info(path).and_then(|i| self.folder(root, i.group, path)) else { return vec![] };
+        let list = if super::remote::is_remote(root) { self.remote_extras(&folder, path) } else { extra_info(&folder, path) };
+        list.into_iter().filter_map(|i| self.start(root, &folder, i, tx, false)).collect()
     }
     /// A project on another machine: which other servers its files get is asked there once (in the background).
     fn remote_extras(self: &Arc<Self>, root: &str, path: &str) -> Vec<Lang> {
@@ -610,10 +647,11 @@ impl Hub {
             }
         }
     }
-    /// The server of a group for a project (started on first use; set up first when missing and Tern may).
-    pub fn server_group(self: &Arc<Self>, root: &str, info: Lang, tx: &UnboundedSender<Event>) -> Option<Arc<Server>> { self.start(root, info, tx, false) }
-    fn start(self: &Arc<Self>, root: &str, info: Lang, tx: &UnboundedSender<Event>, force: bool) -> Option<Arc<Server>> {
-        let key = format!("{root}::{}", info.group);
+    /// The server of a group in a folder of the project (started on first use; set up first when missing and Tern may).
+    fn start(self: &Arc<Self>, root: &str, folder: &str, info: Lang, tx: &UnboundedSender<Event>, force: bool) -> Option<Arc<Server>> {
+        let key = super::lsp_project::name(root, folder, info.group);
+        // (setting it up is for the whole project)
+        let ikey = format!("{root}::{}", info.group);
         if let Some(s) = self.servers.lock().unwrap().get(&key) { return Some(s.clone()) }
         #[cfg(test)] let test_bin = self.test_bin.lock().unwrap().clone();
         #[cfg(not(test))] let test_bin: Option<PathBuf> = None;
@@ -626,7 +664,7 @@ impl Hub {
         }
         // missing or failed: looked for again after a while (installed meanwhile with brew or npm, the other Mac back)
         if let Some((_, st)) = self.status.lock().unwrap().get(&key) {
-            let failed_setup = self.installs.lock().unwrap().get(&key).is_some_and(|t| t.is_some());
+            let failed_setup = self.installs.lock().unwrap().get(&ikey).is_some_and(|t| t.is_some());
             let wait = match st { Status::Missing(_) => MISSING_RETRY, Status::Error(_) if failed_setup => INSTALL_RETRY, Status::Error(_) => ERROR_RETRY, Status::Off => std::time::Duration::from_secs(600), _ => std::time::Duration::ZERO };
             if !wait.is_zero() && self.since.lock().unwrap().get(&key).is_none_or(|t| t.elapsed() < wait) { return None }
         }
@@ -636,7 +674,7 @@ impl Hub {
         // looked for, set up when missing, and started in the background (looking runs `rustup which` for Rust, ~45
         // ms; starting spawns a process; setting up downloads): never on the window's thread, which asks at every
         // hover and completion; the open files are given to it when it runs (Status::Running)
-        let (me, root, tx, label) = (self.clone(), root.to_string(), tx.clone(), info.label);
+        let (me, root, folder, tx, label) = (self.clone(), root.to_string(), folder.to_string(), tx.clone(), info.label);
         let remote = super::remote::is_remote(&root);
         let java = self.java_home.lock().unwrap().get(&root).cloned().unwrap_or_default();
         std::thread::spawn(move || {
@@ -647,9 +685,9 @@ impl Hub {
             #[cfg(not(test))] let test_install: Option<(PathBuf, String)> = None;
             let look = || -> Result<super::lsp_recipes::Start, String> {
                 if let Some(b) = &test_bin { return Ok(super::lsp_recipes::Start { bin: b.clone(), ..Default::default() }) }
-                if let Some((dir, path)) = &test_install { return super::lsp_recipes::find_with(info.group, &root, &java, dir, path) }
-                if !remote { return super::lsp_recipes::find(info.group, &root, &java) }
-                let v = super::remote::call(&root, "lsp_server", json!({"lang": info.lang, "root": root, "java_home": java}))?;
+                if let Some((dir, path)) = &test_install { return super::lsp_recipes::find_under(info.group, &root, &folder, &java, dir, path) }
+                if !remote { return super::lsp_recipes::find_under(info.group, &root, &folder, &java, &super::lsp_recipes::servers_dir(), &super::lsp_recipes::login_path()) }
+                let v = super::remote::call(&root, "lsp_server", json!({"lang": info.lang, "root": folder, "top": root, "java_home": java}))?;
                 Ok(super::lsp_recipes::Start { bin: PathBuf::from(v[0].as_str().unwrap_or_default()), args: v[1].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(), init: Some(v[2].clone()).filter(|x| !x.is_null()), settings: v.get(3).cloned().unwrap_or(Value::Null), env: vec![],
                     // (0.9.1; an older Tern there sends neither)
                     note: v.get(4).and_then(|n| n.as_str()).map(str::to_string), rt: v.get(5).and_then(|r| serde_json::from_value(r.clone()).ok()) })
@@ -662,20 +700,20 @@ impl Hub {
             if let Err(e) = &found {
                 // (0.18.2) by itself only what the person said yes to on that machine (core/installs.rs refuses the rest)
                 let auto = me.auto_install.load(Ordering::Relaxed) && me.said_yes(&root, info.group);
-                let cancelled = me.cancelled.lock().unwrap().contains(&key);
-                if e.starts_with("not-installed") && installable(info.group) && (force || (auto && !cancelled && may_auto_install(&mut me.installs.lock().unwrap(), &key, INSTALL_RETRY))) {
-                    if force { me.installs.lock().unwrap().insert(key.clone(), None); me.cancelled.lock().unwrap().remove(&key); me.say_yes(&root, info.group); }
+                let cancelled = me.cancelled.lock().unwrap().contains(&ikey);
+                if e.starts_with("not-installed") && installable(info.group) && (force || (auto && !cancelled && may_auto_install(&mut me.installs.lock().unwrap(), &ikey, INSTALL_RETRY))) {
+                    if force { me.installs.lock().unwrap().insert(ikey.clone(), None); me.cancelled.lock().unwrap().remove(&ikey); me.say_yes(&root, info.group); }
                     match me.install_and_look(&root, info.group, &st, &still) {
                         Ok(()) => found = look(),
                         // an older Tern on the other machine cannot set servers up: missing, as before
                         Err(x) if x.contains("does not know") => {}
                         // stopped (the project closed): set up again by itself next time
-                        Err(x) if x == "Stopped" => { me.installs.lock().unwrap().remove(&key); found = Err(x) }
+                        Err(x) if x == "Stopped" => { me.installs.lock().unwrap().remove(&ikey); found = Err(x) }
                         // (0.9.1) cancelled (Cancel, here or on another device): missing again, not set up again by
                         // itself this session; Install does
-                        Err(x) if x == "Cancelled" => { me.cancelled.lock().unwrap().insert(key.clone()); found = Err(format!("not-installed:{}", info.label)) }
+                        Err(x) if x == "Cancelled" => { me.cancelled.lock().unwrap().insert(ikey.clone()); found = Err(format!("not-installed:{}", info.label)) }
                         // failed: Install / Try again at once, or the next file of the language after INSTALL_RETRY
-                        Err(x) => { me.installs.lock().unwrap().insert(key.clone(), Some(std::time::Instant::now())); found = Err(x) }
+                        Err(x) => { me.installs.lock().unwrap().insert(ikey.clone(), Some(std::time::Instant::now())); found = Err(x) }
                     }
                 }
             }
@@ -693,14 +731,14 @@ impl Hub {
                 // its group in the name: the other machine tells it about changes on its disk (`lsp-<group>-…`)
                 let tid = format!("lsp-{}-{}", info.group, super::store::uid());
                 let args: Vec<String> = start.args.clone();
-                match super::remote::proc_open(&tid, &root, &start.bin.to_string_lossy(), &args) {
-                    Ok((w, r)) => { let (id, _) = super::remote::split(&root).unwrap(); let host_root = super::remote::host_path(&root);
+                match super::remote::proc_open(&tid, &folder, &start.bin.to_string_lossy(), &args) {
+                    Ok((w, r)) => { let (id, _) = super::remote::split(&root).unwrap(); let host_root = super::remote::host_path(&folder);
                         me.launch(key.clone(), info, Box::new(w), Box::new(r), None, Some((id.to_string(), tid)), &host_root, start.init, start.settings, &tx); }
                     Err(e) => st(Status::Error(e)),
                 }
                 return
             }
-            let mut cmd = Command::new(&start.bin); cmd.args(&start.args).current_dir(&root).env("PATH", super::lsp_recipes::login_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut cmd = Command::new(&start.bin); cmd.args(&start.args).current_dir(&folder).env("PATH", super::lsp_recipes::login_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
             for (k, v) in &start.env { cmd.env(k, v); }
             let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => { st(Status::Error(e.to_string())); return } };
             let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { let _ = child.kill(); st(Status::Error("no pipes to the server".into())); return };
@@ -711,7 +749,7 @@ impl Hub {
                 let mut r = BufReader::new(e); let mut l = vec![];
                 loop { l.clear(); match (&mut r).take(64 << 10).read_until(b'\n', &mut l) { Ok(n) if n > 0 => {} _ => return } if let Some(me) = me.upgrade() { me.heard(&key, label, 4, &String::from_utf8_lossy(&l), vec![], None, &tx); } }
             }); }
-            me.launch(key.clone(), info, Box::new(stdin), Box::new(stdout), Some(child), None, &root, start.init, start.settings, &tx);
+            me.launch(key.clone(), info, Box::new(stdin), Box::new(stdout), Some(child), None, &folder, start.init, start.settings, &tx);
         });
         None
     }
@@ -754,9 +792,13 @@ impl Hub {
     /// Set a server up now (Install in the status bar or Settings: the person's yes, kept where the project is): tried
     /// again even after it failed, and started once it is there.
     pub fn install_now(self: &Arc<Self>, root: &str, info: Lang, tx: &UnboundedSender<Event>) {
-        let key = format!("{root}::{}", info.group);
-        self.status.lock().unwrap().remove(&key); self.since.lock().unwrap().remove(&key); self.installs.lock().unwrap().remove(&key); self.cancelled.lock().unwrap().remove(&key);
-        let _ = self.start(root, info, tx, true);
+        let ikey = format!("{root}::{}", info.group); self.installs.lock().unwrap().remove(&ikey); self.cancelled.lock().unwrap().remove(&ikey);
+        // every folder of the project that waits for it
+        let mut keys: Vec<String> = self.status.lock().unwrap().keys().filter(|k| super::lsp_project::parts(k).is_some_and(|(r, _, g)| r == root && g == info.group)).cloned().collect(); if keys.is_empty() { keys.push(ikey); }
+        for key in keys {
+            self.status.lock().unwrap().remove(&key); self.since.lock().unwrap().remove(&key);
+            let rel = super::lsp_project::parts(&key).map_or("", |p| p.1); let _ = self.start(root, &if rel.is_empty() { root.to_string() } else { format!("{root}/{rel}") }, info, tx, true);
+        }
     }
     /// (0.9.1) Cancel a helper's set-up (the status bar, the helpers' menu, Settings): stopped where it runs (this Mac
     /// or the project's machine), for every project and device waiting for it; what it set up so far never counts.
@@ -773,7 +815,13 @@ impl Hub {
     /// (0.9.1) The project's running helpers whose runtime choice (Settings → Runtimes, or Claude's tern_runtimes)
     /// changed since they started, asked where the project is. Waits: not for the window's thread.
     pub fn runtime_changes(&self, root: &str) -> Vec<RtChange> {
-        let running: Vec<(String, &'static str, &'static str, (String, Option<String>))> = self.running(root).into_iter().filter_map(|(k, s)| self.started_rt.lock().unwrap().get(&k).cloned().map(|rt| (k, s.group, s.label, rt))).collect();
+        // (each in its own folder: a project may have several virtualenvs)
+        let mut folders: Vec<String> = self.running(root).iter().map(|(k, _)| super::lsp_project::parts(k).map_or("", |p| p.1).to_string()).collect(); folders.sort(); folders.dedup();
+        folders.iter().flat_map(|f| self.runtime_changes_in(root, f)).collect()
+    }
+    fn runtime_changes_in(&self, root: &str, rel: &str) -> Vec<RtChange> {
+        let top = root; let root = &if rel.is_empty() { top.to_string() } else { format!("{top}/{rel}") };
+        let running: Vec<(String, &'static str, &'static str, (String, Option<String>))> = self.running(top).into_iter().filter(|(k, _)| super::lsp_project::parts(k).is_some_and(|p| p.1 == rel)).collect::<Vec<_>>().into_iter().filter_map(|(k, s)| self.started_rt.lock().unwrap().get(&k).cloned().map(|rt| (k, s.group, s.label, rt))).collect();
         if running.is_empty() { return vec![] }
         let now: HashMap<String, (String, Option<String>, String)> = if super::remote::is_remote(root) {
             let groups: Vec<&str> = running.iter().map(|x| x.1).collect();
@@ -786,7 +834,9 @@ impl Hub {
     /// The server for a file, or the promise of it while it is being started (None: there is none). Never waits.
     pub fn server_soon(self: &Arc<Self>, root: &str, path: &str, tx: &UnboundedSender<Event>) -> Option<Soon> {
         if let Some(s) = self.server(root, path, tx) { return Some(Soon::Now(s)) }
-        let key = format!("{root}::{}", lang_info(path)?.group);
+        let info = lang_info(path)?;
+        let Some(folder) = self.folder(root, info.group, path) else { let (stx, srx) = oneshot::channel(); self.folder_soon(root, info, path, tx, Some(stx)); return Some(Soon::Later(srx)) };
+        let key = super::lsp_project::name(root, &folder, info.group);
         // (in this order with launch and the failures: a server that runs or fails meanwhile is never missed)
         let mut w = self.waiting.lock().unwrap();
         if let Some(s) = self.servers.lock().unwrap().get(&key) { return Some(Soon::Now(s.clone())) }
@@ -799,7 +849,7 @@ impl Hub {
     /// Whether a server for this file's language is being looked for or started (asked for, not running yet).
     pub fn starting(&self, root: &str, path: &str) -> bool {
         let Some(info) = lang_info(path) else { return false };
-        let key = format!("{root}::{}", info.group);
+        let key = self.key_of(root, info.group, path);
         !self.servers.lock().unwrap().contains_key(&key) && matches!(self.status.lock().unwrap().get(&key).map(|x| x.1.clone()), Some(Status::Starting | Status::Installing(_)))
     }
     /// Talk to a started server: read its messages, initialize it, and keep it.
@@ -942,7 +992,8 @@ impl Hub {
     pub fn server_of(&self, path: &str) -> Option<Arc<Server>> {
         let g = lang_info(path)?.group;
         let m = self.servers.lock().unwrap();
-        m.iter().filter(|(k, _)| k.rsplit_once("::").is_some_and(|(r, gr)| gr == g && path.starts_with(&format!("{}/", r.trim_end_matches('/'))))).max_by_key(|(k, _)| k.len()).map(|(_, s)| s.clone())
+        // (the one that has the file open; else the one whose folder is nearest above it)
+        m.iter().filter(|(k, _)| super::lsp_project::parts(k).is_some_and(|(r, rel, gr)| gr == g && path.strip_prefix(r.trim_end_matches('/')).and_then(|p| p.strip_prefix('/')).is_some_and(|p| rel.is_empty() || p.strip_prefix(rel).is_some_and(|x| x.starts_with('/'))))).max_by_key(|(k, s)| (s.has(path), k.len())).map(|(_, s)| s.clone())
     }
     /// (0.18.2) Files that are about to be renamed or moved (from, to, is a folder): the engines that want to change the project's
     /// texts for it (imports) are asked first. None: none of them does, nothing is waited for. The answer waits up to 5 s: not for
@@ -964,7 +1015,7 @@ impl Hub {
     /// files in its project count, as in the Problems list).
     pub fn set_diags(&self, path: &str, key: &str, diags: Vec<lsp_types::Diagnostic>) {
         let mut d = self.diags.lock().unwrap();
-        let inside = key.rsplit_once("::").is_some_and(|(r, _)| path.starts_with(&format!("{}/", r.trim_end_matches('/'))));
+        let inside = super::lsp_project::parts(key).is_some_and(|(r, _, _)| path.starts_with(&format!("{}/", r.trim_end_matches('/'))));
         let old = d.get(path).and_then(|f| f.get(key)).map(|v| sev_counts(v)).unwrap_or((0, 0));
         let new = sev_counts(&diags);
         if diags.is_empty() { if let Some(f) = d.get_mut(path) { f.remove(key); if f.is_empty() { d.remove(path); } } } else { d.entry(path.to_string()).or_default().insert(key.to_string(), diags); }
@@ -1091,7 +1142,7 @@ def caller_at(t, n):
 while True:
     m = read(); meth = m.get('method'); p = m.get('params') or {}
     td = p.get('textDocument') or {}
-    log({'m': meth, 'uri': td.get('uri'), 'changes': p.get('changes') if meth == 'workspace/didChangeWatchedFiles' else None, 'text': td.get('text'), 'id': m.get('id') if meth else None, 'cancel': p.get('id') if meth == '$/cancelRequest' else None, 'reply': None if meth else m})
+    log({'m': meth, 'uri': td.get('uri'), 'changes': p.get('changes') if meth == 'workspace/didChangeWatchedFiles' else None, 'text': td.get('text'), 'id': m.get('id') if meth else None, 'cancel': p.get('id') if meth == '$/cancelRequest' else None, 'reply': None if meth else m, 'root': path(p['rootUri']) if meth == 'initialize' else None})
     if meth is None: continue
     if meth == 'test/send': send(p); continue
     if meth == 'test/never': continue
@@ -1452,6 +1503,22 @@ mod tests {
         while let Ok(Some(_)) = rx.try_next() {} send(v - 1, "old"); send(v, "new"); assert!(event(&mut rx, |e| matches!(e, Event::Diagnostics(_, d) if d.iter().any(|d| d.message == "new" || d.message == "old"))).is_some()); assert_eq!((n(&hub, "old"), n(&hub, "new")), (0, 1));
         srv.close(&a); assert!((0..500).any(|_| { std::thread::sleep(std::time::Duration::from_millis(10)); n(&hub, "wrong") == 0 }), "a closed file's go");
         drop(srv); hub.stop_root(None); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+    /// (0.18.2) A repository with a project in a subfolder: its engine works in that folder, one for each such folder, and every
+    /// file finds its own; a library's file asks the one that led there. A project that opens starts the engines of its languages.
+    #[test]
+    fn each_folder_with_a_manifest_has_its_own_engine() {
+        let bin = fake::server("folders"); let dir = std::fs::canonicalize(bin.parent().unwrap()).unwrap().join("proj"); let root = dir.to_string_lossy().to_string();
+        for f in ["api/composer.json", "api/composer.lock", "api/app/a.php", "shop/composer.json", "shop/b.php", "top.php"] { let p = dir.join(f); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, "<?php\n").unwrap(); }
+        let f = |p: &str| format!("{root}/{p}"); let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(bin.clone()); let (tx, _rx) = futures::channel::mpsc::unbounded();
+        hub.open_project(&root, &tx); assert!((0..500).any(|_| { std::thread::sleep(std::time::Duration::from_millis(10)); hub.running(&root).len() == 1 })); assert_eq!(hub.running(&root)[0].0, format!("{root}::api::php"));
+        let (a, b, t) = (started(&hub, &root, &f("api/app/a.php"), &tx).unwrap(), started(&hub, &root, &f("shop/b.php"), &tx).unwrap(), started(&hub, &root, &f("top.php"), &tx).unwrap());
+        assert_eq!([a.folder(), b.folder(), t.folder()], [f("api"), f("shop"), root.clone()]); assert_eq!(hub.running(&root).len(), 3);
+        let roots: Vec<String> = fake::wait(&bin, "all three", |l| l.iter().filter(|m| m["root"].is_string()).count() == 3).iter().filter_map(|m| m["root"].as_str().map(str::to_string)).collect(); for r in ["api", "shop"] { assert!(roots.contains(&f(r)), "{roots:?}"); }
+        hub.server(&root, &f("api/app/a.php"), &tx); assert!(Arc::ptr_eq(&hub.server(&root, "/lib/x.php", &tx).unwrap(), &a), "a file outside: the engine asked last");
+        assert!(Arc::ptr_eq(&hub.server_of(&f("shop/b.php")).unwrap(), &b) && Arc::ptr_eq(&hub.server_of(&f("api/app/a.php")).unwrap(), &a)); assert_eq!(hub.key_of(&root, "php", &f("shop/b.php")), format!("{root}::shop::php"));
+        hub.set_diags(&f("api/app/a.php"), &format!("{root}::api::php"), vec![Default::default()]); assert_eq!((hub.problem_counts(&root), hub.problems(&root).len()), ((1, 0), 1), "its problems are the project's");
+        drop((a, b, t)); hub.stop_root(Some(&root)); assert!(hub.running(&root).is_empty() && hub.status.lock().unwrap().is_empty()); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
     /// (0.18.1) A server that ends by itself: who waits for an answer hears it, and so does who asks it later.
     #[test]

@@ -42,6 +42,8 @@ pub struct LangUi {
     mem_pending: bool,
     /// edits a language server asked for (`workspace/applyEdit`), made at the next frame (the editors need the window)
     pub edits: Vec<HelperEdit>,
+    /// (0.18.2) the project whose helpers were started when it was opened (`engines_tick`)
+    pub opened: String,
     /// (0.18.2) pages and files a helper asks to show
     pub shows: Vec<(Value, lsp::Reply)>,
     /// (0.9.1) Settings → Editor "Inlay hints" (the editors' providers read it), changed in Settings since the last frame
@@ -285,7 +287,7 @@ impl Workspace {
         if off { let keys: Vec<String> = self.lsp.servers.lock().unwrap().keys().filter(|k| k.ends_with(&format!("::{group}"))).cloned().collect(); for k in keys { self.lsp.stop_key(&k); } }
         else {
             // on again: the open files of its language get it
-            let open: Vec<String> = self.editors.docs.keys().filter(|p| lsp::lang_info(p).is_some_and(|i| i.group == group) || lsp::extra_info(self.project().map(|p| p.root.as_str()).unwrap_or(""), p).iter().any(|i| i.group == group)).cloned().collect();
+            let open: Vec<String> = self.editors.docs.keys().filter(|p| lsp::lang_info(p).is_some_and(|i| i.group == group) || lsp::extra_info(&crate::core::lsp_project::known(lsp::lang_info(p).map_or("", |i| i.group), self.project().map(|p| p.root.as_str()).unwrap_or(""), p), p).iter().any(|i| i.group == group)).cloned().collect();
             for p in open { if let Some(st) = self.editors.docs.get(&p).map(|d| d.state.clone()) { self.attach_lsp(&p, &st, cx); } }
         }
         self.persist(); cx.notify();
@@ -373,7 +375,7 @@ impl Workspace {
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         let active = self.project().and_then(|p| p.active.clone());
         let li = active.as_deref().and_then(lsp::lang_info);
-        let cur = li.map(|l| (l, self.lsp_status.get(&format!("{root}::{}", l.group)).map(|x| x.1.clone())));
+        let cur = li.map(|l| (l, self.lsp_status.get(&self.lsp.key_of(&root, l.group, active.as_deref().unwrap_or(""))).map(|x| x.1.clone())));
         let running = self.lsp.running(&root);
         let modal = div().w(fit_w(520.)).max_h(crate::ui::overlays::ov_max(560.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden();
         let row = || div().min_h(px(40.)).flex_none().flex().items_center().gap(px(10.)).px(px(14.)).border_b_1().border_color(t.bd);
@@ -390,7 +392,7 @@ impl Workspace {
                 _ => ("starts when a file of its language is opened".into(), None),
             };
             let manual = crate::core::lsp_recipes::recipe(l.group).and_then(|r| if let crate::core::lsp_recipes::Install::Manual(m) = r.install { Some(m) } else { None });
-            let note = self.lsp.notes.lock().unwrap().get(&format!("{root}::{}", l.group)).cloned();
+            let note = self.lsp.notes.lock().unwrap().get(&self.lsp.key_of(&root, l.group, active.as_deref().unwrap_or(""))).cloned();
             // a runtime's page from the message ("— Install Node (https://nodejs.org)")
             let url = txt.rsplit_once('(').and_then(|(_, u)| u.strip_suffix(')')).filter(|u| u.starts_with("https://")).map(str::to_string);
             body.push(div().flex().flex_col().gap(px(6.)).px(px(14.)).py(px(10.)).border_b_1().border_color(t.bd)
@@ -857,12 +859,12 @@ impl Workspace {
     /// the runtime chosen now.
     pub fn restart_helper(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let _ = window;
-        let Some((root, group)) = key.rsplit_once("::").map(|(r, g)| (r.to_string(), g.to_string())) else { return };
+        let Some((root, group)) = crate::core::lsp_project::parts(key).map(|(r, _, g)| (r.to_string(), g.to_string())) else { return };
         let label = self.lsp.servers.lock().unwrap().get(key).map(|s| s.label).unwrap_or("The language helper");
         self.lsp.stop_key(key); self.lsp_status.remove(key);
         self.lang.rt_ask.retain(|x| x.key != key); self.lang.rt_later.remove(key);
         let pre = format!("{}/", root.trim_end_matches('/'));
-        let open: Vec<String> = self.editors.docs.keys().filter(|p| p.starts_with(&pre) && (lsp::lang_info(p).is_some_and(|i| i.group == group) || lsp::extra_info(&root, p).iter().any(|i| i.group == group))).cloned().collect();
+        let open: Vec<String> = self.editors.docs.keys().filter(|p| p.starts_with(&pre) && (lsp::lang_info(p).is_some_and(|i| i.group == group) || lsp::extra_info(&crate::core::lsp_project::known(lsp::lang_info(p).map_or("", |i| i.group), &root, p), p).iter().any(|i| i.group == group))).cloned().collect();
         for p in open { if let Some(st) = self.editors.docs.get(&p).map(|d| d.state.clone()) { self.attach_lsp(&p, &st, cx); } }
         self.flash(&format!("Restarting {label}…"), cx);
         cx.notify();

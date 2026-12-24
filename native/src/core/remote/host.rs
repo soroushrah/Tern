@@ -2136,11 +2136,13 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         "checkpoint_create" => json!(files::agents::checkpoint_create(s("cwd"), s("label"))),
         "checkpoint_restore" => json!(files::agents::checkpoint_restore(s("cwd"), s("sha"))?),
         "checkpoint_files" => json!(files::agents::checkpoint_files(s("cwd"), s("before"), a["after"].as_str().map(str::to_string))?),
-        "lsp_server" => { let (lang, root) = (s("lang"), s("root")); let st = crate::core::lsp_recipes::find(&lang, &root, &s("java_home"))?; json!([st.bin, st.args, st.init, st.settings, st.note, st.rt]) }
+        "lsp_server" => { let (lang, root) = (s("lang"), s("root")); let top = Some(s("top")).filter(|t| root.starts_with(t.as_str()) && !t.is_empty()).unwrap_or(root.clone()); let st = crate::core::lsp_recipes::find_under(&lang, &top, &root, &s("java_home"), &crate::core::lsp_recipes::servers_dir(), &crate::core::lsp_recipes::login_path())?; json!([st.bin, st.args, st.init, st.settings, st.note, st.rt]) }
         // (0.9.1) the runtimes the project's helpers would use now (a choice changed: the window offers a restart)
         "lsp_runtime" => { let root = s("root"); let groups: Vec<String> = serde_json::from_value(a["groups"].clone()).unwrap_or_default();
             json!(groups.iter().map(|g| (g.clone(), crate::core::lsp_recipes::runtime_choice(&root, g).map(|(k, v)| { let l = crate::core::lsp_recipes::runtime_label(&k, v.as_deref()); (k, v, l) }))).collect::<std::collections::HashMap<_, _>>()) }
         // (0.8.4) language helpers set up here, Laravel LSP for this machine's Laravel projects, Settings' list
+        "lsp_folder" => json!(crate::core::lsp_project::folder_here(&s("group"), &s("root"), &s("path"))),
+        "lsp_langs" => json!(crate::core::lsp_project::langs_here(&s("root"))),
         "lsp_extras" => json!(crate::core::lsp_recipes::extra_groups(&s("root"), &s("path"))),
         // whether the project has a formatter of its own here (else Reformat Code uses the language helper)
         // (0.9.1) what a ▶ of the editor's gutter runs here (a test, a program): its command and debug configuration

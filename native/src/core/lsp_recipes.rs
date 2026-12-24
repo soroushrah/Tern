@@ -262,8 +262,15 @@ pub fn find_in(group: &str, root: &str, java_home: &str, dir: &Path) -> Result<S
 /// The same with this PATH to look on (tests: their own). (0.9.1) With the runtime it uses, as the project's choice
 /// stood (Settings → Runtimes): when that choice changes, the window offers to restart it.
 pub fn find_with(group: &str, root: &str, java_home: &str, dir: &Path, base_path: &str) -> Result<Start, String> {
-    find_inner(group, root, java_home, dir, base_path).map(|mut s| { s.rt = runtime_choice(root, group); s })
+    find_under(group, root, root, java_home, dir, base_path)
 }
+/// (0.18.2) The same for an engine that works in a folder of the project (core/lsp_project.rs): its packages and its environment
+/// are that folder's, else those of a folder above it, up to the project's own.
+pub fn find_under(group: &str, top: &str, folder: &str, java_home: &str, dir: &Path, base_path: &str) -> Result<Start, String> {
+    find_inner(group, top, folder, java_home, dir, base_path).map(|mut s| { s.rt = runtime_choice(folder, group); s })
+}
+/// A folder and those above it, up to the project's.
+fn up_to<'a>(top: &'a str, folder: &'a str) -> impl Iterator<Item = &'a Path> { let top = Path::new(top); Path::new(folder).ancestors().take_while(move |p| p.starts_with(top)) }
 /// The runtime a group's helper depends on (Settings → Runtimes' kind): jdtls and Kotlin LSP a JDK, the npm-based
 /// ones Node, basedpyright the Python virtualenv, Laravel LSP PHP, gopls Go, rust-analyzer Rust.
 pub fn runtime_kind(group: &str) -> Option<&'static str> {
@@ -287,7 +294,7 @@ pub fn runtime_label(kind: &str, value: Option<&str>) -> String {
         None => format!("{name} at {path}"),
     }
 }
-fn find_inner(group: &str, root: &str, java_home: &str, dir: &Path, base_path: &str) -> Result<Start, String> {
+fn find_inner(group: &str, top: &str, root: &str, java_home: &str, dir: &Path, base_path: &str) -> Result<Start, String> {
     let group = group_of_lang(group);
     let r = recipe(group).ok_or_else(|| format!("no language server for {group}"))?;
     if group == "laravel" && !Path::new(root).join("artisan").is_file() { return Err("not-needed: not a Laravel project".into()) }
@@ -299,11 +306,10 @@ fn find_inner(group: &str, root: &str, java_home: &str, dir: &Path, base_path: &
     let mut cands: Vec<(PathBuf, &'static [&'static str])> = vec![];
     for (b, args) in r.bins {
         for p in [dir.join("node_modules/.bin").join(b), dir.join("py").join(r.group).join("bin").join(b), dir.join("go/bin").join(b), dir.join("composer/vendor/bin").join(b), dir.join(r.group).join(b)] { cands.push((p, args)); }
-        cands.push((Path::new(root).join("node_modules/.bin").join(b), args));
-        cands.push((Path::new(root).join("vendor/bin").join(b), args));
+        for d in up_to(top, root) { cands.push((d.join("node_modules/.bin").join(b), args)); cands.push((d.join("vendor/bin").join(b), args)); }
     }
     // (0.9.1) Ruff of the project's virtualenv before Tern's (the version the project's config is written for)
-    if group == "ruff" { if let Some(e) = python_env(Path::new(root), &home()) { cands.insert(0, (e.venv.join("bin/ruff"), &["server"])); } }
+    if group == "ruff" { if let Some(e) = up_to(top, root).find_map(|d| python_env(d, &home())) { cands.insert(0, (e.venv.join("bin/ruff"), &["server"])); } }
     // rust-analyzer of the user's toolchain; a download's program where its release unpacks (clangd, Kotlin LSP)
     if group == "rs" { if let Ok(o) = Command::new("rustup").args(["which", "rust-analyzer"]).env("PATH", &path_env).stderr(Stdio::null()).output() { let p = String::from_utf8_lossy(&o.stdout).trim().to_string(); if !p.is_empty() { cands.push((PathBuf::from(p), &[])); } } }
     let first_args: &'static [&'static str] = r.bins.first().map(|b| b.1).unwrap_or(&[]);
@@ -342,7 +348,7 @@ fn find_inner(group: &str, root: &str, java_home: &str, dir: &Path, base_path: &
             // the project's virtualenv: imports resolve into its packages; only open files are checked (memory)
             let mut py = json!({"analysis": {"diagnosticMode": "openFilesOnly", "autoSearchPaths": true}});
             let picked = chosen.get("python").map(PathBuf::from).and_then(|v| if v.is_dir() { ["bin/python", "bin/python3"].iter().map(|b| v.join(b)).find(|p| p.exists()).map(|i| PyEnv { interpreter: i, venv: v.clone() }) } else { v.parent().and_then(|b| b.parent()).map(|venv| PyEnv { interpreter: v.clone(), venv: venv.to_path_buf() }) });
-            if let Some(env) = picked.or_else(|| python_env(Path::new(root), &home())) { py["pythonPath"] = json!(env.interpreter.to_string_lossy()); if let (Some(p), Some(n)) = (env.venv.parent(), env.venv.file_name()) { py["venvPath"] = json!(p.to_string_lossy()); py["venv"] = json!(n.to_string_lossy()); } }
+            if let Some(env) = picked.or_else(|| up_to(top, root).find_map(|d| python_env(d, &home()))) { py["pythonPath"] = json!(env.interpreter.to_string_lossy()); if let (Some(p), Some(n)) = (env.venv.parent(), env.venv.file_name()) { py["venvPath"] = json!(p.to_string_lossy()); py["venv"] = json!(n.to_string_lossy()); } }
             s.settings = json!({"python": py.clone(), "basedpyright": {"analysis": py["analysis"].clone()}});
         }
         "php" => { s.init = Some(json!({"storagePath": dir.join("intelephense").to_string_lossy(), "clearCache": false})); s.settings = json!({"intelephense": {"files": {"maxSize": 5_000_000}}}); }

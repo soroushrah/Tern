@@ -7196,6 +7196,22 @@ mod lsp_091_tests {
     /// range that changed (a letter typed sends a letter, not the file); Call Hierarchy goes through that server (its
     /// items name the files as this device does, and are sent back as that machine's paths); the runtime it started
     /// with comes from there (Settings → Runtimes there), and a change of it is seen from here.
+    /// (0.18.2) A project on another machine: its engine works in the folder of the nearest manifest there, its languages are
+    /// found there, and a helper's edit of texts and files is done there at once and undone at once.
+    #[test]
+    fn a_remote_projects_folders_and_file_edits_are_decided_there() {
+        let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = super::testkit::home("lspfolder", "/usr/bin/false"); let d = home.dir.join("mono");
+        for f in ["api/composer.json", "api/composer.lock", "api/app/User.php", "api/app/b.php"] { let p = d.join(f); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, "<?php class User {}\n").unwrap(); }
+        let root = super::join(&home.id, &d.to_string_lossy()); let f = |p: &str| format!("{root}/{p}");
+        use crate::core::{lsp_edit, lsp_project as pr};
+        assert_eq!(pr::folder("php", &root, &f("api/app/User.php")), None, "not waited for"); assert_eq!(pr::ask("php", &root, &f("api/app/User.php")), f("api")); assert_eq!(pr::folder("php", &root, &f("api/app/User.php")), Some(f("api")));
+        assert_eq!(pr::langs(&root), [("php".to_string(), f("api"))]);
+        let r = serde_json::json!({"start": {"line": 0, "character": 12}, "end": {"line": 0, "character": 16}}); let u = |p: &str| crate::core::lsp::uri_of(&f(p));
+        let e = serde_json::json!({"documentChanges": [{"textDocument": {"uri": u("api/app/User.php"), "version": null}, "edits": [{"range": r, "newText": "Person"}]}, {"textDocument": {"uri": u("api/app/b.php"), "version": null}, "edits": [{"range": r, "newText": "Person"}]}, {"kind": "rename", "oldUri": u("api/app/User.php"), "newUri": u("api/app/Person.php")}]});
+        let a = lsp_edit::apply(&root, &lsp_edit::plan(&e)).unwrap(); assert_eq!((a.places, a.moved.as_slice()), (2, &[(f("api/app/User.php"), f("api/app/Person.php"))][..])); assert_eq!(std::fs::read_to_string(d.join("api/app/Person.php")).unwrap(), "<?php class Person {}\n");
+        assert_eq!(lsp_edit::undo(&root, a.undo.unwrap()).unwrap(), (vec![(f("api/app/Person.php"), f("api/app/User.php"))], vec![])); assert_eq!(std::fs::read_to_string(d.join("api/app/User.php")).unwrap(), "<?php class User {}\n"); assert!(!d.join("api/app/Person.php").exists());
+    }
     #[test]
     fn a_remote_server_gets_edits_as_ranges_and_answers_call_hierarchy() {
         let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
