@@ -661,7 +661,7 @@ impl Workspace {
             .on_drop(cx.listener(move |w, p: &gpui_kit::ExternalPaths, _, cx| { cx.stop_propagation(); let v: Vec<String> = p.paths().iter().map(|x| x.to_string_lossy().to_string()).collect(); w.files_drop(v, &t2, cx); }));
         // the selected row's ⋯: the same menu as a right-click (New, Rename, Duplicate, Copy, Move, Trash, Copy Path…), by a tap
         let p4 = path.clone();
-        div().w_full().px(px(6.)).relative().child(row)
+        div().w_full().px(px(6.)).relative().child(probe(format!("trow:{path}"))).child(row)
             .when(sel, |d| d.child(div().absolute().right(px(12.)).top(px(4.)).child(div().id(SharedString::from(format!("t:more:{path}"))).relative().child(probe(format!("t:more:{path}"))).cursor_pointer().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(5.)).bg(tt.chip).text_color(tt.mu).child("⋯")
                 .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { cx.stop_propagation(); if !w.files.sel.contains(&p4) { w.files.sel = vec![p4.clone()]; } w.files.menu = Some((w.files.sel.clone(), e.position())); w.redraw(TREE, cx); })))))
             .into_any_element()

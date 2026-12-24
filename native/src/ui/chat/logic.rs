@@ -101,6 +101,8 @@ pub struct Live {
     /// what stands in each chat's message box, not sent (changed only by `put_draft`), and the chats typed in since it was
     /// saved
     pub drafts: HashMap<String, String>, pub typed: HashSet<String>,
+    /// files for a chat that is not drawn yet
+    pub to_attach: HashMap<String, Vec<String>>,
     pub dirty: bool,
     /// how many times each session was changed: its conversation view redraws when this moves
     pub sess_ver: HashMap<String, u64>,
@@ -437,13 +439,13 @@ impl Workspace {
         let cwd = self.cwd_for(&sid);
         if let Some(s) = self.sess_mut(&sid) {
             s.convo.status = Status::Working; s.convo.suggestion = None; s.convo.turn_t0 = Some(crate::core::claude::now_ms());
-            if s.convo.msgs.is_empty() && s.wt.is_none() && !s.named { s.title = text.chars().take(32).collect(); }
+            if s.convo.msgs.is_empty() && s.wt.is_none() && !s.named { s.title = crate::core::mention::words(&text).chars().take(32).collect(); }
             s.convo.msgs.push(Msg::User { text: text.clone(), images: images.clone() });
             // /compact: say so at once (Claude Code reports the compaction only once it has begun)
             if text.trim() == "/compact" || text.trim().starts_with("/compact ") { s.convo.compacting = true; s.convo.compact_t0 = Some(claude::now_ms()); }
         }
         cx.notify();
-        let label = format!("before: {}", text.chars().take(50).collect::<String>());
+        let label = format!("before: {}", crate::core::mention::words(&text).chars().take(50).collect::<String>());
         cx.spawn(async move |w, cx| {
             let before = cx.background_executor().spawn(async move { files::checkpoint_create(cwd, label) }).await;
             let _ = w.update(cx, |w, cx| {
@@ -688,7 +690,8 @@ impl Workspace {
         let Some(q) = self.sess_mut(sid).and_then(|s| { let i = s.convo.queued.iter().position(|q| q.uuid == uuid)?; Some(s.convo.queued.remove(i)) }).or(kept) else { return };
         if to_box {
             let cur = self.draft(sid);
-            let text = if cur.trim().is_empty() { q.text } else { format!("{}\n{}", cur.trim_end(), q.text) };
+            let words = self.files_back(sid, &q.text).to_string();
+            let text = if cur.trim().is_empty() { words } else { format!("{}\n{words}", cur.trim_end()) };
             if let Some(u) = self.panes_ui.get_mut(sid) { u.imgs.extend(q.images); }
             self.set_draft(sid, text, cx);
         }
@@ -886,6 +889,7 @@ impl Workspace {
         self.persist();
     }
     pub fn set_draft(&mut self, sid: &str, text: String, cx: &mut Context<Self>) {
+        let text = self.files_back(sid, &text).to_string();
         self.put_draft(sid, text.clone());
         if let Some(ui) = self.panes_ui.get(sid) { ui.pending_text.replace(Some(text)); }
         self.redraw(self.chat_parts(), cx);

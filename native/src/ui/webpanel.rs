@@ -142,6 +142,15 @@ const HOOK: &str = r#"(function(){ if (window.__tern) return; window.__tern = 1;
   const nav = () => { try { window.ipc.postMessage(JSON.stringify({k: 'nav', m: location.href})) } catch(e) {} };
   for (const f of ['pushState', 'replaceState']) { const o = history[f]; history[f] = function() { const r = o.apply(this, arguments); nav(); return r } }
   window.addEventListener('popstate', nav); window.addEventListener('hashchange', nav);
+  // files dropped where the page does not take them open in Tern (a page that does, a file field and an editable text
+  // get them as in any browser); while they are over such a place it is marked
+  const files = e => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+  const own = e => (e.composedPath ? e.composedPath() : [e.target]).some(n => n && (n.isContentEditable || n.tagName === 'TEXTAREA' || (n.tagName === 'INPUT' && n.type === 'file')));
+  let mark = null, off = 0; const clear = () => { clearTimeout(off); if (mark) { mark.remove(); mark = null } };
+  window.addEventListener('dragover', e => { if (!files(e)) return; if (e.defaultPrevented || own(e)) return clear(); e.preventDefault(); e.dataTransfer.dropEffect = 'copy';
+    if (!mark) { mark = document.createElement('div'); mark.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;box-sizing:border-box;border:2px solid #7aa2ff;background:rgba(122,162,255,.10)'; document.documentElement.appendChild(mark) }
+    clearTimeout(off); off = setTimeout(clear, 400) });
+  window.addEventListener('drop', e => { clear(); if (!files(e) || e.defaultPrevented || own(e)) return; e.preventDefault(); try { window.ipc.postMessage(JSON.stringify({k: 'drop', m: ''})) } catch(x) {} });
 })();"#;
 
 /// The rows of the saved pages.
@@ -446,6 +455,8 @@ impl Workspace {
             .with_document_title_changed_handler(move |title| crate::core::remote::emit_db(format!("web\u{1}title\u{1}{tid}"), Ok(json!(title))))
             .with_on_page_load_handler(move |ev, url| crate::core::remote::emit_db(format!("web\u{1}load\u{1}{tid2}"), Ok(json!({"url": url, "done": matches!(ev, wry::PageLoadEvent::Finished)}))))
             .with_ipc_handler({ let t3 = id.to_string(); move |req: wry::http::Request<String>| crate::core::remote::emit_db(format!("web\u{1}console\u{1}{t3}"), Ok(serde_json::from_str(req.body()).unwrap_or(Value::Null))) })
+            // (the page never learns a file's path: Tern keeps it, for when the page does not take the file)
+            .with_drag_drop_handler({ let t5 = id.to_string(); move |e| { if let wry::DragDropEvent::Drop { paths, .. } = e { crate::ui::drops::on_page(&t5, paths.iter().map(|p| p.to_string_lossy().to_string()).collect()); } false } })
             // a link that opens a new window opens a new tab here
             .with_new_window_req_handler({ let t4 = id.to_string(); move |url, _| { crate::core::remote::emit_db(format!("web\u{1}newtab\u{1}{t4}"), Ok(json!(url))); wry::NewWindowResponse::Deny } });
         if let (Some(m), Some(p)) = (&held, port) {
@@ -495,6 +506,11 @@ impl Workspace {
             ["app", view] => { if let (Some(_), Some(u)) = (self.web_view_of(view), v["url"].as_str()) { self.web_app_ask(u, v["site"].as_str().unwrap_or(""), v["app"].as_str(), cx); } }
             ["away", view] => { if let Some(id) = self.web_view_of(view) { self.web_led_away(&id, v["url"].as_str().unwrap_or(""), v["app"].as_str(), v["open"] == true); } }
             ["found"] => { self.web.find_count = v.as_u64().map(|n| n as usize); }
+            ["console", id] if v["k"] == "drop" => {
+                // in the window that shows the page
+                let win = self.web.shown_by.iter().find(|(_, t)| t.as_deref() == Some(*id)).map(|(w, _)| *w).unwrap_or(crate::ui::wins::MAIN);
+                if let Some(h) = self.wins.handle_mut(win).and_then(|h| h.gpui) { let id = id.to_string(); cx.spawn(async move |w, cx| { let _ = cx.update_window(h, |_, window, cx| { let _ = w.update(cx, |w, cx| w.page_drop(&id, window, cx)); }); }).detach(); }
+            }
             ["console", id] if v["k"] == "open" => { if let Some(u) = v["m"].as_str() { let u = u.to_string(); self.web_open_from(id, &u, cx); } }
             ["console", id] => { if let (Some(k), Some(m)) = (v["k"].as_str(), v["m"].as_str()) { let l = self.web.console.entry(id.to_string()).or_default(); l.push(format!("{k}: {m}")); if l.len() > 200 { l.remove(0); } } }
             ["newtab", id] => { if let Some(u) = v.as_str() { let u = u.to_string(); self.web_open_from(id, &u, cx); } }

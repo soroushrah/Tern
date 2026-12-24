@@ -92,3 +92,4 @@ pub mod dap_adapters;
 // Go imports and Rust modules to their files without a language server (langnav.rs)
 pub mod runnables;
 pub mod langnav;
+pub mod mention;

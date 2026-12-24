@@ -393,8 +393,8 @@ impl Workspace {
         for (i, g) in sp.groups.iter().enumerate() {
             let focused = i == sp.focus;
             let inner = if focused { self.editor_area(t, p, window, cx) } else { self.group_view(t, p, i, g, &mut shown, window, cx) };
-            row = row.child(div().id(SharedString::from(format!("egroup-{i}"))).relative().child(probe(format!("egroup-{i}"))).flex_1().flex_basis(gpui_kit::relative(0.)).min_w_0().min_h_0().flex().rounded(px(15.)).border_1()
-                .border_color(if focused { t.clay.opacity(0.55) } else { gpui_kit::transparent_black() }).child(inner));
+            row = row.child(self.drops_at(div().id(SharedString::from(format!("egroup-{i}"))).relative().child(probe(format!("egroup-{i}"))).flex_1().flex_basis(gpui_kit::relative(0.)).min_w_0().min_h_0().flex().rounded(px(15.)).border_1()
+                .border_color(if focused { t.clay.opacity(0.55) } else { gpui_kit::transparent_black() }).child(inner), crate::ui::drops::Place::Open(Some(i)), cx));
         }
         row.into_any_element()
     }

@@ -48,8 +48,7 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 - New line: "↵" in the bar under the message box adds a line (as ⇧Enter; Enter sends).
 - An open tool row has "Copy command" and "Copy output".
 - Edit puts your message in the box; if you were writing something, the status bar's "Undo" puts it back.
-- Attach: "📎" in the bar under the message box opens the file picker (pictures and files from anywhere; as a drop or
-  a paste does).
+- Attach: "📎" in the bar under the message box opens the file picker (any files, from anywhere; as a drop or a paste does).
 - The grey suggested prompt: a tap on its "→" takes it (as → or Tab).
 - The active session tab's "⋯" opens its menu (Rename…, Fork, Close, Close other sessions), as a right-click does.
 - The "/" and "@" menus close with a tap outside them (as Esc).
@@ -86,14 +85,18 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 ## @ mentions, images, files, selections
 
 - Type `@word` (at the start or after a space): a menu of the project's files ranked as Go to File ranks them (fuzzy: `@usrctl` finds `UserController.php`; open and recent files first; up to 50 rows, scrolling, the typed letters bold), with the same file rules as search (gitignored files too, no dependency or build folders; topic search). ↑↓ and Enter/Tab or a click inserts `@path `. It is ranked where the project is, in the background (the list for the previous letters shows until the new one comes); for a project on another machine only the top rows come to this device (an older Tern there sends its whole file list once, as before). Tern sends the mention as text naming the file; it does not attach the file's content itself.
-- Paste an image (clipboard): a 48 px thumbnail with ✕; it is sent as an image. Pasting a file path: images (png, jpg, gif, webp up to 8 MB) attach; text files up to 400 KB are inlined as "File <name>:" plus a fence; binary files and bigger files are refused with a hint ("… drop it from Finder to attach by path" / "… mention it with @ instead").
-- Drop files from Finder anywhere on the window (except the file tree, which copies them into the project): they become `@relative/path` mentions in the active session's box (a session is created if none), and the panel opens. Paths outside the folder stay absolute.
+- (0.18.2) **Files**: drop them on the chat, paste them (⌘V) or choose them with "📎": all three do the same, for any kind of file and for folders. Each is a small chip above the box with its name and ✕; a picture (png, jpg, gif, webp up to 8 MB, a copied picture too) is a small picture with ✕. The words in the box stay as typed. The same file twice is one chip.
+  - Claude gets a picture as a picture; of any other file it gets the full path (`@"/path/with spaces.csv"`, before the text) and reads it itself. In the conversation the files stay chips: a tap opens one.
+  - With several chats side by side, files go to the chat they are dropped on (dropped on the panel's tabs: to the one in use); that place is marked while dragging.
+  - A project on another machine: Claude there cannot see this device's files, so a file is sent there first, into the project's `.tern/attached/` (git leaves it out; the chip shows how far it is, a failed one is red and says why). Enter meanwhile: the message goes by itself when the files are there. ✕ removes the sent copy too; copies older than 30 days go by themselves. A file already on that machine (its own tree's rows) is only named. Pictures are not sent there: they are in the message.
+  - A message put back into the box (Edit, Rewind, a queued one taken back) brings its files back as chips. A chat's files not sent yet are not kept over a restart (its text is).
+  - A long text pasted stays text.
 - Other ways text reaches the box (none of them sends): "Send Selection to Claude" (⌘⌥K); the small "Ask Claude" button that appears next to a fresh selection in the editor or a terminal (terminal text comes as "Regarding this terminal output:" plus a fence); the file tree's "Ask Claude about this / these / the project"; "Ask Claude" in Docker (with recent logs); "Ask Claude to fix" on a failed Run task.
 - Settings → General "Auto-save" saves unsaved editor files before each message, so Claude reads what is on screen.
 
 ## What Tern sends with a message
 
-- Only the text typed and the attached images (images go first, as image blocks). No open file, selection, cursor, terminal or git state is added.
+- Only the text typed, the paths of the attached files, and the attached images (images go first, as image blocks). No open file, selection, cursor, terminal or git state is added.
 - Context gets in through @ mentions, ⌘⌥K, paste, drop, or by Claude calling tern_view, which returns the project (and which Mac it is on), the current view, the file in the editor with cursor line and selected text, unsaved state, open tabs, files selected in the tree, terminal tabs (with dev-server addresses), web pages and the git branch. When the user says "this", "here" or "the selected…", call tern_view.
 - Every session also carries a short note about Tern in the instructions of Tern's tool server (what the tools do; call tern_help for questions about Tern). Tern adds no other system prompt.
 - The `/ide` screen says so too: "Tern is your IDE, nothing to connect. Claude asks Tern what you have open (the file, cursor line, selected text, terminals, pages) with its tern_view tool, opens files and views, runs tasks in terminal tabs you watch, and its edits appear in the editor with a diff. ⌘⌥K sends the selection with its file and lines; @ mentions files."

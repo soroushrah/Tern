@@ -343,6 +343,7 @@ impl gpui_kit::Render for PanelWin {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let id = self.id; let root = cx.entity_id();
         crate::ui::kit::drawing(root);
+        crate::ui::drops::pointer_is_back(window, cx);
         let view = match self.ws.upgrade() { Some(ws) => ws.update(cx, |w, cx| { w.parts_begin(id, root, cx); w.win_view(id, window, cx) }), None => div().into_any_element() };
         div().size_full().relative().child(crate::ui::opener::press_slop(self.press.clone())).child(view)
     }

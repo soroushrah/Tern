@@ -24,6 +24,13 @@ enum Is { /** this text */ Text(String), /** the shell's variable of this name *
 
 /// A word for the shell, quoted when it must be.
 pub fn quote(s: &str) -> String { if s.is_empty() || s.chars().any(|c| c.is_whitespace() || "\"'$`\\|&;<>()*?!#~{}[]".contains(c)) { format!("'{}'", s.replace('\'', "'\\''")) } else { s.to_string() } }
+/// (0.18.2) A path typed into a shell: quoted, and never with a line break or a control character of its own (a name may hold one).
+pub fn quote_path(s: &str) -> String {
+    if !s.chars().any(char::is_control) { return quote(s) }
+    let mut out = String::from("$'");
+    for c in s.chars() { match c { '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"), '\'' => out.push_str("\\'"), '\\' => out.push_str("\\\\"), c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)), c => out.push(c) } }
+    out + "'"
+}
 fn word(c: char) -> bool { c.is_ascii_alphanumeric() || c == '_' }
 fn escaped(v: &str, signs: &str) -> String { let mut out = String::new(); for c in v.chars() { if signs.contains(c) { out.push('\\'); } out.push(c); } out }
 

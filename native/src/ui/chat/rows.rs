@@ -332,6 +332,8 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
     let size = c.chat_size;
     Some(match m {
         Msg::User { text, images } => {
+            // (its files are shown as files, not as the paths Claude reads)
+            let (files, words) = crate::core::mention::split(text);
             let (sid, idx, t2) = (c.sid.clone(), c.idx, text.clone()); let group = SharedString::from(format!("u{}{}", c.sid, c.idx));
             let acts = c.acts;
             // what was in the box comes back with the message's Undo
@@ -361,7 +363,10 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
                     // (small; a click shows one whole)
                     .when(!images.is_empty(), |d| d.child(div().flex().flex_wrap().gap(px(6.)).mb(px(6.)).children(images.iter().enumerate().filter_map(|(i, u)| Some((i, pics::of_url(u, false, cx)?))).map(|(i, im)| { let (ws, sid) = (c.ws.clone(), c.sid.clone());
                         div().id(eid(&c.sid, idx, &format!("pic{i}"))).flex_none().cursor_pointer().on_click(act(&ws, move |w, _, cx| { let i = w.sess(&sid).and_then(|s| match s.convo.msgs.get(idx) { Some(Msg::User { images, .. }) => images.get(i).and_then(|u| pics::whole(u)), _ => None }); if let Some(i) = i { w.popup = Some(("Picture".into(), i, 1.0)); cx.notify(); } })).child(picture(im, 180., 240.).round(8.).name(format!("pic-{idx}-{i}"))) }))))
-                    .child(div().relative().child(probe(format!("{}:{}:u", c.sid, idx))).child(TextView::new(&md_state(&format!("{}:{}:u", c.sid, idx), &literal_md(text), &FIND_Q.with(|f| f.borrow().clone()), t, cx)).selectable(true)))
+                    .when(!files.is_empty(), |d| d.child(div().flex().flex_wrap().gap(px(6.)).when(!words.trim().is_empty(), |d| d.mb(px(6.))).children(files.iter().enumerate().map(|(i, f)| { let (ws, p, sid) = (c.ws.clone(), f.clone(), c.sid.clone()); let name = f.rsplit('/').next().unwrap_or(f).to_string();
+                        div().id(eid(&c.sid, idx, &format!("file{i}"))).relative().child(probe(format!("ufile-{idx}-{i}"))).h(px(28.)).max_w(px(260.)).px(px(8.)).flex().items_center().gap(px(6.)).rounded(px(8.)).bg(t.bg.opacity(0.35)).text_size(px(13.)).cursor_pointer().hover(|s| s.bg(t.hover)).child(crate::ui::tree::file_badge(&name, 18.)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
+                            .on_click(act(&ws, move |w, window, cx| w.open_sent(&sid, &p, window, cx))) }))))
+                    .when(files.is_empty() || !words.trim().is_empty(), |d| d.child(div().relative().child(probe(format!("{}:{}:u", c.sid, idx))).child(TextView::new(&md_state(&format!("{}:{}:u", c.sid, idx), &literal_md(words), &FIND_Q.with(|f| f.borrow().clone()), t, cx)).selectable(true))))
                     )
                 // always in the layout (the mouse reaches it without leaving the message), seen on hover or after a tap
                 .child(row.mt(px(4.)).when(!acts, |d| d.invisible().group_hover(group.clone(), |s| s.visible())))

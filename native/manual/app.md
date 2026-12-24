@@ -41,6 +41,7 @@ How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, Gi
 - `tern` opens the current folder in Tern; `tern <path> …` opens each folder (as a project) or file (in its project, or its folder as a new project); `tern -h` / `--help` shows help. A missing path: "tern: no such file or folder: X".
 - Installed at `/usr/local/bin/tern` by the .pkg installer, or with Tern menu → "Install 'tern' Command…", or the one-time card "Open folders from Terminal" ("Add the tern command: type  tern .  in any folder to open it in Tern. macOS asks for your password once.") with "Add command" / "Not now". macOS asks for an administrator password when /usr/local/bin is not writable. Toast "Installed: type  tern .  in any folder (/usr/local/bin/tern)".
 - Finder's Open With, dropping a folder on the Dock icon, and passing paths on the command line work the same way.
+- (0.18.2) File → "Open File…" (also a button when no file is open; tern_action Tern.OpenFile): the standard picker, one or more files, each in a tab where it is. Dropping files in the middle of the window does the same (topic files).
 
 ## Claude Code setup (the card above the message box)
 

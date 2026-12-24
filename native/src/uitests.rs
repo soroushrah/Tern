@@ -174,16 +174,6 @@ fn pasting_an_image_attaches_it_and_sends_it(cx: &mut TestAppContext) {
     assert_eq!(cx.read(|cx| ws.read(cx).panes_ui["s"].imgs.len()), 0);
 }
 
-#[gpui_kit::test]
-fn files_dropped_from_finder_become_mentions(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([]), json!({})));
-    frame(cx, h);
-    let root = uitest_proj();
-    cx.update(|cx| ws.update(cx, |w, cx| w.drop_paths(&[root.join("a.py"), "/etc/hosts".into()], cx)));
-    frame(cx, h);
-    assert_eq!(draft(cx, &ws), "@a.py @/etc/hosts ");
-}
-
 fn sent(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Vec<serde_json::Value> { cx.read(|cx| ws.read(cx).chat.test_sent.iter().filter_map(|l| serde_json::from_str(l).ok()).collect()) }
 
 #[gpui_kit::test]
@@ -11096,7 +11086,7 @@ fn settings_search_finds_an_option_in_any_section(cx: &mut TestAppContext) {
     assert!(rows.iter().any(|r| r.kind == "setting" && r.title.starts_with("Auto-save")), "{:?}", rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
 }
 
-/// (0.11.1) The menu bar of a Mac IDE: File for files and windows (New File…, New Window, Open Folder…), the web page's
+/// (0.11.1) The menu bar of a Mac IDE: File for files and windows (New File…, New Window, Open File…, Open Folder…), the web page's
 /// items in one Web menu, Window (Minimize, Zoom; macOS lists the windows) and Help (macOS adds its menu search).
 /// File → New File… starts a new file in the folder chosen in the tree.
 #[gpui_kit::test]
@@ -11106,7 +11096,7 @@ fn the_menu_bar_is_a_mac_ides(cx: &mut TestAppContext) {
     let items = |n: &str| menus.iter().find(|m| m.name == n).map(|m| m.items.iter().filter_map(|i| if let gpui_kit::MenuItem::Action { name, .. } = i { Some(name.to_string()) } else { None }).collect::<Vec<_>>()).unwrap_or_default();
     assert!(names.contains(&"Window".to_string()) && names.contains(&"Help".to_string()) && names.contains(&"Web".to_string()), "{names:?}");
     assert!(!names.contains(&"History".to_string()) && !names.contains(&"Bookmarks".to_string()), "{names:?}");
-    assert_eq!(&items("File")[..3], &["New File…".to_string(), "New Window".to_string(), "Open Folder…".to_string()]);
+    assert_eq!(items("File")[..4], ["New File…", "New Window", "Open File…", "Open Folder…"]);
     assert!(!items("File").contains(&"New Tab".to_string()), "web tabs are in Web");
     assert!(items("Window").contains(&"Minimize".to_string()) && items("Help").contains(&"Ask Claude about Tern…".to_string()));
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));

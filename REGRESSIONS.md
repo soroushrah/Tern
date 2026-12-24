@@ -88,10 +88,12 @@ Only bugs a new feature can bring back, one short line each. A bug that its own 
 60. Names with spaces, brackets, accents and other scripts open, search and rename right.
 61. A path or link opens the same way everywhere, at its line, in the session's own copy; a click that moves a pixel or two opens it, and the window never waits for the browser.
 62. Files changed outside Tern show by themselves, in the tree, tabs and language helpers.
+63. A dropped file goes where it is let go, also right after typing: the middle opens it, a chat takes it, a terminal types its path.
+64. ⌘F searches what is in front (a preview too), or does nothing; never the file behind it.
 
 ## Language helpers
 
-63. While a helper reads the project, go to and usages say so: never equal names shown as the answer.
-64. A project in a subfolder gets its own helper there, with its own packages and environment.
-65. The helper someone has stays, and is never written over, until they choose another.
-66. A rename, quick fix or file move changes all its files or none, with one Undo.
+65. While a helper reads the project, go to and usages say so: never equal names shown as the answer.
+66. A project in a subfolder gets its own helper there, with its own packages and environment.
+67. The helper someone has stays, and is never written over, until they choose another.
+68. A rename, quick fix or file move changes all its files or none, with one Undo.

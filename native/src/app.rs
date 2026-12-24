@@ -82,6 +82,7 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
     Menu { name: "File".into(), disabled: false, items: vec![
         run("New File…", "Tern.NewFile"),
         MenuItem::action("New Window", ui::update::NewWindow),
+        run("Open File…", "Tern.OpenFile"),
         run("Open Folder…", "Tern.OpenFolder"),
         // (0.13.0) the macOS standard: the last 10 projects (here and on machines), then Clear Menu
         MenuItem::submenu(Menu { name: "Open Recent".into(), disabled: false, items: {

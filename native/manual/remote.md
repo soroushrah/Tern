@@ -291,7 +291,7 @@ databases panel work there. Nothing to install on the device (no `gh`): the same
 
 From the file tree (see also the files topic):
 - ⌘C / ⌘X / ⌘V in the tree, or the right-click "Copy ⌘C", "Cut ⌘X", "Paste ⌘V". Copy in one project, paste into a folder of another (local or remote).
-- Drop files from Finder or the desktop onto a folder of a remote project: copied to the other Mac. Dragging rows inside the tree onto a folder moves them.
+- Drop files from Finder or the desktop onto a folder of a remote project: copied to the other Mac. (0.18.2) Dropped in the middle they open from this device; dropped on Claude's chat they are sent to the project's machine for Claude (topic chat). Dragging rows inside the tree onto a folder moves them.
 - Download Here / Download to… (0.9.1; right-click, a file's card, Find Action): into the downloads folder of Settings → Files, never over a file there ("name (2)"), or asked where; a message says where with "Show in Finder" and "Open". Dragging rows of the remote project out of Tern's window to Finder or the Desktop brings them there too (a file promise: Finder names the place, Tern fetches the files). Topic files.
 - Copying the other Mac's files: usable for Paste in Tern at once; for Finder they are downloaded first to `~/.tern/clipboard/<id>/` (flash "Copied N items: bringing them here for Finder…", progress "Bringing files here", then "Copied (paste here, or in Finder)"), so they can be pasted in Finder.
 - Paste uses Tern's own copy / cut if the Mac clipboard has not changed since, else files copied in Finder (always a copy). Nothing there: "Nothing to paste: copy files here or in Finder first".

@@ -96,13 +96,13 @@ type Job = Box<dyn FnOnce() + Send>;
 fn later(f: impl FnOnce() -> Got + Send + 'static) {
     static TO: std::sync::OnceLock<std::sync::mpsc::Sender<Job>> = std::sync::OnceLock::new();
     let to = TO.get_or_init(|| { let (tx, rx) = std::sync::mpsc::channel::<Job>(); std::thread::spawn(move || for f in rx { f(); }); tx });
-    let told = super::chat::rows::RICH_READY.with(|r| r.borrow().clone());
+    // (a test says itself when: `test_pump`; the last sender let go by this thread would wake a test that is over)
+    let told = if cfg!(test) { None } else { super::chat::rows::RICH_READY.with(|r| r.borrow().clone()) };
     let to_here = GOT.with(|g| g.clone()); let _ = to.send(Box::new(move || came(f(), &to_here, told)));
 }
 fn came(g: Got, to: &Inbox, told: Option<futures::channel::mpsc::UnboundedSender<()>>) {
     let new = g.new.is_some(); to.lock().unwrap_or_else(|e| e.into_inner()).push(g);
-    // (a test says itself when: `test_pump`)
-    if new && !cfg!(test) && let Some(t) = told { let _ = t.unbounded_send(()); }
+    if new && let Some(t) = told { let _ = t.unbounded_send(()); }
 }
 /// As large as it is drawn at most (twice, for sharp screens): in a message; elsewhere, by its height and in all.
 fn drawn_at(own: Size<Pixels>, thumb: bool) -> Size<Pixels> {

@@ -416,12 +416,17 @@ impl Workspace {
         }
         let (k1, k2, k3, k4) = (key.clone(), key.clone(), key.clone(), key.clone());
         row.child(div().w(px(8.)))
-            .child(b("tk-paste".into(), "Paste").on_click(cx.listener(move |w, _, _, cx| { let t = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default(); if t.is_empty() { return } let br = w.term_parser(&k1).is_some_and(|p| p.screen().bracketed_paste()); w.term_send(&k1, &if br { format!("\x1b[200~{t}\x1b[201~") } else { t }); })))
+            .child(b("tk-paste".into(), "Paste").on_click(cx.listener(move |w, _, _, cx| { let t = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default(); if !t.is_empty() { w.term_type(&k1, &t); } })))
             .child(b("tk-copy".into(), "Copy").on_click(cx.listener(move |w, _, _, cx| { let sel = w.term_surface(&k2).and_then(|s| s.sel); let t = sel.and_then(|sel| w.term_parser(&k2).map(|mut p| selected_text(&mut p, sel))); match t { Some(t) => { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); w.flash("Copied", cx); } _ => w.flash("Select text in the terminal first (drag over it)", cx) } })))
             // a full-screen program (less, vim, man) gets Page Up / Page Down; the shell's own scrollback moves otherwise
             .child(b("tk-pgup".into(), "⇞").on_click(cx.listener(move |w, _, _, cx| { let alt = w.term_parser(&k3).is_some_and(|p| p.screen().alternate_screen()); if alt { w.term_send(&k3, "\x1b[5~"); } else if let Some(mut p) = w.term_parser(&k3) { let rows = p.screen().size().0 as i64; scroll_view(&mut p, rows - 2); } w.redraw(crate::ui::parts::TERM, cx); })))
             .child(b("tk-pgdn".into(), "⇟").on_click(cx.listener(move |w, _, _, cx| { let alt = w.term_parser(&k4).is_some_and(|p| p.screen().alternate_screen()); if alt { w.term_send(&k4, "\x1b[6~"); } else if let Some(mut p) = w.term_parser(&k4) { let rows = p.screen().size().0 as i64; scroll_view(&mut p, -(rows - 2)); } w.redraw(crate::ui::parts::TERM, cx); })))
             .into_any_element()
+    }
+    /// Text put at the terminal's prompt as if typed or pasted, never run: marked as pasted when the program asked for that.
+    pub fn term_type(&mut self, key: &str, text: &str) {
+        let br = { let Some(mut p) = self.term_parser(key) else { return }; p.set_scrollback(0); p.screen().bracketed_paste() };
+        self.term_send(key, &if br { format!("\x1b[200~{text}\x1b[201~") } else { text.to_string() });
     }
     pub fn term_send(&mut self, key: &str, b: &str) {
         let Some(t) = self.terms.iter_mut().find(|t| t.id == key) else { return };

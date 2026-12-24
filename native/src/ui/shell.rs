@@ -1090,7 +1090,8 @@ impl Workspace {
             Some((path, st)) => { let crumbs = self.crumbs_view(t, &p.root, &path, &st, cx);
                 a = a.child(self.file_bar(t, &path, crumbs, cx)).children(self.disk_bar(t, &path, cx)).children(self.restart_card(t, cx)).children(self.scripts_row(t, &path, cx)).child(div().relative().flex_1().min_h_0().flex().flex_col().child(self.file_body(t, &path, &st, |w, window, cx| w.gx_wrap(t, &path, &st, editor::editor_view(&st, w.saved.settings.font_size, &path), window, cx), window, cx))); }
             None => { a = a.child(div().flex_1().flex().items_center().justify_center().text_color(t.fa)
-                .child(div().flex().flex_col().items_center().child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).mb(px(8.)).child("No file open")).child("Press ⇧ ⇧ to search, or pick a file in the tree"))); }
+                .child(div().flex().flex_col().items_center().child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).mb(px(8.)).child("No file open")).child("Press ⇧ ⇧ to search, or pick a file in the tree")
+                    .child(ghost(t).id("open-file").relative().child(probe("open-file")).mt(px(12.)).child("Open File…").on_click(cx.listener(|w, _, window, cx| w.pick_files(window, cx)))))); }
         }
         a.into_any_element()
     }
@@ -1294,8 +1295,9 @@ impl Workspace {
         let t = self.theme();
         // (0.15.0) the project is no longer copied at every frame (its sessions with all their messages came with it)
         let body: AnyElement = match self.project().map(|p| p.tabs.is_empty()) {
-            None => self.welcome(&t, window, cx),
+            None => { let el = self.welcome(&t, window, cx); self.drops_at(div().relative().child(probe("welcome")).flex_1().min_h_0().flex().flex_col().child(el), crate::ui::drops::Place::Open(None), cx).into_any_element() }
             Some(tabs_empty) => {
+                let split = self.center == Center::Editor && self.project().is_some_and(|p| p.editor_split.as_ref().is_some_and(|s| s.groups.len() > 1));
                 let side = self.saved.layout.claude_dock == "side";
                 // the terminal fills the middle when asked to, or when nothing else would be there (no file open, Claude not
                 // in the middle); otherwise it sits at the bottom
@@ -1316,7 +1318,10 @@ impl Workspace {
                 let mut col = div().flex_1().flex().flex_col().min_w_0().min_h_0();
                 let (claude_side, claude_bottom) = match claude { Some(c) if side => (Some(c), None), Some(c) => (None, Some(c)), None => (None, None) };
                 let (claude_side, claude_center) = if max { (None, claude_side) } else { (claude_side, None) };
-                col = col.child(div().flex_1().min_h_0().flex().child(claude_center.unwrap_or(center_el)));
+                let mid = div().relative().flex_1().min_h_0().flex();
+                // (Claude, a terminal and the editor's groups in the middle take files themselves)
+                let mid = match (&claude_center, term_full, split) { (None, false, false) => self.drops_at(mid.child(center_el), crate::ui::drops::Place::Open(None), cx), (None, ..) => mid.child(center_el), _ => mid.child(claude_center.unwrap()) };
+                col = col.child(mid);
                 if let Some(c) = claude_bottom { col = col.when(!max, |d| d.child(self.resizer(&t, "claudeH", false, cx))).child(div().h(px(claude_h)).flex_none().flex().child(c)); }
                 if let Some(tm) = term { col = col.child(self.resizer(&t, "term", false, cx)).child(div().h(px(term_h)).flex_none().flex().child(tm)); }
                 if self.dbg.shown && self.dbg_root().is_some() { let dp = self.part(win, Part::Debug, cx); col = col.child(self.debug_resizer(&t, cx)).child(div().h(px(self.dbg.h)).flex_none().flex().child(dp)); }
@@ -1397,7 +1402,8 @@ impl Workspace {
             .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(|w, _, _, cx| { if w.chat.sess_menu.take().is_some() | w.proj_menu.take().is_some() | w.wins.tab_menu.take().is_some() | w.opener.pop.take().is_some() { w.redraw(OVER, cx); } }))
             .on_scroll_wheel(cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() { w.redraw(OVER, cx); } }))
             .on_action(cx.listener(|w, _: &Save, window, cx| { w.act_in(window, cx); w.save_active(cx); }))
-            .on_drop(cx.listener(|w, p: &gpui_kit::ExternalPaths, _, cx| { let v: Vec<_> = p.paths().to_vec(); w.drop_paths(&v, cx); }))
+            // (0.18.2) files dropped where no other place takes them (ui/drops.rs)
+            .on_drop(cx.listener(|w, p: &gpui_kit::ExternalPaths, window, cx| { let v: Vec<String> = p.paths().iter().map(|x| x.to_string_lossy().to_string()).collect(); let own = crate::ui::dragout::is_own(&v); w.dropped(&crate::ui::drops::Place::Open(None), v, own, window, cx); }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleClaude, window, cx| { w.act_in(window, cx); { w.show_claude = !w.show_claude; cx.notify(); }; }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleTerm, window, cx| { w.act_in(window, cx); { w.show_term = !w.show_term; cx.notify(); }; }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::SearchEverywhere, window, cx| { w.act_in(window, cx); w.open_overlay("search", window, cx); }))

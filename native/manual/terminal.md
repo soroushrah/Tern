@@ -66,6 +66,10 @@ When the active tab prints a local address (`http://localhost:<port>`, `http://1
 - With ⌘ held, a file's full path shows by the pointer.
 - Right-click it, or hold a finger on it, for its menu (Open in Tern / Open in Browser, Open File, Copy Link…).
 
+## Files dropped on a terminal (0.18.2)
+
+Their paths are typed at the prompt (quoted where a shell needs it), not run; a program that asked for pasted text (Claude, vim) gets them as a paste.
+
 ## tern_terminal (Claude reads terminals)
 
 - `{}`: the project's terminal tabs, one line each: "tab <id> · <title> · <state>" with the command and "serving <address>" when a dev server printed one. States: running, waiting its turn, finished, failed, stopped, skipped, shell open, ended.

@@ -39,7 +39,7 @@ pub mod db;
 pub mod dbcomplete;
 pub mod dbkinds;
 pub mod docker;
-pub mod files;
+pub mod files; pub mod drops;
 pub mod terntools;
 pub mod team;
 pub mod automations;

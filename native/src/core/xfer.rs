@@ -255,7 +255,9 @@ pub fn host_call(a: &Value) -> Result<Value, String> {
 // ---------------------------------------------------------------- between this Mac and the other one
 
 /// Send this Mac's files into a folder of the other Mac (`dir` is a tern:// path), each under its chosen name.
-pub fn upload(srcs: &[(String, Option<String>)], dir: &str, progress: &dyn Fn(u64, u64)) -> Result<usize, String> {
+pub fn upload(srcs: &[(String, Option<String>)], dir: &str, progress: &dyn Fn(u64, u64)) -> Result<usize, String> { upload_until(srcs, dir, progress, &|| false) }
+/// … until `stop` says so (what is there then stays: the caller takes it away).
+pub fn upload_until(srcs: &[(String, Option<String>)], dir: &str, progress: &dyn Fn(u64, u64), stop: &dyn Fn() -> bool) -> Result<usize, String> {
     let b64 = base64::engine::general_purpose::STANDARD;
     let (_, hdir) = super::remote::split(dir).ok_or("not a folder of another machine")?;
     let plan: Vec<(String, String, Option<String>)> = srcs.iter().map(|(s, n)| (s.clone(), base(s), n.clone())).collect();
@@ -277,6 +279,7 @@ pub fn upload(srcs: &[(String, Option<String>)], dir: &str, progress: &dyn Fn(u6
                 use std::io::Read;
                 let k = f.read(&mut buf).map_err(|e| e.to_string())?;
                 if k == 0 && !first { break }
+                if stop() { return Err("Stopped".into()) }
                 super::remote::call(dir, "fs", json!({"op": "put", "path": to, "data": b64.encode(&buf[..k]), "append": !first}))?;
                 first = false; done += k as u64; progress(done, total);
                 if k == 0 { break }

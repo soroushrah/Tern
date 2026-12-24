@@ -159,6 +159,7 @@ impl Workspace {
                 self.saved.settings.ui_zoom = match id { "Tern.ZoomIn" => STEPS[(i + 1).min(STEPS.len() - 1)], "Tern.ZoomOut" => STEPS[i.saturating_sub(1)], _ => 1.1 };
                 self.retheme = true; self.persist(); self.flash(&format!("Interface size {}%", (self.saved.settings.ui_zoom / 1.1 * 100.0).round()), cx);
             }
+            "Tern.OpenFile" => self.pick_files(window, cx),
             "Tern.OpenFolder" => self.open_folder(window, cx),
             // (0.8.5) packages and runtimes (ui/pkgui.rs)
             "Tern.InstallDependencies" => self.pkg_install_all(cx),
