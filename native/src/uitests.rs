@@ -8543,7 +8543,7 @@ pub(crate) fn caret_to(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<
     cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(o..o, cx); }); }).unwrap();
     frame(cx, h);
 }
-fn caret_line(cx: &mut TestAppContext, ws: &Entity<Workspace>, path: &str) -> u32 { cx.read(|cx| ws.read(cx).editors.docs[path].state.read(cx).cursor_position().line) }
+pub(crate) fn caret_line(cx: &mut TestAppContext, ws: &Entity<Workspace>, path: &str) -> u32 { cx.read(|cx| ws.read(cx).editors.docs[path].state.read(cx).cursor_position().line) }
 
 /// Audit 3.F: Rename (⇧F6) sent the editor's text to the language server, then applied the offsets it answered to
 /// the text on DISK and wrote it: with unsaved edits above, the wrong characters were replaced (and the edits lost).

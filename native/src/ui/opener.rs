@@ -35,8 +35,6 @@ pub struct TermLink { pub tid: String, pub at: (crate::ui::termsurface::TextPos,
 #[action(namespace = tern, no_json)]
 pub struct OpenLink { pub target: String, /** the file it is in */ pub path: String, /** None: as a click does */ pub tern: Option<bool> }
 
-/// The scheme of the editor's own link targets (a definition's address must be one URI).
-pub const EDITOR_LINK: &str = "tern-link:";
 pub fn is_page(path: &str) -> bool { let p = path.to_ascii_lowercase(); p.ends_with(".html") || p.ends_with(".htm") }
 /// Whether a file can come to this device (a download, a page): not where it may only watch.
 pub fn can_bring(path: &str) -> bool { !remote::only_watches(path) }
@@ -308,8 +306,14 @@ pub fn editor_menu(mut menu: gpui_component::native_menu::NativeMenu, state: &gp
     for (label, a) in links { menu = menu.menu(label, Box::new(a)); }
     if any { menu = menu.separator(); }
     let s = state.read(cx); let spell = s.context_menu_misspelling(cx); let caps = s.context_menu_capabilities();
-    gpui_component::input::default_context_menu(gpui_component::input::spelling_context_menu(menu, spell.as_ref()), caps)
+    menu = gpui_component::input::spelling_context_menu(menu, spell.as_ref());
+    // where the name goes and what can be done with it, as the menu bar has it; what the file's engine cannot do is not there
+    let read = caps.is_readonly(); let ids: Vec<(&'static str, &'static str)> = [("Go to Definition", "GotoDeclaration"), ("Peek Definition", "QuickImplementations"), ("Go to Type", "GotoTypeDeclaration"), ("Go to Implementation", "GotoImplementation"), ("Find Usages", "FindUsages"), ("Rename…", "RenameElement"), ("Quick Fix…", "ShowIntentionActions")].into_iter()
+        .filter(|(_, id)| !(read && matches!(*id, "RenameElement" | "ShowIntentionActions")) && offered(id, path, cx)).collect();
+    for (label, id) in ids { menu = menu.menu(label, Box::new(crate::ui::actions::RunAction { id: id.into() })); }
+    gpui_component::input::default_context_menu(menu.separator(), caps.code_editor(false))
 }
+fn offered(id: &str, path: &str, cx: &App) -> bool { crate::ui::shell::ws_of(cx).is_none_or(|w| w.read(cx).offers(id, path)) }
 /// The line holding `offset`, and where in it (bytes).
 pub fn line_at(text: &gpui_component::input::Rope, offset: usize) -> (String, usize) {
     use gpui_component::input::RopeExt;

@@ -128,7 +128,7 @@ impl Workspace {
             "Tern.Transpose" => { if !sel.is_empty() { return } if let Some((r, new, c)) = ex::transpose(&text, sel.start) { put(st, r, new, c..c, window, cx); } }
             "ToggleBookmark" => self.bm_toggle(path, st, cx),
             "OptimizeImports" => self.organize_imports(path, st, window, cx),
-            "QuickImplementations" => self.peek_definition(path, st, window, cx),
+            "QuickImplementations" => self.go(crate::core::lsp_ask::What::Definition, true, path, st, window, cx),
             _ => {}
         }
     }
@@ -359,33 +359,18 @@ impl Workspace {
             if let Some(c) = &a.command { let _ = srv.request("workspace/executeCommand", json!({"command": c.command, "arguments": c.arguments})).await; if a.edit.is_none() { let _ = w.update(cx, |w, cx| w.flash("Imports organized", cx)); } }
         }).detach();
     }
-    /// Peek Definition (VS Code ⌥F12, JetBrains ⌥Space / ⌘Y): the definition's lines in a small popup; Enter opens
-    /// it. The language server answers (Tern's symbol reader without one); a file of another machine is read there.
-    fn peek_definition(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
-        let word = text.word_range(off.min(text.len())).or_else(|| text.word_range(off.saturating_sub(1))).map(|r| text.slice(r).to_string()).unwrap_or_default();
-        let pos = crate::ui::lspui::lsp_pos(&text, off);
-        use crate::core::lsp_ask::{Ask, Found, What};
-        let (ask, t, wd) = (Ask::new(&self.lsp, &root, path, What::Definition, &self.lsp_tx), crate::ui::lspui::text_now(&text), word.clone());
-        let open: std::collections::HashSet<String> = self.editors.docs.keys().cloned().collect();
+    /// Peek Definition (VS Code ⌥F12, JetBrains ⌥Space / ⌘Y): the lines there in a small popup; Enter opens it. A file of
+    /// another machine is read there.
+    pub(crate) fn peek_at(&mut self, p: crate::core::lsp_ask::Place, window: &mut Window, cx: &mut Context<Self>) {
+        let (path, line) = (p.path, p.line as usize); let first = line.saturating_sub(2); let cut = |l: &str| l.trim_end_matches(['\n', '\r']).chars().take(220).collect::<String>();
+        // (a file open in a tab: its lines as the editor shows them)
+        let here = self.editors.docs.get(&path).map(|d| { let t = d.state.read(cx).text(); (first..(first + 14).min(t.lines_len())).map(|l| cut(&t.slice_line(l).to_string())).collect::<Vec<_>>() });
+        let p2 = path.clone(); let read = cx.background_executor().spawn(async move { match here { Some(l) => Some(l), None => read_text(&p2).map(|b| b.lines().skip(first).take(14).map(cut).collect()) } });
         cx.spawn_in(window, async move |w, cx| {
-            let found = cx.background_executor().spawn(async move {
-                let p = match ask.places(&t, pos.line, pos.character, &wd).await { Err(e) => return Err(e), Ok(Found::Reading(r)) => return Err(r), Ok(f) => match f.list().into_iter().next() { Some(p) => p, None => return Ok(None) } };
-                let (dp, line) = (p.path, p.line as usize);
-                let first = line.saturating_sub(2);
-                // a file open in a tab: its lines as the editor shows them (read below, on the window's thread)
-                if open.contains(&dp) { return Ok(Some((dp, line, first, None))) }
-                let Some(body) = read_text(&dp) else { return Ok(None) };
-                Ok(Some((dp, line, first, Some(body.lines().skip(first).take(14).map(|l| l.chars().take(220).collect::<String>()).collect::<Vec<_>>()))))
-            }).await;
-            let found = match found { Ok(f) => f, Err(e) => { let _ = w.update(cx, |w, cx| w.flash(&e, cx)); return } };
-            let _ = w.update_in(cx, |w, window, cx| match found.and_then(|(dp, line, first, lines)| {
-                let lines = match lines { Some(l) => l, None => { let t = w.editors.docs.get(&dp)?.state.read(cx).text().clone(); (first..(first + 14).min(t.lines_len())).map(|l| t.slice_line(l).to_string().trim_end_matches(['\n', '\r']).chars().take(220).collect()).collect() } };
-                Some((dp, line, first, lines))
-            }) {
-                None => w.flash(&if word.is_empty() { "No definition here".to_string() } else { format!("No definition found for “{word}”") }, cx),
-                Some((dp, line, first, lines)) => { let focus = cx.focus_handle(); window.focus(&focus, cx); w.editx.peek = Some(Peek { path: dp, line, first, lines, focus }); w.redraw(OVER, cx); }
+            let lines = read.await;
+            let _ = w.update_in(cx, |w, window, cx| match lines {
+                None => w.flash("Could not read that file", cx),
+                Some(lines) => { let focus = cx.focus_handle(); window.focus(&focus, cx); w.editx.peek = Some(Peek { path, line, first, lines, focus }); w.redraw(OVER, cx); }
             });
         }).detach();
     }

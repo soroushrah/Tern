@@ -58,7 +58,7 @@ fn comment_prefix(path: &str) -> (&'static str, &'static str) {
 }
 
 impl Workspace {
-    fn active_editor(&self) -> Option<(String, Entity<EditorState>)> { let p = self.project()?.active.clone()?; if self.editors.views.contains_key(&p) { return None } Some((p.clone(), self.editors.docs.get(&p)?.state.clone())) }
+    pub(crate) fn active_editor(&self) -> Option<(String, Entity<EditorState>)> { let p = self.project()?.active.clone()?; if self.editors.views.contains_key(&p) { return None } Some((p.clone(), self.editors.docs.get(&p)?.state.clone())) }
 
     pub fn run_keymap_action(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         // the key types its character here, or a web page shows and the key is the browser's (ui/keys.rs)
@@ -300,7 +300,7 @@ impl Workspace {
             "Replace" => window.dispatch_action(Box::new(gpui_component::input::Replace), cx),
             "CodeCompletion" => window.dispatch_action(Box::new(gpui_component::input::ShowCompletions), cx),
             "AddCursorAbove" | "AddCursorBelow" => { if let Ok(a) = cx.build_action(if id == "AddCursorAbove" { "input::AddCursorAbove" } else { "input::AddCursorBelow" }, None) { window.dispatch_action(a, cx); } }
-            "GotoDeclaration" => self.goto_declaration(path, st, window, cx),
+            "GotoDeclaration" => self.go(crate::core::lsp_ask::What::Definition, false, path, st, window, cx),
             "GotoLine" => self.open_overlay("gotoline", window, cx),
             "CommentByLineComment" => {
                 let (pre, post) = comment_prefix(path); let block = &text[ls..le];
@@ -348,13 +348,13 @@ impl Workspace {
                 let t = if id == "GotoNextError" { ranges.iter().copied().filter(|&o| o > sel.start).min().or(ranges.iter().copied().min()) } else { ranges.iter().copied().filter(|&o| o < sel.start).max().or(ranges.iter().copied().max()) };
                 match t { Some(o) => st.update(cx, |x, cx| x.set_selected_range(o..o, cx)), None => self.flash("No problems in this file", cx) }
             }
-            "GotoImplementation" => self.goto_implementation(path, st, window, cx),
+            "GotoImplementation" => self.go(crate::core::lsp_ask::What::Implementation, false, path, st, window, cx),
             "RenameElement" | "ParameterInfo" | "QuickJavaDoc" => self.lsp_cmd(id, path, st, window, cx),
             // (0.8.4, ui/langui.rs) text matches without a server; the file's structure; quick fixes; the type
-            "FindUsages" => self.find_usages(path, st, window, cx),
+            "FindUsages" => self.go(crate::core::lsp_ask::What::Usages, false, path, st, window, cx),
             "FileStructurePopup" => self.open_structure(window, cx),
             "ShowIntentionActions" => self.context_actions(path, st, window, cx),
-            "GotoTypeDeclaration" => self.goto_type(path, st, window, cx),
+            "GotoTypeDeclaration" => self.go(crate::core::lsp_ask::What::Type, false, path, st, window, cx),
             // (0.9.1, ui/langui.rs) who calls it, what it calls
             "CallHierarchy" | "TypeHierarchy" => self.hierarchy(id == "TypeHierarchy", path, st, window, cx),
             // (0.9.1, ui/editx.rs) block comment, all occurrences, cursors at line ends, case, sort, transpose, bookmarks,

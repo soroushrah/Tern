@@ -4,7 +4,7 @@
 //! started again and every open tab works again (none keeps a dead server). Without a server, go to definition uses
 //! Tern's own symbol reader where the project is (core/lsp_files.rs).
 use crate::core::lsp::{self, Event, Hub, Status};
-use crate::core::lsp_ask::{Ask, By, Found, Place, What};
+use crate::core::lsp_ask::{Ask, Found, Place, What};
 use crate::core::lsp_files;
 use crate::ui::shell::Workspace;
 use gpui_component::input::{CodeActionProvider, DefinitionProvider, EditorState, HoverProvider, InlayHintProvider, Rope, RopeExt};
@@ -41,8 +41,8 @@ pub(crate) fn as_spots(l: Vec<Place>) -> Vec<Spot> { l.into_iter().map(|p| (p.pa
 /// One open editor's provider: completion, hover and definitions from its language's server (asked for each time:
 /// started again when it stopped), definitions from the symbol reader when there is none.
 pub struct Provider { hub: Arc<Hub>, tx: futures::channel::mpsc::UnboundedSender<Event>, root: String, own: String, pub path: String, lang_id: Option<&'static str>,
-    /// the places of the last definitions answer (more than one: Tern lists them instead of opening the first)
-    many: Arc<Mutex<Vec<Spot>>>,
+    /// what the last definitions answer was, for a click there (ui/gotoui.rs)
+    seen: Arc<Mutex<Option<crate::ui::gotoui::Seen>>>,
     /// the window (a quick fix changes files; "No quick fixes here" is said there)
     ws: WeakEntity<Workspace>,
     /// (0.9.1) Settings → Editor "Inlay hints" (one switch for every editor), and the editor (the rows it shows)
@@ -75,38 +75,28 @@ impl Provider {
     }
 }
 impl HoverProvider for Provider {
+    /// While the engine reads the project and knows nothing yet, the name's box says so.
     fn hover(&self, text: &Rope, offset: usize, _: &mut Window, cx: &mut App) -> Task<anyhow::Result<Option<Hover>>> {
         let Some(t) = self.ask("textDocument/hover", text, offset, json!({}), cx) else { return Task::ready(Ok(None)) };
+        let (hub, root, path, name) = (self.hub.clone(), self.root.clone(), self.path.clone(), crate::ui::gotoui::name_at(text, offset).is_some());
         let text = text.clone();
-        cx.background_spawn(async move { Ok(serde_json::from_value::<Option<Hover>>(t.await?).ok().flatten().map(|mut h| { if let Some(r) = h.range.as_mut() { r.start = editor_pos(&text, &r.start); r.end = editor_pos(&text, &r.end); } h })) })
+        cx.background_spawn(async move { Ok(serde_json::from_value::<Option<Hover>>(t.await?).ok().flatten().map(|mut h| { if let Some(r) = h.range.as_mut() { r.start = editor_pos(&text, &r.start); r.end = editor_pos(&text, &r.end); } h })
+            .or_else(|| hub.reading(&root, &path).filter(|_| name).and_then(|r| r.words()).map(|w| Hover { contents: lsp_types::HoverContents::Scalar(lsp_types::MarkedString::String(w)), range: None }))) })
     }
 }
 impl DefinitionProvider for Provider {
     /// (0.18.0) A web address, or a path that is there, is a link in any file; everything else goes to its declaration.
     fn definitions(&self, text: &Rope, offset: usize, window: &mut Window, cx: &mut App) -> Task<anyhow::Result<Vec<LocationLink>>> {
-        use crate::core::opener;
         // what ⌘ over the last link said goes; a file's full path shows once it is found (below)
         let (ws, at_ptr, handle) = (self.ws.clone(), window.mouse_position(), window.window_handle());
         window.defer(cx, { let ws = ws.clone(); move |window, cx| { let _ = ws.update(cx, |w, cx| w.editor_tip(None, at_ptr, window, cx)); } });
-        let (line, at) = crate::ui::opener::line_at(text, offset); let code = crate::ui::opener::is_code(&self.path);
-        let found = opener::links_at(&line, at, code);
+        let (start, found) = crate::ui::gotoui::links_of(text, offset, &self.path);
         if found.is_empty() { return self.declarations(text, offset, cx) }
-        let start = offset.min(text.len()) - at; let text2 = text.clone();
-        let link = move |r: &std::ops::Range<usize>, target: &str| -> Option<LocationLink> {
-            let pos = |o: usize| text2.offset_to_position(start + o); let z = lsp_types::Range::default();
-            Some(LocationLink { origin_selection_range: Some(lsp_types::Range { start: pos(r.start), end: pos(r.end) }), target_uri: format!("{}{}", crate::ui::opener::EDITOR_LINK, opener::percent_encode(target)).parse().ok()?, target_range: z, target_selection_range: z })
-        };
-        if let Some((r, u)) = found.first().filter(|x| opener::is_web(&x.1)) { self.many.lock().unwrap().clear(); return Task::ready(Ok(link(r, u).into_iter().collect())) }
-        let (root, own, near) = (self.root.clone(), self.own.clone(), self.path.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default());
-        let (rest, many) = (self.declarations(text, offset, cx), self.many.clone());
-        let looked = cx.background_spawn(async move {
-            for (r, target) in &found {
-                let f = opener::resolve(&opener::Ask { target: target.clone(), root: root.clone(), own: own.clone(), near: vec![near.clone()], exact: true, ..Default::default() }).unwrap_or_default();
-                // (in code a folder is a module: `import './components'` goes to its declaration)
-                if f.kind == opener::Kind::File || (f.kind == opener::Kind::Dir && !code) { drop(rest); many.lock().unwrap().clear(); return Ok((f.paths.into_iter().next(), link(r, target).into_iter().collect::<Vec<_>>())) }
-            }
-            rest.await.map(|l| (None, l))
-        });
+        // (drawn underlined; where a click goes is ui/gotoui.rs)
+        let text2 = text.clone(); let z = lsp_types::Range::default();
+        let link = move |r: &std::ops::Range<usize>| Some(LocationLink { origin_selection_range: Some(lsp_types::Range { start: text2.offset_to_position(start + r.start), end: text2.offset_to_position(start + r.end) }), target_uri: "tern-link:x".parse().ok()?, target_range: z, target_selection_range: z });
+        let (root, own, path, rest) = (self.root.clone(), self.own.clone(), self.path.clone(), self.declarations(text, offset, cx));
+        let looked = cx.background_spawn(async move { match crate::ui::gotoui::real_link(found, &root, &own, &path) { Some((r, _, file)) => { drop(rest); Ok((file, link(&r).into_iter().collect::<Vec<_>>())) } None => rest.await.map(|l| (None, l)) } });
         cx.spawn(async move |cx| {
             let (path, links) = looked.await?;
             if let Some(p) = path { let _ = cx.update_window(handle, |_, window, cx| { let _ = ws.update(cx, |w, cx| w.editor_tip(Some(&p), at_ptr, window, cx)); }); }
@@ -116,15 +106,12 @@ impl DefinitionProvider for Provider {
 }
 impl Provider {
     fn declarations(&self, text: &Rope, offset: usize, cx: &mut App) -> Task<anyhow::Result<Vec<LocationLink>>> {
-        let many = self.many.clone();
-        let link = |(p, l, c): &Spot| -> Option<LocationLink> { let uri: lsp_types::Uri = lsp::uri_of(p).parse().ok()?; let at = lsp_types::Position { line: *l, character: *c }; let r = lsp_types::Range { start: at, end: at }; Some(LocationLink { origin_selection_range: None, target_uri: uri, target_range: r, target_selection_range: r }) };
-        let word = text.word_range(offset.min(text.len())).or_else(|| text.word_range(offset.saturating_sub(1))).map(|r| text.slice(r).to_string());
-        // (0.18.2) core/lsp_ask.rs: the file's engines, then Tern's exact reading, then equal names; the same as ⌘B and Peek
-        let pos = lsp_pos(text, offset); let ask = Ask::new(&self.hub, &self.root, &self.path, What::Definition, &self.tx); let t = text_now(&text);
+        let link = |p: &Place| -> Option<LocationLink> { let at = lsp_types::Position { line: p.line, character: p.col }; let r = lsp_types::Range { start: at, end: at }; Some(LocationLink { origin_selection_range: None, target_uri: lsp::uri_of(&p.path).parse().ok()?, target_range: r, target_selection_range: r }) };
+        let Some(at) = crate::ui::gotoui::name_at(text, offset) else { return Task::ready(Ok(vec![])) }; let word = text.slice(at.clone()).to_string();
+        let pos = lsp_pos(text, offset); let ask = Ask::new(&self.hub, &self.root, &self.path, What::Definition, &self.tx); let (t, len, path, seen) = (text_now(text), text.len(), self.path.clone(), self.seen.clone());
         cx.background_spawn(async move {
-            let s = ask.places(&t, pos.line, pos.character, word.as_deref().unwrap_or("")).await.map_err(|e| anyhow::anyhow!(e))?;
-            let s = as_spots(s.list()); *many.lock().unwrap() = s.clone();
-            Ok(s.iter().filter_map(link).collect())
+            let found = ask.places(&t, pos.line, pos.character, &word).await.map_err(|e| anyhow::anyhow!(e))?; let Found::Places { list, .. } = &found else { return Ok(vec![]) };
+            let links = list.iter().filter_map(link).collect(); *seen.lock().unwrap() = Some(crate::ui::gotoui::Seen { path, at, len, found, when: std::time::Instant::now() }); Ok(links)
         })
     }
 }
@@ -222,10 +209,9 @@ impl Workspace {
         // and the project's other servers for it (Laravel LSP): they hear the file too
         for x in self.lsp.extras(&root, path, &self.lsp_tx) { if let Some(i) = info { x.sync(path, i.lang_id, &state.read(cx).text().to_string()); } }
         self.lang.hints_on.set(self.saved.settings.inlay_hints);
-        let p = Rc::new(Provider { hub: self.lsp.clone(), tx: self.lsp_tx.clone(), root, own: self.worktree_at(path), path: path.to_string(), lang_id: info.map(|i| i.lang_id), many: Default::default(), ws: cx.weak_entity(),
+        let p = Rc::new(Provider { hub: self.lsp.clone(), tx: self.lsp_tx.clone(), root, own: self.worktree_at(path), path: path.to_string(), lang_id: info.map(|i| i.lang_id), seen: self.go.seen.clone(), ws: cx.weak_entity(),
             hints: self.lang.hints_on.clone(), state: state.downgrade(), hint_rows: Default::default() });
         if info.is_some() { self.lang.hint_rows.insert(path.to_string(), p.hint_rows.clone()); }
-        let (ws, many, here) = (cx.weak_entity(), p.many.clone(), path.to_string());
         // (0.18.2) what is typed opens Tern's suggestion list, in every file (snippets need no engine)
         let typed = Rc::new(crate::ui::suggestui::Typed { ws: cx.weak_entity(), src: crate::ui::suggestui::Src::File(path.to_string()), st: state.downgrade() });
         state.update(cx, |s, _| {
@@ -233,23 +219,8 @@ impl Workspace {
             l.completion_provider = Some(typed);
             if info.is_some() { l.hover_provider = Some(p.clone()); l.inlay_hint_provider = Some(p.clone()); if l.code_action_providers.is_empty() { l.code_action_providers.push(p.clone()); } crate::ui::langextra::add_to(l, p.hub.clone(), p.tx.clone(), p.root.clone(), p.path.clone(), p.lang_id, p.ws.clone()); }
             l.definition_provider = Some(p.clone());
-            l.show_document = Some(Rc::new(move |params: &lsp_types::ShowDocumentParams, window: &mut Window, cx: &mut App| {
-                if let Some(l) = params.uri.as_str().strip_prefix(crate::ui::opener::EDITOR_LINK) {
-                    let (l, ws, from, at) = (crate::core::opener::percent_decode(l), ws.clone(), crate::ui::opener::Source::File(here.clone()), window.mouse_position());
-                    window.defer(cx, move |window, cx| { let _ = ws.update(cx, |w, cx| w.open_target(&l, from, at, window, cx)); });
-                    return true
-                }
-                let path = lsp::path_of(params.uri.as_str()); let at = params.selection.map(|r| r.start).unwrap_or_default();
-                let list = many.lock().unwrap().clone();
-                // after the editor's own update (it asks from inside it: the jump reads and moves that editor)
-                let ws = ws.clone();
-                window.defer(cx, move |window, cx| { let _ = ws.update(cx, |w, cx| {
-                    // a name defined in several places: all of them, to choose from (never only the first)
-                    if list.len() > 1 && list.iter().any(|x| x.0 == path && x.1 == at.line) { w.show_places("definitions", list, window, cx); }
-                    else { w.jump_to(&path, Jump::At(at.line as usize + 1, at.character), window, cx); }
-                }); });
-                true
-            }));
+            // (a click on a name is ui/gotoui.rs's: the editor itself opens nothing)
+            l.show_document = Some(Rc::new(|_: &lsp_types::ShowDocumentParams, _: &mut Window, _: &mut App| true));
         });
     }
     /// Open a file at a place, as a place of Back / Forward (a file of another machine: the place is taken when it comes).
@@ -274,11 +245,10 @@ impl Workspace {
     }
     /// A list of places (definitions, usages, implementations) in the search popup's Text tab, with each line's text
     /// (an open file's from its editor, the others read where they are, off the window's thread).
-    pub fn show_places(&mut self, what: &str, places: Vec<Spot>, window: &mut Window, cx: &mut Context<Self>) {
+    /// `note`: said above it.
+    pub fn show_places(&mut self, note: Option<String>, places: Vec<Spot>, window: &mut Window, cx: &mut Context<Self>) {
         let mut texts: Vec<Option<String>> = places.iter().map(|(p, l, _)| self.editors.docs.get(p).map(|d| d.state.read(cx).text().slice_line(*l as usize).to_string().trim().chars().take(300).collect())).collect();
         let ask: Vec<(String, usize)> = places.iter().zip(&texts).filter(|(_, t)| t.is_none()).map(|((p, l, _), _)| (p.clone(), *l as usize + 1)).collect();
-        // (Find Usages without a server: said above the list, "Text matches for …")
-        let note = what.starts_with("Text matches").then(|| what.to_string());
         cx.spawn_in(window, async move |w, cx| {
             let got = cx.background_executor().spawn(async move { lsp_files::lines(&ask) }).await;
             let mut got = got.into_iter();
@@ -288,23 +258,6 @@ impl Workspace {
                 if let Some(o) = w.overlay.as_mut() { o.tab = "text".into(); o.fixed = true; o.sr.note = note;
                     o.hits = places.iter().zip(texts).map(|((p, l, c), t)| json!({"path": p, "line": *l as usize + 1, "col": *c as usize + 1, "text": t.unwrap_or_default()})).collect(); }
                 cx.notify();
-            });
-        }).detach();
-    }
-    /// ⌘B: the definition (one: opened; several: listed; none: said). With a language server it answers; without,
-    /// Tern's symbol reader where the project is, off the window's thread.
-    pub fn goto_declaration(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
-        let word = text.word_range(off.min(text.len())).or_else(|| text.word_range(off.saturating_sub(1))).map(|r| text.slice(r).to_string()).unwrap_or_default();
-        let pos = lsp_pos(&text, off); let (ask, t, wd) = (Ask::new(&self.lsp, &root, path, What::Definition, &self.lsp_tx), text_now(&text), word.clone());
-        let ask = cx.background_spawn(async move { ask.places(&t, pos.line, pos.character, &wd).await });
-        cx.spawn_in(window, async move |w, cx| {
-            let found = match ask.await { Err(e) => { let _ = w.update(cx, |w, cx| w.flash(&e, cx)); return } Ok(Found::Reading(r)) => { let _ = w.update(cx, |w, cx| w.flash(&r, cx)); return } Ok(f) => { if matches!(f, Found::Places { by: By::Name, .. }) { let _ = w.update(cx, |w, cx| w.flash("Found by its name only", cx)); } as_spots(f.list()) } };
-            let _ = w.update_in(cx, |w, window, cx| match found.len() {
-                0 => w.flash(&format!("No declaration found for “{word}”"), cx),
-                1 => { let (p, l, c) = found[0].clone(); w.jump_to(&p, Jump::At(l as usize + 1, c), window, cx); }
-                _ => w.show_places("definitions", found, window, cx),
             });
         }).detach();
     }

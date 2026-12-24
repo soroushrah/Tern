@@ -81,8 +81,8 @@ impl Workspace {
             let keep = match &p.told { Some(Told::Call { list: l, on, kept: true }) if l.len() == list.len() && l[*on].label == list[*on].label => Some(*on), _ => None };
             Told::Call { on: keep.unwrap_or(on), kept: keep.is_some(), list }
         }), Ok(v) => Some(hover_text(&v["contents"])).filter(|t| !t.trim().is_empty()).map(Told::Text) };
-        let (none, by, call) = (told.is_none(), p.manual && p.told.is_none(), p.call); p.told = told;
-        if none { self.par.now = None; if by { self.flash(&got.err().unwrap_or_else(|| if call { "No call here" } else { "No documentation here" }.into()), cx); } }
+        let (none, by, call, path) = (told.is_none(), p.manual && p.told.is_none(), p.call, Some(p.path.clone())); p.told = told;
+        if none { self.par.now = None; if by { let reading = self.project().zip(path).and_then(|(r, p)| self.lsp.reading(&r.root, &p)?.words()); self.flash(&got.err().or(reading).unwrap_or_else(|| if call { "No call here" } else { "No documentation here" }.into()), cx); } }
         self.redraw(OVER, cx);
     }
     /// The editor changed or its cursor moved: asked again when another argument may be the current one, closed outside the call.

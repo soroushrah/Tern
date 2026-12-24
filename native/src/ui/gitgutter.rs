@@ -108,7 +108,7 @@ impl Workspace {
                 if ws.update(cx, |w, cx| w.sug_key(&k.key, window, cx)) { cx.stop_propagation(); return }
                 if k.key == "enter" { if ws.read(cx).fixes_open(window, cx) { cx.stop_propagation(); window.dispatch_action(Box::new(gpui_component::input::Enter { secondary: false, shift: false }), cx); } return }
             }
-            if plain && k.key == "escape" && ws.update(cx, |w, cx| w.par_close(cx)) { cx.stop_propagation(); return }
+            if plain && k.key == "escape" && ws.update(cx, |w, cx| w.go_stop(cx) || w.par_close(cx)) { cx.stop_propagation(); return }
             if !(k.key == "tab" || k.key == "escape") || m.platform || m.control || m.alt { return }
             if ws.read(cx).key_rec.is_some() { return }
             let (key, shift) = (k.key.clone(), m.shift);

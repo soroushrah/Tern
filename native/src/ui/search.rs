@@ -254,8 +254,9 @@ impl Workspace {
         working
     }
     fn action_rows_only(&self, q: &str, n: usize) -> Vec<Row> {
-        let names: Vec<&str> = self.keymap.iter().map(|a| a.title).collect();
-        findex::rank_names(q, &names, n).into_iter().filter_map(|i| self.keymap.get(i)).map(|a| Row { kind: "action", title: a.title.into(), sub: String::new(), action: Some(a.id), keys: a.keys.first().map(|k| crate::core::keymap::label(k)).unwrap_or_default(), ..Default::default() }).collect()
+        // (what the engine of the file in front cannot do is not offered)
+        let path = self.active_editor().map(|x| x.0); let list: Vec<&crate::core::keymap::Action> = self.keymap.iter().filter(|a| path.as_ref().is_none_or(|p| self.offers(a.id, p))).collect(); let names: Vec<&str> = list.iter().map(|a| a.title).collect();
+        findex::rank_names(q, &names, n).into_iter().filter_map(|i| list.get(i)).map(|a| Row { kind: "action", title: a.title.into(), sub: String::new(), action: Some(a.id), keys: a.keys.first().map(|k| crate::core::keymap::label(k)).unwrap_or_default(), ..Default::default() }).collect()
     }
     /// The actions, then (0.11.1) the settings found: each opens its section.
     #[cfg(test)] pub fn action_rows_pub(&self, q: &str) -> Vec<Row> { self.action_rows(q, 1000) }

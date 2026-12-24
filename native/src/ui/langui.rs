@@ -6,12 +6,11 @@
 //! (core/outline.rs; another machine's file is outlined there), never on the window's thread.
 #[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER};
 use crate::core::lsp::{self, Status};
-use crate::core::lsp_ask::{Ask, By, Found, What};
 use crate::core::lsp_edit;
 use crate::core::outline::Item;
 use crate::theme::Theme;
 use crate::ui::kit::*;
-use crate::ui::lspui::{as_spots, lsp_pos, Jump, Spot};
+use crate::ui::lspui::{lsp_pos, Jump, Spot};
 use crate::ui::shell::{Undo, Workspace};
 use gpui_component::input::{EditorState, Input, Rope, RopeExt};
 use gpui_kit::prelude::*;
@@ -481,45 +480,6 @@ impl Workspace {
     }
 
     // ------------------------------------------------------------------------------------------- commands
-    /// Find Usages: the language helper's answer; without one (or none here yet), the name as whole-word text
-    /// matches in the project's files, labelled so.
-    pub fn find_usages(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
-        let word = word_at(&text, off);
-        let pos = lsp_pos(&text, off); let (ask, t, wd) = (Ask::new(&self.lsp, &root, path, What::Usages, &self.lsp_tx), crate::ui::lspui::text_now(&text), word.clone());
-        let ask = cx.background_spawn(async move { ask.places(&t, pos.line, pos.character, &wd).await });
-        cx.spawn_in(window, async move |w, cx| {
-            let r = ask.await;
-            let _ = w.update_in(cx, |w, window, cx| match r {
-                Err(e) => w.flash(&e, cx),
-                Ok(Found::Reading(r)) => w.flash(&r, cx),
-                Ok(Found::Nothing) => w.flash(&format!("No usages found for “{word}”"), cx),
-                Ok(Found::Places { list, by, part }) => { let what = if by == By::Name { format!("Text matches for “{word}” (no language helper answered): every whole-word “{word}” in the project") } else { "usages".into() }; w.show_places(&what, as_spots(list), window, cx); if part { w.flash("Reading project… there may be more", cx); } }
-            });
-        }).detach();
-    }
-    /// Go to Type Declaration (the language helper's `typeDefinition`).
-    pub fn goto_type(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) { self.goto_what(What::Type, "type declaration", path, st, window, cx) }
-    /// Go to Implementation: asked of the helper that knows implementations best, where a language has two.
-    pub fn goto_implementation(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) { self.goto_what(What::Implementation, "implementation", path, st, window, cx) }
-    /// One place opens, several are listed, none is said.
-    fn goto_what(&mut self, what: What, name: &'static str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        if lsp::lang_info(path).is_none() { self.flash("No language helper for this file (see Settings → Language servers)", cx); return }
-        let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
-        let pos = lsp_pos(&text, off); let (ask, t) = (Ask::new(&self.lsp, &root, path, what, &self.lsp_tx), crate::ui::lspui::text_now(&text));
-        let ask = cx.background_spawn(async move { match ask.places(&t, pos.line, pos.character, "").await? { Found::Reading(r) => Err(r), f => Ok(as_spots(f.list())) } });
-        cx.spawn_in(window, async move |w, cx| {
-            let r = ask.await;
-            let _ = w.update_in(cx, |w, window, cx| match r {
-                Err(e) => w.flash(&e, cx),
-                Ok(s) if s.is_empty() => w.flash(&format!("No {name} found here"), cx),
-                Ok(s) if s.len() == 1 => { let (p, l, c) = s[0].clone(); w.nav_record(cx); w.jump_to(&p, Jump::At(l as usize + 1, c), window, cx); }
-                Ok(s) => w.show_places(&format!("{name}s"), s, window, cx),
-            });
-        }).detach();
-    }
     /// Show Context Actions (⌥⏎ / ⌘.): the language helper's quick fixes and refactorings at the cursor, in the
     /// editor's own menu (gpui-component's code actions).
     pub fn context_actions(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {

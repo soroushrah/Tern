@@ -2,6 +2,7 @@
 //! engine that answers what each test says (core/lsp.rs `fake`, answers.json).
 use crate::ui::shell::Workspace;
 use crate::uitests::*;
+use crate::uitests_open::click_abs;
 use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext};
 use serde_json::{json, Value};
 
@@ -246,4 +247,51 @@ fn the_engines_symbols_are_in_search(cx: &mut TestAppContext) {
     e.wait(cx, "all of them", |_, cx| rows(cx) == want); assert_eq!(e.log(&format!("ask:{M}")), 1, "asked once, when typing paused");
     cx.update_window(e.h, |_, window, cx| e.ws.update(cx, |w, cx| { w.overlay.as_mut().unwrap().tab = "classes".into(); w.search_start(cx); let _ = window; })).unwrap(); e.wait(cx, "only types", |_, cx| rows(cx).iter().map(|r| r.0.as_str()).eq(["Widget", "WidgetLib"]));
     cx.update_window(e.h, |_, window, cx| e.ws.update(cx, |w, cx| { w.overlay.as_mut().unwrap().tab = "symbols".into(); w.search_start(cx); let _ = window; })).unwrap(); e.wait(cx, "only the others", |_, cx| rows(cx).iter().map(|r| r.0.as_str()).eq(["widget_size"]));
+}
+
+const DEF: &str = "textDocument/definition";
+impl Ed {
+    fn say(&self, cx: &mut TestAppContext) -> Option<String> { cx.read(|cx| self.ws.read(cx).go_said()) }
+    fn toast(&self, cx: &mut TestAppContext) -> String { cx.read(|cx| self.ws.read(cx).toast.clone()).map(|t| t.to_string()).unwrap_or_default() }
+    fn cmd_click(&self, cx: &mut TestAppContext, at: usize) {
+        let p = cx.read(|cx| { let s = self.ws.read(cx).editors.docs[&self.path].state.read(cx); let b = s.range_to_bounds(&(at..at + 1)).expect("shown"); gpui_kit::point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.) });
+        click_abs(cx, self.h, p, gpui_kit::MouseButton::Left, gpui_kit::Modifiers { platform: true, ..Default::default() });
+    }
+    fn row(&self, cx: &mut TestAppContext) -> usize { caret_line(cx, &self.ws, &self.path) as usize }
+    fn engine(&self, cx: &mut TestAppContext) -> std::sync::Arc<crate::core::lsp::Server> { cx.read(|cx| self.ws.read(cx).lsp.server_of(&self.path)).unwrap() }
+}
+/// ⌘-click with no rest on the name first, and an engine that takes its time: the card says so, and the place opens with the answer.
+#[gpui_kit::test]
+fn a_cmd_click_waits_for_its_answer(cx: &mut TestAppContext) {
+    let text = "def far(): pass\n\n\nfar()\nx = 1\n"; let place = |e: &Ed| json!([{"uri": crate::core::lsp::uri_of(&e.path), "range": edit_at(4, 7, "")["range"]}]);
+    let e = ed_with(cx, "wait", "a.py", text, json!({}), json!({})); let answers = |v: Value| std::fs::write(e.dir.join("answers.json"), v.to_string()).unwrap(); let at = text.find("far()\nx").unwrap() + 1;
+    answers(json!({DEF: {"wait": 0.8, "value": place(&e)}})); e.cmd_click(cx, at); assert_eq!(e.row(cx), 3); e.wait(cx, "the card", |e, cx| e.say(cx).is_some_and(|s| s.starts_with("Looking for"))); frame(cx, e.h); assert!(at_probe("go-card") && at_probe("go-stop"));
+    e.wait(cx, "there", |e, cx| e.row(cx) == 0); assert!(e.say(cx).is_none());
+    cx.update_window(e.h, |_, window, cx| e.ws.update(cx, |w, cx| w.run_keymap_action("Back", window, cx))).unwrap(); frame(cx, e.h); assert_eq!(e.row(cx), 3, "Back: where it was clicked");
+    // called off: Esc, Cancel, typing on. The answer that comes then moves nothing
+    // (what the pointer already found with ⌘ goes at once: not here)
+    let off = |cx: &mut TestAppContext, how: &dyn Fn(&mut TestAppContext)| { cx.read(|cx| *e.ws.read(cx).go.seen.lock().unwrap() = None); e.cmd_click(cx, at); e.wait(cx, "the card again", |e, cx| e.say(cx).is_some()); frame(cx, e.h); how(cx); assert!(e.say(cx).is_none()); e.idle(cx, 900); assert_ne!(e.row(cx), 0); };
+    off(cx, &|cx| e.press(cx, "escape")); off(cx, &|cx| click(cx, e.h, "go-stop")); off(cx, &|cx| e.typed(cx, "z"));
+}
+fn at_probe(n: &str) -> bool { at(n).is_some() }
+/// While the engine reads the project the card says how far it is and the click goes on waiting; names that are only equal are never its answer.
+#[gpui_kit::test]
+fn a_click_waits_while_the_project_is_read(cx: &mut TestAppContext) {
+    let text = "far()\n\n\ndef far(): pass\n"; let e = ed_with(cx, "reads", "a.py", text, json!({}), json!({DEF: null}));
+    let say = |cx: &mut TestAppContext, v: Value| e.engine(cx).notify("test/send", json!({"method": "$/progress", "params": {"token": "t", "value": v}}));
+    say(cx, json!({"kind": "begin", "title": "Indexing", "percentage": 38})); e.wait(cx, "it reads", |e, cx| cx.read(|cx| { let w = e.ws.read(cx); w.lsp.reading(&e.root, &e.path).is_some() }));
+    e.cmd_click(cx, 1); e.wait(cx, "how far it is", |e, cx| e.say(cx).is_some_and(|s| s.contains("Reading project") && s.contains("38"))); assert_eq!(e.row(cx), 0);
+    std::fs::write(e.dir.join("answers.json"), json!({DEF: [{"uri": crate::core::lsp::uri_of(&e.path), "range": {"start": {"line": 3, "character": 4}, "end": {"line": 3, "character": 7}}}]}).to_string()).unwrap(); say(cx, json!({"kind": "end"}));
+    e.wait(cx, "there, by itself", |e, cx| e.row(cx) == 3); assert_eq!(e.toast(cx), "");
+    // read, and the engine knows nothing: the same name, said to be only that
+    std::fs::write(e.dir.join("answers.json"), json!({DEF: null}).to_string()).unwrap(); e.cmd_click(cx, 1); e.wait(cx, "by name", |e, cx| e.row(cx) == 3); assert_eq!(e.toast(cx), "Found by its name only");
+}
+/// What the file's engine cannot do is not in the menus and not in Find Action; an engine that is not up yet hides nothing.
+#[gpui_kit::test]
+fn what_an_engine_cannot_do_is_not_offered(cx: &mut TestAppContext) {
+    let e = ed_with(cx, "offers", "a.py", "x = 1\n", json!({"typeHierarchyProvider": false, "typeDefinitionProvider": false, "implementationProvider": true}), json!({}));
+    e.wait(cx, "it says what it can", |e, cx| cx.read(|cx| !e.ws.read(cx).offers("GotoTypeDeclaration", &e.path)));
+    let rows = |cx: &mut TestAppContext, q: &str| cx.read(|cx| e.ws.read(cx).action_rows_pub(q).into_iter().filter(|r| r.kind == "action").map(|r| r.title).collect::<Vec<_>>());
+    assert!(!rows(cx, "Hierarchy").contains(&"Type Hierarchy".to_string()) && rows(cx, "Hierarchy").contains(&"Call Hierarchy".to_string()) && rows(cx, "Implementation").contains(&"Go to Implementation".to_string()));
+    cx.read(|cx| { let w = e.ws.read(cx); assert!(w.offers("GotoDeclaration", &e.path) && !w.offers("GotoTypeDeclaration", "/x/plain.txt") && w.offers("GotoTypeDeclaration", &format!("{}/other.go", e.root))); });
 }

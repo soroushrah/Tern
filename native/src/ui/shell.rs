@@ -29,6 +29,7 @@ impl gpui_kit::Global for WsHandle {}
 pub enum Undo { Trash, /** (0.18.2) a helper's changes in several files (`edit_project`): what is undone where the project is, and the open editors' texts (path, before, after) */ Edit { root: String, token: Option<u64>, open: Vec<(String, String, String)> }, Restore(String, String), Draft(String, String), Replace(String, u64),
     /// (0.9.1) a download is there (this file or folder): the message offers Show in Finder and Open instead of Undo
     Downloaded(String) }
+pub fn ws_of(cx: &App) -> Option<gpui_kit::Entity<Workspace>> { cx.try_global::<WsHandle>().and_then(|h| h.0.upgrade()) }
 pub fn with_ws(cx: &mut App, f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) {
     // deferred: a menu action can arrive while the window is being updated (it cannot be updated again from inside)
     cx.defer(move |cx| {
@@ -176,7 +177,7 @@ pub struct Workspace {
     /// (0.9.1) closed tabs, the tab switcher, Peek Definition, the split editor, zen, bookmarks (ui/editx.rs)
     pub editx: crate::ui::editx::EditX,
     /// (0.18.2) edits that are one act (ui/edits.rs), and the suggestion list (ui/suggestui.rs)
-    pub acts: crate::ui::edits::Acts, pub sug: crate::ui::suggestui::SugUi, pub par: crate::ui::paramsui::ParUi, pub sem: crate::ui::semui::SemUi,
+    pub acts: crate::ui::edits::Acts, pub sug: crate::ui::suggestui::SugUi, pub par: crate::ui::paramsui::ParUi, pub sem: crate::ui::semui::SemUi, pub go: crate::ui::gotoui::GoUi,
     /// (0.9.1) git in the editor (change bars, blame), Local History, snippets (ui/gitgutter.rs, ui/snippetsui.rs)
     pub gx: crate::ui::gitgutter::GitxUi,
     /// (0.9.1) the ▶ of tests and programs in the gutter, their results, organize imports on save (ui/runui.rs)
@@ -257,7 +258,7 @@ impl Workspace {
             let mut n = 0u64;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await; n += 1;
-                let Ok(snapshot) = w.update(cx, |w, cx| { w.engines_tick(); if n % 20 == 0 { w.auto_tick(cx); } if n % 5 == 0 { w.remote_sessions_tick(cx); } if (w.upd.card || w.overlay.as_ref().is_some_and(|o| o.kind == "settings")) && crate::core::remote::look() { cx.notify(); } if n % 4 == 0 { w.agents_runs_tick(cx); } if n % 30 == 7 { w.agents2_bg_tick(cx); } if n % 60 == 1 { w.engine_tick(cx); } if n % 3 == 1 { w.vars_tick(cx); } if n % 5 == 2 { w.engine_sessions_tick(cx); } if n % 30 == 0 { w.cs_stop_tick(cx); } if n % 15 == 4 && w.terms_snapshot() { w.persist(); } if n % 30 == 0 { w.reap_idle(); } if n % 2 == 0 && w.db_refresh_store() { cx.notify(); } if n % 3 == 0 { w.db_sync_saved(cx); } if n % 15 == 0 && matches!(w.center, Center::Database | Center::Web) { w.db_ask_remote_store(false); } if w.center == Center::Docker { w.dk_refresh(false); } let typed = w.drafts_due(n); if w.chat.dirty { w.chat.dirty = false; let (n, s) = w.snapshot(); Some((n, Some(s), typed)) } else if !typed.is_empty() { w.snaps += 1; Some((w.snaps, None, typed)) } else { None } }) else { break };
+                let Ok(snapshot) = w.update(cx, |w, cx| { w.engines_tick(); w.offers_tick(cx); if n % 20 == 0 { w.auto_tick(cx); } if n % 5 == 0 { w.remote_sessions_tick(cx); } if (w.upd.card || w.overlay.as_ref().is_some_and(|o| o.kind == "settings")) && crate::core::remote::look() { cx.notify(); } if n % 4 == 0 { w.agents_runs_tick(cx); } if n % 30 == 7 { w.agents2_bg_tick(cx); } if n % 60 == 1 { w.engine_tick(cx); } if n % 3 == 1 { w.vars_tick(cx); } if n % 5 == 2 { w.engine_sessions_tick(cx); } if n % 30 == 0 { w.cs_stop_tick(cx); } if n % 15 == 4 && w.terms_snapshot() { w.persist(); } if n % 30 == 0 { w.reap_idle(); } if n % 2 == 0 && w.db_refresh_store() { cx.notify(); } if n % 3 == 0 { w.db_sync_saved(cx); } if n % 15 == 0 && matches!(w.center, Center::Database | Center::Web) { w.db_ask_remote_store(false); } if w.center == Center::Docker { w.dk_refresh(false); } let typed = w.drafts_due(n); if w.chat.dirty { w.chat.dirty = false; let (n, s) = w.snapshot(); Some((n, Some(s), typed)) } else if !typed.is_empty() { w.snaps += 1; Some((w.snaps, None, typed)) } else { None } }) else { break };
                 if let Some((n, s, typed)) = snapshot {
                     let f = file.clone(); let well = cx.background_executor().spawn(async move { f.lock().unwrap_or_else(|e| e.into_inner()).save_at(n, s, typed) }).await;
                     // (everything has to be saved: now, not at the next look, or a crash in between brings an older text back)
@@ -340,7 +341,7 @@ impl Workspace {
         let mut saved = saved; let migrated = crate::core::runtimes::migrate_local(&mut saved);
         // (0.13.0) the projects open now are known to Recent (an older Tern kept no list)
         for (r, n, m) in saved.projects.iter().map(|p| (p.root.clone(), p.name.clone(), crate::core::remote::split(&p.root).and_then(|(id, _)| saved.settings.remote_macs.iter().find(|m| m.id == id).map(|m| m.name.clone())).unwrap_or_default())).collect::<Vec<_>>() { crate::core::recent::known(&mut saved.recent, &r, &n, &m, 0); }
-        let mut w = Workspace { snaps: 0, parts: Default::default(), term_drawn: Default::default(), wins: Default::default(), opener: Default::default(), mdv: Default::default(), saver, pkg: Default::default(), dbg: Default::default(), editx: Default::default(), acts: Default::default(), sug: Default::default(), par: Default::default(), sem: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
+        let mut w = Workspace { snaps: 0, parts: Default::default(), term_drawn: Default::default(), wins: Default::default(), opener: Default::default(), mdv: Default::default(), saver, pkg: Default::default(), dbg: Default::default(), editx: Default::default(), acts: Default::default(), sug: Default::default(), par: Default::default(), sem: Default::default(), go: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: crate::ui::chat::logic::Live { plan_book, drafts, ..Default::default() }, claude_up: Default::default(), panes_ui: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, focus_later: None,
             term_ask: None, terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, layers_cover: false, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, cs_stop_ask: None, team_dlg: None, dd: None, copy_ask: None, commit_files: None, commit_amend: false, task_form: None, task_trouble: None, task_gone: None, set_search: None, retheme: false, taking_back: Default::default(), sys_light, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, popup_shown: None, run_info: Default::default() };
@@ -1532,6 +1533,7 @@ impl Workspace {
         }
         v.extend(self.sug_view(&t, window, cx));
         v.extend(self.par_view(&t, window, cx));
+        v.extend(self.go_view(&t, window, cx));
         v.extend(self.link_tip_view());
         v.extend(self.chord_hint(&t).into_iter().map(|e| e.into_any_element()));
         v.extend(self.zen_button(&t, cx));

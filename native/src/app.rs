@@ -58,7 +58,9 @@ pub fn app_menu(cx: &mut App) {
 /// of the preset in use: set again when the keys change), View, History, Bookmarks.
 pub fn menus() -> Vec<gpui_kit::Menu> {
     use gpui_kit::{Menu, MenuItem, SystemMenuType};
-    let run = |name: &str, id: &str| MenuItem::action(name.to_string(), ui::actions::RunAction { id: id.into() });
+    // (what the file's language engine cannot do is not available: ui/gotoui.rs)
+    let off = ui::gotoui::OFF.lock().map(|o| o.clone()).unwrap_or_default();
+    let run = |name: &str, id: &str| MenuItem::action(name.to_string(), ui::actions::RunAction { id: id.into() }).disabled(off.contains(&id));
     vec![Menu { name: "Tern".into(), disabled: false, items: vec![
         MenuItem::action("About Tern", ui::update::AboutTern),
         MenuItem::action("Check for Updates…", ui::update::CheckUpdates),
