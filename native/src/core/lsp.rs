@@ -579,11 +579,11 @@ impl Hub {
             if let Some(n) = note_of(&found) { me.notes.lock().unwrap().insert(key.clone(), n); }
             // missing: set up where the project is, once per session by itself (Install in the status bar or Settings again)
             if let Err(e) = &found {
-                // (0.8.5: a big download is asked first, the window's card "Set up … support?")
-                let auto = me.auto_install.load(Ordering::Relaxed) && super::lsp_recipes::big_download(info.group).is_none();
+                // (0.18.2) by itself only what the person said yes to on that machine (core/installs.rs refuses the rest)
+                let auto = me.auto_install.load(Ordering::Relaxed) && me.said_yes(&root, info.group);
                 let cancelled = me.cancelled.lock().unwrap().contains(&key);
                 if e.starts_with("not-installed") && installable(info.group) && (force || (auto && !cancelled && may_auto_install(&mut me.installs.lock().unwrap(), &key, INSTALL_RETRY))) {
-                    if force { me.installs.lock().unwrap().insert(key.clone(), None); me.cancelled.lock().unwrap().remove(&key); }
+                    if force { me.installs.lock().unwrap().insert(key.clone(), None); me.cancelled.lock().unwrap().remove(&key); me.say_yes(&root, info.group); }
                     match me.install_and_look(&root, info.group, &st, &still) {
                         Ok(()) => found = look(),
                         // an older Tern on the other machine cannot set servers up: missing, as before
@@ -629,6 +629,17 @@ impl Hub {
         });
         None
     }
+    /// The person's yes to a group's helper, kept on the project's machine (an older Tern there has no such list).
+    fn say_yes(&self, root: &str, group: &str) {
+        let Some(id) = super::lsp_recipes::recipe(group).map(|r| r.id) else { return };
+        if super::remote::is_remote(root) { let _ = super::remote::call(root, "tools", json!({"do": "allow", "id": id})); } else { let _ = super::installs::allow(&[id]); }
+    }
+    /// Whether the person said yes to a group's helper on the project's machine (an older Tern there: never by itself).
+    fn said_yes(&self, root: &str, group: &str) -> bool {
+        let Some(id) = super::lsp_recipes::recipe(group).map(|r| r.id) else { return false };
+        if !super::remote::is_remote(root) { return super::installs::allowed(id) }
+        super::installs::ask(root, "list", json!({})).is_ok_and(|v| v.as_array().into_iter().flatten().any(|r| r["id"] == id && r["yes"] == true))
+    }
     /// Set a group's server up where the project is (here, or the other machine), its steps shown as the status.
     fn install_and_look(&self, root: &str, group: &str, st: &dyn Fn(Status), still: &dyn Fn() -> bool) -> Result<(), String> {
         let remote = super::remote::is_remote(root);
@@ -636,8 +647,8 @@ impl Hub {
         #[cfg(not(test))] let test_install: Option<(PathBuf, String)> = None;
         let state = |start: bool| -> Result<super::lsp_recipes::InstallState, String> {
             if let (Some((dir, path)), true) = (&test_install, start) { return super::lsp_recipes::install_start_in(group, dir.clone(), path.clone()) }
-            if !remote { return if start { super::lsp_recipes::install_start(group) } else { Ok(super::lsp_recipes::install_state(group)) } }
-            super::remote::call_as(root, if start { "lsp_install" } else { "lsp_install_state" }, json!({"group": group}))
+            if !remote { return if start { super::lsp_recipes::install_start(group, root) } else { Ok(super::lsp_recipes::install_state(group)) } }
+            super::remote::call_as(root, if start { "lsp_install" } else { "lsp_install_state" }, json!({"group": group, "root": root}))
         };
         let mut s = state(true)?;
         let t0 = std::time::Instant::now();
@@ -654,8 +665,8 @@ impl Hub {
             s = state(false)?;
         }
     }
-    /// Set a server up now (Install in the status bar or Settings): tried again even after it failed, and started
-    /// once it is there.
+    /// Set a server up now (Install in the status bar or Settings: the person's yes, kept where the project is): tried
+    /// again even after it failed, and started once it is there.
     pub fn install_now(self: &Arc<Self>, root: &str, info: Lang, tx: &UnboundedSender<Event>) {
         let key = format!("{root}::{}", info.group);
         self.status.lock().unwrap().remove(&key); self.since.lock().unwrap().remove(&key); self.installs.lock().unwrap().remove(&key); self.cancelled.lock().unwrap().remove(&key);
@@ -1415,6 +1426,13 @@ mod tests {
         assert!(hub.server(&root, &f, &tx).is_none());
         let key = format!("{root}::yaml");
         let state = |h: &Hub| h.status.lock().unwrap().get(&key).map(|x| x.1.clone());
+        // (0.18.2) opening a file installs nothing: it says what is missing
+        for _ in 0..300 { if matches!(state(&hub), Some(Status::Missing(_))) { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+        assert!(matches!(state(&hub), Some(Status::Missing(_))) && !servers.join("npm-started").exists(), "no npm without the person's yes: {:?}", state(&hub));
+        // the yes, given in any project of this machine: the next file of the language sets it up
+        crate::core::installs::allow(&["yaml-ls"]).unwrap();
+        hub.since.lock().unwrap().insert(key.clone(), std::time::Instant::now() - MISSING_RETRY);
+        assert!(hub.server(&root, &f, &tx).is_none());
         for _ in 0..300 { if servers.join("npm-started").exists() && matches!(state(&hub), Some(Status::Installing(_))) { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
         assert!(matches!(state(&hub), Some(Status::Installing(_))), "{:?}", state(&hub));
         let t0 = std::time::Instant::now();

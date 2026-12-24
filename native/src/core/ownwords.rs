@@ -41,9 +41,6 @@ const PLACES: &[(&str, &str)] = &[
     ("src/ui/keys.rs", "adding a cursor for Sublime Text people"), ("src/ui/keys.rs", "a JetBrains IDE's bundled keymaps"), ("src/ui/keys.rs", "\"Add a cursor (Sublime Text)\""),
     // tests of these
     ("src/uitests.rs", "fn jetbrains_editor_shortcuts_edit_the_code"), ("src/uitests.rs", "gitlens.showCommitSearch"), ("src/uitests.rs", "again from Settings → Shortcuts: VS Code, with their own keys"), ("src/uitests.rs", "JetBrains: double-tap ⌥"), ("src/uitests.rs", "fn double_option_and_arrows_add_cursors_in_jetbrains"),
-    // bugs people reported about the keys they brought along
-    ("REGRESSIONS.md", "only a new install gets VS Code"), ("REGRESSIONS.md", "`vs_code_keys_open_go_to_file_and_find_in_files`"), ("REGRESSIONS.md", "A VS Code person's keys do what VS Code does"), ("REGRESSIONS.md", "PhpStorm keymap import is back, for VS Code, JetBrains, Sublime Text and Zed"),
-    ("REGRESSIONS.md", "`jetbrains_keymaps_resolve_child_first_as_the_web_app_did`"), ("REGRESSIONS.md", "`vs_code_keybindings_with_comments_become_your_changes`"), ("REGRESSIONS.md", "importing read files (and JetBrains' jars)"), ("REGRESSIONS.md", "in Tern classic, IntelliJ's where Tern had none"),
 ];
 
 struct Check { name: Regex, cursor: Regex, like: Regex, line: Regex, phrases: Vec<Regex> }

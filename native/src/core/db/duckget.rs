@@ -1,4 +1,4 @@
-//! (0.15.0) DuckDB's engine, downloaded the first time a DuckDB connection is used on this machine (bundling it would
+//! (0.15.0) DuckDB's engine, downloaded once the person says yes to it (core/installs.rs) on this machine (bundling it would
 //! add about 60 MB per architecture to the app, and building it a C++ compile): DuckDB's official shared library for
 //! this OS and architecture, from DuckDB's GitHub release, checked against the SHA-256 written below, kept in
 //! `~/.tern/duckdb/<version>/` and loaded at run time through DuckDB's C API (as Tern downloads Oracle's Instant Client). Once there it works offline. A Tern Server downloads its own (Linux).
@@ -6,6 +6,7 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use crate::core::installs::{remove_folder, Permit};
 
 /// The DuckDB release Tern uses: one version, pinned with its files' checksums. To move to a newer one, take each
 /// file's `digest` from GitHub's API (`gh api repos/duckdb/duckdb/releases/tags/v<version>`), and run the tests with
@@ -37,28 +38,42 @@ fn home_dir() -> PathBuf { PathBuf::from(crate::core::lsp_recipes::home()).join(
 /// The library to load: TERN_DUCKDB_LIB when set (a DuckDB library of your own, or the tests'), else Tern's copy.
 fn lib_path() -> Result<PathBuf, String> {
     if let Some(p) = std::env::var_os("TERN_DUCKDB_LIB").filter(|p| !p.is_empty()) { return Ok(PathBuf::from(p)) }
-    Ok(home_dir().join(asset()?.lib))
+    let a = asset()?;
+    // (0.18.2) an older version stays in use until the person says yes to the new one
+    Ok(if complete_in(&home_dir(), a) { home_dir() } else { older().unwrap_or_else(home_dir) }.join(a.lib))
 }
 /// DuckDB's engine is here, complete (or loaded already).
 pub fn installed() -> bool {
     if LIB.lock().unwrap().is_some() { return true }
-    std::env::var_os("TERN_DUCKDB_LIB").is_some_and(|p| Path::new(&p).is_file()) || asset().is_ok_and(|a| complete_in(&home_dir(), a))
+    std::env::var_os("TERN_DUCKDB_LIB").is_some_and(|p| Path::new(&p).is_file()) || downloaded()
 }
+/// Tern's own copy is here: the version it wants, or an older one.
+pub fn downloaded() -> bool { asset().is_ok_and(|a| complete_in(&home_dir(), a)) || older().is_some() }
+/// The newest older version Tern downloaded that is still here, whole.
+fn older() -> Option<PathBuf> { older_in(home_dir().parent()?, asset().ok()?) }
+fn older_in(all: &Path, a: &Asset) -> Option<PathBuf> {
+    let num = |p: &Path| -> Vec<u32> { p.file_name().unwrap_or_default().to_string_lossy().split('.').filter_map(|x| x.parse().ok()).collect() };
+    std::fs::read_dir(all).ok()?.flatten().map(|e| e.path()).filter(|p| num(p).len() == 3 && complete_in(p, a)).max_by_key(|p| num(p))
+}
+/// The version that is used here.
+pub fn version_here() -> Option<String> { let a = asset().ok()?; if complete_in(&home_dir(), a) { return Some(VERSION.into()) } Some(older()?.file_name()?.to_string_lossy().into_owned()) }
+/// Tern's copies off this machine (one a connection has loaded goes on until Tern ends).
+pub fn remove() -> Result<(), String> { remove_folder(home_dir().parent().ok_or("no folder for DuckDB")?) }
 fn complete_in(dir: &Path, a: &Asset) -> bool { dir.join(COMPLETE).is_file() && dir.join(a.lib).is_file() }
 
 /// Download, check and unpack DuckDB's engine for this system into `~/.tern/duckdb/<version>/`.
-pub fn install(step: &dyn Fn(&str)) -> Result<(), String> {
-    install_into(&home_dir(), asset()?, &std::sync::atomic::AtomicBool::new(false), step)
+pub fn install(permit: &Permit, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
+    install_into(permit, &home_dir(), asset()?, cancel, step)
 }
 /// The same into `dir`, from `a`: the archive is fetched and checked beside `dir`, its library unpacked into a new
 /// folder beside it, marked complete, and only then put in place of `dir`; anything that fails leaves nothing behind
 /// (and an install already there as it was).
-pub(crate) fn install_into(dir: &Path, a: &Asset, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
+pub(crate) fn install_into(permit: &Permit, dir: &Path, a: &Asset, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
     let parent = dir.parent().ok_or("no folder for DuckDB")?;
     std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     let name = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
     let tmp = parent.join(format!(".{name}-download"));
-    crate::core::http::download_checked("DuckDB", a.url, a.sha256, &tmp, cancel, step)?;
+    crate::core::http::download_checked(permit, "DuckDB", a.url, a.sha256, &tmp, cancel, step)?;
     step("Unpacking DuckDB…");
     let new = parent.join(format!(".{name}-new"));
     let res = unpack(&tmp, a, &new, cancel);
@@ -218,7 +233,7 @@ mod tests {
         let good = targz(&[("libduckdb.so", b"\x7fELF not really"), ("duckdb.h", b"/* header */")]);
         let a = Asset { os: "", arch: "", url: Box::leak(serve(good.clone(), None, 1).into_boxed_str()), sha256: sum(&good), lib: "libduckdb.so" };
         let steps = std::sync::Mutex::new(Vec::<String>::new());
-        install_into(&dir, &a, &no, &|s| steps.lock().unwrap().push(s.to_string())).unwrap();
+        install_into(&Permit::test(), &dir, &a, &no, &|s| steps.lock().unwrap().push(s.to_string())).unwrap();
         assert!(complete_in(&dir, &a), "the library and its completion mark");
         assert_eq!(std::fs::read(dir.join("libduckdb.so")).unwrap(), b"\x7fELF not really");
         assert!(!dir.join("duckdb.h").exists(), "only the library is taken out of the archive");
@@ -228,20 +243,20 @@ mod tests {
         // a wrong checksum: refused, never kept; the install already there stays as it was
         let other = targz(&[("libduckdb.so", b"something else")]);
         let bad = Asset { url: Box::leak(serve(other.clone(), None, 3).into_boxed_str()), sha256: sum(b"not this"), ..a };
-        let e = install_into(&dir, &bad, &no, &|_| {}).unwrap_err();
+        let e = install_into(&Permit::test(), &dir, &bad, &no, &|_| {}).unwrap_err();
         assert!(e.contains("did not match its checksum"), "{e}");
         assert_eq!(std::fs::read(dir.join("libduckdb.so")).unwrap(), b"\x7fELF not really", "the old one untouched");
         assert!(leftovers(&d.join("duckdb")).is_empty(), "the wrong download is gone: {:?}", leftovers(&d.join("duckdb")));
         // a fresh folder and a download cut off on its way (3 tries): nothing half-installed
         let dir2 = d.join("fresh").join(VERSION);
         let cut = Asset { url: Box::leak(serve(good.clone(), Some(good.len() / 2), 3).into_boxed_str()), ..a };
-        let e = install_into(&dir2, &cut, &no, &|_| {}).unwrap_err();
+        let e = install_into(&Permit::test(), &dir2, &cut, &no, &|_| {}).unwrap_err();
         assert!(e.starts_with("Could not download DuckDB"), "{e}");
         assert!(!dir2.exists() && leftovers(&d.join("fresh")).is_empty(), "nothing there: {:?}", leftovers(&d.join("fresh")));
         // an archive without the library: refused, nothing kept
         let empty = targz(&[("README", b"no library")]);
         let none = Asset { url: Box::leak(serve(empty.clone(), None, 1).into_boxed_str()), sha256: sum(&empty), ..a };
-        let e = install_into(&dir2, &none, &no, &|_| {}).unwrap_err();
+        let e = install_into(&Permit::test(), &dir2, &none, &no, &|_| {}).unwrap_err();
         assert!(e.contains("does not have libduckdb.so"), "{e}");
         assert!(!dir2.exists() && leftovers(&d.join("fresh")).is_empty());
         // a folder without its completion mark is not an install

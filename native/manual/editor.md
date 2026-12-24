@@ -190,7 +190,7 @@ These act only in the Editor view on the active file:
 
 ## Reformat Code
 
-"Reformat Code" (⌘⌥L) saves the file and runs the project's formatter: Pint (PHP), Prettier (JS / TS / CSS / HTML…), ruff or black (Python), rustfmt (Rust). The first use in a project may show "Setting up the formatter (first time only)…". Then the file reloads and a toast says "Formatted with <tool>", or shows the error (first 140 characters). "Reformat on save" (Settings → Editor, off by default) does it on every ⌘S. In a project on another machine (another Mac, a Tern Server, a codespace) the toast says "Formatting on the other machine…": the save goes there first, the formatter of that machine runs there (set up there the first time, never on this device), and the editor shows the formatted text (if you typed meanwhile, your text stays; saving it then asks which version to keep).
+"Reformat Code" (⌘⌥L) saves the file and runs the project's formatter: Pint (PHP), Prettier (JS / TS / CSS / HTML…), ruff or black (Python), rustfmt (Rust). (0.18.2) Without a formatter there it says what is missing ("Prettier is not installed on this machine (12 MB on disk, from npm: Prettier). …"): Tern installs none by itself. Then the file reloads and a toast says "Formatted with <tool>", or shows the error (first 140 characters). "Reformat on save" (Settings → Editor, off by default) does it on every ⌘S. In a project on another machine (another Mac, a Tern Server, a codespace) the toast says "Formatting on the other machine…": the save goes there first, the formatter of that machine runs there (never on this device), and the editor shows the formatted text (if you typed meanwhile, your text stays; saving it then asks which version to keep).
 
 (0.8.4) When the project has no formatter of its own (no `vendor/bin/pint`, no project Prettier…; asked where the
 project is) and the file's language helper can format (gopls, clangd, jdtls, Intelephense, the CSS / HTML / JSON / YAML
@@ -299,14 +299,12 @@ A ▶ beside runnable code:
   LSP PHP, gopls Go, rust-analyzer Rust. A change made in this window is seen at once; one made elsewhere (Claude on the
   project's machine) within 20 seconds while a helper runs. In a project on another machine the choice and the
   runtime's version are read there.
-- Big downloads ask first (0.8.5): opening a file whose helper is missing installs the small ones by themselves
-  (npm and Composer ones), but for C / C++ / Objective-C (clangd, about 100 MB), Java (Eclipse JDT LS, about 50 MB),
-  Rust (rust-analyzer, about 15 MB), Python (basedpyright with its own Node, about 40 MB), Go (gopls, built with
-  Go) and Kotlin (Kotlin LSP, about 360 MB, 1.1 GB once unpacked) a card above the editor asks first: "Set up C / C++ / Objective-C support? Downloads clangd (about 100 MB)"
+- **Asked first, always** (0.18.2): opening a file installs nothing, however small. When a language's helper is missing, a
+  card above the editor asks: "Set up C / C++ / Objective-C support? Downloads clangd (117 MB, from GitHub: clangd)"
   (", on the other machine" for a remote project) with "Set up" (installs it, as below) and "Not now" (the card does
-  not come back for that language until it is installed from Settings → Language servers or the helpers' menu).
-- Set up by Tern on first use: the first time a file of a language opens and its helper is not found, Tern installs
-  it (a big one after "Set up" on the card above) where the project is, into `~/.tern/servers` (never system-wide, never with sudo): npm packages
+  not come back for that language until it is installed from Settings → Language servers or the helpers' menu). The yes
+  is that machine's and counts for every project on it; a new version of a helper is asked again, never fetched by itself.
+- Set up by Tern after your yes: the helper is installed where the project is, into `~/.tern/servers` (never system-wide, never with sudo): npm packages
   (`npm install --prefix ~/.tern/servers …`), basedpyright with pip into its own virtualenv there, gopls with
   `go install` (its program into Tern's folder), Laravel LSP with `composer global require` (Composer's home in
   Tern's folder), rust-analyzer with `rustup component add` (else a download), clangd, Eclipse JDT LS and (0.9.1)

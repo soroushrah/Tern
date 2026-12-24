@@ -445,9 +445,8 @@ impl Workspace {
                 else if inst["state"] == "failed" { (inst["error"].as_str().unwrap_or("the set-up failed").to_string(), t.red) }
                 else if r["missing"].as_str().is_some_and(|m| m.starts_with("not-needed")) { ("only in Laravel projects (artisan)".into(), t.fa) }
                 else if r["missing"].as_str().is_some_and(|m| !m.starts_with("not-installed")) { (r["missing"].as_str().unwrap_or("").to_string(), t.red) }
-                // (0.8.5) a big download is asked first, on a card when a file of the language opens
-                else if let Some(what) = crate::core::lsp_recipes::big_download(&g) { (format!("asks before it downloads {what}"), t.mu) }
-                else { ("installs on first use".into(), t.mu) };
+                // (0.18.2) every one is asked first, on a card when a file of the language opens
+                else { (crate::core::lsp_recipes::download_words(&g).map_or("not installed".into(), |w| format!("not installed: {w}")), t.mu) };
             let can_install = !is_off && !r["found"].is_string() && inst["state"] != "running" && lsp::installable(&g) && !r["missing"].as_str().is_some_and(|m| m.starts_with("not-needed")) && r["old"] != true;
             let (g1, g2) = (g.clone(), g.clone());
             div().flex().flex_col().gap(px(3.)).border_b_1().border_color(t.bd).py(px(8.))

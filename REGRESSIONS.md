@@ -76,7 +76,7 @@ Only bugs a new feature can bring back, one short line each. A bug that its own 
 54. Nothing a project's files say runs as a command; an unknown `${name}` stops the task.
 55. A read by Claude never changes data or commits; prod waits for a Commit.
 56. What Claude can change is Off, Ask or Auto, and an ask is never a silent yes.
-57. Nothing installs or downloads much by itself; a download is checked and put in place whole.
+57. Nothing installs, downloads or updates a tool without the person's yes (`core/installs.rs`); a download is checked and put in place whole.
 58. Tern writes only into a project's `.tern/`, and pictures of pages never reach git.
 59. A page opens another app only after a question; a bad certificate asks, never a white page.
 60. One person never sees, stops or undoes another's work on a shared server.

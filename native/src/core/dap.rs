@@ -10,6 +10,7 @@
 //! requests from the debugger (runInTerminal: the program is run here in a pseudo-terminal, its output in the Debug
 //! Console; startDebugging: js-debug's child sessions, one more connection to the same debugger).
 use crate::core::dap_adapters::{self as ad, Ctx, Missing, Prepared};
+use crate::core::installs;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -156,7 +157,7 @@ struct Live {
     /// the programs the debugger launched (its `process` events): ended with the session, never left running
     pids: Mutex<Vec<u32>>,
 }
-struct St { rev: u64, bps: Vec<Bp>, watches: Vec<Watch>, sess: Option<Sess>, con: VecDeque<Line>, con_base: u64, ask: Option<Ask>, approved: Vec<String>, last: Option<String>, seen: u64 }
+struct St { rev: u64, bps: Vec<Bp>, watches: Vec<Watch>, sess: Option<Sess>, con: VecDeque<Line>, con_base: u64, ask: Option<Ask>, last: Option<String>, seen: u64 }
 /// A project's debugging here.
 pub struct Proj { pub root: String, st: Mutex<St>, cv: Condvar, live: Mutex<Option<Arc<Live>>>, start_lock: Mutex<()>,
     /// each file's last setBreakpoints sent (an older answer that comes after a newer request is not applied)
@@ -172,7 +173,7 @@ pub fn proj(root: &str) -> Arc<Proj> {
     { let mut l = SWEPT.lock().unwrap(); if l.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) { *l = Some(Instant::now()); sweep_in(m, FREE_AFTER); } }
     m.entry(root.clone()).or_insert_with(|| {
         let saved = load_saved(&root);
-        Arc::new(Proj { root: root.clone(), st: Mutex::new(St { rev: 1, bps: saved.0, watches: saved.1, sess: None, con: VecDeque::new(), con_base: 0, ask: None, approved: vec![], last: saved.2, seen: now_ms() }), cv: Condvar::new(), live: Mutex::new(None), start_lock: Mutex::new(()), bp_gen: Mutex::new(HashMap::new()) })
+        Arc::new(Proj { root: root.clone(), st: Mutex::new(St { rev: 1, bps: saved.0, watches: saved.1, sess: None, con: VecDeque::new(), con_base: 0, ask: None, last: saved.2, seen: now_ms() }), cv: Condvar::new(), live: Mutex::new(None), start_lock: Mutex::new(()), bp_gen: Mutex::new(HashMap::new()) })
     }).clone()
 }
 /// Lets go of each project's debugging that has no session (none running or setting up), that nobody holds, and
@@ -350,17 +351,19 @@ fn launch(p: &Arc<Proj>, id: &str, cfg: Value, ctx: Ctx) -> Result<(), String> {
     let path_env = ad::path_for(&p.root);
     let mut prep = ad::prepare(&cfg, &ctx, &path_env)?;
     p.sess_edit(id, |s| s.adapter = ad::adapter(&prep.adapter).map(|a| a.label.to_string()).unwrap_or_else(|| "debugger".into()));
-    // the debugger: Tern's own, the machine's, or set up now (a big one only after the user says so)
+    // the debugger: Tern's own, the machine's, or set up now (only after the user says so)
     let launch = if let Some(cmd) = prep.custom.clone() { Some(ad::Launch { bin: PathBuf::from(&cmd[0]), args: cmd[1..].to_vec(), tcp: cmd.iter().any(|a| a.contains("{port}")), label: "debugger".into() }) }
         else if prep.server.is_some() { None }
         else { Some(match ad::find(&prep.adapter, &p.root) {
             Ok(l) => l,
             Err(Missing::Manual(m)) => return Err(m),
-            Err(Missing::Install { adapter, big }) => {
-                if let Some(what) = big { if !p.st.lock().unwrap().approved.iter().any(|a| a == adapter) {
-                    p.edit(|st| { st.ask = Some(Ask { adapter: adapter.into(), text: format!("Set up {}? Downloads {what}.", ad::adapter(adapter).map(|a| a.language).unwrap_or("")) }); if let Some(s) = st.sess.as_mut().filter(|s| s.id == id) { s.status = "waiting".into(); s.text = format!("Waiting for you: set up {what}?"); } });
+            Err(Missing::Install { adapter }) => {
+                // (0.18.2) every one is asked first; the yes is the machine's (core/installs.rs)
+                if !ad::adapter(adapter).is_some_and(|a| installs::allowed(a.recipe.id)) {
+                    let what = ad::set_up_words(adapter);
+                    p.edit(|st| { st.ask = Some(Ask { adapter: adapter.into(), text: format!("Install the debugger for {}? {what}.", ad::adapter(adapter).map(|a| a.language).unwrap_or("")) }); if let Some(s) = st.sess.as_mut().filter(|s| s.id == id) { s.status = "waiting".into(); s.text = format!("Waiting for you: install {what}?"); } });
                     return Ok(())
-                } }
+                }
                 install(p, id, adapter)?;
                 ad::find(&prep.adapter, &p.root).map_err(|e| match e { Missing::Manual(m) => m, _ => "The debugger was set up, but Tern does not find it".into() })?
             }
@@ -939,7 +942,7 @@ pub fn host_call(a: &Value) -> Result<Value, String> {
         "watch_add" => { add_watch(&root, &s("expr")); snap() }
         "watch_remove" => { remove_watch(&root, a["i"].as_u64().unwrap_or(u64::MAX) as usize); snap() }
         // the big download's question: Set Up (the session goes on) or Not Now
-        "install_ok" => { let p = proj(&root); let ad = s("adapter"); p.edit(|st| { st.ask = None; if !st.approved.contains(&ad) { st.approved.push(ad.clone()); } }); let last = p.st.lock().unwrap().last.clone(); start(&root, last.as_deref(), None, a["file"].as_str().filter(|f| !f.is_empty()), None, None).map(|x| json!(x)) }
+        "install_ok" => { let p = proj(&root); let ad = s("adapter"); p.edit(|st| st.ask = None); installs::allow(&[ad::adapter(&ad).ok_or("Tern has no such debugger")?.recipe.id])?; let last = p.st.lock().unwrap().last.clone(); start(&root, last.as_deref(), None, a["file"].as_str().filter(|f| !f.is_empty()), None, None).map(|x| json!(x)) }
         "install_no" => { let p = proj(&root); p.edit(|st| { st.ask = None; if let Some(s) = st.sess.as_mut() { s.status = "ended".into(); s.text = "Not set up".into(); } }); snap() }
         "debuggers" => Ok(ad::report(&root)),
         // (0.9.1) Java: java-debug set up here (about 3 MB, checked; no question) for the Java helper to load; waits
@@ -1562,7 +1565,7 @@ pub(crate) mod tests {
         assert!(touch_known("/tmp/tern-sweep-d/") && p.st.lock().unwrap().seen > 0);
         assert!(!touch_known("/tmp/tern-sweep-never-opened"));
         assert!(!MGR.lock().unwrap().as_ref().unwrap().contains_key("/tmp/tern-sweep-never-opened"), "a heartbeat makes nothing");
-        let mut st = St { rev: 0, bps: vec![], watches: vec![], sess: None, con: VecDeque::new(), con_base: 0, ask: None, approved: vec![], last: None, seen: 0 };
+        let mut st = St { rev: 0, bps: vec![], watches: vec![], sess: None, con: VecDeque::new(), con_base: 0, ask: None, last: None, seen: 0 };
         push_lines(&mut st, "out", &"é".repeat(LINE_MAX), false); push_lines(&mut st, "out", "more", false);
         assert!(st.con[0].text.len() <= LINE_MAX + 3 && st.con[0].text.ends_with('…'), "a huge line is cut");
     }
@@ -1571,7 +1574,7 @@ pub(crate) mod tests {
 
     #[test]
     fn output_pieces_join_into_lines() {
-        let mut st = St { rev: 0, bps: vec![], watches: vec![], sess: None, con: VecDeque::new(), con_base: 0, ask: None, approved: vec![], last: None, seen: 0 };
+        let mut st = St { rev: 0, bps: vec![], watches: vec![], sess: None, con: VecDeque::new(), con_base: 0, ask: None, last: None, seen: 0 };
         push_lines(&mut st, "out", "hel", false); push_lines(&mut st, "out", "lo\nwor", false); push_lines(&mut st, "out", "ld\n", false); push_lines(&mut st, "info", "x", true);
         let t: Vec<String> = st.con.iter().map(|l| l.text.clone()).collect();
         assert_eq!(t, ["hello", "world", "x"]);

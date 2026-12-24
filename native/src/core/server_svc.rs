@@ -175,7 +175,7 @@ pub fn update(interactive: bool) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&tmp);
     { use std::os::unix::fs::DirBuilderExt; std::fs::DirBuilder::new().recursive(false).mode(0o700).create(&tmp).map_err(|e| format!("Could not make {}: {e}", tmp.display()))?; }
     let tgz = tmp.join("tern-server.tar.gz");
-    crate::core::http::download(file, &tgz, None).map_err(|e| format!("The download failed: {e}"))?;
+    crate::core::http::download(&crate::core::installs::Permit::tern_itself(), file, &tgz, None).map_err(|e| format!("The download failed: {e}"))?;
     let got = { use sha2::Digest; let b = std::fs::read(&tgz).map_err(|e| e.to_string())?; sha2::Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect::<String>() };
     if got != sum.to_lowercase() { let _ = std::fs::remove_dir_all(&tmp); return Err("The download is not the one the release names (its SHA-256 differs): not used".into()) }
     if !ok("tar", &["-xzf", &tgz.to_string_lossy(), "-C", &tmp.to_string_lossy()]) { return Err("Could not unpack the download".into()) }

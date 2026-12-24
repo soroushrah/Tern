@@ -9532,10 +9532,10 @@ fn the_runtimes_section_shows_and_changes_the_projects_choice(cx: &mut TestAppCo
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A big language helper is never downloaded by itself: a card asks ("Set up … support? Downloads clangd (about
-/// 100 MB)"); Not now is remembered for that language.
+/// (0.18.2) No language helper is ever downloaded by itself: a card asks, with what it downloads and from whom; Not
+/// now is remembered for that language.
 #[gpui_kit::test]
-fn a_big_helper_download_is_asked_first(cx: &mut TestAppContext) {
+fn a_helper_is_asked_for_before_it_is_set_up(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, state(json!([]), json!({})));
     let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
     let c = format!("{root}/main.c"); std::fs::write(&c, "int main(void) { return 0; }
@@ -9550,12 +9550,12 @@ fn a_big_helper_download_is_asked_first(cx: &mut TestAppContext) {
     // set up from Settings → Language servers (or the menu): it may ask again another time
     cx.update(|cx| ws.update(cx, |w, cx| w.install_helper("c", cx)));
     assert!(cx.read(|cx| ws.read(cx).saved.settings.lsp_not_now.is_empty()));
-    // a small helper (PHP's, npm) has no card
+    // a small one (PHP's, npm) asks the same way
     let php = format!("{root}/a.php"); std::fs::write(&php, "<?php
 ").unwrap();
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&php, window, cx); w.lsp_status.insert(format!("{root}::php"), ("Intelephense".into(), crate::core::lsp::Status::Missing("Intelephense".into()))); })).unwrap();
     clear_probes(); frame(cx, h);
-    assert!(!drawn("lh-big"));
+    assert!(drawn("lh-big"), "asked first, however small");
     let _ = std::fs::remove_file(&c); let _ = std::fs::remove_file(&php);
 }
 

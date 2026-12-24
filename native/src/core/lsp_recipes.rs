@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
+use super::installs::{self, Permit};
 
 /// How a server is set up.
 #[derive(Clone, Copy, Debug)]
@@ -20,7 +21,7 @@ pub enum Install {
     Npm(&'static [&'static str]),
     /// a Python package, into a virtualenv of its own in Tern's folder
     Pip(&'static str),
-    /// `go install <module>@latest`, its program into Tern's folder (GOBIN)
+    /// `go install <module>@<version>`, its program into Tern's folder (GOBIN)
     Go(&'static str),
     /// `composer global require <package>`, with Tern's folder as Composer's home
     Composer(&'static str),
@@ -50,6 +51,8 @@ pub const JAVA: Runtime = Runtime { cmd: "java", name: "JDK", min: (21, 0), url:
 /// A language's helper.
 #[derive(Clone, Copy, Debug)]
 pub struct Recipe {
+    /// the tool's name in Tern's list of installs (core/installs.rs), where its size, source and licence are
+    pub id: &'static str,
     /// the server group (one server per project and group): also its key in Settings
     pub group: &'static str,
     /// the language(s), as Settings → Language servers names them
@@ -90,36 +93,28 @@ const KOTLIN: &[Asset] = &[
 
 /// The list. The first recipe of a group is its server.
 pub const RECIPES: &[Recipe] = &[
-    Recipe { group: "php", language: "PHP", label: "Intelephense", bins: &[("intelephense", &["--stdio"])], install: Install::Npm(&["intelephense@^1"]), runtime: Some(NODE), note: "about 0.4–0.8 GB with vendor/" },
-    Recipe { group: "laravel", language: "Laravel (with PHP's)", label: "Laravel LSP", bins: &[("laravel-lsp", &[])], install: Install::Composer("laravel/lsp:^0.0.32"), runtime: Some(PHP), note: "under 0.5 GB; only in projects with artisan" },
-    Recipe { group: "ts", language: "TypeScript / JavaScript", label: "vtsls", bins: &[("vtsls", &["--stdio"]), ("typescript-language-server", &["--stdio"])], install: Install::Npm(&["@vtsls/language-server@^0.2", "typescript@^5"]), runtime: Some(NODE), note: "0.5–1.5 GB on large projects" },
-    Recipe { group: "vue", language: "Vue", label: "Vue language server", bins: &[("vue-language-server", &["--stdio"])], install: Install::Npm(&["@vue/language-server@2.2.12", "typescript@^5"]), runtime: Some(NODE), note: "0.3–1 GB" },
-    Recipe { group: "svelte", language: "Svelte", label: "Svelte language server", bins: &[("svelteserver", &["--stdio"])], install: Install::Npm(&["svelte-language-server"]), runtime: Some(NODE), note: "0.3–0.8 GB" },
-    Recipe { group: "py", language: "Python", label: "basedpyright", bins: &[("basedpyright-langserver", &["--stdio"]), ("pyright-langserver", &["--stdio"])], install: Install::Pip("basedpyright"), runtime: Some(PYTHON), note: "0.5–1.5 GB; checks open files only" },
+    Recipe { id: "intelephense", group: "php", language: "PHP", label: "Intelephense", bins: &[("intelephense", &["--stdio"])], install: Install::Npm(&["intelephense@1.18.5"]), runtime: Some(NODE), note: "about 0.4–0.8 GB with vendor/" },
+    Recipe { id: "laravel-lsp", group: "laravel", language: "Laravel (with PHP's)", label: "Laravel LSP", bins: &[("laravel-lsp", &[])], install: Install::Composer("laravel/lsp:0.0.32"), runtime: Some(PHP), note: "under 0.5 GB; only in projects with artisan" },
+    Recipe { id: "vtsls", group: "ts", language: "TypeScript / JavaScript", label: "vtsls", bins: &[("vtsls", &["--stdio"]), ("typescript-language-server", &["--stdio"])], install: Install::Npm(&["@vtsls/language-server@0.2.9", "typescript@5.9.3"]), runtime: Some(NODE), note: "0.5–1.5 GB on large projects" },
+    Recipe { id: "vue-ls", group: "vue", language: "Vue", label: "Vue language server", bins: &[("vue-language-server", &["--stdio"])], install: Install::Npm(&["@vue/language-server@2.2.12", "typescript@5.9.3"]), runtime: Some(NODE), note: "0.3–1 GB" },
+    Recipe { id: "svelte-ls", group: "svelte", language: "Svelte", label: "Svelte language server", bins: &[("svelteserver", &["--stdio"])], install: Install::Npm(&["svelte-language-server@0.19.3"]), runtime: Some(NODE), note: "0.3–0.8 GB" },
+    Recipe { id: "basedpyright", group: "py", language: "Python", label: "basedpyright", bins: &[("basedpyright-langserver", &["--stdio"]), ("pyright-langserver", &["--stdio"])], install: Install::Pip("basedpyright==1.40.3"), runtime: Some(PYTHON), note: "0.5–1.5 GB; checks open files only" },
     // (0.9.1) Ruff next to basedpyright for Python (lint diagnostics, Quick Fix, organize imports, formatting): `ruff
     // server`, the project's own Ruff first (its virtualenv's, the version its config is written for), else Tern's
-    Recipe { group: "ruff", language: "Python (lint, fixes, format)", label: "Ruff", bins: &[("ruff", &["server"])], install: Install::Pip("ruff"), runtime: Some(PYTHON), note: "under 0.1 GB; only in Python projects that configure Ruff, unless turned on" },
-    Recipe { group: "go", language: "Go", label: "gopls", bins: &[("gopls", &[])], install: Install::Go("golang.org/x/tools/gopls"), runtime: Some(GO), note: "0.2–0.5 GB" },
-    Recipe { group: "rs", language: "Rust", label: "rust-analyzer", bins: &[("rust-analyzer", &[])], install: Install::Rustup("rust-analyzer", RA), runtime: None, note: "the heaviest: 1.5–3 GB on a medium workspace, more on big ones" },
-    Recipe { group: "java", language: "Java", label: "Eclipse JDT LS", bins: &[("jdtls", &[])], install: Install::Download(JDTLS), runtime: Some(JAVA), note: "0.8–1.5 GB (Java's own memory limit 1 GB)" },
-    Recipe { group: "kt", language: "Kotlin", label: "Kotlin LSP", bins: &[("kotlin-lsp", &["--stdio"]), ("intellij-server", &["--stdio"]), ("kotlin-language-server", &[])], install: Install::Download(KOTLIN), runtime: None, note: "IDE-class memory: up to 2 GB (its own Java limit) and more while importing" },
-    Recipe { group: "c", language: "C / C++ / Objective-C", label: "clangd", bins: &[("clangd", &[])], install: Install::Download(CLANGD), runtime: None, note: "0.2–1 GB with its index" },
-    Recipe { group: "css", language: "CSS / SCSS / Less", label: "CSS language server", bins: &[("vscode-css-language-server", &["--stdio"])], install: Install::Npm(&["vscode-langservers-extracted@^4"]), runtime: Some(NODE), note: "under 0.1 GB" },
-    Recipe { group: "html", language: "HTML", label: "HTML language server", bins: &[("vscode-html-language-server", &["--stdio"])], install: Install::Npm(&["vscode-langservers-extracted@^4"]), runtime: Some(NODE), note: "under 0.1 GB" },
-    Recipe { group: "json", language: "JSON", label: "JSON language server", bins: &[("vscode-json-language-server", &["--stdio"])], install: Install::Npm(&["vscode-langservers-extracted@^4"]), runtime: Some(NODE), note: "under 0.1 GB" },
-    Recipe { group: "yaml", language: "YAML", label: "YAML language server", bins: &[("yaml-language-server", &["--stdio"])], install: Install::Npm(&["yaml-language-server@^1"]), runtime: Some(NODE), note: "under 0.2 GB" },
-    Recipe { group: "sh", language: "Bash / Shell", label: "Bash language server", bins: &[("bash-language-server", &["start"])], install: Install::Npm(&["bash-language-server@^5"]), runtime: Some(NODE), note: "under 0.1 GB" },
+    Recipe { id: "ruff", group: "ruff", language: "Python (lint, fixes, format)", label: "Ruff", bins: &[("ruff", &["server"])], install: Install::Pip("ruff==0.17.8"), runtime: Some(PYTHON), note: "under 0.1 GB; only in Python projects that configure Ruff, unless turned on" },
+    Recipe { id: "gopls", group: "go", language: "Go", label: "gopls", bins: &[("gopls", &[])], install: Install::Go("golang.org/x/tools/gopls@v0.25.0"), runtime: Some(GO), note: "0.2–0.5 GB" },
+    Recipe { id: "rust-analyzer", group: "rs", language: "Rust", label: "rust-analyzer", bins: &[("rust-analyzer", &[])], install: Install::Rustup("rust-analyzer", RA), runtime: None, note: "the heaviest: 1.5–3 GB on a medium workspace, more on big ones" },
+    Recipe { id: "jdtls", group: "java", language: "Java", label: "Eclipse JDT LS", bins: &[("jdtls", &[])], install: Install::Download(JDTLS), runtime: Some(JAVA), note: "0.8–1.5 GB (Java's own memory limit 1 GB)" },
+    Recipe { id: "kotlin-lsp", group: "kt", language: "Kotlin", label: "Kotlin LSP", bins: &[("kotlin-lsp", &["--stdio"]), ("intellij-server", &["--stdio"]), ("kotlin-language-server", &[])], install: Install::Download(KOTLIN), runtime: None, note: "IDE-class memory: up to 2 GB (its own Java limit) and more while importing" },
+    Recipe { id: "clangd", group: "c", language: "C / C++ / Objective-C", label: "clangd", bins: &[("clangd", &[])], install: Install::Download(CLANGD), runtime: None, note: "0.2–1 GB with its index" },
+    Recipe { id: "css-ls", group: "css", language: "CSS / SCSS / Less", label: "CSS language server", bins: &[("vscode-css-language-server", &["--stdio"])], install: Install::Npm(&["vscode-langservers-extracted@4.10.0"]), runtime: Some(NODE), note: "under 0.1 GB" },
+    Recipe { id: "html-ls", group: "html", language: "HTML", label: "HTML language server", bins: &[("vscode-html-language-server", &["--stdio"])], install: Install::Npm(&["vscode-langservers-extracted@4.10.0"]), runtime: Some(NODE), note: "under 0.1 GB" },
+    Recipe { id: "json-ls", group: "json", language: "JSON", label: "JSON language server", bins: &[("vscode-json-language-server", &["--stdio"])], install: Install::Npm(&["vscode-langservers-extracted@4.10.0"]), runtime: Some(NODE), note: "under 0.1 GB" },
+    Recipe { id: "yaml-ls", group: "yaml", language: "YAML", label: "YAML language server", bins: &[("yaml-language-server", &["--stdio"])], install: Install::Npm(&["yaml-language-server@1.25.0"]), runtime: Some(NODE), note: "under 0.2 GB" },
+    Recipe { id: "bash-ls", group: "sh", language: "Bash / Shell", label: "Bash language server", bins: &[("bash-language-server", &["start"])], install: Install::Npm(&["bash-language-server@5.8.1"]), runtime: Some(NODE), note: "under 0.1 GB" },
 ];
-/// (0.8.5) A helper whose set-up downloads a lot: asked first ("Set up C/C++ support? Downloads clangd (about 100
-/// MB)"), never started by itself on opening a file; the small npm and Composer ones still are. What it downloads.
-pub fn big_download(group: &str) -> Option<&'static str> {
-    Some(match group_of_lang(group) {
-        "c" => "clangd (about 100 MB)", "java" => "Eclipse JDT LS (about 50 MB)", "rs" => "rust-analyzer (about 15 MB)",
-        "py" => "basedpyright with its own Node (about 40 MB)", "go" => "gopls (built with Go, about 20 MB of downloads)",
-        "kt" => "Kotlin LSP (about 360 MB, 1.1 GB once unpacked)",
-        _ => return None,
-    })
-}
+/// What setting a group's helper up downloads, as the question says it: every one is asked first (0.18.2).
+pub fn download_words(group: &str) -> Option<String> { let p = installs::part_of(recipe(group_of_lang(group))?.id)?; Some(format!("{} ({}, from {})", p.label, p.size, p.from)) }
 pub fn recipe(group: &str) -> Option<&'static Recipe> { RECIPES.iter().find(|r| r.group == group) }
 /// The group of an older name for it (`tsx`, `js` are the TypeScript server's).
 pub fn group_of_lang(lang: &str) -> &str { match lang { "tsx" | "js" | "jsx" => "ts", g => g } }
@@ -486,48 +481,48 @@ pub fn broken_venv(root: &Path) -> Option<(PathBuf, String)> {
 /// An install, as the window shows it: running (with its step), done, or failed (with what to do).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InstallState { pub group: String, pub label: String, pub state: String, pub step: String, #[serde(default)] pub error: Option<String> }
-/// A group's set-up here: its state, its cancel flag, and how many wait for it (projects, or members of a remote one:
-/// each start counts one, each cancel takes one off; it is stopped only when no one waits any more).
-struct Job { st: InstallState, cancel: Arc<std::sync::atomic::AtomicBool>, waiters: usize }
-static JOBS: Mutex<Option<HashMap<String, Job>>> = Mutex::new(None);
-fn set_job(group: &str, f: impl FnOnce(&mut InstallState)) { if let Some(j) = JOBS.lock().unwrap().get_or_insert_with(HashMap::new).get_mut(group) { f(&mut j.st); } }
-
-/// Start setting up a group's server here (once at a time per group; a failed or cancelled one starts again): its
+/// Start setting up a group's server here (core/installs.rs: once at a time, refused without the person's yes); its
 /// steps are read with `install_state`. Each call is one more waiter for `install_cancel`.
-pub fn install_start(group: &str) -> Result<InstallState, String> { install_start_in(group, servers_dir(), login_path()) }
+pub fn install_start(group: &str, root: &str) -> Result<InstallState, String> { installs::start(recipe_here(group)?.id, root) }
+/// (into this folder, with these programs: tests)
 pub(crate) fn install_start_in(group: &str, dir: PathBuf, path_env: String) -> Result<InstallState, String> {
-    let group = group_of_lang(group).to_string();
-    let r = recipe(&group).ok_or_else(|| format!("no language server for {group}"))?;
-    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    {
-        let mut g = JOBS.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
-        if let Some(j) = m.get_mut(&group).filter(|j| j.st.state == "running") { j.waiters += 1; return Ok(j.st.clone()) }
-        m.insert(group.clone(), Job { st: InstallState { group: group.clone(), label: r.label.into(), state: "running".into(), step: format!("Setting up {}…", r.label), error: None }, cancel: cancel.clone(), waiters: 1 });
-    }
-    let g2 = group.clone();
-    std::thread::Builder::new().name("tern-lsp-install".into()).spawn(move || {
-        let res = install(r, &dir, &path_env, &cancel, &|step| set_job(&g2, |s| s.step = step.to_string()));
-        set_job(&g2, |s| match res { Ok(_) => { s.state = "done".into(); s.step = format!("{} is set up", s.label); } Err(e) => { s.state = "failed".into(); s.error = Some(e); } });
-    }).map_err(|e| e.to_string())?;
-    Ok(install_state(&group))
+    let r = recipe_here(group)?;
+    installs::start_with(r.id, Box::new(move |p, cancel, step| install(p, r, &dir, &path_env, cancel, step).map(|_| ())))
 }
-pub fn install_state(group: &str) -> InstallState {
-    let group = group_of_lang(group);
-    JOBS.lock().unwrap().get_or_insert_with(HashMap::new).get(group).map(|j| j.st.clone()).unwrap_or(InstallState { group: group.into(), label: recipe(group).map(|r| r.label).unwrap_or("").into(), state: "none".into(), step: String::new(), error: None })
-}
-/// (0.9.1) Cancel (the status bar, the helpers' menu, Settings): stopped now, whoever waits for it; what it set up so
-/// far never counts as installed (a download is put in place only once complete; a package manager's run is stopped).
-pub fn install_cancel_now(group: &str) {
-    if let Some(j) = JOBS.lock().unwrap().get_or_insert_with(HashMap::new).get_mut(group_of_lang(group)) {
-        if j.st.state == "running" { j.waiters = 0; j.cancel.store(true, std::sync::atomic::Ordering::Relaxed); j.st.step = format!("Cancelling the set-up of {}…", j.st.label); }
-    }
-}
+fn recipe_here(group: &str) -> Result<&'static Recipe, String> { let g = group_of_lang(group); recipe(g).ok_or_else(|| format!("no language server for {g}")) }
+pub fn install_state(group: &str) -> InstallState { installs::state(recipe_here(group).map_or(group, |r| r.id)) }
+/// (0.9.1) Cancel (the status bar, the helpers' menu, Settings): stopped now, whoever waits for it.
+pub fn install_cancel_now(group: &str) { if let Ok(r) = recipe_here(group) { installs::cancel(r.id, true); } }
 /// One waiter stops waiting (its project closed): the set-up is cancelled only when no one else waits for it.
-pub fn install_cancel(group: &str) {
-    if let Some(j) = JOBS.lock().unwrap().get_or_insert_with(HashMap::new).get_mut(group_of_lang(group)) {
-        j.waiters = j.waiters.saturating_sub(1);
-        if j.waiters == 0 { j.cancel.store(true, std::sync::atomic::Ordering::Relaxed); }
+pub fn install_cancel(group: &str) { if let Ok(r) = recipe_here(group) { installs::cancel(r.id, false); } }
+/// Whether a project has any use for a helper (Laravel LSP: only with artisan; Ruff: only where it is configured or
+/// turned on).
+pub fn wanted_in(r: &Recipe, root: &str) -> bool { match r.group { "laravel" => Path::new(root).join("artisan").is_file(), "ruff" => uses_ruff(Path::new(root)) || user_on("ruff"), _ => true } }
+/// The first version (`x.y.z`, a date) in a release file's address.
+pub fn version_in(url: &str) -> String {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\d+(?:[.-]\d+)+").unwrap()).find(url).map(|m| m.as_str().to_string()).unwrap_or_default()
+}
+/// The name of an npm package without its version.
+fn npm_name(p: &str) -> &str { p.rfind('@').filter(|i| *i > 0).map_or(p, |i| &p[..i]) }
+/// Take Tern's copy of a recipe away: only what Tern put there, never the person's own; a package another helper of
+/// Tern's still needs stays (CSS, HTML and JSON come in one; TypeScript's is vtsls's and Vue's).
+pub fn uninstall(r: &Recipe, dir: &Path) -> Result<(), String> {
+    let lock = folder_lock(&folder_of(r, dir)); let _one = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let bins = |sub: &str| -> Result<(), String> { for (b, _) in r.bins { installs::remove_folder(&dir.join(sub).join(b))?; } Ok(()) };
+    match r.install {
+        Install::Npm(pkgs) => {
+            bins("node_modules/.bin")?;
+            let left: Vec<&str> = RECIPES.iter().chain(super::files::formatters::RECIPES).filter(|o| o.id != r.id && tern_copy(o, dir).is_some()).filter_map(|o| match o.install { Install::Npm(p) => Some(p), _ => None }).flatten().map(|p| npm_name(p)).collect();
+            for p in pkgs.iter().map(|p| npm_name(p)).filter(|p| !left.contains(p)) { installs::remove_folder(&dir.join("node_modules").join(p))?; }
+        }
+        Install::Pip(_) => installs::remove_folder(&dir.join("py").join(r.group))?,
+        Install::Go(_) => bins("go/bin")?,
+        Install::Composer(p) => { bins("composer/vendor/bin")?; installs::remove_folder(&dir.join("composer/vendor").join(p.split(':').next().unwrap_or(p)))?; }
+        Install::Rustup(..) | Install::Download(_) => installs::remove_folder(&dir.join(r.group))?,
+        Install::Manual(_) => {}
     }
+    Ok(())
 }
 
 /// One set-up at a time per folder of Tern's: every npm-based helper (PHP, TypeScript, Vue, Svelte, CSS, HTML, JSON,
@@ -559,7 +554,8 @@ fn tail(s: &str, n: usize) -> String { let t = s.trim(); let k = t.char_indices(
 pub fn system() -> (&'static str, &'static str) { (if cfg!(target_os = "macos") { "macos" } else { "linux" }, if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" }) }
 
 /// Set up a recipe's server in `dir` (Tern's folder), with `path_env` as PATH. The program set up.
-pub fn install(r: &Recipe, dir: &Path, path_env: &str, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<PathBuf, String> {
+/// (0.18.2) Only with the person's yes to it (`permit`).
+pub fn install(permit: &Permit, r: &Recipe, dir: &Path, path_env: &str, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<PathBuf, String> {
     if let Some(rt) = &r.runtime { if r.group != "java" { runtime_ok(rt, r.label, path_env)?; } }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     // another set-up into the same folder runs: this one waits for it (npm's helpers share one folder)
@@ -586,7 +582,7 @@ pub fn install(r: &Recipe, dir: &Path, path_env: &str, cancel: &std::sync::atomi
         Install::Go(module) => {
             step(&format!("Installing {} with go install…", r.label));
             let go = on_path(path_env, "go").ok_or_else(|| format!("Go is needed for {} — Install Go ({})", r.label, GO.url))?;
-            run(&go.to_string_lossy(), &["install", &format!("{module}@latest")], dir, &[("PATH", path_env.to_string()), ("GOBIN", dir.join("go/bin").to_string_lossy().to_string())], cancel)?;
+            run(&go.to_string_lossy(), &["install", module], dir, &[("PATH", path_env.to_string()), ("GOBIN", dir.join("go/bin").to_string_lossy().to_string())], cancel)?;
         }
         Install::Composer(pkg) => {
             step(&format!("Installing {} with Composer…", r.label));
@@ -596,10 +592,10 @@ pub fn install(r: &Recipe, dir: &Path, path_env: &str, cancel: &std::sync::atomi
         Install::Rustup(component, assets) => {
             match on_path(path_env, "rustup") {
                 Some(rustup) => { step(&format!("Adding {component} to your Rust toolchain…")); run(&rustup.to_string_lossy(), &["component", "add", component], dir, &env, cancel)?; return Ok(rustup) }
-                None => { download(r, assets, dir, cancel, step)?; }
+                None => { download(permit, r, assets, dir, cancel, step)?; }
             }
         }
-        Install::Download(assets) => { download(r, assets, dir, cancel, step)?; }
+        Install::Download(assets) => { download(permit, r, assets, dir, cancel, step)?; }
         Install::Manual(what) => return Err(what.to_string()),
     }
     if r.group == "java" { return if dir.join("java").join(COMPLETE).is_file() { Ok(dir.join("java/plugins")) } else { Err(format!("{} was not set up completely: Install tries again", r.label)) } }
@@ -609,13 +605,13 @@ pub fn install(r: &Recipe, dir: &Path, path_env: &str, cancel: &std::sync::atomi
 /// next to Tern's (`<dir>/.<group>-new`), its program checked and made runnable, marked complete, and only then put in
 /// place of the old one (`<dir>/<group>/`, removed after). A file that does not match is deleted, never run; a
 /// cancelled or failed set-up leaves the old install as it was and never counts as installed.
-fn download(r: &Recipe, assets: &[Asset], dir: &Path, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
+fn download(permit: &Permit, r: &Recipe, assets: &[Asset], dir: &Path, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
     let (os, arch) = system();
     let a = assets.iter().find(|a| (a.os.is_empty() || a.os == os) && (a.arch.is_empty() || a.arch == arch)).ok_or_else(|| format!("{} has no release for this system ({os} {arch}): install it yourself and Tern uses it", r.label))?;
     let tmp = dir.join(format!(".{}-download", r.group));
     // (0.9.8) Tern's own HTTPS (no curl program), tried 3 times; (0.9.1) checked and unpacked from the file, never
     // read whole into memory (Kotlin LSP is about 360 MB); (0.15.0) its progress said
-    crate::core::http::download_checked(r.label, a.url, a.sha256, &tmp, cancel, step)?;
+    crate::core::http::download_checked(permit, r.label, a.url, a.sha256, &tmp, cancel, step)?;
     step(&format!("Unpacking {}…", r.label));
     let new = dir.join(format!(".{}-new", r.group));
     let res = unpack_into(r, a, &tmp, &new, dir, cancel);
@@ -752,13 +748,11 @@ mod tests {
     use super::*;
     /// Every language Tern highlights with a common server has a recipe; the defaults are the light ones the plan
     /// chose (Intelephense, vtsls, basedpyright, gopls…), with the runtime each needs.
-    /// (0.8.5) Opening a file installs a small helper by itself; a big download (clangd ~100 MB, JDT LS ~50 MB,
-    /// rust-analyzer ~15 MB…) is asked first (the window's card).
+    /// (0.18.2) Every helper is asked first, with what it downloads and from whom: none is set up by opening a file.
     #[test]
-    fn big_helper_downloads_are_asked_first() {
-        assert_eq!(big_download("c"), Some("clangd (about 100 MB)"));
-        assert!(big_download("java").is_some_and(|w| w.contains("50 MB")) && big_download("rs").is_some_and(|w| w.contains("15 MB")));
-        for g in ["php", "ts", "tsx", "vue", "css", "json", "yaml", "sh", "laravel"] { assert!(big_download(g).is_none(), "{g}: small, set up by itself"); }
+    fn every_helper_says_what_it_downloads() {
+        for r in RECIPES { let w = download_words(r.group).unwrap_or_else(|| panic!("{}", r.group)); assert!(w.contains("MB") && w.contains(", from "), "{w}"); }
+        assert_eq!(download_words("c").as_deref(), Some("clangd (117 MB, from GitHub: clangd)"));
     }
     #[test]
     fn every_common_language_has_a_recipe() {
@@ -770,8 +764,8 @@ mod tests {
             assert_eq!(recipe(grp).unwrap().label, label, "{f}");
         }
         assert_eq!(recipe("php").unwrap().runtime.unwrap().name, "Node");
-        assert!(matches!(recipe("py").unwrap().install, Install::Pip("basedpyright")));
-        assert!(matches!(recipe("go").unwrap().install, Install::Go(m) if m.ends_with("gopls")));
+        assert!(matches!(recipe("py").unwrap().install, Install::Pip(p) if p.starts_with("basedpyright==")));
+        assert!(matches!(recipe("go").unwrap().install, Install::Go(m) if m.contains("/gopls@v")));
         // downloads are pinned and checked
         for r in RECIPES { if let Install::Download(a) | Install::Rustup(_, a) = r.install { for x in a { assert_eq!(x.sha256.len(), 64, "{}", x.url); assert!(x.url.starts_with("https://")); } } }
         // Laravel LSP joins PHP's in a Laravel project only
@@ -869,10 +863,10 @@ mod tests {
         let no = std::sync::atomic::AtomicBool::new(false);
         let steps = Mutex::new(vec![]);
         let r = recipe("yaml").unwrap();
-        let got = install(r, &dir, &path_env, &no, &|s| steps.lock().unwrap().push(s.to_string())).unwrap();
+        let got = install(&Permit::test(), r, &dir, &path_env, &no, &|s| steps.lock().unwrap().push(s.to_string())).unwrap();
         assert_eq!(got, dir.join("node_modules/.bin/yaml-language-server"));
         let args = std::fs::read_to_string(dir.join("npm-args")).unwrap();
-        assert!(args.starts_with(&format!("install --prefix {}", dir.to_string_lossy())) && args.contains("yaml-language-server@^1") && !args.contains("-g"), "{args}");
+        assert!(args.starts_with(&format!("install --prefix {}", dir.to_string_lossy())) && args.contains("yaml-language-server@1.25.0") && !args.contains("-g"), "{args}");
         assert!(steps.lock().unwrap()[0].contains("Installing YAML language server"));
         // a download: the right one is unpacked and runnable; a wrong checksum keeps nothing
         let payload = b"#!/bin/sh\necho ra\n";
@@ -881,19 +875,19 @@ mod tests {
         let url: &'static str = Box::leak(format!("file://{}", file.to_string_lossy()).into_boxed_str());
         let sum: &'static str = Box::leak(hex::encode(sha2::Sha256::digest(&gz)).into_boxed_str());
         let assets: &'static [Asset] = Box::leak(vec![Asset { os: "", arch: "", url, sha256: sum, pack: Pack::Gz, bin: "fake-ra" }].into_boxed_slice());
-        let fake = Recipe { group: "fakera", language: "Fake", label: "Fake RA", bins: &[("fake-ra", &[])], install: Install::Download(assets), runtime: None, note: "" };
-        let p = install(&fake, &dir, &path_env, &no, &|_| {}).unwrap();
+        let fake = Recipe { id: "fakera", group: "fakera", language: "Fake", label: "Fake RA", bins: &[("fake-ra", &[])], install: Install::Download(assets), runtime: None, note: "" };
+        let p = install(&Permit::test(), &fake, &dir, &path_env, &no, &|_| {}).unwrap();
         assert_eq!(p, dir.join("fakera/fake-ra"));
         assert_eq!(std::fs::read(&p).unwrap(), payload);
         assert!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o111 != 0, "runnable");
         let bad: &'static [Asset] = Box::leak(vec![Asset { sha256: "0000000000000000000000000000000000000000000000000000000000000000", ..assets[0] }].into_boxed_slice());
         let _ = std::fs::remove_dir_all(dir.join("fakera"));
-        let e = install(&Recipe { install: Install::Download(bad), ..fake }, &dir, &path_env, &no, &|_| {}).unwrap_err();
+        let e = install(&Permit::test(), &Recipe { install: Install::Download(bad), ..fake }, &dir, &path_env, &no, &|_| {}).unwrap_err();
         assert!(e.contains("did not match its checksum"), "{e}");
         assert!(!dir.join("fakera/fake-ra").exists() && !dir.join(".fakera-download").exists(), "nothing kept");
         // too old a runtime: stopped before anything runs, said plainly
         script("node", "echo v14.0.0");
-        let e = install(recipe("php").unwrap(), &dir, &path_env, &no, &|_| {}).unwrap_err();
+        let e = install(&Permit::test(), recipe("php").unwrap(), &dir, &path_env, &no, &|_| {}).unwrap_err();
         assert!(e.starts_with("Node 18 or newer is needed for Intelephense"), "{e}");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -919,8 +913,8 @@ mod tests {
         let no = std::sync::atomic::AtomicBool::new(false);
         let good = zip_of(&[("clangd_9.9.9/bin/clangd", b"#!/bin/sh\necho clangd\n"), ("clangd_9.9.9/lib/clang/x.h", b"")]);
         let assets = leak_asset(&d.join("good.zip"), &good, Pack::Zip, "clangd_9.9.9/bin/clangd");
-        let fake = Recipe { group: "fakec", language: "Fake C", label: "Fake clangd", bins: &[("clangd", &[])], install: Install::Download(assets), runtime: None, note: "" };
-        let p = install(&fake, &dir, "/usr/bin:/bin", &no, &|_| {}).unwrap();
+        let fake = Recipe { id: "fakec", group: "fakec", language: "Fake C", label: "Fake clangd", bins: &[("clangd", &[])], install: Install::Download(assets), runtime: None, note: "" };
+        let p = install(&Permit::test(), &fake, &dir, "/usr/bin:/bin", &no, &|_| {}).unwrap();
         assert_eq!(p, dir.join("fakec/clangd_9.9.9/bin/clangd"));
         use std::os::unix::fs::PermissionsExt;
         assert!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o111 != 0, "runnable");
@@ -931,17 +925,17 @@ mod tests {
         // a new download without the program: not installed, the old one stays as it was
         let broken = zip_of(&[("README", b"nothing here")]);
         let bad = leak_asset(&d.join("broken.zip"), &broken, Pack::Zip, "clangd_9.9.9/bin/clangd");
-        let e = install(&Recipe { install: Install::Download(bad), ..fake }, &dir, "/usr/bin:/bin", &no, &|_| {}).unwrap_err();
+        let e = install(&Permit::test(), &Recipe { install: Install::Download(bad), ..fake }, &dir, "/usr/bin:/bin", &no, &|_| {}).unwrap_err();
         assert!(e.contains("does not have"), "{e}");
         assert_eq!(tern_copy(&fake, &dir), Some(p.clone()), "the old install still works");
         // cancelled: nothing changes
         let yes = std::sync::atomic::AtomicBool::new(true);
-        assert_eq!(install(&fake, &dir, "/usr/bin:/bin", &yes, &|_| {}).unwrap_err(), "Cancelled");
+        assert_eq!(install(&Permit::test(), &fake, &dir, "/usr/bin:/bin", &yes, &|_| {}).unwrap_err(), "Cancelled");
         assert_eq!(tern_copy(&fake, &dir), Some(p.clone()));
         // a folder left without its completion mark (a crash mid-way before 0.9.0's way) is not an install: Install repairs it
         std::fs::remove_file(dir.join("fakec").join(COMPLETE)).unwrap();
         assert_eq!(tern_copy(&fake, &dir), None, "an incomplete folder never counts as installed");
-        assert_eq!(install(&fake, &dir, "/usr/bin:/bin", &no, &|_| {}).unwrap(), p, "Install sets it up again");
+        assert_eq!(install(&Permit::test(), &fake, &dir, "/usr/bin:/bin", &no, &|_| {}).unwrap(), p, "Install sets it up again");
         let _ = std::fs::remove_dir_all(&d);
     }
     /// Every npm-based helper installs into the same folder: one npm at a time there (two at once broke node_modules).
@@ -954,7 +948,7 @@ mod tests {
         script("node", "echo v20.0.0");
         script("npm", "echo start >> \"$3/log\"; sleep 0.4; mkdir -p \"$3/node_modules/.bin\"; for b in yaml-language-server bash-language-server; do printf '#!/bin/sh\\n' > \"$3/node_modules/.bin/$b\"; chmod +x \"$3/node_modules/.bin/$b\"; done; echo end >> \"$3/log\"");
         let path_env = format!("{}:/usr/bin:/bin", bin.to_string_lossy());
-        let hs: Vec<_> = ["yaml", "sh"].into_iter().map(|g| { let (dir, path_env) = (dir.clone(), path_env.clone()); std::thread::spawn(move || install(recipe(g).unwrap(), &dir, &path_env, &std::sync::atomic::AtomicBool::new(false), &|_| {})) }).collect();
+        let hs: Vec<_> = ["yaml", "sh"].into_iter().map(|g| { let (dir, path_env) = (dir.clone(), path_env.clone()); std::thread::spawn(move || install(&Permit::test(), recipe(g).unwrap(), &dir, &path_env, &std::sync::atomic::AtomicBool::new(false), &|_| {})) }).collect();
         for h in hs { assert!(h.join().unwrap().is_ok()); }
         assert_eq!(std::fs::read_to_string(dir.join("log")).unwrap(), "start\nend\nstart\nend\n", "never two npm runs at once in one folder");
         assert_eq!(folder_of(recipe("php").unwrap(), &dir), folder_of(recipe("css").unwrap(), &dir));
@@ -969,6 +963,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         for (n, body) in [("node", "echo v20.0.0"), ("npm", "sleep 5")] { let p = bin.join(n); std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap(); std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
         let path_env = format!("{}:/usr/bin:/bin", bin.to_string_lossy());
+        assert!(install_start_in("svelte", dir.clone(), path_env.clone()).unwrap_err().contains("is not installed on this machine"), "not without the yes");
+        installs::allow(&["svelte-ls", "css-ls"]).unwrap();
         assert_eq!(install_start_in("svelte", dir.clone(), path_env.clone()).unwrap().state, "running");
         assert_eq!(install_start_in("svelte", dir.clone(), path_env.clone()).unwrap().state, "running", "the second waits for the same one");
         install_cancel("svelte");
@@ -994,7 +990,7 @@ mod tests {
             assert!(a.url.starts_with("https://download.jetbrains.com/language-server/kotlin-server/271.3588.0/") && a.sha256.len() == 64 && a.bin == "kotlin-server-271.3588.0/bin/intellij-server", "{a:?}");
             assert_eq!(a.pack, if os == "macos" { Pack::Zip } else { Pack::TarGz }, "the .sit files are zip archives");
         }
-        assert!(big_download("kt").is_some_and(|w| w.contains("360 MB")), "asked first");
+        assert!(download_words("kt").is_some_and(|w| w.contains("375 MB")), "its size is said");
         assert!(r.runtime.is_none() && runtime_kind("kt") == Some("jdk"));
         // set up: found where it unpacked, with --stdio, the project's JDK as JAVA_HOME
         let d = std::env::temp_dir().join(format!("tern-recipes-kt-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
@@ -1101,8 +1097,8 @@ mod tests {
         for x in [&dir, &proj] { std::fs::create_dir_all(x).unwrap(); }
         let jar = b"PK fake jar";
         let assets = leak_asset(&d.join("plugin.jar"), jar, Pack::File, "com.microsoft.java.debug.plugin-9.9.9.jar");
-        let fake = Recipe { group: "fakejd", language: "Java", label: "java-debug", bins: &[], install: Install::Download(assets), runtime: None, note: "" };
-        let p = install(&fake, &dir, "/usr/bin:/bin", &std::sync::atomic::AtomicBool::new(false), &|_| {}).unwrap();
+        let fake = Recipe { id: "fakejd", group: "fakejd", language: "Java", label: "java-debug", bins: &[], install: Install::Download(assets), runtime: None, note: "" };
+        let p = install(&Permit::test(), &fake, &dir, "/usr/bin:/bin", &std::sync::atomic::AtomicBool::new(false), &|_| {}).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), jar);
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o111, 0, "a jar is not made runnable");
@@ -1129,6 +1125,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         for (n, body) in [("node", "echo v20.0.0"), ("npm", "sleep 5")] { let p = bin.join(n); std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap(); std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
         let path_env = format!("{}:/usr/bin:/bin", bin.to_string_lossy());
+        installs::allow(&["css-ls"]).unwrap();
         install_start_in("css", dir.clone(), path_env.clone()).unwrap(); install_start_in("css", dir.clone(), path_env).unwrap();
         let t0 = std::time::Instant::now();
         install_cancel_now("css");

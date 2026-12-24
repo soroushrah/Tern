@@ -58,10 +58,11 @@ pub fn send(r: Req) -> Result<Reply, String> { send_with(r, |_, _| {}) }
 /// Download `url` (redirects followed) into `dest`, piece by piece (never whole in memory: a language helper can be
 /// hundreds of MB). It gives up only when nothing arrives for a minute, or when `cancel` is set; a failed or cancelled
 /// download leaves no file.
-pub fn download(url: &str, dest: &std::path::Path, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<(), String> { download_with(url, dest, cancel, &|_, _| {}) }
+/// (0.18.2) Whatever Tern puts on a machine comes through here, with the person's yes to it (core/installs.rs).
+pub fn download(permit: &super::installs::Permit, url: &str, dest: &std::path::Path, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<(), String> { download_with(permit, url, dest, cancel, &|_, _| {}) }
 /// (0.15.0) The same, telling `progress` (bytes so far, size when known) about every quarter second, on the caller's
 /// own thread.
-pub fn download_with(url: &str, dest: &std::path::Path, cancel: Option<&std::sync::atomic::AtomicBool>, progress: &dyn Fn(u64, Option<u64>)) -> Result<(), String> {
+pub fn download_with(_permit: &super::installs::Permit, url: &str, dest: &std::path::Path, cancel: Option<&std::sync::atomic::AtomicBool>, progress: &dyn Fn(u64, Option<u64>)) -> Result<(), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     // a local file (as curl took them: a mirror on disk, tests)
     if let Some(p) = url.strip_prefix("file://") { return std::fs::copy(p, dest).map(|_| ()).map_err(|e| format!("{p}: {e}")) }
@@ -119,7 +120,7 @@ pub fn sha256_file(f: &std::path::Path, cancel: &std::sync::atomic::AtomicBool) 
 /// 3 times), its steps said ("Downloading DuckDB… 12 of 26 MB", "Checking DuckDB…"), and checked against the SHA-256
 /// written in Tern's code. A file that does not match is deleted, never kept; a failed or cancelled download leaves
 /// nothing.
-pub fn download_checked(label: &str, url: &str, sha256: &str, dest: &std::path::Path, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
+pub fn download_checked(permit: &super::installs::Permit, label: &str, url: &str, sha256: &str, dest: &std::path::Path, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
     let _ = std::fs::remove_file(dest);
     let mb = |n: u64| format!("{}", (n + 500_000) / 1_000_000);
     let said = |got: u64, size: Option<u64>| step(&match size { Some(s) if s > 0 => format!("Downloading {label}… {} of {} MB", mb(got), mb(s)), _ if got > 0 => format!("Downloading {label}… {} MB", mb(got)), _ => format!("Downloading {label}…") });
@@ -127,7 +128,7 @@ pub fn download_checked(label: &str, url: &str, sha256: &str, dest: &std::path::
     for i in 0..3 {
         if i > 0 { std::thread::sleep(Duration::from_secs(2)); }
         said(0, None);
-        got = download_with(url, dest, Some(cancel), &said).map_err(|e| format!("Could not download {label}: {e}"));
+        got = download_with(permit, url, dest, Some(cancel), &said).map_err(|e| format!("Could not download {label}: {e}"));
         if got.is_ok() || cancel.load(std::sync::atomic::Ordering::SeqCst) { break }
     }
     if let Err(e) = got { let _ = std::fs::remove_file(dest); return Err(e) }

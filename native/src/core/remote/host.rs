@@ -2145,7 +2145,9 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         // (0.9.1) what a ▶ of the editor's gutter runs here (a test, a program): its command and debug configuration
         "runnable_spec" => crate::core::runnables::host_call(a)?,
         "formatter_here" => json!(files::formatters::formatter_for(std::path::Path::new(&s("root")), std::path::Path::new(&s("path"))).map(|x| x.0)),
-        "lsp_install" => json!(crate::core::lsp_recipes::install_start(&s("group"))?),
+        "lsp_install" => json!(crate::core::lsp_recipes::install_start(&s("group"), &s("root"))?),
+        // (0.18.2) the tools of this machine: what is here, the question, the person's answer (core/installs.rs)
+        "tools" => crate::core::installs::host_call(a)?,
         "lsp_install_state" => json!(crate::core::lsp_recipes::install_state(&s("group"))),
         "lsp_install_cancel" => { if b("force") { crate::core::lsp_recipes::install_cancel_now(&s("group")); } else { crate::core::lsp_recipes::install_cancel(&s("group")); } json!(true) }
         "lsp_report" => crate::core::lsp_recipes::report(&s("root"), &s("java_home")),

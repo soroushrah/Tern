@@ -380,12 +380,12 @@ impl Workspace {
     pub fn rt_apply_later(&mut self, cx: &mut Context<Self>) { if let Some((k, p)) = self.pkg.later.take() { self.set_runtime(k, p, cx); } }
 
     // ------------------------------------------------------------------------------------------- big helpers
-    /// "Set up C/C++ support? Downloads clangd (about 100 MB)": a helper whose set-up is big is never downloaded by
-    /// itself; this card asks (Not now: not again for that language until set up from Settings → Language servers).
+    /// "Set up C/C++ support? Downloads clangd (117 MB, from GitHub: clangd)": no helper is ever downloaded by itself;
+    /// this card asks (Not now: not again for that language until set up from Settings → Language servers).
     pub fn helper_card(&self, t: &Theme, path: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.project()?;
         let li = crate::core::lsp::lang_info(path)?;
-        let what = crate::core::lsp_recipes::big_download(li.group)?;
+        let what = crate::core::lsp_recipes::download_words(li.group)?;
         let st = self.lsp_status.get(&format!("{}::{}", p.root, li.group))?;
         if !matches!(st.1, crate::core::lsp::Status::Missing(_)) || self.saved.settings.lsp_not_now.iter().any(|g| g == li.group) || self.saved.settings.lsp_off.iter().any(|g| g == li.group) { return None }
         let lang = crate::core::lsp_recipes::recipe(li.group).map(|r| r.language).unwrap_or(li.label);

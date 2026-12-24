@@ -6,14 +6,14 @@ Tern debugs programs with the debuggers people already use (the Debug Adapter Pr
 
 | Language | Debugger | Set up |
 |---|---|---|
-| Node / JavaScript / TypeScript | js-debug (Microsoft's JavaScript debugger, its standalone release) | downloaded on first use (about 1.3 MB, checked against its SHA-256); needs Node |
-| Python | debugpy | installed with pip on first use into a virtualenv of Tern's, made with the project's Python (Settings → Runtimes) |
-| PHP | PHP Debug (Xdebug's own adapter) | downloaded on first use (about 2 MB); needs Node, and Xdebug in the project's PHP |
+| Node / JavaScript / TypeScript | js-debug (Microsoft's JavaScript debugger, its standalone release) | downloaded after your yes (2 MB, checked against its SHA-256); needs Node |
+| Python | debugpy | installed with pip after your yes into a virtualenv of Tern's, made with the project's Python (Settings → Runtimes) |
+| PHP | PHP Debug (Xdebug's own adapter) | downloaded after your yes (2 MB); needs Node, and Xdebug in the project's PHP |
 | Go | Delve (`dlv dap`) | your own `dlv` if it is on PATH; else Tern asks first, then runs `go install github.com/go-delve/delve/cmd/dlv@latest` into its own folder |
 | Rust / C / C++ / Objective-C / Swift | LLDB (`lldb-dap`) | on a Mac it comes with Apple's developer tools (Xcode or the Command Line Tools; Tern never opens their install dialog: it says to run `xcode-select --install`). On a Linux server `lldb-dap` or `lldb-vscode` from PATH, else Tern asks first and downloads CodeLLDB (about 50 MB) |
-| Java | Microsoft's java-debug, inside the Java helper (Eclipse JDT LS) | downloaded on first use (about 3 MB, from Maven Central, checked against its SHA-256); the Java helper loads it. A Java helper started before it was there restarts once ("The Java helper restarts with the debugger (java-debug): start debugging again when it is ready") |
+| Java | Microsoft's java-debug, inside the Java helper (Eclipse JDT LS) | set up after your yes (3 MB, from Maven Central, checked against its SHA-256); the Java helper loads it. A Java helper started before it was there restarts once ("The Java helper restarts with the debugger (java-debug): start debugging again when it is ready") |
 
-Debuggers live in `~/.tern/debuggers` on the machine that has the project (never system-wide, never with sudo). A download is checked against its SHA-256 and only counts once it is unpacked completely. A big set-up (Delve, CodeLLDB) asks first in the Debug panel: **Set Up** or **Not Now**.
+Debuggers live in `~/.tern/debuggers` on the machine that has the project (never system-wide, never with sudo). A download is checked against its SHA-256 and only counts once it is unpacked completely. (0.18.2) Every set-up asks first in the Debug panel, with its size and where it comes from: **Set Up** (then it counts for every project on that machine) or **Not Now**.
 
 PHP: Tern checks that the project's PHP has Xdebug (`php -m`). When it does not, it says how to add it (`pecl install xdebug`, then `zend_extension=xdebug` and `xdebug.mode=debug` in the php.ini that `php --ini` names). Tern never changes php.ini itself.
 

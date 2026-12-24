@@ -795,7 +795,7 @@ mod tests {
         assert!(crate::core::lsp_recipes::extra_groups(&rp(&plain), &format!("{}/a.py", rp(&plain))).is_empty(), "no Ruff config: no Ruff");
         assert!(crate::core::lsp_recipes::extra_groups(&rp(&black), &format!("{}/a.py", rp(&black))).is_empty() && crate::core::lsp_recipes::extra_groups(&rp(&flake), &format!("{}/a.py", rp(&flake))).is_empty());
         let r = crate::core::lsp_recipes::recipe("ruff").unwrap();
-        assert_eq!((r.label, r.bins[0]), ("Ruff", ("ruff", &["server"][..]))); assert!(crate::core::lsp_recipes::big_download("ruff").is_none(), "small: set up by itself");
+        assert_eq!((r.label, r.bins[0]), ("Ruff", ("ruff", &["server"][..]))); assert!(crate::core::lsp_recipes::download_words("ruff").is_some_and(|w| w.starts_with("Ruff (10 MB")), "asked first");
         assert!(crate::core::lsp_files::watched("ruff", "/p/ruff.toml") && crate::core::lsp_files::watched("ruff", "/p/x.py"));
         // the project's own Ruff (its virtualenv's) is the helper, before Tern's
         fs::create_dir_all(ruff.join(".venv/bin")).unwrap(); fs::write(ruff.join(".venv/pyvenv.cfg"), "version = 3.12.0\n").unwrap(); fs::write(ruff.join(".venv/bin/python"), "").unwrap();
