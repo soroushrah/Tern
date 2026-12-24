@@ -334,6 +334,8 @@ static UNANSWERED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 pub fn pending_saves(id: &str) -> usize { let pre = join(id, ""); PENDING.lock().unwrap().as_ref().map(|m| m.keys().filter(|k| k.starts_with(&pre)).count()).unwrap_or(0) }
 /// A save of this file is on its way to the other machine or waiting for it.
 pub fn saving(path: &str) -> bool { INFLIGHT.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(path)) || PENDING.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(path)) }
+/// A save was sent and its answer is not here yet (or the window has not read it).
+pub fn saves_on_their_way() -> bool { INFLIGHT.lock().unwrap().as_ref().is_some_and(|m| !m.is_empty()) || QUEUE.lock().unwrap().iter().any(|e| matches!(e, RemoteUi::Saved { .. })) }
 /// Files of other machines whose save is on its way or waits for the machine to come back.
 pub fn pending_paths() -> Vec<String> {
     let mut v: Vec<String> = PENDING.lock().unwrap().as_ref().map(|m| m.keys().cloned().collect()).unwrap_or_default();

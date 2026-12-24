@@ -1242,8 +1242,8 @@ When a new bug is reported and fixed, add it here in the same change.
 280. **Tern never judges a shell's text** (0.18.1, review: telling by reading a command whether `${out}` has a value let
     `echo web | read out; rm -rf ${out}/x` through and refused `. ./env.sh; echo ${out}`). A `${name}` is told apart by its
     name alone: those of an editor's fixed list are put in or stop the task, in any quotes; every other one goes to the shell
-    as it is written. Only `${file}` and `${cwd}` can be the command's own, and only behind the place that surely sets them
-    (`cwd=${cwd}; rm -rf ${cwd}/dist`, `docker run -v ${cwd}:/app -e cwd=/app` had counted as set: empty). Tests: `core::taskvars` (put in with a real shell), `core::projtasks` (sh, bash and zsh).
+    as it is written. A command that may set `file` or `cwd` itself and uses `${file}` or `${cwd}` stops and says to write
+    `$cwd`: working out whose it is deleted `<project>/dist` for `f() { local cwd=$1; rm -rf ${cwd}/dist; }; f web`. Tests: `core::taskvars` (put in with a real shell), `core::projtasks` (sh, bash and zsh).
 281. **The name asked for is looked for first, a renamed one's old name after it** (0.18.1, review: a task that `replaces`
     "build" was run although one named "build" was there). And a broken `.tern/debug.json` never starts another file's
     configuration of the same name: it is said. Tests: `core::projtasks`, `core::dap_adapters`.

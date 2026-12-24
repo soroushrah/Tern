@@ -2,8 +2,8 @@
 //!
 //! - the names an editor defines (`${workspaceFolder}`, `${file}`, `${env:NAME}`, …: a fixed list). No shell knows them,
 //!   so `rm -rf ${fileDirname}/build` would be `rm -rf /build`: Tern puts them in, wherever they stand (in quotes, a
-//!   here-document), or does not run the task and says why. Only `file` and `cwd` may be
-//!   the command's own, behind the place where it sets them (`for file in *; do echo ${file}`: see `Own`);
+//!   here-document), or does not run the task and says why. They are never the shell's. A command that may set `file` or
+//!   `cwd` itself and uses `${file}` or `${cwd}` is not run either: its own value is written `$file`, `$cwd`;
 //! - every other one is the shell's and goes to it as it is written, as in a terminal: a name that is not set is empty,
 //!   and `${out:?}` stops there. A shell's text is never judged here.
 //!
@@ -27,82 +27,21 @@ pub fn quote(s: &str) -> String { if s.is_empty() || s.chars().any(|c| c.is_whit
 fn word(c: char) -> bool { c.is_ascii_alphanumeric() || c == '_' }
 fn escaped(v: &str, signs: &str) -> String { let mut out = String::new(); for c in v.chars() { if signs.contains(c) { out.push('\\'); } out.push(c); } out }
 
-/// The only names of the list a command may use as a variable of its own.
+/// The names of the list that people also give their own shell variables.
 const COMMON: [&str; 2] = ["file", "cwd"];
-/// Where in a command `${file}` and `${cwd}` are its own variables: behind `for file in …;`, `read file` or `file=…` (at the
-/// start of a command, or after `export` and the like), up to the end of what it was set in (quotes, brackets, a loop).
-/// Everywhere else they are Tern's, also inside a value given to them (`cwd=${cwd}/web`): put in or refused, never empty.
-#[derive(Default)]
-struct Own { from: Vec<(String, std::ops::Range<usize>)>, not: Vec<(String, std::ops::Range<usize>)> }
-impl Own {
-    fn of(s: &str) -> Own { let mut o = Own::default(); if COMMON.iter().any(|n| s.contains(&format!("${{{n}"))) { o.scan(s, 0, None); } o }
-    fn has(&self, name: &str, at: usize) -> bool { let on = |v: &[(String, std::ops::Range<usize>)]| v.iter().any(|(n, r)| n == name && r.contains(&at)); on(&self.from) && !on(&self.not) }
-    /// The commands from `i` to `close` (or the end); where they end.
-    fn scan(&mut self, s: &str, mut i: usize, close: Option<char>) -> usize {
-        // (words: the text and where it stands; set: a name and from where, dropped with the loop it was set in)
-        let (mut words, mut word): (Vec<(String, std::ops::Range<usize>)>, Option<(String, usize)>) = (vec![], None);
-        let (mut set, mut loops, mut piped, mut docs): (Vec<(String, usize)>, Vec<usize>, bool, Vec<Doc>) = (vec![], vec![], false, vec![]);
-        loop {
-            let (rest, c) = (&s[i..], s[i..].chars().next());
-            let stop = c.is_none() || c == close;
-            let ends = stop || rest.starts_with([';', '&', '|', '\n', ')']);
-            if ends || rest.starts_with(char::is_whitespace) || rest.starts_with("\\\n") { if let Some((w, from)) = word.take() { words.push((w, from..i)); } }
-            if ends {
-                self.command(&std::mem::take(&mut words), i, piped, &mut set, &mut loops);
-                if stop { for (n, from) in set { self.from.push((n, from..i)); } return i }
-                piped = rest.starts_with('|') && !rest.starts_with("||");
-            }
-            let fresh = word.is_none();
-            let mut put = |t: &str| word.get_or_insert((String::new(), i)).0.push_str(t);
-            i += match c.unwrap_or(' ') {
-                '\n' if !docs.is_empty() => { let mut n = 1; for d in docs.drain(..) { n = (n + d.text(&rest[n.min(rest.len())..])).min(rest.len()); n += rest[n..].find('\n').unwrap_or(rest.len() - n); } n }
-                _ if rest.starts_with("&&") || rest.starts_with("||") || rest.starts_with("|&") || rest.starts_with("\\\n") => 2,
-                ';' | '&' | '|' | ')' => 1,
-                c if c.is_whitespace() => c.len_utf8(),
-                '\\' => { let n = rest[1..].chars().next().map_or(0, char::len_utf8); put(&rest[..1 + n]); 1 + n }
-                '\'' => { put("'"); let n = rest[1..].find('\'').unwrap_or(rest.len() - 1); self.scan(&s[..i + 1 + n], i + 1, None); n + 2 }
-                '$' if rest.starts_with("$'") => { put("'"); let mut skip = false; rest[2..].find(|c| { let end = c == '\'' && !skip; skip = c == '\\' && !skip; end }).map_or(rest.len(), |n| n + 3) }
-                '"' => {
-                    put("\""); let mut k = i + 1;
-                    while let Some(c) = s[k..].chars().next().filter(|c| *c != '"') {
-                        k = if c == '\\' { k + 1 + s[k + 1..].chars().next().map_or(0, char::len_utf8) } else if s[k..].starts_with("$(") { self.scan(s, k + 2, Some(')')) + 1 } else if c == '`' { self.scan(s, k + 1, Some('`')) + 1 } else { k + c.len_utf8() }.min(s.len());
-                    }
-                    k + 1 - i
-                }
-                '`' => { put("`"); self.scan(s, i + 1, Some('`')) + 1 - i }
-                '(' => { put("("); self.scan(s, i + 1, Some(')')) + 1 - i }
-                '$' if rest.starts_with("${") => { put("$"); param_end(rest).unwrap_or(2) }
-                '#' if fresh => rest.find('\n').unwrap_or(rest.len()),
-                '<' if rest.starts_with("<<<") => { put("<<<"); 3 }
-                '<' if rest.starts_with("<<") => { put("<<"); let (d, n) = Doc::begins(rest); docs.extend(d); n }
-                c => { put(c.encode_utf8(&mut [0; 4])); c.len_utf8() }
-            };
-            i = i.min(s.len());
-        }
-    }
-    /// One command, which ends at `end`: the names it sets.
-    fn command(&mut self, words: &[(String, std::ops::Range<usize>)], end: usize, piped: bool, set: &mut Vec<(String, usize)>, loops: &mut Vec<usize>) {
-        let (mut words, mut of_loop) = (words, false);
-        while let Some((w, _)) = words.first() { match w.as_str() { "do" | "then" | "else" | "elif" | "if" | "!" | "{" | "time" => {} "while" | "until" => { loops.push(set.len()); of_loop = true; } _ => break } words = &words[1..]; }
-        let common = |w: &str| COMMON.contains(&w).then(|| w.to_string());
-        let value = |w: &(String, std::ops::Range<usize>)| w.0.split_once('=').map(|(n, _)| n.trim_end_matches('+').to_string()).filter(|n| !n.is_empty() && n.chars().all(word) && !n.starts_with(|c: char| c.is_ascii_digit())).map(|n| (n, w.1.clone()));
-        let first = words.iter().take_while(|w| value(w).is_some()).count();
-        for v in words[..first].iter().filter_map(value).filter(|v| common(&v.0).is_some()) { self.not.push(v); }
-        // (behind a pipe it is set in a shell of its own, but for a loop's own words)
-        let here = !piped || of_loop;
-        match words.get(first).map(|w| w.0.as_str()) {
-            // (`cwd=x node a.js` sets it for that program only)
-            None => if here { set.extend(words.iter().filter_map(value).filter(|v| common(&v.0).is_some()).map(|(n, at)| (n, at.end))); },
-            Some("done") => if let Some(n) = loops.pop() { for (n, from) in set.drain(n..) { self.from.push((n, from..end)); } },
-            Some("for" | "select") if first == 0 => { loops.push(set.len()); if words.get(2).is_some_and(|w| w.0 == "in") { set.extend(common(&words[1].0).map(|n| (n, end))); } }
-            Some("read") if here => {
-                let mut skip = false;
-                for (w, _) in &words[first + 1..] { if std::mem::take(&mut skip) { continue } if w.starts_with('-') { skip = w.ends_with(['p', 'd', 'n', 'N', 't', 'u', 'i', 'k']); continue } if w.starts_with('<') { break } set.extend(common(w).map(|n| (n, end))); }
-            }
-            Some("export" | "local" | "declare" | "readonly" | "typeset") => for v in words[first + 1..].iter().filter_map(value).filter(|v| common(&v.0).is_some()) { if here { set.push((v.0.clone(), v.1.end)); } self.not.push(v); },
-            _ => {}
-        }
-    }
+/// Whether this command may set a variable of that name: `cwd=` at a word's start, `for file`, `read … file`. A loose
+/// search on purpose: which `${cwd}` is meant is not worked out (that takes a whole shell); in doubt the task stops.
+fn may_set(command: &str, name: &str) -> bool {
+    command.replace("\\\n", " ").split([';', '&', '|', '\n']).any(|cmd| {
+        let w: Vec<&str> = cmd.split(|c: char| c.is_whitespace() || "()'\"`{}<>\\".contains(c)).filter(|w| !w.is_empty()).collect();
+        (0..w.len()).any(|i| {
+            let before = if i > 0 { w[i - 1] } else { "" };
+            // (`${cwd}` itself is no setting)
+            let Some(rest) = w[i].strip_prefix(name).filter(|_| !before.ends_with('$')) else { return false };
+            rest.starts_with(['=', '[']) || rest.starts_with("+=")
+                || rest.is_empty() && (matches!(before, "for" | "select" | "const" | "let" | "var" | "-v") || w[..i].iter().any(|x| matches!(*x, "read" | "mapfile" | "readarray" | "getopts")))
+        })
+    })
 }
 /// A here-document: the line that ends it, whether that stands in quotes, `<<-`.
 struct Doc { end: String, quoted: bool, dash: bool }
@@ -133,7 +72,7 @@ impl Vars<'_> {
             _ => return None,
         })
     }
-    /// The `${…}` that `s` starts with, and its length (0: as written). `own`: whether the shell has this name.
+    /// The `${…}` that `s` starts with, and its length (0: as written). `own`: whether the command may set this name.
     fn at(&self, s: &str, own: impl Fn(&str) -> bool) -> Result<(Is, usize), String> {
         let Some(body) = s.strip_prefix("${") else { return Ok((Is::Shell, 0)) };
         if body.starts_with("/}") { return Ok((Is::Text("/".into()), 4)) }
@@ -144,23 +83,25 @@ impl Vars<'_> {
             let v = &what[..what.find('}').unwrap_or(what.len())];
             return if name == "env" && !v.is_empty() && v.chars().all(word) { Ok((Is::Env(v.to_string()), n)) } else { no("") }
         }
-        if !NAMES.contains(&name) || self.set.contains(name) || own(name) { return Ok((Is::Shell, 0)) }
-        if rest.starts_with('}') { return match self.known(name) { Some(v) if !v.is_empty() => Ok((Is::Text(v), n)), Some(_) => no(": it is empty"), None => no("") } }
-        // (`${projectFolder%/}` would be empty in the shell; `${file.name}` is a script's)
-        if rest.starts_with([':', '-', '=', '?', '+', '%', '#', '/', '^', ',', '[', '@']) { no("") } else { Ok((Is::Shell, 0)) }
+        // (`${file.name}` is a script's; `${projectFolder%/}` would be empty in the shell)
+        if !NAMES.contains(&name) || !rest.starts_with(['}', ':', '-', '=', '?', '+', '%', '#', '/', '^', ',', '[', '@']) { return Ok((Is::Shell, 0)) }
+        if COMMON.contains(&name) && self.set.contains(name) { return Err(format!("This task sets {name} itself. Give it another name.")) }
+        if COMMON.contains(&name) && own(name) { return Err(format!("This command sets {name} itself. Write ${name} for its own value.")) }
+        if !rest.starts_with('}') { return no("") }
+        match self.known(name) { Some(v) if !v.is_empty() => Ok((Is::Text(v), n)), Some(_) => no(": it is empty"), None => no("") }
     }
     /// Text with its `${…}` put in as `put` writes them.
-    fn text(&self, s: &str, own: &dyn Fn(&str, usize) -> bool, put: &dyn Fn(Is) -> Result<String, String>) -> Result<String, String> {
+    fn text(&self, s: &str, own: &dyn Fn(&str) -> bool, put: &dyn Fn(Is) -> Result<String, String>) -> Result<String, String> {
         let (mut out, mut i) = (String::new(), 0);
         while let Some(c) = s[i..].chars().next() {
             if c == '\\' { out.push(c); i += 1; if let Some(n) = s[i..].chars().next() { out.push(n); i += n.len_utf8(); } continue }
-            match self.at(&s[i..], |n| own(n, i))? { (Is::Shell, _) => { out.push(c); i += c.len_utf8(); } (is, n) => { out.push_str(&put(is)?); i += n; } }
+            match self.at(&s[i..], own)? { (Is::Shell, _) => { out.push(c); i += c.len_utf8(); } (is, n) => { out.push_str(&put(is)?); i += n; } }
         }
         Ok(out)
     }
     /// A command with its `${…}` put in. Its quotes are followed only to write what is put in as one word there.
     pub fn command(&self, s: &str) -> Result<String, String> {
-        let own = Own::of(s);
+        let own = |name: &str| may_set(s, name);
         let (mut out, mut i) = (String::with_capacity(s.len()), 0);
         let mut on = vec![In::Open(None, false)];
         let mut docs: Vec<Doc> = vec![]; // (here-documents begun on this line)
@@ -174,14 +115,14 @@ impl Vars<'_> {
                     let quoted = doc.quoted;
                     out.push('\n'); i = (i + 1).min(s.len());
                     let n = doc.text(&s[i..]);
-                    out.push_str(&self.text(&s[i..i + n], &|name, at| own.has(name, i + at), &|is| match is {
+                    out.push_str(&self.text(&s[i..i + n], &own, &|is| match is {
                         Is::Text(v) => Ok(if quoted { v } else { escaped(&v, "\\$`") }), Is::Env(v) if !quoted => Ok(format!("${{{v}}}")),
                         Is::Env(v) => Err(format!("Tern cannot fill in ${{env:{v}}} in a here-document whose end is in quotes")), Is::Shell => Ok(String::new()) })?);
                     i += n; let line = s[i..].split('\n').next().unwrap_or(""); out.push_str(line); i += line.len();
                 }
                 continue
             }
-            let (is, n) = self.at(rest, |name| own.has(name, i))?;
+            let (is, n) = self.at(rest, own)?;
             let mut take = 1;
             match (is, now) {
                 (Is::Text(v), In::Open(..) | In::Note) => out.push_str(&quote(&v)),
@@ -227,7 +168,7 @@ impl Vars<'_> {
                 // `${port}`, `${port:-80}`: to its own `}`, with what stands in it
                 Is::Shell if s[i..].strip_prefix("${").is_some_and(|b| b.starts_with(|c: char| word(c) && !c.is_ascii_digit()) && b.trim_start_matches(word).starts_with(['}', ':', '-', '=', '?', '+', '%', '#', '/', '^', ',', '[', '@'])) => {
                     n = param_end(&s[i..]).ok_or_else(|| format!("{} has no }}", &s[i..]))?;
-                    let t = self.text(&s[i + 2..i + n - 1], &|_, _| false, &|is| Ok(match is { Is::Text(v) => escaped(&v, "\\\"$`}"), Is::Env(v) => format!("${{{v}}}"), Is::Shell => String::new() }))?;
+                    let t = self.text(&s[i + 2..i + n - 1], &|_| false, &|is| Ok(match is { Is::Text(v) => escaped(&v, "\\\"$`}"), Is::Env(v) => format!("${{{v}}}"), Is::Shell => String::new() }))?;
                     format!("${{{t}}}")
                 }
                 Is::Shell => { parts.last_mut().unwrap().0.push(c); i += c.len_utf8(); continue }
@@ -286,7 +227,7 @@ mod tests {
     #[test]
     fn an_editors_name_is_filled_in_or_refused() {
         for c in ["rm -rf ${fileDirname}/build", "bash -c 'rm -rf ${fileDirname}/build'", "rm -rf \"${file}\"", "x ${config:out.dir}/a", "x ${input:name}", "x '${command:pick}'", "x ${workspaceFolder:api}/a", "x ${projectFolder%/}", "x ${env:}", "x ${relativeFile} ${lineNumber}", "cat <<'EOF'\n${file}\nEOF", "cat <<'EOF'\n${env:A}\nEOF",
-            "x \"$(cat ${selectedText})\"", "rm -rf ${file}/x && vite build --file=dist", "x --args=\"a file=1\"; rm -rf ${file}/x", "echo file; rm -rf ${file}/x", "[ \"$a\" == file ] && rm -rf ${file}/x"] {
+            "x \"$(cat ${selectedText})\"", "rm -rf ${file}/x && vite build --file=dist", "echo file; rm -rf ${file}/x", "[ \"$a\" == file ] && rm -rf ${file}/x"] {
             let e = cmd("/p", c).unwrap_err(); assert!(e.contains("${") && e.contains("Tern"), "{c}: {e}");
         }
         assert!(cmd("/", "x ${workspaceFolderBasename}").unwrap_err().contains("empty")); assert_eq!(cmd("/", "ls ${workspaceFolder}").unwrap(), "ls /");
@@ -300,23 +241,21 @@ mod tests {
             "node -e 'for (const f of [1]) console.log(`${f} ${a.b}`)'", "x $'it\\'s ${dir}' \"$HOME\"", "cat <<'EOF'\n${dir} don't\nEOF\nls", "echo \\${file} '\\${file}'", "echo ${folder", "echo it costs 5$", "echo ünï ${HOME}", "x=`echo ${out}`", "input=abc; echo ${input:0:2} ${input}"] { assert_eq!(cmd("/p", c).unwrap(), c); }
         assert_eq!(cmd("/p", "echo ${out} ${cwd}").unwrap(), "echo ${out} /p");
     }
-    /// … and so are `${file}` and `${cwd}`, behind the place where the command sets them itself.
+    /// `${file}` and `${cwd}` are Tern's too. A command that may set such a name itself is not run, whatever comes first,
+    /// in quotes, functions or loops: nothing ever runs in the wrong folder.
     #[test]
-    fn a_name_the_command_sets_itself_is_the_shells() {
-        for c in ["for file in *; do echo ${file} ${file%.js}; done", "file=web; echo ${file}", "read file; echo ${file}", "ls | while IFS= read -r a file; do echo \"${file}\"; done", "read \\\n file; echo ${file}", "export A=1 file=web && echo ${file}", "(cwd=x; echo ${cwd})", "A=1 file=web; echo ${file}", "local file=a\necho ${file}",
-            "file=a; for i in 1 2; do file=b; done; echo ${file}", "bash -c 'for file in *; do echo ${file}; done'", "x=\"$(for file in *; do echo ${file}; done)\"", "if read -r file; then echo ${file}; fi", "declare -r file='a b'; cat <<EOF\n${file}\nEOF", "file=x; echo \"${file}\" '${file}' $(echo ${file})"] { assert_eq!(cmd("/p", c).unwrap(), c); }
-        let c = "echo ${file}"; assert_eq!(Vars { root: "/p", set: ["file"].into() }.command(c).unwrap(), c);
-    }
-    /// Everywhere else they are Tern's, and every other name of the list always is: a shell would put nothing there.
-    #[test]
-    fn a_name_only_named_in_the_command_is_terns() {
-        for (c, want) in [("cwd=${cwd}; rm -rf ${cwd}/dist", "cwd=/p; rm -rf ${cwd}/dist"), ("workspaceFolder=${workspaceFolder} node x.js", "workspaceFolder=/p node x.js"), ("docker run -v ${cwd}:/app -e cwd=/app img", "docker run -v /p:/app -e cwd=/app img"), ("export cwd=\"${cwd}/a\"; ls ${cwd}", "export cwd=\"/p/a\"; ls ${cwd}"),
-            ("workspaceFolder=x; ls ${workspaceFolder}", "workspaceFolder=x; ls /p"), ("cwd=/x node a.js; rm -rf ${cwd}/dist", "cwd=/x node a.js; rm -rf /p/dist"), ("(cwd=x); rm -rf ${cwd}/dist", "(cwd=x); rm -rf /p/dist"), ("echo 'cwd=x; cd'; rm -rf ${cwd}/dist", "echo 'cwd=x; cd'; rm -rf /p/dist"),
-            ("cat > .env <<EOF\ncwd=x\nEOF\nrm -rf ${cwd}/dist", "cat > .env <<EOF\ncwd=x\nEOF\nrm -rf /p/dist"), ("rm -rf ${cwd}/dist; cwd=x", "rm -rf /p/dist; cwd=x"), ("cwd=a; cwd=${cwd}/b; ls ${cwd}", "cwd=a; cwd=/p/b; ls ${cwd}"), ("ls | cwd=x; ls ${cwd}", "ls | cwd=x; ls /p"), ("# cwd=x\nls ${cwd}", "# cwd=x\nls /p")] { assert_eq!(cmd("/p", c).unwrap(), want, "{c}"); }
-        for c in ["rm -rf ${file}/x || echo 'cannot read file'", "echo 'cannot read file'; rm -rf ${file}/x", "rm -rf ${fileDirname}/b; make fileDirname=x", "fileDirname=x; rm -rf ${fileDirname}/b", "make file=web; rm -rf ${file}/x", "echo web | read file; rm -rf ${file}/x", "for file in $(ls); do :; done; rm -rf ${file}/x", "for file in ${file}/*; do :; done",
-            "read -p file x; rm -rf ${file}/x", "x --file=a; rm -rf ${file}/x", "file = web; cat ${file}", "file[1]=a; echo ${file[1]}", "echo for file in a; rm -rf ${file}/x"] { assert!(cmd("/p", c).unwrap_err().contains("${file"), "{c}"); }
-        // text that is no whole command never makes it stop or loop
-        for c in ["'${cwd}", "\"${cwd}", "$(${cwd}", "`${cwd}", "((${cwd}", "x <<${cwd}", "x <<A ${cwd}", "x <<A\n${cwd}", "\\${cwd} ${cwd}\\", "\"\\", "$'\\${cwd}", ") ; done ${cwd} ü'é", "case a in a) ls ${cwd};; esac", "\"$(ü ${cwd}"] { for n in 0..=c.len() { if c.is_char_boundary(n) { let _ = cmd("/p", &format!("{}${{cwd}}", &c[..n])); let _ = cmd("/p", &c[..n]); } } }
+    fn a_command_that_sets_the_name_itself_stops() {
+        for (n, c) in [("cwd", "f() { local cwd=$1; rm -rf ${cwd}/dist; }; f web"), ("cwd", "cwd=a; cwd=${cwd}/b; ls ${cwd}"), ("file", "for file in *; do echo ${file}; done"), ("cwd", "cwd=${cwd}; rm -rf ${cwd}/dist"), ("cwd", "docker run -v ${cwd}:/app -e cwd=/app img"), ("file", "file=a.txt; file=${file%.txt}.md"),
+            ("file", "read -r a file; echo ${file}"), ("file", "read \\\n file; echo ${file}"), ("file", "select file in *; do echo ${file}; done"), ("cwd", "rm -rf ${cwd}/dist; cwd=x"), ("cwd", "bash -c 'cwd=x; ls ${cwd}'"), ("cwd", "cwd+=/x; ls \"${cwd}\""), ("file", "file[1]=a; echo ${file[1]}"), ("cwd", "printf -v cwd x; ls ${cwd}"), ("cwd", "cat <<A\n${cwd}\ncwd=x\nA"), ("cwd", "node -e 'const cwd = 1; console.log(`${cwd}`)'"), ("file", "x --args=\"a file=1\"; rm -rf ${file}/x"), ("file", "x ${file:-a} && file=b")] {
+            assert_eq!(cmd("/p", c).unwrap_err(), format!("This command sets {n} itself. Write ${n} for its own value."), "{c}");
+            // the same with $file and $cwd runs as it is written
+            let bare = c.replace("${file}", "$file").replace("${cwd}", "$cwd"); if !bare.contains("${") { assert_eq!(cmd("/p", &bare).unwrap(), bare); }
+        }
+        for (c, want) in [("rm -rf ${cwd}/dist ${workspaceFolder}/out", "rm -rf /p/dist /p/out"), ("workspaceFolder=${workspaceFolder} node x.js", "workspaceFolder=/p node x.js"), ("x --cwd=${cwd} --file=a", "x --cwd=/p --file=a"), ("read x < ${cwd}/f; echo $x", "read x < /p/f; echo $x"), ("file=a; ls ${cwd}/$file", "file=a; ls /p/$file"), ("git -C ${cwd} log --format=%cwd", "git -C /p log --format=%cwd")] { assert_eq!(cmd("/p", c).unwrap(), want, "{c}"); }
+        assert!(cmd("/p", "rm -rf ${fileDirname}/b; make fileDirname=x").unwrap_err().contains("${fileDirname}"));
+        // set in the task's env: the same
+        let v = Vars { root: "/p", set: ["cwd", "workspaceFolder"].into() }; let why = "This task sets cwd itself. Give it another name.";
+        assert_eq!(v.command("ls ${cwd}").unwrap_err(), why); assert_eq!(v.one("${cwd}/a", "").unwrap_err(), why); assert_eq!(v.command("ls $cwd ${workspaceFolder}").unwrap(), "ls $cwd /p");
     }
     /// What is put in stays one word, whatever stands around it: checked with a real shell.
     #[test]
@@ -332,7 +271,7 @@ mod tests {
     #[test]
     fn a_command_from_another_machine_is_checked_too() {
         assert!(refused(&checked("/p", "php ${file}")).unwrap().contains("${file}")); assert_eq!(checked("/p", "ls ${workspaceFolder}/x ${HOME}"), "ls /p/x ${HOME}");
-        for c in ["npm run dev", "(export port=1 file='a b'; echo ${port} ${file}\n)", refusal("no ${file}").as_str()] { assert_eq!(checked("/p", c), c); }
+        for c in ["npm run dev", "(export port=1 file='a b'; echo ${port} $file\n)", refusal("no ${file}").as_str()] { assert_eq!(checked("/p", c), c); }
     }
     #[test]
     fn a_folder_or_a_value_is_one_word() {

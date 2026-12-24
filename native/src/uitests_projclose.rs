@@ -243,8 +243,12 @@ fn a_save_that_waits_for_its_machine_is_named(cx: &mut TestAppContext) {
     wait_for(cx, h, "its text", |cx| { pump(cx); cx.read(|cx| ws.read(cx).editors.docs.get(&f).is_some_and(|d| d.state.read(cx).value() == "full\n")) });
     clear_probes(); frame(cx, h); assert!(drawn("save-again")); cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&f, cx))); assert_eq!(tabs(cx, &ws), ["a.txt"]); assert!(said(cx, &ws).contains("No space left"));
     click(cx, h, "save-again"); wait_for(cx, h, "written there", |cx| { pump(cx); std::fs::read_to_string(&there).unwrap() == "full\n" && cx.read(|cx| ws.read(cx).remote_unsaved(cx) == 0) });
+    // an update right after typing waits for the machine's answer; with the machine away it counts the file
+    let answered = |cx: &mut TestAppContext| { let n = std::rc::Rc::new(std::cell::Cell::new(None)); let n2 = n.clone(); let t = cx.update(|cx| ws.update(cx, |w, cx| w.saves_answered(cx))); cx.update(|cx| cx.spawn(async move |_| n2.set(Some(t.await))).detach());
+        wait_for(cx, h, "the answer", |cx| { pump(cx); cx.executor().advance_clock(std::time::Duration::from_millis(100)); cx.run_until_parked(); n.get().is_some() }); n.get().unwrap() };
+    edit(cx, h, &ws, &f, "typed before the update\n"); assert_eq!(cx.read(|cx| ws.read(cx).remote_unsaved(cx)), 1); assert_eq!(answered(cx), 0); assert_eq!(std::fs::read_to_string(&there).unwrap(), "typed before the update\n");
     // away
-    remote::disconnect(&home.id); pump(cx); edit(cx, h, &ws, &f, "typed on the train\n");
+    remote::disconnect(&home.id); pump(cx); edit(cx, h, &ws, &f, "typed on the train\n"); assert_eq!(answered(cx), 1);
     let id = cx.read(|cx| ws.read(cx).project().unwrap().id.clone()); assert!(!cx.update(|cx| ws.update(cx, |w, cx| w.project_close(&id, cx))));
     assert_eq!(asked(cx, &ws).unwrap(), [row("a.txt", "Not saved there yet")]);
     clear_probes(); frame(cx, h); click(cx, h, "close-confirm"); wait_for(cx, h, "closed", |cx| names(cx, &ws).is_empty());

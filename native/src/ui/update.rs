@@ -103,12 +103,13 @@ impl Workspace {
                 if !update::writable(&app2) { return Err("Tern cannot replace itself in this folder".into()) }
                 Ok(new)
             }).await;
+            // (0.18.1) everything saved first, also on other machines: files that could not be make it wait for the person
+            let unsaved = match &r { Ok(_) => match w.update(cx, |w, cx| { w.upd.st = St::Installing(l.clone()); cx.notify(); w.saves_answered(cx) }) { Ok(t) => t.await, Err(_) => return }, Err(_) => 0 };
             let _ = w.update(cx, |w, cx| match r {
                 Ok(new) => {
-                    w.upd.st = St::Installing(l.clone()); cx.notify();
-                    // (0.18.1) files that could not be saved, here or on another machine: the update waits for the person
+                    // (typed while it waited)
                     w.flush_saves(cx);
-                    let n = w.editors.dirty_here(cx).len() + w.remote_unsaved(cx);
+                    let n = unsaved.max(w.editors.dirty_here(cx).len() + w.remote_unsaved(cx));
                     if n > 0 { w.upd.st = St::Failed(Some(l), format!("{n} file{} not saved, here or on another machine. Save or discard the changes, or quit Tern, then try again.", if n == 1 { " is" } else { "s are" })); cx.notify(); return }
                     if let Err(e) = update::swap_after_exit(&new, &app) { w.upd.st = St::Failed(Some(l), e); cx.notify(); return }
                     // everything to disk, then quit: the swap script waits for this process, replaces the app and opens it
@@ -122,6 +123,20 @@ impl Workspace {
         }).detach();
     }
 
+    /// Every file is saved, and the machines that have the others answered (one that is away says so within the link's
+    /// 20 s). How many files are not saved then.
+    pub fn saves_answered(&mut self, cx: &mut Context<Self>) -> gpui_kit::Task<usize> {
+        self.flush_saves(cx);
+        cx.spawn(async move |w, cx| {
+            let mut n = 0;
+            for _ in 0..300 {
+                let Ok((left, waits)) = w.read_with(cx, |w, cx| (w.editors.dirty_here(cx).len() + w.remote_unsaved(cx), crate::core::remote::saves_on_their_way())) else { return 0 };
+                n = left; if n == 0 || !waits { break }
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+            }
+            n
+        })
+    }
     /// The status bar's reminder (after "Later").
     pub fn update_chip(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let label = match &self.upd.st { St::Available(l) => format!("Update to {}", l.version), St::Waiting(_) => "Update waiting for Claude".into(), St::Downloading(_) => match *update::PROGRESS.lock().unwrap() { Some(update::Progress { got, total: Some(t), .. }) if t > 0 => format!("Downloading update {}%", got * 100 / t), _ => "Downloading update…".into() }, _ => return None };
