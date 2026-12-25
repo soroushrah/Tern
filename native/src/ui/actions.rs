@@ -5,7 +5,6 @@ use crate::core::keymap;
 use crate::ui::shell::{Center, Workspace};
 use gpui_component::input::{EditorState, RopeExt};
 use gpui_kit::{App, Context, Entity, KeyBinding, Window};
-use serde_json::json;
 
 #[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
 #[action(namespace = tern, no_json)]

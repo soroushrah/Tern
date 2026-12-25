@@ -1279,7 +1279,7 @@ pub fn memory_of(list: &[Arc<Server>]) -> Vec<Option<u64>> {
 #[cfg(test)]
 pub mod fake {
     pub const SCRIPT: &str = r#"#!/usr/bin/python3
-import sys, json, os, re, time
+import sys, json, os, re, threading, time
 from urllib.parse import quote, unquote
 LOG = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), 'log')
 docs = {}; root = '/'; ASKED = {}
@@ -1342,12 +1342,14 @@ while True:
     if meth is None: continue
     if meth == 'test/send': send(p); continue
     if meth == 'test/never': continue
-    # what a test says it answers (answers.json next to it): {method: value}; {'in': [..]} one after another, 'wait': seconds first
+    # what a test says it answers (answers.json next to it): {method: value}; {'in': [..]} one after another, 'wait': seconds first, 'later': the same while it answers others, 'fail': an error
     AF = os.path.join(os.path.dirname(LOG), 'answers.json'); A = json.load(open(AF)) if os.path.exists(AF) else {}
     if meth in A and 'id' in m:
         v = A[meth]; log({'m': 'ask:' + meth, 'params': p, 'doc': docs.get(td.get('uri'))}); ASKED[meth] = ASKED.get(meth, 0) + 1
         if isinstance(v, dict) and 'in' in v: v = v['in'][min(ASKED[meth], len(v['in'])) - 1]
         if isinstance(v, dict) and 'wait' in v: time.sleep(v['wait']); v = v['value']
+        if isinstance(v, dict) and 'fail' in v: send({'jsonrpc': '2.0', 'id': m['id'], 'error': {'code': -32603, 'message': v['fail']}}); continue
+        if isinstance(v, dict) and 'later' in v: threading.Timer(v['later'], send, [{'jsonrpc': '2.0', 'id': m['id'], 'result': v['value']}]).start(); continue
         send({'jsonrpc': '2.0', 'id': m['id'], 'result': v}); continue
     if meth == 'initialize':
         sync = 1 if os.path.exists(os.path.join(os.path.dirname(LOG), 'sync-full')) else 2

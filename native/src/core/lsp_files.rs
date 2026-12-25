@@ -13,6 +13,7 @@ pub fn utf16_to_byte(line: &str, col: u32) -> usize {
     line.len()
 }
 /// The UTF-16 column of a byte offset in a line.
+#[cfg(test)]
 pub fn byte_to_utf16(line: &str, byte: usize) -> u32 { line.char_indices().take_while(|(i, _)| *i < byte).map(|(_, c)| c.len_utf16() as u32).sum() }
 /// The byte offset of a position (line, UTF-16 column) in a text; past the end: the end.
 pub fn offset_of(text: &str, line: u32, col: u32) -> usize {
@@ -102,6 +103,7 @@ pub fn definitions_here(root: &str, name: &str) -> Vec<Def> {
 /// ⌘B / ⌘-click without a language server's answer, for the name at a place of a file (line 0-based, UTF-16
 /// column; `text` what its editor shows): the exact target first (a PHP class by Composer's rules, an import's file,
 /// core/resolve.rs), else every definition of the name in the project's symbols. Where the project is; waits.
+#[cfg(test)]
 pub fn definitions_at(root: &str, path: &str, text: &str, line: u32, col: u32, word: &str) -> Vec<Def> {
     let exact = exact_at(root, path, text, line, col); if !exact.is_empty() { return exact }
     definitions(root, word)

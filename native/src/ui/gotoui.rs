@@ -104,6 +104,11 @@ impl Workspace {
         self.go.now = Some(Now { id, path: path.to_string(), st: st2, at, cur, len: text.len(), say: match then { Then::Super => "Looking for the super…".into(), Then::Delete => "Looking for usages…".into(), _ => format!("Looking for the {}…", words(what)) }, shown: false, _task: task, _late: late, _watch: watch });
     }
     fn go_says(&mut self, id: u64, say: String, cx: &mut Context<Self>) { if let Some(n) = self.go.now.as_mut().filter(|n| n.id == id) { if n.say != say || !n.shown { n.say = say; n.shown = true; self.redraw(OVER, cx); } } }
+    /// Esc in the editor that waits for a place, or shows what a call takes: called off. (Esc anywhere else is not for them.)
+    pub(crate) fn over_esc(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let on = |st: Option<&WeakEntity<EditorState>>| st.and_then(|s| s.upgrade()).is_some_and(|s| gpui_kit::Focusable::focus_handle(s.read(cx), cx).is_focused(window));
+        let (go, par) = (on(self.go.now.as_ref().map(|n| &n.st)), on(self.par.now.as_ref().map(|p| p.editor()))); (go && self.go_stop(cx)) || (par && self.par_close(cx))
+    }
     /// Called off. True: something was on its way.
     pub(crate) fn go_stop(&mut self, cx: &mut Context<Self>) -> bool { let had = self.go.now.take().is_some(); if had { self.redraw(OVER, cx); } had }
     #[allow(clippy::too_many_arguments)]

@@ -502,7 +502,8 @@ impl Workspace {
         let places = |n: usize| format!("{n} place{}", if n == 1 { "" } else { "s" });
         let rest = lsp_edit::Plan { texts: far, files: plan.files }; let said = said.to_string();
         if rest.is_empty() {
-            if !said.is_empty() { let t = format!("{said} ({})", places(n)); if mine.len() > 1 { self.flash_with_undo(&t, Undo::Edit { root, token: None, open: mine }, cx); } else { self.flash(&t, cx); } }
+            // (one file: ⌘Z there is its Undo)
+            if !said.is_empty() || mine.len() > 1 { let t = format!("{} ({})", if said.is_empty() { "Changed" } else { &said }, places(n)); if mine.len() > 1 { self.flash_with_undo(&t, Undo::Edit { root, token: None, open: mine }, cx); } else { self.flash(&t, cx); } }
             done(Ok(n), self, cx); return n
         }
         let files = rest.texts.len() + rest.files.len() + mine.len();

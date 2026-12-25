@@ -7,7 +7,6 @@ use crate::ui::shell::Workspace;
 use gpui_component::input::{CodeActionProvider, EditorState};
 use gpui_kit::{App, Entity, SharedString, Task, WeakEntity, Window};
 use lsp_types::CodeAction;
-use serde_json::json;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 

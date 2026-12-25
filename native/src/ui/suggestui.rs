@@ -30,11 +30,16 @@ const SHOWN: usize = 10;
 /// What an engine told later about a row (its text, its import).
 #[derive(Clone, Default)]
 struct More { detail: String, doc: String, extra: Vec<lsp_types::TextEdit>, /// the text that goes in, with a call's brackets (TypeScript's engines say them only here)
-    put: Option<(String, bool)> }
+    put: Option<(String, bool)>, /// a constant or an import that is a function: its call's brackets
+    call: Option<String> }
 pub struct List {
     id: u64, pub src: Src, st: WeakEntity<EditorState>,
     /// where its line starts, the line's text before the word, and the whole of it up to the cursor
     line: usize, lead: String, before: String, len: usize,
+    /// the line's number, and how many other cursors are before this one on it
+    row: usize, others: usize,
+    /// the engines that could not answer, and how often: asked again with the next key
+    failed: HashMap<usize, u8>,
     /// opened by a sign or by hand: it stays with nothing typed
     empty_ok: bool, manual: bool,
     batches: Vec<Batch>, pub rows: Vec<(u16, u32)>, pub sel: usize,
@@ -49,14 +54,32 @@ pub struct List {
 #[derive(Default)]
 pub struct SugUi {
     pub list: Option<List>, next: u64,
-    /// Esc closed it for this word (the editor, where the word starts)
-    quiet: Option<(gpui_kit::EntityId, usize)>,
-    /// the last accepted row's import, on its way
-    late: Option<Task<()>>,
+    /// Esc closed it for this word (the editor, its line's number and where the word starts in it: `word_place`)
+    quiet: Option<(gpui_kit::EntityId, usize, isize)>,
+    /// the accepted rows' imports, on their way
+    late: Vec<Late>,
     /// the `)` of calls that were put in: typing it steps over it (the editor, how much text is after it)
     ends: Vec<(gpui_kit::EntityId, usize)>,
     snips: Option<(String, u64, std::rc::Rc<Vec<snippets::Snippet>>)>,
 }
+
+/// The import of an accepted row, that its engine is asked for.
+struct Late {
+    id: u64, st: WeakEntity<EditorState>,
+    /// the text when the row was in, how much of it is above its line, and the name that went in
+    base: Rope, top: usize, name: String,
+    /// the other late imports put in since, and what is above the line with them
+    since: Vec<Vec<(Range<usize>, String)>>, above: String,
+    _task: Task<()>,
+}
+/// The most imports waited for.
+const LATE: usize = 20;
+/// How often an engine that could not answer is asked again for one word.
+const TRIES: u8 = 2;
+/// How many of the other cursors are before the first one on its line.
+fn others(sels: &[(Range<usize>, bool)], line: usize, cur: usize) -> usize { sels.iter().skip(1).filter(|(r, _)| r.start >= line && r.end < cur).count() }
+/// Where the word being typed starts in its line, without what the `others` typed on it.
+fn word_place(before: &str, w: usize, others: usize) -> isize { w as isize - (others * (before.len() - w)) as isize }
 
 /// Tells the window what is typed in an editor.
 pub struct Typed { pub ws: WeakEntity<Workspace>, pub src: Src, pub st: WeakEntity<EditorState> }
@@ -99,6 +122,8 @@ impl List {
     fn under(&self, view: gpui_kit::Size<gpui_kit::Pixels>, line: gpui_kit::Bounds<gpui_kit::Pixels>) -> (bool, gpui_kit::Pixels) { let h = px(self.rows.len().min(SHOWN) as f32 * ROW + 8.); let (under, over) = (view.height - line.bottom() - px(8.), line.top() - px(8.)); (under >= h || under >= over, h) }
     pub fn shown(&self) -> bool { !self.rows.is_empty() }
     #[cfg(test)] pub fn labels(&self) -> Vec<String> { self.rows.iter().map(|r| self.item(*r).label.clone()).collect() }
+    #[cfg(test)] pub fn answered(&self) -> bool { self.asked.is_empty() }
+    #[cfg(test)] pub fn forget(&mut self) { self.more.clear(); self.resolving = None; }
     #[cfg(test)] pub fn told(&self) -> Vec<(String, String)> { self.rows.iter().map(|r| { let i = self.item(*r); (i.label.clone(), i.detail.clone()) }).collect() }
 }
 
@@ -123,14 +148,14 @@ impl Workspace {
         self.sug_sync(cx); self.par_typed(&src, st, new, cx);
         if self.sug.list.as_ref().is_some_and(|l| l.src == src) || !self.saved.settings.suggest_typing { return }
         let (Some(ch), false) = (new.chars().last(), new.contains(['\n', '\r'])) else { return };
-        let (cur, text) = { let s = st.read(cx); if s.is_composing() { return } (s.cursor(), s.text().clone()) };
-        let (line, _, before, _) = line_of(&text, cur);
+        let (cur, text, sels) = { let s = st.read(cx); if s.is_composing() { return } (s.cursor(), s.text().clone(), s.selections()) };
+        let (line, row, before, _) = line_of(&text, cur);
         match &src {
             // a letter, a digit, _ or a dot, and the quotes that open a name
             Src::Console(_) => if ch.is_alphanumeric() || "_.\"`[$:".contains(ch) { self.sug_start(src, st, false, cx) },
             Src::File(path) => {
                 let ext = ext_of(path); let w = suggest::word_start(&before, &ext); let word = &before[w..];
-                if !word.is_empty() && self.sug.quiet == Some((st.entity_id(), line + w)) { return }
+                if !word.is_empty() && self.sug.quiet == Some((st.entity_id(), row, word_place(&before, w, others(&sels, line, cur)))) { return }
                 self.sug.quiet = None;
                 let snip = !self.sug_snip_rows(path, cur, &before).items.is_empty();
                 if if word.is_empty() { self.sug_signs(path, &before).contains(&ch) } else { !word.starts_with(|c: char| c.is_ascii_digit()) } || snip { self.sug_start(src, st, false, cx) }
@@ -146,11 +171,11 @@ impl Workspace {
     }
     /// The list for the place typed at: asked for now.
     fn sug_start(&mut self, src: Src, st: &Entity<EditorState>, manual: bool, cx: &mut Context<Self>) {
-        let (cur, text) = { let s = st.read(cx); (s.cursor(), s.text().clone()) }; let (line, _, before, _) = line_of(&text, cur);
+        let (cur, text, sels) = { let s = st.read(cx); (s.cursor(), s.text().clone(), s.selections()) }; let (line, row, before, _) = line_of(&text, cur);
         let w = match &src { Src::File(p) => suggest::word_start(&before, &ext_of(p)), Src::Console(_) => before.len() };
         self.sug.next += 1; let id = self.sug.next;
         let watch = cx.observe(st, |w, _, cx| w.sug_sync(cx));
-        self.sug.list = Some(List { id, src: src.clone(), st: st.downgrade(), line, lead: before[..w].to_string(), len: text.len(), empty_ok: manual || w == before.len(), manual, before: before.clone(), batches: vec![], rows: vec![], sel: 0, picked: false, asked: HashMap::new(), more: HashMap::new(), resolving: None, names: None, scroll: UniformListScrollHandle::new(), _watch: watch });
+        self.sug.list = Some(List { id, src: src.clone(), st: st.downgrade(), line, row, others: others(&sels, line, cur), failed: HashMap::new(), lead: before[..w].to_string(), len: text.len(), empty_ok: manual || w == before.len(), manual, before: before.clone(), batches: vec![], rows: vec![], sel: 0, picked: false, asked: HashMap::new(), more: HashMap::new(), resolving: None, names: None, scroll: UniformListScrollHandle::new(), _watch: watch });
         match &src {
             Src::File(p) => { let b = self.sug_snip_rows(p, cur, &before); if let Some(l) = self.sug.list.as_mut() { l.put(SNIPS, Some(b)); l.order(true); } self.sug_ask(None, cx); }
             Src::Console(_) => self.sug_names(cx),
@@ -161,7 +186,9 @@ impl Workspace {
     fn sug_ask(&mut self, only: Option<Vec<usize>>, cx: &mut Context<Self>) {
         let Some(l) = self.sug.list.as_ref() else { return }; let Src::File(path) = l.src.clone() else { return };
         let (Some(info), Some(root), Some(st)) = (lsp::lang_info(&path), self.project().map(|p| p.root.clone()), l.st.upgrade()) else { return };
-        let (id, before, kind) = (l.id, l.before.clone(), if only.is_some() { 3 } else if l.manual || l.before.len() > l.lead.len() { 1 } else { 2 });
+        let had: Vec<usize> = l.batches.iter().map(|b| b.from).collect();
+        // (3: more of an answer that left some out)
+        let (id, before, lead, kind) = (l.id, l.before.clone(), l.lead.len(), if only.is_some() || l.manual || l.before.len() > l.lead.len() { 1 } else { 2 });
         let rope = st.read(cx).text().clone(); let cur = l.line + before.len(); let (line, row, _, all) = line_of(&rope, cur);
         if line != l.line { return }
         let pos = crate::ui::lspui::lsp_pos(&rope, cur); let sign = before.chars().last().unwrap_or(' ');
@@ -174,19 +201,22 @@ impl Workspace {
             if only.as_ref().is_some_and(|o| !o.contains(&from)) { continue }
             if let lsp::Soon::Now(s) = &soon { if !crate::core::lsp_ask::helps(s.group, "textDocument/completion") || !s.can("completionProvider") || (kind == 2 && !signs(&s.caps.lock().unwrap()).contains(&sign)) { continue } }
             let t = text.get_or_insert_with(|| std::sync::Arc::new(crate::ui::lspui::text_now(&rope))).clone();
-            let (p, path, all, n) = (p.clone(), path.clone(), all.clone(), before.len());
+            let (mut p, path, all, n) = (p.clone(), path.clone(), all.clone(), before.len()); if only.is_some() && had.contains(&from) { p["context"]["triggerKind"] = json!(3); }
             let task = cx.spawn(async move |w, cx| {
                 let got = cx.background_executor().spawn(async move {
-                    let srv = soon.get().await?; if !srv.can("completionProvider") || (kind == 2 && !signs(&srv.caps.lock().unwrap()).contains(&sign)) { return None }
-                    let v = srv.ask(&path, info.lang_id, &t, "textDocument/completion", p).await.ok()?; let mut b = suggest::read(v, from, cur, &all, n, row as u32); if suggest::leaves_brackets(srv.label) { suggest::with_brackets(&mut b, &all, n, &t[t.floor_char_boundary(cur.saturating_sub(2000).min(t.len()))..t.floor_char_boundary(cur)]); } Some(b)
+                    let Some(srv) = soon.get().await else { return Ok(None) }; if !srv.can("completionProvider") || (kind == 2 && !signs(&srv.caps.lock().unwrap()).contains(&sign)) { return Ok(None) }
+                    let v = srv.ask(&path, info.lang_id, &t, "textDocument/completion", p).await.map_err(|_| ())?; let mut b = suggest::read(v, from, cur, &all, n, row as u32); if suggest::leaves_brackets(srv.label) { suggest::with_brackets(&mut b, &all, n, &t[t.floor_char_boundary(cur.saturating_sub(2000).min(t.len()))..t.floor_char_boundary(cur)]); } Ok(Some(b))
                 }).await;
-                let _ = w.update(cx, |w, cx| w.sug_got(id, from, got, cx));
+                let _ = w.update(cx, |w, cx| w.sug_got(id, from, (line, lead), got, cx));
             });
             if let Some(l) = self.sug.list.as_mut() { l.asked.insert(from, (before.clone(), task)); }
         }
     }
-    fn sug_got(&mut self, id: u64, from: usize, got: Option<Batch>, cx: &mut Context<Self>) {
+    /// An engine answered (Err: it could not). `then`: where the line started and how long the text before the word was, when it was asked.
+    fn sug_got(&mut self, id: u64, from: usize, then: (usize, usize), got: Result<Option<Batch>, ()>, cx: &mut Context<Self>) {
         let Some(l) = self.sug.list.as_mut().filter(|l| l.id == id) else { return };
+        if got.is_err() { *l.failed.entry(from).or_default() += 1; }
+        let mut got = got.ok().flatten(); if let Some(b) = got.as_mut() { l.failed.remove(&from); follow(b, then, (l.line, &l.lead)); }
         let for_text = l.asked.remove(&from).map(|x| x.0).unwrap_or_default();
         let again = got.as_ref().is_some_and(|b| b.incomplete) && for_text != l.before;
         // (an answer that did not come leaves the rows that are there)
@@ -222,21 +252,29 @@ impl Workspace {
         let Some(st) = l.st.upgrade() else { self.sug.list = None; return };
         let (cur, len, one, text) = { let s = st.read(cx); (s.cursor(), s.text().len(), s.selected_range().is_empty(), s.text().clone()) };
         if one && len == l.len && cur == l.line + l.before.len() { return }
-        let (line, _, before, _) = line_of(&text, cur); let changed = len != l.len;
-        let here = one && line == l.line && match &l.src {
-            Src::File(p) => { let w = suggest::word_start(&before, &ext_of(p)); before[..w] == l.lead && (before.len() > w || l.empty_ok) }
+        let (line, row, before, _) = line_of(&text, cur); let changed = len != l.len;
+        // (several cursors type: the line starts further on, and the word too when others are before it on its line)
+        let mut lead = None;
+        let here = one && (line == l.line || (changed && row == l.row)) && match &l.src {
+            Src::File(p) => {
+                let w = suggest::word_start(&before, &ext_of(p)); let same = before[..w] == l.lead || (changed && l.others > 0 && l.others == others(&st.read(cx).selections(), line, cur) && word_place(&before, w, l.others) == word_place(&l.before, l.lead.len(), l.others));
+                lead = Some(before[..w].to_string()); same && (before.len() > w || l.empty_ok)
+            }
             Src::Console(_) => changed && (before.len() < l.before.len() || before[l.before.len()..].chars().all(|c| c.is_alphanumeric() || "_.\"`[$:".contains(c))) && before.len() >= l.lead.len(),
         };
         if !here { self.sug_close(cx); return }
         let src = l.src.clone(); let shorter = before.len() < l.before.len();
-        let l = self.sug.list.as_mut().unwrap(); l.before = before.clone(); l.len = len; l.resolving = None;
+        let l = self.sug.list.as_mut().unwrap(); let was = (l.line, l.lead.len());
+        if let Some(lead) = lead.filter(|x| line != l.line || *x != l.lead) { l.line = line; l.lead = lead; let (now, lead) = (l.line, l.lead.clone()); for b in l.batches.iter_mut() { follow(b, was, (now, &lead)); } }
+        l.line = line; l.before = before.clone(); l.len = len;
         match src {
             Src::Console(_) => self.sug_names(cx),
             Src::File(p) => {
                 let b = self.sug_snip_rows(&p, cur, &before); let Some(l) = self.sug.list.as_mut() else { return };
                 l.put(SNIPS, Some(b)); l.order(true);
                 // asked again: who left some out, and who was asked for more than stands there now
-                let due: Vec<usize> = l.batches.iter().filter(|b| b.from != SNIPS && (b.incomplete || (shorter && b.at > cur)) && !l.asked.contains_key(&b.from)).map(|b| b.from).collect();
+                let mut due: Vec<usize> = l.batches.iter().filter(|b| b.from != SNIPS && (b.incomplete || (shorter && b.at > cur)) && !l.asked.contains_key(&b.from)).map(|b| b.from).collect();
+                due.extend(l.failed.iter().filter(|(f, n)| **n <= TRIES && !l.asked.contains_key(f) && !l.batches.iter().any(|b| b.from == **f)).map(|x| *x.0));
                 if !due.is_empty() { self.sug_ask(Some(due), cx); }
             }
         }
@@ -287,7 +325,7 @@ impl Workspace {
         let l = self.sug.list.as_mut().unwrap(); let n = l.rows.len();
         match key {
             "enter" | "tab" => { self.sug_accept(key == "tab", window, cx); return true }
-            "escape" => { self.sug.quiet = Some((l.st.entity_id(), l.line + l.lead.len())); self.sug_close(cx); return true }
+            "escape" => { self.sug.quiet = Some((l.st.entity_id(), l.row, word_place(&l.before, l.lead.len(), l.others))); self.sug_close(cx); return true }
             "up" => l.sel = if l.sel == 0 { n - 1 } else { l.sel - 1 }, "down" => l.sel = (l.sel + 1) % n,
             "pageup" => l.sel = l.sel.saturating_sub(SHOWN - 1), "pagedown" => l.sel = (l.sel + SHOWN - 1).min(n - 1),
             _ => return false,
@@ -306,8 +344,9 @@ impl Workspace {
         let mut at: Vec<Range<usize>> = vec![];
         for r in suggest::ranges(batch, &item, &|o| { let (s, _, _, all) = line_of(&text, o); (s, all) }, &cursors, rest, &ext) { if at.iter().all(|x| r.end < x.start || x.end < r.start) { at.push(r); } }
         let Some(main) = at.first().cloned() else { return };
+        if let Some(call) = more.as_ref().and_then(|m| m.call.as_ref()).filter(|_| suggest::is_script(&ext)) { let (s, _, _, all) = line_of(&text, cursors[0]); let from = text.clip_offset(cursors[0].saturating_sub(2000), sum_tree::Bias::Right).min(cursors[0]); suggest::told_call(&mut item, call, &all, cursors[0] - s, &text.slice(from..cursors[0]).to_string()); }
         // what goes in, and its places to fill in
-        let (line, row, _, all) = line_of(&text, main.start); let indent: String = all.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        let (_, row, _, all) = line_of(&text, main.start); let indent: String = all.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
         let body = suggest::without_call(&item, text.char_at(main.end));
         let e = if item.snippet && (body == item.text || body.contains(['$', '\\'])) {
             let root = self.project().map(|p| p.root.clone()).unwrap_or_default(); let clip = if snippets::uses_clipboard(&body) { cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default() } else { String::new() };
@@ -333,7 +372,7 @@ impl Workspace {
         if at.len() == 1 && e.text.ends_with(')') && (e.stops.len() > 1 || e.stops[0].ranges[0].end < e.text.len()) { let after = st.read(cx).text().len() - (starts[0] + e.text.len() - 1); self.sug.ends.push((st.entity_id(), after)); }
         if path.is_empty() { return }
         // an import its engine had not told yet
-        if item.extra.is_empty() && more.is_none() && key.0 != SNIPS { self.sug_late(&path, &st, key.0, item.raw.clone(), text.slice(0..line).to_string(), window, cx); }
+        if item.extra.is_empty() && more.is_none() && key.0 != SNIPS { self.sug_late(&path, &st, key.0, item.raw.clone(), starts[0], suggest::name_of(&e.text), window, cx); }
         self.sug_after(&path, &st, key.0, &item, window, cx);
         // (a call: what it takes)
         if key.0 == SNIPS { return }
@@ -345,24 +384,36 @@ impl Workspace {
         let (cur, len) = { let s = st.read(cx); (s.cursor(), s.text().len()) }; if cur == 0 { return }
         self.sug.ends.push((st.entity_id(), len - (cur - 1))); st.update(cx, |s, cx| s.set_selected_range(cur - 1..cur - 1, cx));
     }
-    /// The accepted row's import comes later: put in when what is above its line is still the same.
+    /// The accepted row's import comes later: put in when what is above its line is still the same and its name still there (it was
+    /// not taken back). `at`: a place on its line in the text as it is now.
     #[allow(clippy::too_many_arguments)]
-    fn sug_late(&mut self, path: &str, st: &Entity<EditorState>, from: usize, raw: Value, above: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn sug_late(&mut self, path: &str, st: &Entity<EditorState>, from: usize, raw: Value, at: usize, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let Some(srv) = (if from == 0 { self.lsp.server_of(path) } else { self.lsp.extras(&root, path, &self.lsp_tx).into_iter().nth(from - 1) }) else { return };
         if srv.caps.lock().unwrap()["completionProvider"]["resolveProvider"] != true { return }
-        let (st, ext) = (st.downgrade(), ext_of(path));
-        self.sug.late = Some(cx.spawn_in(window, async move |w, cx| {
-            let Some(m) = cx.background_executor().spawn(async move { srv.request("completionItem/resolve", raw).await.ok()?.ok().map(|v| more_of(&v)) }).await else { return };
-            let _ = w.update_in(cx, |w, window, cx| {
-                let Some(st) = st.upgrade().filter(|_| !m.extra.is_empty()) else { return }; let text = st.read(cx).text().clone();
-                if above.len() > text.len() || text.slice(0..above.len()) != above.as_str() { return }
-                let list = crate::core::lsp_files::edit_order(m.extra.iter().map(|e| (crate::ui::lspui::lsp_offset(&text, &e.range.start), crate::ui::lspui::lsp_offset(&text, &e.range.end), e.new_text.as_str())).filter(|e| e.1 <= above.len()).collect());
-                let list: Vec<(Range<usize>, String)> = list.into_iter().map(|(a, b, t)| (a..b, as_below(&ext, &text, b, t))).collect(); if list.is_empty() { return }
-                let sels = st.read(cx).selections().into_iter().map(|(r, x)| (moved(r.start, &list)..moved(r.end, &list), x)).collect();
-                let mut act = w.act_again(&st, cx); act.edits(&list, window, cx); st.update(cx, |s, cx| s.set_selections(sels, cx)); w.act_done(act, cx);
-            });
-        }));
+        let (base, ext) = (st.read(cx).text().clone(), ext_of(path)); let top = line_of(&base, at).0; self.sug.next += 1; let id = self.sug.next;
+        let task = cx.spawn_in(window, async move |w, cx| {
+            let got = cx.background_executor().spawn(async move { srv.request("completionItem/resolve", raw).await.ok()?.ok().map(|v| more_of(&v).extra) }).await;
+            let _ = w.update_in(cx, |w, window, cx| w.sug_late_got(id, &ext, got.unwrap_or_default(), window, cx));
+        });
+        self.sug.late.retain(|l| l.st.upgrade().is_some()); if self.sug.late.len() >= LATE { self.sug.late.remove(0); }
+        self.sug.late.push(Late { id, st: st.downgrade(), above: base.slice(0..top).to_string(), base, top, name, since: vec![], _task: task });
+    }
+    fn sug_late_got(&mut self, id: u64, ext: &str, extra: Vec<lsp_types::TextEdit>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(l) = self.sug.late.iter().position(|l| l.id == id).map(|i| self.sug.late.remove(i)) else { return };
+        let Some(st) = l.st.upgrade().filter(|_| !extra.is_empty()) else { return }; let text = st.read(cx).text().clone();
+        if !l.stands(&text) { return }
+        // its places are of the text it was accepted in: through the imports that came since (one of them the same: it is there)
+        let list = crate::core::lsp_files::edit_order(extra.iter().map(|e| (crate::ui::lspui::lsp_offset(&l.base, &e.range.start), crate::ui::lspui::lsp_offset(&l.base, &e.range.end), e.new_text.as_str())).filter(|e| e.1 <= l.top).collect());
+        let now = |o: usize| l.since.iter().fold(o, |o, e| moved(o, e));
+        let list: Vec<(Range<usize>, String)> = list.into_iter().map(|(a, b, t)| (now(a)..now(b), t)).map(|(r, t)| { let t = as_below(ext, &text, r.end, t); (r, t) }).filter(|(r, t)| !l.since.iter().flatten().any(|x| x.1 == *t && r.end >= t.len() && text.is_char_boundary(r.end - t.len()) && text.slice(r.end - t.len()..r.end) == t.as_str())).collect();
+        if list.is_empty() { return }
+        let mut others: Vec<usize> = (0..self.sug.late.len()).filter(|i| { let o = &self.sug.late[*i]; o.st == l.st && o.stands(&text) }).collect();
+        let sels = st.read(cx).selections().into_iter().map(|(r, x)| (moved(r.start, &list)..moved(r.end, &list), x)).collect();
+        // (part of the accepted row's own act while nothing else was done since)
+        let own = text.len() == l.base.len() && text == l.base; let mut act = if own { self.act_again(&st, cx) } else { Act::start(&st, cx) };
+        act.edits(&list, window, cx); st.update(cx, |s, cx| s.set_selections(sels, cx)); self.act_done(act, cx);
+        let text = st.read(cx).text().clone(); for i in others.drain(..) { let o = &mut self.sug.late[i]; o.above = text.slice(0..moved(o.above.len(), &list)).to_string(); o.since.push(list.clone()); }
     }
     /// What the row asks for once it is in: more suggestions, or a command of its engine.
     #[allow(clippy::too_many_arguments)]
@@ -422,13 +473,26 @@ impl Workspace {
 /// Where the chosen row's text is.
 #[derive(Clone, Copy, PartialEq)]
 enum Doc { Beside, Inside, Over, Off }
+impl Late {
+    /// What is above the row's line is as it was, and the row is still in.
+    fn stands(&self, text: &Rope) -> bool {
+        let n = self.above.len(); if n > text.len() || !text.is_char_boundary(n) || text.slice(0..n) != self.above.as_str() { return false }
+        let line = line_of(text, n).3; let wordy = |c: char| c.is_alphanumeric() || c == '_';
+        line.match_indices(&self.name).any(|(i, m)| !line[..i].ends_with(wordy) && !line[i + m.len()..].starts_with(wordy))
+    }
+}
+/// An answer goes with its line: `was`: where that started and how long the text before the word was, and now (that text).
+fn follow(b: &mut Batch, was: (usize, usize), now: (usize, &str)) {
+    if was == (now.0, now.1.len()) { return } let Some(word) = b.lead.get(was.1..).filter(|_| b.at >= was.0 + was.1) else { return };
+    b.lead = format!("{}{word}", now.1); b.at = b.at - was.0 - was.1 + now.0 + now.1.len();
+}
 fn signs(caps: &Value) -> Vec<char> { caps["completionProvider"]["triggerCharacters"].as_array().into_iter().flatten().filter_map(|x| x.as_str()?.chars().next()).collect() }
 /// A helper's text for this place of a file, indented as the script it goes into (`suggest::import_as_below`).
 pub(crate) fn as_below(ext: &str, text: &gpui_component::input::Rope, at: usize, new: &str) -> String {
     if !matches!(ext, "svelte" | "vue") || at > text.len() { return new.to_string() }
     let to = text.clip_offset((at + 2000).min(text.len()), sum_tree::Bias::Left); suggest::import_as_below(ext, new, &text.slice(at..to).to_string()).unwrap_or_else(|| new.to_string())
 }
-fn more_of(v: &Value) -> More { More { detail: v["detail"].as_str().unwrap_or("").chars().take(600).collect(), doc: suggest::doc_of(&v["documentation"]), extra: serde_json::from_value(v["additionalTextEdits"].clone()).unwrap_or_default(),
+fn more_of(v: &Value) -> More { More { call: suggest::call_told(v["detail"].as_str().unwrap_or("")), detail: v["detail"].as_str().unwrap_or("").chars().take(600).collect(), doc: suggest::doc_of(&v["documentation"]), extra: serde_json::from_value(v["additionalTextEdits"].clone()).unwrap_or_default(),
     put: v["textEdit"]["newText"].as_str().or(v["insertText"].as_str()).map(|t| (t.to_string(), v["insertTextFormat"] == 2)) } }
 
 /// The sign of a row's kind (LSP's CompletionItemKind): a letter and its colour.

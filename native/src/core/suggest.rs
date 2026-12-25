@@ -101,18 +101,70 @@ fn takes_something(call: &str) -> bool { call.find('(').is_some_and(|i| !call[i 
 fn into_call(text: String) -> String { match text.strip_suffix("()$0").or(text.strip_suffix("()")) { Some(name) if !name.contains(['$', '(']) || name.replace("\\$", "").find(['$', '(']).is_none() => format!("{name}($0)"), _ => text } }
 /// The engines that name a function and leave its brackets to the editor (the others write them, `completeFunctionCalls` and the like).
 pub fn leaves_brackets(label: &str) -> bool { matches!(label, "Vue language server" | "Svelte language server" | "basedpyright") }
-/// They are put in, but not in an import or where the function itself is given (`onclick={add}`, `@add`), nor before brackets that
-/// are there. `above`: the text before the cursor, some of it.
+/// They are put in, but not where it is only named (`only_named`). `above`: the text before the cursor, some of it.
 pub fn with_brackets(b: &mut Batch, line: &str, at: usize, above: &str) {
+    if only_named(line, at, above) { return }
+    for i in b.items.iter_mut().filter(|i| matches!(i.kind, 2 | 3) && !i.snippet && bare(&i.text)) { i.text.push_str("()"); }
+}
+/// A plain name (some engines give the point before it too: `.toString`).
+fn bare(t: &str) -> bool { let n = t.trim_start_matches(['?', '.']); !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$')) }
+/// Whether a function at this place is named and not called: in an import, given itself (`onclick={add}`, `@add`), or its brackets are there.
+fn only_named(line: &str, at: usize, above: &str) -> bool {
     let word = |s: &str| s.chars().rev().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '$')).map(char::len_utf8).sum::<usize>();
     let before = line[..at - word(&line[..at])].trim_end(); let next = line[at..].trim_start_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
     let imports = |l: &str| ["import ", "import{", "from ", "export {", "def ", "async def "].iter().any(|w| l.trim_start().starts_with(w));
     // (an import over several lines: the bracket that is still open began one)
     let open = above.rfind(['{', '(']).filter(|i| !above[*i..].contains(['}', ')'])).is_some_and(|i| imports(above[..=i].rsplit('\n').next().unwrap_or("")));
-    if before.ends_with("={") || before.ends_with('@') || imports(line) || open || next.starts_with('(') { return }
-    // (some give the point before it too: `.toString`)
-    let bare = |t: &str| { let n = t.trim_start_matches(['?', '.']); !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$')) };
-    for i in b.items.iter_mut().filter(|i| matches!(i.kind, 2 | 3) && !i.snippet && bare(&i.text)) { i.text.push_str("()"); }
+    before.ends_with("={") || before.ends_with('@') || imports(line) || open || next.starts_with('(')
+}
+/// The files whose engine (TypeScript's) leaves a constant's or an import's brackets out, and says only in the row's detail that it is a function.
+pub fn is_script(ext: &str) -> bool { matches!(ext, "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte") }
+/// The call's brackets for a row whose detail says it is a function (`const add: (a: number) => number`, `(alias) function add(…)`):
+/// each argument that is needed is a place to fill in, as its engine writes them for a declared function.
+pub fn call_told(detail: &str) -> Option<String> {
+    let mut d = detail.trim_start(); if d.starts_with('(') { d = d[d.find(") ")? + 2..].trim_start(); }
+    let (function, d) = match d.split_once(' ') { Some(("function", r)) => (true, r), Some(("const" | "let" | "var", r)) => (false, r), _ => (false, d) };
+    let name = d.find(|c: char| !(c.is_alphanumeric() || "_$.#".contains(c)))?; let mut t = &d[name..];
+    if !function { t = t.strip_prefix(':')?.trim_start(); }
+    if t.starts_with('<') { t = &t[closed(t)?..]; }
+    if !t.starts_with('(') { return None }
+    let end = closed(t)?; if !function && !t[end..].trim_start().starts_with("=>") { return None }
+    // its arguments, by the commas between them
+    let (mut args, mut rest) = (vec![], &t[1..end - 1]);
+    while !rest.trim().is_empty() { let n = comma(rest); args.push(rest[..n].trim()); rest = rest.get(n + 1..).unwrap_or(""); }
+    let (mut out, mut n, mut may) = (vec![], 0, false);
+    for a in args {
+        let name = a.split([':', ' ']).next().unwrap_or(""); if name == "this" { continue }
+        if a.starts_with("...") || name.ends_with('?') { may = true; continue }
+        n += 1; out.push(if name.starts_with(['{', '[']) || name.is_empty() { format!("${n}") } else { format!("${{{n}:{}}}", name.replace('$', "\\$")) });
+    }
+    Some(match (out.is_empty(), may) { (true, false) => "()$0".into(), (true, true) => "($0)".into(), (_, false) => format!("({})$0", out.join(", ")), _ => format!("({}${})$0", out.join(", "), n + 1) })
+}
+/// How long the bracket a text begins with is, with its end (the `>` of an arrow is none).
+fn closed(t: &str) -> Option<usize> {
+    let mut deep = 0; let mut was = ' ';
+    for (i, c) in t.char_indices() { match c { '(' | '[' | '{' | '<' => deep += 1, '>' if was == '=' => {} ')' | ']' | '}' | '>' => { deep -= 1; if deep == 0 { return Some(i + c.len_utf8()) } } _ => {} } was = c; }
+    None
+}
+/// Where the first comma outside brackets is (the text's end: none).
+fn comma(t: &str) -> usize { let mut i = 0; while let Some(c) = t[i..].chars().next() { if c == ',' { return i } i += if "([{<".contains(c) { match closed(&t[i..]) { Some(n) => n, None => return t.len() } } else { c.len_utf8() }; } t.len() }
+/// A row that is put in with those brackets: not where a function is only named, also as a tag, a type, a member's name or in short for one.
+pub fn told_call(item: &mut Item, call: &str, line: &str, at: usize, above: &str) {
+    if item.snippet || !bare(&item.text) || only_named(line, at, above) { return }
+    let word = |s: &str| s.chars().rev().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '$')).map(char::len_utf8).sum::<usize>();
+    let start = &line[..at - word(&line[..at])]; let before = start.trim_end(); let dot = before.ends_with('.') || item.text.starts_with(['.', '?']);
+    if matches!(item.kind, 5 | 10) && !dot { return }
+    if !dot { if start.ends_with('<') || start.ends_with("</") || before.ends_with("typeof") || before.ends_with("export default") || in_names(&above[..above.len() - word(above)]) { return } }
+    item.text = format!("{}{call}", item.text.replace('$', "\\$")); item.snippet = true;
+}
+/// The name a text that goes in begins with (`\\Foo\\Bar::of($0)`: all before the bracket, its first line).
+pub fn name_of(text: &str) -> String { text.split(['(', '\n']).next().unwrap_or("").trim().to_string() }
+/// Whether the place after `above` is in the brackets of an object's or a pattern's names (`{ add, … }`), not of a block.
+fn in_names(above: &str) -> bool {
+    let t = above.trim_end(); if !t.ends_with(['{', ',']) { return false }
+    let mut deep = 0; let Some(i) = t.char_indices().rev().find(|(_, c)| { match c { ')' | ']' | '}' => deep += 1, '(' | '[' | '{' => deep -= 1, _ => {} } deep < 0 }).map(|x| x.0) else { return false };
+    if !t[i..].starts_with('{') { return false } let pre = t[..i].trim_end();
+    t.ends_with(',') || pre.ends_with(['(', '=', ',', ':', '[', '?', '&', '|']) || ["return", "const", "let", "var", "default"].iter().any(|w| pre.ends_with(w))
 }
 /// An import a helper adds to a script inside a page is indented as the line it comes before (the Svelte one takes four spaces where the
 /// project does not say). `below`: the text from where it is put in.
@@ -291,6 +343,18 @@ mod tests {
         let new = "\n    import { onMount } from \"svelte\";\n";
         assert_eq!(import_as_below("svelte", new, "\n  let a = 1\n").as_deref(), Some("\n  import { onMount } from \"svelte\";\n")); assert_eq!(import_as_below("svelte", new, "\n\tlet a\n").as_deref(), Some("\n\timport { onMount } from \"svelte\";\n"));
         assert_eq!(import_as_below("svelte", new, "\n</script>"), None); assert_eq!(import_as_below("ts", new, "\n  let a"), None); assert_eq!(import_as_below("svelte", "\n    let b;\n", "\n  let a"), None);
+    }
+    /// TypeScript's own words for a constant that is a function (taken from its engine, vtsls 0.2.9).
+    #[test]
+    fn a_constant_that_is_a_function_is_told_by_its_detail() {
+        for (d, want) in [("(alias) const addNumbers: (a: number, b: number) => number\nimport addNumbers", Some("(${1:a}, ${2:b})$0")), ("(alias) const later: <T>(x: T) => Promise<T>\nimport later", Some("(${1:x})$0")), ("const g: <T extends () => void>(x: Map<string, T>, y: T) => T", Some("(${1:x}, ${2:y})$0")),
+            ("(alias) const nowTime: () => number", Some("()$0")), ("(alias) const typed: (s: string) => (n: number) => void", Some("(${1:s})$0")), ("(alias) function plain(a: string): string\nimport plain", Some("(${1:a})$0")), ("(property) cb: (x: number) => number", Some("(${1:x})$0")), ("(property) Box<T>.cb: () => void", None),
+            ("const arrowFn: (a: string, b?: number, ...rest: string[]) => string", Some("(${1:a}$2)$0")), ("const o: (b?: number) => string", Some("($0)")), ("const pat: ({ x, y }: {\n    x: number;\n    y: number;\n}, $k: string) => number", Some("($1, ${2:\\$k})$0")), ("const t: (this: Window, a: (n: number, m: string) => void) => void", Some("(${1:a})$0")),
+            ("(alias) const maybe: ((s: string) => void) | undefined", None), ("(alias) const named: Fn", None), ("(alias) const num: 5", None), ("(alias) const value: {\n    cb: (x: number) => number;\n}", None), ("const c: new (a: string) => Date", None), ("class Date", None), ("const cut: (a: { b: num", None), ("", None), ("(", None), ("const é", None)] { assert_eq!(call_told(d).as_deref(), want, "{d}"); }
+        let put = |text: &str, kind: u8, name: &str| { let mut i = Item { text: name.into(), kind, ..Default::default() }; let line = text.rsplit('\n').next().unwrap(); told_call(&mut i, "(${1:a})$0", line, line.len(), text); i.text };
+        for t in ["ad", "x = ad", "if (a) { ad", "const f = () => { ad", "f(1, ad", "[1, ad", "return ad", "a < ad", "const x = { a: ad", "f({ a }, ad"] { assert_eq!(put(t, 6, "add"), "add(${1:a})$0", "{t}"); }
+        for t in ["import { ad", "import {\n  a,\n  ad", "export { ad", "x = <Ad", "</Ad", "let t: typeof ad", "export default ad", "const { ad", "const { a, ad", "f({ ad", "return { a: 1, ad", "onClick={ad"] { assert_eq!(put(t, 6, "add"), "add", "{t}"); }
+        assert_eq!((put("x.c", 5, "cb"), put("x.c", 5, ".cb"), put("f({ c", 5, "cb"), put("a", 6, "$a")), ("cb(${1:a})$0".into(), ".cb(${1:a})$0".into(), "cb".into(), "\\$a(${1:a})$0".into()));
     }
     use serde_json::json;
     fn labels(all: &[Batch], before: &str) -> Vec<String> { rank(all, before, 0, word_start(before, "py")).iter().map(|(b, i)| all[*b as usize].items[*i as usize].label.clone()).collect() }
