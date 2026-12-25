@@ -3,14 +3,13 @@
 //! (⌘⌥T) wraps the selection. Inside a snippet Tab / ⇧Tab go from place to place (the places of one number are typed
 //! together), Esc ends it; a place with choices shows them to tap. Settings → Snippets: your own, per language.
 #[allow(unused_imports)] use crate::ui::parts::{CENTER, OVER};
-use crate::core::snippets::{self, Ctx, Expansion, Snippet, Stop, UserSnippet};
+use crate::core::snippets::{self, Ctx, Snippet, Stop, UserSnippet};
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
 use crate::ui::shell::{Center, Workspace};
-use gpui_component::input::{CompletionProvider, EditorState, Input, InputEditsEvent, InputEvent, InputState, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Rope, RopeExt, Textarea, TextareaState};
+use gpui_component::input::{EditorState, Input, InputEditsEvent, InputEvent, InputState, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Rope, RopeExt, Textarea, TextareaState};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, AnyElement, App, Context, Entity, FontWeight, SharedString, Subscription, Task, Window};
-use std::cell::{Cell, RefCell};
+use gpui_kit::{div, AnyElement, App, Context, Entity, FontWeight, SharedString, Subscription, Window};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -22,7 +21,9 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// A snippet being filled in: its places (byte ranges in the file, kept up to date as you type) and the one you are at.
-pub struct Session { pub path: String, pub stops: Vec<Stop>, pub cur: usize, skip: Option<(usize, usize)>, deco: Option<RangeDecorationCollection> }
+pub struct Session { pub path: String, pub stops: Vec<Stop>, pub cur: usize, /// the text it begins with: the edits up to it are its own (its places are where they left them)
+    start: Option<Rope>, deco: Option<RangeDecorationCollection>, /// (0.18.2) the snippet it was accepted in: that one goes on when it ends
+    outer: Option<Box<Session>> }
 /// Insert Live Template / Surround With: the list.
 pub struct Pick { pub kind: &'static str, pub path: String, pub items: Vec<Snippet>, pub input: Entity<InputState>, pub sel: usize, pub range: Range<usize>, _sub: Subscription }
 /// Settings → Snippets: the snippet being added (`idx` None) or changed.
@@ -37,76 +38,9 @@ pub struct SnipUi {
     loading: HashSet<String>,
     /// bumped when the snippets a file can use change (a project's were read, yours were changed)
     pub ver: u64,
-    providers: HashMap<String, Rc<SnipCompletion>>,
     pub form: Option<Form>,
     /// Settings → Snippets: the language shown
     pub lang: Option<String>,
-}
-
-/// The editor's completion with snippets: the language server's items (its provider, kept inside), then the snippets
-/// whose prefix starts with the word being typed.
-pub struct SnipCompletion {
-    pub inner: Option<Rc<dyn CompletionProvider>>,
-    snips: RefCell<Vec<Snippet>>, ver: Cell<u64>,
-    path: String, root: String,
-    /// the snippets offered last, as they would be inserted (one picked: its places follow)
-    pending: RefCell<Vec<Expansion>>,
-    inner_n: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-}
-impl SnipCompletion {
-    fn items(&self, text: &Rope, offset: usize, cx: &App) -> (Vec<lsp_types::CompletionItem>, Vec<Expansion>) {
-        let row = text.offset_to_point(offset).row; let ls = text.line_start_offset(row);
-        let before = text.slice(ls..offset).to_string();
-        let word = snippets::typed_word(&before).to_string();
-        if word.is_empty() { return (vec![], vec![]) }
-        let low = word.to_lowercase();
-        // (nothing starts with this word: nothing more is done for this key)
-        let hits: Vec<(Snippet, String)> = self.snips.borrow().iter().filter_map(|s| s.prefix.iter().find(|p| p.to_lowercase().starts_with(&low)).map(|p| (s.clone(), p.clone()))).take(40).collect();
-        if hits.is_empty() { return (vec![], vec![]) }
-        let line = text.slice_line(row).to_string();
-        let indent: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
-        // (0.9.1 review) the clipboard is read only for a snippet that uses it
-        let clip = if hits.iter().any(|(s, _)| snippets::uses_clipboard(&s.body)) { cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default() } else { String::new() };
-        let ctx = Ctx::new(&self.path, &self.root, "", line.trim_end_matches('\n'), &word, row, &clip, &indent, &indent_unit(text));
-        let (from, to) = (text.offset_to_position(offset - word.len()), text.offset_to_position(offset));
-        let mut items = vec![]; let mut exps = vec![];
-        for (s, p) in hits {
-            let e = snippets::expand(&s.body, &ctx);
-            items.push(lsp_types::CompletionItem { label: p.clone(), kind: Some(lsp_types::CompletionItemKind::SNIPPET), detail: Some(format!("{} (snippet)", s.name)),
-                documentation: Some(lsp_types::Documentation::String(snippets::preview(&s.body))), filter_text: Some(p.clone()), sort_text: Some(format!("~{p}")),
-                text_edit: Some(lsp_types::CompletionTextEdit::Edit(lsp_types::TextEdit { range: lsp_types::Range { start: from, end: to }, new_text: e.text.clone() })), ..Default::default() });
-            exps.push(e);
-        }
-        (items, exps)
-    }
-}
-impl CompletionProvider for SnipCompletion {
-    fn completions(&self, text: &Rope, offset: usize, trigger: lsp_types::CompletionContext, window: &mut Window, cx: &mut App) -> Task<anyhow::Result<lsp_types::CompletionResponse>> {
-        let inner = self.inner.as_ref().map(|p| p.completions(text, offset, trigger, window, cx));
-        let (mine, exps) = self.items(text, offset, cx);
-        *self.pending.borrow_mut() = exps;
-        let n = self.inner_n.clone();
-        cx.background_spawn(async move {
-            let mut v = match inner { Some(t) => match t.await { Ok(lsp_types::CompletionResponse::Array(a)) => a, Ok(lsp_types::CompletionResponse::List(l)) => l.items, Err(e) if mine.is_empty() => return Err(e), Err(_) => vec![] }, None => vec![] };
-            n.store(v.len(), std::sync::atomic::Ordering::Relaxed);
-            v.extend(mine);
-            Ok(lsp_types::CompletionResponse::Array(v))
-        })
-    }
-    fn inline_completion(&self, rope: &Rope, offset: usize, trigger: lsp_types::InlineCompletionContext, window: &mut Window, cx: &mut App) -> Task<anyhow::Result<lsp_types::InlineCompletionResponse>> {
-        match &self.inner { Some(p) => p.inline_completion(rope, offset, trigger, window, cx), None => Task::ready(Ok(lsp_types::InlineCompletionResponse::Array(vec![]))) }
-    }
-    fn inline_completion_debounce(&self) -> std::time::Duration { self.inner.as_ref().map(|p| p.inline_completion_debounce()).unwrap_or(std::time::Duration::from_millis(300)) }
-    fn resolve_completions(&self, idx: Vec<usize>, all: Rc<RefCell<Box<[lsp_types::request::Completion]>>>, cx: &mut App) -> Task<anyhow::Result<bool>> {
-        // (only the server's own items are resolved by it: snippets come after them)
-        let n = self.inner_n.load(std::sync::atomic::Ordering::Relaxed); let idx: Vec<usize> = idx.into_iter().filter(|i| *i < n).collect();
-        match &self.inner { Some(p) if !idx.is_empty() => p.resolve_completions(idx, all, cx), _ => Task::ready(Ok(false)) }
-    }
-    fn is_completion_trigger(&self, offset: usize, new_text: &str, cx: &mut App) -> bool {
-        if self.inner.as_ref().is_some_and(|p| p.is_completion_trigger(offset, new_text, cx)) { return true }
-        // a letter that starts a snippet's prefix
-        new_text.chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '@' || c == ':') && !self.snips.borrow().is_empty()
-    }
 }
 
 /// One indent step of a file: a tab if its lines start with tabs, else the smallest indentation it uses (4 when none).
@@ -150,22 +84,7 @@ impl Workspace {
                 let _ = w.update(cx, |w, cx| { w.gx.snip.loading.remove(&r2); let same = w.gx.snip.projects.get(&r2).is_some_and(|x| *x.0 == got); w.gx.snip.projects.insert(r2, (Rc::new(got), std::time::Instant::now())); if !same { w.gx.snip.ver += 1; w.redraw(CENTER, cx); } });
             }).detach();
         }
-        // completion: the language server's provider (as the language side set it) inside Tern's
-        let cur = st.read(cx).lsp().completion_provider.clone();
-        let mine = self.gx.snip.providers.get(path).cloned();
-        let is_mine = |p: &Rc<dyn CompletionProvider>| mine.as_ref().is_some_and(|m| std::ptr::addr_eq(Rc::as_ptr(p), Rc::as_ptr(m)));
-        let prov = match (&cur, &mine) {
-            (Some(c), Some(m)) if is_mine(c) => m.clone(),
-            _ => {
-                let p = Rc::new(SnipCompletion { inner: cur.clone(), snips: RefCell::new(vec![]), ver: Cell::new(u64::MAX), path: path.to_string(), root: root.clone(), pending: RefCell::new(vec![]), inner_n: Default::default() });
-                let pd: Rc<dyn CompletionProvider> = p.clone();
-                st.update(cx, |s, _| s.lsp_mut().completion_provider = Some(pd));
-                self.gx.snip.providers.insert(path.to_string(), p.clone());
-                p
-            }
-        };
-        if prov.ver.get() != self.gx.snip.ver { prov.ver.set(self.gx.snip.ver); *prov.snips.borrow_mut() = self.snip_all(path); }
-        self.gx.snip.providers.retain(|p, _| self.editors.docs.contains_key(p));
+        let _ = (path, st);
     }
     /// Your snippets changed (Settings → Snippets).
     pub fn snip_user_changed(&mut self) { self.gx.snip.ver += 1; self.persist(); }
@@ -175,35 +94,44 @@ impl Workspace {
         if self.center != Center::Editor || self.overlay.is_some() || self.gx.snip.pick.is_some() { return false }
         let Some((path, st)) = self.active_doc() else { return false };
         if !gpui_kit::Focusable::focus_handle(st.read(cx), cx).is_focused(window) { return false }
-        let menu_open = st.read(cx).completion_menu_state().open;
         if let Some(s) = self.gx.snip.session.as_ref().filter(|s| s.path == path) {
-            if key == "escape" { if !menu_open { self.snip_end(cx); } return false }
-            // (a list the typing opened does not keep Tab from moving on)
-            if menu_open { st.update(cx, |x, cx| x.dismiss_completion_overlay(cx)); }
+            // (an open list takes Tab and Esc before this, `gx_install`; ⇧Tab closes it and goes back)
+            if key == "escape" { self.snip_end(cx); return false }
             let sel = st.read(cx).selected_range();
             let inside = s.stops.iter().any(|x| x.ranges.iter().any(|r| sel.start >= r.start && sel.end <= r.end));
             // the cursor left the snippet: it ends, and Tab is Tab again
             if !inside { self.snip_end(cx); return false }
             let n = s.cur as isize + if shift { -1 } else { 1 };
+            self.sug_close(cx);
             if n >= 0 { self.snip_goto(n as usize, window, cx); }
             return true
         }
         if key != "tab" || shift { return false }
-        let (cur, before) = { let s = st.read(cx); if !s.selected_range().is_empty() { return false } let cur = s.cursor(); let text = s.text(); let row = text.offset_to_point(cur).row; (cur, text.slice(text.line_start_offset(row)..cur).to_string()) };
-        let all = self.snip_all(&path); let refs: Vec<&Snippet> = all.iter().collect();
-        let Some((sn, n)) = snippets::at_prefix(&refs, &before) else { return false };
-        let body = sn.body.clone();
-        // the completion list for the same word goes (Tab took the snippet)
-        if menu_open { st.update(cx, |x, cx| x.dismiss_completion_overlay(cx)); }
+        let Some((body, n)) = self.snip_prefix(&path, &st, cx) else { return false };
+        let cur = st.read(cx).cursor();
         self.snip_insert(&path, &st, &body, cur - n..cur, "", None, window, cx);
         true
+    }
+
+    /// The snippet whose prefix the text before the cursor ends with: its body and the prefix's length.
+    fn snip_prefix(&self, path: &str, st: &Entity<EditorState>, cx: &App) -> Option<(String, usize)> {
+        let s = st.read(cx); if !s.selected_range().is_empty() { return None }
+        let cur = s.cursor(); let text = s.text(); let row = text.offset_to_point(cur).row;
+        let before = text.slice(text.line_start_offset(row)..cur).to_string();
+        let all = self.snip_all(path); let refs: Vec<&Snippet> = all.iter().collect();
+        snippets::at_prefix(&refs, &before).map(|(sn, n)| (sn.body.clone(), n))
+    }
+    /// Tab after a snippet's whole prefix, outside a snippet: that snippet (even while the suggestions are open).
+    pub fn snip_at_prefix(&self, cx: &App) -> bool {
+        let Some((path, st)) = self.active_doc() else { return false };
+        self.gx.snip.session.as_ref().is_none_or(|s| s.path != path) && self.snip_prefix(&path, &st, cx).is_some()
     }
 
     /// Put a snippet in place of `replace` (`indent`: Surround's own indentation, the text then starts with it) and go
     /// to its first place.
     #[allow(clippy::too_many_arguments)]
     pub fn snip_insert(&mut self, path: &str, st: &Entity<EditorState>, body: &str, replace: Range<usize>, selected: &str, indent: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.snip_end(cx);
+        self.snip_leave(path, replace.start, cx);
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         let clip = if snippets::uses_clipboard(body) { cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default() } else { String::new() };
         let (ctx, lead) = {
@@ -219,14 +147,19 @@ impl Workspace {
         let base = replace.start + lead.len();
         st.update(cx, |s, cx| { s.set_selected_range(replace.clone(), cx); s.replace(text.clone(), window, cx); });
         let stops: Vec<Stop> = e.stops.into_iter().map(|s| Stop { ranges: s.ranges.into_iter().map(|r| r.start + base..r.end + base).collect(), ..s }).collect();
-        if let Some(p) = self.gx.snip.providers.get(path) { p.pending.borrow_mut().clear(); }
-        self.snip_start(path, st, stops, Some((replace.start, replace.start + text.len())), window, cx);
+        self.snip_start(path, st, stops, window, cx);
     }
-    fn snip_start(&mut self, path: &str, st: &Entity<EditorState>, stops: Vec<Stop>, skip: Option<(usize, usize)>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Something is put in at `at`: in the place being typed in, that snippet goes on around it, else it ends.
+    pub(crate) fn snip_leave(&mut self, path: &str, at: usize, cx: &mut Context<Self>) {
+        if self.gx.snip.session.as_ref().is_some_and(|s| s.path != path || !s.stops[s.cur].ranges.iter().any(|r| at >= r.start && at <= r.end)) { self.snip_end(cx); }
+    }
+    /// The places of a snippet that was just put in (the text has it).
+    pub(crate) fn snip_start(&mut self, path: &str, st: &Entity<EditorState>, stops: Vec<Stop>, window: &mut Window, cx: &mut Context<Self>) {
         // nothing to visit: the cursor goes to the end ($0)
         if stops.len() == 1 && stops[0].idx == 0 { let r = stops[0].ranges[0].clone(); st.update(cx, |s, cx| s.set_selected_range(r, cx)); return }
         let deco = st.update(cx, |s, cx| s.create_range_decorations_collection(vec![], cx));
-        self.gx.snip.session = Some(Session { path: path.to_string(), stops, cur: 0, skip, deco: Some(deco) });
+        let outer = self.gx.snip.session.take().map(Box::new); if let Some(d) = outer.as_ref().and_then(|o| o.deco.clone()) { d.set(vec![], cx); }
+        self.gx.snip.session = Some(Session { path: path.to_string(), stops, cur: 0, start: Some(st.read(cx).text().clone()), deco: Some(deco), outer });
         self.snip_goto(0, window, cx);
     }
     /// Go to place `i` (past the last: the snippet ends there).
@@ -238,7 +171,8 @@ impl Workspace {
         let stop = s.stops[i].clone();
         let last = stop.idx == 0;
         st.update(cx, |x, cx| { x.set_selections(stop.ranges.iter().map(|r| (r.clone(), false)).collect(), cx); x.focus(window, cx); });
-        if last { self.snip_end(cx); } else { self.snip_deco(cx); }
+        // (the last place: the snippet around it goes on, or it ends)
+        if last { let outer = self.gx.snip.session.as_mut().and_then(|s| s.outer.take()); self.snip_end(cx); if let Some(o) = outer { self.gx.snip.session = Some(*o); self.snip_deco(cx); } } else { self.snip_deco(cx); }
         cx.notify();
     }
     fn snip_deco(&mut self, cx: &mut Context<Self>) {
@@ -249,36 +183,23 @@ impl Workspace {
         d.set(marks, cx);
     }
     pub fn snip_end(&mut self, cx: &mut Context<Self>) {
-        if let Some(s) = self.gx.snip.session.take() { if let Some(d) = s.deco { d.dispose(cx); } }
+        let mut s = self.gx.snip.session.take(); while let Some(x) = s { if let Some(d) = x.deco { d.dispose(cx); } s = x.outer.map(|o| *o); }
         cx.notify();
     }
     /// The file's edits: the snippet's places follow them.
     pub fn snip_edits(&mut self, path: &str, _st: &Entity<EditorState>, ev: &InputEditsEvent, cx: &mut Context<Self>) {
         let Some(s) = self.gx.snip.session.as_mut().filter(|s| s.path == path) else { return };
-        for (e, _) in ev.edits() {
-            // the snippet's own insertion (its places are already where it put them)
-            if s.skip.is_some_and(|(a, b)| e.start_byte == a && e.new_end_byte == b) { s.skip = None; continue }
-            let cur = s.cur;
-            for (i, st) in s.stops.iter_mut().enumerate() { for r in st.ranges.iter_mut() { adjust(r, e.start_byte, e.old_end_byte, e.new_end_byte, i == cur); } }
+        fn follow(s: &mut Session, ev: &InputEditsEvent) {
+            for (e, text) in ev.edits() {
+                // the edits that put the snippet in (its places are already where they left them)
+                if let Some(t) = &s.start { if t.len() == text.len() && t == text { s.start = None; } continue }
+                let cur = s.cur;
+                for (i, st) in s.stops.iter_mut().enumerate() { for r in st.ranges.iter_mut() { adjust(r, e.start_byte, e.old_end_byte, e.new_end_byte, i == cur); } }
+            }
+            if let Some(o) = s.outer.as_deref_mut() { follow(o, ev); }
         }
+        follow(s, ev);
         self.snip_deco(cx);
-    }
-    /// The text changed: a snippet just picked in completion starts its places.
-    pub fn snip_changed(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(p) = self.gx.snip.providers.get(path).cloned() else { return };
-        if p.pending.borrow().is_empty() { return }
-        let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) else { return };
-        let (cur, text) = { let s = st.read(cx); (s.cursor(), s.text().clone()) };
-        let full = text.to_string();
-        let found = p.pending.borrow().iter().find(|e| !e.text.is_empty() && cur >= e.text.len() && full.is_char_boundary(cur - e.text.len()) && full.get(cur - e.text.len()..cur) == Some(e.text.as_str())).cloned();
-        let Some(e) = found else { return };
-        p.pending.borrow_mut().clear();
-        let base = cur - e.text.len();
-        let stops: Vec<Stop> = e.stops.into_iter().map(|s| Stop { ranges: s.ranges.into_iter().map(|r| r.start + base..r.end + base).collect(), ..s }).collect();
-        let path = path.to_string();
-        // (after the editor's own update: its completion is still finishing)
-        let ws = cx.weak_entity();
-        cx.defer(move |cx| { let Some(win) = cx.windows().first().copied() else { return }; let _ = win.update(cx, |_, window, cx| { let _ = ws.update(cx, |w, cx| w.snip_start(&path, &st, stops, None, window, cx)); }); });
     }
     /// Pick one of the current place's choices.
     pub fn snip_choose(&mut self, choice: &str, window: &mut Window, cx: &mut Context<Self>) {

@@ -52,6 +52,7 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
 pub fn local_taken(dir: &str, names: &[String]) -> Vec<String> { names.iter().filter(|n| Path::new(dir).join(n).exists()).cloned().collect() }
 
 /// Every file and folder under `srcs`: (path, relative path from the source's parent, is folder, size).
+/// A source that is a link itself is what it points to, under its own name; links inside a folder are not followed (`links_in`).
 pub fn walk(srcs: &[String]) -> Vec<(String, String, bool, u64)> {
     let mut out = vec![];
     fn go(p: &Path, rel: String, out: &mut Vec<(String, String, bool, u64)>) {
@@ -59,9 +60,19 @@ pub fn walk(srcs: &[String]) -> Vec<(String, String, bool, u64)> {
         if m.is_dir() { out.push((p.to_string_lossy().to_string(), rel.clone(), true, 0)); if let Ok(rd) = std::fs::read_dir(p) { let mut v: Vec<_> = rd.flatten().collect(); v.sort_by_key(|e| e.file_name()); for e in v { go(&e.path(), format!("{rel}/{}", e.file_name().to_string_lossy()), out); } } }
         else if m.is_file() { out.push((p.to_string_lossy().to_string(), rel, false, m.len())); }
     }
-    for s in srcs { go(Path::new(s), base(s), &mut out); }
+    for s in srcs {
+        let real = if Path::new(s).is_symlink() { std::fs::canonicalize(s).ok() } else { None }; let at = out.len(); go(real.as_deref().unwrap_or(Path::new(s)), base(s), &mut out);
+        if let Some(r) = real { let r = r.to_string_lossy().to_string(); for x in &mut out[at..] { if let Some(rest) = x.0.strip_prefix(&r) { x.0 = format!("{s}{rest}"); } } }
+    }
     out
 }
+/// How many links are inside the folders of `srcs`: what a transfer to another machine leaves out (they name places of this one).
+pub fn links_in(srcs: &[String]) -> usize {
+    fn go(p: &Path) -> usize { std::fs::read_dir(p).map(|d| d.flatten().map(|e| match e.file_type() { Ok(t) if t.is_symlink() => 1, Ok(t) if t.is_dir() => go(&e.path()), _ => 0 }).sum()).unwrap_or(0) }
+    srcs.iter().filter(|s| Path::new(s).is_dir()).map(|s| go(Path::new(s))).sum()
+}
+/// … in words, "" for none.
+pub fn links_said(n: usize) -> String { match n { 0 => String::new(), 1 => "1 link inside was left out".into(), n => format!("{n} links inside were left out") } }
 
 // ---------------------------------------------------------------- new, rename, trash (here; `op` below does the other Mac)
 
@@ -238,6 +249,7 @@ pub fn host_call(a: &Value) -> Result<Value, String> {
             let srcs: Vec<(String, Option<String>)> = serde_json::from_value(a["srcs"].clone()).map_err(|e| e.to_string())?;
             json!(local_put(&srcs, a["dir"].as_str().unwrap_or(""), a["move"].as_bool().unwrap_or(false))?)
         }
+        "links" => { let ps: Vec<String> = serde_json::from_value(a["paths"].clone()).unwrap_or_default(); json!(links_in(&ps)) }
         "dirs" => json!(dirs(a["root"].as_str().unwrap_or(""))),
         "new_file" => { let p = a["path"].as_str().unwrap_or(""); new_file(p)?;
             // (0.9.1) a new Go file starts with its package line (made here, from the files next to it)
@@ -255,7 +267,9 @@ pub fn host_call(a: &Value) -> Result<Value, String> {
 // ---------------------------------------------------------------- between this Mac and the other one
 
 /// Send this Mac's files into a folder of the other Mac (`dir` is a tern:// path), each under its chosen name.
-pub fn upload(srcs: &[(String, Option<String>)], dir: &str, progress: &dyn Fn(u64, u64)) -> Result<usize, String> {
+pub fn upload(srcs: &[(String, Option<String>)], dir: &str, progress: &dyn Fn(u64, u64)) -> Result<usize, String> { upload_until(srcs, dir, progress, &|| false) }
+/// … until `stop` says so (what is there then stays: the caller takes it away).
+pub fn upload_until(srcs: &[(String, Option<String>)], dir: &str, progress: &dyn Fn(u64, u64), stop: &dyn Fn() -> bool) -> Result<usize, String> {
     let b64 = base64::engine::general_purpose::STANDARD;
     let (_, hdir) = super::remote::split(dir).ok_or("not a folder of another machine")?;
     let plan: Vec<(String, String, Option<String>)> = srcs.iter().map(|(s, n)| (s.clone(), base(s), n.clone())).collect();
@@ -264,6 +278,7 @@ pub fn upload(srcs: &[(String, Option<String>)], dir: &str, progress: &dyn Fn(u6
     let mut done = 0u64; let mut n = 0;
     for (src, _, name) in &plan {
         let Some(name) = name else { continue };
+        if !all.iter().any(|x| x.0 == *src) { return Err(format!("{}: not found", base(src))) }
         // replace: the old one goes first
         super::remote::call(dir, "fs", json!({"op": "remove", "path": format!("{hdir}/{name}")}))?;
         let top = base(src);
@@ -277,6 +292,7 @@ pub fn upload(srcs: &[(String, Option<String>)], dir: &str, progress: &dyn Fn(u6
                 use std::io::Read;
                 let k = f.read(&mut buf).map_err(|e| e.to_string())?;
                 if k == 0 && !first { break }
+                if stop() { return Err("Stopped".into()) }
                 super::remote::call(dir, "fs", json!({"op": "put", "path": to, "data": b64.encode(&buf[..k]), "append": !first}))?;
                 first = false; done += k as u64; progress(done, total);
                 if k == 0 { break }
@@ -377,8 +393,17 @@ pub fn taken(dir: &str, names: &[String]) -> Result<Vec<String>, String> {
 fn remove_remote(srcs: &[(String, Option<String>)]) {
     for (s, n) in srcs { if n.is_some() { let _ = super::remote::call(s, "fs", json!({"op": "remove", "path": super::remote::split(s).map(|x| x.1).unwrap_or("")})); } }
 }
+/// How many links a transfer of these into `dir` leaves out: none on the same machine.
+pub fn left_out(srcs: &[(String, Option<String>)], dir: &str) -> usize {
+    let on = |p: &str| super::remote::split(p).map(|x| x.0.to_string()); let paths: Vec<String> = srcs.iter().filter(|s| s.1.is_some()).map(|s| s.0.clone()).collect();
+    let Some(first) = paths.first() else { return 0 }; if on(first) == on(dir) { return 0 }
+    // (a machine with an older Tern does not know)
+    if on(first).is_none() { links_in(&paths) } else { op(first, json!({"op": "links", "paths": paths})).ok().and_then(|v| v.as_u64()).unwrap_or(0) as usize }
+}
 pub fn put(srcs: &[(String, Option<String>)], dir: &str, mv: bool, progress: &dyn Fn(u64, u64)) -> Result<usize, String> {
     let remote_dst = super::remote::is_remote(dir);
+    // (what does not arrive is never taken away here)
+    if mv && left_out(srcs, dir) > 0 { return Err("Not moved: a link inside cannot go to another machine. Copy it instead".into()) }
     let remote_src = srcs.first().is_some_and(|s| super::remote::is_remote(&s.0));
     match (remote_src, remote_dst) {
         (false, false) => local_put(srcs, dir, mv),

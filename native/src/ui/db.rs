@@ -243,6 +243,15 @@ impl Workspace {
     pub fn db_shown(&self) -> Option<String> { let v = self.db_visible(); self.db.active.clone().filter(|a| v.iter().any(|t| &t.id == a)).or_else(|| v.last().map(|t| t.id.clone())) }
     /// Nothing to show in the middle: no tab of this project, or the tabs hidden.
     pub fn db_mid_empty(&self) -> bool { self.db.hide_tabs || self.db_visible().is_empty() }
+    /// ⌘F here: the console's own search, a table's filter, else the tables' search.
+    pub(crate) fn db_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = if self.db_mid_empty() { None } else { self.db_shown().and_then(|id| self.db.tabs.iter().find(|t| t.id == id)) };
+        match tab.map(|t| (t.editor.clone(), t.filter.clone())) {
+            Some((Some(e), _)) => { e.update(cx, |s, cx| s.focus(window, cx)); window.dispatch_action(Box::new(gpui_component::input::Search), cx); }
+            Some((_, Some(f))) => f.update(cx, |s, cx| s.focus(window, cx)),
+            _ => if let Some(s) = self.db.search.clone() { s.update(cx, |s, cx| s.focus(window, cx)) },
+        }
+    }
     pub fn open_db(&mut self, cx: &mut Context<Self>) { self.center = crate::ui::shell::Center::Database; cx.notify(); }
     /// (0.11.1) Connections the project names elsewhere that are not here yet (local projects; read when asked, cheap).
     fn db_found_list(&self) -> Vec<(String, DbConn)> {
@@ -534,6 +543,8 @@ impl Workspace {
         if let (["web", "console", _], Ok(v)) = (parts.as_slice(), &r) { if v["k"] == "focus" { window.blur(cx); return } }
         if let (["web", "req", n], Ok(v)) = (parts.as_slice(), &r) { if v["tool"].as_str().is_some_and(|t| t.starts_with("tern_")) { if let Ok(n) = n.parse() { self.tern_request(n, v.clone(), window, cx); } return } if let Ok(n) = n.parse() { self.web_request(n, v.clone(), window, cx); } return }
         if parts.first() == Some(&"web") { self.on_web(&parts[1..], r, cx); return }
+        if let ["termdrop", id] = parts[..] { self.on_term_drop(id, r, cx); return }
+        if parts.first() == Some(&"attach") { self.on_attach(&parts[1..], r, cx); return }
         if parts.first() == Some(&"files") { self.on_files(&parts[1..], r, cx); return }
         // (0.14.0) completion's names
         if parts.first().is_some_and(|p| matches!(*p, "acdbs" | "actables" | "accols" | "acrout")) { self.db_on_complete_load(&parts, r); return }
@@ -776,7 +787,8 @@ impl Workspace {
                     .child(mini(format!("dbc-rb-{ci}"), "Roll back", false).on_click(cx.listener(move |w, _, _, cx| w.db_commit(&k1, false, cx))))
                     .child(mini(format!("dbc-commit-{ci}"), "Commit", true).on_click(cx.listener(move |w, _, _, cx| w.db_commit(&k2, true, cx)))).into_any_element()
             }
-            DbRow::Failed(_) => { let e = dbs?.as_ref().err()?; div().pl(px(26.)).pr(px(8.)).py(px(4.)).text_size(px(12.)).text_color(t.red).child(e.clone()).into_any_element() }
+            DbRow::Failed(_) => { let e = dbs?.as_ref().err()?; let id = c.id.clone();
+                div().pl(px(26.)).pr(px(8.)).py(px(4.)).flex().flex_col().items_start().gap(px(5.)).text_size(px(12.)).text_color(t.red).child(e.clone()).children(self.db_install(t, "db-install", &c.id, e, cx, move |w, _, cx| w.db_connect_again(&id, cx))).into_any_element() }
             DbRow::Database(ci, di) => {
                 let d = dbs?.as_ref().ok()?.get(di)?;
                     let k = key(&c.id, d); let dopen = self.db.expanded.contains(&k);
@@ -857,6 +869,14 @@ impl Workspace {
         if let Some(ed) = self.db.tabs.iter().find(|t| t.id == id).and_then(|t| t.editor.clone()) { ed.update(cx, |s, cx| s.focus(window, cx)); }
     }
     /// Reload a connection's databases and the tables of the databases that are open.
+    /// (0.18.2) Install next to an error of a connection whose type needs a tool that is not there; then `again`.
+    fn db_install(&self, t: &Theme, id: &str, conn: &str, err: &str, cx: &mut Context<Self>, again: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + Clone + 'static) -> Option<AnyElement> {
+        crate::core::installs::wanted(err)?; let root = self.db_conn(conn).filter(|c| c.from_here).map_or_else(|| self.db_root(), |_| String::new());
+        self.inst_button(t, id, err, &root, cx, again)
+    }
+    /// The project's machine, when that is another one ("": this device).
+    fn db_root(&self) -> String { self.project().map(|p| p.root.clone()).filter(|r| crate::core::remote::is_remote(r)).unwrap_or_default() }
+    fn db_connect_again(&mut self, conn: &str, cx: &mut Context<Self>) { self.db.databases.remove(conn); self.db.busy.insert(conn.to_string()); self.db_req(format!("dbs\u{1}{conn}"), conn, DbOp::Connect); self.redraw(VIEW, cx); }
     fn db_refresh(&mut self, conn: &str, cx: &mut Context<Self>) {
         // (0.14.0) completion's names too, and table lists of databases that are not open (read again when needed)
         self.db_forget_names(conn);
@@ -924,7 +944,9 @@ impl Workspace {
                 .child(div().flex_1().min_w_0().child(format!("{} change{} not committed{}", tx.1, if tx.1 == 1 { "" } else { "s" }, cfg.as_ref().map(|c| format!(" on {}", c.name)).unwrap_or_default())))
                 .child(b("db-rollback".into(), "Roll back").on_click(cx.listener(move |w, _, _, cx| w.db_commit(&c1, false, cx))))
                 .child(div().id("db-commit").relative().child(probe("db-commit")).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child("Commit").on_click(cx.listener(move |w, _, _, cx| w.db_commit(&c2, true, cx)))) });
-        let msg = tab.msg.clone().map(|(m, err)| div().flex_none().px(px(12.)).py(px(5.)).border_b_1().border_color(t.bd).text_size(px(12.5)).font_family(MONO).text_color(if err { t.red } else { t.mu }).child(m));
+        let (conn, again) = (tab.conn.clone(), id.clone());
+        let msg = tab.msg.clone().map(|(m, err)| div().flex_none().px(px(12.)).py(px(5.)).border_b_1().border_color(t.bd).flex().flex_wrap().items_center().gap(px(8.)).text_size(px(12.5)).font_family(MONO).text_color(if err { t.red } else { t.mu }).child(div().max_w_full().child(m.clone()))
+            .children(err.then(|| self.db_install(t, "db-msg-install", &conn, &m, cx, move |w, _, cx| if w.db.tabs.iter().any(|t| t.id == again && matches!(t.kind, TabKind::Console { .. })) { w.db_run(&again, cx) })).flatten()));
         match &tab.kind {
             TabKind::Table { db, table } => {
                 let (id1, id2, id3, id4, id5) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
@@ -1058,7 +1080,8 @@ impl Workspace {
     fn db_grid(&mut self, t: &Theme, tab: &str, editable: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(x) = self.db.tabs.iter().find(|x| x.id == tab) else { return div().into_any_element() };
         let rows = match &x.rows { None => return div().flex_1().flex().items_center().justify_center().text_color(t.mu).text_size(px(13.)).child(if x.loading { "Loading…" } else { "Run a statement to see its result here" }).into_any_element(),
-            Some(Err(e)) => return div().flex_1().p(px(14.)).text_color(t.red).text_size(px(13.)).child(e.clone()).into_any_element(),
+            Some(Err(e)) => { let (e, conn, id) = (e.clone(), x.conn.clone(), tab.to_string());
+                return div().flex_1().p(px(14.)).flex().flex_col().items_start().gap(px(8.)).text_color(t.red).text_size(px(13.)).child(e.clone()).children(self.db_install(t, "db-tab-install", &conn, &e, cx, move |w, _, cx| w.db_reload(&id, cx))).into_any_element() }
             Some(Ok(r)) => r.clone() };
         if rows.cols.is_empty() { return div().flex_1().into_any_element() }
         // column widths from the name and the first rows
@@ -1219,10 +1242,10 @@ impl Workspace {
         let remote = crate::core::db::ops::runs_remote(&root, &tcfg);
         if remote {
             let (r2, c2) = (root.clone(), tcfg.clone());
-            std::thread::spawn(move || { let _ = crate::core::remote::call(&r2, "db", serde_json::json!({"cfg": c2, "req": DbOp::SetPassword { password: pass }}));
-                if !ssh_pass.is_empty() { let _ = crate::core::remote::call(&r2, "db", serde_json::json!({"cfg": c2, "req": DbOp::SetSshPassword { password: ssh_pass }})); }
-                let r = crate::core::remote::call(&r2, "db", serde_json::json!({"cfg": c2, "req": DbOp::Connect}));
-                let _ = crate::core::remote::call(&r2, "db", serde_json::json!({"cfg": c2, "req": DbOp::Disconnect})); let _ = crate::core::remote::call(&r2, "db", serde_json::json!({"cfg": c2, "req": DbOp::SetPassword { password: String::new() }})); let _ = crate::core::remote::call(&r2, "db", serde_json::json!({"cfg": c2, "req": DbOp::SetSshPassword { password: String::new() }}));
+            std::thread::spawn(move || { let _ = crate::core::db::ops::call_there(&r2, &c2, &DbOp::SetPassword { password: pass });
+                if !ssh_pass.is_empty() { let _ = crate::core::db::ops::call_there(&r2, &c2, &DbOp::SetSshPassword { password: ssh_pass }); }
+                let r = crate::core::db::ops::call_there(&r2, &c2, &DbOp::Connect);
+                let _ = crate::core::db::ops::call_there(&r2, &c2, &DbOp::Disconnect); let _ = crate::core::db::ops::call_there(&r2, &c2, &DbOp::SetPassword { password: String::new() }); let _ = crate::core::db::ops::call_there(&r2, &c2, &DbOp::SetSshPassword { password: String::new() });
                 crate::core::remote::emit_db("test".into(), r); });
         } else {
             let sk = format!("{id}#ssh");
@@ -1510,6 +1533,7 @@ impl Workspace {
                     ))
             .child(div().flex_none().flex().flex_wrap().items_center().gap(px(8.)).px(px(16.)).py(px(10.)).border_t_1().border_color(t.bd)
                 .child(div().relative().child(probe("dbdlg-test-result")).flex_1().min_w(px(160.)).text_size(px(12.5)).text_color(match &test { Some(Ok(_)) => t.green, Some(Err(_)) => t.red, None => t.fa }).child(if testing { self.db.setup.get("test").cloned().unwrap_or_else(|| "Testing…".to_string()) } else { match &test { Some(Ok(s)) => s.clone(), Some(Err(e)) => e.clone(), None => String::new() } }))
+                .children(match &test { Some(Err(e)) if !testing => { let root = if self.db.dlg.as_ref().is_some_and(|d| d.from_here) { String::new() } else { self.db_root() }; self.inst_button(t, "dbdlg-install", e, &root, cx, |w, _, cx| if w.db.dlg.is_some() { w.db_dlg_test(cx) }) } _ => None })
                 .when(editing, |d| d.child(div().id("dbdlg-delete").relative().child(probe("dbdlg-delete")).child(ghost(t).text_color(t.red).child("Remove")).on_click(cx.listener(|w, _, _, cx| w.db_dlg_delete(cx)))))
                 // (0.11.1) a connection kept on another machine: a copy kept on this device (its password is typed again here)
                 .when(editing && remote_project && !(global && from_here), |d| d.child(div().id("dbdlg-copy").relative().child(probe("dbdlg-copy")).child(ghost(t).child("Copy to this device")).on_click(cx.listener(|w, _, _, cx| w.db_dlg_copy_here(cx)))))

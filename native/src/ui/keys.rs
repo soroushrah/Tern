@@ -53,7 +53,7 @@ const WEB_KEYS: [(&str, WebCmd); 6] = [("meta+t", WebCmd::NewTab), ("meta+l", We
 /// commands (Go to Line, Replace) never reach it there: they act only in a code editor, and the web view's binding
 /// (webpanel::bind_keys) takes the key. None: the shortcut runs.
 pub fn web_key(combo: &str, action: &str, page_shown: bool) -> Option<WebCmd> {
-    if !page_shown || crate::ui::actions::EDITOR_IDS.contains(&action) { return None }
+    if !page_shown || crate::ui::actions::of_editor(action) { return None }
     WEB_KEYS.iter().find(|w| w.0 == combo).map(|w| w.1.clone())
 }
 
@@ -77,11 +77,14 @@ pub fn combo_of(k: &gpui_kit::Keystroke) -> String {
     let key = k.key.to_lowercase(); p.push(&key); keymap::canon(&p.join("+"))
 }
 
+/// The two JetBrains presets (double ⌥ and ⌥⇧-click add cursors in both).
+fn jetbrains_keys(preset: &str) -> bool { preset.starts_with("jetbrains") }
+
 impl Workspace {
     /// Set up the key handling of the window (from Workspace::new).
     pub fn keys_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         CMD_CLICK_CURSOR.with(|c| c.set(self.saved.settings.cmd_click_cursor));
-        ALT_SHIFT_CURSOR.with(|c| c.set(self.saved.settings.preset() == "jetbrains"));
+        ALT_SHIFT_CURSOR.with(|c| c.set(jetbrains_keys(self.saved.settings.preset())));
         if self.saved.settings.keymap_welcome { self.keys.welcome = true; self.keys.found = keyimport::detect(&keyimport::editors_home()); }
         // a chord's first key: say that Tern waits for the next one
         cx.observe_pending_input(window, |w: &mut Workspace, window, cx| {
@@ -107,7 +110,7 @@ impl Workspace {
             // double ⌥ held, then ↑ / ↓: a cursor above / below (in the JetBrains preset)
             let (tap, clean, armed) = ALT.with(|a| a.get());
             let arrow = m.alt && !m.control && !m.platform && !m.shift && (k.key == "up" || k.key == "down");
-            if armed && arrow && ws.read(cx).saved.settings.preset() == "jetbrains" && ev.context_stack.iter().any(|x| x.contains("Input")) {
+            if armed && arrow && jetbrains_keys(ws.read(cx).saved.settings.preset()) && ev.context_stack.iter().any(|x| x.contains("Input")) {
                 if let Ok(a) = cx.build_action(if k.key == "up" { "input::AddCursorAbove" } else { "input::AddCursorBelow" }, None) { window.dispatch_action(a, cx); }
                 cx.stop_propagation(); return
             }
@@ -141,7 +144,7 @@ impl Workspace {
     /// Use the keys of a preset (your own changes stay on top of it).
     pub fn set_preset(&mut self, id: &'static str, cx: &mut Context<Self>) {
         self.saved.settings.keymap_preset = Some(id.to_string());
-        ALT_SHIFT_CURSOR.with(|c| c.set(id == "jetbrains"));
+        ALT_SHIFT_CURSOR.with(|c| c.set(jetbrains_keys(id)));
         self.apply_shortcuts(cx);
         self.flash(&format!("{} keys", keymap::preset_name(id)), cx);
     }
@@ -169,6 +172,9 @@ impl Workspace {
                 // (another preset was picked meanwhile: these keys were for the old one)
                 if w.saved.settings.preset() != preset { cx.notify(); return }
                 if let Ok(r) = &r {
+                    // (a keymap built on the other of the two presets: that one, and what an earlier import had to list one by one is in it)
+                    if let Some(p) = r.preset { w.set_preset(p, cx); if w.keys.chosen.is_some() { w.keys.chosen = Some(p); } }
+                    let set = keymap::build_for(w.saved.settings.preset(), &Default::default()); w.saved.settings.shortcuts.retain(|id, ks| !set.iter().any(|a| a.id == id && a.keys == *ks));
                     for (id, ks) in &r.overrides { w.saved.settings.shortcuts.insert(id.clone(), ks.clone()); }
                     w.apply_shortcuts(cx);
                     w.flash(&format!("Imported {} shortcut{} from {}", r.mapped, if r.mapped == 1 { "" } else { "s" }, r.from), cx);
@@ -250,7 +256,7 @@ impl Workspace {
         Some(match r {
             Err(e) => div().relative().child(probe("kw-import-err")).text_size(px(13.)).text_color(t.amber).child(e.clone()).into_any_element(),
             Ok(r) => div().flex().flex_col().gap(px(4.)).text_size(px(13.))
-                .child(div().relative().child(probe("kw-imported")).child(format!("Imported {} shortcut{} from {}.", r.mapped, if r.mapped == 1 { "" } else { "s" }, r.from)))
+                .child(div().relative().child(probe("kw-imported")).child(r.preset.map(|p| format!("{} is on. ", keymap::preset_name(p))).unwrap_or_default() + &format!("Imported {} shortcut{} from {}.", r.mapped, if r.mapped == 1 { "" } else { "s" }, r.from)))
                 .when(!r.skipped.is_empty(), |d| d.child(div().relative().child(probe("kw-skipped")).text_color(t.mu).child(format!("Could not map (no Tern action yet): {}", r.skipped.join(", ")))))
                 .into_any_element(),
         })
@@ -281,8 +287,7 @@ impl Workspace {
         // the preset's own keys, made once per preset (each row compares with them)
         if self.keys.preset_map.as_ref().is_none_or(|m| m.0 != preset) { self.keys.preset_map = Some((preset, keymap::build_for(preset, &Default::default()))); }
         let preset_map = self.keys.preset_map.as_ref().map(|m| m.1.clone()).unwrap_or_default();
-        let mut presets = div().flex().flex_wrap().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2);
-        for (id, name, _) in keymap::PRESETS { let pid: &'static str = id; presets = presets.child(seg_btn(format!("kp-{id}"), name, preset == *id).on_click(cx.listener(move |w, _, _, cx| w.set_preset(pid, cx)))); }
+        let presets = self.dropdown(t, "kp-set", preset, keymap::PRESETS.iter().map(|(id, name, _)| crate::ui::dropdown::item(*id, *name)).collect(), "", cx, |w, v, cx| w.set_preset(keymap::preset_id(Some(&v)), cx));
         let cmd_cursor = self.saved.settings.cmd_click_cursor;
         let by_key = self.keys.by_key.clone();
         let mut col = div().flex().flex_col()
@@ -320,7 +325,7 @@ impl Workspace {
                 if !a.keys.contains(&k) { if let Some(o) = self.keymap.iter().find(|o| o.keys.contains(&k)) { notes.push(format!("{}'s {} is now “{}”'s", keymap::preset_name(preset), keymap::label(&k), o.title)); } }
             }
             for k in &a.keys {
-                if WEB_KEYS.iter().any(|(w, _)| w == k) && !crate::ui::actions::EDITOR_IDS.contains(&a.id) { notes.push(format!("{} in the web view stays the browser's", keymap::label(k))); }
+                if WEB_KEYS.iter().any(|(w, _)| w == k) && !crate::ui::actions::of_editor(a.id) { notes.push(format!("{} in the web view stays the browser's", keymap::label(k))); }
                 if k == "ctrl+space" { notes.push("⌃Space also switches keyboard layouts when there are two of them (System Settings → Keyboard → Shortcuts → Input Sources)".into()); }
                 if keymap::reserved(k).is_some() { notes.push(format!("{} is also macOS's", keymap::label(k))); }
             }
@@ -376,7 +381,7 @@ mod tests {
             for (combo, cmd) in WEB_KEYS.iter() {
                 let holder = m.iter().find(|a| a.keys.iter().any(|k| k == combo));
                 match holder {
-                    Some(a) if !crate::ui::actions::EDITOR_IDS.contains(&a.id) => {
+                    Some(a) if !crate::ui::actions::of_editor(a.id) => {
                         assert_eq!(web_key(combo, a.id, true), Some(cmd.clone()), "{name}: {combo} ({}) in the web view", a.id);
                         assert_eq!(web_key(combo, a.id, false), None, "{name}: {combo} without a page is {}", a.id);
                     }

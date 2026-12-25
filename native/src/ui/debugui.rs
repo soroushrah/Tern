@@ -389,6 +389,7 @@ impl Workspace {
     fn debug_cmd_then(&mut self, op: &str, args: Value, cx: &mut Context<Self>, then: impl FnOnce(&mut Workspace, &Result<Value, String>, &mut Context<Workspace>) + 'static) {
         let Some(root) = self.dbg_root() else { return };
         let (r, o) = (root.clone(), op.to_string());
+        let again = (op == "start").then(|| args.clone());
         let task = cx.background_executor().spawn(async move { dap::call_any(&r, &o, args) });
         let there = self.machine_name(&root);
         cx.spawn(async move |w, cx| {
@@ -399,7 +400,7 @@ impl Workspace {
                 match &got {
                     Ok(v) if v["rev"].is_u64() => { if let Ok(st) = serde_json::from_value::<State>(v.clone()) { w.dbg.err = None; w.debug_apply(&root, st, cx); } }
                     Ok(_) => { w.dbg.err = None; w.debug_fetch(&root, cx); }
-                    Err(e) => { w.dbg.err = Some(e.clone()); w.flash(&e.chars().take(160).collect::<String>(), cx); }
+                    Err(e) => { w.dbg.err = Some(e.clone()); if again.is_none_or(|a| !w.tool_missing(&root, e, false, move |w, _, cx| w.debug_cmd("start", a, cx), cx)) { w.flash(&e.chars().take(160).collect::<String>(), cx); } }
                 }
                 w.redraw(DEBUG.and(CENTER).and(BARS), cx);
             });
@@ -426,7 +427,7 @@ impl Workspace {
         let (line, sel) = file.as_ref().and_then(|f| self.editors.docs.get(f)).map(|d| { let s = d.state.read(cx); (Some(s.cursor_position().line + 1), Some(s.selected_value().to_string()).filter(|x| !x.is_empty())) }).unwrap_or((None, None));
         let name = name.or_else(|| self.debug_config_name());
         self.dbg.shown = true; self.dbg.picker = false; self.dbg.tab = "debugger";
-        self.editors.save_all(cx);
+        self.save_open(cx);
         // (0.9.1) a Java configuration: the Java helper starts its debugger first (debug_start_java)
         let cfg = self.dbg.configs.get(&p.root).and_then(|c| c.1.iter().find(|x| Some(&x.name) == name.as_ref()).or(if name.is_none() { c.1.first() } else { None }).map(|x| x.json.clone()));
         if let Some(cfg) = cfg.filter(|c| c["type"] == "java") { self.debug_start_java(cfg, file, cx); return }
@@ -442,8 +443,8 @@ impl Workspace {
         let r = root.clone();
         let setup = cx.background_executor().spawn(async move { dap::call_any(&r, "java_setup", json!({})) });
         let Some((key, srv)) = self.lsp.running(&root).into_iter().find(|(_, s)| s.group == "java") else {
-            // (set up now, so the helper starts with it)
-            cx.spawn(async move |_, _| { let _ = setup.await; }).detach();
+            // (set up now, so the helper starts with it; asked first)
+            cx.spawn(async move |w, cx| { if let Err(e) = setup.await { let _ = w.update(cx, |w, cx| w.tool_missing(&root, &e, false, |_, _, _| {}, cx)); } }).detach();
             self.flash("Java debugging uses the Java helper (Eclipse JDT LS): open a Java file of the project, wait until it is ready, then start again", cx);
             return
         };
@@ -469,7 +470,7 @@ impl Workspace {
                     w.flash("The Java helper restarts with the debugger (java-debug): start debugging again when it is ready", cx);
                     crate::ui::shell::with_ws(cx, move |w, window, cx| w.restart_helper(&key, window, cx));
                 }
-                Err(e) => { w.dbg.err = Some(e.clone()); w.flash(&e.chars().take(200).collect::<String>(), cx); }
+                Err(e) => { w.dbg.err = Some(e.clone()); let (c, f) = (cfg.clone(), file.clone()); if !w.tool_missing(&root, &e, false, move |w, _, cx| w.debug_start_java(c, f, cx), cx) { w.flash(&e.chars().take(200).collect::<String>(), cx); } }
             });
         }).detach();
     }
@@ -485,7 +486,7 @@ impl Workspace {
             "Pause" => if active && !stopped { self.debug_cmd("pause", json!({}), cx) } else { self.flash(if stopped { "Already paused" } else { "Not debugging" }, cx) },
             "StepOver" | "StepInto" | "StepOut" => if stopped { self.debug_cmd(match id { "StepOver" => "next", "StepInto" => "stepIn", _ => "stepOut" }, json!({}), cx) } else { self.flash("Steps work while the program is paused", cx) },
             "Stop" => if active { self.debug_cmd("stop", json!({}), cx) } else { self.flash("Not debugging", cx) },
-            "Rerun" => { self.dbg.shown = true; self.editors.save_all(cx); let file = self.project().and_then(|p| p.active.clone()); self.debug_cmd("restart", json!({"file": file}), cx) }
+            "Rerun" => { self.dbg.shown = true; self.save_open(cx); let file = self.project().and_then(|p| p.active.clone()); self.debug_cmd("restart", json!({"file": file}), cx) }
             "ToggleLineBreakpoint" => {
                 let Some(p) = self.project() else { return };
                 let Some(path) = p.active.clone() else { return };
@@ -545,7 +546,7 @@ impl Workspace {
         let hit = mk("Hit count, e.g. 3 or >= 5", &b.hit, window, cx);
         let log = mk("Log message, e.g. x is {x} (logs instead of stopping)", &b.log, window, cx);
         let f = match focus { "log" => log.clone(), "hit" => hit.clone(), _ => cond.clone() };
-        f.update(cx, |s, cx| s.focus(window, cx));
+        self.kb_keep(window, cx); f.update(cx, |s, cx| s.focus(window, cx));
         for i in [&cond, &hit, &log] { self.dbg.subs.push(cx.subscribe(i, |w: &mut Workspace, _, ev: &InputEvent, cx| if let InputEvent::PressEnter { .. } = ev { w.debug_edit_save(cx); })); }
         self.dbg.edit = Some(BpEdit { path: path.to_string(), line, at, cond, hit, log });
         self.dbg.menu = None; self.redraw(DEBUG.and(CENTER).and(BARS), cx);
@@ -676,8 +677,8 @@ impl Workspace {
             let ad = a.adapter.clone();
             panel = panel.child(div().id("dbg-ask").relative().child(probe("dbg-ask")).flex_none().flex().flex_wrap().items_center().gap(px(10.)).px(px(14.)).py(px(8.)).border_b_1().border_color(t.bd).bg(t.clay.opacity(0.08)).text_size(px(13.))
                 .child(div().flex_1().min_w(px(160.)).child(format!("{}{}", a.text, if crate::core::remote::is_remote(&root) { " (on the other machine)" } else { "" })))
-                .child(primary(t).id("dbg-ask-ok").relative().child(probe("dbg-ask-ok")).child("Set Up").on_click(cx.listener(move |w, _, _, cx| { let f = w.project().and_then(|p| p.active.clone()); w.debug_cmd("install_ok", json!({"adapter": ad, "file": f}), cx); })))
-                .child(ghost(t).id("dbg-ask-no").child("Not Now").on_click(cx.listener(|w, _, _, cx| w.debug_cmd("install_no", json!({}), cx)))));
+                .child(primary(t).id("dbg-ask-ok").relative().child(probe("dbg-ask-ok")).child("Install").on_click(cx.listener(move |w, _, _, cx| { let f = w.project().and_then(|p| p.active.clone()); w.debug_cmd("install_ok", json!({"adapter": ad, "file": f}), cx); })))
+                .child(ghost(t).id("dbg-ask-no").child("Not now").on_click(cx.listener(|w, _, _, cx| w.debug_cmd("install_no", json!({}), cx)))));
         }
         panel = panel.child(body);
         if self.dbg.picker { panel = panel.child(self.debug_picker(t, &root, window, cx)); }

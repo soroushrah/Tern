@@ -30,20 +30,17 @@ const PLACES: &[(&str, &str)] = &[
     ("src/core/db/found.rs", "DataGrip's `.idea/dataSources.xml` and DBeaver's `"), ("src/core/db/found.rs", "DataGrip (and every JetBrains IDE): one data source per"), ("src/core/db/found.rs", "DBeaver: \"connections\""),
     ("src/core/db/found.rs", "DataGrip's data sources and DBeaver's connections"), ("src/ui/db.rs", "(.env, DataGrip, DBeaver)"), ("src/ui/db.rs", "From .env, DataGrip or DBeaver"), ("manual/databases.md", "DataGrip's `.idea/dataSources.xml`, DBeaver's `"),
     // Settings → Shortcuts, the card of the first start and the import: the editor a person comes from
-    ("manual/settings.md", "\"Keys of\": VS Code / JetBrains / Sublime Text / Zed / Tern classic."), ("manual/settings.md", "A new install starts with VS Code (and asks"), ("manual/settings.md", "JetBrains (IntelliJ / PhpStorm macOS keymap)"),
+    ("manual/settings.md", "VS Code / JetBrains / JetBrains Classic / Sublime Text / Zed / Tern classic."), ("manual/settings.md", "A new install starts with VS Code (and asks"), ("manual/settings.md", "JetBrains (IntelliJ / PhpStorm macOS keymap)"),
     ("manual/settings.md", "Zed: VS Code's keys with Zed's own ⇧F12"), ("manual/settings.md", "In VS Code, JetBrains, Sublime Text and Zed, Toggle Claude Panel is ⌘Esc"), ("manual/settings.md", "(default; VS Code, JetBrains and Zed do so)"),
-    ("manual/settings.md", "\"Add a cursor (Sublime Text)\""), ("manual/settings.md", "It lists VS Code, JetBrains, Sublime Text, Zed and Tern classic with three of each one's keys"),
+    ("manual/settings.md", "\"Add a cursor (Sublime Text)\""), ("manual/settings.md", "It lists VS Code, JetBrains, JetBrains Classic, Sublime Text, Zed and Tern classic with three of each one's keys"),
     ("manual/settings.md", "(VS Code or Cursor: ~/Library/Application Support/Code or Cursor; JetBrains: ~/Library/Application Support/JetBrains/<product>; Sublime Text: ~/Library/Application Support/Sublime Text; Zed: ~/"),
     ("manual/settings.md", "\"Not now (keep VS Code)\""), ("manual/settings.md", "VS Code / Cursor `User/keybindings.json`"), ("manual/settings.md", "the JetBrains product used last"), ("manual/settings.md", "Sublime Text's `Packages/User/Default (OSX).sublime-keymap`"), ("manual/settings.md", "Zed's `keymap.json`"),
-    ("manual/settings.md", "\"Imported N shortcuts from VS Code.\""), ("manual/settings.md", "gitlens.showCommitSearch"), ("manual/settings.md", "A JetBrains product on the standard macOS keymap"), ("manual/settings.md", "\"Open Folder…\" in Tern classic and JetBrains"),
+    ("manual/settings.md", "\"Imported N shortcuts from VS Code.\""), ("manual/settings.md", "gitlens.showCommitSearch"), ("manual/settings.md", "A JetBrains product on a standard keymap without"),
     ("manual/search.md", "a keymap imported from JetBrains"), ("manual/search.md", "JetBrains: as above (File Structure ⌘F12). Sublime Text: Go to File ⌘P"),
     ("src/core/manual.rs", "the keymap preset they picked (VS Code, JetBrains, Sublime Text, Zed or Tern classic)"), ("src/core/store.rs", "a new install gets VS Code and the question"), ("src/core/store.rs", "adds a cursor (Sublime Text's way)"),
     ("src/ui/keys.rs", "adding a cursor for Sublime Text people"), ("src/ui/keys.rs", "a JetBrains IDE's bundled keymaps"), ("src/ui/keys.rs", "\"Add a cursor (Sublime Text)\""),
     // tests of these
-    ("src/uitests.rs", "fn jetbrains_editor_shortcuts_edit_the_code"), ("src/uitests.rs", "gitlens.showCommitSearch"), ("src/uitests.rs", "again from Settings → Shortcuts: VS Code, with their own keys"), ("src/uitests.rs", "JetBrains: double-tap ⌥"), ("src/uitests.rs", "fn double_option_and_arrows_add_cursors_in_jetbrains"),
-    // bugs people reported about the keys they brought along
-    ("REGRESSIONS.md", "only a new install gets VS Code"), ("REGRESSIONS.md", "`vs_code_keys_open_go_to_file_and_find_in_files`"), ("REGRESSIONS.md", "A VS Code person's keys do what VS Code does"), ("REGRESSIONS.md", "PhpStorm keymap import is back, for VS Code, JetBrains, Sublime Text and Zed"),
-    ("REGRESSIONS.md", "`jetbrains_keymaps_resolve_child_first_as_the_web_app_did`"), ("REGRESSIONS.md", "`vs_code_keybindings_with_comments_become_your_changes`"), ("REGRESSIONS.md", "importing read files (and JetBrains' jars)"), ("REGRESSIONS.md", "in Tern classic, IntelliJ's where Tern had none"),
+    ("src/uitests.rs", "fn jetbrains_editor_shortcuts_edit_the_code"), ("src/uitests.rs", "gitlens.showCommitSearch"), ("src/uitests.rs", "again from Settings → Shortcuts: VS Code, with their own keys"), ("src/uitests.rs", "JetBrains: double-tap ⌥"), ("src/uitests.rs", "Library/Application Support/JetBrains/PhpStorm2026.2"), ("src/uitests.rs", "fn double_option_and_arrows_add_cursors_in_jetbrains"),
 ];
 
 struct Check { name: Regex, cursor: Regex, like: Regex, line: Regex, phrases: Vec<Regex> }
@@ -65,7 +62,7 @@ impl Check {
                 // which key it is there: "⌘P in VS Code", "none in Zed", "JetBrains has no key", "VS Code's ⌘T"
                 format!(r"{KEY}[^\n.;]{{0,3}}\s+in\s+{list}"), format!(r"(?:\bnone|\bno key)\s+in\s+{list}"), format!(r"{list}\s+(?:only|(?:have|has)\s+no)\b"), format!(r"{one}[*`]{{0,2}}[:( ]\s*{KEY}"), format!(r"{list}\s+{KEY}"),
                 // the presets' ids, in the code and in tests' names
-                format!(r#""{NAME}""#), format!(r"\w*{NAME}\w*_(?:preset|keys)\w*"), format!(r"\bpreset_{NAME}\w*"), format!(r"\bk[wp]-(?:pick-|installed-)?{NAME}"),
+                format!(r#""{NAME}(?:-classic)?""#), format!(r"\w*{NAME}\w*_(?:preset|keys)\w*"), format!(r"\bpreset_{NAME}\w*"), format!(r"\bk[wp]-(?:pick-|installed-|set:)?{NAME}"),
             ].into_iter().map(|p| re(format!("(?i){p}"))).collect(),
         }
     }
@@ -98,9 +95,9 @@ impl Check {
     }
 }
 
-/// Every file of the repository: what git keeps, or (a copy without git) the folders with words of ours.
+/// Every file of the repository: what git keeps and what is new and not added yet, or (a copy without git) the folders with words of ours.
 fn files(repo: &Path) -> Vec<PathBuf> {
-    let git = std::process::Command::new("git").arg("-C").arg(repo).args(["ls-files", "-z"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).split('\0').filter(|x| !x.is_empty()).map(|x| repo.join(x)).collect::<Vec<_>>()).unwrap_or_default();
+    let git = std::process::Command::new("git").arg("-C").arg(repo).args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).split('\0').filter(|x| !x.is_empty()).map(|x| repo.join(x)).collect::<Vec<_>>()).unwrap_or_default();
     if git.len() > 100 { return git }
     fn walk(at: &Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(at) else { if at.is_file() { out.push(at.to_path_buf()); } return };

@@ -135,7 +135,7 @@ pub fn go_at(root: &Path, file: &Path, text: &str, l: &str, byte: usize) -> Vec<
     let Some((_, path)) = imports.iter().find(|(n, _)| n == parts[0]) else { return vec![] };
     let Some(dir) = go_package_dir(root, file, path) else { return vec![] };
     if at == 0 { return go_package_file(&dir).map(|f| vec![(f, None)]).unwrap_or_default() }
-    let name = parts[1];
+    if at > 1 { return vec![] } let name = parts[1]; // (`pkg.Value.Field`: what a value has inside is not known here)
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "go") && !p.to_string_lossy().ends_with("_test.go")).collect()).unwrap_or_default();
     files.sort();
     for f in files { let t = std::fs::read_to_string(&f).unwrap_or_default(); if super::symscan::scan(&f.to_string_lossy(), &t).iter().any(|x| x.name == name) { return vec![(f, Some(name.to_string()))] } }

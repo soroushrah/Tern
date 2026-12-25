@@ -17,8 +17,11 @@ use std::time::{Duration, Instant};
 
 /// The most matches one search lists (the window says when there were more).
 pub const LIMIT: usize = 5000;
-/// Files larger than this are not searched (bundles, dumps).
-const FILE_MAX: u64 = 16 << 20;
+/// Files larger than this (logs, dumps) are searched after all others, the small ones of them first: none of them keeps the
+/// matches of the project's own files waiting, or uses up what one search may read before them.
+const FILE_LATE: u64 = 16 << 20;
+/// The longest line searched (it is held in memory whole); a file with a longer one is named.
+const LINE_HELD: usize = if cfg!(test) { 32 << 20 } else { 64 << 20 };
 /// Matches listed per line at most (a minified file).
 const PER_LINE: usize = 100;
 /// A match longer than this (bytes; `.*` over a minified line) is listed with its start only and not replaced: its whole
@@ -299,6 +302,7 @@ struct Search {
     done: AtomicBool,
     cancel: AtomicBool,
     truncated: AtomicBool,
+    /** a file that was not searched, and why */ left_out: Mutex<Option<String>>,
     /// stopped at SEARCH_FILES_MAX / SEARCH_BYTES_MAX (bytes read so far)
     capped: AtomicBool,
     bytes: AtomicU64,
@@ -315,12 +319,38 @@ static LATEST: Mutex<Option<HashMap<(String, String), (u64, Instant)>>> = Mutex:
 /// A number for a window's searches, in the order the window starts them (the other machine runs its calls side by
 /// side: an older start arriving late must never stop a newer one).
 pub fn next_seq() -> u64 { static N: AtomicU64 = AtomicU64::new(1); N.fetch_add(1, Relaxed) }
+/// A file that is being searched: it ends where the search is stopped (nothing found in it asks for a stop of its own).
+struct Until<'a> { f: std::fs::File, stop: &'a AtomicBool }
+impl std::io::Read for Until<'_> { fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { if self.stop.load(Relaxed) { return Ok(0) } self.f.read(b) } }
+impl Finder {
+    fn searcher(&self) -> grep_searcher::Searcher { SearcherBuilder::new().line_number(true).multi_line(self.multi).binary_detection(BinaryDetection::quit(0)).heap_limit(Some(LINE_HELD)).build() }
+    /// Search one file for `s`. False: the search ends (its limit, or enough matches).
+    fn search(&self, s: &Search, searcher: &mut grep_searcher::Searcher, p: &std::path::Path, len: u64) -> bool {
+        if s.searched.load(Relaxed) >= SEARCH_FILES_MAX || s.bytes.fetch_add(len, Relaxed) + len > SEARCH_BYTES_MAX { s.capped.store(true, Release); s.cancel.store(true, Release); return false }
+        let path = p.to_string_lossy().to_string(); let mut hits = vec![]; let mut l1_bom = false;
+        let r = std::fs::File::open(p).and_then(|f| searcher.search_reader(&self.grep, Until { f, stop: &s.cancel }, Lossy(|lnum, line| { if lnum == 1 { l1_bom = line.starts_with(BOM); } if self.multi { self.block_hits(&path, lnum as u32, line, &mut hits); } else { self.line_hits(&path, lnum as u32, line, &mut hits); } Ok(!s.cancel.load(Relaxed) && hits.len() < LIMIT) })));
+        if r.is_err() && len > LINE_HELD as u64 { let why = if self.multi { "too large for a search over several lines" } else { "its lines are too long" }; *s.left_out.lock().unwrap() = Some(format!("{} ({why})", path.rsplit('/').next().unwrap_or(&path))); }
+        // the searcher left a byte order mark out of line 1: its columns count it, as the file and the editor do
+        if hits.first().is_some_and(|h| h.line == 1) && !l1_bom && starts_with_bom(p) { for h in hits.iter_mut().filter(|h| h.line == 1) { h.col += 1; } }
+        s.searched.fetch_add(1, Relaxed);
+        if !hits.is_empty() {
+            let mut h = s.hits.lock().unwrap();
+            if h.is_empty() { s.first_ms.store(s.started.elapsed().as_millis() as u64, Relaxed); }
+            s.files.fetch_add(1, Relaxed);
+            let room = LIMIT.saturating_sub(h.len());
+            if hits.len() > room { hits.truncate(room); s.truncated.store(true, Release); }
+            h.extend(hits);
+            if h.len() >= LIMIT { s.truncated.store(true, Release); s.cancel.store(true, Release); return false }
+        }
+        true
+    }
+}
 /// A number no one can guess (search ids, undo tokens), exact in JSON (53 bits).
-fn secret() -> u64 { loop { let n = rand::random::<u64>() & ((1 << 53) - 1); if n != 0 { return n } } }
+pub(super) fn secret() -> u64 { loop { let n = rand::random::<u64>() & ((1 << 53) - 1); if n != 0 { return n } } }
 
 fn sweep_searches(m: &mut HashMap<u64, Arc<Search>>) { m.retain(|_, s| { let keep = s.read.lock().unwrap().elapsed() < UNREAD; if !keep { s.cancel.store(true, Release); } keep }); }
 fn new_search(guest: &str, owner: &str, seq: u64, note: Option<String>) -> Result<(u64, Arc<Search>), String> {
-    let s = Arc::new(Search { guest: guest.to_string(), owner: owner.to_string(), hits: Mutex::new(vec![]), searched: AtomicUsize::new(0), files: AtomicUsize::new(0), done: AtomicBool::new(false), cancel: AtomicBool::new(false), truncated: AtomicBool::new(false), capped: AtomicBool::new(false), bytes: AtomicU64::new(0), error: Mutex::new(None), note, read: Mutex::new(Instant::now()), started: Instant::now(), ms: AtomicU64::new(0), first_ms: AtomicU64::new(0) });
+    let s = Arc::new(Search { guest: guest.to_string(), owner: owner.to_string(), hits: Mutex::new(vec![]), searched: AtomicUsize::new(0), files: AtomicUsize::new(0), done: AtomicBool::new(false), cancel: AtomicBool::new(false), truncated: AtomicBool::new(false), left_out: Mutex::new(None), capped: AtomicBool::new(false), bytes: AtomicU64::new(0), error: Mutex::new(None), note, read: Mutex::new(Instant::now()), started: Instant::now(), ms: AtomicU64::new(0), first_ms: AtomicU64::new(0) });
     let mut g = SEARCHES.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
     sweep_searches(m);
     if !owner.is_empty() {
@@ -352,39 +382,24 @@ pub fn start(dir: &str, guest: &str, owner: &str, seq: u64, o: &Opts) -> Result<
     let (dir, sc) = (dir.to_string(), o.sc());
     std::thread::Builder::new().name("tern-find".into()).spawn(move || {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(12);
+        let late: Arc<Mutex<Vec<(u64, std::path::PathBuf)>>> = Default::default();
         for mut b in walk_of(std::path::Path::new(&dir), sc, ov) {
         b.threads(threads);
         b.build_parallel().run(|| {
-            let (s, f) = (s.clone(), f.clone());
-            let mut searcher = SearcherBuilder::new().line_number(true).multi_line(f.multi).binary_detection(BinaryDetection::quit(0)).build();
+            let (s, f, late) = (s.clone(), f.clone(), late.clone()); let mut searcher = f.searcher();
             Box::new(move |e| {
                 use ignore::WalkState;
                 if s.cancel.load(Acquire) { return WalkState::Quit }
                 let Ok(e) = e else { return WalkState::Continue };
                 let Some(len) = e.file_type().filter(|t| t.is_file()).and_then(|_| e.metadata().ok()).map(|m| m.len()) else { return WalkState::Continue };
-                if len > FILE_MAX { return WalkState::Continue }
-                if s.searched.load(Relaxed) >= SEARCH_FILES_MAX || s.bytes.fetch_add(len, Relaxed) + len > SEARCH_BYTES_MAX { s.capped.store(true, Release); s.cancel.store(true, Release); return WalkState::Quit }
-                let path = e.path().to_string_lossy().to_string();
-                let mut hits = vec![];
-                let mut l1_bom = false;
-                let _ = searcher.search_path(&f.grep, e.path(), Lossy(|lnum, line| { if lnum == 1 { l1_bom = line.starts_with(BOM); } if f.multi { f.block_hits(&path, lnum as u32, line, &mut hits); } else { f.line_hits(&path, lnum as u32, line, &mut hits); } Ok(!s.cancel.load(Relaxed) && hits.len() < LIMIT) }));
-                // the searcher left a byte order mark out of line 1: its columns count it, as the file and the editor do
-                if hits.first().is_some_and(|h| h.line == 1) && !l1_bom && starts_with_bom(e.path()) { for h in hits.iter_mut().filter(|h| h.line == 1) { h.col += 1; } }
-                s.searched.fetch_add(1, Relaxed);
-                if !hits.is_empty() {
-                    let mut h = s.hits.lock().unwrap();
-                    if h.is_empty() { s.first_ms.store(s.started.elapsed().as_millis() as u64, Relaxed); }
-                    s.files.fetch_add(1, Relaxed);
-                    let room = LIMIT.saturating_sub(h.len());
-                    if hits.len() > room { hits.truncate(room); s.truncated.store(true, Release); }
-                    h.extend(hits);
-                    if h.len() >= LIMIT { s.truncated.store(true, Release); s.cancel.store(true, Release); return WalkState::Quit }
-                }
-                WalkState::Continue
+                if len > FILE_LATE { let mut l = late.lock().unwrap(); if l.len() < SEARCH_FILES_MAX { l.push((len, e.into_path())); } return WalkState::Continue }
+                if f.search(&s, &mut searcher, e.path(), len) { WalkState::Continue } else { WalkState::Quit }
             })
         });
         if s.cancel.load(Acquire) { break }
         }
+        let mut late = std::mem::take(&mut *late.lock().unwrap()); late.sort(); let mut searcher = f.searcher();
+        for (len, p) in late { if s.cancel.load(Acquire) || !f.search(&s, &mut searcher, &p, len) { break } }
         s.ms.store(s.started.elapsed().as_millis() as u64, Relaxed);
         s.done.store(true, Release);
     }).map_err(|e| e.to_string())?;
@@ -407,7 +422,7 @@ pub fn poll(id: u64, guest: &str, from: usize, max: usize) -> Result<Value, Stri
     if let Some(list) = h.get(from..to) { for (k, x) in list.iter().enumerate() { bytes += x.size(); if bytes > PAGE_BYTES && k > 0 { to = from + k; break } } }
     let page: Vec<&Hit> = h.get(from..to).map(|x| x.iter().collect()).unwrap_or_default();
     Ok(json!({"hits": page, "next": to, "total": h.len(), "searched": s.searched.load(Relaxed), "files": s.files.load(Relaxed), "done": done && to >= h.len(),
-        "truncated": s.truncated.load(Acquire), "capped": s.capped.load(Acquire), "error": *s.error.lock().unwrap(), "note": s.note.clone().or_else(|| s.capped.load(Acquire).then(|| capped_note(s.searched.load(Relaxed), s.bytes.load(Relaxed)))), "ms": s.ms.load(Relaxed), "first_ms": s.first_ms.load(Relaxed)}))
+        "truncated": s.truncated.load(Acquire), "capped": s.capped.load(Acquire), "error": *s.error.lock().unwrap(), "note": s.note.clone().or_else(|| s.capped.load(Acquire).then(|| capped_note(s.searched.load(Relaxed), s.bytes.load(Relaxed)))).or_else(|| s.left_out.lock().unwrap().as_ref().map(|n| format!("Not searched: {n}"))), "ms": s.ms.load(Relaxed), "first_ms": s.first_ms.load(Relaxed)}))
 }
 /// (0.9.1 review) Files that may hold secrets: `.env` and every `.env.*`, private keys and certificates (`*.key`,
 /// `*.pem`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.ppk`, `id_rsa`-like SSH keys), credentials files (`.npmrc`,
@@ -483,7 +498,7 @@ fn trim_undo(u: &mut Vec<Undo>) {
 pub fn sweep() {
     if let Some(m) = SEARCHES.lock().unwrap().as_mut() { sweep_searches(m); }
     if let Some(l) = LATEST.lock().unwrap().as_mut() { l.retain(|_, x| x.1.elapsed() < Duration::from_secs(600)); }
-    trim_undo(&mut UNDO.lock().unwrap());
+    trim_undo(&mut UNDO.lock().unwrap()); super::lsp_edit::sweep();
 }
 
 /// A path to replace in, inside the project `root` (no `..`; a link inside it that leads out does not count).
@@ -505,6 +520,7 @@ pub fn replace_files(root: Option<&str>, guest: &str, files: &[(String, Vec<Edit
         let r = (|| -> Result<(usize, usize), String> {
             if let Some(root) = root { inside(root, path)?; }
             let l = super::remote::host::file_lock(path); let _one = l.lock().unwrap_or_else(|e| e.into_inner());
+            if std::fs::metadata(path).is_ok_and(|m| m.len() > super::bigfile::EDIT_MAX) { return Err("larger than the editor takes: left as it is".into()) }
             let text = std::fs::read_to_string(path).map_err(|e| if e.kind() == std::io::ErrorKind::InvalidData { "not UTF-8 text: left as it is".to_string() } else { e.to_string() })?;
             let (new, n, skipped, _) = apply_text(&text, edits);
             if n > 0 {
@@ -652,6 +668,21 @@ mod tests {
     }
     fn o(q: &str) -> Opts { Opts { q: q.into(), ..Default::default() } }
 
+    /// (0.18.2) A file over 16 MB (an export) was left out without a word; one with a line too long to hold is named.
+    #[test]
+    fn large_files_are_searched_after_the_others() {
+        let root = std::env::temp_dir().join(format!("tern-find-large-{}", std::process::id())); let _ = std::fs::remove_dir_all(&root); std::fs::create_dir_all(&root).unwrap(); let r = root.to_string_lossy().to_string();
+        let mut log = "a line of a log\n".repeat((17 << 20) / 16); log.push_str("needle at the end\n"); std::fs::write(root.join("a.csv"), &log).unwrap(); std::fs::write(root.join("z.txt"), "needle\n").unwrap();
+        let all = |q: &str| { let id = start(&r, "", "large", 0, &Opts { q: q.into(), ..Default::default() }).unwrap(); for _ in 0..1000 { let v = poll(id, "", 0, 100).unwrap(); if v["done"] == true { return v } std::thread::sleep(Duration::from_millis(10)); } panic!("never done") };
+        let v = all("needle"); let l: Vec<(String, u64)> = v["hits"].as_array().unwrap().iter().map(|h| (h["path"].as_str().unwrap().rsplit('/').next().unwrap().to_string(), h["line"].as_u64().unwrap())).collect(); assert_eq!(l, [("z.txt".to_string(), 1), ("a.csv".to_string(), ((17 << 20) / 16) as u64 + 1)], "{v}"); assert!(v["note"].is_null());
+        let e = Edit { line: 1, col: 1, old: "a".into(), new: "b".into() }; std::fs::write(root.join("a.csv"), "x".repeat((20 << 20) + 1)).unwrap(); let v = replace_files(None, "", &[(root.join("a.csv").to_string_lossy().to_string(), vec![e])]); assert!(v.to_string().contains("larger than the editor takes"), "{v}");
+        // stopped: a file nothing is found in is not read to its end
+        let f = Finder::new(&Opts { q: "needle".into(), ..Default::default() }).unwrap(); let s = |stop: bool| { let s = new_search("", "", 0, None).unwrap().1; s.cancel.store(stop, Release); f.search(&s, &mut f.searcher(), &root.join("z.txt"), 7); let n = s.hits.lock().unwrap().len(); n }; assert_eq!((s(false), s(true)), (1, 0));
+        // larger than is held, over several lines: the size is why
+        std::fs::remove_file(root.join("a.csv")).unwrap(); std::fs::write(root.join("dump.sql"), "a line of a dump\n".repeat((33 << 20) / 17)).unwrap(); let multi = Opts { q: "dump\na line that".into(), ..Default::default() }; let id = start(&r, "", "large", 0, &multi).unwrap();
+        let v = (0..1000).find_map(|_| { let v = poll(id, "", 0, 9).unwrap(); if v["done"] == true { Some(v) } else { std::thread::sleep(Duration::from_millis(10)); None } }).unwrap(); assert_eq!(v["note"], "Not searched: dump.sql (too large for a search over several lines)");
+        let _ = std::fs::remove_dir_all(&root);
+    }
     /// (0.9.1 review) A search stops at its limit of files (and of bytes read) and says so in its note.
     #[test]
     fn a_search_stops_at_its_limit_and_says_so() {

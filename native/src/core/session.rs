@@ -55,6 +55,8 @@ pub struct Convo {
     /// Messages you sent while Claude was working (text, pictures): Claude reads them at its next step; until then they
     /// are shown as queued above the message box, then in the conversation where Claude took them in.
     #[serde(skip)] pub queued: Vec<Queued>,
+    /// Messages Claude Code said it holds and has not begun (by id): a turn interrupted now goes on with them.
+    #[serde(skip)] pub waits: Vec<String>,
 }
 
 const RESULT_MAX: usize = 20000;
@@ -201,6 +203,7 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
             }
         }
         Ev::Taken { text, uuid } => {
+            if let Some(u) = &uuid { s.waits.retain(|w| w != u); }
             let i = uuid.as_deref().and_then(|u| s.queued.iter().position(|q| q.uuid == u)).or_else(|| s.queued.iter().position(|q| q.text.trim() == text.trim()));
             if let Some(i) = i {
                 let q = s.queued.remove(i);
@@ -208,11 +211,14 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
                 if !matches!(s.status, Status::Working | Status::Waiting) { s.status = Status::Working; }
             }
         }
-        Ev::Lifecycle { uuid, state } => if let Some(i) = s.queued.iter().position(|q| q.uuid == uuid) {
-            match state.as_str() {
-                "started" => { let q = s.queued.remove(i); s.msgs.push(Msg::User { text: q.text, images: q.images }); if !matches!(s.status, Status::Working | Status::Waiting) { s.status = Status::Working; } }
-                "cancelled" => { let q = s.queued.remove(i); s.msgs.push(Msg::Notice { text: format!("Not sent (Claude stopped first): {}", q.text.lines().next().unwrap_or("")) }); }
-                _ => {}
+        Ev::Lifecycle { uuid, state } => {
+            s.waits.retain(|w| *w != uuid); if state == "queued" { s.waits.push(uuid.clone()); if s.waits.len() > 200 { s.waits.remove(0); } }
+            if let Some(i) = s.queued.iter().position(|q| q.uuid == uuid) {
+                match state.as_str() {
+                    "started" => { let q = s.queued.remove(i); s.msgs.push(Msg::User { text: q.text, images: q.images }); if !matches!(s.status, Status::Working | Status::Waiting) { s.status = Status::Working; } }
+                    "cancelled" => { let q = s.queued.remove(i); s.msgs.push(Msg::Notice { text: format!("Not sent (Claude stopped first): {}", q.text.lines().next().unwrap_or("")) }); }
+                    _ => {}
+                }
             }
         },
         Ev::Agent { tool_use_id, patch } => {

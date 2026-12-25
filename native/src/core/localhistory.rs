@@ -55,7 +55,7 @@ impl Entry { pub fn id(&self) -> String { format!("{}-{}", self.time, &self.hash
 /// Where Tern keeps the copies on this machine (next to its saved state; tests: their own folder).
 pub fn base_dir() -> PathBuf {
     if let Ok(d) = std::env::var("TERN_HISTORY_DIR") { return d.into() }
-    if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-history-{}", std::process::id())) }
+    if cfg!(test) { return crate::core::fsx::test_dir("test-history") }
     super::store::state_path().parent().map(|p| p.join("history")).unwrap_or_else(|| PathBuf::from("history"))
 }
 
@@ -362,6 +362,8 @@ fn queue(j: Job) {
 }
 /// Keep a version in the background, in order with the changes noticed (a save is kept before the watcher sees it).
 pub fn snapshot_later(path: &str, text: Option<String>, source: &str, label: &str) { queue(Job::One(path.to_string(), text, source.to_string(), label.to_string())); }
+/// A saved text kept in pieces; one too large to be kept makes no copy.
+pub fn snapshot_rope(path: &str, text: &ropey::Rope, source: &str) { if text.len() <= MAX_FILE { snapshot_later(path, Some(text.to_string()), source, ""); } }
 /// Wait until what was handed to the background so far is kept (tests).
 pub fn flush() { let (tx, rx) = std::sync::mpsc::channel(); queue(Job::Done(tx)); let _ = rx.recv_timeout(std::time::Duration::from_secs(20)); }
 

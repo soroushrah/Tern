@@ -45,6 +45,11 @@ pub fn card_response(card: &Msg, decision: Option<&str>, note: Option<String>, a
         _ => return None,
     })
 }
+/// The tools the turn waits on now, and whether each can go on in the background (a command, an agent).
+fn foreground(l: &Msgs) -> Vec<(String, bool)> {
+    l.iter().rev().take_while(|m| !matches!(m, Msg::User { .. })).filter_map(|m| match m {
+        Msg::Tool(t) if t.state == ToolState::Run && !t.id.starts_with("sh-") && !t.agent.as_ref().is_some_and(|a| a.background) => Some((t.id.clone(), t.name == "Bash" || t.is_agent())), _ => None }).collect()
+}
 pub fn is_busy(s: &Session) -> bool { matches!(s.convo.status, Status::Working | Status::Waiting) }
 
 pub const IMPROVE_PROMPT: &str = "Rewrite the draft message below into a clear, correct prompt for you (Claude Code) to act on in this project. Fix grammar and spelling. Make it precise, the way a senior engineer would ask: the goal, the relevant files or context you already know from this session (only if clearly relevant), constraints, and what done looks like. Keep the user's intent, language and every specific (names, paths, numbers, commands). Do not invent requirements and do not answer or do the task. Keep it about as short as the task needs. Reply with ONLY the rewritten prompt text: no preamble, no quotes, no code fences.\n\nDraft:\n";
@@ -96,6 +101,15 @@ pub struct Live {
     /// what stands in each chat's message box, not sent (changed only by `put_draft`), and the chats typed in since it was
     /// saved
     pub drafts: HashMap<String, String>, pub typed: HashSet<String>,
+    /// chats whose first message waits for its checkpoint (they count as busy): what is written after it meanwhile, in order (null: Esc
+    /// was pressed there), and whether that is to be read at once. Only the message's own writing takes it out, once
+    pub first: HashMap<String, (Vec<Value>, bool)>,
+    /// the pictures of messages that wait to be sent again (chat, its text): the queue itself has the words only, which is what is saved
+    pub queue_pics: HashMap<(String, String), Vec<String>>,
+    /// Send now under way: the messages it is for, and whether the turn was asked to make way
+    pub now: HashMap<String, (HashSet<String>, bool)>,
+    /// files for a chat that is not drawn yet
+    pub to_attach: HashMap<String, Vec<String>>,
     pub dirty: bool,
     /// how many times each session was changed: its conversation view redraws when this moves
     pub sess_ver: HashMap<String, u64>,
@@ -225,7 +239,7 @@ impl Workspace {
     }
     pub fn close_session(&mut self, sid: &str, cx: &mut Context<Self>) {
         // its open tasks fail: whoever handed them hears it, automation runs waiting on it end
-        self.team_cancel(sid, None, "Its session was closed", cx);
+        self.team_cancel(sid, None, "Its session was closed", cx); self.chat.queue_pics.retain(|k, _| k.0 != sid);
         // a session on another machine: closed there too (other devices no longer get it)
         let cwd = self.cwd_for(sid);
         let left = self.sess(sid).and_then(|s| s.wt.clone()).filter(|w| !w.merged);
@@ -238,7 +252,8 @@ impl Workspace {
         }
         self.kill(sid);
         // text that was not sent waits for its conversation to be opened again (one never begun cannot be)
-        let unsent = self.sess(sid).filter(|s| s.convo.cli_id.is_some() && !self.draft(sid).trim().is_empty()).cloned();
+        let unsent = self.sess(sid).filter(|s| s.convo.cli_id.is_some() && !self.box_text(sid).trim().is_empty()).cloned();
+        if unsent.is_some() { let t = self.box_text(sid); self.put_draft(sid, t); }
         match (unsent, self.proj_of(sid).map(|p| p.root.clone())) { (Some(s), Some(root)) => self.saved.put_away(&root, false, &s), _ => { self.chat.drafts.remove(sid); } }
         self.panes_ui.remove(sid); self.parts_forget(sid);
         if let Some(q) = self.project_mut() {
@@ -353,7 +368,9 @@ impl Workspace {
         if crate::core::remote::is_remote(&cwd) { let s2 = sid.to_string(); std::thread::spawn(move || { let _ = crate::core::remote::call(&cwd, "sess_note", json!({ "sid": s2, "title": t })); }); }
     }
     pub fn set_color(&mut self, sid: &str, c: &str) { if let Some(s) = self.sess_mut(sid) { s.color = Some(c.to_string()); } }
-    pub fn unqueue(&mut self, sid: &str, i: usize) { if let Some(s) = self.sess_mut(sid) { if i < s.queue.len() { s.queue.remove(i); } } }
+    pub fn unqueue(&mut self, sid: &str, i: usize) { if let Some(s) = self.sess_mut(sid) { if i < s.queue.len() { let t = s.queue.remove(i); self.chat.queue_pics.remove(&(sid.to_string(), t)); } } }
+    /// A message Claude did not read waits to be sent again, with its pictures.
+    fn queue_again(&mut self, sid: &str, text: String, images: Vec<String>) { if !images.is_empty() { self.chat.queue_pics.insert((sid.to_string(), text.clone()), images); } if let Some(s) = self.sess_mut(sid) { s.queue.push(text); } }
 
     // ---------------------------------------------------------------- processes
     pub fn kill(&mut self, sid: &str) {
@@ -369,7 +386,7 @@ impl Workspace {
         self.claude_up.restart.remove(sid);
         self.chat.live.insert(sid.to_string()); self.chat.model_fixed.remove(sid); self.chat.model_said.remove(sid);
         let n = self.sess(sid).map(|s| s.convo.msgs.len()).unwrap_or(0); self.chat.proc_from.insert(sid.to_string(), n);
-        if let Some(s) = self.sess_mut(sid) { s.fork = false; s.convo.last_total = 0.0; s.restart = false; }
+        if let Some(s) = self.sess_mut(sid) { s.fork = false; s.convo.last_total = 0.0; s.convo.waits.clear(); s.restart = false; }
         Ok(())
     }
     /// How a session's Claude starts (or resumes): its folder, conversation, mode, model and effort (`start_choice`)…
@@ -415,15 +432,16 @@ impl Workspace {
         if !terns_own { if let Some(s) = &sid { self.chat.user_stopped.remove(s); } else if let Some(s) = self.project().and_then(|p| p.active_session.clone()) { self.chat.user_stopped.remove(&s); } }
         let sid = match sid.or_else(|| self.project().and_then(|p| p.active_session.clone())) { Some(s) => s, None => self.new_session(cx) };
         let Some(s) = self.sess(&sid) else { return };
-        let busy = is_busy(s);
+        let busy = is_busy(s) || self.chat.first.contains_key(&sid);
         // Claude reads it at its next step (once the command or tool it is running ends), as in the CLI, instead of after the
         // whole turn; until then it is shown as queued, then in the conversation where Claude took it in (its echo)
         if busy {
             let uuid = crate::core::session::new_uuid();
             let line = json!({ "type": "user", "uuid": uuid, "message": { "role": "user", "content": to_blocks(&text, &images) } });
-            match self.write_line(&sid, &line) {
+            let r = match self.chat.first.get_mut(&sid) { Some(f) => { f.0.push(line); Ok(()) } None => self.write_line(&sid, &line) };
+            match r {
                 Ok(()) => if let Some(s) = self.sess_mut(&sid) { s.convo.queued.push(session::Queued { text, images, uuid }); },
-                Err(e) => { if let Some(s) = self.sess_mut(&sid) { s.queue.push(text); } self.flash(&e.chars().take(120).collect::<String>(), cx); }
+                Err(e) => { self.queue_again(&sid, text, images); self.flash(&e.chars().take(120).collect::<String>(), cx); }
             }
             cx.notify(); return;
         }
@@ -432,25 +450,34 @@ impl Workspace {
         let cwd = self.cwd_for(&sid);
         if let Some(s) = self.sess_mut(&sid) {
             s.convo.status = Status::Working; s.convo.suggestion = None; s.convo.turn_t0 = Some(crate::core::claude::now_ms());
-            if s.convo.msgs.is_empty() && s.wt.is_none() && !s.named { s.title = text.chars().take(32).collect(); }
+            if s.convo.msgs.is_empty() && s.wt.is_none() && !s.named { s.title = crate::core::mention::words(&text).chars().take(32).collect(); }
             s.convo.msgs.push(Msg::User { text: text.clone(), images: images.clone() });
             // /compact: say so at once (Claude Code reports the compaction only once it has begun)
             if text.trim() == "/compact" || text.trim().starts_with("/compact ") { s.convo.compacting = true; s.convo.compact_t0 = Some(claude::now_ms()); }
         }
         cx.notify();
-        let label = format!("before: {}", text.chars().take(50).collect::<String>());
+        // (what is sent until this one is written waits behind it)
+        self.chat.first.insert(sid.clone(), (vec![], false));
+        let label = format!("before: {}", crate::core::mention::words(&text).chars().take(50).collect::<String>());
         cx.spawn(async move |w, cx| {
             let before = cx.background_executor().spawn(async move { files::checkpoint_create(cwd, label) }).await;
             let _ = w.update(cx, |w, cx| {
                 if let Some(b) = before { w.chat.pending_before.insert(sid.clone(), b); }
                 let line = json!({ "type": "user", "message": { "role": "user", "content": to_blocks(&text, &images) } });
-                if let Err(e) = w.write_line(&sid, &line) { if let Some(s) = w.sess_mut(&sid) { s.convo.status = Status::Error; s.convo.msgs.push(Msg::Error { text: e }); } w.check_claude_health(cx); }
+                let (after, now) = w.chat.first.remove(&sid).unwrap_or_default();
+                // (the turn before was only over now, or its Claude ended: this one begins)
+                if let Some(s) = w.sess_mut(&sid).filter(|s| !is_busy(s)) { s.convo.status = Status::Working; }
+                let r = w.write_line(&sid, &line).and_then(|_| after.iter().try_for_each(|l| if l.is_null() { w.stop(&sid, cx); Ok(()) } else { w.write_line(&sid, l) }));
+                if let Err(e) = r { for q in w.sess_mut(&sid).map(|s| std::mem::take(&mut s.convo.queued)).unwrap_or_default() { w.queue_again(&sid, q.text, q.images); } if let Some(s) = w.sess_mut(&sid) { s.convo.status = Status::Error; s.convo.msgs.push(Msg::Error { text: e }); } w.check_claude_health(cx); }
+                else if now { w.read_now(&sid, cx); }
                 cx.notify();
             });
         }).detach();
     }
     /// Interrupt like Esc in the CLI: Claude stops, the session stays warm. If it does not answer, the process is ended.
     pub fn stop(&mut self, sid: &str, cx: &mut Context<Self>) {
+        // (its message is not written yet: stopped right after it is)
+        if let Some(f) = self.chat.first.get_mut(sid) { f.0.push(Value::Null); return }
         if !self.chat.live.contains(sid) { if let Some(s) = self.sess_mut(sid) { s.convo.status = Status::Idle; } cx.notify(); return }
         let _ = self.engines.write(sid, &control(json!({ "subtype": "interrupt" })).to_string());
         fn walk(l: &Msgs, out: &mut Vec<String>) { for m in l { if let Msg::Tool(t) = m { if let Some(a) = &t.agent { if a.status == claude::AgentStatus::Running { if let Some(id) = &a.task_id { out.push(id.clone()); } } } walk(&t.kids, out); } } }
@@ -668,6 +695,8 @@ impl Workspace {
         let ids: Vec<(String, crate::core::session::Queued)> = self.sess(sid).map(|s| s.convo.queued.iter().filter(|q| which.as_ref().is_none_or(|w| *w == q.uuid)).map(|q| (q.uuid.clone(), q.clone())).collect()).unwrap_or_default();
         for (uuid, q) in ids {
             self.taking_back.insert(uuid.clone(), q);
+            // (not written yet: nothing to ask Claude)
+            if let Some(f) = self.chat.first.get_mut(sid) { let n = f.0.len(); f.0.retain(|l| l["uuid"] != uuid.as_str()); if f.0.len() < n { self.taken_back(sid, &uuid, true, to_box, cx); continue } }
             let rx = self.ctl(sid, "cancel_async_message", json!({ "message_uuid": uuid }));
             let sid = sid.to_string();
             cx.spawn(async move |w, cx| {
@@ -683,7 +712,8 @@ impl Workspace {
         let Some(q) = self.sess_mut(sid).and_then(|s| { let i = s.convo.queued.iter().position(|q| q.uuid == uuid)?; Some(s.convo.queued.remove(i)) }).or(kept) else { return };
         if to_box {
             let cur = self.draft(sid);
-            let text = if cur.trim().is_empty() { q.text } else { format!("{}\n{}", cur.trim_end(), q.text) };
+            let words = self.files_back(sid, &q.text).to_string();
+            let text = if cur.trim().is_empty() { words } else { format!("{}\n{words}", cur.trim_end()) };
             if let Some(u) = self.panes_ui.get_mut(sid) { u.imgs.extend(q.images); }
             self.set_draft(sid, text, cx);
         }
@@ -693,14 +723,49 @@ impl Workspace {
         let rx = self.ctl(sid, "stop_task", json!({ "task_id": task_id }));
         cx.spawn(async move |w, cx| { if let Ok(Err(e)) = rx.await { let _ = w.update(cx, |w, cx| w.flash(&e, cx)); } }).detach();
     }
-    /// Ctrl+X Ctrl+S: interrupt and send this message now instead of queueing it.
-    pub fn send_now(&mut self, sid: &str, text: String, cx: &mut Context<Self>) {
-        if !self.sess(sid).is_some_and(is_busy) { self.send(text, Some(sid.to_string()), vec![], cx); return }
-        self.stop(sid, cx); let sid = sid.to_string();
+    /// Send now (⌃Enter as in the CLI, ⌘Enter, ⌃X ⌃S, the button on a queued message): what is in the box and every message
+    /// that waits is read at once. A command or agent that runs goes on in the background and the turn takes the messages
+    /// in; what cannot go there, a question or an answer being written is interrupted and the messages are next.
+    pub fn send_now(&mut self, sid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit(sid, window, cx);
+        // (its files are still on their way: at once when they are there)
+        if let Some(u) = self.panes_ui.get_mut(sid) { u.hold_now = u.hold; }
+        self.read_now(sid, cx);
+    }
+    pub fn read_now(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let ids: HashSet<String> = self.sess(sid).filter(|s| is_busy(s) || self.chat.first.contains_key(sid)).map(|s| s.convo.queued.iter().map(|q| q.uuid.clone()).collect()).unwrap_or_default();
+        if ids.is_empty() { return }
+        if let Some(f) = self.chat.first.get_mut(sid) { f.1 = true; return }
+        // one is under way: it takes them along (once the turn was asked to make way: asked again for new ones only)
+        if let Some(n) = self.chat.now.get_mut(sid) { let new = !ids.is_subset(&n.0); n.0.extend(ids); if new && n.1 { self.cut_in(sid, cx); } return }
+        self.chat.now.insert(sid.to_string(), (ids, false));
+        // (what is only queued after this waits its turn)
+        let waits = |w: &Self, sid: &str| w.chat.now.get(sid).is_some_and(|n| w.sess(sid).is_some_and(|s| is_busy(s) && s.convo.queued.iter().any(|q| n.0.contains(&q.uuid))));
+        // what the turn waits on: None when something there cannot go to the background
+        let runs = |w: &Self, sid: &str| w.sess(sid).filter(|s| s.convo.status != Status::Waiting).and_then(|s| foreground(&s.convo.msgs).into_iter().map(|(id, can)| can.then_some(id)).collect::<Option<Vec<_>>>());
+        if runs(self, sid).is_none_or(|r| r.is_empty()) { self.cut_in(sid, cx); return }
+        let sid = sid.to_string();
         cx.spawn(async move |w, cx| {
-            for _ in 0..50 { cx.background_executor().timer(std::time::Duration::from_millis(100)).await; if w.read_with(cx, |w, _| !w.sess(&sid).is_some_and(is_busy)).unwrap_or(true) { break } }
-            let _ = w.update(cx, |w, cx| w.send(text, Some(sid), vec![], cx));
+            let clock = cx.background_executor().clone(); let nap = |ms| clock.timer(std::time::Duration::from_millis(ms));
+            // (Claude Code can move a command only once it ran for about 3 s: asked again until then)
+            for _ in 0..12 {
+                let Ok(asked) = w.update(cx, |w, _| if waits(w, &sid) { runs(w, &sid).map(|r| r.into_iter().map(|id| w.ctl(&sid, "background_tasks", json!({ "tool_use_id": id }))).collect::<Vec<_>>()) } else { Some(vec![]) }) else { return };
+                let Some(asked) = asked else { break };
+                let mut moved = true;
+                for rx in asked { moved &= matches!(rx.await, Ok(Ok(v)) if v["backgrounded"] == true); }
+                // (moved, or done by itself: Claude takes the messages in at its next step, which is now)
+                if moved { nap(3000).await; break }
+                nap(500).await;
+            }
+            let _ = w.update(cx, |w, cx| if waits(w, &sid) { w.cut_in(&sid, cx) } else { w.chat.now.remove(&sid); });
         }).detach();
+    }
+    /// The turn makes way for the messages that wait (they stay; a Claude Code older than 2.1.275 reads it as Esc).
+    /// The interrupt alone is not enough: tried with 2.1.358, it ends the command that runs ("stopped") instead of moving it.
+    fn cut_in(&mut self, sid: &str, cx: &mut Context<Self>) {
+        if let Some(n) = self.chat.now.get_mut(sid) { n.1 = true; }
+        let rx = self.ctl(sid, "interrupt", json!({ "send_now": true })); let sid = sid.to_string(); let late = cx.background_executor().timer(std::time::Duration::from_secs(10));
+        cx.spawn(async move |w, cx| { let _ = futures::future::select(rx, std::pin::pin!(late)).await; let _ = w.update(cx, |w, _| w.chat.now.remove(&sid)); }).detach();
     }
     /// `!command`: run it in the session's folder and show the output as a tool card (Claude is not involved).
     pub fn run_shell_in_chat(&mut self, sid: &str, cmd: String, cx: &mut Context<Self>) {
@@ -846,8 +911,9 @@ impl Workspace {
     /// What was typed since it was last asked, to save. `n`: the seconds counted. A long text (a pasted file) waits a
     /// second more for each 64 KB, so typing under it writes no more than that a second; a sent or cleared one never does.
     pub fn drafts_due(&mut self, n: u64) -> Vec<(String, String)> {
-        let d = &self.chat.drafts; let mut due = vec![];
-        self.chat.typed.retain(|sid| { let t = d.get(sid).map_or("", |x| x); let now = n % (1 + t.len() as u64 / 65_536) == 0; if now { due.push((sid.clone(), t.to_string())); } !now });
+        let mut due = vec![]; let mut typed = std::mem::take(&mut self.chat.typed);
+        typed.retain(|sid| { let now = n % (1 + self.chat.drafts.get(sid).map_or(0, |t| t.len()) as u64 / 65_536) == 0; if now { due.push((sid.clone(), self.box_text(sid))); } !now });
+        self.chat.typed = typed;
         due
     }
     /// The conversation `cli_id` was closed with text that was not sent: it is in the box of `sid`, which has it now.
@@ -859,6 +925,7 @@ impl Workspace {
         self.persist();
     }
     pub fn set_draft(&mut self, sid: &str, text: String, cx: &mut Context<Self>) {
+        let text = self.files_back(sid, &text).to_string();
         self.put_draft(sid, text.clone());
         if let Some(ui) = self.panes_ui.get(sid) { ui.pending_text.replace(Some(text)); }
         self.redraw(self.chat_parts(), cx);
@@ -879,11 +946,14 @@ impl Workspace {
                 self.chat.live.remove(&id);
                 let mut crashed = false;
                 let planned = self.chat.intentional_stop.remove(&id);
+                // (a message on its way, and what waits behind it, was not given to this Claude: the next one gets it)
+                let first: Option<HashSet<String>> = self.chat.first.get(&id).map(|f| f.0.iter().filter_map(|l| l["uuid"].as_str().map(String::from)).collect());
+                // messages Claude had not taken in yet: kept, to be sent again
+                let mine = |q: &session::Queued| first.as_ref().is_some_and(|f| f.contains(&q.uuid)); let (keep, again): (Vec<_>, Vec<_>) = self.sess_mut(&id).map(|s| std::mem::take(&mut s.convo.queued)).unwrap_or_default().into_iter().partition(mine);
+                for q in again { self.queue_again(&id, q.text, q.images); }
                 if let Some(s) = self.sess_mut(&id) {
-                    s.convo.last_total = 0.0;
-                    // messages Claude had not taken in yet: kept, to be sent again
-                    for q in std::mem::take(&mut s.convo.queued) { s.queue.push(q.text); }
-                    if is_busy(s) && !planned { crashed = true; s.convo.status = Status::Error; s.convo.msgs.push(Msg::Error { text: "Claude stopped unexpectedly. Send another message to resume the conversation.".into() }); }
+                    s.convo.last_total = 0.0; s.convo.waits.clear(); s.convo.queued = keep;
+                    if is_busy(s) && !planned && first.is_none() { crashed = true; s.convo.status = Status::Error; s.convo.msgs.push(Msg::Error { text: "Claude stopped unexpectedly. Send another message to resume the conversation.".into() }); }
                 }
                 if crashed { self.team_task_died(&id, "Its Claude stopped unexpectedly (the process ended). Send the task again to redo it.", cx); }
                 cx.notify(); return
@@ -905,7 +975,7 @@ impl Workspace {
         if line.starts_with("{\"type\":\"tern_echo\"") { self.remote_echo(&id, &line); cx.notify(); return }
         if line.starts_with("{\"type\":\"tern\",\"what\":\"gap\"") {
             // what comes next (a new Claude's output from its start) says again whether it works
-            if let Some(s) = self.sess_mut(&id) { if s.convo.status == Status::Working { s.convo.status = Status::Idle; } }
+            if let Some(s) = self.sess_mut(&id) { if s.convo.status == Status::Working { s.convo.status = Status::Idle; } s.convo.waits.clear(); }
             self.remote_reload(&id, cx); return
         }
         // joined a session there: if whole messages came since its transcript was read here, it is read again
@@ -982,6 +1052,10 @@ impl Workspace {
         let reports_model = matches!(ev, Ev::Init { .. } | Ev::Model { .. });
         if let Some(s) = self.sess_mut(id) { session::reduce(&mut s.convo, ev, claude::now_ms()); }
         if reports_model { self.model_check(id, cx); }
+        // a turn ended: Stop's wait is over, also when the next one began at once with a message that waited
+        if after.is_some() { *self.chat.turn_gen.entry(id.to_string()).or_insert(0) += 1; }
+        // (0.18.2) interrupted to read a message that waits: the work goes on with it, nothing is finished or stopped yet
+        if after.is_some_and(|(_, stopped)| stopped) && self.sess(id).is_some_and(|s| !s.convo.waits.is_empty()) { after = None; }
         if let Some(rid) = db_auto { self.answer_card(id, &rid, Some("allow"), Some("auto (database setting)".into()), None, cx); }
         if let Some((failed, stopped)) = after { self.on_turn_end(id, failed, cx); self.team_turn_end_ex(id, failed, stopped, cx); }
     }
@@ -1019,8 +1093,8 @@ impl Workspace {
         }
         if let Some(next) = s.queue.first().cloned() {
             if let Some(x) = self.sess_mut(sid) { x.queue.remove(0); }
-            let sid = sid.to_string();
-            cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(50)).await; let _ = w.update(cx, |w, cx| w.send(next, Some(sid), vec![], cx)); }).detach();
+            let sid = sid.to_string(); let pics = self.chat.queue_pics.remove(&(sid.clone(), next.clone())).unwrap_or_default();
+            cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(50)).await; let _ = w.update(cx, |w, cx| w.send(next, Some(sid), pics, cx)); }).detach();
         } else { self.maybe_suggest(sid, cx); }
     }
     /// When Claude ends by asking something, offer the likely answer as grey text in the box (→ to use it), like the CLI.

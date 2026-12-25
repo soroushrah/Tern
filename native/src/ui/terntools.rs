@@ -9,8 +9,8 @@ use serde_json::Value;
 
 /// Commands Claude may run with tern_action: views, navigation, popups; none edits the open file's text.
 pub const ACTIONS: &[&str] = &["SearchEverywhere", "GotoFile", "GotoClass", "GotoSymbol", "RecentFiles", "GotoAction", "FindInPath", "ReplaceInPath", "Find", "GotoLine",
-    "CollapseRegion", "ExpandRegion", "SaveAll", "PreviousTab", "NextTab", "Back", "Forward", "GotoDeclaration", "FindUsages", "GotoNextError", "GotoPreviousError",
-    "ActivateProjectToolWindow", "ActivateTerminalToolWindow", "Tern.AgentMode", "Tern.Run", "Tern.ToggleClaude", "Tern.Agents", "Tern.Inbox", "Synchronize", "Tern.SwitchProject", "Tern.ReviewChanges", "ShowSettings", "Tern.ToggleTheme",
+    "CollapseRegion", "ExpandRegion", "SaveAll", "PreviousTab", "NextTab", "Back", "Forward", "GotoDeclaration", "GotoSuperMethod", "FindUsages", "ShowUsages", "MethodUp", "MethodDown", "CopyReference", "GotoNextError", "GotoPreviousError",
+    "ActivateProjectToolWindow", "ActivateStructureToolWindow", "ActivateTerminalToolWindow", "Tern.AgentMode", "Tern.Run", "Tern.ToggleClaude", "Tern.Agents", "Tern.Inbox", "Synchronize", "Tern.SwitchProject", "Tern.ReviewChanges", "ShowSettings", "Tern.ToggleTheme",
     // (0.9.1) tabs, places and the editor's layout (ui/editx.rs); none changes the text
     "ReopenClosedTab", "RecentLocations", "SplitVertically", "SplitHorizontally", "MoveEditorToOppositeTabGroup", "Unsplit", "HideAllWindows", "GotoTest", "ShowBookmarks",
     // (0.9.1) the shown file's changes, blame and Local History (ui/gitgutter.rs); none changes the text
@@ -123,7 +123,7 @@ impl Workspace {
             // stopping one stops what runs there (Claude and terminals, also other devices'): asked too
             // (what the card shows comes from GitHub, never from Claude's own arguments)
             "codespace_create" | "codespace_delete" | "codespace_stop" => { let mut a = a.clone(); if let Some(o) = a.as_object_mut() { o.remove("_cs"); } self.cs_claude_asks(n, a, cx) }
-            // Claude's browser on a server: on or off (owners; it installs Chromium there first)
+            // the browser on a server: on or off (owners; its Chromium is set up there first)
             "browser" => {
                 let Some(id) = a["machine"].as_str().and_then(|m| find(self, m)) else { return reply(Err("No such machine (op list shows them)".into())) };
                 let on = a["on"].as_bool().unwrap_or(true);
@@ -167,6 +167,8 @@ impl Workspace {
                     let full = Self::tool_path(&root, path);
                     self.open_file(&full, window, cx);
                     // not text: shown on its card or as a picture (no line to go to)
+                    // (0.18.2) a very large one: read only, at the line
+                    let at = a["line"].as_u64().filter(|l| *l > 0); if self.big(&full).is_some() { if let Some(l) = at { self.goto_line(&full, l as usize, window, cx); } return reply(Ok(format!("Opened {}{}, read only: it is larger than the editor takes", Self::claude_path(&full), at.map(|l| format!(" at line {l}")).unwrap_or_default()))) }
                     if let Some(v) = self.editors.views.get(&full) { return reply(Ok(format!("Shown {} ({}{}): {}, so Tern shows it as {}; it is not opened in the editor", Self::claude_path(&full), v.kind.word(), v.size.map(|n| format!(", {}", crate::core::filetypes::size_words(n))).unwrap_or_default(), v.why.clone().unwrap_or("it is not text".into()), if crate::core::remote::is_remote(&full) { "a card with Download Here, Download to… and Open as Text Anyway (the file is on the other machine)" } else if v.kind == crate::core::filetypes::Kind::Image && v.why.is_none() { "a picture" } else { "a card" }))) }
                     if let Some(l) = a["line"].as_u64().filter(|l| *l > 0) { self.goto_line(&full, l as usize, window, cx); }
                     return reply(Ok(format!("Opened {}{}", Self::claude_path(&full), a["line"].as_u64().map(|l| format!(" at line {l}")).unwrap_or_default())))
@@ -221,7 +223,7 @@ impl Workspace {
                     }
                 }
             }
-            "tern_files" => reply(self.tool_files(&root, &a, cx)),
+            "tern_files" => self.tool_files(&root, &a, cx, reply),
             "tern_action" => {
                 let id = a["id"].as_str().unwrap_or("");
                 if !ACTIONS.contains(&id) { return reply(Err(format!("Not one of the commands you may run: {}", ACTIONS.join(", ")))) }
@@ -239,10 +241,14 @@ impl Workspace {
         if !here { s.push_str(&format!("The user is looking at another project now: {}\n", self.project().map(|x| x.name.clone()).unwrap_or_default())); }
         let view = match self.center { Center::Editor => "editor", Center::Review => "review (changed files)", Center::Database => "databases", Center::Docker => "docker", Center::Web => "web panel", Center::Agents => "agents (team, inbox, automations)" };
         s.push_str(&format!("View: {view} · Claude panel {} · terminal {} · theme {}\n", if self.show_claude { "shown" } else { "hidden" }, if self.show_term { "shown" } else { "hidden" }, self.saved.settings.theme));
-        if let Some(v) = p.active.clone().and_then(|a| self.editors.views.get(&a).map(|v| (a, v.clone()))) {
+        if let Some((path, b)) = p.active.clone().and_then(|a| self.big(&a).map(|b| (a, b))) {
+            let b = b.borrow(); let (x, y) = b.selected(); let said = b.said(4000);
+            s.push_str(&format!("File in front: {}{} · read only (very large: {})\n", Self::claude_path(&path), b.place.map(|(l, c)| format!(" · line {l}, column {c}")).unwrap_or_default(), crate::core::filetypes::size_words(b.size())));
+            if y > x { s.push_str(&format!("Selected text ({} bytes):\n```\n{said}\n```\n", y - x)); }
+        } else if let Some(v) = p.active.clone().and_then(|a| self.editors.views.get(&a).map(|v| (a, v.clone()))) {
             s.push_str(&format!("File in front: {} ({}{}, shown {}, not text: no cursor or selection)\n", Self::claude_path(&v.0), v.1.kind.word(), v.1.size.map(|n| format!(", {}", crate::core::filetypes::size_words(n))).unwrap_or_default(), if v.1.kind == crate::core::filetypes::Kind::Image { "as a picture" } else { "on a card" }));
         } else if let Some(a) = p.active.clone() {
-            let (line, col, sel, dirty) = self.editors.docs.get(&a).map(|d| { let st = d.state.read(cx); let pos = st.cursor_position(); let sel = st.selected_value().to_string(); (pos.line + 1, pos.character + 1, sel, st.value().as_ref() != d.saved) }).unwrap_or((1, 1, String::new(), false));
+            let (line, col, sel, dirty) = self.editors.docs.get(&a).map(|d| { let st = d.state.read(cx); let pos = st.cursor_position(); let sel = st.selected_value().to_string(); (pos.line + 1, pos.character + 1, sel, self.editors.is_dirty(&a, cx)) }).unwrap_or((1, 1, String::new(), false));
             s.push_str(&format!("File in the editor: {} · line {line}, column {col}{}\n", Self::claude_path(&a), if dirty { " · not saved yet" } else { "" }));
             if !sel.is_empty() { s.push_str(&format!("Selected text ({} characters):\n```\n{}\n```\n", sel.chars().count(), sel.chars().take(4000).collect::<String>())); }
         } else { s.push_str("No file open in the editor\n"); }
@@ -355,7 +361,11 @@ impl Workspace {
         }).detach();
     }
 
-    pub(crate) fn tool_files(&mut self, root: &str, a: &Value, cx: &mut Context<Self>) -> Result<String, String> {
+    pub(crate) fn tool_files(&mut self, root: &str, a: &Value, cx: &mut Context<Self>, reply: impl Fn(Result<String, String>) + Clone + 'static) {
+        let r = self.tool_files_now(root, a, cx, reply.clone()); if let Some(r) = r.transpose() { reply(r); }
+    }
+    /// (Ok(None): answered later, a language helper changes the imports with the move)
+    fn tool_files_now(&mut self, root: &str, a: &Value, cx: &mut Context<Self>, reply: impl Fn(Result<String, String>) + Clone + 'static) -> Result<Option<String>, String> {
         let paths: Vec<String> = a["paths"].as_array().map(|v| v.iter().filter_map(|x| x.as_str()).map(|x| Self::tool_path(root, x)).collect()).unwrap_or_default();
         if paths.is_empty() { return Err("Give paths".into()) }
         let base = crate::core::remote::split(root).map(|x| x.1.to_string()).unwrap_or(root.to_string());
@@ -366,13 +376,13 @@ impl Workspace {
             "trash" => {
                 if paths.iter().any(|p| Self::claude_path(p) == base) { return Err("Not the project folder itself".into()) }
                 // (0.18.1) text the user has not saved is never thrown away for them (what Auto-save is about to write goes first)
-                if self.saved.settings.auto_save { for p in self.files_unsaved(&paths, cx) { if !crate::core::remote::is_remote(&p) && !self.editors.changed.contains(&p) { let _ = self.editors.save(&p, cx); } } }
+                if self.saved.settings.auto_save { for p in self.files_unsaved(&paths, cx) { if !crate::core::remote::is_remote(&p) && !self.editors.changed.contains(&p) { let _ = self.editors.save(&p, cx); } } self.redraw(crate::ui::parts::CENTER, cx); }
                 let kept = self.files_unsaved(&paths, cx);
                 if !kept.is_empty() { return Err(format!("Not moved to the Trash: the user has unsaved text in {}. Ask them to save it or to discard it first.", kept.iter().map(|p| Self::claude_path(p)).collect::<Vec<_>>().join(", "))) }
                 let done: Vec<(String, String)> = serde_json::from_value(crate::core::xfer::op(&paths[0], serde_json::json!({"op": "trash", "paths": paths}))?).map_err(|e| e.to_string())?;
                 let n = done.len(); self.files.undo.push(done); self.files_gone(&paths, &[], cx); self.reload_dirs(&paths.iter().map(|p| parent(p)).collect::<Vec<_>>());
                 self.flash(&format!("Claude moved {n} item{} to the Trash · ⌘Z in the tree puts {} back", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" }), cx);
-                Ok(format!("Moved {n} item(s) to the Trash (the user can put them back)"))
+                Ok(Some(format!("Moved {n} item(s) to the Trash (the user can put them back)")))
             }
             "rename" | "move" => {
                 let to = a["to"].as_str().filter(|s| !s.is_empty()).ok_or("Give `to`")?;
@@ -382,14 +392,18 @@ impl Workspace {
                     vec![(paths[0].clone(), t)]
                 } else { let d = Self::tool_path(root, to); paths.iter().map(|p| (p.clone(), format!("{d}/{}", crate::core::xfer::base(p)))).collect() };
                 if let Some(out) = pairs.iter().find(|x| !inside(&x.1)) { return Err(format!("{} is not in this project", Self::claude_path(&out.1))) }
-                let mut dirs = vec![];
-                for (f, t) in &pairs {
-                    if a["op"] == "move" { let _ = crate::core::xfer::op(t, serde_json::json!({"op": "new_dir", "path": parent(t)})); }
-                    crate::core::xfer::op(f, serde_json::json!({"op": "rename", "from": f, "to": t}))?;
-                    self.files_moved(f, t, cx); dirs.push(parent(f)); dirs.push(parent(t));
-                }
-                self.reload_dirs(&dirs);
-                Ok(pairs.iter().map(|(f, t)| format!("{} → {}", Self::claude_path(f), Self::claude_path(t))).collect::<Vec<_>>().join("\n"))
+                let list = pairs.iter().map(|(f, t)| format!("{} → {}", Self::claude_path(f), Self::claude_path(t))).collect::<Vec<_>>().join("\n");
+                let (mv, l2, r2, p2) = (a["op"] == "move", list.clone(), reply.clone(), pairs.clone());
+                self.move_with_helpers(pairs, if mv { "Moved" } else { "Renamed" }, cx, move |w, cx| {
+                    let mut dirs = vec![];
+                    let r = p2.iter().try_for_each(|(f, t)| -> Result<(), String> {
+                        if mv { let _ = crate::core::xfer::op(t, serde_json::json!({"op": "new_dir", "path": parent(t)})); }
+                        crate::core::xfer::op(f, serde_json::json!({"op": "rename", "from": f, "to": t}))?;
+                        w.files_moved(f, t, cx); dirs.push(parent(f)); dirs.push(parent(t)); Ok(())
+                    });
+                    w.reload_dirs(&dirs); reply(r.map(|_| list));
+                }, move |r, _, _| r2(r.map(|_| format!("{l2}\nThe language helper changed the imports that name them"))));
+                Ok(None)
             }
             _ => Err("op: move, rename or trash".into()),
         }

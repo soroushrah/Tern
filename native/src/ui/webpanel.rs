@@ -7,6 +7,7 @@
 #[allow(unused_imports)] use crate::ui::parts::{OVER, VIEW};
 use crate::core::db::store::Bookmark;
 use crate::theme::{Theme, MONO};
+use crate::ui::findbar::Go;
 use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
 use gpui_component::input::{Input, InputState};
@@ -141,6 +142,15 @@ const HOOK: &str = r#"(function(){ if (window.__tern) return; window.__tern = 1;
   const nav = () => { try { window.ipc.postMessage(JSON.stringify({k: 'nav', m: location.href})) } catch(e) {} };
   for (const f of ['pushState', 'replaceState']) { const o = history[f]; history[f] = function() { const r = o.apply(this, arguments); nav(); return r } }
   window.addEventListener('popstate', nav); window.addEventListener('hashchange', nav);
+  // files dropped where the page does not take them open in Tern (a page that does, a file field and an editable text
+  // get them as in any browser); while they are over such a place it is marked
+  const files = e => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+  const own = e => (e.composedPath ? e.composedPath() : [e.target]).some(n => n && (n.isContentEditable || n.tagName === 'TEXTAREA' || (n.tagName === 'INPUT' && n.type === 'file')));
+  let mark = null, off = 0; const clear = () => { clearTimeout(off); if (mark) { mark.remove(); mark = null } };
+  window.addEventListener('dragover', e => { if (!files(e)) return; if (e.defaultPrevented || own(e)) return clear(); e.preventDefault(); e.dataTransfer.dropEffect = 'copy';
+    if (!mark) { mark = document.createElement('div'); mark.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;box-sizing:border-box;border:2px solid #7aa2ff;background:rgba(122,162,255,.10)'; document.documentElement.appendChild(mark) }
+    clearTimeout(off); off = setTimeout(clear, 400) });
+  window.addEventListener('drop', e => { clear(); if (!files(e) || e.defaultPrevented || own(e)) return; e.preventDefault(); try { window.ipc.postMessage(JSON.stringify({k: 'drop', m: ''})) } catch(x) {} });
 })();"#;
 
 /// The rows of the saved pages.
@@ -352,6 +362,7 @@ impl Workspace {
         f.update(cx, |s, cx| { s.focus(window, cx); let n = s.value().len(); s.set_selected_range(0..n, cx); });
         self.redraw(VIEW, cx);
     }
+    fn web_close_find(&mut self, cx: &mut Context<Self>) { self.web.find = None; self.web.find_count = None; self.redraw(VIEW, cx); }
     fn web_find(&mut self, back: bool, cx: &mut Context<Self>) {
         let Some(id) = self.web_shown() else { return };
         let q = self.web.find.as_ref().map(|f| f.read(cx).value().to_string()).unwrap_or_default();
@@ -367,7 +378,7 @@ impl Workspace {
         if self.center != crate::ui::shell::Center::Web || self.overlay.is_some() { return false }
         let m = &e.keystroke.modifiers; let k = e.keystroke.key.as_str();
         let _ = window;
-        if k == "escape" && self.web.find.is_some() && !m.platform { self.web.find = None; self.web.find_count = None; self.redraw(VIEW, cx); return true }
+        if k == "escape" && self.web.find.is_some() && !m.platform { self.web_close_find(cx); return true }
         false
     }
     /// The browser commands of the menu bar (File, View, History, Bookmarks) and their keys; in the web view only.
@@ -444,6 +455,8 @@ impl Workspace {
             .with_document_title_changed_handler(move |title| crate::core::remote::emit_db(format!("web\u{1}title\u{1}{tid}"), Ok(json!(title))))
             .with_on_page_load_handler(move |ev, url| crate::core::remote::emit_db(format!("web\u{1}load\u{1}{tid2}"), Ok(json!({"url": url, "done": matches!(ev, wry::PageLoadEvent::Finished)}))))
             .with_ipc_handler({ let t3 = id.to_string(); move |req: wry::http::Request<String>| crate::core::remote::emit_db(format!("web\u{1}console\u{1}{t3}"), Ok(serde_json::from_str(req.body()).unwrap_or(Value::Null))) })
+            // (the page never learns a file's path: Tern keeps it, for when the page does not take the file)
+            .with_drag_drop_handler({ let t5 = id.to_string(); move |e| { if let wry::DragDropEvent::Drop { paths, .. } = e { crate::ui::drops::on_page(&t5, paths.iter().map(|p| p.to_string_lossy().to_string()).collect()); } false } })
             // a link that opens a new window opens a new tab here
             .with_new_window_req_handler({ let t4 = id.to_string(); move |url, _| { crate::core::remote::emit_db(format!("web\u{1}newtab\u{1}{t4}"), Ok(json!(url))); wry::NewWindowResponse::Deny } });
         if let (Some(m), Some(p)) = (&held, port) {
@@ -493,6 +506,11 @@ impl Workspace {
             ["app", view] => { if let (Some(_), Some(u)) = (self.web_view_of(view), v["url"].as_str()) { self.web_app_ask(u, v["site"].as_str().unwrap_or(""), v["app"].as_str(), cx); } }
             ["away", view] => { if let Some(id) = self.web_view_of(view) { self.web_led_away(&id, v["url"].as_str().unwrap_or(""), v["app"].as_str(), v["open"] == true); } }
             ["found"] => { self.web.find_count = v.as_u64().map(|n| n as usize); }
+            ["console", id] if v["k"] == "drop" => {
+                // in the window that shows the page
+                let win = self.web.shown_by.iter().find(|(_, t)| t.as_deref() == Some(*id)).map(|(w, _)| *w).unwrap_or(crate::ui::wins::MAIN);
+                if let Some(h) = self.wins.handle_mut(win).and_then(|h| h.gpui) { let id = id.to_string(); cx.spawn(async move |w, cx| { let _ = cx.update_window(h, |_, window, cx| { let _ = w.update(cx, |w, cx| w.page_drop(&id, window, cx)); }); }).detach(); }
+            }
             ["console", id] if v["k"] == "open" => { if let Some(u) = v["m"].as_str() { let u = u.to_string(); self.web_open_from(id, &u, cx); } }
             ["console", id] => { if let (Some(k), Some(m)) = (v["k"].as_str(), v["m"].as_str()) { let l = self.web.console.entry(id.to_string()).or_default(); l.push(format!("{k}: {m}")); if l.len() > 200 { l.remove(0); } } }
             ["newtab", id] => { if let Some(u) = v.as_str() { let u = u.to_string(); self.web_open_from(id, &u, cx); } }
@@ -794,14 +812,9 @@ impl Workspace {
                 .when_some(none, |d, n| d.child(self.web_no_page_card(t, &id, n, cx)))
                 .when(loading, |d| d.child(div().absolute().top(px(8.)).right(px(12.)).flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.mu).child(spin(12., t.mu)).child("Loading…"))));
         let _ = MONO;
-        let findbar = self.web.find.clone().map(|f| { let n = self.web.find_count;
-            div().flex_none().flex().items_center().gap(px(6.)).px(px(8.)).py(px(5.)).border_b_1().border_color(t.bd).bg(t.island2)
-                .child(div().w(px(260.)).on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "enter" { cx.stop_propagation(); w.web_find(e.keystroke.modifiers.shift, cx); } else if e.keystroke.key == "escape" { cx.stop_propagation(); w.web.find = None; w.web.find_count = None; w.redraw(VIEW, cx); } })).child(Input::new(&f).small()))
-                .child(ib("web-find-prev", "back").on_click(cx.listener(|w, _, _, cx| w.web_find(true, cx))))
-                .child(ib("web-find-next", "fwd").on_click(cx.listener(|w, _, _, cx| w.web_find(false, cx))))
-                .child(div().text_size(px(12.)).text_color(t.mu).child(match n { Some(0) => "No matches".to_string(), Some(1) => "1 match".into(), Some(n) => format!("{n} matches"), None => "Enter: next · ⇧Enter: previous".into() }))
-                .child(div().flex_1())
-                .child(div().id("web-find-done").relative().child(probe("web-find-done")).cursor_pointer().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(6.)).bg(t.chip).hover(|s| s.bg(t.hover)).text_size(px(12.)).child("Done").on_click(cx.listener(|w, _, _, cx| { w.web.find = None; w.web.find_count = None; w.redraw(VIEW, cx); }))) });
+        let findbar = self.web.find.clone().map(|f| {
+            let said = match self.web.find_count { Some(0) => "No results".to_string(), Some(1) => "1 match".into(), Some(n) => format!("{n} matches"), None => String::new() };
+            crate::ui::findbar::bar(t, "web-find", &f, said, None, |w, g, _, cx| match g { Go::Close => w.web_close_find(cx), g => w.web_find(g == Go::Back, cx) }, cx) });
         let page = if url.is_empty() {
             // a new tab: type in the address bar, or pick a saved page
             // (however many are saved, only the cards in view are built)

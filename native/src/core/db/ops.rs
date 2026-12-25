@@ -83,6 +83,12 @@ pub async fn exec(cfg: DbConn, op: DbOp) -> Result<Value, String> {
     })
 }
 
+/// A request to a database that another machine opens. (0.18.2) An older Tern there would install what the type needs by
+/// itself: the person is asked here first.
+pub fn call_there(root: &str, cfg: &DbConn, op: &DbOp) -> Result<Value, String> {
+    if let Some(id) = super::setup::needs(cfg.engine).filter(|_| !matches!(op, DbOp::Disconnect | DbOp::SetPassword { .. } | DbOp::SetSshPassword { .. } | DbOp::SetEmbedKey { .. })) { crate::core::installs::gate(root, id)?; }
+    crate::core::remote::call(root, "db", json!({"cfg": cfg, "req": op}))
+}
 /// Where a connection opens: here, or on the other Mac (a remote project's, unless set to this Mac).
 pub fn runs_remote(root: &str, cfg: &DbConn) -> bool { crate::core::remote::is_remote(root) && !cfg.from_here }
 
@@ -94,7 +100,7 @@ pub fn request(tag: String, root: String, cfg: DbConn, op: DbOp) {
     let rt = crate::core::remote::rt();
     if remote {
         std::thread::spawn(move || {
-            let r = crate::core::remote::call(&root, "db", json!({"cfg": cfg, "req": op}));
+            let r = call_there(&root, &cfg, &op);
             crate::core::remote::emit_db(tag, r);
         });
     } else {

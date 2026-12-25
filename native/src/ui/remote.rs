@@ -168,11 +168,10 @@ impl Workspace {
     pub fn open_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = cx.new(|cx| InputState::new(window, cx).placeholder("An ID, or a server's pairing string (tern-pair:…)"));
         let pw = cx.new(|cx| InputState::new(window, cx).placeholder("Password or pairing code (only if needed)").masked(true));
-        id.update(cx, |s, cx| s.focus(window, cx));
-        let ssh = cx.new(|cx| InputState::new(window, cx).placeholder("user@server (or a name from your ~/.ssh/config)"));
+        let first = id.clone(); let ssh = cx.new(|cx| InputState::new(window, cx).placeholder("user@server (or a name from your ~/.ssh/config)"));
         let ssh_pw = cx.new(|cx| InputState::new(window, cx).placeholder("Its SSH password (used once, never kept)").masked(true));
         self.remote.dlg = Some(Dlg { id, pw, target: None, browse: None, err: None, ssh, ssh_pw, ssh_open: false, ssh_busy: false, ssh_need_pw: false, ssh_lines: vec![], cs: None, note: None, pick: false });
-        self.open_overlay("remote", window, cx);
+        self.open_overlay("remote", window, cx); first.update(cx, |s, cx| s.focus(window, cx));
     }
     pub fn remote_connect(&mut self, cx: &mut Context<Self>) {
         let Some(d) = self.remote.dlg.as_ref() else { return };
@@ -280,7 +279,7 @@ impl Workspace {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(dc.user_code.clone()));
                 w.gh_signin = Some((dc.user_code.clone(), dc.verification_uri.clone()));
                 w.overlay = None; w.remote.dlg = None;
-                if !cfg!(test) { cx.open_url(&dc.verification_uri); }
+                if !cfg!(test) { crate::ui::opener::open_out(&dc.verification_uri, cx); }
                 w.redraw(OVER, cx);
             });
             let mut every = dc.interval.max(5);
@@ -315,7 +314,7 @@ impl Workspace {
                 .child(div().relative().child(probe("gh-code")).font_family(MONO).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(code))
                 .child(div().flex().flex_wrap().gap(px(8.))
                     .child(b("gh-copy", "Copy").on_click(cx.listener(move |w, _, _, cx| { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(c2.clone())); w.flash("Copied", cx); })))
-                    .child(b("gh-page", "Open GitHub's page again").on_click(cx.listener(move |_, _, _, cx| { cx.open_url(&u2); })))
+                    .child(b("gh-page", "Open GitHub's page again").on_click(cx.listener(move |_, _, _, cx| { crate::ui::opener::open_out(&u2, cx); })))
                     .child(div().flex_1())
                     .child(b("gh-cancel", "Cancel").on_click(cx.listener(|w, _, _, cx| { w.gh_signin = None; w.redraw(OVER, cx); })))))
             .into_any_element())
@@ -679,9 +678,9 @@ impl Workspace {
             }).detach();
         }
     }
-    /// Turn Claude's browser on a server on or off (it installs there first: a minute).
+    /// Turn the browser on a server on or off (its Chromium is set up there first: a minute).
     pub fn remote_browser(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
-        self.flash(if on { "Turning on Claude's browser there (installing Chromium first: a minute)…" } else { "Turning off Claude's browser there…" }, cx);
+        self.flash(if on { "Turning on the browser on the server…" } else { "Turning off the browser on the server…" }, cx);
         let i2 = id.to_string();
         cx.spawn(async move |w, cx| {
             let i3 = i2.clone();
@@ -723,7 +722,7 @@ impl Workspace {
             let denied = match &st { Some(LinkState::Denied(w)) => Some(w.clone()), _ => None };
             // how it is doing (a disk almost full in amber)
             let lw = self.remote.loads.get(&m.id).filter(|_| online).map(Self::load_words);
-            // a Tern Server: Claude's browser there, on or off by a tap (0.7.1)
+            // a Tern Server: the browser there, on or off by a tap (0.7.1)
             let br = self.remote.loads.get(&m.id).filter(|v| online && v["server"] == true).map(|v| v["browser"] == true);
             let id1 = m.id.clone();
             let kind = if !m.codespace.is_empty() { if online && m.stop_at_ms > crate::core::claude::now_ms() { format!("codespace · {}GitHub stops it at {}", up_words(m.up_ms), crate::core::codespaces::clock(m.stop_at_ms)) } else { format!("codespace · {}", crate::core::codespaces::stop_short(m.idle_min)) } } else if m.server { "server".to_string() } else { remote::short(&m.id) };
@@ -840,16 +839,24 @@ impl Workspace {
         match ev {
             RemoteUi::Dir { path, entries } => { self.tree.dirs.insert(path, entries); }
             RemoteUi::Git { root, status, branch } => { if let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == root) { p.git = std::sync::Arc::new(crate::core::gitstat::map_of(status, crate::core::gitstat::limit())); p.branch = branch; } }
+            // (0.18.2) larger than the editor takes: read only. An editor that has it goes on in that view, or asks when it has edits
+            RemoteUi::Big { path } => {
+                let jump = self.remote.goto.remove(&path); let opening = self.remote.opening.remove(&path);
+                if let Some(mine) = self.remote.refused.remove(&path).or_else(|| self.editors.carry.remove(&path)) { self.editors.open_text(&path, String::new(), window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.redraw(CENTER, cx); }); self.editors.set_unsaved(&path, mine, window, cx); }
+                let theirs = self.remote.take_theirs.remove(&path);
+                if self.editors.docs.contains_key(&path) { if self.editors.is_dirty(&path, cx) && !theirs { self.editors.changed.insert(path.clone()); } else { self.editors.changed.remove(&path); self.editors.outgrew.push(path.clone()); self.big_instead(window, cx); } if opening { self.open_at_home(&path, window, cx); } self.redraw(CENTER.and(crate::ui::parts::STATUS), cx); }
+                else if opening { self.big_open(&path, jump, cx); self.open_at_home(&path, window, cx); }
+            }
             RemoteUi::File { path, text } => {
                 let jump = self.remote.goto.remove(&path);
                 if self.remote.opening.remove(&path) {
                     match text {
-                        Ok(t) => { remote::seen(&path, &t); self.editors.views.remove(&path); let carried = self.editors.carry.remove(&path); self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); w.redraw(CENTER, cx); });
+                        Ok(t) => { let was = remote::base_of(&path); remote::seen(&path, &t); /* (its text is not the one the waiting edits were made on) */ let other = was.is_some() && was != remote::base_of(&path); self.editors.views.remove(&path); self.editors.big.remove(&path); let carried = self.editors.carry.remove(&path); self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); w.redraw(CENTER, cx); });
                             // a refused save of this file: the user's text comes back as unsaved edits, with the question
                             if let Some(mine) = self.remote.refused.remove(&path) { self.editors.set_unsaved(&path, mine, window, cx); self.editors.changed.insert(path.clone()); }
-                            else if let Some(mine) = carried { self.editors.set_unsaved(&path, mine, window, cx); }
+                            else if let Some(mine) = carried { self.editors.set_unsaved(&path, mine, window, cx); if other && self.editors.is_dirty(&path, cx) { self.editors.changed.insert(path.clone()); } }
                             if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.attach_lsp(&path, &st, cx); }
-                            self.open_at_home(&path, window, cx);
+                            if self.review_edits(&path) { self.redraw(crate::ui::parts::VIEW, cx); } else { self.open_at_home(&path, window, cx); }
                             if let Some(j) = jump { self.jump_in(&path, j, window, cx); } }
                         // a refused save of a file that cannot be read there (removed): the user's text still gets an
                         // editor, unsaved, with the question (Keep Mine puts the file back)
@@ -866,7 +873,7 @@ impl Workspace {
                     }
                 } else {
                     match text {
-                        Ok(t) if self.remote.take_theirs.remove(&path) => { remote::seen(&path, &t); self.editors.set_text(&path, t, window, cx); self.editors.changed.remove(&path); cx.notify(); }
+                        Ok(t) if self.remote.take_theirs.remove(&path) => { remote::seen(&path, &t); self.editors.set_text(&path, &t, window, cx); self.editors.changed.remove(&path); cx.notify(); }
                         Ok(t) => { let t2 = t.clone(); if self.editors.reload_text(&path, t, window, cx) { remote::seen(&path, &t2); } }
                         Err(e) if self.remote.take_theirs.remove(&path) => self.flash(&format!("Could not load their version: {e}"), cx),
                         Err(_) => {}
@@ -877,19 +884,20 @@ impl Workspace {
             // written there: an editor showing that text (or edited since) counts it as saved; one with no edits that
             // shows something else takes what was written (another writer here, e.g. /export, wrote the file)
             RemoteUi::Saved { path, err: None, text } => {
+                self.review_nonce += 1;
                 // one of this editor's own saves: it and the ones sent before it are answered
-                let mine = match self.editors.sent.get_mut(&path).and_then(|v| v.iter().position(|t| *t == text).map(|i| (v, i))) { Some((v, i)) => { v.drain(..=i); true } None => false };
-                let state = self.editors.docs.get(&path).map(|d| (d.state.read(cx).value().to_string(), d.saved.clone()));
+                let mine = match self.editors.sent.get_mut(&path).and_then(|v| v.iter().position(|t| *t == text.as_str()).map(|i| (v, i))) { Some((v, i)) => { v.drain(..=i); true } None => false };
+                let state = self.editors.docs.get(&path).map(|d| (d.state.read(cx).text().clone(), d.saved.clone()));
                 match state {
                     // this editor's own save: what it sent is saved now (edits or an undo made since stay as they are)
-                    Some(_) if mine => self.editors.confirm(&path, &text),
+                    Some((now, _)) if mine => { let r = gpui_component::input::Rope::from_str(&text); self.editors.confirm(&path, if now == r { now } else { r }) }
                     // another writer here (e.g. /export): an editor with no edits shows it; one with edits asks
-                    Some((now, saved)) if now == saved => { if now != text { self.editors.set_text(&path, text.clone(), window, cx); remote::seen(&path, &text); } }
-                    Some((now, _)) if now != text => { self.editors.changed.insert(path.clone()); }
-                    Some(_) => self.editors.confirm(&path, &text),
+                    Some((now, saved)) if now == saved => { if now != text.as_str() { self.editors.set_text(&path, &text, window, cx); remote::seen(&path, &text); } }
+                    Some((now, _)) if now != text.as_str() => { self.editors.changed.insert(path.clone()); }
+                    Some((now, _)) => self.editors.confirm(&path, now),
                     None => {}
                 }
-                self.remote.homeless.remove(&path);
+                self.remote.homeless.remove(&path); self.file_written(&path, cx);
                 self.refresh_git(); cx.notify();
             }
             // the other machine is away: kept and written when it is back; the editor stays unsaved until then
@@ -1061,7 +1069,7 @@ impl Workspace {
                     let s2 = s.clone();
                     d.child(div().relative().child(probe("rc-status")).text_size(px(13.)).text_color(c).child(s))
                         .when_some(url, |d, u| d.child(div().flex().gap(px(8.))
-                            .child(div().id("rc-status-open").relative().child(probe("rc-status-open")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Open on GitHub").on_click(move |_, _, cx| cx.open_url(&u)))
+                            .child(div().id("rc-status-open").relative().child(probe("rc-status-open")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Open on GitHub").on_click(move |_, _, cx| crate::ui::opener::open_out(&u, cx)))
                             .child(div().id("rc-status-copy").relative().child(probe("rc-status-copy")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Copy").on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(s2.clone()))))))
                 })
                 .when(tab == 2, |d| d.child(self.cs_view(t, cx)))
@@ -1146,7 +1154,7 @@ impl Workspace {
                 .child(div().text_size(px(13.)).text_color(t.amber).child(if refused { format!("{name} did not let this device in. A codespace learns which devices it lets in when it starts: start it again (Claude sessions and terminals there stop; its files are kept).") }
                     else { format!("Tern Server in {name} has not answered for two minutes. If the codespace is still starting, wait a little. If not, its creation log says why: on github.com/codespaces, its … menu → View creation log. Starting it again often helps (what runs there stops; its files are kept).") }))
                 .child(div().flex().flex_wrap().justify_end().gap(px(8.))
-                    .when(!refused, |r| r.child(small("rc-cs-stuck-log".into(), "Open on GitHub", false).on_click(|_, _, cx| cx.open_url("https://github.com/codespaces"))))
+                    .when(!refused, |r| r.child(small("rc-cs-stuck-log".into(), "Open on GitHub", false).on_click(|_, _, cx| crate::ui::opener::open_out("https://github.com/codespaces", cx))))
                     .child(small("rc-cs-stuck-again".into(), "Start it again", true).on_click(cx.listener(|w, _, _, cx| w.cs_restart(cx))))));
         }
         match &c.list {
@@ -1199,7 +1207,7 @@ impl Workspace {
                 let mut box_ = div().relative().child(probe("rc-cs-devlist")).mt(px(6.)).p(px(10.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.))
                     .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Devices that can open your codespaces"))
                     .child(div().text_size(px(12.5)).text_color(t.mu).child("Each Tern you connected with. A device you lost or gave away is still signed in to GitHub: first revoke Tern on GitHub (every device then signs in again), then Forget it here. Your codespaces no longer let a forgotten device in once they start again."))
-                    .child(div().flex().child(small("rc-cs-revoke".into(), "Open GitHub's page", false).on_click(|_, _, cx| cx.open_url("https://github.com/settings/applications"))));
+                    .child(div().flex().child(small("rc-cs-revoke".into(), "Open GitHub's page", false).on_click(|_, _, cx| crate::ui::opener::open_out("https://github.com/settings/applications", cx))));
                 if v.is_empty() { box_ = box_.child(div().text_size(px(12.5)).text_color(t.fa).child("None yet")); }
                 for (i, (sec, at)) in v.iter().enumerate() {
                     let this = sec == &me || sec.starts_with(&format!("{me}_"));

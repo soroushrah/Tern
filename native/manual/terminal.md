@@ -40,6 +40,7 @@ The terminal panel (bottom of the middle column) holds the project's terminal ta
 ## Shells
 
 - A login shell (`$SHELL -l`, /bin/zsh by default) started in the project root (or the chosen folder), with Homebrew and cargo folders added to PATH and `TERM=xterm-256color`. It starts at the panel's size the first time the tab is shown.
+- (0.18.2) Go installed through Tern works in new terminals too, only when no other Go is found there (yours always comes first, also one your shell's own files add).
 - When the shell exits the tab shows "[ended]" and is not restarted; open a new tab with "+".
 - Keys: ⌘C copies the terminal selection, ⌘V pastes (bracketed paste when the program asked for it). Settings → General → "Copy on select" (on by default) copies a mouse selection immediately.
 - Font: the terminal grid uses a fixed 13 pt size (Settings → General → "Editor font size" does not change it).
@@ -64,6 +65,10 @@ When the active tab prints a local address (`http://localhost:<port>`, `http://1
 - A short path is looked for from the folder the shell is in now, then as everywhere (topic chat, "Links and paths").
 - With ⌘ held, a file's full path shows by the pointer.
 - Right-click it, or hold a finger on it, for its menu (Open in Tern / Open in Browser, Open File, Copy Link…).
+
+## Files dropped on a terminal (0.18.2)
+
+Their paths are typed at the prompt (quoted where a shell needs it), not run; a program that asked for pasted text (Claude, vim) gets them as a paste. In a terminal of another machine a file of this device is sent there first, into the project's `.tern/attached/` (as in Claude's chat: topic chat), and the path it has there is typed.
 
 ## tern_terminal (Claude reads terminals)
 

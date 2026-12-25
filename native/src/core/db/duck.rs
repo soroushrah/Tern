@@ -281,7 +281,7 @@ mod tests {
     fn engine_here() -> bool {
         if duckget::installed() { return true }
         // CI: Tern's own download of the pinned engine (its checksum checked), so the driver is tested there too
-        if std::env::var("TERN_DUCKDB_DOWNLOAD").is_ok() { if let Err(e) = duckget::install(&|_| {}) { panic!("DuckDB's engine could not be downloaded: {e}") } return duckget::installed() }
+        if std::env::var("TERN_DUCKDB_DOWNLOAD").is_ok() { if let Err(e) = duckget::install(&std::sync::atomic::AtomicBool::new(false), &|_| {}) { panic!("DuckDB's engine could not be downloaded: {e}") } return duckget::installed() }
         eprintln!("DuckDB's engine is not here (set TERN_DUCKDB_LIB to a libduckdb to run this test): skipped");
         false
     }

@@ -409,7 +409,7 @@ fn go_tasks(root: &Path) -> Found {
         v.push(g(format!("Test all packages{at}"), format!("{cd}go test ./...")));
         v.push(g(format!("Build all packages{at}"), format!("{cd}go build ./...")));
         v.push(g(format!("Vet{at}"), format!("{cd}go vet ./...")));
-        if [".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json"].iter().any(|f| m.join(f).is_file() || root.join(f).is_file()) || on_path("golangci-lint") { v.push(g(format!("Lint (golangci-lint){at}"), format!("{cd}golangci-lint run"))); }
+        if super::golint::CONFIGS.iter().any(|f| m.join(f).is_file() || root.join(f).is_file()) || on_path("golangci-lint") { v.push(g(format!("Lint (golangci-lint){at}"), format!("{cd}golangci-lint run"))); }
     }
     v
 }
@@ -791,11 +791,11 @@ mod tests {
         let flake = tmp("flake", &[("setup.cfg", "[flake8]\nmax-line-length = 100\n"), ("a.py", "")]);
         let rp = |d: &Path| d.to_string_lossy().to_string();
         assert_eq!(crate::core::lsp_recipes::extra_groups(&rp(&ruff), &format!("{}/a.py", rp(&ruff))), vec!["ruff"]);
-        // (0.9.1 review) no Ruff config: Ruff only when the user turns it on (Settings → Language servers)
+        // (0.9.1 review) no Ruff config: Ruff only when the user turns it on (Settings → Languages & Tools)
         assert!(crate::core::lsp_recipes::extra_groups(&rp(&plain), &format!("{}/a.py", rp(&plain))).is_empty(), "no Ruff config: no Ruff");
         assert!(crate::core::lsp_recipes::extra_groups(&rp(&black), &format!("{}/a.py", rp(&black))).is_empty() && crate::core::lsp_recipes::extra_groups(&rp(&flake), &format!("{}/a.py", rp(&flake))).is_empty());
         let r = crate::core::lsp_recipes::recipe("ruff").unwrap();
-        assert_eq!((r.label, r.bins[0]), ("Ruff", ("ruff", &["server"][..]))); assert!(crate::core::lsp_recipes::big_download("ruff").is_none(), "small: set up by itself");
+        assert_eq!((r.label, r.bins[0]), ("Ruff", ("ruff", &["server"][..])));
         assert!(crate::core::lsp_files::watched("ruff", "/p/ruff.toml") && crate::core::lsp_files::watched("ruff", "/p/x.py"));
         // the project's own Ruff (its virtualenv's) is the helper, before Tern's
         fs::create_dir_all(ruff.join(".venv/bin")).unwrap(); fs::write(ruff.join(".venv/pyvenv.cfg"), "version = 3.12.0\n").unwrap(); fs::write(ruff.join(".venv/bin/python"), "").unwrap();

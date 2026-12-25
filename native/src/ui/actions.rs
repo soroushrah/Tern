@@ -5,7 +5,6 @@ use crate::core::keymap;
 use crate::ui::shell::{Center, Workspace};
 use gpui_component::input::{EditorState, RopeExt};
 use gpui_kit::{App, Context, Entity, KeyBinding, Window};
-use serde_json::json;
 
 #[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
 #[action(namespace = tern, no_json)]
@@ -16,39 +15,43 @@ pub struct RunAction { pub id: String }
 
 /// The Edit menu's command for an id of Find Action's list.
 fn edit_action(id: &str) -> Option<Box<dyn gpui_kit::Action>> { match id { "EditCopy" => Some(Box::new(gpui_component::input::Copy)), "EditCut" => Some(Box::new(gpui_component::input::Cut)), "EditPaste" => Some(Box::new(gpui_component::input::Paste)), "EditUndo" => Some(Box::new(gpui_component::input::Undo)), "EditRedo" => Some(Box::new(gpui_component::input::Redo)), "EditSelectAll" => Some(Box::new(gpui_component::input::SelectAll)), _ => None } }
-pub const EDITOR_IDS: [&str; 31] = ["QuickJavaDoc", "Find", "Replace", "GotoLine", "CommentByLineComment", "EditorDuplicate", "EditorDeleteLine", "EditorSelectWord", "EditorUnSelectWord", "SelectNextOccurrence", "AddCursorAbove", "AddCursorBelow", "MoveLineUp", "MoveLineDown", "MoveStatementUp", "MoveStatementDown",
+pub const EDITOR_IDS: [&str; 32] = ["QuickJavaDoc", "Find", "Replace", "GotoLine", "CommentByLineComment", "EditorDuplicate", "EditorDeleteLine", "EditorSelectWord", "EditorUnSelectWord", "SelectNextOccurrence", "AddCursorAbove", "AddCursorBelow", "MoveLineUp", "MoveLineDown", "MoveStatementUp", "MoveStatementDown",
     "GotoDeclaration", "GotoImplementation", "FindUsages", "RenameElement", "ParameterInfo", "CodeCompletion", "GotoNextError", "GotoPreviousError", "EditorJoinLines", "CollapseRegion", "ExpandRegion",
-    "FileStructurePopup", "ShowIntentionActions", "GotoTypeDeclaration", "CallHierarchy"];
+    "FileStructurePopup", "ShowIntentionActions", "GotoTypeDeclaration", "CallHierarchy", "TypeHierarchy"];
 
 /// Bind the keymap: editor commands inside the code editor; the rest everywhere (and inside the editor too, so its
 /// own keys never hide one of yours).
 /// Editor shortcuts that also act in the file tree (on the selected files).
-pub const TREE_IDS: [&str; 3] = ["EditorDuplicate", "EditorDeleteLine", "RenameElement"];
+pub const TREE_IDS: [&str; 7] = ["EditorDuplicate", "EditorDeleteLine", "RenameElement", "Generate", "Move", "SafeDelete", "CopyReference"];
+/// ⌘⌫ in the file tree puts files in the Trash, as in Finder, whatever deletes a line.
+const TREE_DELETE: &str = "meta+backspace";
+/// Whether a command belongs to the code editor.
+pub fn of_editor(id: &str) -> bool { EDITOR_IDS.contains(&id) || crate::ui::editx::EDITOR_IDS.contains(&id) || crate::ui::codeacts::EDITOR_IDS.contains(&id) }
+const IN_PREVIEW: &str = "Input && mode == editor > TextView";
 pub fn bind(cx: &mut App, map: &[keymap::Action]) {
     let mut b = vec![]; let mut shortcuts = vec![];
     for a in map { for k in &a.keys { let Some(ks) = keymap::to_gpui(k) else { continue }; let ks: &'static str = Box::leak(ks.into_boxed_str());
         if a.id != "ActivateTerminalToolWindow" && !keymap::is_chord(k) { shortcuts.push(ks); }
-        let editor = EDITOR_IDS.contains(&a.id) || crate::ui::editx::EDITOR_IDS.contains(&a.id);
+        let editor = of_editor(a.id);
         b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, Some("Input && mode == editor")));
         if !editor { b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, None)); }
+        // (a click in a Markdown preview: its text has the keyboard, and a web page's ⌘R / ⌘L / ⌘D would come first)
+        else { b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, Some(IN_PREVIEW))); }
         // the file tree: Duplicate, Delete and Rename act on the selected files
         if TREE_IDS.contains(&a.id) { b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, Some("FileTree"))); }
     } }
+    if let Some(ks) = keymap::to_gpui(TREE_DELETE) { b.push(KeyBinding::new(Box::leak(ks.into_boxed_str()), RunAction { id: "EditorDeleteLine".into() }, Some("FileTree"))); }
     cx.bind_keys(b);
     crate::ui::termsurface::bind_keys(cx, &shortcuts);
 }
 
-/// Shortcuts changed in Settings: keys no longer used do nothing, the new ones work at once (no restart).
-pub fn rebind(cx: &mut App, old: &[keymap::Action], new: &[keymap::Action]) {
-    let now: std::collections::HashSet<&String> = new.iter().flat_map(|a| a.keys.iter()).collect();
-    let mut b = vec![];
-    for a in old { for k in &a.keys { if now.contains(k) { continue } let Some(ks) = keymap::to_gpui(k) else { continue }; let ks: &'static str = Box::leak(ks.into_boxed_str());
-        b.push(KeyBinding::new(ks, gpui_kit::NoAction, Some("Input && mode == editor")));
-        if !EDITOR_IDS.contains(&a.id) && !crate::ui::editx::EDITOR_IDS.contains(&a.id) { b.push(KeyBinding::new(ks, gpui_kit::NoAction, None)); }
-        if TREE_IDS.contains(&a.id) { b.push(KeyBinding::new(ks, gpui_kit::NoAction, Some("FileTree"))); }
-    } }
-    cx.bind_keys(b);
-    bind(cx, new);
+/// Shortcuts changed in Settings: exactly the keys a restart would give, at once. A key no longer used is again what it was without
+/// it (⌃D deletes forward in the text), and one that now belongs to the editor alone does nothing elsewhere.
+pub fn rebind(cx: &mut App, new: &[keymap::Action]) {
+    let ours = |b: &KeyBinding| b.action().as_any().is::<RunAction>() || b.action().as_any().is::<crate::ui::termsurface::TermKey>();
+    let all: Vec<KeyBinding> = cx.key_bindings().borrow().bindings().cloned().collect(); let first = all.iter().position(ours).unwrap_or(all.len());
+    let (before, after) = all.split_at(first); let after: Vec<KeyBinding> = after.iter().filter(|b| !ours(b)).cloned().collect();
+    cx.clear_key_bindings(); cx.bind_keys(before.to_vec()); bind(cx, new); cx.bind_keys(after);
 }
 
 fn comment_prefix(path: &str) -> (&'static str, &'static str) {
@@ -58,7 +61,7 @@ fn comment_prefix(path: &str) -> (&'static str, &'static str) {
 }
 
 impl Workspace {
-    fn active_editor(&self) -> Option<(String, Entity<EditorState>)> { let p = self.project()?.active.clone()?; if self.editors.views.contains_key(&p) { return None } Some((p.clone(), self.editors.docs.get(&p)?.state.clone())) }
+    pub(crate) fn active_editor(&self) -> Option<(String, Entity<EditorState>)> { let p = self.project()?.active.clone()?; if self.editors.views.contains_key(&p) { return None } Some((p.clone(), self.editors.docs.get(&p)?.state.clone())) }
 
     pub fn run_keymap_action(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         // the key types its character here, or a web page shows and the key is the browser's (ui/keys.rs)
@@ -77,15 +80,16 @@ impl Workspace {
             // ⌘⇧] / ⌘⇧[ switch the window's own tabs (as in a Chrome window)
             if id == "NextTab" || id == "PreviousTab" { let wid = self.wins.cur_id(); self.ctx_leave(false); if let Some(w) = self.wins.get_mut(wid) { let n = w.pieces.len(); if n > 1 { w.active = if id == "NextTab" { (w.active + 1) % n } else { (w.active + n - 1) % n }; } } self.wins_changed(cx); cx.notify(); return }
         }
-        // ⌘F in the web view finds in the page
-        if id == "Find" && self.center == Center::Web && self.web_shown().is_some() { self.web_open_find(window, cx); return }
-        // ⌘F in the Claude chat (or with no file open) searches the conversation
-        if id == "Find" && self.center != Center::Editor || id == "Find" && self.active_editor().is_none() { if let Some(s) = self.project().and_then(|p| p.active_session.clone()) { self.open_find(&s, window, cx); } return }
+        if id == "Find" { self.find_here(window, cx); return }
         // in the file tree: Duplicate, Delete and Rename act on the selected files
         if self.tree_focus.is_focused(window) && self.files.edit.is_none() {
             match id {
                 "EditorDuplicate" => { self.files_duplicate(cx); return }
-                "EditorDeleteLine" => { let t = self.files_targets(); self.files_delete(t, false, cx); return }
+                // (the same things for files: a new one, move, delete with what mentions it shown first, the path)
+                "Generate" => { self.run_keymap_action("Tern.NewFile", window, cx); return }
+                "Move" => { let t = self.files_targets(); if !t.is_empty() { self.files_open_mover(t, window, cx); } return }
+                "CopyReference" => { let r = format!("{}/", self.root()); let t: Vec<String> = self.files_targets().iter().map(|p| p.strip_prefix(&r).unwrap_or(p).to_string()).collect(); if !t.is_empty() { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t.join("\n"))); self.flash("Relative path copied", cx); } return }
+                "EditorDeleteLine" | "SafeDelete" => { let t = self.files_targets(); self.files_delete(t, false, cx); return }
                 "RenameElement" => { if let [one] = self.files.sel.as_slice() { let p = one.clone(); self.files_start_rename(&p, window, cx); } return }
                 _ => {}
             }
@@ -98,7 +102,14 @@ impl Workspace {
         }
         // (0.14.0) Basic Completion in a database console
         if id == "CodeCompletion" && self.center == Center::Database { self.db_complete_now(window, cx); return }
-        if EDITOR_IDS.contains(&id) || crate::ui::editx::EDITOR_IDS.contains(&id) { if self.center == Center::Editor { if let Some((path, st)) = self.active_editor() { if self.md_cmd_in_preview(id, &path, &st, window, cx) { return } self.editor_cmd(id, &path, &st, window, cx); } } return }
+        if of_editor(id) {
+            // (0.18.2) a very large file is read: its line is gone to, nothing changes it
+            if self.center == Center::Editor && self.active_big().is_some() { if id == "GotoLine" { self.open_overlay("gotoline", window, cx); } return }
+            if self.center == Center::Editor && let Some((path, st)) = self.active_editor() { if !self.md_cmd_in_preview(id, &path, &st, window, cx) { self.editor_cmd(id, &path, &st, window, cx); } }
+            // (another editor has the keyboard, a database's console: the key is its own)
+            else { cx.propagate(); }
+            return
+        }
         // the web view: ⌘W closes the page's tab
         if id == "CloseContent" && self.center == Center::Web { if let Some(t) = self.web_shown() { self.web_close(&t, cx); return } }
         let p = self.project().cloned();
@@ -109,7 +120,8 @@ impl Workspace {
             // Find / Replace in Files (⌘⇧F / ⌘⇧R): the selected text to find, in the tree's folder when it has the keyboard
             "FindInPath" | "ReplaceInPath" => { let scope = if self.tree_focus.is_focused(window) { self.project().and_then(|p| p.sel_dir.clone()) } else { None }; let sel = self.active_editor().map(|(_, st)| st.read(cx).selected_value().to_string()).filter(|s| !s.is_empty() && s.len() < 80 && !s.contains('\n'));
                 self.open_overlay("text", window, cx); if let Some(o) = self.overlay.as_mut() { o.scope = scope; o.sr.replacing = id == "ReplaceInPath"; } if let (Some(s), Some(i)) = (sel, self.overlay.as_ref().and_then(|o| o.input.clone())) { i.update(cx, |st, cx| { st.set_value(s, window, cx); st.select_all(window, cx); }); } self.search_query(cx); }
-            "SaveAll" => self.save_active(cx),
+            // (⌘S in a database console saves its query: ui/db.rs)
+            "SaveAll" => if self.center == Center::Database { cx.propagate() } else { self.save_active(cx) },
             "CloseContent" => { if let Some(a) = p.as_ref().and_then(|p| p.active.clone()) { self.close_tab(&a, cx); } }
             // (⌥-click on a tab's ✕ as well): by a tap from Find Action
             "CloseAllEditorsButActive" => { if let Some(a) = p.as_ref().and_then(|p| p.active.clone()) { self.close_other_tabs(&a, cx); } }
@@ -122,6 +134,7 @@ impl Workspace {
             "Tern.PreviousProject" | "Tern.NextProject" => self.cycle_project(id == "Tern.NextProject", window, cx),
             "Back" | "Forward" => self.nav_back(if id == "Back" { -1 } else { 1 }, window, cx),
             "ActivateProjectToolWindow" => self.toggle_tree(cx),
+            "ActivateStructureToolWindow" => self.toggle_structure(cx),
             "Tern.Agents" => self.toggle_view(Center::Agents, cx),
             "Synchronize" => { self.fs_resync(cx); self.flash("Reloaded from disk", cx); }
             "Tern.Inbox" => { self.agents.page = crate::ui::agents::Page::Inbox(None); self.open_agents(cx); }
@@ -159,6 +172,7 @@ impl Workspace {
                 self.saved.settings.ui_zoom = match id { "Tern.ZoomIn" => STEPS[(i + 1).min(STEPS.len() - 1)], "Tern.ZoomOut" => STEPS[i.saturating_sub(1)], _ => 1.1 };
                 self.retheme = true; self.persist(); self.flash(&format!("Interface size {}%", (self.saved.settings.ui_zoom / 1.1 * 100.0).round()), cx);
             }
+            "Tern.OpenFile" => self.pick_files(window, cx),
             "Tern.OpenFolder" => self.open_folder(window, cx),
             // (0.8.5) packages and runtimes (ui/pkgui.rs)
             "Tern.InstallDependencies" => self.pkg_install_all(cx),
@@ -254,11 +268,12 @@ impl Workspace {
         if crate::core::remote::is_remote(&path) { self.reformat_remote(root, path, cx); return }
         // (tests: a formatter looked for, set up or run on this device)
         #[cfg(test)] LOCAL_FORMATS.with(|n| n.set(n.get() + 1));
-        if crate::core::files::formatters::formatter_for(std::path::Path::new(&root), std::path::Path::new(&path)).is_none() { self.flash("Setting up the formatter (first time only)…", cx); }
-        let (p2, r2) = (path.clone(), root.clone());
+        if crate::core::files::formatters::formatter_for(std::path::Path::new(&root), std::path::Path::new(&path)).is_none() { self.flash("Formatting…", cx); }
+        let (p2, r2) = (path.clone(), root.clone()); let (p3, r3) = (path, root); let saved = self.editors.docs.get(&p2).map(|d| d.saved.clone());
         cx.spawn(async move |w, cx| {
-            let r = cx.background_executor().spawn(async move { futures::executor::block_on(crate::core::files::formatters::format_file(r2, p2)) }).await;
-            let _ = w.update(cx, |w, cx| { match r { Ok(tool) => { w.reload_clean(cx); w.flash(&format!("Formatted with {tool}"), cx); } Err(e) => w.flash(&e.chars().take(140).collect::<String>(), cx) } w.refresh_git(); });
+            // (what the formatter made of the text saved here: of another program's text it is not that)
+            let (r, made) = cx.background_executor().spawn(async move { let read = || crate::core::bigfile::read_text(&p2).ok(); let ours = read().is_some_and(|t| saved.is_none_or(|s| s == t.as_str())); let r = futures::executor::block_on(crate::core::files::formatters::format_file(r2, p2.clone())); (r, read().filter(|_| ours)) }).await;
+            let _ = w.update(cx, |w, cx| { match r { Ok(tool) => { /* (typed meanwhile: the formatter's text is what the file has, the edits stay on top) */ if w.editors.is_dirty(&p3, cx) && !w.editors.changed.contains(&p3) { w.editors.formatted(&p3, made.as_deref()); } w.reload_clean(cx); w.inst.saves.remove(&p3); w.flash(&format!("Formatted with {tool}"), cx); } Err(e) => w.not_formatted(&r3, &p3, &e, cx) } w.refresh_git(); });
         }).detach();
     }
 
@@ -270,22 +285,31 @@ impl Workspace {
                 // the save just made goes first (the formatter reads the file there)
                 let t0 = std::time::Instant::now();
                 while crate::core::remote::saving(&p2) && t0.elapsed() < std::time::Duration::from_secs(20) { std::thread::sleep(std::time::Duration::from_millis(50)); }
-                crate::core::remote::call(&p2, "format", json!({"root": r2, "path": p2}))
+                crate::core::files::formatters::format_there(&r2, &p2)
             }).await;
             let _ = w.update(cx, |w, cx| { match r {
                 Ok(v) => {
                     // the formatted text in the editor (read again), unless the user typed meanwhile: then the bar asks
                     // (the save that went first may not be answered yet: text equal to what was sent counts as saved)
-                    let sent_now = w.editors.docs.get(&path).is_some_and(|d| { let t = d.state.read(cx).value().to_string(); w.editors.sent.get(&path).is_some_and(|v| v.iter().any(|s| *s == t)) });
+                    let sent_now = w.editors.docs.get(&path).is_some_and(|d| { let t = d.state.read(cx).text(); w.editors.sent.get(&path).is_some_and(|v| v.iter().any(|s| s == t)) });
                     if w.editors.docs.contains_key(&path) && (!w.editors.is_dirty(&path, cx) || sent_now) { w.remote.take_theirs.insert(path.clone()); crate::core::remote::read_async(&path); }
-                    w.flash(&format!("Formatted with {}", v["tool"].as_str().unwrap_or("the formatter")), cx);
+                    w.inst.saves.remove(&path); w.flash(&format!("Formatted with {}", v), cx);
                 }
-                Err(e) => w.flash(&e.chars().take(140).collect::<String>(), cx) } w.refresh_git(); cx.notify(); });
+                Err(e) => w.not_formatted(&root, &path, &e, cx) } w.refresh_git(); cx.notify(); });
         }).detach();
     }
+    /// The same after a save (Settings: Reformat on save).
+    pub fn reformat_saved(&mut self, path: String, cx: &mut Context<Self>) { self.inst.saves.insert(path.clone()); self.reformat_path(path, cx); }
+    /// Not formatted: its formatter is missing (offered, and formatted once it is there), or why. A save says once that
+    /// something is missing, not at every save.
+    fn not_formatted(&mut self, root: &str, path: &str, e: &str, cx: &mut Context<Self>) {
+        let p = path.to_string(); let soft = self.inst.saves.remove(path);
+        if soft && (crate::core::installs::wanted(e).is_some() || e.contains(" is needed for ")) && !self.inst.asked.insert((root.to_string(), e.to_string())) { return }
+        if !self.tool_missing(root, e, soft, move |w, _, cx| w.reformat_path(p, cx), cx) || soft { self.flash(&e.chars().take(140).collect::<String>(), cx); }
+    }
 
-    fn editor_cmd(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
-
+    pub(crate) fn editor_cmd(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.codeacts_cmd(id, path, st, window, cx) { return }
         let text = st.read(cx).value().to_string(); let sel = st.read(cx).selected_range();
         let line_start = |o: usize| text[..o.min(text.len())].rfind('\n').map(|i| i + 1).unwrap_or(0);
         let line_end = |o: usize| text[o.min(text.len())..].find('\n').map(|i| o + i).unwrap_or(text.len());
@@ -300,7 +324,7 @@ impl Workspace {
             "Replace" => window.dispatch_action(Box::new(gpui_component::input::Replace), cx),
             "CodeCompletion" => window.dispatch_action(Box::new(gpui_component::input::ShowCompletions), cx),
             "AddCursorAbove" | "AddCursorBelow" => { if let Ok(a) = cx.build_action(if id == "AddCursorAbove" { "input::AddCursorAbove" } else { "input::AddCursorBelow" }, None) { window.dispatch_action(a, cx); } }
-            "GotoDeclaration" => self.goto_declaration(path, st, window, cx),
+            "GotoDeclaration" => self.go(crate::core::lsp_ask::What::Definition, false, path, st, window, cx),
             "GotoLine" => self.open_overlay("gotoline", window, cx),
             "CommentByLineComment" => {
                 let (pre, post) = comment_prefix(path); let block = &text[ls..le];
@@ -348,14 +372,15 @@ impl Workspace {
                 let t = if id == "GotoNextError" { ranges.iter().copied().filter(|&o| o > sel.start).min().or(ranges.iter().copied().min()) } else { ranges.iter().copied().filter(|&o| o < sel.start).max().or(ranges.iter().copied().max()) };
                 match t { Some(o) => st.update(cx, |x, cx| x.set_selected_range(o..o, cx)), None => self.flash("No problems in this file", cx) }
             }
-            "GotoImplementation" | "RenameElement" | "ParameterInfo" | "QuickJavaDoc" => self.lsp_cmd(id, path, st, window, cx),
+            "GotoImplementation" => self.go(crate::core::lsp_ask::What::Implementation, false, path, st, window, cx),
+            "RenameElement" | "ParameterInfo" | "QuickJavaDoc" => self.lsp_cmd(id, path, st, window, cx),
             // (0.8.4, ui/langui.rs) text matches without a server; the file's structure; quick fixes; the type
-            "FindUsages" => self.find_usages(path, st, window, cx),
+            "FindUsages" => self.go(crate::core::lsp_ask::What::Usages, false, path, st, window, cx),
             "FileStructurePopup" => self.open_structure(window, cx),
-            "ShowIntentionActions" => self.context_actions(path, st, window, cx),
-            "GotoTypeDeclaration" => self.goto_type(path, st, window, cx),
+            "ShowIntentionActions" => self.context_actions(None, path, st, window, cx),
+            "GotoTypeDeclaration" => self.go(crate::core::lsp_ask::What::Type, false, path, st, window, cx),
             // (0.9.1, ui/langui.rs) who calls it, what it calls
-            "CallHierarchy" => self.call_hierarchy(path, st, window, cx),
+            "CallHierarchy" | "TypeHierarchy" => self.hierarchy(id == "TypeHierarchy", path, st, window, cx),
             // (0.9.1, ui/editx.rs) block comment, all occurrences, cursors at line ends, case, sort, transpose, bookmarks,
             // Organize Imports, Peek Definition
             _ => self.editx_cmd(id, path, st, window, cx),
@@ -365,40 +390,22 @@ impl Workspace {
         st.update(cx, |s, cx| s.focus(window, cx));
     }
     /// What to say when a language feature has no server yet: starting (here or on the other machine), or none.
-    fn lsp_missing_text(&self, root: &str, path: &str) -> &'static str {
-        if !self.lsp.starting(root, path) { "No language server for this file (see Settings ⌘,)" }
-        else if crate::core::remote::is_remote(root) { "The language server is starting on the other machine…" }
-        else { "The language server is starting… try again in a moment" }
+    pub(crate) fn lsp_missing_text(&self, root: &str, path: &str) -> &'static str {
+        if !self.lsp.starting(root, path) { "No language helper for this file (see Settings ⌘,)" }
+        else if crate::core::remote::is_remote(root) { "The language helper is starting on the other machine…" }
+        else { "The language helper is starting… try again in a moment" }
     }
     fn lsp_cmd(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let Some(info) = crate::core::lsp::lang_info(path) else { self.flash("No language server for this file (see Settings ⌘,)", cx); return };
+        let Some(info) = crate::core::lsp::lang_info(path) else { self.flash("No language helper for this file (see Settings ⌘,)", cx); return };
+        // (ui/paramsui.rs: what the call at the cursor takes, or the name's documentation)
+        if id != "RenameElement" { self.par_ask(path.to_string(), st, id == "ParameterInfo", true, None, cx); return }
         // asked for now: one stopped when idle (or after a crash) starts again
         let Some(srv) = self.lsp.server(&root, path, &self.lsp_tx) else { let t = self.lsp_missing_text(&root, path); self.flash(t, cx); return };
-        let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
-        srv.sync(path, info.lang_id, &text.to_string());
         // servers count columns in UTF-16 units
-        let pos = crate::ui::lspui::lsp_pos(&text, off); let uri = crate::core::lsp::uri_of(path);
-        let base = json!({"textDocument": {"uri": uri}, "position": {"line": pos.line, "character": pos.character}});
-        if id == "RenameElement" { self.rename_at = Some((path.to_string(), pos.line, pos.character)); self.open_overlay("rename", window, cx); return }
-        let (method, params) = match id { "GotoImplementation" => ("textDocument/implementation", base), "FindUsages" => ("textDocument/references", { let mut b = base; b["context"] = json!({"includeDeclaration": true}); b }), "QuickJavaDoc" => ("textDocument/hover", base), _ => ("textDocument/signatureHelp", base) };
-        let rx = srv.request(method, params); let id = id.to_string();
-        cx.spawn_in(window, async move |w, cx| {
-            let r = rx.await;
-            let _ = w.update_in(cx, |w, window, cx| {
-                let v = match r { Ok(Ok(v)) => v, Ok(Err(e)) => { w.flash(&e, cx); return } Err(_) => return };
-                let locs: Vec<crate::ui::lspui::Spot> = v.as_array().cloned().unwrap_or_else(|| if v.is_object() { vec![v.clone()] } else { vec![] }).iter().filter_map(|l| { let uri = l["uri"].as_str().or(l["targetUri"].as_str())?; let r = if l["targetSelectionRange"].is_object() { &l["targetSelectionRange"] } else { &l["range"] }; Some((crate::core::lsp::path_of(uri), r["start"]["line"].as_u64()? as u32, r["start"]["character"].as_u64().unwrap_or(0) as u32)) }).collect();
-                match id.as_str() {
-                    // what a mouse hover shows, by a tap (Find Action) or ⌃J: the symbol's documentation
-                    "QuickJavaDoc" => { let c = &v["contents"]; let text = match c { serde_json::Value::String(s) => s.clone(), serde_json::Value::Array(a) => a.iter().map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x["value"].as_str().unwrap_or("").to_string())).collect::<Vec<_>>().join("\n\n"), _ => c["value"].as_str().unwrap_or("").to_string() };
-                        if text.trim().is_empty() { w.flash("No documentation here", cx); } else { w.param_info = Some(text.trim().chars().take(1500).collect()); cx.notify(); } }
-                    "ParameterInfo" => { let sig = v["signatures"][v["activeSignature"].as_u64().unwrap_or(0) as usize]["label"].as_str().unwrap_or("").to_string(); if sig.is_empty() { w.flash("No parameter info here", cx); } else { w.param_info = Some(sig); cx.notify(); } }
-                    _ if locs.is_empty() => w.flash(if id == "FindUsages" { "No usages found" } else { "No implementation found" }, cx),
-                    _ if locs.len() == 1 && id == "GotoImplementation" => { let (p, l, c) = locs[0].clone(); w.jump_to(&p, crate::ui::lspui::Jump::At(l as usize + 1, c), window, cx); }
-                    _ => w.show_places(if id == "FindUsages" { "usages" } else { "implementations" }, locs, window, cx),
-                }
-            });
-        }).detach();
+        let (pos, text) = { let s = st.read(cx); (crate::ui::lspui::lsp_pos(s.text(), s.cursor()), crate::ui::lspui::text_now(s.text())) };
+        let p = path.to_string(); cx.background_executor().spawn(async move { srv.sync(&p, info.lang_id, &text); }).detach();
+        self.rename_at = Some((path.to_string(), pos.line, pos.character)); self.open_overlay("rename", window, cx);
     }
     /// Rename (⇧F6): the language server computes the edits on what the editors show (unsaved edits included); open
     /// files are changed in their editor (saved like any edit), the others on disk where the project is.
@@ -406,30 +413,37 @@ impl Workspace {
         let Some((path, line, ch)) = self.rename_at.take() else { return };
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let Some(info) = crate::core::lsp::lang_info(&path) else { return };
-        let Some(srv) = self.lsp.server(&root, &path, &self.lsp_tx) else { let t = self.lsp_missing_text(&root, &path); self.flash(t, cx); return };
+        let Some(main) = self.lsp.server(&root, &path, &self.lsp_tx) else { let t = self.lsp_missing_text(&root, &path); self.flash(t, cx); return };
         // the server knows every open file's text as shown (it computes positions on it)
-        let open: Vec<(String, String)> = self.editors.docs.iter().filter(|(p, _)| crate::core::lsp::lang_info(p).is_some_and(|i| i.group == info.group)).map(|(p, d)| (p.clone(), d.state.read(cx).text().to_string())).collect();
-        for (p, t) in &open { if let Some(i) = crate::core::lsp::lang_info(p) { srv.sync(p, i.lang_id, t); } }
-        let rx = srv.request("textDocument/rename", json!({"textDocument": {"uri": crate::core::lsp::uri_of(&path)}, "position": {"line": line, "character": ch}, "newName": new_name}));
+        let open: Vec<_> = self.editors.docs.iter().filter_map(|(p, d)| crate::core::lsp::lang_info(p).filter(|i| i.group == info.group).map(|i| (p.clone(), i.lang_id, crate::ui::lspui::text_now(d.state.read(cx).text())))).collect();
+        // (it waits until they have read the project: half a rename breaks the code)
+        self.lang.renames += 1; let id = self.lang.renames; self.lang.renaming = Some(id); self.rename_waits(id, main, cx);
+        let (hub, tx) = (self.lsp.clone(), self.lsp_tx.clone());
         cx.spawn_in(window, async move |w, cx| {
-            let r = rx.await;
-            let Ok(Some(far)) = w.update_in(cx, |w, window, cx| {
-                let v = match r { Ok(Ok(v)) => v, Ok(Err(e)) => { w.flash(&e, cx); return None } Err(_) => return None };
-                // (0.9.1 review) made for an older text than the editor's: never applied (it would corrupt the file)
-                if !w.lsp_edit_fits(&v, cx) { w.flash(crate::core::lsp::STALE_EDIT, cx); return None }
-                let mut files: std::collections::HashMap<String, Vec<lsp_types::TextEdit>> = Default::default();
-                if let Some(ch) = v["changes"].as_object() { for (u, e) in ch { files.entry(crate::core::lsp::path_of(u)).or_default().extend(serde_json::from_value::<Vec<lsp_types::TextEdit>>(e.clone()).unwrap_or_default()); } }
-                for d in v["documentChanges"].as_array().cloned().unwrap_or_default() { if let Some(u) = d["textDocument"]["uri"].as_str() { files.entry(crate::core::lsp::path_of(u)).or_default().extend(serde_json::from_value::<Vec<lsp_types::TextEdit>>(d["edits"].clone()).unwrap_or_default()); } }
-                let mut n = 0; let mut far = vec![];
-                for (f, edits) in files { if w.editors.docs.contains_key(&f) { n += w.edit_buffer(&f, &edits, window, cx); } else { far.push((f, edits)); } }
-                if far.is_empty() { w.flash(&format!("Renamed ({n} place{})", if n == 1 { "" } else { "s" }), cx); return None }
-                Some((n, far))
-            }) else { return };
-            // files no editor shows: changed on disk where they are (this Mac or the project's machine), off the window's thread
-            let (n0, far) = far;
-            let r = cx.background_executor().spawn(async move { let mut n = 0; let mut err = None; for (f, e) in far { match crate::core::lsp_files::edit_file(&f, &e) { Ok(k) => n += k, Err(x) => err = Some(x) } } (n, err) }).await;
-            let _ = w.update(cx, |w, cx| { let n = n0 + r.0; w.reload_clean(cx); w.refresh_git();
-                match r.1 { Some(e) => w.flash(&format!("Renamed ({n} places); some files could not be changed: {}", e.chars().take(120).collect::<String>()), cx), None => w.flash(&format!("Renamed ({n} place{})", if n == 1 { "" } else { "s" }), cx) } });
+            let r = cx.background_executor().spawn(async move { crate::core::lsp_ask::rename(&hub, &root, &path, line, ch, &new_name, &open, &tx).await }).await;
+            let _ = w.update_in(cx, |w, window, cx| {
+                if w.lang.renaming != Some(id) { return } w.rename_drop(cx);
+                let v = match r { Ok(v) => v, Err(e) => { w.flash(&e, cx); return } };
+                // open files in their editors, the others (and the files it renames) where the project is: one Undo for all
+                w.edit_project(&v, "Renamed", window, cx, |_, _, _| {});
+            });
         }).detach();
+    }
+    /// The message of a rename under way, as long as it waits (one that takes a moment only has none).
+    fn rename_waits(&mut self, id: u64, main: std::sync::Arc<crate::core::lsp::Server>, cx: &mut Context<Self>) {
+        let mut now = main.reading().words().is_some();
+        cx.spawn(async move |w, cx| loop {
+            if now { let Ok(true) = w.update(cx, |w, cx| {
+                if w.lang.renaming != Some(id) { return false }
+                let t = main.reading().words().map_or("Renaming…".to_string(), |x| format!("Rename waits: {x}")); let ours = w.toast_undo == Some(crate::ui::shell::Undo::Renaming);
+                if w.toast.is_none() || ours && w.toast.as_ref().is_some_and(|x| x.as_ref() != t) { w.flash_for(&t, 120, cx); w.toast_undo = Some(crate::ui::shell::Undo::Renaming); } true
+            }) else { return }; }
+            now = true; cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
+        }).detach();
+    }
+    /// A rename that waits is dropped, with its message (Esc, Cancel, another one; or it is done). Whether there was one.
+    pub(crate) fn rename_drop(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.lang.renaming.take().is_none() { return false }
+        if self.toast_undo == Some(crate::ui::shell::Undo::Renaming) { self.toast = None; self.toast_undo = None; cx.notify(); } true
     }
 }

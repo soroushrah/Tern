@@ -172,7 +172,7 @@ impl Workspace {
                 vec![btn("upd-cancel-dl", "Cancel", false).on_click(cx.listener(|w, _, _, cx| { update::cancel(); if let St::Downloading(l) = w.upd.st.clone() { w.upd.st = St::Available(l); } cx.notify(); })).into_any_element()]),
             St::Installing(l) => (format!("Installing Tern {}…", l.version), vec![line(t, "Tern restarts in a moment.")], vec![]),
             St::Failed(l, e) => ("Update failed".into(), vec![line(t, e), line(t, "You can download it from the releases page instead.")],
-                vec![later.into_any_element(), btn("upd-page", "Releases page", false).on_click(cx.listener(|_, _, _, cx| cx.open_url(update::PAGE))).into_any_element()]
+                vec![later.into_any_element(), btn("upd-page", "Releases page", false).on_click(cx.listener(|_, _, _, cx| crate::ui::opener::open_out(update::PAGE, cx))).into_any_element()]
                     .into_iter().chain(l.is_some().then(|| btn("upd-retry", "Try again", true).on_click(cx.listener(|w, _, _, cx| w.update_now(cx))).into_any_element())).collect()),
             St::Checking => ("Checking for updates…".into(), vec![div().flex().items_center().gap(px(8.)).text_color(t.mu).child(spin(13., t.clay)).child("Asking GitHub for the latest release").into_any_element()], vec![]),
             St::UpToDate | St::Idle => return None,

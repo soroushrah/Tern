@@ -23,7 +23,7 @@ fn on_path(p: &str) -> bool { std::path::Path::new(p).is_file() }
 /// The first line of `prog args` (stdout, else stderr), with the person's usual PATH; None when it does not run.
 fn version(prog: &str, args: &[&str]) -> Option<String> {
     let mut c = Command::new(prog);
-    c.args(args).env("PATH", crate::backend::extras::full_path()).stdin(Stdio::null());
+    crate::core::still::still(c.args(args).env("PATH", crate::backend::extras::full_path()).stdin(Stdio::null()));
     let o = crate::core::fsx::output(&mut c).ok()?;
     if !o.status.success() && o.stdout.is_empty() && o.stderr.is_empty() { return None }
     let t = if o.stdout.is_empty() { String::from_utf8_lossy(&o.stderr).to_string() } else { String::from_utf8_lossy(&o.stdout).to_string() };

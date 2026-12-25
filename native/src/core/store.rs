@@ -84,6 +84,8 @@ pub struct Project {
     /// (0.9.1) bookmarks in code (Toggle Bookmark): file and line
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub bookmarks: Vec<crate::core::editx::Bookmark>,
     /// (before 0.8.5) the project's JDK / Android SDK path: moved into its runtimes (core/runtimes.rs) where it is
+    /// (0.18.2) the project's Go build tags ("integration,linux"), for its language helper
+    #[serde(rename = "goTags", default, skip_serializing_if = "Option::is_none")] pub go_tags: Option<String>,
     #[serde(rename = "javaHome", default, skip_serializing_if = "Option::is_none")] pub java_home: Option<String>, #[serde(rename = "androidHome", default, skip_serializing_if = "Option::is_none")] pub android_home: Option<String>, #[serde(rename = "webBuild", default, skip_serializing_if = "Option::is_none")] pub web_build: Option<String>,
 }
 fn split1() -> String { "1".into() }
@@ -126,13 +128,10 @@ pub struct Settings {
     #[serde(rename = "parallelBuilds", default = "auto")] pub parallel_builds: String,
     #[serde(rename = "javaHome", default)] pub java_home: String,
     #[serde(rename = "androidHome", default)] pub android_home: String,
-    /// (0.8.4) language helpers turned off in Settings → Language servers (their groups: "php", "ts", …)
+    /// (0.8.4) language helpers turned off in Settings → Languages & Tools (their groups: "php", "ts", …)
     #[serde(rename = "lspOff", default, skip_serializing_if = "Vec::is_empty")] pub lsp_off: Vec<String>,
     /// (0.9.1) helpers that start only where a project asks for them (Ruff: its config) turned on for every project
     #[serde(rename = "lspOn", default, skip_serializing_if = "Vec::is_empty")] pub lsp_on: Vec<String>,
-    /// (0.8.5) "Not now" on "Set up … support?" (a big helper download): not asked again for these groups until set
-    /// up from Settings → Language servers
-    #[serde(rename = "lspNotNow", default, skip_serializing_if = "Vec::is_empty")] pub lsp_not_now: Vec<String>,
     /// The first-launch offer of the `tern` command was answered (added or "Not now"): it is not made again.
     #[serde(rename = "cliAsked", default)] pub cli_asked: bool,
     /// Keep the Mac awake: "off", "on" (screen too), "system" (the screen may sleep)
@@ -172,6 +171,13 @@ pub struct Settings {
     #[serde(rename = "organizeImportsOnSave", default, skip_serializing_if = "std::ops::Not::not")] pub organize_imports_on_save: bool,
     /// (0.9.1) Settings → Editor "Rust: check with Clippy": rust-analyzer runs `cargo clippy` instead of `cargo check`
     #[serde(rename = "rustClippy", default, skip_serializing_if = "std::ops::Not::not")] pub rust_clippy: bool,
+    /// (0.18.2) Settings → Editor: suggestions while typing (⌃Space asks for them always), and a call's parameters shown after `(`
+    #[serde(rename = "suggestTyping", default = "yes")] pub suggest_typing: bool,
+    #[serde(rename = "paramHelp", default = "yes")] pub param_help: bool,
+    /// (0.18.2) Go: hints in the text (parameter names, field names); off unless turned on
+    #[serde(rename = "goHints", default, skip_serializing_if = "std::ops::Not::not")] pub go_hints: bool,
+    /// (0.18.2) Python: every type problem, not only the sure ones
+    #[serde(rename = "pyAll", default, skip_serializing_if = "std::ops::Not::not")] pub py_all: bool,
     /// (0.9.1) your snippets (Settings → Snippets), per language (core/snippets.rs)
     #[serde(rename = "userSnippets", default, skip_serializing_if = "Vec::is_empty")] pub user_snippets: Vec<crate::core::snippets::UserSnippet>,
     /// (0.9.1) Settings → Files: where "Download to This Mac" puts files ("" = the Mac's Downloads folder), and whether
@@ -251,8 +257,11 @@ impl Settings {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Layout { pub tree: f32, pub claude: f32, pub term: f32, #[serde(rename = "claudeDock")] pub claude_dock: String, #[serde(rename = "claudeH")] pub claude_h: f32, #[serde(rename = "claudeMax", default)] pub claude_max: bool, #[serde(rename = "claudeOpen", default)] pub claude_open: bool, #[serde(default = "db280")] pub db: f32 }
-impl Default for Layout { fn default() -> Self { Layout { tree: 264., claude: 392., term: 240., claude_dock: "side".into(), claude_h: 320., claude_max: false, claude_open: false, db: 280. } } }
+pub struct Layout { pub tree: f32, pub claude: f32, pub term: f32, #[serde(rename = "claudeDock")] pub claude_dock: String, #[serde(rename = "claudeH")] pub claude_h: f32, #[serde(rename = "claudeMax", default)] pub claude_max: bool, #[serde(rename = "claudeOpen", default)] pub claude_open: bool, #[serde(default = "db280")] pub db: f32,
+    /// (0.18.2) the Structure panel under the file tree, and how high it is
+    #[serde(default)] pub structure: bool, #[serde(rename = "structureH", default = "st240")] pub structure_h: f32 }
+impl Default for Layout { fn default() -> Self { Layout { tree: 264., claude: 392., term: 240., claude_dock: "side".into(), claude_h: 320., claude_max: false, claude_open: false, db: 280., structure: false, structure_h: 240. } } }
+fn st240() -> f32 { 240. }
 fn db280() -> f32 { 280. }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -341,15 +350,18 @@ pub fn state_path_for(n: u32) -> std::path::PathBuf {
 }
 /// Tests that point TERN_NATIVE_STATE somewhere hold this, so they do not race (the UI tests' open() too).
 #[cfg(test)] pub static STATE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// Set when the saved state could not be read: where the unreadable file was kept (Tern says so at start-up).
-pub static BROKEN_STATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// (0.18.1) What the person must know about their saved sessions (kept aside, not saved…): the window shows it.
+#[cfg(not(test))]
 static TELL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
-pub fn tell(t: String) { let mut l = TELL.lock().unwrap_or_else(|e| e.into_inner()); if !l.contains(&t) { l.push(t); } }
+#[cfg(not(test))]
+fn to_tell<R>(f: impl FnOnce(&mut Vec<String>) -> R) -> R { f(&mut TELL.lock().unwrap_or_else(|e| e.into_inner())) }
+// (tests run side by side in one process: each has its own, or another test's window takes them)
+#[cfg(test)]
+fn to_tell<R>(f: impl FnOnce(&mut Vec<String>) -> R) -> R { thread_local! { static TELL: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) }; } TELL.with(|l| f(&mut l.borrow_mut())) }
+pub fn tell(t: String) { to_tell(|l| if !l.contains(&t) { l.push(t); }) }
 /// What there is to tell, once.
 pub fn told() -> Option<String> {
-    let mut l = std::mem::take(&mut *TELL.lock().unwrap_or_else(|e| e.into_inner()));
-    if let Some(kept) = BROKEN_STATE.lock().unwrap_or_else(|e| e.into_inner()).take() { l.insert(0, format!("Your saved sessions could not be read. The file was kept: {kept}")); }
+    let l = to_tell(std::mem::take);
     (!l.is_empty()).then(|| l.join(" · "))
 }
 
@@ -383,7 +395,7 @@ fn read_state(path: &std::path::Path) -> Option<Result<Saved, ()>> {
 fn keep_aside(path: &std::path::Path) -> bool {
     let keep = path.with_file_name(format!("state.unreadable-{}.json", super::claude::now_ms()));
     let ok = std::fs::rename(path, &keep).is_ok();
-    if ok { super::chatstore::move_aside(path, &keep); super::chatstore::private(&keep); *BROKEN_STATE.lock().unwrap() = Some(keep.to_string_lossy().to_string()); }
+    if ok { super::chatstore::move_aside(path, &keep); super::chatstore::private(&keep); to_tell(|l| l.insert(0, format!("Your saved sessions could not be read. The file was kept: {}", keep.to_string_lossy()))); }
     ok
 }
 /// The state file at `path`; when there is none, what `import` finds (the web build's data), else a new install. A
@@ -632,7 +644,7 @@ mod state_file_tests {
         let kept: Vec<_> = std::fs::read_dir(&d).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("state.unreadable-") && !n.ends_with(".chats.db")).collect();
         assert_eq!(kept.len(), 1, "the unreadable file is kept: {kept:?}");
         assert_eq!(std::fs::read_to_string(d.join(&kept[0])).unwrap(), "{ this is not json");
-        assert!(super::BROKEN_STATE.lock().unwrap().is_some());
+        assert!(super::told().is_some_and(|t| t.starts_with("Your saved sessions could not be read")));
         let _ = std::fs::remove_dir_all(&d);
     }
 

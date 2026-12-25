@@ -116,7 +116,7 @@ fn engine_lists(who: u64, wins: &[crate::core::store::Saved], roots: &[String]) 
 /// What the project's own Claude Code settings choose for its account, in words (None: nothing).
 pub fn project_sets_own(root: &str) -> Option<String> {
     // (tests: their own folder, never the developer's own Claude Code settings)
-    let user = if cfg!(test) { std::env::temp_dir().join(format!("tern-test-claude-config-{}", std::process::id())) } else {
+    let user = if cfg!(test) { crate::core::fsx::test_dir("test-claude-config") } else {
         std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|d| !d.is_empty()).map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::Path::new(&crate::backend::extras::home()).join(".claude")) };
     // the project's files, then (0.10.0) your own Claude Code settings: their `env` is applied over the one Tern sets
@@ -162,7 +162,7 @@ pub(crate) mod tests {
         let e = super::session_env(&r("plain")).unwrap_err();
         assert!(e.contains("Gone") && e.contains("does not start on another account"), "{e}");
         // (0.10.0) your own Claude Code settings set an account too: their env wins over Tern's, so Tern says so
-        let u = std::env::temp_dir().join(format!("tern-test-claude-config-{}", std::process::id())); std::fs::create_dir_all(&u).unwrap();
+        let u = crate::core::fsx::test_dir("test-claude-config"); std::fs::create_dir_all(&u).unwrap();
         std::fs::write(u.join("settings.json"), r#"{"apiKeyHelper": "/usr/local/bin/get-key"}"#).unwrap();
         assert!(super::project_sets_own(&r("plain")).is_some_and(|w| w.contains("~/.claude/settings.json") && w.contains("apiKeyHelper")));
         assert_eq!(super::session_env(&r("plain")).unwrap().0.len(), 0, "Tern sets none: Claude Code's settings decide");

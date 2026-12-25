@@ -1,21 +1,21 @@
 //! (0.9.1) The debuggers Tern runs (Debug Adapter Protocol servers), the launch
 //! configurations it makes for a project by itself, and the project's saved ones (`.tern/debug.json`; a `.vscode/launch.json` it already has is read). Everything here
 //! runs where the project is (this Mac, a Tern Server, a codespace): looking for a debugger (Tern's own folder
-//! `~/.tern/debuggers` first, then the developer tools or PATH), setting one up there on first use with visible steps
+//! `~/.tern/debuggers` first, then the developer tools or PATH), setting one up there after the person's yes with visible steps
 //! (the big ones only after the user says so), and turning a configuration into the adapter's launch request.
 //!
 //! Debuggers: Node / JavaScript / TypeScript: Microsoft's js-debug (its standalone DAP server release); Python:
 //! debugpy (pip, into a virtualenv of Tern's made with the project's Python); PHP: vscode-php-debug (Xdebug's adapter;
 //! the project's PHP needs Xdebug); Go: Delve (`dlv dap`, `go install` into Tern's folder); Rust / C / C++ / Swift:
 //! lldb-dap (the Mac's developer tools, or `lldb-dap` / `lldb-vscode` on a Linux server's PATH; else CodeLLDB's release).
+use crate::core::installs;
 use crate::core::jsonlist;
-use crate::core::lsp_recipes::{self, Asset, Install, Pack, Recipe, GO, NODE, PYTHON};
+use crate::core::lsp_recipes::{self, Asset, Install, Pack, Recipe, GO, GO_DELVE, NODE, PYTHON};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------------------------------- the debuggers
 /// Microsoft's js-debug, the standalone DAP server (`js-debug/src/dapDebugServer.js <port>`); the SHA-256 is the one
@@ -37,23 +37,23 @@ const CODELLDB: &[Asset] = &[
 const JAVA_DEBUG: &[Asset] = &[Asset { os: "", arch: "", url: "https://repo1.maven.org/maven2/com/microsoft/java/com.microsoft.java.debug.plugin/0.53.1/com.microsoft.java.debug.plugin-0.53.1.jar", sha256: "4f4778d452a6a0665536f43ce4e32403a24be6593336b80dc85a322912859e24", pack: Pack::File, bin: "com.microsoft.java.debug.plugin-0.53.1.jar" }];
 
 /// One debugger: its id, its name, the launch.json `type`s it serves, how Tern sets it up (an lsp_recipes recipe,
-/// installed into Tern's debuggers folder) and what a big set-up downloads (asked first).
+/// installed into Tern's debuggers folder, offered: core/installs.rs).
 #[derive(Clone, Copy, Debug)]
-pub struct Adapter { pub id: &'static str, pub label: &'static str, pub language: &'static str, pub types: &'static [&'static str], pub recipe: Recipe, pub big: Option<&'static str> }
+pub struct Adapter { pub id: &'static str, pub label: &'static str, pub language: &'static str, pub types: &'static [&'static str], pub recipe: Recipe }
 pub const ADAPTERS: &[Adapter] = &[
     Adapter { id: "js", label: "JavaScript Debugger (js-debug)", language: "Node / JavaScript / TypeScript", types: &["pwa-node", "node", "pwa-chrome", "chrome", "pwa-msedge", "msedge", "pwa-extensionHost"],
-        recipe: Recipe { group: "js-debug", language: "Node", label: "js-debug", bins: &[], install: Install::Download(JS_DEBUG), runtime: Some(NODE), note: "" }, big: None },
+        recipe: Recipe { id: "js-debug", group: "js-debug", language: "Node", label: "js-debug", bins: &[], install: Install::Download(JS_DEBUG), runtime: Some(NODE), note: "" } },
     Adapter { id: "py", label: "debugpy", language: "Python", types: &["debugpy", "python"],
-        recipe: Recipe { group: "debugpy", language: "Python", label: "debugpy", bins: &[("python", &[])], install: Install::Pip("debugpy"), runtime: Some(PYTHON), note: "" }, big: None },
+        recipe: Recipe { id: "debugpy", group: "debugpy", language: "Python", label: "debugpy", bins: &[("python", &[])], install: Install::Pip("debugpy==1.8.23"), runtime: Some(PYTHON), note: "" } },
     Adapter { id: "php", label: "PHP Debug (Xdebug)", language: "PHP", types: &["php"],
-        recipe: Recipe { group: "php-debug", language: "PHP", label: "PHP Debug", bins: &[], install: Install::Download(PHP_DEBUG), runtime: Some(NODE), note: "" }, big: None },
+        recipe: Recipe { id: "php-debug", group: "php-debug", language: "PHP", label: "PHP Debug", bins: &[], install: Install::Download(PHP_DEBUG), runtime: Some(NODE), note: "" } },
     Adapter { id: "go", label: "Delve", language: "Go", types: &["go"],
-        recipe: Recipe { group: "delve", language: "Go", label: "Delve", bins: &[("dlv", &[])], install: Install::Go("github.com/go-delve/delve/cmd/dlv"), runtime: Some(GO), note: "" }, big: Some("Delve (built with Go, about 25 MB of downloads)") },
+        recipe: Recipe { id: "delve", group: "delve", language: "Go", label: "Delve", bins: &[("dlv", &[])], install: Install::Go("github.com/go-delve/delve/cmd/dlv@v1.28.0"), runtime: Some(GO_DELVE), note: "" } },
     Adapter { id: "lldb", label: "LLDB (lldb-dap)", language: "Rust / C / C++ / Swift", types: &["lldb-dap", "lldb", "codelldb", "cppdbg", "cppvsdbg", "swift", "rust"],
-        recipe: Recipe { group: "codelldb", language: "Rust / C / C++", label: "CodeLLDB", bins: &[], install: Install::Download(CODELLDB), runtime: None, note: "" }, big: Some("CodeLLDB (about 50 MB, 180 MB once unpacked)") },
+        recipe: Recipe { id: "codelldb", group: "codelldb", language: "Rust / C / C++", label: "CodeLLDB", bins: &[], install: Install::Download(CODELLDB), runtime: None, note: "" } },
     // (0.9.1) Java: java-debug inside the Java language helper (Eclipse JDT LS), which starts its debugger for a session
     Adapter { id: "java", label: "Java Debugger (java-debug)", language: "Java", types: &["java"],
-        recipe: Recipe { group: "java-debug", language: "Java", label: "java-debug", bins: &[], install: Install::Download(JAVA_DEBUG), runtime: None, note: "" }, big: None },
+        recipe: Recipe { id: "java-debug", group: "java-debug", language: "Java", label: "java-debug", bins: &[], install: Install::Download(JAVA_DEBUG), runtime: None, note: "" } },
 ];
 /// (0.9.1) java-debug's jar here, once set up (the Java language helper is started with it).
 pub fn java_debug_jar() -> Option<PathBuf> { adapter("java").and_then(|a| lsp_recipes::tern_copy(&a.recipe, &dir())) }
@@ -67,7 +67,7 @@ pub fn adapter_for_type(ty: &str) -> Option<&'static Adapter> { ADAPTERS.iter().
 /// Tern's folder for debuggers (tests: their own, through TERN_DEBUGGERS_DIR).
 pub fn dir() -> PathBuf {
     if let Ok(d) = std::env::var("TERN_DEBUGGERS_DIR") { return d.into() }
-    if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-debuggers-{}", std::process::id())) }
+    if cfg!(test) { return crate::core::fsx::test_dir("test-debuggers") }
     PathBuf::from(lsp_recipes::home()).join(".tern/debuggers")
 }
 /// (0.9.1) Where "build and debug" puts the programs it builds (`${ternOut}`): in Tern's own folder of this user
@@ -78,7 +78,7 @@ pub fn builds_dir(root: &str) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new(); root.trim_end_matches('/').hash(&mut h);
     let base = if let Ok(d) = std::env::var("TERN_DEBUG_DIR") { PathBuf::from(d).join("builds") }
-        else if cfg!(test) { std::env::temp_dir().join(format!("tern-test-debug-builds-{}", std::process::id())) }
+        else if cfg!(test) { crate::core::fsx::test_dir("test-debug-builds") }
         else { PathBuf::from(lsp_recipes::home()).join(".tern/debug/builds") };
     base.join(format!("{:016x}", h.finish()))
 }
@@ -90,9 +90,9 @@ pub fn path_for(root: &str) -> String { crate::core::runtimes::path_with(root, &
 /// How a debugger is started: its program and arguments (`{port}` is put in for a server), over stdio or TCP.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Launch { pub bin: PathBuf, pub args: Vec<String>, pub tcp: bool, pub label: String }
-/// Why a debugger cannot start yet: Tern can set it up (`big`: asked first, with what it downloads), or the user must.
+/// Why a debugger cannot start yet: Tern can set it up (offered), or the user must.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Missing { Install { adapter: &'static str, big: Option<&'static str> }, Manual(String) }
+pub enum Missing { Install { adapter: &'static str }, Manual(String) }
 
 /// The Mac's own lldb-dap (Xcode or the Command Line Tools), found without running xcrun (which would offer to
 /// install the tools in a dialog when they are not there).
@@ -122,18 +122,18 @@ pub fn find_in(id: &str, dir: &Path, path_env: &str) -> Result<Launch, Missing> 
     let node = || on_path(path_env, "node").ok_or_else(|| Missing::Manual(format!("Node is needed for {} — Install Node ({})", a.label, NODE.url)));
     let own = lsp_recipes::tern_copy(&a.recipe, dir);
     match id {
-        "js" => match own { Some(script) => Ok(Launch { bin: node()?, args: vec![script.to_string_lossy().into(), "{port}".into(), "127.0.0.1".into()], tcp: true, label: a.label.into() }), None => Err(Missing::Install { adapter: a.id, big: a.big }) },
-        "php" => match own { Some(script) => Ok(Launch { bin: node()?, args: vec![script.to_string_lossy().into()], tcp: false, label: a.label.into() }), None => Err(Missing::Install { adapter: a.id, big: a.big }) },
-        "py" => match own.filter(|py| debugpy_in(py)) { Some(py) => Ok(Launch { bin: py, args: vec!["-m".into(), "debugpy.adapter".into()], tcp: false, label: a.label.into() }), None => Err(Missing::Install { adapter: a.id, big: a.big }) },
+        "js" => match own { Some(script) => Ok(Launch { bin: node()?, args: vec![script.to_string_lossy().into(), "{port}".into(), "127.0.0.1".into()], tcp: true, label: a.label.into() }), None => Err(Missing::Install { adapter: a.id }) },
+        "php" => match own { Some(script) => Ok(Launch { bin: node()?, args: vec![script.to_string_lossy().into()], tcp: false, label: a.label.into() }), None => Err(Missing::Install { adapter: a.id }) },
+        "py" => match own.filter(|py| debugpy_in(py)) { Some(py) => Ok(Launch { bin: py, args: vec!["-m".into(), "debugpy.adapter".into()], tcp: false, label: a.label.into() }), None => Err(Missing::Install { adapter: a.id }) },
         "go" => match own.or_else(|| on_path(path_env, "dlv")) { Some(dlv) => Ok(Launch { bin: dlv, args: vec!["dap".into(), "--listen=127.0.0.1:{port}".into()], tcp: true, label: a.label.into() }), None => {
             if on_path(path_env, "go").is_none() { return Err(Missing::Manual(format!("Go is needed for Delve — Install Go ({})", GO.url))) }
-            Err(Missing::Install { adapter: a.id, big: a.big }) } },
-        "java" => match own { Some(jar) => Ok(Launch { bin: jar, args: vec![], tcp: true, label: a.label.into() }), None => Err(Missing::Install { adapter: a.id, big: a.big }) },
+            Err(Missing::Install { adapter: a.id }) } },
+        "java" => match own { Some(jar) => Ok(Launch { bin: jar, args: vec![], tcp: true, label: a.label.into() }), None => Err(Missing::Install { adapter: a.id }) },
         "lldb" => {
             if let Some(b) = mac_lldb_dap().or_else(|| path_lldb_dap(path_env)) { return Ok(Launch { bin: b, args: vec![], tcp: false, label: "LLDB (lldb-dap)".into() }) }
             if let Some(c) = own { return Ok(Launch { bin: c, args: vec!["--port".into(), "{port}".into()], tcp: true, label: "CodeLLDB".into() }) }
             if cfg!(target_os = "macos") { return Err(Missing::Manual("LLDB comes with Apple's developer tools: run  xcode-select --install  in a terminal (or install Xcode), then debug again".into())) }
-            Err(Missing::Install { adapter: a.id, big: a.big })
+            Err(Missing::Install { adapter: a.id })
         }
         _ => Err(Missing::Manual(format!("Tern has no debugger \"{id}\""))),
     }
@@ -146,46 +146,39 @@ fn debugpy_in(py: &Path) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------------- setting one up
-static JOBS: Mutex<Option<HashMap<String, (lsp_recipes::InstallState, Arc<std::sync::atomic::AtomicBool>)>>> = Mutex::new(None);
-fn set_job(id: &str, f: impl FnOnce(&mut lsp_recipes::InstallState)) { if let Some(j) = JOBS.lock().unwrap().get_or_insert_with(HashMap::new).get_mut(id) { f(&mut j.0); } }
 /// The set-up of a debugger here, as the Debug panel shows it (state "none", "running", "done", "failed").
-pub fn install_state(id: &str) -> lsp_recipes::InstallState {
-    JOBS.lock().unwrap().get_or_insert_with(HashMap::new).get(id).map(|j| j.0.clone()).unwrap_or(lsp_recipes::InstallState { group: id.into(), label: adapter(id).map(|a| a.label).unwrap_or("").into(), state: "none".into(), step: String::new(), error: None })
-}
-/// Set a debugger up here (once at a time; a failed or cancelled one starts again), in the background: with the
+pub fn install_state(id: &str) -> lsp_recipes::InstallState { installs::state(adapter(id).map_or(id, |a| a.recipe.id)) }
+/// Set a debugger up here (core/installs.rs: only with the person's yes, once at a time), in the background: with the
 /// project's runtimes on PATH (debugpy's virtualenv is made with the project's Python, Delve built with its Go).
-pub fn install_start(id: &str, root: &str) -> Result<lsp_recipes::InstallState, String> { install_start_in(id, dir(), path_for(root)) }
+pub fn install_start(id: &str, root: &str) -> Result<lsp_recipes::InstallState, String> { installs::start(adapter(id).ok_or_else(|| format!("Tern has no debugger \"{id}\""))?.recipe.id, root) }
+#[cfg(test)]
 pub fn install_start_in(id: &str, dir: PathBuf, path_env: String) -> Result<lsp_recipes::InstallState, String> {
     let a = adapter(id).ok_or_else(|| format!("Tern has no debugger \"{id}\""))?;
-    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    {
-        let mut g = JOBS.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
-        if let Some(j) = m.get(id).filter(|j| j.0.state == "running") { return Ok(j.0.clone()) }
-        m.insert(id.to_string(), (lsp_recipes::InstallState { group: id.into(), label: a.recipe.label.into(), state: "running".into(), step: format!("Setting up {}…", a.recipe.label), error: None }, cancel.clone()));
-    }
-    let id2 = id.to_string();
-    std::thread::Builder::new().name("tern-dap-install".into()).spawn(move || {
-        let _ = std::fs::create_dir_all(&dir);
-        let res = lsp_recipes::install(&a.recipe, &dir, &path_env, &cancel, &|s| set_job(&id2, |j| j.step = s.to_string()));
-        // CodeLLDB's release keeps no file modes: its LLDB's programs are made runnable
-        if res.is_ok() && a.id == "lldb" { make_runnable(&dir.join(a.recipe.group).join("extension/lldb/bin")); make_runnable(&dir.join(a.recipe.group).join("extension/adapter")); }
-        let res = res.and_then(|p| if a.id == "py" && !debugpy_in(&p) { Err("debugpy was installed, but its package is not in Tern's virtualenv".to_string()) } else { Ok(p) });
-        set_job(&id2, |j| match res { Ok(_) => { j.state = "done".into(); j.step = format!("{} is set up", j.label); } Err(e) => { j.state = "failed".into(); j.error = Some(e); } });
-    }).map_err(|e| e.to_string())?;
-    Ok(install_state(id))
+    installs::start_with(a.recipe.id, Box::new(move |cancel, step| { let bin = lsp_recipes::install(&a.recipe, &dir, &path_env, cancel, step)?; after_install(a.recipe.id, &dir, &bin) }))
 }
-pub fn install_cancel(id: &str) { if let Some(j) = JOBS.lock().unwrap().get_or_insert_with(HashMap::new).get(id) { j.1.store(true, std::sync::atomic::Ordering::Relaxed); } }
+pub fn install_cancel(id: &str) { if let Some(a) = adapter(id) { installs::cancel(a.recipe.id, true); } }
+/// What a tool just set up from a recipe still needs before it counts.
+pub fn after_install(recipe: &str, dir: &Path, bin: &Path) -> Result<(), String> {
+    match recipe {
+        // CodeLLDB's release keeps no file modes: its LLDB's programs are made runnable
+        "codelldb" => { make_runnable(&dir.join("codelldb/extension/lldb/bin")); make_runnable(&dir.join("codelldb/extension/adapter")); Ok(()) }
+        "debugpy" if !debugpy_in(bin) => Err("debugpy was installed, but its package is not in Tern's virtualenv".into()),
+        _ => Ok(()),
+    }
+}
 fn make_runnable(d: &Path) {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(rd) = std::fs::read_dir(d) { for e in rd.flatten() { if e.path().is_file() { let _ = std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(0o755)); } } }
 }
 
+/// What setting a debugger up downloads, as its question says it.
+pub fn set_up_words(id: &str) -> String { adapter(id).and_then(|a| installs::part_of(a.recipe.id)).map(|p| format!("{}: {}, from {}", p.label, p.size, p.from)).unwrap_or_default() }
 /// For Settings and tern_debug: each debugger and whether it is here.
 pub fn report(root: &str) -> Value {
     Value::Array(ADAPTERS.iter().map(|a| {
         let f = find(a.id, root);
         json!({"id": a.id, "label": a.label, "language": a.language, "found": f.as_ref().ok().map(|l| l.bin.to_string_lossy().to_string()),
-            "missing": match &f { Err(Missing::Manual(m)) => Some(m.clone()), Err(Missing::Install { big, .. }) => Some(format!("Tern sets it up on first use{}", big.map(|b| format!(" (asks first: {b})")).unwrap_or_default())), Ok(_) => None }})
+            "missing": match &f { Err(Missing::Manual(m)) => Some(m.clone()), Err(Missing::Install { .. }) => Some(format!("Not installed ({})", set_up_words(a.id))), Ok(_) => None }})
     }).collect())
 }
 
@@ -403,7 +396,8 @@ pub fn prepare(cfg: &Value, ctx: &Ctx, path_env: &str) -> Result<Prepared, Strin
         None => return Err(format!("Tern has no debugger for \"type\": \"{ty}\" (it has: Node, Python, PHP, Go, Rust / C / C++ / Swift)")),
     };
     // (numbers and true / false in `env` are values too; null takes a variable away)
-    for v in a["env"].as_object_mut().into_iter().flat_map(|o| o.values_mut()) { if v.is_number() || v.is_boolean() { *v = json!(v.to_string()); } }
+    // (`get_mut`: an index would put `"env": null` there, which debugpy refuses)
+    for v in a.get_mut("env").and_then(Value::as_object_mut).into_iter().flat_map(|o| o.values_mut()) { if v.is_number() || v.is_boolean() { *v = json!(v.to_string()); } }
     let build = a.get("ternBuild").and_then(|b| b.as_array()).map(|b| b.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>()).filter(|b| !b.is_empty());
     let cargo = a.get("cargo").map(|c| c["args"].as_array().map(|x| x.iter().filter_map(|s| s.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_else(|| vec!["build".into()]));
     let cargo_filter = a["cargo"]["filter"].clone();
@@ -610,7 +604,7 @@ mod tests {
     #[test]
     fn java_debugging_goes_through_the_java_helper() {
         let a = adapter_for_type("java").unwrap();
-        assert_eq!((a.id, a.big), ("java", None));
+        assert_eq!(a.id, "java");
         let Install::Download(assets) = a.recipe.install else { panic!("a download") };
         assert!(assets[0].url.starts_with("https://repo1.maven.org/maven2/com/microsoft/java/com.microsoft.java.debug.plugin/") && assets[0].sha256.len() == 64 && assets[0].pack == Pack::File && assets[0].bin.ends_with(".jar"), "{:?}", assets[0]);
         assert_eq!(lang_of_file("/p/src/Main.java"), Some("java"), "breakpoints in Java files");
@@ -675,6 +669,7 @@ mod tests {
         for n in ["projectFolder", "workspaceFolder", "workspaceRoot"] { assert_eq!(go(base("program", json!(format!("${{{n}}}/x.js")))).unwrap().args["program"], format!("{root}/x.js"), "{n}"); }
         assert_eq!(go(base("program", json!("${HOME}/x.js"))).unwrap().args["program"], "/home/me/x.js");
         // numbers and true / false in `env` are values too
+        let p = go(json!({"type": "python", "request": "launch", "name": "Py", "program": "a.py"})).unwrap(); assert!(!p.args.as_object().unwrap().values().any(|v| v.is_null()), "nothing is sent that was not said: {}", p.args);
         let p = go(base("env", json!({"PORT": 3000, "DEBUG": true, "NAME": "x"}))).unwrap(); assert_eq!((p.args["env"]["PORT"].as_str(), p.args["env"]["DEBUG"].as_str(), p.args["env"]["NAME"].as_str()), (Some("3000"), Some("true"), Some("x")), "{}", p.args);
         // a task before it that must not be run is known as such
         std::fs::write(d.join(".tern/tasks.json"), r#"{"tasks": [{"name": "clean", "command": "rm -rf ${fileDirname}/dist"}]}"#).unwrap();
@@ -740,7 +735,7 @@ mod tests {
         { use std::os::unix::fs::PermissionsExt; let n = bin.join("node"); std::fs::write(&n, "#!/bin/sh\necho v22.0.0\n").unwrap(); std::fs::set_permissions(&n, std::fs::Permissions::from_mode(0o755)).unwrap(); }
         let path_env = format!("{}:/usr/bin:/bin", bin.to_string_lossy());
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let mk = |sha: &'static str| Recipe { group: "js-debug", language: "Node", label: "js-debug", bins: &[], install: Install::Download(Box::leak(vec![Asset { os: "", arch: "", url, sha256: sha, pack: Pack::TarGz, bin: "js-debug/src/dapDebugServer.js" }].into_boxed_slice())), runtime: Some(NODE), note: "" };
+        let mk = |sha: &'static str| Recipe { id: "js-debug", group: "js-debug", language: "Node", label: "js-debug", bins: &[], install: Install::Download(Box::leak(vec![Asset { os: "", arch: "", url, sha256: sha, pack: Pack::TarGz, bin: "js-debug/src/dapDebugServer.js" }].into_boxed_slice())), runtime: Some(NODE), note: "" };
         let dir = d.join("debuggers");
         let bad = lsp_recipes::install(&mk("00"), &dir, &path_env, &cancel, &|_| {}).unwrap_err();
         assert!(bad.contains("checksum"), "{bad}");
@@ -756,21 +751,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// What is missing is said with what to do; the big set-ups are asked first; Delve needs Go.
+    /// What is missing is said with what to do; every set-up is offered; Delve needs Go.
     #[test]
     fn missing_debuggers_say_what_to_do() {
         let d = tmp("miss");
-        assert_eq!(find_in("js", &d, "/nonexistent"), Err(Missing::Install { adapter: "js", big: None }));
+        assert_eq!(find_in("js", &d, "/nonexistent"), Err(Missing::Install { adapter: "js" }));
         assert!(matches!(find_in("go", &d, "/nonexistent"), Err(Missing::Manual(m)) if m.contains("Go is needed")));
         let bin = d.join("bin"); std::fs::create_dir_all(&bin).unwrap();
         { use std::os::unix::fs::PermissionsExt; for n in ["go", "dlv-not"] { let p = bin.join(n); std::fs::write(&p, "#!/bin/sh\n").unwrap(); std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); } }
-        assert!(matches!(find_in("go", &d, &bin.to_string_lossy()), Err(Missing::Install { adapter: "go", big: Some(_) })), "Delve is built with go install: asked first");
+        assert!(matches!(find_in("go", &d, &bin.to_string_lossy()), Err(Missing::Install { adapter: "go" })), "Delve is built with go install: offered");
         { use std::os::unix::fs::PermissionsExt; let p = bin.join("dlv"); std::fs::write(&p, "#!/bin/sh\n").unwrap(); std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
         let l = find_in("go", &d, &bin.to_string_lossy()).unwrap();
         assert!(l.tcp && l.args.iter().any(|a| a == "--listen=127.0.0.1:{port}"), "the user's own dlv: dlv dap over TCP");
         // PHP's adapter needs Node; Xdebug's absence is said with how to add it (Tern never edits php.ini)
         assert!(XDEBUG_HOWTO.contains("php --ini") && XDEBUG_HOWTO.contains("never changes php.ini"));
-        assert!(adapter("lldb").unwrap().big.is_some(), "CodeLLDB's download is asked first");
+        assert!(set_up_words("lldb").contains("180 MB on disk"), "what CodeLLDB downloads is said first");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

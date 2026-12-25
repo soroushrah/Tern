@@ -6,16 +6,25 @@ mod core;
 #[cfg(feature = "ui")] mod theme;
 #[cfg(feature = "ui")] mod ui;
 #[cfg(feature = "ui")] mod app;
+/// Large pieces of memory go back to the system when they are free (core/mem.rs).
+#[cfg(target_os = "macos")] #[global_allocator] static MEMORY: core::mem::Tern = core::mem::Tern;
 #[cfg(all(test, feature = "ui"))] mod uihands;
 #[cfg(all(test, feature = "ui"))] mod uitests;
 #[cfg(all(test, feature = "ui"))] mod uitests_wins;
 #[cfg(all(test, feature = "ui"))] mod uitests_open;
 #[cfg(all(test, feature = "ui"))] mod uitests_parts;
 #[cfg(all(test, feature = "ui"))] mod uitests_lists;
+#[cfg(all(test, feature = "ui"))] mod uitests_suggest;
+#[cfg(all(test, feature = "ui"))] mod uitests_says;
+#[cfg(all(test, feature = "ui"))] mod uitests_install;
 #[cfg(all(test, feature = "ui"))] mod uitests_termclose;
 #[cfg(all(test, feature = "ui"))] mod uitests_projclose;
 #[cfg(all(test, feature = "ui"))] mod uitests_light;
 #[cfg(all(test, feature = "ui"))] mod uitests_picture;
+#[cfg(all(test, feature = "ui"))] mod uitests_big;
+#[cfg(all(test, feature = "ui"))] mod uitests_drops;
+#[cfg(all(test, feature = "ui"))] mod uitests_codeacts;
+#[cfg(all(test, feature = "ui"))] mod uitests_real;
 #[cfg(feature = "tour")] mod uitour;
 
 

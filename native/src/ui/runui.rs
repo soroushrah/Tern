@@ -114,6 +114,8 @@ fn label_of(r: &Runnable, path: &str) -> String {
     match r.kind.as_str() { "main" => path.rsplit('/').next().unwrap_or(path).to_string(), _ => r.name.clone() }
 }
 
+/// How long after an edit a file is read again for its ▶ (its structure waits the same way, ui/langui.rs).
+const READ_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
 impl Workspace {
     /// Every frame: the ▶ of the active project's open Go, Rust and Python files (found again when their text
     /// changed), each test's last result, the runs that ended, imports to organize after a save.
@@ -124,7 +126,7 @@ impl Workspace {
         self.run_results();
         let Some(p) = self.project() else { return };
         let root = p.root.clone();
-        let docs: Vec<(String, Entity<EditorState>)> = p.tabs.iter().filter(|t| runnables::lang_of(&t.path).is_some()).filter_map(|t| self.editors.docs.get(&t.path).map(|d| (t.path.clone(), d.state.clone()))).collect();
+        let docs: Vec<(String, Entity<EditorState>)> = p.tabs.iter().filter(|t| runnables::lang_of(&t.path).is_some() && !self.editors.is_large(&t.path)).filter_map(|t| self.editors.docs.get(&t.path).map(|d| (t.path.clone(), d.state.clone()))).collect();
         if docs.is_empty() { return }
         // a breakpoint's line (or the line the debugger stopped at) shows the debugger's mark
         let taken: Vec<(String, u32)> = self.dbg.st.get(&root).map(|s| s.bps.iter().map(|b| (b.path.clone(), b.line)).chain(s.sess.as_ref().and_then(|x| x.at.clone())).collect()).unwrap_or_default();
@@ -178,6 +180,8 @@ impl Workspace {
     fn run_read(&mut self, path: String, cx: &mut Context<Self>) {
         if !self.runx.reading.insert(path.clone()) { return }
         cx.spawn(async move |w, cx| loop {
+            // (0.18.2) once in a while, not at every key: the marks move with their lines meanwhile
+            cx.background_executor().timer(READ_AFTER).await;
             let Ok(Some(text)) = w.update(cx, |w, cx| { let t = w.editors.docs.get(&path).map(|d| d.state.read(cx).text().clone()); if t.is_none() { w.runx.reading.remove(&path); w.runx.scans.remove(&path); } t }) else { return };
             let (p, t) = (path.clone(), text.clone());
             let list = cx.background_executor().spawn(async move { runnables::scan(&p, &t.to_string()) }).await;
@@ -257,7 +261,7 @@ impl Workspace {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) else { return };
         let text = st.read(cx).value().to_string();
-        self.editors.save_all(cx);
+        self.save_open(cx);
         let (r2, p2, m2) = (root.clone(), path.to_string(), mode.to_string());
         let task = cx.background_executor().spawn(async move {
             // (a file of another machine: its save arrives there first)
@@ -295,32 +299,21 @@ impl Workspace {
     pub fn organize_then_format(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let (org, fmt) = (self.saved.settings.organize_imports_on_save, self.saved.settings.format_on_save);
         let tern_fmt = tern_formats(&path);
-        let (Some(root), Some(st), Some(info)) = (self.project().map(|p| p.root.clone()), self.editors.docs.get(&path).map(|d| d.state.clone()), crate::core::lsp::lang_info(&path)) else { if fmt { self.reformat_path(path, cx); } return };
-        let mut servers: Vec<std::sync::Arc<crate::core::lsp::Server>> = self.lsp.server(&root, &path, &self.lsp_tx).into_iter().collect();
-        servers.extend(self.lsp.extras(&root, &path, &self.lsp_tx));
+        let (Some(root), Some(st), Some(info)) = (self.project().map(|p| p.root.clone()), self.editors.docs.get(&path).map(|d| d.state.clone()), crate::core::lsp::lang_info(&path)) else { if fmt { self.reformat_saved(path, cx); } return };
+        let servers = self.lsp.workers(&root, &path, &self.lsp_tx);
         let organizers: Vec<_> = if org { servers.iter().filter(|s| s.can("codeActionProvider")).cloned().collect() } else { vec![] };
         let formatter = if fmt && !tern_fmt { servers.iter().find(|s| s.can("documentFormattingProvider")).cloned() } else { None };
-        if organizers.is_empty() && formatter.is_none() { if fmt && tern_fmt { self.reformat_path(path, cx); } return }
-        let text = st.read(cx).text().clone(); let t = text.to_string();
-        for s in &servers { s.sync(&path, info.lang_id, &t); }
-        let end = crate::ui::lspui::lsp_pos(&text, text.len());
-        let params = json!({"textDocument": {"uri": crate::core::lsp::uri_of(&path)}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": end.line, "character": end.character}}, "context": {"diagnostics": [], "only": ["source.organizeImports"], "triggerKind": 1}});
-        let lang_id = info.lang_id;
+        if organizers.is_empty() && formatter.is_none() { if fmt && tern_fmt { self.reformat_saved(path, cx); } return }
+        let t = st.read(cx).text().to_string(); let lang_id = info.lang_id;
         cx.spawn_in(window, async move |w, cx| {
-            let mut edit = None;
-            for s in organizers {
-                let Ok(Ok(v)) = s.request("textDocument/codeAction", params.clone()).await else { continue };
-                let Some(mut a) = crate::ui::lspui::code_actions_of(&v).into_iter().find(|a| a.kind.as_ref().is_some_and(|k| k.as_str().starts_with("source.organizeImports"))) else { continue };
-                if a.edit.is_none() { if let Ok(Ok(v)) = s.request("codeAction/resolve", serde_json::to_value(&a).unwrap_or_default()).await { if let Ok(x) = serde_json::from_value(v) { a = x; } } }
-                if let Some(e) = a.edit { edit = Some(serde_json::to_value(e).unwrap_or_default()); break }
-            }
-            let save = |w: &mut Workspace, cx: &mut Context<Workspace>| { if w.editors.is_dirty(&path, cx) { let _ = w.editors.save(&path, cx); if let Some(s) = w.lsp.server_of(&path) { s.saved(&path); } } };
+            let organized = match crate::core::lsp_ask::organize(&organizers, &path, lang_id, &t).await { Ok(crate::core::lsp_ask::Organized::Text(n)) => Some(n), _ => None };
+            let save = |w: &mut Workspace, cx: &mut Context<Workspace>| { if w.editors.is_dirty(&path, cx) { if w.editors.save(&path, cx).is_err() { w.redraw(CENTER, cx); return } if let Some(s) = w.lsp.server_of(&path) { s.saved(&path); } } };
             let now = |w: &Workspace, cx: &App| w.editors.docs.get(&path).map(|d| d.state.read(cx).value().to_string());
             let p2 = path.clone();
             let text = w.update_in(cx, |w, window, cx| {
                 // the helper's places are for the text it was given: typed since, they would land in the wrong place
-                if let Some(e) = edit { if answer_applies(&t, now(w, cx).as_deref()) { if w.apply_workspace_edit(&e, window, cx) > 0 { save(w, cx); } } else { w.flash(SKIPPED, cx); return None } }
-                if fmt && tern_fmt { w.reformat_path(p2.clone(), cx); }
+                if let Some(n) = organized { if w.put_organized(&path, &t, &n, window, cx) { save(w, cx); } else { w.flash(SKIPPED, cx); return None } }
+                if fmt && tern_fmt { w.reformat_saved(p2.clone(), cx); }
                 now(w, cx)
             }).ok().flatten();
             // the helper's formatting, on the text as it is now, indented as the file is (.editorconfig, else its lines)
@@ -342,12 +335,12 @@ impl Workspace {
             });
         }).detach();
     }
-    /// "Rust: check with Clippy" changed: each rust-analyzer starts again with it (an open Rust file starts its own).
-    pub fn rust_clippy_changed(&mut self) {
-        self.lsp.rust_clippy.store(self.saved.settings.rust_clippy, std::sync::atomic::Ordering::Relaxed);
-        let keys: Vec<String> = self.lsp.servers.lock().unwrap().keys().filter(|k| k.ends_with("::rs")).cloned().collect();
+    /// A setting an engine reads at its start changed (Clippy, Go's hints and tags, Python's problems): it starts again.
+    pub fn engine_setting_changed(&mut self, group: &str) {
+        self.lang_setup(); self.lsp.rust_clippy.store(self.saved.settings.rust_clippy, std::sync::atomic::Ordering::Relaxed);
+        let keys: Vec<String> = self.lsp.servers.lock().unwrap().keys().filter(|k| crate::core::lsp_project::parts(k).is_some_and(|p| p.2 == group)).cloned().collect(); if keys.is_empty() { return }
         for k in keys { self.lsp.stop_key(&k); }
-        if let Some(p) = self.project() { let root = p.root.clone(); if let Some(f) = p.tabs.iter().map(|t| t.path.clone()).find(|t| t.ends_with(".rs") && self.editors.docs.contains_key(t)) { let _ = self.lsp.server(&root, &f, &self.lsp_tx); } }
+        if let Some(root) = self.project().map(|p| p.root.clone()) { self.lsp.open_project(&root, &self.lsp_tx); if let Some(p) = self.project().and_then(|p| p.active.clone()) { let _ = self.lsp.server(&root, &p, &self.lsp_tx); } }
     }
 
     // --------------------------------------------------------------------------------------------- new files
@@ -553,11 +546,11 @@ mod tests {
     #[gpui_kit::test]
     fn saving_organizes_imports_and_formats_with_the_helper(cx: &mut TestAppContext) {
         let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let text = "package main\n\nimport \"UNSORTED\"\n\nfunc main() {}   \n";
+        let text = "package main\n\nimport \"UNUSED\"\nimport \"UNSORTED\"\n\nfunc main() {}   \n";
         let (h, ws, root, file, bin) = local(cx, "orgsave", &[("go.mod", "module m\n"), ("main.go", text)], "main.go", json!({"organizeImportsOnSave": true, "formatOnSave": true}));
         wait_local(cx, h, "the helper has the file", |_| crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/didOpen"));
         cx.update(|cx| ws.update(cx, |w, cx| w.save_active(cx)));
-        wait_local(cx, h, "organized and formatted, saved", |_| std::fs::read_to_string(&file).is_ok_and(|t| t.contains("\"SORTED\"") && t.contains("func main() {}\n")));
+        wait_local(cx, h, "organized and formatted, saved", |_| std::fs::read_to_string(&file).is_ok_and(|t| t.contains("\"SORTED\"") && !t.contains("UNUSED") && t.contains("func main() {}\n")));
         assert!(!cx.read(|cx| ws.read(cx).editors.is_dirty(&file, cx)), "nothing left unsaved");
         assert!(crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/formatting"));
         cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(None))); let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
@@ -620,9 +613,9 @@ mod tests {
         let put = |cx: &mut TestAppContext, at: usize, t: &str| { cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&f].state.clone(); s.update(cx, |s, cx| { s.set_selected_range(at..at, cx); s.replace(t.to_string(), window, cx); }); }).unwrap(); };
         put(cx, 0, "\n"); assert_eq!(cx.read(|cx| ws.read(cx).runx.scans[&f].1.iter().map(|r| r.line).collect::<Vec<_>>()), [5, 7], "with the edit itself");
         put(cx, 1, "\n");
-        frame(cx, h); cx.run_until_parked(); frame(cx, h); assert_eq!(rows(cx), [6, 8]); assert!(ws.read_with(cx, |w, _| w.runx.reading.is_empty()));
+        frame(cx, h); cx.executor().advance_clock(READ_AFTER); cx.run_until_parked(); frame(cx, h); assert_eq!(rows(cx), [6, 8]); assert!(ws.read_with(cx, |w, _| w.runx.reading.is_empty()));
         // a new test
-        let at = rs.find("}\n}").unwrap() + 2 + 2; put(cx, at, "    #[test]\n    fn more() {}\n"); frame(cx, h); cx.run_until_parked(); frame(cx, h); assert_eq!(rows(cx), [6, 8, 10]);
+        let at = rs.find("}\n}").unwrap() + 2 + 2; put(cx, at, "    #[test]\n    fn more() {}\n"); frame(cx, h); cx.executor().advance_clock(READ_AFTER); cx.run_until_parked(); frame(cx, h); assert_eq!(rows(cx), [6, 8, 10]);
         let _ = std::fs::remove_dir_all(r);
     }
     /// (0.9.1 review) A language helper's formatting (Reformat on save) is applied only to the text it was asked for:

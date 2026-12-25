@@ -280,7 +280,6 @@ fn a_markdown_file_shows_as_code_split_or_preview(cx: &mut TestAppContext) {
     // a search hit too; a rename keeps the view
     click(cx, h, "md-preview"); assert!(!drawn(cx, h, "code-editor"));
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_hit(&format!("{root}/docs/b.md"), 3, 1, 4, None, window, cx))).unwrap(); assert!(drawn(cx, h, "code-editor"), "the hit's text shows");
-    click(cx, h, "md-preview"); press(cx, h, "cmd-f"); frame(cx, h); assert!(drawn(cx, h, "code-editor"), "Find shows the text");
     // a key that changes text never does it unseen
     click(cx, h, "md-preview"); let text = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).editors.docs[&format!("{root}/docs/b.md")].state.read(cx).value().to_string()); let was = text(cx);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("EditorDeleteLine", window, cx))).unwrap(); assert_eq!(text(cx), was); assert!(drawn(cx, h, "code-editor"));
@@ -524,4 +523,134 @@ fn a_page_with_two_networks_says_so(cx: &mut TestAppContext) {
     crate::ui::webpanel::OLD_SYSTEM.with(|o| o.set(true)); cx.update(|cx| ws.update(cx, |_, cx| cx.notify())); assert!(drawn(cx, h, "web-mixed") && !drawn(cx, h, "web-nopage"));
     let _ = cx.update(|cx| ws.update(cx, |w, cx| w.web_open("https://c.example/", cx))); assert!(drawn(cx, h, "web-nopage") && !drawn(cx, h, "web-mixed"), "not loaded: its place says why");
     crate::ui::webpanel::OLD_SYSTEM.with(|o| o.set(false)); let _ = std::fs::remove_dir_all(root);
+}
+
+// ------------------------------------------------------------------ (0.18.2) a click whose hand moves a little
+/// A press at `at`, the hand moving through `by` with the button held, and the release there; a frame after each step, as
+/// on a screen.
+fn press_and_move(cx: &mut TestAppContext, h: AnyWindowHandle, at: Point<Pixels>, by: &[(f32, f32)], click_count: usize, modifiers: Modifiers) {
+    use crate::uihands::Hands as _;
+    let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); window.app_frame(cx); }).unwrap(); cx.run_until_parked(); };
+    ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers }));
+    ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at, modifiers, click_count, first_mouse: false }));
+    let mut p = at;
+    for (x, y) in by { p = point(at.x + px(*x), at.y + px(*y)); ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: p, pressed_button: Some(MouseButton::Left), modifiers })); }
+    ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: p, modifiers, click_count })); frame(cx, h);
+}
+fn asked(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> u64 { cx.read(|cx| ws.read(cx).opener.seq as u64) }
+fn selected(cx: &mut TestAppContext, h: AnyWindowHandle) -> String { cx.update_window(h, |_, window, cx| gpui_base::TextSelection::selected_text(window, cx)).unwrap() }
+const LITTLE: &[&[(f32, f32)]] = &[&[], &[(1., 0.)], &[(1., 0.), (2., 0.)], &[(0., 2.)], &[(-1., 1.), (2., -1.)]];
+
+#[gpui_kit::test]
+fn a_link_opens_when_the_hand_moves_a_little(cx: &mut TestAppContext) {
+    let (h, ws, _) = chat(cx, "op-slop", "[the whole address of a site](https://a.b/c) and more words after it");
+    let b = probe_of("s:0:md"); let at = point(b.origin.x + px(40.), b.origin.y + px(9.));
+    let mut lost = vec![];
+    for by in LITTLE { let n = asked(cx, &ws); press_and_move(cx, h, at, by, 1, Default::default()); if asked(cx, &ws) != n + 1 { lost.push(format!("{by:?}")); } }
+    assert!(lost.is_empty(), "the click did nothing after a move of {lost:?}"); assert_eq!(cx.opened_url().as_deref(), Some("https://a.b/c"));
+    // a real drag across the link selects it and opens nothing
+    let n = asked(cx, &ws); press_and_move(cx, h, at, &[(3., 0.), (20., 0.), (90., 0.)], 1, Default::default());
+    assert_eq!(asked(cx, &ws), n); assert!(selected(cx, h).len() > 5, "{:?}", selected(cx, h));
+    // the next click opens again, with that text still selected
+    press_and_move(cx, h, at, &[(1., 0.)], 1, Default::default()); assert_eq!(asked(cx, &ws), n + 1, "a click while text is selected");
+    // a double click takes the word, a triple click the line, also with a little move
+    for (c, long) in [(2, "address"), (3, "more words")] {
+        press_and_move(cx, h, point(b.origin.x + px(320.), at.y), &[(1., 0.)], c, Default::default()); let s = selected(cx, h);
+        assert!(!s.trim().is_empty() && (c == 2 || s.contains(long)), "{c}: {s:?}");
+    }
+}
+#[gpui_kit::test]
+fn a_link_in_the_chat_beside_opens_at_the_first_click(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"text","text":"some words of the first chat"}]), json!({})); own_folder(&mut st, "op-two");
+    let mut two = st["projects"][0]["sessions"][0].clone(); two["id"] = json!("s2"); two["msgs"] = json!([{"kind":"text","text":"[the whole address of a site](https://a.b/c)"}]);
+    st["projects"][0]["sessions"].as_array_mut().unwrap().push(two); st["projects"][0]["split"] = json!("2c"); st["projects"][0]["panes"] = json!(["s", "s2"]);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let (a, b) = (probe_of("s:0:md"), probe_of("s2:0:md"));
+    for (i, by) in LITTLE.iter().enumerate() {
+        // text selected in the first chat, which is the active one
+        press_and_move(cx, h, point(a.origin.x + px(4.), a.origin.y + px(9.)), &[(10., 0.), (60., 0.)], 1, Default::default()); assert!(!selected(cx, h).is_empty());
+        press_and_move(cx, h, point(b.origin.x + px(40.), b.origin.y + px(9.)), by, 1, Default::default());
+        assert_eq!(asked(cx, &ws), i as u64 + 1, "after a move of {by:?}");
+    }
+}
+#[gpui_kit::test]
+fn a_link_of_the_preview_opens_when_the_hand_moves_a_little(cx: &mut TestAppContext) {
+    let (h, ws, _) = editor(cx, "op-mdslop", "docs/r.md", "[the whole address of a site](https://a.b/c)\n\nText\n", &[]);
+    click(cx, h, "md-preview"); let b = probe_of("md-view");
+    for by in LITTLE { let n = asked(cx, &ws); press_and_move(cx, h, point(b.origin.x + px(60.), b.origin.y + px(24.)), by, 1, Default::default()); assert_eq!(asked(cx, &ws), n + 1, "after a move of {by:?}"); }
+}
+
+// ------------------------------------------------------------------------------- 0.18.2: ⌘F searches what one is in
+/// The preview's search: its matches (each as the text has it), the one looked at from 1, and the bar's words.
+fn found(cx: &mut TestAppContext, ws: &Entity<Workspace>, f: &str) -> (Vec<String>, usize, String) { cx.read(|cx| ws.read(cx).md_found(f, cx)).map(|x| (x.0, x.1 + 1, x.2)).unwrap_or_default() }
+#[gpui_kit::test]
+fn command_f_in_a_preview_searches_the_preview(cx: &mut TestAppContext) {
+    // (a diagram is drawn on a thread of its own)
+    cx.executor().allow_parking();
+    let far = "A line of text.\n\n".repeat(120);
+    let md = format!("---\ntitle: Shop\n---\n\n# Alpha *guide*\n\nThe **al**pha way.\n\n| Name | alpha |\n|---|---|\n| b | ALPHA two |\n\n```js\nconst alpha = 1;\n```\n\n<details>\n<summary>More</summary>\n\nfolded alpha\n\n</details>\n\n{far}```mermaid\ngraph TD\n  A[zebra] --> B\n```\n");
+    let (h, ws, root) = editor(cx, "op-mdfind", "docs/r.md", &md, &[]); let f = format!("{root}/docs/r.md");
+    click(cx, h, "md-preview"); press(cx, h, "cmd-f"); frame(cx, h);
+    assert!(drawn(cx, h, "md-find-bar") && !drawn(cx, h, "code-editor"), "the preview stays");
+    crate::uitests::input(cx, h, "alpha"); frame(cx, h);
+    let (l, at, _) = found(cx, &ws, &f);
+    assert_eq!(l, ["Alpha", "alpha", "alpha", "ALPHA", "alpha", "alpha"], "a heading, words partly bold, a table, a code block, a folded part"); assert_eq!(at, 1);
+    press(cx, h, "enter"); press(cx, h, "enter"); assert_eq!(found(cx, &ws, &f).1, 3); press(cx, h, "shift-enter"); assert_eq!(found(cx, &ws, &f).1, 2);
+    click(cx, h, "md-find-next"); assert_eq!(found(cx, &ws, &f).1, 3); for _ in 0..3 { click(cx, h, "md-find-prev"); } assert_eq!(found(cx, &ws, &f).1, 6, "from the first to the last");
+    // the signs are not searched
+    press(cx, h, "cmd-a"); crate::uitests::input(cx, h, "**"); frame(cx, h); assert!(found(cx, &ws, &f).0.is_empty(), "{:?}", found(cx, &ws, &f));
+    // far below, in a diagram: scrolled to, and the block it is in is marked
+    assert!(!drawn(cx, h, "md-ring")); press(cx, h, "cmd-a"); crate::uitests::input(cx, h, "zebra"); frame(cx, h); frame(cx, h);
+    assert_eq!(found(cx, &ws, &f).0, ["zebra"]); wait_for(cx, h, "the diagram, scrolled to and marked", |_| crate::ui::kit::PROBES.with(|p| { let p = p.borrow(); p.contains_key("md-ring") && p.keys().any(|k| k.starts_with("diagram:")) }));
+    press(cx, h, "cmd-a"); crate::uitests::input(cx, h, "shop"); frame(cx, h); frame(cx, h); assert_eq!(found(cx, &ws, &f).0, ["Shop"], "the front matter's list");
+    // Escape closes it; the keyboard is the preview's, and ⌘F opens it again
+    press(cx, h, "escape"); frame(cx, h); assert!(!drawn(cx, h, "md-find-bar") && !drawn(cx, h, "code-editor") && drawn(cx, h, "md-view"));
+    press(cx, h, "cmd-f"); frame(cx, h); assert!(drawn(cx, h, "md-find-bar")); click(cx, h, "md-find-close"); assert!(!drawn(cx, h, "md-find-bar"));
+    // Replace needs the text: both show
+    let key = cx.read(|_| crate::core::keymap::load().0.iter().find(|a| a.id == "Replace").and_then(|a| a.keys.first().cloned())).and_then(|k| crate::core::keymap::to_gpui(&k)).expect("Replace has a key");
+    press(cx, h, &key); frame(cx, h); frame(cx, h); assert!(drawn(cx, h, "code-editor") && drawn(cx, h, "md-view"), "Split, not Code: {key}, {:?}, {:?}", cx.read(|cx| ws.read(cx).md_mode(&f)), toast(cx, &ws));
+    let _ = std::fs::remove_dir_all(&root);
+}
+#[gpui_kit::test]
+fn command_f_beside_a_preview_searches_the_side_one_is_in(cx: &mut TestAppContext) {
+    let (h, ws, root) = editor(cx, "op-mdsplit", "r.md", "# Alpha\n\nalpha here\n", &[]); let f = format!("{root}/r.md"); click(cx, h, "md-split");
+    let b = probe_of("md-view"); click_abs(cx, h, point(b.origin.x + px(60.), b.origin.y + px(80.)), MouseButton::Left, Default::default());
+    press(cx, h, "cmd-f"); frame(cx, h); assert!(drawn(cx, h, "md-find-bar"), "the preview's side"); crate::uitests::input(cx, h, "alpha"); frame(cx, h); assert_eq!(found(cx, &ws, &f).0.len(), 2);
+    // what is typed beside it is found too; the match looked at stays the same one
+    press(cx, h, "enter"); assert_eq!(found(cx, &ws, &f).1, 2);
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&f].state.clone(); s.update(cx, |s, cx| { let n = s.text().len(); s.set_selected_range(n..n, cx); s.replace("\nALPHA again\n", window, cx); }); }).unwrap();
+    frame(cx, h); frame(cx, h); let (l, at, _) = found(cx, &ws, &f); assert_eq!((l.len(), at), (3, 2), "{l:?}");
+    press(cx, h, "escape"); frame(cx, h); assert!(!drawn(cx, h, "md-find-bar"));
+    // a key that changes text does nothing from the preview's side
+    let text = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).editors.docs[&f].state.read(cx).value().to_string()); let was = text(cx);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("EditorDeleteLine", window, cx))).unwrap(); assert_eq!(text(cx), was);
+    // the text's side: the editor's own search
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let s = w.editors.docs[&f].state.clone(); s.update(cx, |s, cx| s.focus(window, cx)); })).unwrap();
+    press(cx, h, "cmd-f"); frame(cx, h); assert!(!drawn(cx, h, "md-find-bar")); crate::uitests::input(cx, h, "zz"); frame(cx, h); assert_eq!(text(cx), was, "typed into the editor's search");
+    let _ = std::fs::remove_dir_all(&root);
+}
+/// In every other view ⌘F searches there or does nothing; no other view opens and no chat's search.
+#[gpui_kit::test]
+fn command_f_never_moves_to_another_view(cx: &mut TestAppContext) {
+    use crate::ui::shell::Center;
+    let (h, ws, root) = chat_with(cx, "op-find", "hello", &["a.txt"]);
+    std::fs::write(format!("{root}/p.png"), [0x89, b'P', b'N', b'G', 0, 1, 2]).unwrap(); std::fs::write(format!("{root}/d.pdf"), b"%PDF-1.4\n\0\x01\x02\0").unwrap();
+    let find = |cx: &mut TestAppContext| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Find", window, cx))).unwrap(); frame(cx, h); };
+    let chat = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).panes_ui.values().any(|u| u.find.is_some()));
+    for c in [Center::Review, Center::Database, Center::Docker, Center::Agents, Center::Web] {
+        set(cx, h, &ws, |w| w.center = c); frame(cx, h); find(cx); assert!(cx.read(|cx| ws.read(cx).center == c) && !chat(cx), "{c:?}");
+    }
+    set(cx, h, &ws, |w| w.center = Center::Editor);
+    for f in ["p.png", "d.pdf"] {
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&format!("{root}/{f}"), window, cx))).unwrap(); frame(cx, h); find(cx);
+        assert!(active(cx, &ws).ends_with(f) && !chat(cx), "{f}");
+    }
+    // a file's text: the editor's search; the chat: its own, from its key
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&format!("{root}/a.txt"), window, cx))).unwrap(); frame(cx, h); find(cx); assert!(!chat(cx));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let s = w.project().and_then(|p| p.active_session.clone()).unwrap(); let i = w.panes_ui[&s].input.clone(); i.update(cx, |s, cx| s.focus(window, cx)); })).unwrap();
+    press(cx, h, "cmd-f"); frame(cx, h); assert!(chat(cx) && drawn(cx, h, "chat-find-bar")); press(cx, h, "escape"); frame(cx, h); assert!(!chat(cx), "Escape closes it");
+    // no file open: the conversation is what there is
+    let open: Vec<String> = cx.read(|cx| ws.read(cx).project().map(|p| p.tabs.iter().map(|t| t.path.clone()).collect()).unwrap_or_default());
+    cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| for p in open { w.close_tab(&p, cx); })).unwrap(); frame(cx, h); find(cx); assert!(chat(cx));
+    let _ = std::fs::remove_dir_all(&root);
 }

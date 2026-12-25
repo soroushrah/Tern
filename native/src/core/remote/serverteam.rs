@@ -66,15 +66,13 @@ pub fn root_of(inner: &Inner, sid: &str) -> Option<String> {
 fn title_of(inner: &Inner, sid: &str) -> String {
     host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == sid).map(|e| if e.title.is_empty() { "a session".into() } else { e.title }).unwrap_or("a session".into())
 }
-fn notice(inner: &Inner, root: &str, title: &str, text: &str, sid: &str) {
+pub fn notice(inner: &Inner, root: &str, title: &str, text: &str, sid: &str) {
     let n = Notice { id: format!("n{}", crate::core::store::uid()), title: title.into(), text: text.chars().take(300).collect(), at: team::now(), sid: sid.into() };
     edit(inner, root, |st| st.notices.insert(0, n));
     host::notify_ui(inner, title, text);
 }
 
-/// Something a person should hear about this project (an automation finished, needs them, paused).
-pub fn notice_root(inner: &Inner, root: &str, title: &str, text: &str, sid: &str) { notice(inner, root, title, text, sid) }
-/// The same in the project's notices only, with no notification (one notification for many projects is sent apart).
+/// Something a person should hear about this project, in its notices only, with no notification (one notification for many projects is sent apart).
 pub fn notice_quiet(inner: &Inner, root: &str, title: &str, text: &str) {
     let n = Notice { id: format!("n{}", crate::core::store::uid()), title: title.into(), text: text.chars().take(300).collect(), at: team::now(), sid: String::new() };
     edit(inner, root, |st| st.notices.insert(0, n));

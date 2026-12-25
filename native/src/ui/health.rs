@@ -109,7 +109,7 @@ impl Workspace {
             .child(div().text_size(px(13.)).text_color(t.mu).child(body))
             .when(polling, |d| d.child(div().flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(t.mu).child(spin(12., t.clay)).child("Waiting for it to finish in the terminal below…")))
             .child(div().flex().flex_wrap().gap(px(8.)).child(main).child(again)
-                .child(btn("hc-docs", "Instructions", false).on_click(cx.listener(|_, _, _, cx| cx.open_url(DOCS))))
+                .child(btn("hc-docs", "Instructions", false).on_click(cx.listener(|_, _, _, cx| crate::ui::opener::open_out(DOCS, cx))))
                 .when(!h.blocks_sending(), |d| d.child(btn("hc-hide", "Not now", false).on_click(cx.listener(|w, _, _, cx| { w.chat.health_hidden = true; cx.notify(); })))))
             .into_any_element())
     }

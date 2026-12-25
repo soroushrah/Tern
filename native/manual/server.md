@@ -28,7 +28,7 @@ is the Tern app started as `Tern --server`.
 - Claude can do it too: `tern_remote` op install with `target` (keys only; a server that wants a password is left to
   the dialog), then it connects by itself.
 
-## A browser for Claude (0.7.1)
+## Browser on the server (0.7.1; before 0.18.2: "Claude's browser")
 
 - `tern-server browser on` (or the globe's menu → the server's "Browser off" chip, owners only; or ask Claude:
   `tern_remote` op browser) gives every Claude session started there a browser, also the ones the server starts
@@ -38,9 +38,11 @@ is the Tern app started as `Tern --server`.
   and takes screenshots there, with no laptop connected; the screenshots show in the conversation on any device.
 - Chromium runs there without its own sandbox (Playwright's way on Linux servers): let Claude open the sites you
   trust (your own app, its staging, documentation).
-- Needs Node.js 18 or newer (npx). Turning it on installs Playwright's Chromium as the server's user (a minute or two;
-  from a device it goes on in the background and a notice says when it is ready; after a Tern update that uses a newer
-  Playwright, the server installs the matching Chromium by itself when it starts). On Linux Chromium also needs
+- Needs Node.js 20 or newer. Turning it on installs Playwright and its Chromium as the server's user, into Tern's own
+  folder there (a minute or two;
+  from a device it goes on in the background and a notice says when it is ready). A Tern update that brings a newer
+  Playwright sets that one up by itself when the server starts; the one before goes on until then. (0.18.2) Claude runs
+  the copy in Tern's folder, so a session never starts with a download. On Linux Chromium also needs
   system libraries: `tern-server doctor` names the missing ones, and they are installed once as root with
   `sudo npx playwright@1.66.0-alpha-2026-12-10 install-deps chromium` (Tern never runs sudo). `tern-server browser off` turns it off; `tern-server browser` and `tern-server doctor` say its state.
 - Sessions already running keep what they had: the next start gets it (or loses it).
@@ -125,7 +127,7 @@ Codespaces and Coder do). Tern keeps a team safe from accidents and gives the ow
     Never / 30 min / 1 hour / 4 hours (idle = no turn, no question and nobody watching; the conversation stays and goes
     on at the next message), "Members may skip permissions" (No: a member's session cannot start in or switch to skip
     permissions), "Members may update the server" (default No: only the owner updates or restarts it; before an update every connected device is told "<server> restarts in 5 minutes for an update (it waits for running work)", and it still waits for Claude's turns, and for terminals that printed in the last 2 minutes for 30 minutes at most), "Members may
-    change machine switches" (Docker Auto, Claude's browser, members' network; default No), "Members may set an
+    change machine switches" (Docker Auto, the browser on the server, members' network; default No), "Members may set an
     automation to Everything" (default No); **Activity**.
   - The same from the command line: `tern-server team` (shows them), `tern-server team cap 50`, `team sessions 4`,
     `team idle 60`, `team members-skip off`, `team members-update on`, `team members-switches on`,

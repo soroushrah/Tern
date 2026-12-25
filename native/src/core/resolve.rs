@@ -52,7 +52,7 @@ fn re(p: &str) -> Regex { Regex::new(p).unwrap() }
 fn php_at(root: &Path, text: &str, l: &str, byte: usize) -> Vec<(PathBuf, String)> {
     let Some((s, e)) = token_at(l, byte, |c| c.is_alphanumeric() || c == '_' || c == '\\') else { return vec![] };
     let written = &l[s..e];
-    if written.starts_with('$') || written.trim_matches('\\').is_empty() { return vec![] }
+    if written.starts_with('$') || written.trim_matches('\\').is_empty() || l[..s].trim_end().ends_with("->") || (l[..s].ends_with("::") && written != "class") { return vec![] }
     let fq = php_fqcn(text, l, s, written);
     let short = fq.rsplit('\\').next().unwrap_or(&fq).to_string();
     php_class_files(root, &fq).into_iter().map(|p| (p, short.clone())).collect()
@@ -141,6 +141,11 @@ fn js_at(root: &Path, file: &Path, text: &str, l: &str, byte: usize) -> Option<(
     if let Some(spec) = js_spec_at(l, byte) { return js_resolve(root, file, &spec).map(|p| (p, None)) }
     let (s, e) = token_at(l, byte, |c| c.is_alphanumeric() || c == '_' || c == '$')?;
     let word = &l[s..e];
+    // (what stands after a point belongs to what is before it: in a module the file imports whole it is a name of that module)
+    let before = l[..s].trim_end(); if let Some(of) = before.strip_suffix('.').filter(|b| !b.ends_with("..")) {
+        let of = of.strip_suffix('?').unwrap_or(of); let (a, b) = token_at(of, of.len(), |c| c.is_alphanumeric() || c == '_' || c == '$')?; if of[..a].trim_end().ends_with('.') { return None }
+        let (spec, None) = js_imported(text, &of[a..b])? else { return None }; let p = js_resolve(root, file, &spec)?; return line_of(&p, word).map(|_| (p, Some(word.to_string())))
+    }
     let (spec, name) = js_imported(text, word)?;
     let p = js_resolve(root, file, &spec)?;
     Some((p, name))
@@ -318,8 +323,19 @@ fn py_at(root: &Path, file: &Path, text: &str, line: usize, l: &str, byte: usize
         let end = tok[rel..].find('.').map(|i| rel + i).unwrap_or(tok.len());
         return py_module(&roots, file, &tok[..end]).map(|p| (p, None))
     }
-    // a name used in the code: where the file imports it from
-    let word = tok.split('.').next().unwrap_or(tok);
+    // a name used in the code: where the file imports it from. Of `a.b.c` the part clicked: in a module its own modules and names are
+    // found; what an imported class or value has inside is not known here (it was said to be the class itself).
+    let parts: Vec<&str> = tok.split('.').collect(); let word = parts[0]; let clicked = l[s..byte.clamp(s, e)].matches('.').count();
+    let clicked_in = |p: Option<PathBuf>, name: Option<String>, whole: &str| -> Option<(PathBuf, Option<String>)> {
+        if clicked == 0 || p.is_none() { return p.map(|p| (p, name)) } if name.is_some() { return None }
+        let known = whole.split('.').filter(|x| !x.is_empty()).count(); // (`import a.b`: `a.b.c` is `c` of the module `a.b`)
+        let first = if whole.is_empty() { 1 } else { known }; if clicked < first { return py_module(&roots, file, &parts[..=clicked].join(".")).map(|p| (p, None)) }
+        let mut at = p?; for (i, x) in parts.iter().enumerate().take(clicked + 1).skip(first) {
+            let inside = at.file_name().filter(|n| *n == "__init__.py" || *n == "__init__.pyi").and_then(|_| at.parent()).and_then(|d| py_module(&[d.to_path_buf()], file, x));
+            match inside { Some(m) => at = m, None => return (i == clicked && line_of(&at, x).is_some()).then(|| (at, Some(x.to_string()))) }
+        }
+        Some((at, None))
+    };
     static RES: OnceLock<(Regex, Regex)> = OnceLock::new();
     let (from_re, imp_re) = RES.get_or_init(|| (re(r"(?ms)^\s*from\s+([\w.]+)\s+import\s+(\([^)]*\)|[^\n]+)"), re(r"(?m)^\s*import\s+([^\n]+)")));
     for c in from_re.captures_iter(text) {
@@ -328,19 +344,39 @@ fn py_at(root: &Path, file: &Path, text: &str, line: usize, l: &str, byte: usize
             let mut w = part.split_whitespace(); let Some(orig) = w.next() else { continue };
             let local = match (w.next(), w.next()) { (Some("as"), Some(a)) => a, _ => orig };
             if local == word {
-                if let Some(p) = py_module(&roots, file, &format!("{module}{}{orig}", if module.ends_with('.') { "" } else { "." })) { return Some((p, None)) }
-                return py_module(&roots, file, module).map(|p| (p, Some(orig.to_string())))
+                if let Some(p) = py_module(&roots, file, &format!("{module}{}{orig}", if module.ends_with('.') { "" } else { "." })) { return clicked_in(Some(p), None, "") }
+                return clicked_in(py_module(&roots, file, module), Some(orig.to_string()), "")
             }
         }
     }
     for c in imp_re.captures_iter(text) {
         for part in c[1].split(',') {
             let mut w = part.split_whitespace(); let Some(m) = w.next() else { continue };
-            let local = match (w.next(), w.next()) { (Some("as"), Some(a)) => a.to_string(), _ => m.split('.').next().unwrap_or(m).to_string() };
-            if local == word { return py_module(&roots, file, m).map(|p| (p, None)) }
+            let (local, whole) = match (w.next(), w.next()) { (Some("as"), Some(a)) => (a.to_string(), ""), _ => (m.split('.').next().unwrap_or(m).to_string(), m) };
+            if local == word { return clicked_in(py_module(&roots, file, m), None, whole) }
         }
     }
     None
+}
+/// (0.18.2) What a place in a package of types (`django-stubs/db/models/fields/__init__.pyi`) is in the package itself: the same name
+/// in the same module, so Go to Definition shows the code. A class that only its types give an `__init__`: the class. None: no such
+/// package here, or the name is made while it runs.
+pub fn py_source(root: &Path, stub: &Path, line: u32) -> Option<(PathBuf, u32, u32)> {
+    let parts: Vec<&str> = stub.to_str()?.split('/').collect(); let i = parts.iter().rposition(|p| p.ends_with("-stubs"))?; if !parts.last()?.ends_with(".pyi") { return None }
+    let rel = format!("{}/{}", parts[i].trim_end_matches("-stubs"), parts[i + 1..].join("/").trim_end_matches('i'));
+    let mut near = vec![PathBuf::from(parts[..i].join("/"))]; near.extend(py_roots(root)); let file = near.iter().map(|r| r.join(&rel)).find(|p| p.is_file())?;
+    static NAMED: OnceLock<Regex> = OnceLock::new(); let named = NAMED.get_or_init(|| re(r"^(\s*)(?:(class|def|async def)\s+(\w+)|(\w+)\s*[:=])"));
+    let read = |l: &str| named.captures(l).map(|c| (c[1].len(), c.get(3).or(c.get(4)).unwrap().as_str().to_string(), c.get(2).is_some_and(|k| k.as_str() == "class")));
+    let types = std::fs::read_to_string(stub).ok()?; let code = std::fs::read_to_string(&file).ok()?; let types: Vec<&str> = types.lines().collect(); let code: Vec<&str> = code.lines().collect();
+    // the name, and the classes it is in, from the outside
+    let first = read(types.get(line as usize)?)?; let mut chain = vec![first.1]; let mut at = first.0;
+    for l in types[..line as usize].iter().rev() { if at == 0 { break } if let Some((n, name, true)) = read(l) { if n < at { at = n; chain.insert(0, name); } } }
+    let (mut from, mut inside, mut found): (usize, Option<usize>, Option<(usize, usize)>) = (0, None, None);
+    for (k, name) in chain.iter().enumerate() {
+        let hit = code.iter().enumerate().skip(from).take_while(|(_, l)| inside.is_none_or(|n| l.trim().is_empty() || l.len() - l.trim_start().len() > n || l.trim_start().starts_with([')', '#']))).find_map(|(j, l)| read(l).filter(|r| r.1 == *name && (inside.is_some() || r.0 == 0)).map(|r| (j, r.0)));
+        match hit { Some((j, n)) => { found = Some((j, code[j].find(name.as_str()).unwrap_or(0))); from = j + 1; inside = Some(n); } None if k > 0 && name == "__init__" => break, None => return None }
+    }
+    let (l, c) = found?; Some((file, l as u32, c as u32))
 }
 /// Where modules are looked for: the project, its `src`, and its virtualenv's site-packages.
 fn py_roots(root: &Path) -> Vec<PathBuf> {
@@ -401,6 +437,7 @@ mod tests {
         assert_eq!(at_word(&root, f, ctl, "S::of", 0), vec![("vendor/laravel/framework/src/Illuminate/Support/Str.php".into(), 4)], "a package's rules");
         assert_eq!(at_word(&root, f, ctl, "Helper", 0), vec![("app/Http/Controllers/Helper.php".into(), 4)], "the same namespace");
         assert_eq!(php_class_files(&root, "Legacy\\Thing"), vec![root.join("lib/old/thing.php")], "the class map");
+        assert!(at(&root.to_string_lossy(), &root.join(f).to_string_lossy(), "<?php\nnamespace App\\Http\\Controllers;\n$x->Helper(); Y::Helper;\n", 2, 5).is_empty(), "a member is no class");
         assert!(php_class_files(&root, "Nope\\X").is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -430,6 +467,17 @@ mod tests {
         // @types when the package has none of its own
         let _ = std::fs::remove_dir_all(root.join("node_modules/react"));
         assert_eq!(at_word(&root, f, main, "'react'", 0), vec![("node_modules/@types/react/index.d.ts".into(), 1)], "@types");
+        // (0.18.2) after a point: a name of the module imported whole; of anything else it is not the import of the same name
+        let in_line = |l: &str, w: &str| { let t = format!("{main}{l}\n"); at(&root.to_string_lossy(), &root.join("src/app/main.ts").to_string_lossy(), &t, main.matches('\n').count() as u32, l.find(w).unwrap() as u32 + 1).into_iter().map(|d| (d.path.rsplit('/').next().unwrap().to_string(), d.line)).collect::<Vec<_>>() };
+        assert_eq!(in_line("api.get(1)", "get"), [("api.ts".into(), 1)]); assert!(in_line("list.pick(1)", "pick").is_empty() && in_line("api.list?.pick(1)", "pick").is_empty()); assert_eq!(in_line("f(...pick(1))", "pick").len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn a_name_in_a_package_of_types_is_shown_in_its_code() {
+        let stub = "from x import y\n\nclass Field:\n    name: str\n    def __init__(self) -> None: ...\n    def clean(self) -> str: ...\n\nclass TextField(Field):\n    _t: str\n    @overload\n    def __init__(self, a: int) -> None: ...\n    def made(self) -> str: ...\n\ndef first() -> int: ...\n";
+        let root = tmp("types", &[(".venv/pyvenv.cfg", "home = /usr/bin\n"), (".venv/bin/python", ""), (".venv/lib/python3.12/site-packages/django/db/fields.py", "\"\"\"Fields.\"\"\"\nclass Field:\n    def __init__(\n        self,\n    ):\n        pass\n\n    def clean(self):\n        def first(): pass\n\nclass TextField(Field):\n    x = 1\n\ndef first():\n    pass\n"), ("tools/django-stubs/django-stubs/db/fields.pyi", stub)]);
+        let at = |line: u32| py_source(&root, &root.join("tools/django-stubs/django-stubs/db/fields.pyi"), line).map(|(p, l, c)| (p.file_name().unwrap().to_string_lossy().to_string(), l, c)); let f = |l, c| Some(("fields.py".to_string(), l, c));
+        assert_eq!((at(2), at(4), at(5), at(7), at(13)), (f(1, 6), f(2, 8), f(7, 8), f(10, 6), f(13, 4))); assert_eq!(at(10), f(10, 6), "only its types give it one: the class"); assert_eq!((at(11), at(3), at(0)), (None, None, None));
         let _ = std::fs::remove_dir_all(&root);
     }
     /// Python without a server: `from a.b import c` (the module clicked, a submodule, a name in it), relative imports,
@@ -449,6 +497,11 @@ mod tests {
         assert_eq!(at_word(&root, f, main, "helpers", 0), vec![("app/api/v1/helpers.py".into(), 1)], "from . import");
         assert_eq!(at_word(&root, f, main, "settings", 0), vec![("app/api/core/settings.py".into(), 1)], "from .. import");
         assert_eq!(at_word(&root, f, main, "np.zeros", 0), vec![(".venv/lib/python3.12/site-packages/numpy/__init__.py".into(), 1)], "the virtualenv");
+        // (0.18.2) the part clicked: a name of a module is found; what a class has inside is not the class
+        let (main, zeros) = (format!("{main}import app.models.user\nUser.objects.filter(1)\nnp.zeros(2)\napp.models.user.Role()\n"), "np.zeros(2)");
+        let in_word = |w: &str, k: usize| { let i = main.find(w).unwrap() + k; let (l, c) = (main[..i].matches('\n').count() as u32, (i - main[..i].rfind('\n').map_or(0, |n| n + 1)) as u32); at(&root.to_string_lossy(), &root.join(f).to_string_lossy(), &main, l, c).into_iter().map(|d| (d.path.rsplit('/').next().unwrap().to_string(), d.line)).collect::<Vec<_>>() };
+        assert_eq!(in_word(zeros, 5), [("__init__.py".into(), 1)]); assert!(in_word("User.objects.filter", 7).is_empty() && in_word("User.objects.filter", 15).is_empty()); assert_eq!(in_word("User.objects.filter", 1), [("user.py".into(), 6)]);
+        assert_eq!(in_word("app.models.user.Role()", 17), [("user.py".into(), 3)]); assert_eq!(in_word("app.models.user.Role()", 5), [("__init__.py".into(), 1)]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

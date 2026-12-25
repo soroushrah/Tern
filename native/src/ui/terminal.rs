@@ -397,10 +397,10 @@ impl Workspace {
             .when(matches!(run, Some(RunState::Ok | RunState::Fail | RunState::Stopped | RunState::Skipped)), |d| d.child(chip(t).id("term-again").child(icon("play", 12., t.mu)).child("Run again").on_click(cx.listener(move |w, _, _, cx| { w.run_again(&a4, cx); }))));
         let body: AnyElement = match cur {
             Some(x) => { let (id, focus, bounds) = (x.id.clone(), x.surf.focus.clone(), x.surf.bounds.clone()); let f2 = focus.clone();
-                termsurface::mouse_and_paste(div().id("termhost"), x.id.clone(), cx).track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(6.)).pb(px(4.)).relative().overflow_hidden().when(link.is_some(), |d| d.cursor_pointer())
+                { let to = x.id.clone(); self.drops_at(termsurface::mouse_and_paste(div().id("termhost").child(probe("termhost")), x.id.clone(), cx).track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(6.)).pb(px(4.)).relative().overflow_hidden().when(link.is_some(), |d| d.cursor_pointer())
                     .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if let Some(b) = w.term_key(&id, &e.keystroke, cx) { w.term_send(&id, &b); cx.stop_propagation(); } }))
                     .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_, _, window, cx| window.focus(&f2, cx)))
-                    .child(termsurface::measure(bounds)).child(termsurface::drag_follow(cx.weak_entity())).child(termsurface::touch_hold(cx.weak_entity(), x.id.clone())).child(termsurface::grid(t, &x.surf.screen(), x.pty.is_some(), vsel, vlink)).into_any_element() }
+                    .child(termsurface::measure(bounds)).child(termsurface::drag_follow(cx.weak_entity())).child(termsurface::touch_hold(cx.weak_entity(), x.id.clone())).child(termsurface::grid(t, &x.surf.screen(), x.pty.is_some(), vsel, vlink)), crate::ui::drops::Place::Term(to), cx) }.into_any_element() }
             None => div().flex_1().into_any_element(),
         };
         let keys = (self.term_keys && cur.is_some()).then(|| cur.map(|x| x.id.clone()).unwrap_or_default());

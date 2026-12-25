@@ -12,7 +12,6 @@ use crate::ui::shell::{Center, Workspace};
 use gpui_component::input::{EditorState, GutterDecoration, GutterDecorationCollection, RopeExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, AnyElement, Context, Entity, EntityId, FocusHandle, FontWeight, SharedString, Window};
-use serde_json::json;
 use std::collections::HashMap;
 
 /// Commands of the code editor (bound where the editor has the keyboard, like actions::EDITOR_IDS).
@@ -61,7 +60,7 @@ impl Workspace {
         if self.wins.drag.is_idle() && self.project().is_some_and(|p| p.editor_split.is_some()) { if let Some(p) = self.project_mut() { if ex::normalize(p) { self.persist(); } } }
         // a panel shown again while they were hidden: Hide All Panels is over (the rest stays as it is)
         if self.editx.zen.is_some() && (self.saved.show_tree || self.show_claude || self.show_term) { self.editx.zen = None; }
-        self.bm_sync(cx);
+        self.bm_sync(cx); self.structure_frame(cx);
     }
 
     // -------------------------------------------------------------------------------------------- dispatch
@@ -87,8 +86,9 @@ impl Workspace {
     fn split_done(&mut self, r: Option<Result<(), &'static str>>, window: &mut Window, cx: &mut Context<Self>) {
         match r { Some(Err(e)) => self.flash(e, cx), Some(Ok(())) => { self.center = Center::Editor; self.persist(); self.focus_active(window, cx); } None => {} }
     }
-    fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((_, st)) = self.editx_active() { st.update(cx, |s, cx| s.focus(window, cx)); }
+        else if let Some((p, _)) = self.active_big() { self.big_focus(&p, window, cx); }
     }
 
     /// The editor commands (actions.rs editor_cmd, with the open file).
@@ -128,7 +128,7 @@ impl Workspace {
             "Tern.Transpose" => { if !sel.is_empty() { return } if let Some((r, new, c)) = ex::transpose(&text, sel.start) { put(st, r, new, c..c, window, cx); } }
             "ToggleBookmark" => self.bm_toggle(path, st, cx),
             "OptimizeImports" => self.organize_imports(path, st, window, cx),
-            "QuickImplementations" => self.peek_definition(path, st, window, cx),
+            "QuickImplementations" => self.go(crate::core::lsp_ask::What::Definition, true, path, st, window, cx),
             _ => {}
         }
     }
@@ -158,7 +158,7 @@ impl Workspace {
 
     // -------------------------------------------------------------------------------------------- the list popup
     pub(crate) fn open_pick(&mut self, kind: &'static str, title: String, rows: Vec<PickRow>, sel: usize, held: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = cx.focus_handle(); window.focus(&focus, cx);
+        self.kb_keep(window, cx); let focus = cx.focus_handle(); window.focus(&focus, cx);
         let sel = sel.min(rows.len().saturating_sub(1));
         self.editx.pick = Some(Pick { kind, title, rows, sel, held, focus }); self.redraw(OVER, cx);
     }
@@ -336,65 +336,41 @@ impl Workspace {
     }
 
     // -------------------------------------------------------------------------------------------- language server
-    /// Organize Imports (VS Code ⇧⌥O, JetBrains ⌃⌥O): the language server's `source.organizeImports` action, applied.
+    /// Organize Imports (VS Code ⇧⌥O, JetBrains ⌃⌥O): `lsp_ask::organize`, by the file's helpers.
     fn organize_imports(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let Some(info) = crate::core::lsp::lang_info(path) else { self.flash("No language server for this file (see Settings ⌘,)", cx); return };
-        let Some(srv) = self.lsp.server(&root, path, &self.lsp_tx) else { self.flash(if crate::core::remote::is_remote(&root) { "The language server is starting on the other machine…" } else { "The language server is starting… try again in a moment" }, cx); return };
-        let text = st.read(cx).text().clone(); srv.sync(path, info.lang_id, &text.to_string());
-        let p_sent = (path.to_string(), text.to_string());
-        let end = crate::ui::lspui::lsp_pos(&text, text.len());
-        let rx = srv.request("textDocument/codeAction", json!({"textDocument": {"uri": crate::core::lsp::uri_of(path)}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": end.line, "character": end.character}}, "context": {"diagnostics": [], "only": ["source.organizeImports"], "triggerKind": 1}}));
+        let Some(info) = crate::core::lsp::lang_info(path) else { self.flash("No language helper for this file (see Settings ⌘,)", cx); return };
+        let engines = self.lsp.workers(&root, path, &self.lsp_tx);
+        if engines.is_empty() { self.flash(if crate::core::remote::is_remote(&root) { "The language helper is starting on the other machine…" } else { "The language helper is starting… try again in a moment" }, cx); return }
+        let (path, sent) = (path.to_string(), st.read(cx).text().to_string());
         cx.spawn_in(window, async move |w, cx| {
-            let v = match rx.await { Ok(Ok(v)) => v, Ok(Err(e)) => { let _ = w.update(cx, |w, cx| w.flash(&e, cx)); return } Err(_) => return };
-            // (a server may answer with more than asked for: only its organize-imports action)
-            let Some(mut a) = crate::ui::lspui::code_actions_of(&v).into_iter().find(|a| a.kind.as_ref().is_some_and(|k| k.as_str().starts_with("source.organizeImports")) || a.kind.is_none() && a.title.to_lowercase().contains("import")) else { let _ = w.update(cx, |w, cx| w.flash("Nothing to organize (or the language server cannot organize imports)", cx)); return };
-            if a.edit.is_none() && a.command.is_none() { if let Ok(Ok(v)) = srv.request("codeAction/resolve", serde_json::to_value(&a).unwrap_or_default()).await { if let Ok(x) = serde_json::from_value(v) { a = x; } } }
-            // (typed in meanwhile: the helper's places are for the older text, nothing is changed)
-            if let Some(e) = &a.edit { let e = serde_json::to_value(e).unwrap_or_default(); let _ = w.update_in(cx, |w, window, cx| {
-                let same = w.editors.docs.get(&p_sent.0).is_some_and(|d| d.state.read(cx).text().to_string() == p_sent.1);
-                if !same || !w.lsp_edit_fits(&e, cx) { w.flash(crate::core::lsp::STALE_EDIT, cx); return }
-                w.apply_workspace_edit(&e, window, cx); w.flash("Imports organized", cx);
-            }); }
-            if let Some(c) = &a.command { let _ = srv.request("workspace/executeCommand", json!({"command": c.command, "arguments": c.arguments})).await; if a.edit.is_none() { let _ = w.update(cx, |w, cx| w.flash("Imports organized", cx)); } }
+            use crate::core::lsp_ask::{organize, Organized};
+            let got = organize(&engines, &path, info.lang_id, &sent).await;
+            if let Ok(Organized::Command(s, c)) = &got { let _ = s.request("workspace/executeCommand", c.clone()).await; }
+            let _ = w.update_in(cx, |w, window, cx| match got {
+                Ok(Organized::Text(now)) => { let ok = w.put_organized(&path, &sent, &now, window, cx); w.flash(if ok { "Imports organized" } else { crate::core::lsp::STALE_EDIT }, cx) }
+                Ok(Organized::Command(..)) => w.flash("Imports organized", cx), Ok(Organized::Same) => w.flash("No imports to organize", cx), Err(e) => w.flash(&e, cx),
+            });
         }).detach();
     }
-    /// Peek Definition (VS Code ⌥F12, JetBrains ⌥Space / ⌘Y): the definition's lines in a small popup; Enter opens
-    /// it. The language server answers (Tern's symbol reader without one); a file of another machine is read there.
-    fn peek_definition(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
-        let word = text.word_range(off.min(text.len())).or_else(|| text.word_range(off.saturating_sub(1))).map(|r| text.slice(r).to_string()).unwrap_or_default();
-        let pos = crate::ui::lspui::lsp_pos(&text, off);
-        let soon = crate::core::lsp::lang_info(path).and_then(|i| self.lsp.server_soon(&root, path, &self.lsp_tx).map(|s| (s, i)));
-        let (t, p, r, wd) = (text.to_string(), path.to_string(), root.clone(), word.clone());
-        let open: std::collections::HashSet<String> = self.editors.docs.keys().cloned().collect();
+    /// A file's text with its imports organized, in place of the text it was made from (false: something was typed since, nothing is changed).
+    pub(crate) fn put_organized(&mut self, path: &str, sent: &str, now: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) else { return false }; let text = st.read(cx).text().clone(); if text.to_string() != sent { return false }
+        if let Some((a, b, new)) = crate::core::lsp_ask::differs(sent, now) { let at = |o| crate::ui::lspui::lsp_pos(&text, o); let e = lsp_types::TextEdit { range: lsp_types::Range { start: at(a), end: at(b) }, new_text: new.into() }; self.edit_buffer(path, &[e], window, cx); }
+        true
+    }
+    /// Peek Definition (VS Code ⌥F12, JetBrains ⌥Space / ⌘Y): the lines there in a small popup; Enter opens it. A file of
+    /// another machine is read there.
+    pub(crate) fn peek_at(&mut self, p: crate::core::lsp_ask::Place, window: &mut Window, cx: &mut Context<Self>) {
+        let (path, line) = (p.path, p.line as usize); let first = line.saturating_sub(2); let cut = |l: &str| l.trim_end_matches(['\n', '\r']).chars().take(220).collect::<String>();
+        // (a file open in a tab: its lines as the editor shows them)
+        let here = self.editors.docs.get(&path).map(|d| { let t = d.state.read(cx).text(); (first..(first + 14).min(t.lines_len())).map(|l| cut(&t.slice_line(l).to_string())).collect::<Vec<_>>() });
+        let p2 = path.clone(); let read = cx.background_executor().spawn(async move { match here { Some(l) => Some(l), None => read_text(&p2).map(|b| b.lines().skip(first).take(14).map(cut).collect()) } });
         cx.spawn_in(window, async move |w, cx| {
-            let found = cx.background_executor().spawn(async move {
-                let fallback = |t: &str| if wd.is_empty() { None } else { crate::core::lsp_files::definitions_at(&r, &p, t, pos.line, pos.character, &wd).into_iter().next().map(|d| (d.path, d.line.saturating_sub(1))) };
-                let spot = match soon {
-                    Some((soon, info)) => match soon.get().await {
-                        Some(srv) => { srv.sync(&p, info.lang_id, &t);
-                            let v = match srv.request("textDocument/definition", json!({"textDocument": {"uri": crate::core::lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}})).await { Ok(Ok(v)) => v, _ => serde_json::Value::Null };
-                            let first = v.as_array().and_then(|a| a.first().cloned()).or_else(|| v.is_object().then(|| v.clone()));
-                            first.and_then(|l| { let uri = l["uri"].as_str().or(l["targetUri"].as_str())?; let rg = if l["targetSelectionRange"].is_object() { &l["targetSelectionRange"] } else { &l["range"] }; Some((crate::core::lsp::path_of(uri), rg["start"]["line"].as_u64()? as usize)) }).or_else(|| fallback(&t)) }
-                        None => fallback(&t),
-                    },
-                    None => fallback(&t),
-                };
-                let (dp, line) = spot?;
-                let first = line.saturating_sub(2);
-                // a file open in a tab: its lines as the editor shows them (read below, on the window's thread)
-                if open.contains(&dp) { return Some((dp, line, first, None)) }
-                let body = read_text(&dp)?;
-                Some((dp, line, first, Some(body.lines().skip(first).take(14).map(|l| l.chars().take(220).collect::<String>()).collect::<Vec<_>>())))
-            }).await;
-            let _ = w.update_in(cx, |w, window, cx| match found.and_then(|(dp, line, first, lines)| {
-                let lines = match lines { Some(l) => l, None => { let t = w.editors.docs.get(&dp)?.state.read(cx).text().clone(); (first..(first + 14).min(t.lines_len())).map(|l| t.slice_line(l).to_string().trim_end_matches(['\n', '\r']).chars().take(220).collect()).collect() } };
-                Some((dp, line, first, lines))
-            }) {
-                None => w.flash(&if word.is_empty() { "No definition here".to_string() } else { format!("No definition found for “{word}”") }, cx),
-                Some((dp, line, first, lines)) => { let focus = cx.focus_handle(); window.focus(&focus, cx); w.editx.peek = Some(Peek { path: dp, line, first, lines, focus }); w.redraw(OVER, cx); }
+            let lines = read.await;
+            let _ = w.update_in(cx, |w, window, cx| match lines {
+                None => w.flash("Could not read that file", cx),
+                Some(lines) => { let focus = cx.focus_handle(); window.focus(&focus, cx); w.editx.peek = Some(Peek { path, line, first, lines, focus }); w.redraw(OVER, cx); }
             });
         }).detach();
     }
@@ -417,8 +393,8 @@ impl Workspace {
         for (i, g) in sp.groups.iter().enumerate() {
             let focused = i == sp.focus;
             let inner = if focused { self.editor_area(t, p, window, cx) } else { self.group_view(t, p, i, g, &mut shown, window, cx) };
-            row = row.child(div().id(SharedString::from(format!("egroup-{i}"))).relative().child(probe(format!("egroup-{i}"))).flex_1().flex_basis(gpui_kit::relative(0.)).min_w_0().min_h_0().flex().rounded(px(15.)).border_1()
-                .border_color(if focused { t.clay.opacity(0.55) } else { gpui_kit::transparent_black() }).child(inner));
+            row = row.child(self.drops_at(div().id(SharedString::from(format!("egroup-{i}"))).relative().child(probe(format!("egroup-{i}"))).flex_1().flex_basis(gpui_kit::relative(0.)).min_w_0().min_h_0().flex().rounded(px(15.)).border_1()
+                .border_color(if focused { t.clay.opacity(0.55) } else { gpui_kit::transparent_black() }).child(inner), crate::ui::drops::Place::Open(Some(i)), cx));
         }
         row.into_any_element()
     }
@@ -439,12 +415,12 @@ impl Workspace {
                 .child(format!("{} is shown in the other group", name_of(&path))).child(ghost(t).child("Show Here"))
                 .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, _, window, cx| { w.editx_focus_group(i, window, cx); w.focus_active(window, cx); })).into_any_element(),
             Some(path) => {
-                shown.push(path.clone());
+                shown.push(path.clone()); let bar = self.disk_bar(t, &path, cx);
                 if !self.editors.docs.contains_key(&path) && !self.editors.views.contains_key(&path) && !self.editors.failed.contains(&path) { if self.tab_content(&path, window, cx).is_err() { self.editors.failed.insert(path.clone()); } }
                 let el = if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.file_body(t, &path, &st, |w, _, _| crate::ui::editor::editor_view(&st, w.saved.settings.font_size, &path), window, cx) }
                     else if let Some(v) = self.editors.views.get(&path).cloned() { self.file_view(t, &path, &v, cx) }
                     else { div().flex_1().flex().items_center().justify_center().text_color(t.fa).child(if self.editors.failed.contains(&path) { "This file cannot be shown" } else { "Opening…" }).into_any_element() };
-                div().flex_1().min_h_0().flex().flex_col().capture_any_mouse_down(cx.listener(move |w, _, window, cx| w.editx_focus_group(i, window, cx))).child(el).into_any_element()
+                div().flex_1().min_h_0().flex().flex_col().capture_any_mouse_down(cx.listener(move |w, _, window, cx| w.editx_focus_group(i, window, cx))).children(bar).child(el).into_any_element()
             }
         };
         a = a.child(body);
@@ -522,7 +498,7 @@ impl Workspace {
     }
 }
 
-/// A file's text where it is (this Mac, or the other machine), at most 5 MB; None when it cannot be read.
+/// A file's text where it is (this machine, or the other one), up to 5 MB; None when it cannot be read.
 fn read_text(path: &str) -> Option<String> {
     if crate::core::remote::is_remote(path) { return crate::core::remote::text_get(path).ok().flatten() }
     crate::core::fsx::read_file(std::path::Path::new(path)).ok()

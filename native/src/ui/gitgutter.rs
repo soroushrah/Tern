@@ -85,7 +85,12 @@ pub fn hunk_at(hunks: &[Hunk], row: usize) -> Option<usize> {
     hunks.iter().position(|h| if h.kind == Kind::Deleted { row == h.start || row + 1 == h.start } else { row >= h.start && row < h.start + h.len })
 }
 
+
 impl Workspace {
+    /// The editor's list of quick fixes is open and has the keyboard.
+    fn fixes_open(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.project().and_then(|p| self.editors.docs.get(p.active.as_ref()?)).map(|d| d.state.read(cx)).is_some_and(|s| gpui_kit::Focusable::focus_handle(s, cx).is_focused(window) && s.code_action_menu_state().open)
+    }
     /// Once at start: the snippet keys (Tab, ⇧Tab, Esc in a snippet; Tab after a prefix).
     pub fn gx_install(&mut self, cx: &mut Context<Self>) {
         if self.gx.installed { return }
@@ -94,23 +99,17 @@ impl Workspace {
         let weak = cx.weak_entity();
         cx.intercept_keystrokes(move |ev, window, cx| {
             let k = &ev.keystroke; let m = &k.modifiers;
-            // (0.9.1 review) Enter in the editor's quick-fix or completion list: gpui-component's lists let the key go
-            // on after choosing, so it was also typed as a new line (a quick fix then applied to the wrong text, or,
-            // now, was refused as made for an older text; a completion got a new line after it). The key is taken
-            // here and only the list's Enter action is sent.
-            // (0.14.0) Enter or Tab in a database console's completion list: its choice
-            if (k.key == "enter" || k.key == "tab") && !(m.platform || m.control || m.alt || m.shift) {
-                if let Some(ws) = weak.upgrade() { if ws.read(cx).db_list_open(window, cx) { cx.stop_propagation(); window.dispatch_action(Box::new(gpui_component::input::Enter { secondary: false, shift: false }), cx); return } }
-            }
-            if k.key == "enter" && !(m.platform || m.control || m.alt || m.shift) {
-                let Some(ws) = weak.upgrade() else { return };
-                let open = { let w = ws.read(cx); w.project().and_then(|p| p.active.clone()).and_then(|p| w.editors.docs.get(&p).map(|d| d.state.clone())) }
-                    .is_some_and(|st| { let s = st.read(cx); s.code_action_menu_state().open || s.completion_menu_state().open });
-                if open { cx.stop_propagation(); window.dispatch_action(Box::new(gpui_component::input::Enter { secondary: false, shift: false }), cx); }
-                return
-            }
-            if !(k.key == "tab" || k.key == "escape") || m.platform || m.control || m.alt { return }
+            // The suggestion list (ui/suggestui.rs) takes its keys first. (0.9.1 review) The quick-fix list of gpui-component
+            // lets Enter go on after choosing, so it was also typed; it is taken here and only the list's action is sent.
+            let plain = !(m.platform || m.control || m.alt || m.shift);
             let Some(ws) = weak.upgrade() else { return };
+            if !(m.platform || m.control || m.alt) && k.key_char.as_deref() == Some(")") && ws.update(cx, |w, cx| w.sug_over(window, cx)) { cx.stop_propagation(); return }
+            if plain && matches!(k.key.as_str(), "enter" | "tab" | "escape" | "up" | "down" | "pageup" | "pagedown") {
+                if ws.update(cx, |w, cx| w.sug_key(&k.key, window, cx)) { cx.stop_propagation(); return }
+                if k.key == "enter" { if ws.read(cx).fixes_open(window, cx) { cx.stop_propagation(); window.dispatch_action(Box::new(gpui_component::input::Enter { secondary: false, shift: false }), cx); } return }
+            }
+            if plain && k.key == "escape" && ws.update(cx, |w, cx| w.over_esc(window, cx)) { cx.stop_propagation(); return }
+            if !(k.key == "tab" || k.key == "escape") || m.platform || m.control || m.alt { return }
             if ws.read(cx).key_rec.is_some() { return }
             let (key, shift) = (k.key.clone(), m.shift);
             if ws.update(cx, |w, cx| w.snip_key(&key, shift, window, cx)) { cx.stop_propagation(); }
@@ -125,7 +124,7 @@ impl Workspace {
         self.gx_mark_stale();
         if self.center != Center::Editor && self.center != Center::Review { return }
         let Some(path) = self.project().and_then(|p| p.active.clone()) else { return };
-        let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) else { return };
+        let Some(st) = self.editors.docs.get(&path).filter(|d| !d.large).map(|d| d.state.clone()) else { return };
         let fresh = self.gx.docs.get(&path).is_some_and(|d| d.state == st.downgrade());
         if !fresh { self.gx_attach(&path, &st, cx); }
         if self.gx.docs.get(&path).is_some_and(|d| d.stale && !d.busy) { if let Some(d) = self.gx.docs.get_mut(&path) { d.stale = false; } self.gx_refresh(&path, cx); }
@@ -156,7 +155,6 @@ impl Workspace {
     fn gx_changed(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(d) = self.gx.docs.get_mut(path) else { return };
         d.ver += 1; let g = d.ver; let p = path.to_string();
-        self.snip_changed(path, cx);
         cx.spawn(async move |w, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(DEBOUNCE_MS)).await;
             let _ = w.update(cx, |w, cx| { if w.gx.docs.get(&p).is_some_and(|d| d.ver == g) { w.gx_refresh(&p, cx); if w.gx.blame_on.contains(&p) { w.gx_blame_fetch(&p, cx); } } });
@@ -520,7 +518,7 @@ impl Workspace {
         let list: AnyElement = match &h.list {
             None => div().p(px(14.)).text_color(t.mu).child("Reading the versions…").into_any_element(),
             Some(Err(e)) => div().p(px(14.)).text_color(t.mu).child(e.clone()).into_any_element(),
-            Some(Ok(l)) if l.is_empty() => div().p(px(14.)).text_color(t.mu).child("No versions yet. Tern keeps one each time the file is saved or changes on disk.").into_any_element(),
+            Some(Ok(l)) if l.is_empty() => div().p(px(14.)).text_color(t.mu).child(if self.editors.big.contains_key(&h.path) || self.editors.docs.get(&h.path).is_some_and(|d| d.state.read(cx).text().len() > crate::core::localhistory::MAX_FILE) { "No versions: only files up to 2 MB are kept." } else { "No versions yet. Tern keeps one each time the file is saved or changes on disk." }).into_any_element(),
             Some(Ok(l)) => { let tt = *t; let l: Vec<(Entry, bool)> = l.iter().map(|e| (e.clone(), h.sel.as_deref() == Some(e.id().as_str()))).collect();
               long_rows(SharedString::from(format!("lh-list:{}", h.path)), l, 46., move |_, i, (e, on), _, cx| {
                 let (t, id, on) = (&tt, e.id(), *on);

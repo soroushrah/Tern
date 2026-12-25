@@ -55,9 +55,9 @@ The Web panel shows web pages inside Tern (native macOS WebKit, Safari's engine)
 
 ## Find in page
 
-- ⌘F (Edit → "Find…") while a page is shown opens a find bar under the page bar: box "Find in page", ‹ (previous) and › (next), the count, and "Done".
-- It searches when you press Enter (next) or ⇧Enter (previous), or click ‹ / ›; the page selects and scrolls to the match, wrapping around. Before the first search the bar shows "Enter: next · ⇧Enter: previous"; then "No matches", "1 match" or "N matches" (matches in the page's visible text, upper / lower case ignored).
-- "Done" or Escape closes it.
+- ⌘F (Edit → "Find…") while a page is shown opens a find bar under the page bar: box "Find in page", the count, ↑ (previous) and ↓ (next), × (0.18.2: the same bar as in a chat and a Markdown preview).
+- It searches when you press Enter (next) or ⇧Enter (previous), or click ↑ / ↓; the page selects and scrolls to the match, wrapping around. After the first search the bar shows "No results", "1 match" or "N matches" (matches in the page's visible text, upper / lower case ignored).
+- × or Escape closes it.
 
 ## Keys and menus
 

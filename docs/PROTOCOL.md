@@ -49,7 +49,9 @@ Words never change meaning. Current words: `tolerant`, `caps`, `fs_changes`, `wr
 conversation), `machine_load` (it says its load and disk), `agents2` (runs and automations: the machine's queue, its
 automations and connectors), `auto2_set_on` (On / Off alone), `mcp_connectors` (0.13.0: connectors are plain MCP
 servers, added from a pasted entry; "Tell me while I am away" is a webhook; an automation can start when a session
-finishes). `server_auto` (the older automations of steps) is no longer said since 0.13.0; its calls are gone.
+finishes), `asks_installs` (0.18.2: the destination answers `installs`: it brings the general helpers itself and sets an offered tool up only after a person's yes; a
+device asks the person itself before it sends one without this word a request that could install an offered one). `big_files` (0.18.2: `big` and `big_save`).
+`server_auto` (the older automations of steps) is no longer said since 0.13.0; its calls are gone.
 
 ## Letting a device in
 
@@ -77,14 +79,14 @@ later ones are members (`tern-server devices` lists them; `tern-server role <dev
 | op | Fields | Answer |
 |---|---|---|
 | `ListDir` | `path` | the folder's entries, each `[name, path, is_dir]` |
-| `Read` | `path` | text (5 MB at most) or an error |
+| `Read` | `path` | text (5 MB at most; a larger file: the call `big`) or an error |
 | `Write` | `path`, `text`, `base` (optional `text_hash` of what the writer last saw) | ok; when the file changed meanwhile an error `conflict <hash there>`, `conflict gone` or `conflict not-text` |
 | `GitStatus` / `GitBranch` | `root` (`GitStatus`: optional `limit`, 0.15.0) | changed files / the branch. (0.15.0) `[path, code]` pairs from `git status -unormal`: a folder of new files is one entry ending in `/`; at most `limit` (else the machine's own "Git status limit"), then one entry `["\u0001more", "<total>"]` when there were more |
 | `GitShowHead` | `root`, `path` | the file as HEAD has it |
-| `Patch` | `root`, `a`, `b` | a unified diff (`a` against `b`, or HEAD against the files) |
+| `Patch` | `root`, `a`, `b` | a unified diff (`a` against `b`, or HEAD against the files). (0.18.2) A very large change of one file is cut: its last `@@` line then ends in `Too large to show whole: +N −M`, the real numbers |
 | `Review` | `root`, `act` (revert, reject, stage), `file`, `a`, `b`, `modified` | a sentence saying what was done |
 | `PtyOpen` | `tid`, `cwd`, `cmd`, `rows`, `cols`, `task_env`, … | a terminal; its output comes as `Ev` with `sid` = `tid`, `Bytes` |
-| `ProcOpen` | `tid`, `bin`, `args`, `cwd` | a program with pipes (a language server), same output |
+| `ProcOpen` | `tid`, `bin`, `args`, `cwd` | a program with pipes (a language server), same output; of Python's (`lsp-py-…`) also, as `Stderr`, the lines of its log that say how far it has read the project |
 | `PtyIn` / `PtyResize` | `tid`, `data` / `rows`, `cols` | ok |
 | `Start` | `sid`, `cwd`, `opts` (what the session wants: `mode`, `model`, `effort`, `resume`, `fork`, `add_dirs`, `db_tools`, `chrome`, `suggest`, and what it belongs to: `project`, `title`, `role`); `args` and `model` only for machines before 0.7.0 | starts Claude Code (stream-json): `{"started": true, "epoch": n}`, or attaches to it if running: `{"attached": true, "next": seq, "epoch": n}` |
 | `Send` | `sid`, `line` | a stream-json line to that Claude |
@@ -114,7 +116,11 @@ Paths are the destination's own (absolute). `text_hash(t)` = `"s1:" + hex(SHA-25
 - **Files and search:** `files`, `fs` (with `op`: walk, get, put, mkdir, remove, trash, …: copying and moving files), `fs_changes`, `index`, `search_text`, `text_get`, `text_put`,
   `open_target` {target, root, near, dirs, exact, tid} (0.18.0: what a clicked path means there) → {kind: file, dir, many or none, paths, line, col},
   `page_address` {path, root} (0.18.0: an HTML file's address on that machine's own localhost),
-  `json_patch` (RFC 7386 merge patch, plus `__tern_list` add/remove).
+  `json_patch` (RFC 7386 merge patch, plus `__tern_list` add/remove),
+  `big` {path, op} (0.18.2, a file over 5 MB, a part at a time): `look` → {size, stamp}, `fits` → whether an editor takes it, `page` {k} → 64 KB as
+  base64 with its first line's number, `line` {n} → where line n begins (null: still counted), `find` {q, a, b, back} and `all` {q, a, b, max} → matches
+  between two places (`who` and `id`: a newer search of the same view stops the older one),
+  `big_save` {id, at, text} … then {id, path, base, hash} (0.18.2: a large file is sent in pieces of 1 MB and written whole, with the checks of `Write`).
 - **Terminals:** `term_running` {tids} (0.18.1: what still runs in the asking device's terminals there, asked before
   they close) → for each, its programs' command lines (none: an idle shell, or it ended).
 - **Work with no window:** `srv_tabs`, `srv_tab_close`. Not calls (answered by the destination itself, for Claude):
@@ -142,12 +148,18 @@ Paths are the destination's own (absolute). `text_hash(t)` = `"s1:" + hex(SHA-25
   client shows each message it knows and skips a kind it does not (a newer machine may add kinds).
 - **The machine's health:** `machine` (load, processors, memory, the home folder's disk and `disk_low`, sessions
   running and working; on a Tern Server also `server`, `browser` and `browser_missing`).
-- **Claude's browser (0.7.1):** `browser_set` {on} (a Tern Server's owners: Playwright MCP with headless Chromium for
+- **Browser on the server (0.7.1):** `browser_set` {on} (a Tern Server's owners: Playwright MCP with headless Chromium for
   every session started there; the install goes on in the background and is announced in the projects' notices).
 - **The person:** `my_key` (their Claude API key, held in memory only), `my_zone` (their time zone), `usage`.
 - **The machine:** `health` (Claude Code installed, version, signed in), `update`, `run_info`, `shell`, `trust`,
   `claude_setup_put` (owners), `checkpoint_create` / `checkpoint_restore` / `checkpoint_files`, `commit`,
-  `lsp_server`, `db`, `dbstore`, `docker`, `tool_reply`.
+  `db`, `dbstore`, `docker`, `tool_reply`.
+- **The machine's tools for code:** `lsp_server` (which language helper a file has there), `lsp_folder` (the folder a file's helper
+  starts in), `lsp_langs` (the languages of a project), `lsp_source` (the code behind a place that only names types), `go_lint`
+  (golangci-lint for a saved file; a run over 15 s answers {job}, asked again with {job} until it is over), `runnable_spec` (what a ▶ in the editor runs), `dap` (the project's debug session: `op` state,
+  configs, start, stop, step…), `lsp_install` {group, root} (0.8.4: sets a helper up; a machine that `asks_installs` refuses what was
+  not agreed to), `installs` (0.18.2, the tools there; `do`: list, question, answer, allow, allowed (may this helper be set up now),
+  general (bring the general helpers), engine, start, state, cancel, remove, off).
 
 Each call's arguments and answer are in `host.rs` (`handle` and `call`); an unknown `f` answers an error.
 

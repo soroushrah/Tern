@@ -173,10 +173,13 @@ fn what_comes_in_the_background_is_shown(cx: &mut TestAppContext) {
     frame(cx, h);
     assert!(drawn("rail-review-n"), "the number of changed files");
     // a server's problems: in the editor
-    let diag = serde_json::from_value(json!([{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}, "severity": 1, "message": "no"}])).unwrap();
-    let b = builds(cx, h, |cx| change(cx, h, &ws, |w, _, cx| w.on_lsp(crate::core::lsp::Event::Diagnostics(crate::core::lsp::uri_of(&file), diag), cx)));
-    assert!(b.contains_key("Center"), "{b:?}");
+    let diag: Vec<lsp_types::Diagnostic> = serde_json::from_value(json!([{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}, "severity": 1, "message": "no"}])).unwrap();
+    let b = builds(cx, h, |cx| change(cx, h, &ws, |w, _, cx| { w.lsp.set_diags(&file, &format!("{root}::py"), diag); w.on_lsp(crate::core::lsp::Event::Diagnostics(crate::core::lsp::uri_of(&file), vec![]), cx) }));
+    assert!(b.contains_key("Center") && b.contains_key("Status") && !b.contains_key("Tree"), "{b:?}");
     frame(cx, h);
+    // (0.18.2) the same ones again, as after most keys: nothing is drawn
+    let b = builds(cx, h, |cx| change(cx, h, &ws, |w, _, cx| w.on_lsp(crate::core::lsp::Event::Diagnostics(crate::core::lsp::uri_of(&file), vec![]), cx)));
+    assert!(b.is_empty(), "{b:?}");
     // a file made outside Tern, and the open one changed there
     std::fs::write(format!("{root}/made.py"), "x = 1\n").unwrap(); std::fs::write(&file, "def b():\n    return 2\n").unwrap();
     let b = builds(cx, h, |cx| change(cx, h, &ws, |w, _, cx| w.fs_apply(&root, &[format!("{root}/made.py"), file.clone()], false, false, cx)));
@@ -521,8 +524,8 @@ fn a_long_list_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
     wheel(cx, first, -200_000.); assert!(drawn("rvf-new699.txt"), "the wheel goes to the last one");
     // (its changes are read from the click on, not from the next frame)
     cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| {
-        let review = crate::ui::shell::Center::Review; w.toggle_view(review, cx); w.review_nonce += 1; let n = w.remote.patches.len();
-        w.toggle_view(review, cx); assert_eq!(w.remote.patches.len(), n + 1, "read at once");
+        let review = crate::ui::shell::Center::Review; w.toggle_view(review, cx); w.review_nonce += 1; assert!(w.remote.patches.values().all(|p| p.is_some()));
+        w.toggle_view(review, cx); assert!(w.remote.patches.values().any(|p| p.is_none()), "read at once");
     })).unwrap();
     // Commit
     change(cx, h, &ws, |w, window, cx| w.open_overlay("commit", window, cx));

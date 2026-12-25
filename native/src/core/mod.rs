@@ -3,6 +3,7 @@ pub mod session;
 pub mod store;
 pub mod chatstore;
 pub mod fsx;
+pub mod bigfile;
 pub mod engine;
 pub mod files;
 pub mod import;
@@ -38,6 +39,7 @@ pub mod xfer;
 pub mod downloads;
 pub mod manual;
 pub mod memo;
+#[cfg(target_os = "macos")] pub mod mem;
 pub mod msgs;
 pub mod models;
 /// (0.13.0) recent projects, here and on machines
@@ -61,6 +63,13 @@ pub mod symscan;
 pub mod outline;
 pub mod resolve;
 pub mod lsp_recipes;
+pub mod lsp_state;
+pub mod lsp_ask;
+pub mod lsp_project;
+pub mod lsp_edit;
+pub mod installs;
+pub mod still; // (0.18.2) a look at a tool (its version) downloads nothing
+pub mod golint;
 pub mod textfind;
 pub mod indent;
 pub mod editx;
@@ -70,10 +79,13 @@ pub mod gitlines;
 pub mod gitstat;
 pub mod localhistory;
 pub mod snippets;
+pub mod suggest;
+pub mod semantic;
 pub mod server;
 pub mod server_svc;
 pub mod serversetup;
 pub mod browser;
+pub mod codeacts;
 pub mod codespaces;
 pub mod github;
 // (0.9.1) debugging: the DAP client and sessions (dap.rs), the debuggers and launch configurations (dap_adapters.rs)
@@ -83,3 +95,4 @@ pub mod dap_adapters;
 // Go imports and Rust modules to their files without a language server (langnav.rs)
 pub mod runnables;
 pub mod langnav;
+pub mod mention;

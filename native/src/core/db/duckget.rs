@@ -1,4 +1,4 @@
-//! (0.15.0) DuckDB's engine, downloaded the first time a DuckDB connection is used on this machine (bundling it would
+//! (0.15.0) DuckDB's engine, downloaded once the person says yes to it (core/installs.rs) on this machine (bundling it would
 //! add about 60 MB per architecture to the app, and building it a C++ compile): DuckDB's official shared library for
 //! this OS and architecture, from DuckDB's GitHub release, checked against the SHA-256 written below, kept in
 //! `~/.tern/duckdb/<version>/` and loaded at run time through DuckDB's C API (as Tern downloads Oracle's Instant Client). Once there it works offline. A Tern Server downloads its own (Linux).
@@ -6,6 +6,7 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use crate::core::installs::remove_folder;
 
 /// The DuckDB release Tern uses: one version, pinned with its files' checksums. To move to a newer one, take each
 /// file's `digest` from GitHub's API (`gh api repos/duckdb/duckdb/releases/tags/v<version>`), and run the tests with
@@ -37,18 +38,32 @@ fn home_dir() -> PathBuf { PathBuf::from(crate::core::lsp_recipes::home()).join(
 /// The library to load: TERN_DUCKDB_LIB when set (a DuckDB library of your own, or the tests'), else Tern's copy.
 fn lib_path() -> Result<PathBuf, String> {
     if let Some(p) = std::env::var_os("TERN_DUCKDB_LIB").filter(|p| !p.is_empty()) { return Ok(PathBuf::from(p)) }
-    Ok(home_dir().join(asset()?.lib))
+    let a = asset()?;
+    // (0.18.2) an older version stays in use until the person says yes to the new one
+    Ok(if complete_in(&home_dir(), a) { home_dir() } else { older().unwrap_or_else(home_dir) }.join(a.lib))
 }
 /// DuckDB's engine is here, complete (or loaded already).
 pub fn installed() -> bool {
     if LIB.lock().unwrap().is_some() { return true }
-    std::env::var_os("TERN_DUCKDB_LIB").is_some_and(|p| Path::new(&p).is_file()) || asset().is_ok_and(|a| complete_in(&home_dir(), a))
+    std::env::var_os("TERN_DUCKDB_LIB").is_some_and(|p| Path::new(&p).is_file()) || downloaded()
 }
+/// Tern's own copy is here: the version it wants, or an older one.
+pub fn downloaded() -> bool { asset().is_ok_and(|a| complete_in(&home_dir(), a)) || older().is_some() }
+/// The newest older version Tern downloaded that is still here, whole.
+fn older() -> Option<PathBuf> { older_in(home_dir().parent()?, asset().ok()?) }
+fn older_in(all: &Path, a: &Asset) -> Option<PathBuf> {
+    let num = |p: &Path| -> Vec<u32> { p.file_name().unwrap_or_default().to_string_lossy().split('.').filter_map(|x| x.parse().ok()).collect() };
+    std::fs::read_dir(all).ok()?.flatten().map(|e| e.path()).filter(|p| num(p).len() == 3 && complete_in(p, a)).max_by_key(|p| num(p))
+}
+/// The version that is used here.
+pub fn version_here() -> Option<String> { let a = asset().ok()?; if complete_in(&home_dir(), a) { return Some(VERSION.into()) } Some(older()?.file_name()?.to_string_lossy().into_owned()) }
+/// Tern's copies off this machine (one a connection has loaded goes on until Tern ends).
+pub fn remove() -> Result<(), String> { remove_folder(home_dir().parent().ok_or("no folder for DuckDB")?) }
 fn complete_in(dir: &Path, a: &Asset) -> bool { dir.join(COMPLETE).is_file() && dir.join(a.lib).is_file() }
 
 /// Download, check and unpack DuckDB's engine for this system into `~/.tern/duckdb/<version>/`.
-pub fn install(step: &dyn Fn(&str)) -> Result<(), String> {
-    install_into(&home_dir(), asset()?, &std::sync::atomic::AtomicBool::new(false), step)
+pub fn install(cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
+    install_into(&home_dir(), asset()?, cancel, step)
 }
 /// The same into `dir`, from `a`: the archive is fetched and checked beside `dir`, its library unpacked into a new
 /// folder beside it, marked complete, and only then put in place of `dir`; anything that fails leaves nothing behind

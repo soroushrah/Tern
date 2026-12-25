@@ -330,6 +330,14 @@ impl Host {
     pub fn disconnect_all(&self) { for (_, (_, _, conn)) in self.inner.guests.lock().unwrap().iter() { conn.close(2u32.into(), b"off"); } }
 }
 
+/// What a request is answered with. (0.18.2) A tool that is missing here is offered by a Tern that asks before it installs
+/// (`installs::wanted`); an older one there has no such question, and no such place in its Settings.
+fn answer(inner: &Inner, no: u64, id: u64, r: Result<serde_json::Value, String>) -> Msg {
+    let e = match r { Ok(v) => return Msg::Resp { id, ok: Some(v), err: None }, Err(e) => e };
+    let asks = || inner.peer_caps.lock().unwrap().get(&no).is_some_and(|c| c.iter().any(|c| c == "asks_installs"));
+    let e = match crate::core::installs::wanted(&e) { Some(p) if !asks() => format!("{} is not installed on this machine. Update Tern on this device to install it", p.label), _ => e };
+    Msg::Resp { id, ok: None, err: Some(e) }
+}
 async fn serve(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
     let guest = conn.remote_id().to_string();
     // a peer that opens no stream (or says nothing) is closed after the hello time
@@ -366,14 +374,12 @@ async fn serve(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
         // a session's start, stop, messages and attach are done in the order they came (a stop and the start that
         // follows it must not swap); they are quick. Everything else runs on its own.
         if matches!(op, Op::Start { .. } | Op::Stop { .. } | Op::Send { .. } | Op::Attach { .. }) {
-            let r = handle(&inner, &guest, no, &tx, op).await;
-            let _ = tx.send(match r { Ok(v) => Msg::Resp { id, ok: Some(v), err: None }, Err(e) => Msg::Resp { id, ok: None, err: Some(e) } });
+            let _ = tx.send(answer(&inner, no, id, handle(&inner, &guest, no, &tx, op).await));
             continue
         }
         let (inner, tx, guest) = (inner.clone(), tx.clone(), guest.clone());
         tokio::spawn(async move {
-            let r = handle(&inner, &guest, no, &tx, op).await;
-            let _ = tx.send(match r { Ok(v) => Msg::Resp { id, ok: Some(v), err: None }, Err(e) => Msg::Resp { id, ok: None, err: Some(e) } });
+            let _ = tx.send(answer(&inner, no, id, handle(&inner, &guest, no, &tx, op).await));
         });
     }
     // gone: its sessions keep running, their output is kept for when it comes back
@@ -501,7 +507,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::GitStatus { root, limit } => json!(blocking(move || Ok(crate::core::gitstat::status_list(&root, limit.unwrap_or_else(crate::core::gitstat::limit)))).await?),
         Op::GitBranch { root } => json!(blocking(move || Ok(fsx::git_branch(&root))).await?),
         Op::GitShowHead { root, path } => json!(blocking(move || Ok(fsx::git_show_head(&root, &path))).await?),
-        Op::Patch { root, a, b } => json!(blocking(move || Ok(match a { Some(a) => crate::core::review::patch_for(&root, Some(&crate::core::review::ReviewReq { title: String::new(), cwd: root.clone(), a, b, files: vec![], wt_sid: None })), None => crate::core::review::patch_for(&root, None) })).await?),
+        Op::Patch { root, a, b } => json!(blocking(move || match a { Some(a) => crate::core::review::patch_for(&root, Some(&crate::core::review::ReviewReq { title: String::new(), cwd: root.clone(), a, b, files: vec![], wt_sid: None })), None => crate::core::review::patch_for(&root, None) }).await?),
         Op::Review { root, act, file, a, b, modified } => json!(blocking(move || if act == "revert" { crate::core::review::revert_lines(&root, &file, a, b, modified).map(|n| format!("Reverted {n} change{}", if n == 1 { "" } else { "s" })) } else { crate::core::review::file_act(&root, &file, &act) }).await?),
         Op::Start { sid, args, cwd, model, opts } => {
             // typed (0.7.0): this machine builds Claude's arguments from what the session wants, and keeps that
@@ -538,7 +544,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let typed = opts.is_some();
             let model = match &opts { Some(o) => o.model.clone(), _ => model };
             let args = match &opts { Some(o) => { let mut a = crate::core::engine::spec_args(o, &sid, &own_exe()); if !o.db_tools && (known.as_ref().is_some_and(|e| run_role(&e.role)) || run_role(&o.role)) { a.retain(|x| x != "--allow-dangerously-skip-permissions"); } a } None => args };
-            // Claude's browser here (0.7.1), when this machine has it on
+            // the browser on the server (0.7.1), when this machine has it on
             let args = if crate::core::browser::enabled() && crate::core::browser::installed() && !sid.contains('~') { crate::core::browser::with_browser(args) } else { args };
             // one start at a time (two devices writing into a stopped session start one Claude)
             let _one = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -630,23 +636,23 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         // how this machine is doing (0.7.0): load, memory, disk; devices show it, and warn before the disk is full
         Op::Call { f, .. } if f == "machine" => { let i2 = inner.clone(); json!(blocking(move || Ok(machine_load(&i2))).await?) }
-        // Claude's browser on this server (0.7.1): owners turn it on or off from a device; the install runs here
+        // the browser on this server (0.7.1): owners turn it on or off from a device; it is set up here
         Op::Call { f, args } if f == "browser_set" => {
-            if !inner.cfg.lock().unwrap().server { return Err("Claude's browser is a Tern Server's setting".into()) }
-            if !is_owner(inner, guest) && !inner.cfg.lock().unwrap().team.members_switches { return Err("Only the server's owner can change Claude's browser".into()) }
+            if !inner.cfg.lock().unwrap().server { return Err("The browser on the server is a Tern Server's setting".into()) }
+            if !is_owner(inner, guest) && !inner.cfg.lock().unwrap().team.members_switches { return Err("Only the server's owner can change the browser on the server".into()) }
             let on = args["on"].as_bool().unwrap_or(true);
-            // installing takes a minute or more: it goes on here, and every project's people hear when it is ready
+            // setting it up takes a minute or more: it goes on here, and every project's people hear when it is ready
             if on && !crate::core::browser::installed() {
-                if !crate::core::browser::have_npx() { return Err("Node.js (npx) is not installed on this server: install Node.js 18 or newer there, then try again".into()) }
+                if let Err(e) = blocking(|| Ok::<_, String>(crate::core::browser::node_ok())).await? { return Err(format!("On this server: {e}")) }
                 let i2 = inner.clone();
                 std::thread::spawn(move || {
                     let r = crate::core::server::set_browser(true, |_| {});
-                    let (title, text) = match r { Ok(m) => (format!("Claude's browser is ready on {}", i2.name), m), Err(e) => (format!("Claude's browser could not be installed on {}", i2.name), e) };
+                    let (title, text) = match r { Ok(m) => (format!("The browser on the server is ready on {}", i2.name), m), Err(e) => (format!("The browser on the server could not be installed on {}", i2.name), e) };
                     let roots: std::collections::BTreeSet<String> = reg_load(&i2.dir).into_iter().map(|e| if e.project.is_empty() { e.cwd } else { e.project }).collect();
                     if roots.is_empty() { notify_ui(&i2, &title, &text); }
-                    for r in roots { super::serverteam::notice_root(&i2, &r, &title, &text, ""); }
+                    for r in roots { super::serverteam::notice(&i2, &r, &title, &text, ""); }
                 });
-                json!("Installing Chromium for Claude there (a minute or two): you get a notice when the browser is ready")
+                json!("Installing Chromium there (a minute or two): you get a notice when the browser is ready")
             } else { json!(blocking(move || crate::core::server::set_browser(on, |_| {})).await?) }
         }
         // (0.8.2) connectors and automations: cards from anywhere become runs; results go back through the outbox
@@ -995,6 +1001,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             (inner.ui)(HostEv::UpdateWanted { name }); json!("started")
         }
         // (0.8.2) Find / Replace in Files: a device's searches and undos are its own
+        Op::Call { f, args } if crate::core::lsp_edit::HOST_CALLS.contains(&f.as_str()) => { let g = guest.to_string(); blocking(move || crate::core::lsp_edit::host_call(&g, &f, &args)).await? }
         Op::Call { f, args } if crate::core::textfind::HOST_CALLS.contains(&f.as_str()) => { let g = guest.to_string(); blocking(move || crate::core::textfind::host_call(&g, &f, &args)).await? }
         // (0.8.4) the memory of a device's language servers here (`ps` of each process)
         Op::Call { f, args } if f == "proc_rss" => {
@@ -1379,7 +1386,7 @@ pub const VIEWER_NO: &str = "You can open and watch here (viewer). Ask the serve
 fn viewer_may(op: &Op) -> bool {
     match op {
         Op::Ping | Op::ListDir { .. } | Op::Read { .. } | Op::GitStatus { .. } | Op::GitBranch { .. } | Op::GitShowHead { .. } | Op::Patch { .. } | Op::Attach { .. } => true,
-        Op::Call { f, .. } => ["sessions", "conversation", "machine", "my_zone", "usage", "team_state", "history", "transcript", "files", "index", "open_target", "search_text", "outline", "health", "claude_info", "fs_changes", "proc_rss", "auto2_list", "agents_list", "srv_tabs", "tools", "team", "my_account"].contains(&f.as_str()),
+        Op::Call { f, .. } => ["sessions", "conversation", "machine", "my_zone", "usage", "team_state", "history", "transcript", "files", "index", "open_target", "search_text", "outline", "health", "claude_info", "fs_changes", "proc_rss", "auto2_list", "agents_list", "srv_tabs", "tools", "team", "my_account", "big"].contains(&f.as_str()),
         _ => false,
     }
 }
@@ -1529,7 +1536,7 @@ pub(crate) fn start_session(inner: &Arc<Inner>, sid: &str) -> Result<(), String>
     let run = e.role == "run" || e.role == "review";
     if run { args.retain(|a| a != "--allow-dangerously-skip-permissions"); } else { args.extend(crate::core::db::mcp::session_args(&own_exe(), false, sid)); }
     args.extend(e.extra.iter().cloned());
-    // Claude's browser here also for sessions the machine starts itself (automations, team tasks): no laptop needed
+    // the browser on the server also for sessions the machine starts itself (automations, team tasks): no laptop needed
     if crate::core::browser::enabled() && crate::core::browser::installed() { args = crate::core::browser::with_browser(args); }
     let (tx, _) = mpsc::unbounded_channel::<Msg>();
     // (0.9.10) its project's own account when it had one, else the machine's choice for its device; (0.10.0) the choice
@@ -1878,6 +1885,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         let mut note: Option<(u64, String, bool)> = None;
         let mut answered_here = false;
         let mut turn_end: Option<(bool, bool)> = None;
+        let mut goes_on = false;
         let mut turn = TurnDone::default();
         let ended = matches!(ev, SessEv::Exited(_));
         let mut waiting_alone: Option<String> = None;
@@ -1891,16 +1899,19 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
                 for e in crate::core::claude::parse(l, &cwd) {
                     if let crate::core::claude::Ev::Blocks { touched, .. } = &e { for f in touched { if !s.touched.contains(f) { s.touched.push(f.clone()); } } }
                     if let crate::core::claude::Ev::Result { error, interrupted, .. } = &e { turn_end = Some((*error, *interrupted)); }
+                    let interrupted = matches!(&e, crate::core::claude::Ev::Result { interrupted: true, .. });
                     // (0.15.0) the plan windows of its account: kept here, the machine that runs it (any device asks)
                     if let crate::core::claude::Ev::Rate { five, week } = &e { rates.push((s.acct.clone(), crate::core::usage::Seen { five: five.clone(), week: week.clone(), at: now })); }
                     let c = s.convo.get_or_insert_with(Default::default);
                     let before = c.cost;
                     crate::core::session::reduce(c, e, now);
+                    // (0.18.2) interrupted to read a message that waits: Claude goes on with it, and so does its task
+                    goes_on = !c.waits.is_empty(); if interrupted && goes_on { turn_end = None; }
                     if c.cost > before { cost_now += c.cost - before; }
                     if c.msgs.len() > 600 { let n = c.msgs.len() - 400; c.msgs.drop_first(n); }
                 }
             }
-            if ours && l.contains("\"type\":\"result\"") { s.busy = false; }
+            if ours && l.contains("\"type\":\"result\"") { s.busy = goes_on; }
             if ours && super::proto::turn_line(l) { s.rev += 1; s.mark = seq; note = Some((s.rev, String::new(), l.contains("\"type\":\"result\""))); }
             if ours && l.contains("\"subtype\":\"init\"") { if let Some(id) = serde_json::from_str::<serde_json::Value>(l).ok().and_then(|j| j["session_id"].as_str().map(String::from)) { note = Some((s.rev, id, true)); } }
             // a question Claude waits on: shown to a device that joins later, until someone answers
@@ -2090,6 +2101,11 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         "transcript" => json!(fit_transcript(files::transcript(&s("root"), &s("id")))),
         "rewind" => json!(files::rewind(&s("root"), &s("id"), a["keep"].as_u64().unwrap_or(0) as usize)?),
         "slash" => json!(files::slash(&s("root"))),
+        // (0.18.2) files over 5 MB: what of one is shown (core/bigfile.rs), and its saves
+        "big" => crate::core::bigfile::serve(a)?,
+        "big_save" if a["hash"].is_null() => crate::core::bigfile::serve_piece(a)?,
+        "big_save" => { let (p, base) = (s("path"), a["base"].as_str()); let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner());
+            let text = crate::core::bigfile::take_pieces(&s("id"), &s("hash"))?; may_write(&p, &text, base)?; crate::core::fsx::write_file(&p, &text)?; crate::core::localhistory::snapshot_later(&p, Some(text), "Saved", ""); crate::core::bigfile::serve(&json!({"op": "look", "path": p}))? }
         "shell" => json!(files::shell_exec(&s("cwd"), &s("cmd"))?),
         // a settings or memory file (Claude's, on this machine): none is no error; at most 4 MB
         "text_get" => { let p = s("path"); let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner());
@@ -2135,23 +2151,29 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         "checkpoint_create" => json!(files::agents::checkpoint_create(s("cwd"), s("label"))),
         "checkpoint_restore" => json!(files::agents::checkpoint_restore(s("cwd"), s("sha"))?),
         "checkpoint_files" => json!(files::agents::checkpoint_files(s("cwd"), s("before"), a["after"].as_str().map(str::to_string))?),
-        "lsp_server" => { let (lang, root) = (s("lang"), s("root")); let st = crate::core::lsp_recipes::find(&lang, &root, &s("java_home"))?; json!([st.bin, st.args, st.init, st.settings, st.note, st.rt]) }
+        "lsp_server" => { let (lang, root) = (s("lang"), s("root")); let top = Some(s("top")).filter(|t| root.starts_with(t.as_str()) && !t.is_empty()).unwrap_or(root.clone()); let st = crate::core::lsp_recipes::find_under(&lang, &top, &root, &s("java_home"), &crate::core::lsp_recipes::servers_dir(), &crate::core::lsp_recipes::login_path())?; json!([st.bin, st.args, st.init, st.settings, st.note, st.rt]) }
         // (0.9.1) the runtimes the project's helpers would use now (a choice changed: the window offers a restart)
         "lsp_runtime" => { let root = s("root"); let groups: Vec<String> = serde_json::from_value(a["groups"].clone()).unwrap_or_default();
             json!(groups.iter().map(|g| (g.clone(), crate::core::lsp_recipes::runtime_choice(&root, g).map(|(k, v)| { let l = crate::core::lsp_recipes::runtime_label(&k, v.as_deref()); (k, v, l) }))).collect::<std::collections::HashMap<_, _>>()) }
         // (0.8.4) language helpers set up here, Laravel LSP for this machine's Laravel projects, Settings' list
-        "lsp_extras" => json!(crate::core::lsp_recipes::extra_groups(&s("root"), &s("path"))),
+        "lsp_folder" => json!(crate::core::lsp_project::folder_here(&s("group"), &s("root"), &s("path"))),
+        "lsp_langs" => json!(crate::core::lsp_project::langs_here(&s("root"))),
+        "lsp_extras" => json!(crate::core::lsp_recipes::extra_groups_here(&s("root"), &s("path"))),
         // whether the project has a formatter of its own here (else Reformat Code uses the language helper)
         // (0.9.1) what a ▶ of the editor's gutter runs here (a test, a program): its command and debug configuration
         "runnable_spec" => crate::core::runnables::host_call(a)?,
+        "go_lint" => crate::core::golint::host_call(a)?,
         "formatter_here" => json!(files::formatters::formatter_for(std::path::Path::new(&s("root")), std::path::Path::new(&s("path"))).map(|x| x.0)),
-        "lsp_install" => json!(crate::core::lsp_recipes::install_start(&s("group"))?),
+        "lsp_install" => json!(crate::core::lsp_recipes::install_start(&s("group"), &s("root"))?),
+        // (0.18.2) the tools of this machine: what is here, the question, the person's answer (core/installs.rs)
+        "installs" => crate::core::installs::host_call(a)?,
         "lsp_install_state" => json!(crate::core::lsp_recipes::install_state(&s("group"))),
         "lsp_install_cancel" => { if b("force") { crate::core::lsp_recipes::install_cancel_now(&s("group")); } else { crate::core::lsp_recipes::install_cancel(&s("group")); } json!(true) }
         "lsp_report" => crate::core::lsp_recipes::report(&s("root"), &s("java_home")),
         // ⌘-click without a server (Composer's rules, imports) and a file's structure, read here
         "lsp_resolve" => { let (root, path) = (s("root"), s("path")); let text = a["text"].as_str().map(str::to_string).or_else(|| std::fs::read_to_string(&path).ok()).unwrap_or_default();
             json!(crate::core::resolve::at(&root, &path, &text, a["line"].as_u64().unwrap_or(0) as u32, a["col"].as_u64().unwrap_or(0) as u32)) }
+        "lsp_source" => json!(crate::core::lsp_files::in_code_here(&s("root"), serde_json::from_value(a["places"].clone()).unwrap_or_default())),
         "outline" => json!(crate::core::outline::outline_kept(&s("path"), a["text"].as_str())?),
         // (0.9.1) a file's structure after an edit of the unsaved text this machine was given (only the edit comes)
         "outline_edit" => json!(crate::core::outline::outline_edit(&s("path"), &s("base"), a["start"].as_u64().unwrap_or(0) as usize, a["end"].as_u64().unwrap_or(0) as usize, a["text"].as_str().unwrap_or(""))?),
@@ -2189,6 +2211,7 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
             let ask: crate::core::findex::Ask = serde_json::from_value(a["ask"].clone()).unwrap_or_default(); crate::core::findex::rank(&root, crate::core::findex::Scope::from_args(a), &ask) }
         // (0.8.2) Find / Replace in Files run here, read page by page
         // (this machine's own callers; a device's calls are answered in `handle`, as that device)
+        f if crate::core::lsp_edit::HOST_CALLS.contains(&f) => crate::core::lsp_edit::host_call("", f, a)?,
         f if crate::core::textfind::HOST_CALLS.contains(&f) => crate::core::textfind::host_call("", f, a)?,
         // (0.9.1) the editor's change bars, staging a change, blame; Local History; the project's snippets (done here)
         f if crate::core::gitlines::HOST_CALLS.contains(&f) => crate::core::gitlines::host_call(a)?,
@@ -2207,7 +2230,9 @@ fn spawn_proc(inner: &Arc<Inner>, key: &str, tid: &str, bin: &str, args: &[Strin
     // (a language server: the login shell's PATH, so a Node-script server finds node from nvm or brew)
     // (0.8.5: with the project's chosen runtimes first, Node for npm-based helpers)
     let path_env = if tid.starts_with("proc:lsp-") { crate::core::runtimes::path_with(cwd, &crate::core::lsp_recipes::login_path()) } else { crate::backend::extras::full_path() };
-    let mut child = Command::new(bin).args(args).current_dir(cwd).env("PATH", path_env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    // (Python's says in what it writes as errors when it has read the project: only those lines go to the guest)
+    let tells = tid.starts_with("proc:lsp-py-");
+    let mut child = Command::new(bin).args(args).current_dir(cwd).env("PATH", path_env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if tells { Stdio::piped() } else { Stdio::null() }).spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
     let mut out = child.stdout.take().ok_or("no output")?;
     // a language server of the guest's project (`proc:lsp-<group>-…`): told about changes on this disk here, once
@@ -2232,6 +2257,9 @@ fn spawn_proc(inner: &Arc<Inner>, key: &str, tid: &str, bin: &str, args: &[Strin
         fan_out(s, &tid2, seq, &ev, None);
         keep(s, seq, ev);
     };
+    let push = Arc::new(push);
+    if let Some(e) = child.stderr.take() { let push = push.clone(); std::thread::spawn(move || { use std::io::BufRead; let mut r = std::io::BufReader::new(e); let mut l = vec![];
+        loop { l.clear(); match (&mut r).take(64 << 10).read_until(b'\n', &mut l) { Ok(n) if n > 0 => {} _ => return } let l = String::from_utf8_lossy(&l); if crate::core::lsp_state::reads_line(&l).is_some() { push(SessEv::Stderr(l.trim_end().to_string())); } } }); }
     std::thread::spawn(move || {
         use base64::Engine;
         let mut buf = [0u8; 32768];

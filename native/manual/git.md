@@ -52,18 +52,18 @@ Tern keeps versions of every file of a project, git or not, on the machine that 
 - every save (from the editor, from any device for a remote project), and every change Tern notices on disk (Claude, git, another app; while the project is shown or watched), each source named: "Saved", "Changed on disk". A file changed on disk again and again is kept at most once per 30 seconds (its state at the end of that time). A change on disk of a file listed in `.gitignore` (the project's `.gitignore` files and `.git/info/exclude`) is kept only when the file was saved in Tern before;
 - labels for big moments: "Before Replace in Files" (each file Replace in Files changes, before it is written), "Before Claude's edit" (the file as it was when Claude's Edit / Write tool call arrived; best effort, the copy is made a moment later), "Before revert" (the editor's text before a version was put back).
 - One copy per content (deduplicated by hash), compressed, in Tern's own folder (`~/.tern/native/history/` on that machine, per project), kept 30 days and at most 100 MB per project (the oldest go as soon as a new version passes 100 MB). Never kept: files over 2 MB, binary files, secrets and logs (`.env*`, `*.key`, `*.pem`, `id_rsa`-style keys, `credentials`, `auth.json`, `*.log`), and folders such as .git, node_modules, vendor, target, dist, build, cache, storage, logs and tmp.
-"Show Local History" (Git menu, Find Action) opens over the editor: "Local History: <file>", the versions newest first ("Today 14:02:11", "Yesterday 09:10", "Dec 3, 14:02" with the source or label), the chosen version against the editor's text ("older version on the left, the editor's text on the right"; "This version is the same as the editor's text."), "Revert to this version" (puts it in the editor as an edit: ⌘Z takes it back; the text before is kept as "Before revert"; toast "Reverted to this version") and "Close". With none yet: "No versions yet. Tern keeps one each time the file is saved or changes on disk."
+"Show Local History" (Git menu, Find Action) opens over the editor: "Local History: <file>", the versions newest first ("Today 14:02:11", "Yesterday 09:10", "Dec 3, 14:02" with the source or label), the chosen version against the editor's text ("older version on the left, the editor's text on the right"; "This version is the same as the editor's text."), "Revert to this version" (puts it in the editor as an edit: ⌘Z takes it back; the text before is kept as "Before revert"; toast "Reverted to this version") and "Close". With none yet: "No versions yet. Tern keeps one each time the file is saved or changes on disk."; for a larger file: "No versions: only files up to 2 MB are kept."
 
 ## Review (changed files)
 
 - Open: rail Review button, "Review Changes" (default ⌘⌥D; the user can change it in Settings → Shortcuts), tern_open `{"view": "review"}` or tern_action Tern.ReviewChanges. Pressing it again (or "← Back to editor") returns to the Editor.
 - Default content: the working tree against HEAD, with untracked files shown as new files. (0.15.0) New files inside a
   dependency folder (`.venv`, `node_modules`…, by name) or a folder with more new files than the Git status limit are
-  left out; new files over 2 MB or binary show as "Binary files … differ". Tern makes the new files' diffs itself
+  left out; new files over 2 MB or binary show as "Binary files … differ". (0.18.2) All changes together have a limit too: past it each file still shows its first lines and its real +N −M ("Too large to show whole"); so does a very long line. Tern makes the new files' diffs itself
   (seconds faster with many) and in the background ("Reading the changes…"). Other contents opened from the Claude chat: one turn's changes (its checkpoint diff) or a worktree session's branch (topic claude); their title shows in the header.
 - Left: the changed files with +N / −N; click one to focus it (the others fold).
 - "Side by side" / "Unified" switches the diff layout (unified by default).
-- Empty: "No changes" / "The working tree matches HEAD."
+- Empty: "No changes" / "The working tree matches HEAD." When git could not make the diff (also on another machine): "The changes could not be read", why, and "Try Again".
 - In a project on another Mac the diff is made on that Mac ("Reading the changes…"), and revert / reject / stage / commit run there.
 
 ## Review actions (working tree vs HEAD)
@@ -72,7 +72,8 @@ Tern keeps versions of every file of a project, git or not, on the machine that 
   alone (no selection needed; also on a tablet); the status bar's "Undo" puts it back. New, deleted and renamed files
   have none (Reject file is their way: a revert there would delete the file).
 - "Revert selection": select changed lines by dragging over the line numbers ("Select the changed lines to revert (drag over line numbers)"), then click: the hunks touching those lines go back to HEAD. Toast "Reverted N changes", or "No change in the selected lines".
-- "Edit file" / "Done editing": opens the focused file in an editor at the right (45 % of the width) to fix it while looking at the diff; the diff updates as it saves.
+- "Edit file" / "Done editing": opens the focused file in an editor at the right (45 % of the width) to fix it while looking at the diff (⌘S saves it; the diff updates with each save), also in a project on another machine. A file larger than the editor takes opens read only in its tab.
+- (0.18.2) A very large change of one file (tens of thousands of lines) shows its first part; the line above it says "Too large to show whole: +N −M", the real numbers.
 - "Reject file": puts the focused file back to HEAD; an untracked (new) file is deleted. Toast "Reverted <name>". There is no undo for this except git itself.
 - "Stage file": `git add` on the focused file ("Staged <name>"). The Review still compares with HEAD, so staged changes stay listed.
 - "Commit…" (0.11.0: was "Commit all…"): opens the commit dialog.

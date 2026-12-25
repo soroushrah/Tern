@@ -4,11 +4,12 @@
 //! started again and every open tab works again (none keeps a dead server). Without a server, go to definition uses
 //! Tern's own symbol reader where the project is (core/lsp_files.rs).
 use crate::core::lsp::{self, Event, Hub, Status};
+use crate::core::lsp_ask::{Ask, Found, Place, What};
 use crate::core::lsp_files;
 use crate::ui::shell::Workspace;
-use gpui_component::input::{CodeActionProvider, CompletionProvider, DefinitionProvider, EditorState, HoverProvider, InlayHintProvider, Rope, RopeExt};
+use gpui_component::input::{CodeActionProvider, DefinitionProvider, EditorState, HoverProvider, InlayHintProvider, Rope, RopeExt};
 use gpui_kit::{App, AppContext, Context, Entity, SharedString, Task, WeakEntity, Window};
-use lsp_types::{CodeAction, CompletionContext, CompletionResponse, Hover, LocationLink};
+use lsp_types::{CodeAction, Hover, LocationLink};
 use serde_json::{json, Value};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -25,27 +26,25 @@ pub fn lsp_pos(text: &Rope, offset: usize) -> lsp_types::Position {
     let row = text.offset_to_point(offset).row; let ls = text.line_start_offset(row);
     lsp_types::Position { line: row as u32, character: (text.offset_to_offset_utf16(offset) - text.offset_to_offset_utf16(ls)) as u32 }
 }
+/// The editor's text of now, for its engines (the copy is made off the window's thread).
+pub fn text_now(text: &Rope) -> lsp::Text { lsp::Text::of(text) }
 /// The byte offset of a server's position (UTF-16 columns); past a line's end: its end.
 pub fn lsp_offset(text: &Rope, p: &lsp_types::Position) -> usize {
     if p.line as usize >= text.lines_len() { return text.len() }
     let (ls, le) = (text.line_start_offset(p.line as usize), text.line_end_offset(p.line as usize));
     text.offset_utf16_to_offset(text.offset_to_offset_utf16(ls) + p.character as usize).clamp(ls, le)
 }
+/// An engine's answer with more edits than this in one file goes in as one.
+const MANY_EDITS: usize = 60;
 /// A server's position as the editor counts it (characters).
-fn editor_pos(text: &Rope, p: &lsp_types::Position) -> lsp_types::Position { text.offset_to_position(lsp_offset(text, p)) }
-fn spots(v: &Value) -> Vec<Spot> {
-    v.as_array().cloned().unwrap_or_else(|| if v.is_object() { vec![v.clone()] } else { vec![] }).iter().filter_map(|l| {
-        let uri = l["uri"].as_str().or(l["targetUri"].as_str())?; let r = if l["targetSelectionRange"].is_object() { &l["targetSelectionRange"] } else { &l["range"] };
-        Some((lsp::path_of(uri), r["start"]["line"].as_u64()? as u32, r["start"]["character"].as_u64().unwrap_or(0) as u32))
-    }).collect()
-}
-fn defs_spots(d: Vec<lsp_files::Def>) -> Vec<Spot> { d.into_iter().map(|d| (d.path, d.line.saturating_sub(1) as u32, 0)).collect() }
+pub(crate) fn editor_pos(text: &Rope, p: &lsp_types::Position) -> lsp_types::Position { text.offset_to_position(lsp_offset(text, p)) }
+pub(crate) fn as_spots(l: Vec<Place>) -> Vec<Spot> { l.into_iter().map(|p| (p.path, p.line, p.col)).collect() }
 
 /// One open editor's provider: completion, hover and definitions from its language's server (asked for each time:
 /// started again when it stopped), definitions from the symbol reader when there is none.
 pub struct Provider { hub: Arc<Hub>, tx: futures::channel::mpsc::UnboundedSender<Event>, root: String, own: String, pub path: String, lang_id: Option<&'static str>,
-    /// the places of the last definitions answer (more than one: Tern lists them instead of opening the first)
-    many: Arc<Mutex<Vec<Spot>>>,
+    /// what the last definitions answer was, for a click there (ui/gotoui.rs)
+    seen: Arc<Mutex<Option<crate::ui::gotoui::Seen>>>,
     /// the window (a quick fix changes files; "No quick fixes here" is said there)
     ws: WeakEntity<Workspace>,
     /// (0.9.1) Settings → Editor "Inlay hints" (one switch for every editor), and the editor (the rows it shows)
@@ -70,81 +69,36 @@ impl Provider {
         let pos = lsp_pos(text, offset);
         let mut p = json!({"textDocument": {"uri": lsp::uri_of(&self.path)}, "position": {"line": pos.line, "character": pos.character}});
         if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
-        let (text, path, method) = (text.to_string(), self.path.clone(), method.to_string());
+        let (text, path, method) = (text_now(&text), self.path.clone(), method.to_string());
         Some(cx.background_spawn(async move {
-            let srv = soon.get().await.ok_or_else(|| anyhow::anyhow!("no language server"))?;
-            srv.sync(&path, lang_id, &text);
-            match srv.request(&method, p).await { Ok(Ok(v)) => Ok(v), Ok(Err(e)) => Err(anyhow::anyhow!(e)), Err(_) => Err(anyhow::anyhow!("server stopped")) }
+            let srv = soon.get().await.ok_or_else(|| anyhow::anyhow!("no language helper"))?;
+            srv.ask(&path, lang_id, &text, &method, p).await.map_err(|e| anyhow::anyhow!(e))
         }))
-    }
-}
-impl Provider {
-    /// The project's other servers for this file (Laravel LSP), running; each asked the same question, told the text.
-    fn ask_extras(&self, method: &str, text: &Rope, offset: usize, extra: Value, cx: &mut App) -> Option<Task<Vec<Value>>> {
-        let lang_id = self.lang_id?;
-        let list = self.hub.extras(&self.root, &self.path, &self.tx);
-        if list.is_empty() { return None }
-        let pos = lsp_pos(text, offset);
-        let mut p = json!({"textDocument": {"uri": lsp::uri_of(&self.path)}, "position": {"line": pos.line, "character": pos.character}});
-        if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
-        let (text, path, method) = (text.to_string(), self.path.clone(), method.to_string());
-        Some(cx.background_spawn(async move {
-            let mut out = vec![];
-            for s in list { s.sync(&path, lang_id, &text); if let Ok(Ok(v)) = s.request(&method, p.clone()).await { out.push(v); } }
-            out
-        }))
-    }
-}
-fn completion_items(v: Value) -> Vec<lsp_types::CompletionItem> { match serde_json::from_value::<Option<CompletionResponse>>(v).ok().flatten() { Some(CompletionResponse::Array(a)) => a, Some(CompletionResponse::List(l)) => l.items, None => vec![] } }
-impl CompletionProvider for Provider {
-    fn completions(&self, text: &Rope, offset: usize, trigger: CompletionContext, _: &mut Window, cx: &mut App) -> Task<anyhow::Result<CompletionResponse>> {
-        let t = self.ask("textDocument/completion", text, offset, json!({"context": trigger}), cx);
-        // Laravel LSP's too (routes, views, config keys), after the PHP server's
-        let more = self.ask_extras("textDocument/completion", text, offset, json!({"context": trigger}), cx);
-        if t.is_none() && more.is_none() { return Task::ready(Ok(CompletionResponse::Array(vec![]))) }
-        cx.background_spawn(async move {
-            let mut items = match t { Some(t) => completion_items(t.await.unwrap_or(Value::Null)), None => vec![] };
-            if let Some(m) = more { for v in m.await { items.extend(completion_items(v)); } }
-            Ok(CompletionResponse::Array(items))
-        })
-    }
-    fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
-        self.lang_id.is_some() && new_text.chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '$' || c == '>' || c == ':' || c == '\\' || c == '/')
     }
 }
 impl HoverProvider for Provider {
+    /// While the engine reads the project and knows nothing yet, the name's box says so.
     fn hover(&self, text: &Rope, offset: usize, _: &mut Window, cx: &mut App) -> Task<anyhow::Result<Option<Hover>>> {
         let Some(t) = self.ask("textDocument/hover", text, offset, json!({}), cx) else { return Task::ready(Ok(None)) };
+        let (hub, root, path, name) = (self.hub.clone(), self.root.clone(), self.path.clone(), crate::ui::gotoui::name_at(text, offset).is_some());
         let text = text.clone();
-        cx.background_spawn(async move { Ok(serde_json::from_value::<Option<Hover>>(t.await?).ok().flatten().map(|mut h| { if let Some(r) = h.range.as_mut() { r.start = editor_pos(&text, &r.start); r.end = editor_pos(&text, &r.end); } h })) })
+        cx.background_spawn(async move { Ok(serde_json::from_value::<Option<Hover>>(t.await?).ok().flatten().map(|mut h| { if let Some(r) = h.range.as_mut() { r.start = editor_pos(&text, &r.start); r.end = editor_pos(&text, &r.end); } h })
+            .or_else(|| hub.reading(&root, &path).filter(|_| name).and_then(|r| r.words()).map(|w| Hover { contents: lsp_types::HoverContents::Scalar(lsp_types::MarkedString::String(w)), range: None }))) })
     }
 }
 impl DefinitionProvider for Provider {
     /// (0.18.0) A web address, or a path that is there, is a link in any file; everything else goes to its declaration.
     fn definitions(&self, text: &Rope, offset: usize, window: &mut Window, cx: &mut App) -> Task<anyhow::Result<Vec<LocationLink>>> {
-        use crate::core::opener;
         // what ⌘ over the last link said goes; a file's full path shows once it is found (below)
         let (ws, at_ptr, handle) = (self.ws.clone(), window.mouse_position(), window.window_handle());
         window.defer(cx, { let ws = ws.clone(); move |window, cx| { let _ = ws.update(cx, |w, cx| w.editor_tip(None, at_ptr, window, cx)); } });
-        let (line, at) = crate::ui::opener::line_at(text, offset); let code = crate::ui::opener::is_code(&self.path);
-        let found = opener::links_at(&line, at, code);
+        let (start, found) = crate::ui::gotoui::links_of(text, offset, &self.path);
         if found.is_empty() { return self.declarations(text, offset, cx) }
-        let start = offset.min(text.len()) - at; let text2 = text.clone();
-        let link = move |r: &std::ops::Range<usize>, target: &str| -> Option<LocationLink> {
-            let pos = |o: usize| text2.offset_to_position(start + o); let z = lsp_types::Range::default();
-            Some(LocationLink { origin_selection_range: Some(lsp_types::Range { start: pos(r.start), end: pos(r.end) }), target_uri: format!("{}{}", crate::ui::opener::EDITOR_LINK, opener::percent_encode(target)).parse().ok()?, target_range: z, target_selection_range: z })
-        };
-        if let Some((r, u)) = found.first().filter(|x| opener::is_web(&x.1)) { self.many.lock().unwrap().clear(); return Task::ready(Ok(link(r, u).into_iter().collect())) }
-        let (root, own, near) = (self.root.clone(), self.own.clone(), self.path.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default());
-        let (rest, many) = (self.declarations(text, offset, cx), self.many.clone());
-        let looked = cx.background_spawn(async move {
-            for (r, target) in &found {
-                let f = opener::resolve(&opener::Ask { target: target.clone(), root: root.clone(), own: own.clone(), near: vec![near.clone()], exact: true, ..Default::default() }).unwrap_or_default();
-                // (in code a folder is a module: `import './components'` goes to its declaration)
-                if f.kind == opener::Kind::File || (f.kind == opener::Kind::Dir && !code) { drop(rest); many.lock().unwrap().clear(); return Ok((f.paths.into_iter().next(), link(r, target).into_iter().collect::<Vec<_>>())) }
-            }
-            rest.await.map(|l| (None, l))
-        });
+        // (drawn underlined; where a click goes is ui/gotoui.rs)
+        let text2 = text.clone(); let z = lsp_types::Range::default();
+        let link = move |r: &std::ops::Range<usize>| Some(LocationLink { origin_selection_range: Some(lsp_types::Range { start: text2.offset_to_position(start + r.start), end: text2.offset_to_position(start + r.end) }), target_uri: "tern-link:x".parse().ok()?, target_range: z, target_selection_range: z });
+        let (root, own, path, rest) = (self.root.clone(), self.own.clone(), self.path.clone(), self.declarations(text, offset, cx));
+        let looked = cx.background_spawn(async move { match crate::ui::gotoui::real_link(found, &root, &own, &path) { Some((r, _, file)) => { drop(rest); Ok((file, link(&r).into_iter().collect::<Vec<_>>())) } None => rest.await.map(|l| (None, l)) } });
         cx.spawn(async move |cx| {
             let (path, links) = looked.await?;
             if let Some(p) = path { let _ = cx.update_window(handle, |_, window, cx| { let _ = ws.update(cx, |w, cx| w.editor_tip(Some(&p), at_ptr, window, cx)); }); }
@@ -154,36 +108,12 @@ impl DefinitionProvider for Provider {
 }
 impl Provider {
     fn declarations(&self, text: &Rope, offset: usize, cx: &mut App) -> Task<anyhow::Result<Vec<LocationLink>>> {
-        let many = self.many.clone();
-        let link = |(p, l, c): &Spot| -> Option<LocationLink> { let uri: lsp_types::Uri = lsp::uri_of(p).parse().ok()?; let at = lsp_types::Position { line: *l, character: *c }; let r = lsp_types::Range { start: at, end: at }; Some(LocationLink { origin_selection_range: None, target_uri: uri, target_range: r, target_selection_range: r }) };
-        let word = text.word_range(offset.min(text.len())).or_else(|| text.word_range(offset.saturating_sub(1))).map(|r| text.slice(r).to_string());
-        // without a server's answer: the exact target (Composer's class map, an import's file), else every definition
-        let pos = lsp_pos(text, offset);
-        let (root, path, full) = (self.root.clone(), self.path.clone(), text.to_string());
-        let fallback = move |w: &str| defs_spots(lsp_files::definitions_at(&root, &path, &full, pos.line, pos.character, w));
-        let more = self.ask_extras("textDocument/definition", text, offset, json!({}), cx);
-        if let Some(t) = self.ask("textDocument/definition", text, offset, json!({}), cx) {
-            let word = word.clone();
-            return cx.background_spawn(async move {
-                let s = match t.await {
-                    // a Location / Location[] / LocationLink[]: all as places (the jump itself is Tern's: show_document)
-                    Ok(v) => spots(&v),
-                    // the server being started did not start after all: as with none
-                    Err(e) if e.to_string() == "no language server" => vec![],
-                    Err(e) => return Err(e),
-                };
-                // nothing: the project's other servers (Laravel LSP: `view('home')` to its Blade file), then Tern's own readers
-                let s = if s.is_empty() { match more { Some(m) => m.await.iter().flat_map(spots).collect(), None => vec![] } } else { s };
-                let s = if s.is_empty() { word.as_deref().map(&fallback).unwrap_or_default() } else { s };
-                *many.lock().unwrap() = s.clone();
-                Ok(s.iter().filter_map(link).collect())
-            })
-        }
-        // no server: from where the project is (never on the window's thread)
-        let Some(word) = word else { return Task::ready(Ok(vec![])) };
+        let link = |p: &Place| -> Option<LocationLink> { let at = lsp_types::Position { line: p.line, character: p.col }; let r = lsp_types::Range { start: at, end: at }; Some(LocationLink { origin_selection_range: None, target_uri: lsp::uri_of(&p.path).parse().ok()?, target_range: r, target_selection_range: r }) };
+        let Some(at) = crate::ui::gotoui::name_at(text, offset) else { return Task::ready(Ok(vec![])) }; let word = text.slice(at.clone()).to_string();
+        let pos = lsp_pos(text, offset); let ask = Ask::new(&self.hub, &self.root, &self.path, What::Definition, &self.tx); let (t, len, path, seen) = (text_now(text), text.len(), self.path.clone(), self.seen.clone());
         cx.background_spawn(async move {
-            let s = fallback(&word); *many.lock().unwrap() = s.clone();
-            Ok(s.iter().filter_map(link).collect())
+            let found = ask.places(&t, pos.line, pos.character, &word).await.map_err(|e| anyhow::anyhow!(e))?; let Found::Places { list, .. } = &found else { return Ok(vec![]) };
+            let links = list.iter().filter_map(link).collect(); *seen.lock().unwrap() = Some(crate::ui::gotoui::Seen { path, at, len, found, when: std::time::Instant::now() }); Ok(links)
         })
     }
 }
@@ -201,12 +131,11 @@ impl InlayHintProvider for Provider {
         let win = hint_window(text.lines_len(), shown);
         self.hint_rows.set(Some(win.unwrap_or((0, text.lines_len()))));
         let (a, b) = match win { Some((r0, r1)) => (lsp_types::Position { line: r0 as u32, character: 0 }, lsp_pos(text, text.line_end_offset(r1.saturating_sub(1).min(text.lines_len().saturating_sub(1))))), None => (lsp_pos(text, range.start), lsp_pos(text, range.end)) };
-        let (t, path, rope) = (text.to_string(), self.path.clone(), text.clone());
+        let (t, path, rope) = (text_now(&text), self.path.clone(), text.clone());
         cx.background_spawn(async move {
             let Some(srv) = soon.get().await else { return Ok(vec![]) };
             if !srv.can("inlayHintProvider") { return Ok(vec![]) }
-            srv.sync(&path, lang_id, &t);
-            let v = match srv.request("textDocument/inlayHint", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "range": {"start": a, "end": b}})).await { Ok(Ok(v)) => v, Ok(Err(e)) => return Err(anyhow::anyhow!(e)), Err(_) => return Ok(vec![]) };
+            let v = srv.ask(&path, lang_id, &t, "textDocument/inlayHint", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "range": {"start": a, "end": b}})).await.map_err(|e| anyhow::anyhow!(e))?;
             let mut hints: Vec<lsp_types::InlayHint> = serde_json::from_value(v).unwrap_or_default();
             for h in hints.iter_mut() { h.position = editor_pos(&rope, &h.position); }
             Ok(hints)
@@ -218,23 +147,21 @@ impl CodeActionProvider for Provider {
     fn id(&self) -> SharedString { "tern-lsp".into() }
     /// The server's quick fixes and refactorings for the selection (or the cursor), with the problems there.
     fn code_actions(&self, _state: Entity<EditorState>, range: std::ops::Range<usize>, window: &mut Window, cx: &mut App) -> Task<anyhow::Result<Vec<CodeAction>>> {
-        let (Some(lang_id), Some(soon)) = (self.lang_id, self.hub.server_soon(&self.root, &self.path, &self.tx)) else { return Task::ready(Ok(vec![])) };
+        let asked = crate::ui::codeacts::asked(); let family = asked.as_ref().and_then(|a| a.family());
+        let (Some(lang_id), Some(soon)) = (self.lang_id, self.hub.server_soon(&self.root, &self.path, &self.tx)) else { let _ = self.ws.update(cx, |w, cx| crate::ui::codeacts::told(&asked, &Ok(0), w, window, cx)); return Task::ready(Ok(vec![])) };
         let text = _state.read(cx).text().clone();
         let (a, b) = (lsp_pos(&text, range.start), lsp_pos(&text, range.end));
         // the problems on those lines go with the question (a server offers fixes for them)
         let diags: Vec<lsp_types::Diagnostic> = self.hub.file_diags(&self.path).into_iter().filter(|d| d.range.start.line <= b.line && d.range.end.line >= a.line).collect();
-        let (path, t, ws) = (self.path.clone(), text.to_string(), self.ws.clone());
-        // (0.9.1) the file's other helpers (Ruff) answer too (ui/langextra.rs): "No quick fixes" only when none of them does
-        let extras = !self.hub.extras(&self.root, &self.path, &self.tx).is_empty();
+        let (path, t, ws) = (self.path.clone(), text_now(&text), self.ws.clone());
         window.spawn(cx, async move |cx| {
             let ask = cx.background_executor().spawn(async move {
-                let srv = soon.get().await.ok_or_else(|| anyhow::anyhow!("no language server"))?;
-                srv.sync(&path, lang_id, &t);
-                let v = match srv.request("textDocument/codeAction", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "range": {"start": a, "end": b}, "context": {"diagnostics": diags, "triggerKind": 1}})).await { Ok(Ok(v)) => v, Ok(Err(e)) => return Err(anyhow::anyhow!(e)), Err(_) => return Err(anyhow::anyhow!("server stopped")) };
-                Ok(code_actions_of(&v))
+                let srv = soon.get().await.ok_or_else(|| anyhow::anyhow!("no language helper"))?;
+                actions_of(&srv, &path, lang_id, &t, a, b, &diags, family).await.map_err(|e| anyhow::anyhow!(e))
             });
-            let list = ask.await;
-            if !extras && list.as_ref().map(|l| l.is_empty()).unwrap_or(true) { let msg = match &list { Err(e) => e.to_string(), _ => "No quick fixes here".to_string() }; let _ = cx.update(|_, cx| ws.update(cx, |w, cx| w.flash(&msg, cx))); }
+            let list: anyhow::Result<Vec<CodeAction>> = ask.await.map(|l: Vec<CodeAction>| match &asked { Some(a) => a.wanted(l), None => l });
+            // (0.9.1) the file's other helpers (Ruff) answer too (ui/langextra.rs): "No quick fixes" only when none of them has any
+            let n = list.as_ref().map(|l| l.len()).map_err(|e| e.to_string()); let _ = cx.update(|window, cx| ws.update(cx, |w, cx| crate::ui::codeacts::told(&asked, &n, w, window, cx)));
             list
         })
     }
@@ -243,19 +170,35 @@ impl CodeActionProvider for Provider {
         let (hub, root, path, tx, ws) = (self.hub.clone(), self.root.clone(), self.path.clone(), self.tx.clone(), self.ws.clone());
         window.spawn(cx, async move |cx| {
             let srv = hub.server_soon(&root, &path, &tx);
-            let mut action = action;
-            if action.edit.is_none() && action.command.is_none() {
-                if let Some(srv) = match srv { Some(s) => s.get().await, None => None } {
-                    if let Ok(Ok(v)) = srv.request("codeAction/resolve", serde_json::to_value(&action).unwrap_or_default()).await { if let Ok(a) = serde_json::from_value::<CodeAction>(v) { action = a; } }
-                }
-            }
-            if let Some(edit) = &action.edit { let e = serde_json::to_value(edit).unwrap_or_default(); cx.update(|window, cx| { let _ = ws.update(cx, |w, cx| { w.apply_workspace_edit(&e, window, cx); cx.notify(); }); })?; }
-            if let Some(c) = &action.command {
-                if let Some(srv) = hub.server_soon(&root, &path, &tx) { if let Some(srv) = srv.get().await { let _ = srv.request("workspace/executeCommand", json!({"command": c.command, "arguments": c.arguments})).await; } }
-            }
+            if let Some(srv) = match srv { Some(s) => s.get().await, None => None } { carry_out(srv, action, ws, cx).await?; }
             Ok(())
         })
     }
+}
+/// A chosen action of an engine is done: its edit, asked for when it did not come with it (also when it has a command: TypeScript's
+/// refactorings have both), then its command. One that does nothing says so.
+pub async fn carry_out(srv: std::sync::Arc<lsp::Server>, action: CodeAction, ws: gpui_kit::WeakEntity<Workspace>, cx: &mut gpui_kit::AsyncWindowContext) -> anyhow::Result<()> {
+    let (mut action, mut err) = (action, None); let title = action.title.clone();
+    let whole = action.edit.is_none() && (action.command.is_none() || action.data.is_some());
+    if whole { match srv.request("codeAction/resolve", serde_json::to_value(&action).unwrap_or_default()).await { Ok(Ok(v)) => if let Ok(a) = serde_json::from_value::<CodeAction>(v) { action = a; }, Ok(Err(e)) => err = Some(e), Err(_) => {} } }
+    if let Some(edit) = &action.edit { let e = serde_json::to_value(edit).unwrap_or_default(); cx.update(|window, cx| { let _ = ws.update(cx, |w, cx| { w.apply_workspace_edit(&e, window, cx); cx.notify(); }); })?; }
+    // (asked of the window, not of the engine: the new name is to be typed)
+    if let Some(c) = action.command.as_ref().filter(|c| c.command == "editor.action.rename") {
+        let at = c.arguments.as_ref().and_then(|a| a.first()).map(|a| if a.is_array() { a.clone() } else { serde_json::Value::Array(c.arguments.clone().unwrap_or_default()) }).and_then(|a| Some((a[0].as_str().map(lsp::path_of)?, a[1]["line"].as_u64()? as usize, a[1]["character"].as_u64()? as u32)));
+        if let Some((f, l, ch)) = at { cx.update(|window, cx| { let _ = ws.update(cx, |w, cx| if w.project().and_then(|p| p.active.as_deref()) == Some(f.as_str()) { w.jump_in(&f, Jump::At(l + 1, ch), window, cx); w.run_keymap_action("RenameElement", window, cx); }); })?; }
+        return Ok(())
+    }
+    if let Some(c) = &action.command { if let Ok(Err(e)) = srv.request("workspace/executeCommand", json!({"command": c.command, "arguments": c.arguments})).await { err.get_or_insert(e); } }
+    if action.edit.is_none() && (action.command.is_none() || err.is_some()) { let t = err.unwrap_or_else(|| format!("{} changed nothing for “{title}”", srv.label)); cx.update(|_, cx| { let _ = ws.update(cx, |w, cx| w.flash(&t, cx)); })?; }
+    Ok(())
+}
+/// An engine's actions at a place. A family of them is asked for by its kinds first (some engines work those out only then); nothing
+/// of it: whatever it has there (others name no kinds).
+#[allow(clippy::too_many_arguments)]
+pub async fn actions_of(srv: &lsp::Server, path: &str, lang_id: &'static str, t: &lsp::Text, a: lsp_types::Position, b: lsp_types::Position, diags: &[lsp_types::Diagnostic], family: Option<crate::core::codeacts::Family>) -> Result<Vec<CodeAction>, String> {
+    let ask = |only: Option<&[&str]>| { let mut c = json!({"diagnostics": diags, "triggerKind": 1}); if let Some(o) = only { c["only"] = json!(o); } srv.ask(path, lang_id, t, "textDocument/codeAction", json!({"textDocument": {"uri": lsp::uri_of(path)}, "range": {"start": a, "end": b}, "context": c})) };
+    if let Some(f) = family && let Ok(v) = ask(Some(f.kinds())).await { let l = code_actions_of(&v); if l.iter().any(|x| f.takes(&x.title, x.kind.as_ref().map_or("", |k| k.as_str()))) { return Ok(l) } }
+    Ok(code_actions_of(&ask(None).await?))
 }
 /// A `textDocument/codeAction` answer (actions and bare commands) as actions the editor's menu lists.
 pub fn code_actions_of(v: &Value) -> Vec<CodeAction> {
@@ -266,42 +209,35 @@ pub fn code_actions_of(v: &Value) -> Vec<CodeAction> {
 }
 
 impl Workspace {
+    /// (0.18.2) Another project is in front (opened, or come back to): its languages' helpers start now, not with the first question.
+    /// Looked at once a second, after the window is up; all of it runs in the background.
+    pub(crate) fn engines_tick(&mut self) {
+        let root = self.project().map_or("", |p| p.root.as_str()); if root == self.lang.opened { return }
+        let root = root.to_string(); self.lang.opened = root.clone(); if root.is_empty() { return } self.lang_setup(); self.lsp.open_project(&root, &self.lsp_tx);
+    }
     /// Attach a newly opened file to its language server (started on first use); without one, ⌘-click uses the symbol reader.
     pub fn attach_lsp(&mut self, path: &str, state: &Entity<EditorState>, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let Some(root) = self.project().map(|p| p.root.clone()).filter(|_| !self.editors.is_large(path)) else { return };
         // (each project's JDK, as Settings say now: jdtls starts with it)
         self.lang_setup();
         let info = lsp::lang_info(path);
         // started now (diagnostics come), told the file's text
-        if let (Some(info), Some(srv)) = (info, info.and_then(|_| self.lsp.server(&root, path, &self.lsp_tx))) { srv.sync(path, info.lang_id, &state.read(cx).text().to_string()); }
+        if let (Some(info), Some(srv)) = (info, info.and_then(|_| self.lsp.server(&root, path, &self.lsp_tx))) { srv.sync(path, info.lang_id, &text_now(state.read(cx).text())); }
         // and the project's other servers for it (Laravel LSP): they hear the file too
-        for x in self.lsp.extras(&root, path, &self.lsp_tx) { if let Some(i) = info { x.sync(path, i.lang_id, &state.read(cx).text().to_string()); } }
+        for x in self.lsp.extras(&root, path, &self.lsp_tx) { if let Some(i) = info { x.sync(path, i.lang_id, &text_now(state.read(cx).text())); } }
         self.lang.hints_on.set(self.saved.settings.inlay_hints);
-        let p = Rc::new(Provider { hub: self.lsp.clone(), tx: self.lsp_tx.clone(), root, own: self.worktree_at(path), path: path.to_string(), lang_id: info.map(|i| i.lang_id), many: Default::default(), ws: cx.weak_entity(),
+        let p = Rc::new(Provider { hub: self.lsp.clone(), tx: self.lsp_tx.clone(), root, own: self.worktree_at(path), path: path.to_string(), lang_id: info.map(|i| i.lang_id), seen: self.go.seen.clone(), ws: cx.weak_entity(),
             hints: self.lang.hints_on.clone(), state: state.downgrade(), hint_rows: Default::default() });
         if info.is_some() { self.lang.hint_rows.insert(path.to_string(), p.hint_rows.clone()); }
-        let (ws, many, here) = (cx.weak_entity(), p.many.clone(), path.to_string());
+        // (0.18.2) what is typed opens Tern's suggestion list, in every file (snippets need no engine)
+        let typed = Rc::new(crate::ui::suggestui::Typed { ws: cx.weak_entity(), src: crate::ui::suggestui::Src::File(path.to_string()), st: state.downgrade() });
         state.update(cx, |s, _| {
             let l = s.lsp_mut();
-            if info.is_some() { l.completion_provider = Some(p.clone()); l.hover_provider = Some(p.clone()); l.inlay_hint_provider = Some(p.clone()); if l.code_action_providers.is_empty() { l.code_action_providers.push(p.clone()); } crate::ui::langextra::add_to(l, p.hub.clone(), p.tx.clone(), p.root.clone(), p.path.clone(), p.lang_id, p.ws.clone()); }
+            l.completion_provider = Some(typed);
+            if info.is_some() { l.hover_provider = Some(p.clone()); l.inlay_hint_provider = Some(p.clone()); if l.code_action_providers.is_empty() { l.code_action_providers.push(p.clone()); } crate::ui::langextra::add_to(l, p.hub.clone(), p.tx.clone(), p.root.clone(), p.path.clone(), p.lang_id, p.ws.clone()); }
             l.definition_provider = Some(p.clone());
-            l.show_document = Some(Rc::new(move |params: &lsp_types::ShowDocumentParams, window: &mut Window, cx: &mut App| {
-                if let Some(l) = params.uri.as_str().strip_prefix(crate::ui::opener::EDITOR_LINK) {
-                    let (l, ws, from, at) = (crate::core::opener::percent_decode(l), ws.clone(), crate::ui::opener::Source::File(here.clone()), window.mouse_position());
-                    window.defer(cx, move |window, cx| { let _ = ws.update(cx, |w, cx| w.open_target(&l, from, at, window, cx)); });
-                    return true
-                }
-                let path = lsp::path_of(params.uri.as_str()); let at = params.selection.map(|r| r.start).unwrap_or_default();
-                let list = many.lock().unwrap().clone();
-                // after the editor's own update (it asks from inside it: the jump reads and moves that editor)
-                let ws = ws.clone();
-                window.defer(cx, move |window, cx| { let _ = ws.update(cx, |w, cx| {
-                    // a name defined in several places: all of them, to choose from (never only the first)
-                    if list.len() > 1 && list.iter().any(|x| x.0 == path && x.1 == at.line) { w.show_places("definitions", list, window, cx); }
-                    else { w.jump_to(&path, Jump::At(at.line as usize + 1, at.character), window, cx); }
-                }); });
-                true
-            }));
+            // (a click on a name is ui/gotoui.rs's: the editor itself opens nothing)
+            l.show_document = Some(Rc::new(|_: &lsp_types::ShowDocumentParams, _: &mut Window, _: &mut App| true));
         });
     }
     /// Open a file at a place, as a place of Back / Forward (a file of another machine: the place is taken when it comes).
@@ -314,6 +250,7 @@ impl Workspace {
     pub fn jump_in(&mut self, path: &str, j: Jump, window: &mut Window, cx: &mut Context<Self>) {
         // (a tab brought back where its cursor was keeps its view)
         if matches!(j, Jump::At(..)) { self.md_show_code(path); }
+        if self.big(path).is_some() { self.big_jump(path, j, cx); return }
         let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) else {
             if crate::core::remote::is_remote(path) && self.remote.opening.contains(path) { self.remote.goto.insert(path.to_string(), j); }
             return
@@ -326,53 +263,22 @@ impl Workspace {
     }
     /// A list of places (definitions, usages, implementations) in the search popup's Text tab, with each line's text
     /// (an open file's from its editor, the others read where they are, off the window's thread).
-    pub fn show_places(&mut self, what: &str, places: Vec<Spot>, window: &mut Window, cx: &mut Context<Self>) {
+    /// `note`: said above it.
+    pub fn show_places(&mut self, note: Option<String>, places: Vec<Spot>, window: &mut Window, cx: &mut Context<Self>) { self.show_places_ask(note, None, places, window, cx) }
+    /// The same with a button by the note (Safe Delete's "Delete Anyway").
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn show_places_ask(&mut self, note: Option<String>, ask_for: Option<(&'static str, Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>)>, places: Vec<Spot>, window: &mut Window, cx: &mut Context<Self>) {
         let mut texts: Vec<Option<String>> = places.iter().map(|(p, l, _)| self.editors.docs.get(p).map(|d| d.state.read(cx).text().slice_line(*l as usize).to_string().trim().chars().take(300).collect())).collect();
         let ask: Vec<(String, usize)> = places.iter().zip(&texts).filter(|(_, t)| t.is_none()).map(|((p, l, _), _)| (p.clone(), *l as usize + 1)).collect();
-        // (Find Usages without a server: said above the list, "Text matches for …")
-        let note = what.starts_with("Text matches").then(|| what.to_string());
         cx.spawn_in(window, async move |w, cx| {
             let got = cx.background_executor().spawn(async move { lsp_files::lines(&ask) }).await;
             let mut got = got.into_iter();
             for t in texts.iter_mut() { if t.is_none() { *t = Some(got.next().unwrap_or_default()); } }
             let _ = w.update_in(cx, |w, window, cx| {
                 w.open_overlay("search", window, cx);
-                if let Some(o) = w.overlay.as_mut() { o.tab = "text".into(); o.fixed = true; o.sr.note = note;
+                if let Some(o) = w.overlay.as_mut() { o.tab = "text".into(); o.fixed = true; o.sr.note = note; o.sr.ask = ask_for;
                     o.hits = places.iter().zip(texts).map(|((p, l, c), t)| json!({"path": p, "line": *l as usize + 1, "col": *c as usize + 1, "text": t.unwrap_or_default()})).collect(); }
                 cx.notify();
-            });
-        }).detach();
-    }
-    /// ⌘B: the definition (one: opened; several: listed; none: said). With a language server it answers; without,
-    /// Tern's symbol reader where the project is, off the window's thread.
-    pub fn goto_declaration(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
-        let word = text.word_range(off.min(text.len())).or_else(|| text.word_range(off.saturating_sub(1))).map(|r| text.slice(r).to_string()).unwrap_or_default();
-        let srv = lsp::lang_info(path).and_then(|i| self.lsp.server_soon(&root, path, &self.lsp_tx).map(|s| (s, i)));
-        let ask: Task<Vec<Spot>> = match srv {
-            Some((soon, info)) => {
-                let pos = lsp_pos(&text, off);
-                let (t, p, r, wd) = (text.to_string(), path.to_string(), root.clone(), word.clone());
-                cx.background_spawn(async move {
-                    // (a server being started is waited for here; none after all: the symbol reader)
-                    let fallback = |t: &str| if wd.is_empty() { vec![] } else { defs_spots(lsp_files::definitions_at(&r, &p, t, pos.line, pos.character, &wd)) };
-                    let Some(srv) = soon.get().await else { return fallback(&t) };
-                    srv.sync(&p, info.lang_id, &t);
-                    let s = match srv.request("textDocument/definition", json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}})).await { Ok(Ok(v)) => spots(&v), _ => vec![] };
-                    // nothing from the server (still indexing, or it does not know): Tern's own readers
-                    if s.is_empty() { fallback(&t) } else { s }
-                })
-            }
-            None if word.is_empty() => return,
-            None => { let (r, wd, p, t) = (root.clone(), word.clone(), path.to_string(), text.to_string()); let pos = lsp_pos(&text, off); cx.background_spawn(async move { defs_spots(lsp_files::definitions_at(&r, &p, &t, pos.line, pos.character, &wd)) }) }
-        };
-        cx.spawn_in(window, async move |w, cx| {
-            let found = ask.await;
-            let _ = w.update_in(cx, |w, window, cx| match found.len() {
-                0 => w.flash(&format!("No declaration found for “{word}”"), cx),
-                1 => { let (p, l, c) = found[0].clone(); w.jump_to(&p, Jump::At(l as usize + 1, c), window, cx); }
-                _ => w.show_places("definitions", found, window, cx),
             });
         }).detach();
     }
@@ -388,17 +294,19 @@ impl Workspace {
     /// A server's edits applied to an open editor (one undo; the cursor stays on its text). How many were applied.
     pub fn edit_buffer(&mut self, path: &str, edits: &[lsp_types::TextEdit], window: &mut Window, cx: &mut Context<Self>) -> usize {
         let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) else { return 0 };
-        st.update(cx, |s, cx| {
-            let text = s.text().clone(); let cur = s.cursor();
-            // from the end back, several at one place in the server's order (lsp_files::edit_order)
-            let keep = lsp_files::edit_order(edits.iter().map(|e| (lsp_offset(&text, &e.range.start), lsp_offset(&text, &e.range.end), e.new_text.as_str())).collect());
-            let shift: isize = keep.iter().filter(|(_, b, _)| *b <= cur).map(|(a, b, t)| t.len() as isize - (b - a) as isize).sum();
-            let as_editor: Vec<lsp_types::TextEdit> = keep.iter().map(|(a, b, t)| lsp_types::TextEdit { range: lsp_types::Range { start: text.offset_to_position(*a), end: text.offset_to_position(*b) }, new_text: t.to_string() }).collect();
-            s.apply_lsp_edits(&as_editor, window, cx);
-            let c = (cur as isize + shift).max(0) as usize; let c = c.min(s.text().len());
-            s.set_selected_range(c..c, cx);
-            keep.len()
-        })
+        let (text, cur) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
+        // from the end back, several at one place in the server's order (lsp_files::edit_order)
+        let mut keep: Vec<(std::ops::Range<usize>, String)> = lsp_files::edit_order(edits.iter().map(|e| (lsp_offset(&text, &e.range.start), lsp_offset(&text, &e.range.end), e.new_text.as_str())).collect()).into_iter().map(|(a, b, t)| (a..b, crate::ui::suggestui::as_below(path.rsplit('.').next().unwrap_or(""), &text, b, t))).collect();
+        if keep.is_empty() { return 0 }
+        let shift: isize = keep.iter().filter(|(r, _)| r.end <= cur).map(|(r, t)| t.len() as isize - r.len() as isize).sum(); let n = keep.len();
+        // (0.18.2) one ⌘Z takes all of it back (ui/edits.rs); a whole file reformatted: one edit from the first place to the last
+        if n > MANY_EDITS {
+            let (from, to) = (keep[n - 1].0.start, keep.iter().map(|k| k.0.end).max().unwrap_or(0)); let mut new = text.slice(from..to).to_string();
+            for (r, t) in &keep { new.replace_range(r.start - from..r.end - from, t); } keep = vec![(from..to, new)];
+        }
+        let mut act = crate::ui::edits::Act::start(&st, cx); act.edits(&keep, window, cx);
+        st.update(cx, |s, cx| { let c = ((cur as isize + shift).max(0) as usize).min(s.text().len()); s.set_selected_range(c..c, cx); });
+        self.act_done(act, cx); n
     }
     /// Keep the server's copy in step after an edit (cheap: only when the text changed), and on save.
     pub fn lsp_changed(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -408,39 +316,51 @@ impl Workspace {
         let key_root = self.project().map(|p| format!("{}::", p.root)).unwrap_or_default();
         let others: Vec<Arc<lsp::Server>> = self.lsp.servers.lock().unwrap().iter().filter(|(k, s)| k.starts_with(&key_root) && s.group != info.group && s.has(path)).map(|x| x.1.clone()).collect();
         let all: Vec<Arc<lsp::Server>> = self.lsp.server_of(path).into_iter().chain(others).collect();
-        // (the text is only copied when a server is told)
         if all.is_empty() { return }
-        let text = d.state.read(cx).text().to_string();
-        for s in all { s.sync(path, info.lang_id, &text); }
+        // (the server's copy shares its pieces with the editor's text: only what this key changed is read and sent. One that wants the
+        // whole text at each change gets it off the window's thread; an older text never comes after a newer one, `Text`)
+        let text = text_now(d.state.read(cx).text());
+        for s in all { if s.incremental() { s.sync(path, info.lang_id, &text); } else { let (p, t) = (path.to_string(), text.clone()); cx.background_executor().spawn(async move { s.sync(&p, info.lang_id, &t); }).detach(); } }
     }
     pub fn on_lsp(&mut self, ev: Event, cx: &mut Context<Self>) {
+        if matches!(ev, Event::Status(..) | Event::Reading) { self.go.look = crate::ui::gotoui::LOOK; }
         match ev {
             Event::Diagnostics(uri, diags) => {
                 let path = lsp::path_of(&uri);
-                // the server counts columns in UTF-16, the editor in characters
-                // every server's problems for the file (two for a Laravel project's PHP)
-                let _ = diags; let all = self.lsp.file_diags(&path);
-                if let Some(d) = self.editors.docs.get(&path) { d.state.update(cx, |s, cx| { let text = s.text().clone(); if let Some(set) = s.diagnostics_mut() { set.clear(); for mut x in all { x.range.start = editor_pos(&text, &x.range.start); x.range.end = editor_pos(&text, &x.range.end); set.push(x); } } cx.notify(); }); }
-                self.lsp_diag.insert(path, 0);
+                let _ = diags; self.show_problems(&path, cx); return
             }
             Event::Status(key, label, st) => {
                 // a server (started again) runs: every open file of its project and language is opened in it, so
                 // its errors show and its answers know them (a tab opened before it stopped included)
                 if st == Status::Running {
                     let srv = self.lsp.servers.lock().unwrap().get(&key).cloned();
-                    if let (Some((root, group)), Some(srv)) = (key.rsplit_once("::"), srv) {
+                    if let (Some((root, _, group)), Some(srv)) = (crate::core::lsp_project::parts(&key), srv) {
                         let pre = format!("{}/", root.trim_end_matches('/'));
-                        for (p, d) in self.editors.docs.iter().filter(|(p, _)| p.starts_with(&pre)) { if let Some(i) = lsp::lang_info(p).filter(|i| i.group == group).or_else(|| lsp::extra_info(root, p).into_iter().find(|i| i.group == group)) { srv.sync(p, i.lang_id, &d.state.read(cx).text().to_string());
+                        for (p, d) in self.editors.docs.iter().filter(|(p, _)| p.starts_with(&pre)) { let Some(own) = lsp::lang_info(p) else { continue }; let at = crate::core::lsp_project::known(own.group, root, p); if crate::core::lsp_project::name(root, &at, group) != key { continue } if let Some(i) = Some(own).filter(|i| i.group == group).or_else(|| lsp::extra_info(&at, p).into_iter().find(|i| i.group == group)) { srv.sync(p, i.lang_id, &text_now(d.state.read(cx).text()));
                             // (0.9.1) its inlay hints, now that it runs
                             if lsp::lang_info(p).is_some_and(|i| i.group == group) { d.state.update(cx, |s, cx| s.refresh(cx)); } } }
                     }
                 }
-                if st == Status::Stopped { self.lsp_status.remove(&key); } else { self.lsp_status.insert(key, (label, st)); }
+                // (its helper is here by now: set up from another device or project)
+                if st == Status::Running { if let Some((root, _, g)) = crate::core::lsp_project::parts(&key) { if let Some(l) = crate::ui::installui::lang_of_group(g) { if self.inst.qs.iter().any(|q| q.root == root && q.lang == l) { self.inst_answered(&root.to_string(), l, cx); } } } }
+                let runs = st == Status::Running; if matches!(st, Status::Missing(_)) { self.inst_missing(&key, cx); } if !matches!(st, Status::Running | Status::Starting) { self.says_ended(&key); } if st == Status::Stopped { self.lsp_status.remove(&key); } else { self.lsp_status.insert(key, (label, st)); }
                 // Settings' list shows the change
-                self.lang.report = None;
+                self.inst_list_old();
+                if runs { self.sem_again(None, cx); }
+                // (the status bar, the question over the editor, the helpers' menu and Settings: nothing else shows it)
+                self.redraw(crate::ui::parts::STATUS.and(crate::ui::parts::CENTER).and(crate::ui::parts::OVER), cx); return
             }
             // a server asks the editor to change files (a quick fix's command)
-            Event::ApplyEdit(edit) => { self.lang.edits.push(edit); }
+            Event::ApplyEdit(edit, reply) => { self.lang.edits.push(crate::ui::langui::HelperEdit { edit, said: String::new(), then: Box::new(move |r, _, _| reply.applied(r.err().as_deref())) }); Self::helpers_soon(cx); }
+            // (0.18.2) a page or a file it asks to show (ui/langui.rs, helpers_now)
+            Event::Show(p, reply) => { self.lang.shows.push((p, reply)); Self::helpers_soon(cx); }
+            Event::Said(id) => { self.helper_said(id, cx); return }
+            Event::Reading => { self.redraw(crate::ui::parts::STATUS, cx); return }
+            Event::Refresh(key, what) => {
+                let g = self.lsp.servers.lock().unwrap().get(&key).cloned();
+                if let Some(s) = g { if what == "inlayHint" { for (p, d) in self.editors.docs.iter() { if s.has(p) { d.state.update(cx, |s, cx| s.refresh(cx)); } } } else { self.sem_again(Some(&s), cx); } }
+                return
+            }
         }
         cx.notify();
     }

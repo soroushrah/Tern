@@ -48,8 +48,7 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 - New line: "↵" in the bar under the message box adds a line (as ⇧Enter; Enter sends).
 - An open tool row has "Copy command" and "Copy output".
 - Edit puts your message in the box; if you were writing something, the status bar's "Undo" puts it back.
-- Attach: "📎" in the bar under the message box opens the file picker (pictures and files from anywhere; as a drop or
-  a paste does).
+- Attach: "📎" in the bar under the message box opens the file picker (any files, from anywhere; as a drop or a paste does).
 - The grey suggested prompt: a tap on its "→" takes it (as → or Tab).
 - The active session tab's "⋯" opens its menu (Rename…, Fork, Close, Close other sessions), as a right-click does.
 - The "/" and "@" menus close with a tap outside them (as Esc).
@@ -77,7 +76,7 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 - (0.18.1) **Text not sent is kept** with its chat, saved within about a second of typing (a very long text takes longer: one second more for every 64 KB): after quitting, a crash or an update it is in the box again. A project that is closed and opened again has its chats with text not sent as tabs again. A chat closed with × gives its text back when its conversation is resumed (`/resume`); one that never had a message is gone with it. It goes when it is sent or cleared. Attached files are kept (they are `@paths` in the text); **pictures in the box are not**: attach them again. For a chat on another machine the text is kept on this device, so another device does not see it. At most 100 chats that are not open keep their text (the oldest goes first).
 - ↑ at the top of the box: earlier messages of this session; ↓ goes forward and back to the draft. ↑ in an empty box while messages are queued takes them back to edit.
 - Esc: closes the / or @ menu; else vim normal mode if vim keys are on; else stops Claude when it is working. ⇧Tab cycles the permission mode. Tab or → accepts a grey suggestion.
-- ⌃X then ⌃S within 1.5 s: "send now": stops the turn, then sends.
+- (0.18.2) ⌃Enter (as in the CLI) or ⌘Enter: "send now"; ⌃X then ⌃S within 1.5 s does the same. See "Sending while Claude works".
 - Vim keys: `/vim` or `/theme` → "Vim keys in the message box" (h j k l w b 0 $ x dd i a A I o; "-- NORMAL --  (i to type)").
 - Toolbar (it compacts with width; under 470 px a "⋯" menu holds Dictate, Restart, Improve, Expand, Search): folder chip, 🎙 "Dictate" (macOS Dictation), ↻ restart, "✨ Improve" (⌘⇧I; rewrites the draft into a precise prompt through a side question, nothing added to the conversation; "↶ Original" undoes), "⇱" expand all tool calls, search, mode chip, model chip, effort chip, context ring, 5-hour usage "NN%", session cost (0.11.1: its tooltip "Claude Code's estimate at API prices. On a subscription you are not billed this."; it is Claude Code's own total_cost_usd added up per session), send ↑ / stop ■.
 - `!command`: runs in the session folder (`zsh -lc`, killed after 60 s, output capped at 60,000 characters) and shows as a Bash card. Claude does not see it.
@@ -86,14 +85,18 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 ## @ mentions, images, files, selections
 
 - Type `@word` (at the start or after a space): a menu of the project's files ranked as Go to File ranks them (fuzzy: `@usrctl` finds `UserController.php`; open and recent files first; up to 50 rows, scrolling, the typed letters bold), with the same file rules as search (gitignored files too, no dependency or build folders; topic search). ↑↓ and Enter/Tab or a click inserts `@path `. It is ranked where the project is, in the background (the list for the previous letters shows until the new one comes); for a project on another machine only the top rows come to this device (an older Tern there sends its whole file list once, as before). Tern sends the mention as text naming the file; it does not attach the file's content itself.
-- Paste an image (clipboard): a 48 px thumbnail with ✕; it is sent as an image. Pasting a file path: images (png, jpg, gif, webp up to 8 MB) attach; text files up to 400 KB are inlined as "File <name>:" plus a fence; binary files and bigger files are refused with a hint ("… drop it from Finder to attach by path" / "… mention it with @ instead").
-- Drop files from Finder anywhere on the window (except the file tree, which copies them into the project): they become `@relative/path` mentions in the active session's box (a session is created if none), and the panel opens. Paths outside the folder stay absolute.
+- (0.18.2) **Files**: drop them on the chat, paste them (⌘V) or choose them with "📎": all three do the same, for any kind of file and for folders. Each is a small chip above the box with its name and ✕; a picture (png, jpg, gif, webp up to 8 MB, a copied picture too) is a small picture with ✕. The words in the box stay as typed. The same file twice is one chip.
+  - Claude gets a picture as a picture; of any other file it gets the full path (`@"/path/with spaces.csv"`, before the text) and reads it itself. In the conversation the files stay chips: a tap opens one.
+  - With several chats side by side, files go to the chat they are dropped on (dropped on the panel's tabs: to the one in use); that place is marked while dragging.
+  - A project on another machine: Claude there cannot see this device's files, so a file is sent there first (of a folder everything but links that lead out of it: Tern says how many it left out), into the project's `.tern/attached/` (git leaves it out; the chip shows how far it is, a failed one is red and says why). Enter meanwhile: the message goes by itself when the files are there. ✕ removes the sent copy too; copies older than 30 days go by themselves. A file already on that machine (its own tree's rows) is only named. Pictures are not sent there: they are in the message.
+  - A message put back into the box (Edit, Rewind, a queued one taken back) brings its files back as chips. Files not sent yet are kept with the box's text, over a restart too; pictures are not (attach them again).
+  - A long text pasted stays text.
 - Other ways text reaches the box (none of them sends): "Send Selection to Claude" (⌘⌥K); the small "Ask Claude" button that appears next to a fresh selection in the editor or a terminal (terminal text comes as "Regarding this terminal output:" plus a fence); the file tree's "Ask Claude about this / these / the project"; "Ask Claude" in Docker (with recent logs); "Ask Claude to fix" on a failed Run task.
 - Settings → General "Auto-save" saves unsaved editor files before each message, so Claude reads what is on screen.
 
 ## What Tern sends with a message
 
-- Only the text typed and the attached images (images go first, as image blocks). No open file, selection, cursor, terminal or git state is added.
+- Only the text typed, the paths of the attached files, and the attached images (images go first, as image blocks). No open file, selection, cursor, terminal or git state is added.
 - Context gets in through @ mentions, ⌘⌥K, paste, drop, or by Claude calling tern_view, which returns the project (and which Mac it is on), the current view, the file in the editor with cursor line and selected text, unsaved state, open tabs, files selected in the tree, terminal tabs (with dev-server addresses), web pages and the git branch. When the user says "this", "here" or "the selected…", call tern_view.
 - Every session also carries a short note about Tern in the instructions of Tern's tool server (what the tools do; call tern_help for questions about Tern). Tern adds no other system prompt.
 - The `/ide` screen says so too: "Tern is your IDE, nothing to connect. Claude asks Tern what you have open (the file, cursor line, selected text, terminals, pages) with its tern_view tool, opens files and views, runs tasks in terminal tabs you watch, and its edits appear in the editor with a diff. ⌘⌥K sends the selection with its file and lines; @ mentions files."
@@ -108,7 +111,8 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 ## Sending while Claude works
 
 - The message goes at once and shows as a "Queued" row ("Claude reads it at its next step · ↑ to edit", "Edit", "✕"); Claude reads it after its current tool, not after the whole turn, and it then appears in the conversation where Claude took it in. Withdrawing too late: "Claude has already read that message". If Claude stopped first: "Not sent (Claude stopped first): …".
-- Stop (■, Esc, ⌃C): interrupts like Esc in the CLI; the process stays up. It also stops running background agents and tasks. If Claude is still busy after 3 s, Tern ends the process and marks the turn "Interrupted".
+- (0.18.2) **Send now** (⌃Enter, ⌘Enter, or "Send now" on a queued message): Claude reads what is in the box and everything queued right away, in the order you sent it. A command or agent that runs goes on in the background and Claude answers in the same turn (a command that just began can be moved only after about 3 seconds; one that cannot be moved within 6 is stopped). While Claude only writes, waits for your answer to a question or uses another tool, the turn is interrupted and your messages are next. A file still on its way to another machine: the messages go when it is there, still as Send now. Plain Enter queues, as before. When Claude is not working, ⌃Enter sends like Enter.
+- Stop (■, Esc, ⌃C): interrupts like Esc in the CLI; (0.18.2) messages still queued are read next, and a team task goes on with them; the process stays up. It also stops running background agents and tasks. If Claude is still busy after 3 s, Tern ends the process and marks the turn "Interrupted".
 
 ## Permission modes
 
@@ -159,13 +163,14 @@ One rule wherever a path is clicked (the chat, a terminal, a file, a Markdown pr
 - A short path is looked for from the session's own folder first (a session in its own worktree opens its own copy), then the project's folder, then the session's extra folders (/add-dir). In a file or preview the file's own folder comes first; in a terminal, the folder its shell is in.
 - Not there: the project (in a worktree session its own copy first) is searched for a file whose path ends that way (a repository inside the project). One opens; several are listed to pick from; none says "<path> was not found".
 - The pointer over a link shows its full path. A file outside the project opens in a normal tab and is not added to the tree. A folder of the project is selected in the tree; one outside offers "Open Terminal Here" and "Reveal in Finder".
+- (0.18.2) A click on a link opens it also when the hand moves a little (up to 4 px); dragging further selects the text. The window does not wait for the browser to start; when a link cannot be opened, Tern says so.
 - Right-click (or hold) a link: a web link has "Open in Tern", "Open in Browser", "Copy Link"; a file "Open File", "Open with Default App", "Copy Path" (an HTML file also "Open in Tern" / "Open in Browser").
 - A localhost link in a project on another machine is that machine's: it always opens in Tern.
 - Another machine with Tern before 0.18.0 opens the exact path only (no search, no list).
 
 ## Find in chat
 
-⌘F in a chat pane or the search icon: "Search the whole conversation (thoughts, tool calls, results)…". Matches are highlighted and every card opens while searching; "N / M" or "No results", starting at the latest match; Enter next, ⇧Enter previous; "Only matches" hides the other messages; × closes.
+⌘F in a chat pane or the search icon: "Search the whole conversation (thoughts, tool calls, results)…". Matches are highlighted and every card opens while searching; "3 of 12" or "No results", starting at the latest match; Enter next, ⇧Enter previous; "Only matches" hides the other messages; × or Escape closes.
 
 ## Todo lists, background tasks, sub-agents
 

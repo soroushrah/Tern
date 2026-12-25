@@ -1,7 +1,8 @@
 //! Files and git, ported from src-tauri/src/lib.rs (list_dir_impl, read_file_impl, write_file, parse_porcelain, git).
 use std::{fs, path::Path, process::Command};
 
-const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
+/// Up to here a file opens with everything on (over it: core/bigfile.rs).
+pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry { pub name: String, pub path: String, pub is_dir: bool }
@@ -33,6 +34,11 @@ pub fn write_file(path: &str, content: &str) -> Result<(), String> {
     if super::remote::is_remote(path) { super::remote::write_async(path, content); return Ok(()) }
     if let Some(d) = Path::new(path).parent() { let _ = fs::create_dir_all(d); }
     write_or_back(path, || fs::write(path, content))
+}
+/// The same for a text kept in pieces (never one long copy of a large file).
+pub fn write_pieces<'a, I: Iterator<Item = &'a str>>(path: &str, pieces: &dyn Fn() -> I) -> Result<(), String> {
+    use std::io::Write; if let Some(d) = Path::new(path).parent() { let _ = fs::create_dir_all(d); }
+    write_or_back(path, || { let mut f = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(path)?); for p in pieces() { f.write_all(p.as_bytes())?; } f.flush() })
 }
 /// Writing empties a file first: when it then fails (a full disk), what was there is put back.
 fn write_or_back(path: &str, write: impl Fn() -> std::io::Result<()>) -> Result<(), String> {
@@ -134,6 +140,8 @@ pub fn language_of(path: &str) -> (&'static str, &'static str) {
 }
 
 /// File kinds and their badges (src/lib/editor.ts kindOf + BADGES).
+/// The start of a small text file (None: not there, or no text).
+pub fn read_head(p: &std::path::Path, most: u64) -> Option<String> { use std::io::Read; let mut s = vec![]; std::fs::File::open(p).ok()?.take(most).read_to_end(&mut s).ok()?; Some(String::from_utf8_lossy(&s).into_owned()) }
 pub fn kind_of(path: &str) -> &'static str {
     let n = path.rsplit('/').next().unwrap_or("").to_lowercase();
     if n.ends_with(".blade.php") { return "blade" }
@@ -156,9 +164,24 @@ pub fn badge(kind: &str) -> (&'static str, u32) {
     }
 }
 
+/// (tests only) A place of this test program's own, empty when it is first asked for: the system gives a process number again, and an
+/// earlier program with it left its files there.
+pub fn test_dir(name: &str) -> std::path::PathBuf {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let p = std::env::temp_dir().join(format!("tern-{name}-{}", std::process::id())); let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.iter().any(|x| x == name) { seen.push(name.to_string()); let _ = std::fs::remove_dir_all(&p); let _ = std::fs::remove_file(&p); }
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// What an earlier test program with this process number left is not taken for this one's (a breakpoint was there already).
+    #[test]
+    fn a_tests_own_place_begins_empty() {
+        let p = std::env::temp_dir().join(format!("tern-test-place-{}", std::process::id())); std::fs::create_dir_all(&p).unwrap(); let f = p.join("left.json"); std::fs::write(&f, "{}").unwrap();
+        assert_eq!(test_dir("test-place"), p); assert!(!f.exists()); std::fs::create_dir_all(&p).unwrap(); std::fs::write(&f, "{}").unwrap(); assert!(test_dir("test-place").join("left.json").exists()); let _ = std::fs::remove_dir_all(&p);
+    }
     /// (0.18.1) A save that fails on a full disk had emptied the file.
     #[test]
     fn a_save_that_fails_leaves_the_file_as_it_was() {

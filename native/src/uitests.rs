@@ -57,7 +57,7 @@ pub fn open_sized(cx: &mut TestAppContext, st: serde_json::Value, w: f32, hgt: f
     unsafe { std::env::set_var("TERN_NO_ENGINE", "1"); } // never reach a real Claude from UI tests
     // never your clipboard or your Trash
     unsafe { std::env::set_var("TERN_PASTEBOARD", format!("tern-uitest-{}", std::process::id())); std::env::set_var("TERN_TRASH_DIR", std::env::temp_dir().join(format!("tern-uitest-trash-{}", std::process::id()))); }
-    cx.update(|cx| { gpui_kit::init(cx); gpui_component::init(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx); crate::ui::choice::bind_keys(cx); crate::ui::webpanel::bind_keys(cx); crate::ui::actions::bind(cx, &crate::core::keymap::load().0);
+    cx.update(|cx| { crate::app::toolkit(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx); crate::ui::choice::bind_keys(cx); crate::ui::webpanel::bind_keys(cx); crate::ui::actions::bind(cx, &crate::core::keymap::load().0);
         let _ = cx.text_system().add_fonts(crate::assets::FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()); });
     let mut ws = None;
     let h = cx.open_window(size(px(w), px(hgt)), |window, cx| { let w = cx.new(|cx| Workspace::new(None, window, cx)); ws = Some(w.clone()); let root = crate::ui::wins::PanelWin::main(w, cx); gpui_component::Root::new(root, window, cx) });
@@ -172,16 +172,6 @@ fn pasting_an_image_attaches_it_and_sends_it(cx: &mut TestAppContext) {
     let sent = cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.iter().find_map(|m| if let crate::core::claude::Msg::User { text, images } = m { Some((text.clone(), images.len())) } else { None }));
     assert_eq!(sent, Some(("what is this".to_string(), 1)));
     assert_eq!(cx.read(|cx| ws.read(cx).panes_ui["s"].imgs.len()), 0);
-}
-
-#[gpui_kit::test]
-fn files_dropped_from_finder_become_mentions(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([]), json!({})));
-    frame(cx, h);
-    let root = uitest_proj();
-    cx.update(|cx| ws.update(cx, |w, cx| w.drop_paths(&[root.join("a.py"), "/etc/hosts".into()], cx)));
-    frame(cx, h);
-    assert_eq!(draft(cx, &ws), "@a.py @/etc/hosts ");
 }
 
 fn sent(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Vec<serde_json::Value> { cx.read(|cx| ws.read(cx).chat.test_sent.iter().filter_map(|l| serde_json::from_str(l).ok()).collect()) }
@@ -445,7 +435,7 @@ fn open_editor_with(cx: &mut TestAppContext, text: &str) -> (AnyWindowHandle, En
     frame(cx, h);
     (h, ws, path)
 }
-fn ed(cx: &mut TestAppContext, ws: &Entity<Workspace>, path: &str) -> String { cx.read(|cx| ws.read(cx).editors.docs[path].state.read(cx).value().to_string()) }
+pub(crate) fn ed(cx: &mut TestAppContext, ws: &Entity<Workspace>, path: &str) -> String { cx.read(|cx| ws.read(cx).editors.docs[path].state.read(cx).value().to_string()) }
 
 #[gpui_kit::test]
 fn jetbrains_editor_shortcuts_edit_the_code(cx: &mut TestAppContext) {
@@ -1812,6 +1802,127 @@ fn finished_agents_leave_the_list_after_your_next_message(cx: &mut TestAppContex
     assert!(probe_at("ag-fin").is_none() && probe_at("ag-ta").is_none(), "after your next message: gone from the list");
 }
 
+/// (0.18.2) Send now (⌃Enter as in the CLI, ⌘Enter, the button on a queued message): what is in the box and what waits is
+/// read at once. A running command goes to the background; only what cannot is interrupted. Nothing is ended or lost.
+#[gpui_kit::test]
+fn send_now_has_claude_read_what_waits_at_once(cx: &mut TestAppContext) {
+    let kinds = |cx: &mut TestAppContext, ws: &Entity<Workspace>| -> Vec<String> { let v = sent(cx, ws); cx.update(|cx| ws.update(cx, |w, _| w.chat.test_sent.clear())); v.iter().filter_map(|v| match v["type"].as_str() { Some("user") => Some("message".to_string()), Some("control_request") => Some(format!("{}{}", v["request"]["subtype"].as_str().unwrap_or(""), if v["request"]["send_now"] == true { " now" } else { "" })), _ => None }).filter(|k| k == "message" || k.starts_with("interrupt") || k == "background_tasks").collect() };
+    let put = |cx: &mut TestAppContext, ws: &Entity<Workspace>, t: &str| { let t = t.to_string(); cx.update(|cx| ws.update(cx, |w, cx| w.set_draft("s", t, cx))); };
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"long job"}]), json!({"status": "working"})));
+    frame(cx, h); focus_box(cx, h, &ws); kinds(cx, &ws);
+    // the person's words have their room beside the buttons
+    cx.update(|cx| ws.update(cx, |w, cx| { w.sess_mut("s").unwrap().convo.queued.push(crate::core::session::Queued { text: "Use the shop's own currency ".repeat(20), images: vec![], uuid: "q".into() }); cx.notify(); })); clear_probes(); frame(cx, h);
+    let (text, row) = crate::ui::kit::PROBES.with(|p| (p.borrow()["qtext-0"].size.width, p.borrow()["queued-0"].size.width)); assert!(row - text < gpui_kit::px(300.), "{text:?} of {row:?}"); cx.update(|cx| ws.update(cx, |w, cx| { w.sess_mut("s").unwrap().convo.queued.clear(); cx.notify(); }));
+    // Claude writes: the message goes first, then the turn makes way
+    put(cx, &ws, "stop, do this"); frame(cx, h); press(cx, h, "ctrl-enter");
+    assert_eq!(kinds(cx, &ws), ["message", "interrupt now"]); assert_eq!(draft(cx, &ws), "");
+    // with an empty box: what waits already; ⌘Enter and the button do the same
+    press(cx, h, "cmd-enter"); assert_eq!(kinds(cx, &ws), ["interrupt now"]);
+    click(cx, h, "qnow-0"); assert_eq!(kinds(cx, &ws), ["interrupt now"]);
+    // a plain Enter only queues
+    put(cx, &ws, "later"); frame(cx, h); press(cx, h, "enter"); assert_eq!(kinds(cx, &ws), ["message"]);
+    // a command runs: it is moved to the background, and nothing is interrupted when Claude then takes the messages in
+    let tool = |cx: &mut TestAppContext, ws: &Entity<Workspace>| cx.update(|cx| ws.update(cx, |w, cx| { let s = w.sess_mut("s").unwrap();
+        for e in crate::core::claude::parse(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"make"}}]}}"#, "/p") { crate::core::session::reduce(&mut s.convo, e, 1); } cx.notify(); }));
+    tool(cx, &ws); cx.update(|cx| ws.update(cx, |w, _| { w.chat.test_answers.insert("background_tasks".into(), json!({"backgrounded": true})); }));
+    press(cx, h, "ctrl-enter"); assert_eq!(kinds(cx, &ws), ["background_tasks"]);
+    cx.update(|cx| ws.update(cx, |w, _| w.sess_mut("s").unwrap().convo.queued.clear())); cx.executor().advance_clock(std::time::Duration::from_secs(4)); cx.run_until_parked();
+    assert_eq!(kinds(cx, &ws), [""; 0], "taken in: no interrupt");
+    // moved, but the message is still not read after 3 s: the turn makes way
+    put(cx, &ws, "and this"); frame(cx, h); press(cx, h, "ctrl-enter"); assert_eq!(kinds(cx, &ws), ["message", "background_tasks"]);
+    cx.executor().advance_clock(std::time::Duration::from_secs(4)); cx.run_until_parked(); assert_eq!(kinds(cx, &ws), ["interrupt now"]);
+    // a command that just began cannot be moved yet: asked again for 6 s, and only then interrupted
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.test_answers.insert("background_tasks".into(), json!({"backgrounded": false})); }));
+    press(cx, h, "ctrl-enter"); for _ in 0..13 { cx.executor().advance_clock(std::time::Duration::from_millis(501)); cx.run_until_parked(); }
+    let k = kinds(cx, &ws); assert_eq!(k.last().map(String::as_str), Some("interrupt now")); assert!(k.len() == 13 && k[..12].iter().all(|k| k == "background_tasks"), "{k:?}");
+    // nothing runs: an ordinary message
+    cx.update(|cx| ws.update(cx, |w, _| { let s = w.sess_mut("s").unwrap(); s.convo.queued.clear(); s.convo.status = crate::core::session::Status::Done; }));
+    put(cx, &ws, "next"); frame(cx, h); press(cx, h, "ctrl-enter"); cx.run_until_parked();
+    assert!(!kinds(cx, &ws).iter().any(|k| k.starts_with("interrupt"))); assert!(cx.read(|cx| matches!(ws.read(cx).sess("s").unwrap().convo.msgs.last(), Some(crate::core::claude::Msg::User { text, .. }) if text == "next")));
+}
+
+/// (0.18.2 review) Send now is for what waited at the press: a message queued after it does not interrupt; a second press at once asks once.
+#[gpui_kit::test]
+fn send_now_is_for_the_messages_of_its_press(cx: &mut TestAppContext) {
+    let kinds = |cx: &mut TestAppContext, ws: &Entity<Workspace>| sent(cx, ws).iter().filter(|v| v["type"] == "control_request").map(|v| v["request"]["subtype"].as_str().unwrap_or("").to_string()).filter(|k| k == "interrupt" || k == "background_tasks").collect::<Vec<_>>();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"long job"}]), json!({"status": "working"}))); frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { let s = w.sess_mut("s").unwrap(); for e in crate::core::claude::parse(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"make"}}]}}"#, "/p") { crate::core::session::reduce(&mut s.convo, e, 1); } w.chat.test_answers.insert("background_tasks".into(), json!({"backgrounded": true})); w.send("one".into(), Some("s".into()), vec![], cx); w.read_now("s", cx); w.read_now("s", cx); })); cx.run_until_parked();
+    assert_eq!(kinds(cx, &ws), ["background_tasks"], "one press or two");
+    // taken in, and another is queued with a plain Enter meanwhile
+    cx.update(|cx| ws.update(cx, |w, cx| { w.sess_mut("s").unwrap().convo.queued.clear(); w.send("later".into(), Some("s".into()), vec![], cx); })); cx.executor().advance_clock(std::time::Duration::from_secs(4)); cx.run_until_parked(); assert_eq!(kinds(cx, &ws), ["background_tasks"], "it waits its turn");
+    // Claude writes: two presses at once are one interrupt, and a later one asks again
+    cx.update(|cx| ws.update(cx, |w, cx| { w.sess_mut("s").unwrap().convo.msgs.push(crate::core::claude::Msg::Text { text: "…".into(), streaming: true, open: true }); w.sess_mut("s").unwrap().convo.msgs.each_mut(|_| true, |m| if let crate::core::claude::Msg::Tool(t) = m { t.state = crate::core::claude::ToolState::Done; }); w.read_now("s", cx); w.read_now("s", cx); })); assert_eq!(kinds(cx, &ws).iter().filter(|k| *k == "interrupt").count(), 1);
+    cx.run_until_parked(); cx.update(|cx| ws.update(cx, |w, cx| w.read_now("s", cx))); assert_eq!(kinds(cx, &ws).iter().filter(|k| *k == "interrupt").count(), 2);
+}
+/// The first message waits for its checkpoint; what is sent right after it comes after it, in order, and can be taken back.
+#[gpui_kit::test]
+fn a_quick_second_message_comes_second(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({}))); frame(cx, h);
+    let q = cx.update(|cx| ws.update(cx, |w, cx| { for t in ["first", "second", "third"] { w.send(t.into(), Some("s".into()), vec![], cx); } w.read_now("s", cx); assert!(w.chat.test_sent.iter().all(|l| !l.contains("second"))); let q = w.sess("s").unwrap().convo.queued[1].uuid.clone(); w.take_back("s", Some(q.clone()), true, cx); q })); wait_for(cx, h, "written", |cx| sent(cx, &ws).iter().any(|v| v["request"]["send_now"] == true));
+    let v: Vec<String> = sent(cx, &ws).iter().filter(|v| v["type"] == "user" || v["request"]["send_now"] == true).map(|v| if v["type"] == "user" { v["message"]["content"][0]["text"].as_str().or(v["message"]["content"].as_str()).unwrap_or("").to_string() } else { "now".into() }).collect(); assert_eq!(v, ["first", "second", "now"]); assert!(!sent(cx, &ws).iter().any(|v| v["uuid"] == q.as_str())); assert_eq!(draft(cx, &ws), "third");
+}
+/// What is sent while the checkpoint before a message is made is read after it, each once and in order, also when the Claude from before
+/// ends meanwhile, Esc is pressed, or the turn before is only now over.
+#[gpui_kit::test]
+fn messages_behind_a_checkpoint_go_once_and_in_order(cx: &mut TestAppContext) {
+    use crate::core::engine::EngineEv;
+    for way in ["", "exited", "esc", "result"] {
+        let (h, ws) = open(cx, state(json!([]), json!({}))); frame(cx, h);
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| {
+            w.chat.live.insert("s".into()); w.send("A".into(), Some("s".into()), vec![], cx); w.send("B".into(), Some("s".into()), vec!["data:image/png;base64,iVBORw0KGgo=".into()], cx);
+            match way { "exited" => w.on_engine("s".into(), EngineEv::Exited(1), window, cx), "esc" => w.stop("s", cx), "result" => w.on_engine("s".into(), EngineEv::Line(json!({"type":"result","subtype":"success","result":""}).to_string()), window, cx), _ => {} }
+            w.send("C".into(), Some("s".into()), vec![], cx); w.send("D".into(), Some("s".into()), vec![], cx);
+        })).unwrap();
+        wait_for(cx, h, "written", |cx| { cx.executor().advance_clock(std::time::Duration::from_millis(100)); sent(cx, &ws).iter().filter(|v| v["type"] == "user").count() >= 4 });
+        let read = |cx: &mut TestAppContext| -> Vec<String> { sent(cx, &ws).iter().filter(|v| v["type"] == "user").map(|v| v["message"]["content"][0]["text"].as_str().or(v["message"]["content"][1]["text"].as_str()).or(v["message"]["content"].as_str()).unwrap_or("").to_string()).collect() };
+        cx.executor().advance_clock(std::time::Duration::from_secs(1)); cx.run_until_parked(); assert_eq!(read(cx), ["A", "B", "C", "D"], "{way}");
+        cx.read(|cx| { let w = ws.read(cx); let s = w.sess("s").unwrap(); assert_eq!((s.convo.queued.len(), s.queue.len(), w.chat.first.len()), (3, 0, 0), "{way}"); assert!(way == "result" || matches!(s.convo.msgs.last(), Some(crate::core::claude::Msg::User { text, .. }) if text == "A"), "{way}: no error"); assert!(crate::ui::chat::logic::is_busy(s), "{way}"); });
+        // (Esc still counts: a Claude that does not answer it is ended)
+        if way == "esc" { cx.executor().advance_clock(std::time::Duration::from_secs(4)); cx.run_until_parked(); assert!(cx.read(|cx| !crate::ui::chat::logic::is_busy(ws.read(cx).sess("s").unwrap()))); }
+        // Claude ends now, with none of them read: each is kept once, to be sent again
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.on_engine("s".into(), EngineEv::Exited(1), window, cx))).unwrap(); cx.read(|cx| assert_eq!(ws.read(cx).sess("s").unwrap().queue, ["B", "C", "D"], "{way}"));
+        // (with its picture)
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.chat.test_sent.clear(); w.send("E".into(), Some("s".into()), vec![], cx); w.on_engine("s".into(), EngineEv::Line(json!({"type":"result","subtype":"success","result":""}).to_string()), window, cx); })).unwrap();
+        wait_for(cx, h, "sent again", |cx| { cx.executor().advance_clock(std::time::Duration::from_millis(100)); sent(cx, &ws).iter().any(|v| v["type"] == "user" && v.to_string().contains("\"B\"")) }); assert!(sent(cx, &ws).iter().any(|v| v.to_string().contains("\"B\"") && v.to_string().contains("iVBORw0KGgo=")), "{way}"); assert!(cx.read(|cx| ws.read(cx).chat.queue_pics.is_empty()));
+        // (the next round has the same conversation: one window of it at a time)
+        cx.update_window(h, |_, window, _| window.remove_window()).unwrap(); cx.run_until_parked();
+    }
+}
+/// Claude ended with a message queued: the next one's turn ends as a turn does (its checkpoint, its task).
+#[gpui_kit::test]
+fn a_claude_that_ended_leaves_nothing_waiting(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"long job"}]), json!({"status": "working"}))); frame(cx, h);
+    let line = |cx: &mut TestAppContext, l: String| cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.on_engine("s".into(), crate::core::engine::EngineEv::Line(l), window, cx))).unwrap(); let left = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.waits.len());
+    line(cx, json!({"type":"command_lifecycle","command_uuid":"u1","state":"queued"}).to_string()); assert_eq!(left(cx), 1);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.on_engine("s".into(), crate::core::engine::EngineEv::Exited(0), window, cx))).unwrap(); assert_eq!(left(cx), 0);
+    line(cx, json!({"type":"command_lifecycle","command_uuid":"u2","state":"queued"}).to_string()); line(cx, "{\"type\":\"tern\",\"what\":\"gap\"}".into()); assert_eq!(left(cx), 0);
+}
+/// The @ menu writes a name with a $ as it is.
+#[gpui_kit::test]
+fn the_file_menu_writes_a_name_with_a_dollar(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({}))); frame(cx, h); focus_box(cx, h, &ws); let rows = |cx: &mut TestAppContext, q: &str| { let q = q.to_string(); cx.update(|cx| ws.update(cx, |w, cx| { w.set_draft("s", format!("@{q}"), cx); let u = w.panes_ui.get_mut("s").unwrap(); u.mention = Some((q.clone(), vec![("app/$id.tsx".into(), vec![])])); u.mention_ask = Some(q); })); frame(cx, h); };
+    rows(cx, "id"); press(cx, h, "enter"); assert_eq!(draft(cx, &ws), "@app/$id.tsx ");
+    rows(cx, "id"); clear_probes(); frame(cx, h); click(cx, h, "fmi-0"); assert_eq!(draft(cx, &ws), "@app/$id.tsx ");
+}
+
+/// (0.18.2) A turn interrupted while a message waits: Claude goes on with the message at once. It is not a finished turn,
+/// its task is not stopped, and Stop's 3 seconds are over (it ended Claude in the middle of the message's answer before).
+#[gpui_kit::test]
+fn a_turn_that_makes_way_for_a_message_goes_on(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"long job"}]), json!({"status": "working"})));
+    frame(cx, h);
+    let feed = |cx: &mut TestAppContext, l: serde_json::Value| cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| for e in crate::core::claude::parse(&l.to_string(), "/p") { w.apply_ev("s", e, window, cx); })).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.live.insert("s".into()); w.send("a correction".into(), Some("s".into()), vec![], cx); }));
+    let u = cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.queued[0].uuid.clone());
+    feed(cx, json!({"type":"command_lifecycle","command_uuid":u,"state":"queued"}));
+    cx.update(|cx| ws.update(cx, |w, cx| w.stop("s", cx)));
+    feed(cx, json!({"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools","result":""}));
+    assert!(cx.read(|cx| !ws.read(cx).sess("s").unwrap().unread && !ws.read(cx).chat.user_stopped.contains("s")), "not over");
+    feed(cx, json!({"type":"command_lifecycle","command_uuid":u,"state":"started"}));
+    cx.executor().advance_clock(std::time::Duration::from_secs(4)); cx.run_until_parked();
+    cx.read(|cx| { let w = ws.read(cx); let s = w.sess("s").unwrap(); assert!(crate::ui::chat::logic::is_busy(s) && w.chat.live.contains("s"), "Claude was ended while it answered: {:?}", s.convo.status); assert!(s.convo.waits.is_empty() && s.convo.queued.is_empty()); });
+}
+
 /// A message sent while Claude works goes to Claude at once and shows as queued (Claude reads it at its next step, not
 /// after the whole turn); ↑ in the empty box takes it back to edit; when Claude takes it in, it moves into the conversation.
 #[gpui_kit::test]
@@ -1885,7 +1996,8 @@ pub(crate) fn workspace(root: &gpui_kit::AnyView, cx: &gpui_kit::App) -> Option<
 pub(crate) fn wait_for(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, f: impl Fn(&mut TestAppContext) -> bool) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < until { cx.update_window(h, |root, window, cx| { if let Some(w) = workspace(&root, cx) { w.update(cx, |w, cx| w.pump_remote(window, cx)); } }).unwrap(); frame(cx, h); if f(cx) { return } std::thread::sleep(std::time::Duration::from_millis(30)); }
-    panic!("never happened: {what}");
+    let said = cx.update_window(h, |root, _, cx| workspace(&root, cx).and_then(|w| w.read(cx).toast.clone())).ok().flatten();
+    panic!("never happened: {what} (the window says: {said:?})");
 }
 
 /// `wait_for`, with the test clock moving (Claude's output reaches the window once per frame timer).
@@ -2913,7 +3025,7 @@ fn shortcuts_can_be_changed_and_reset(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| ws.read(cx).saved.settings.shortcuts.is_empty()));
 }
 
-/// Settings → Language servers explains itself, and for a project on another Mac shows that Mac's servers.
+/// Settings → Languages & Tools for a project on another machine shows that machine's tools.
 #[gpui_kit::test]
 fn language_servers_of_a_remote_project_are_the_other_macs(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2924,10 +3036,10 @@ fn language_servers_of_a_remote_project_are_the_other_macs(cx: &mut TestAppConte
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
     frame(cx, h); click(cx, h, "set-tab-lsp");
-    wait_for(cx, h, "the other Mac's servers", |_| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("lsp-state-php")));
-    // (0.8.4) every helper Tern knows, as that Mac has them, each with Install and On / Off
-    for g in ["rs", "ts", "go", "java", "c", "laravel"] { assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key(&format!("lsp-state-{g}"))), "{g}"); }
-    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("lsp-off-php")));
+    wait_for(cx, h, "the other Mac's servers", |_| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("tool-state-phpantom")));
+    // (0.8.4) every helper Tern knows, as that Mac has them, each with its state and what can be done
+    for g in ["rust-analyzer", "vtsls", "gopls", "jdtls", "clangd", "laravel-lsp", "debugpy", "oracle"] { assert!(drawn(&format!("tool-state-{g}")), "{g}"); }
+    assert!(drawn("tool-more-phpantom") && drawn("tools-where"), "and which machine it is");
     let _ = std::fs::remove_dir_all(&home.dir);
 }
 
@@ -3046,6 +3158,18 @@ fn a_sql_console_is_one_click_away(cx: &mut TestAppContext) {
     assert_eq!(t, vec![("dbl".to_string(), true); 3], "header SQL and + in the tabs bar open consoles");
 }
 
+/// (0.18.2) In a console ⌘⏎ runs the statement and ⌘S saves the query in every key set, also where the code editor has these keys for
+/// something else (Start New Line, Save).
+#[gpui_kit::test]
+fn the_consoles_keys_are_its_own_in_every_key_set(cx: &mut TestAppContext) {
+    for (preset, _, _) in crate::core::keymap::PRESETS {
+        let mut st = db_state(json!([db_conn("dbl", "local")])); st["settings"]["keymapPreset"] = json!(preset); let (h, ws) = open(cx, st); click(cx, h, "rail-db"); click(cx, h, "db-new-sql"); let tab = cx.read(|cx| ws.read(cx).db_shown().unwrap());
+        cx.update_window(h, |_, window, cx| { let e = ws.read(cx).db.tabs.iter().find(|t| t.id == tab).and_then(|t| t.editor.clone()).unwrap(); e.update(cx, |s, cx| { s.set_value("select 1;", window, cx); s.focus(window, cx); }); }).unwrap(); frame(cx, h);
+        press(cx, h, "cmd-enter"); assert!(cx.read(|cx| ws.read(cx).db.tabs.iter().any(|t| t.id == tab && (t.loading || t.msg.is_some()))), "{preset}: ⌘⏎ runs it"); assert_eq!(cx.read(|cx| ws.read(cx).db.tabs.iter().find(|t| t.id == tab).and_then(|t| t.editor.clone()).unwrap().read(cx).value().to_string()), "select 1;", "{preset}");
+        press(cx, h, "cmd-s"); assert!(cx.read(|cx| ws.read(cx).db.saving.is_some()), "{preset}: ⌘S names the query");
+    }
+}
+
 #[gpui_kit::test]
 fn databases_without_a_tab_give_claude_the_middle(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, db_state(json!([db_conn("dbl", "local")])));
@@ -3104,7 +3228,7 @@ fn the_sql_console_completes_tables_and_columns(cx: &mut TestAppContext) {
     cx.update_window(h, |_, window, cx| ed.update(cx, |s, cx| s.focus(window, cx))).unwrap();
     let text = |cx: &mut TestAppContext| cx.read(|cx| ed.read(cx).value().to_string());
     let settle = |cx: &mut TestAppContext| for _ in 0..6 { cx.executor().advance_clock(std::time::Duration::from_millis(60)); cx.run_until_parked(); frame(cx, h); };
-    let menu = |cx: &mut TestAppContext| cx.read(|cx| { let s = ed.read(cx).completion_menu_state(); (s.open, s.items.iter().map(|i| (i.label.clone(), i.detail.clone().unwrap_or_default())).collect::<Vec<_>>()) });
+    let menu = |cx: &mut TestAppContext| cx.read(|cx| { let l = ws.read(cx).sug.list.as_ref(); (l.is_some_and(|l| l.shown()), l.map(|l| l.told()).unwrap_or_default()) });
     input(cx, h, "select * from "); input(cx, h, "u"); settle(cx);
     let (open, items) = menu(cx);
     assert!(open, "opens by itself as you type");
@@ -4054,6 +4178,7 @@ fn agents_state(name: &str) -> (serde_json::Value, String) {
 /// A worker's turn ends with this answer (what Claude would have written).
 fn finish_turn(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, sid: &str, answer: &str) {
     let (sid, answer) = (sid.to_string(), answer.to_string());
+    cx.run_until_parked(); // (the message that began the turn is written before the turn can end)
     cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| {
         if let Some(s) = w.sess_mut(&sid) { s.convo.msgs.push(crate::core::claude::Msg::Text { text: answer.clone(), streaming: false, open: false }); s.convo.status = crate::core::session::Status::Done; }
         w.team_turn_end(&sid, false, cx);
@@ -4366,7 +4491,7 @@ fn every_turn_end_finishes_its_task(cx: &mut TestAppContext) {
     assert!(mgr_msgs(cx).iter().any(|m| m.contains("Two") && m.contains("stopped")), "the manager hears it");
     // Stop, then a correction: the same task goes on (steering), and ends normally
     let t4 = cx.update(|cx| ws.update(cx, |w, cx| { w.team_deliver("s-w1", cx); w.project().unwrap().team.iter().find(|t| t.id == t3.id).cloned().unwrap() }));
-    assert_eq!(t4.status, "working");
+    assert_eq!(t4.status, "working"); cx.run_until_parked();
     cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s-w1") { s.convo.status = crate::core::session::Status::Done; } w.team_turn_end_ex("s-w1", false, true, cx); w.send("Do it in c.txt instead".into(), Some("s-w1".into()), vec![], cx); w.auto_tick(cx); w.auto_tick(cx); }));
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t3.id).unwrap().status.clone()), "working", "steered: still its task");
     finish_turn(cx, h, &ws, "s-w1", "Used c.txt.");
@@ -4924,14 +5049,15 @@ fn ftr_claude_and_save_know_a_card_is_not_text(cx: &mut TestAppContext) {
 // ---- one is a finding of that recheck; take the #[ignore] away with the fix. Run them with
 // ---- `cargo test rc_ -- --include-ignored --test-threads=1`.
 
-/// Recheck F1 (file kinds, bugs 2 and 4 together): a name that says text with content that is not (a.out, a .pkl,
-/// a .log over 5 MB) gets its card when it is opened, but the card is made in `open_file_nav` only. After a restart
+/// Recheck F1 (file kinds, bugs 2 and 4 together): a name that says text with content that is not (a.out, a .pkl)
+/// gets its card when it is opened, but the card is made in `open_file_nav` only. After a restart
 /// (or a switch to a project whose open tab it is) the frame's "restore the open file" asks `open_view`, which goes
 /// by the name ("text"), then the text editor, which fails: "No file open" under the selected tab, as before the fix.
 /// And because the tab then has neither an editor nor a view, the frame tries again on EVERY frame: `open_view`
 /// plus `fsx::read_file`, which reads a file of up to 5 MB whole each time.
 /// Fix: let the frame use the same fallback as `open_file_nav` (one function that makes a tab's content), and
-/// remember a tab that could not be opened so it is not tried again each frame.
+/// remember a tab that could not be opened so it is not tried again each frame. (0.18.2) A log
+/// of one line of 5 MB, a card until then, opens read only after a restart too.
 #[gpui_kit::test]
 fn rc_a_text_name_with_binary_content_keeps_its_card_after_a_restart(cx: &mut TestAppContext) {
     let (mut st, root) = ftr_root("rc-restart");
@@ -4947,13 +5073,13 @@ fn rc_a_text_name_with_binary_content_keeps_its_card_after_a_restart(cx: &mut Te
     let t = std::time::Instant::now(); for _ in 0..20 { frame(cx, h); } let per_frame = t.elapsed() / 40;
     cx.update(|cx| ws.update(cx, |w, cx| { if let Some(p) = w.project_mut() { p.active = Some(big.clone()); } cx.notify(); }));
     frame(cx, h);
-    let card_big = ftr_has(&ftr_drawn(cx, h), "fv-card");
+    let read_big = cx.update(|cx| ws.read(cx).big(&big).is_some()) && !ftr_has(&ftr_drawn(cx, h), "fv-card");
     // (clicked, both get the card: that part of bug 4 is fixed)
     ftr_open(cx, h, &ws, &out); let clicked = ftr_has(&ftr_drawn(cx, h), "fv-card");
     let t = std::time::Instant::now(); for _ in 0..20 { frame(cx, h); } let with_card = t.elapsed() / 40;
     let _ = std::fs::remove_dir_all(&root);
     assert!(clicked, "opened by a click, a.out has its card");
-    assert!(card_out && card_big, "after a restart: a.out has its card: {card_out}, big.log (over 5 MB) has its card: {card_big}; a frame took {per_frame:?} meanwhile (with the card: {with_card:?})");
+    assert!(card_out && read_big, "after a restart: a.out has its card: {card_out}, big.log (a line of 5 MB) is open read only: {read_big}; a frame took {per_frame:?} meanwhile (with the card: {with_card:?})");
 }
 
 /// Recheck F2: a card of a file on another machine. (a) When Tern reads the disk again (the window comes to the
@@ -5042,7 +5168,7 @@ fn rc_a_remote_save_counts_when_the_other_machine_answers(cx: &mut TestAppContex
     })).unwrap();
     set(cx, "v2\n"); assert!(dirty(cx));
     // (as after two saves of this editor whose answers are still on their way)
-    cx.update(|cx| ws.update(cx, |w, _| { w.editors.sent.insert(path.clone(), vec!["v1 and a bit\n".into(), "v2\n".into()]); }));
+    cx.update(|cx| ws.update(cx, |w, _| { w.editors.sent.insert(path.clone(), vec!["v1 and a bit\n".into(), "v2\n".into()].into_iter().map(|t: &str| gpui_component::input::Rope::from_str(t)).collect()); }));
     // the answer to an older save: what was written is the saved text, what was typed since stays unsaved
     on(cx, RemoteUi::Saved { path: path.clone(), err: None, text: "v1 and a bit\n".into() });
     assert!(dirty(cx) && ed(cx, &ws, &path) == "v2\n", "an answer never changes the editor's text");
@@ -5882,7 +6008,7 @@ fn review_072_the_revert_marks_match_what_git_says() {
     std::fs::write(root.join("tail.txt"), rv072_lines(27)).unwrap();
     std::fs::write(root.join("q.sql"), rv072_lines(30).replace("line 5\n", "")).unwrap();
     std::fs::write(root.join("new.txt"), "a new file\nof two lines\n").unwrap();
-    let patch = crate::core::review::patch_for(&r, None);
+    let patch = crate::core::review::patch_for(&r, None).unwrap();
     let hunks = crate::ui::review::patch_hunks(&patch);
     let files: Vec<String> = gpui_component::diff::DiffFile::parse(&patch).unwrap_or_default().iter().map(|f| f.path().to_string()).collect();
     println!("OBS the files as the diff view names them: {files:?}\nOBS the marks: {hunks:?}");
@@ -5917,7 +6043,7 @@ fn review_072_a_revert_mark_in_a_renamed_file_keeps_the_file() {
     rv072_git(&r, &["mv", "old.txt", "new.txt"]);
     std::fs::write(root.join("new.txt"), rv072_lines(30).replace("line 2\n", "LINE TWO\n")).unwrap();
     rv072_git(&r, &["add", "-A"]);
-    let patch = crate::core::review::patch_for(&r, None);
+    let patch = crate::core::review::patch_for(&r, None).unwrap();
     let hunks = crate::ui::review::patch_hunks(&patch);
     println!("OBS the patch's head: {:?}\nOBS the marks: {hunks:?}", patch.lines().take(7).collect::<Vec<_>>());
     // (fixed: a renamed file has no ↶ — Reject file is its way — and a revert of its lines is refused)
@@ -6275,7 +6401,7 @@ fn recheck_072_a_revert_mark_on_deleted_lines_reverts_them() {
     std::fs::write(root.join("f.txt"), rv072_lines(30)).unwrap();
     rv072_git(&r, &["init", "-q"]); rv072_git(&r, &["add", "."]); rv072_git(&r, &["commit", "-qm", "first"]);
     std::fs::write(root.join("f.txt"), rv072_lines(30).replace("line 10\n", "")).unwrap();
-    let hunks = crate::ui::review::patch_hunks(&crate::core::review::patch_for(&r, None));
+    let hunks = crate::ui::review::patch_hunks(&crate::core::review::patch_for(&r, None).unwrap());
     let header = rv072_git(&r, &["diff", "--no-color", "-U0", "HEAD", "--", "f.txt"]).lines().find(|l| l.starts_with("@@")).map(str::to_string);
     println!("OBS the marks: {hunks:?}; git's own header: {header:?}");
     let h = hunks.first().cloned().expect("a mark for the deleted line");
@@ -8522,7 +8648,7 @@ fn a_form_for_a_variable_sends_its_value_to_the_machine_only(cx: &mut TestAppCon
 
 // ---------------------------------------------------------------------- 0.8.2: language features (plans/ide-audit.md §3)
 
-fn lsp_proj(name: &str, files: &[(&str, &str)]) -> (serde_json::Value, String) {
+pub(crate) fn lsp_proj(name: &str, files: &[(&str, &str)]) -> (serde_json::Value, String) {
     let dir = std::env::temp_dir().join(format!("tern-ui-lsp-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
     let root = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string();
@@ -8531,19 +8657,19 @@ fn lsp_proj(name: &str, files: &[(&str, &str)]) -> (serde_json::Value, String) {
     (st, root)
 }
 /// The stand-in language server for every language of this window (UI tests start no real one).
-fn with_fake_lsp(cx: &mut TestAppContext, ws: &Entity<Workspace>, name: &str) -> std::path::PathBuf {
+pub(crate) fn with_fake_lsp(cx: &mut TestAppContext, ws: &Entity<Workspace>, name: &str) -> std::path::PathBuf {
     let bin = crate::core::lsp::fake::server(name);
     // its answers come from the reader threads of a real process
     cx.executor().allow_parking();
     cx.update(|cx| ws.update(cx, |w, _| *w.lsp.test_bin.lock().unwrap() = Some(bin.clone())));
     bin
 }
-fn caret_to(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, path: &str, o: usize) {
+pub(crate) fn caret_to(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, path: &str, o: usize) {
     let path = path.to_string();
     cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(o..o, cx); }); }).unwrap();
     frame(cx, h);
 }
-fn caret_line(cx: &mut TestAppContext, ws: &Entity<Workspace>, path: &str) -> u32 { cx.read(|cx| ws.read(cx).editors.docs[path].state.read(cx).cursor_position().line) }
+pub(crate) fn caret_line(cx: &mut TestAppContext, ws: &Entity<Workspace>, path: &str) -> u32 { cx.read(|cx| ws.read(cx).editors.docs[path].state.read(cx).cursor_position().line) }
 
 /// Audit 3.F: Rename (⇧F6) sent the editor's text to the language server, then applied the offsets it answered to
 /// the text on DISK and wrote it: with unsaved edits above, the wrong characters were replaced (and the edits lost).
@@ -8580,6 +8706,68 @@ fn rename_changes_the_editor_text_and_never_crashes_on_accents(cx: &mut TestAppC
     assert_eq!(shown, "// a note\n<?php\nfunction sum() { return 1; }\n$msg = \"üüüüüüüü\"; sum();\n", "renamed in the editor, the unsaved note kept");
     assert_eq!(disk, a_text, "the open file is not written behind its editor");
     assert!(dirty, "the editor's change is unsaved, like any edit");
+}
+
+/// A rename that waits until the project is read says so all the while; Esc, Cancel or another rename drops it; and what it changes is
+/// in its own project, also when another one is in front by then.
+#[gpui_kit::test]
+fn a_rename_that_waits_shows_it_and_can_be_dropped(cx: &mut TestAppContext) {
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut st, root) = lsp_proj("rename-waits", &[("a.php", "<?php\nfunction total() {}\n"), ("b.php", "<?php\necho total();\n")]); let (a, b) = (format!("{root}/a.php"), format!("{root}/b.php")); let (o, other) = lsp_proj("rename-other", &[("x.txt", "x\n")]); let mut o = o["projects"][0].clone(); o["id"] = json!("other"); o["sessions"] = json!([]); st["projects"].as_array_mut().unwrap().push(o);
+    let (h, ws) = open(cx, st); let bin = with_fake_lsp(cx, &ws, "rename-waits"); cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&a, window, cx))).unwrap(); frame(cx, h); frame(cx, h);
+    wait_for(cx, h, "the open file in the server", |_| crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/didOpen"));
+    let srv = cx.read(|cx| ws.read(cx).lsp.running(&root).into_iter().next().unwrap().1); let say = |k: &str, p: u32| srv.notify("test/send", json!({"method": "$/progress", "params": {"token": "t", "value": {"kind": k, "title": "Indexing", "percentage": p}}})); let words = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).toast.as_ref().map(|t| t.to_string())).unwrap_or_default();
+    let read = |cx: &mut TestAppContext, p: u32| { say(if p < 100 { "begin" } else { "end" }, p); wait_for(cx, h, "heard", |_| srv.reading().words() == (p < 100).then(|| format!("Reading project… {p} %"))); };
+    let go = |cx: &mut TestAppContext, name: &str| { caret_to(cx, h, &ws, &a, 18); press(cx, h, "shift-f6"); let n = name.to_string(); cx.update_window(h, |_, window, cx| { let i = ws.read(cx).overlay.as_ref().and_then(|o| o.input.clone()).unwrap(); i.update(cx, |s, cx| s.set_value(n, window, cx)); }).unwrap(); click(cx, h, "ov-ok"); };
+    let kept = |cx: &mut TestAppContext| { for _ in 0..10 { std::thread::sleep(std::time::Duration::from_millis(20)); cx.executor().advance_clock(std::time::Duration::from_secs(1)); cx.run_until_parked(); frame(cx, h); } ed(cx, &ws, &a).contains("total") && std::fs::read_to_string(&b).unwrap().contains("total") };
+    for by in ["escape", "cancel"] {
+        read(cx, 12); go(cx, "sum"); assert_eq!(words(cx), "Rename waits: Reading project… 12 %"); cx.executor().advance_clock(std::time::Duration::from_secs(20)); cx.run_until_parked(); assert_eq!(words(cx), "Rename waits: Reading project… 12 %", "it stays");
+        if by == "escape" { press(cx, h, "escape"); } else { clear_probes(); frame(cx, h); click(cx, h, "toast-undo"); } assert_eq!(words(cx), "", "{by}"); read(cx, 100); assert!(kept(cx), "{by}"); assert_eq!(words(cx), "", "{by}");
+    }
+    // another one instead, and the other project comes to the front before the first is read
+    read(cx, 12); go(cx, "first"); go(cx, "second"); cx.update(|cx| ws.update(cx, |w, cx| { w.saved.active_id = Some("other".into()); assert_eq!(w.root(), other); cx.notify(); })); read(cx, 100);
+    wait_for(cx, h, "renamed", |_| std::fs::read_to_string(&b).unwrap() == "<?php\necho second();\n"); wait_for(cx, h, "its words", |cx| words(cx).starts_with("Renamed (")); let of = cx.read(|cx| match &ws.read(cx).toast_undo { Some(crate::ui::shell::Undo::Edit { root, .. }) => root.clone(), x => format!("{x:?}") }); assert_eq!(of, root);
+    assert!(ed(cx, &ws, &a).contains("function second()")); drop(srv); for r in [root.as_str(), other.as_str()] { let _ = std::fs::remove_dir_all(r); } let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}
+/// (0.18.2) A project that comes to the front starts the helpers of its languages, in the folders their manifests are in: before a
+/// file is opened, and once.
+#[gpui_kit::test]
+fn a_project_in_front_starts_its_languages_helpers(cx: &mut TestAppContext) {
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (st, root) = lsp_proj("atopen", &[("api/composer.json", "{}"), ("api/a.php", "<?php\n")]); let (h, ws) = open(cx, st); let bin = with_fake_lsp(cx, &ws, "atopen");
+    cx.update(|cx| ws.update(cx, |w, _| { w.lang.opened.clear(); w.engines_tick(); w.engines_tick(); }));
+    wait_for(cx, h, "PHP's helper", |cx| cx.read(|cx| ws.read(cx).lsp_status.get(&format!("{root}::api::php")).is_some_and(|s| s.1 == crate::core::lsp::Status::Running)));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&format!("{root}/api/a.php"), window, cx))).unwrap(); frame(cx, h);
+    wait_for(cx, h, "the file in it", |_| crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/didOpen")); assert_eq!(crate::core::lsp::fake::log(&bin).iter().filter(|m| m["m"] == "initialize").count(), 1);
+    cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(None))); let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}
+
+/// (0.18.2) A file renamed in the tree: the language helper changes the names in the project's other files, open or not, in one
+/// step with the rename, and one Undo puts the name and every text back. Its own renames of files are done too.
+#[gpui_kit::test]
+fn a_renamed_file_and_its_imports_are_one_step_and_one_undo(cx: &mut TestAppContext) { renamed_with_imports(cx, "imports", false) }
+/// (the same, its tab not shown between the rename and the undo)
+#[gpui_kit::test]
+fn a_renamed_file_that_was_not_shown_again_is_undone_too(cx: &mut TestAppContext) { renamed_with_imports(cx, "imports2", true) }
+/// (the same with a helper that says a move's changes only when asked its own way, as TypeScript's)
+#[gpui_kit::test]
+fn a_renamed_files_imports_follow_with_typescripts_way_too(cx: &mut TestAppContext) { renamed_with_imports(cx, "ts-moves", false) }
+fn renamed_with_imports(cx: &mut TestAppContext, name: &str, undo_unseen: bool) {
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (st, root) = lsp_proj(name, &[("User.php", "<?php\nclass User {}\n"), ("a.php", "<?php\nuse User;\n"), ("b.php", "<?php\nnew User;\n")]); let f = |n: &str| format!("{root}/{n}"); let disk = |n: &str| std::fs::read_to_string(f(n)).unwrap_or_default();
+    let (h, ws) = open(cx, st); let bin = with_fake_lsp(cx, &ws, name); if name == "ts-moves" { std::fs::write(bin.with_file_name("ts-moves"), "").unwrap(); }
+    for n in ["User.php", "a.php"] { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&f(n), window, cx))).unwrap(); frame(cx, h); }
+    wait_for(cx, h, "the open files in the helper", |_| crate::core::lsp::fake::log(&bin).iter().filter(|m| m["m"] == "textDocument/didOpen").count() >= 2);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.files_start_rename(&f("User.php"), window, cx); })).unwrap(); edit_value(cx, h, &ws, "Person.php");
+    wait_for(cx, h, "the rename", |_| std::path::Path::new(&f("Person.php")).exists() && disk("b.php").contains("new Person;"));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { if undo_unseen { return } w.open_file(&f("Person.php"), window, cx) })).unwrap(); frame(cx, h);
+    assert_eq!(ed(cx, &ws, &f("a.php")), "<?php\nuse Person;\n"); if !undo_unseen { assert_eq!(ed(cx, &ws, &f("Person.php")), "<?php\nclass Person {}\n"); } assert!(!std::path::Path::new(&f("User.php")).exists());
+    wait_for(cx, h, "that the helper hears it", |_| crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "workspace/didRenameFiles"));
+    click(cx, h, "toast-undo"); wait_for(cx, h, "the undo", |_| std::path::Path::new(&f("User.php")).exists() && disk("b.php") == "<?php\nnew User;\n"); frame(cx, h);
+    wait_for(cx, h, "the editors back", |cx| ed(cx, &ws, &f("a.php")) == "<?php\nuse User;\n"); cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&f("User.php"), window, cx))).unwrap(); frame(cx, h); assert_eq!(ed(cx, &ws, &f("User.php")), "<?php\nclass User {}\n"); assert!(!std::path::Path::new(&f("Person.php")).exists());
+    // a rename no helper has changes for goes as ever
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.files_start_rename(&f("b.php"), window, cx); })).unwrap(); edit_value(cx, h, &ws, "zz.php"); wait_for(cx, h, "the plain rename", |_| disk("zz.php") == "<?php\nnew User;\n" && !std::path::Path::new(&f("b.php")).exists());
+    let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
 }
 
 /// Audit 3.A, 3.B, 3.C: diagnostics of a file in a `[id]` / accented folder show (the server's URI is decoded); a
@@ -8698,14 +8886,17 @@ fn redraws_do_not_copy_tabs_or_look_for_servers(cx: &mut TestAppContext) {
     press(cx, h, "cmd-z");
     assert!(!cx.read(|cx| ws.read(cx).editors.is_dirty(&path, cx)), "undone: saved again");
     assert!(took < std::time::Duration::from_millis(60), "300 looks at a 2 MB tab took {took:?}");
-    // Settings, General: drawn again and again, no server looked for; Language servers: once each
+    // Settings, General: drawn again and again, no server looked for; Languages & Tools: once each
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
-    let n0 = crate::core::lsp::LOOKED.with(|c| c.get());
+    let n0 = crate::core::lsp_recipes::LOOKED.with(|c| c.get());
     for _ in 0..10 { frame(cx, h); }
-    assert_eq!(crate::core::lsp::LOOKED.with(|c| c.get()), n0, "General looks for no language server");
+    assert_eq!(crate::core::lsp_recipes::LOOKED.with(|c| c.get()), n0, "General looks for no language server");
     click(cx, h, "set-tab-lsp");
     for _ in 0..10 { frame(cx, h); }
-    assert!(crate::core::lsp::LOOKED.with(|c| c.get()) - n0 <= 4, "once per language, not per redraw");
+    let n1 = crate::core::lsp_recipes::LOOKED.with(|c| c.get()); let groups = crate::core::lsp_recipes::RECIPES.iter().map(|r| r.group).collect::<std::collections::HashSet<_>>().len() as i64;
+    assert!(n1 > n0 && n1 - n0 <= groups, "the page's list: once per language, {} of {groups}", n1 - n0);
+    for _ in 0..10 { frame(cx, h); }
+    assert_eq!(crate::core::lsp_recipes::LOOKED.with(|c| c.get()), n1, "drawn again: nothing is looked for");
 }
 
 // ---------------------------------------------------------------------- 0.8.2: Search Everywhere, Find / Replace in Files
@@ -9112,6 +9303,37 @@ fn the_first_run_card_asks_where_you_come_from(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// (0.18.2) A keymap built on the classic one: the card says that preset is the one here, and importing
+/// from either of the two brings it with the person's own changes on top.
+#[gpui_kit::test]
+fn importing_a_keymap_built_on_classic_brings_that_set(cx: &mut TestAppContext) {
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = std::env::temp_dir().join(format!("tern-uitest-classic-{}", std::process::id())); let _ = std::fs::remove_dir_all(&home);
+    let ide = home.join("Library/Application Support/JetBrains/PhpStorm2026.2"); std::fs::create_dir_all(ide.join("options/mac")).unwrap(); std::fs::create_dir_all(ide.join("keymaps")).unwrap();
+    std::fs::write(ide.join("options/mac/keymap.xml"), "<application><component name=\"KeymapManager\"><active_keymap name=\"Mine\" /></component></application>").unwrap();
+    std::fs::write(ide.join("keymaps/Mine.xml"), "<keymap version=\"1\" name=\"Mine\" parent=\"Mac OS X\"><action id=\"GotoFile\"><keyboard-shortcut first-keystroke=\"meta alt J\" /></action></keymap>").unwrap();
+    unsafe { std::env::set_var("TERN_EDITORS_HOME", &home); }
+    let (h, ws, _path) = open_editor_preset(cx, "x\n", Some("vscode"), json!({"keymapWelcome": true}));
+    clear_probes(); frame(cx, h);
+    assert!(drawn("kw-installed-jetbrains-classic") && !drawn("kw-installed-jetbrains"), "the set in use there");
+    click(cx, h, "kw-pick-jetbrains"); click(cx, h, "kw-import"); cx.executor().allow_parking();
+    wait_for(cx, h, "the preset", |cx| cx.read(|cx| ws.read(cx).saved.settings.preset().ends_with("-classic")));
+    assert!(keys_of(cx, &ws, "GotoFile").contains(&"meta+alt+j".to_string()), "their own change on top");
+    assert_eq!(keys_of(cx, &ws, "GotoLine"), vec!["meta+g"], "Classic's own key");
+    unsafe { std::env::remove_var("TERN_EDITORS_HOME"); } let _ = std::fs::remove_dir_all(&home);
+}
+
+/// (0.18.2 review) Another set chosen gives exactly the keys a restart would: a key given back to the text works there again, and one that is
+/// the editor's now does nothing elsewhere.
+#[gpui_kit::test]
+fn a_set_chosen_now_is_the_set_after_a_restart(cx: &mut TestAppContext) {
+    let keys = |cx: &mut TestAppContext| cx.update(|cx| { let k = cx.key_bindings(); let mut v: Vec<String> = k.borrow().bindings().map(|b| format!("{:?} {:?} {}", b.keystrokes().iter().map(|k| format!("{:?}", k.inner())).collect::<Vec<_>>(), b.predicate().map(|p| p.to_string()), if b.action().as_any().is::<crate::ui::actions::RunAction>() { format!("{:?}", b.action().as_any().downcast_ref::<crate::ui::actions::RunAction>()) } else { b.action().name().to_string() })).collect(); v.dedup(); v });
+    let (h, ws, path) = open_editor_preset(cx, "ab\n", Some("classic"), json!({})); let fresh = keys(cx); let pick = |cx: &mut TestAppContext, p: &str| { let p = p.to_string(); cx.update(|cx| ws.update(cx, |w, cx| { w.saved.settings.keymap_preset = Some(p); w.apply_shortcuts(cx); })); cx.run_until_parked(); };
+    for p in ["jetbrains", "vscode", "jetbrains-classic", "classic"] { pick(cx, p); } let now = keys(cx); for (i, k) in fresh.iter().enumerate() { assert_eq!(now.get(i), Some(k), "{i}"); } assert_eq!(now.len(), fresh.len());
+    // ⌃H: Type Hierarchy with the JetBrains Classic keys, deletes backward in the text elsewhere
+    pick(cx, "jetbrains-classic"); pick(cx, "classic"); cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.focus_active(window, cx))).unwrap(); frame(cx, h); input(cx, h, "xy"); press(cx, h, "ctrl-h"); assert_eq!(cx.read(|cx| ws.read(cx).editors.docs[&path].state.read(cx).value().to_string()), "xab\n");
+}
+
 /// Settings → Shortcuts: pick a preset, rebind with a chord (⌘K then a key), the chord works with its hint, find an
 /// action by pressing its key, a reserved key is refused.
 #[gpui_kit::test]
@@ -9119,7 +9341,7 @@ fn settings_shortcuts_pick_a_preset_rebind_a_chord_and_find_by_key(cx: &mut Test
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_keymap_settings(window, cx))).unwrap();
-    click(cx, h, "kp-vscode");
+    click(cx, h, "kp-set"); click(cx, h, "kp-set:vscode");
     assert_eq!(keys_of(cx, &ws, "GotoFile"), vec!["meta+p"]);
     let i = cx.read(|cx| ws.read(cx).keymap.iter().position(|a| a.id == "RecentFiles").unwrap());
     click(cx, h, &format!("sc-change-{i}"));
@@ -9189,7 +9411,9 @@ fn the_menus_have_find_go_and_code(_cx: &mut TestAppContext) {
     let find = edit.items.iter().find_map(|i| match i { gpui_kit::MenuItem::Submenu(s) if s.name == "Find" => Some(s), _ => None }).expect("Edit → Find");
     for x in ["Find…", "Replace…", "Find in Files…", "Replace in Files…"] { assert!(names(&find.items).contains(&x.to_string()), "{x}"); }
     for x in ["Go to File…", "Go to Symbol…", "Go to Line…", "Back", "Forward", "Go to Definition", "Find Usages"] { assert!(names(&menu("Go").items).contains(&x.to_string()), "Go → {x}"); }
-    for x in ["Rename…", "Reformat Code", "Comment Line", "Duplicate Line", "Move Line Up", "Move Line Down"] { assert!(names(&menu("Code").items).contains(&x.to_string()), "Code → {x}"); }
+    let code = menu("Code"); let refactor = code.items.iter().find_map(|i| match i { gpui_kit::MenuItem::Submenu(s) if s.name == "Refactor" => Some(s), _ => None }).expect("Code → Refactor");
+    for x in ["Rename…", "Move…", "Safe Delete", "Extract Method…"] { assert!(names(&refactor.items).contains(&x.to_string()), "Code → Refactor → {x}"); }
+    for x in ["Generate…", "Implement Methods…", "Copy Reference", "Complete Statement", "Reformat Code", "Comment Line", "Duplicate Line", "Move Line Up", "Move Line Down"] { assert!(names(&menu("Code").items).contains(&x.to_string()), "Code → {x}"); }
     assert!(names(&menu("Tern").items).contains(&"Keyboard Shortcuts…".to_string()));
 }
 
@@ -9322,11 +9546,11 @@ fn the_helpers_menu_shows_memory_and_stops_one(cx: &mut TestAppContext) {
     assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("lh-mem-py")));
     click(cx, h, "lh-stop-py");
     wait_for(cx, h, "stopped", |cx| cx.read(|cx| !ws.read(cx).lsp.running(&root).iter().any(|x| x.0.ends_with("::py"))));
-    // Settings → Language servers: Python off; the file's tab does not start it again
+    // Settings → Languages & Tools: Python off everywhere; the file's tab does not start it again
     press(cx, h, "escape");
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "lsp".into(); } })).unwrap();
-    wait_for(cx, h, "the helpers' list", |_| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("lsp-off-py")));
-    click(cx, h, "lsp-off-py");
+    wait_for(cx, h, "the helpers' list", |_| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("tool-more-pyrefly")));
+    click(cx, h, "tools-search"); input(cx, h, "pyrefly"); clear_probes(); frame(cx, h); click(cx, h, "tool-more-pyrefly"); clear_probes(); frame(cx, h); click(cx, h, "tool-more-pyrefly:off-all");
     assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.lsp_off.clone()), vec!["py".to_string()]);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.overlay = None; w.editors.close(&f); w.open_file(&f, window, cx); })).unwrap();
     for _ in 0..10 { frame(cx, h); std::thread::sleep(std::time::Duration::from_millis(20)); }
@@ -9530,33 +9754,6 @@ fn the_runtimes_section_shows_and_changes_the_projects_choice(cx: &mut TestAppCo
     clear_probes(); frame(cx, h);
     assert!(!drawn("set-ctl:Build memory") && drawn("set-ctl:Reformat on save"));
     let _ = std::fs::remove_dir_all(&root);
-}
-
-/// A big language helper is never downloaded by itself: a card asks ("Set up … support? Downloads clangd (about
-/// 100 MB)"); Not now is remembered for that language.
-#[gpui_kit::test]
-fn a_big_helper_download_is_asked_first(cx: &mut TestAppContext) {
-    let (h, ws) = open(cx, state(json!([]), json!({})));
-    let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
-    let c = format!("{root}/main.c"); std::fs::write(&c, "int main(void) { return 0; }
-").unwrap();
-    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&c, window, cx); w.lsp_status.insert(format!("{root}::c"), ("clangd".into(), crate::core::lsp::Status::Missing("clangd".into()))); })).unwrap();
-    frame(cx, h);
-    assert!(drawn("lh-big") && drawn("lh-big-setup"), "the card asks");
-    click(cx, h, "lh-big-notnow");
-    assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.lsp_not_now.clone()), vec!["c".to_string()]);
-    clear_probes(); frame(cx, h);
-    assert!(!drawn("lh-big"), "not asked again for C");
-    // set up from Settings → Language servers (or the menu): it may ask again another time
-    cx.update(|cx| ws.update(cx, |w, cx| w.install_helper("c", cx)));
-    assert!(cx.read(|cx| ws.read(cx).saved.settings.lsp_not_now.is_empty()));
-    // a small helper (PHP's, npm) has no card
-    let php = format!("{root}/a.php"); std::fs::write(&php, "<?php
-").unwrap();
-    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&php, window, cx); w.lsp_status.insert(format!("{root}::php"), ("Intelephense".into(), crate::core::lsp::Status::Missing("Intelephense".into()))); })).unwrap();
-    clear_probes(); frame(cx, h);
-    assert!(!drawn("lh-big"));
-    let _ = std::fs::remove_file(&c); let _ = std::fs::remove_file(&php);
 }
 
 // ------------------------------------------------------------------------------------------------ 0.9.1
@@ -9828,10 +10025,10 @@ fn inlay_hints_come_from_the_helper_and_turn_off(cx: &mut TestAppContext) {
     };
     let got = ask(cx);
     assert!(got.contains(&(": int".to_string(), 1, 6)) && got.contains(&("n:".to_string(), 2, 6)), "{got:?}");
-    // Settings → Editor has the switch; Off: none
-    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "editor".into(); } })).unwrap();
+    // Settings → Languages & Tools has the switch; Off: none
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "lsp".into(); } })).unwrap();
     clear_probes(); frame(cx, h);
-    assert!(drawn("set-ctl:Inlay hints"), "Settings → Editor → Inlay hints");
+    assert!(drawn("set-ctl:Inlay hints"), "Settings → Languages & Tools → Inlay hints");
     cx.update(|cx| ws.update(cx, |w, cx| { w.saved.settings.inlay_hints = false; w.lang.hints_changed = true; w.overlay = None; cx.notify(); }));
     frame(cx, h);
     let off = ask(cx);
@@ -9856,7 +10053,7 @@ fn a_helpers_setup_has_a_cancel_button(cx: &mut TestAppContext) {
     let toast = cx.read(|cx| ws.read(cx).toast.clone().map(|t| t.to_string()).unwrap_or_default());
     let cancelled = cx.read(|cx| ws.read(cx).lsp.was_cancelled(&root, "php"));
     let _ = std::fs::remove_dir_all(&root);
-    assert!(cancelled && toast.starts_with("Cancelled the set-up of Intelephense"), "{toast}");
+    assert!(cancelled && toast.starts_with("Cancelled the set-up of PHPantom"), "{toast}");
 }
 
 /// 0.9.1: the project's Node changes (Settings → Runtimes, or Claude's tern_runtimes) while a helper that runs on it
@@ -9876,14 +10073,16 @@ fn a_runtime_change_offers_to_restart_the_helper(cx: &mut TestAppContext) {
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&a, window, cx))).unwrap();
     wait_for(cx, h, "the helper", |_| crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/didOpen"));
     let key = format!("{root}::php");
-    // (the stand-in has no runtime of its own: as if it started on the Node found automatically)
+    // (the stand-in has no runtime of its own: as if it were an engine that runs on Node, started on the one found automatically)
+    crate::core::lsp_recipes::set_in_use(&root, "php", Some("intelephense")); cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_key(&key))); cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| { let st = w.editors.docs.get(&a).unwrap().state.clone(); w.attach_lsp(&a, &st, cx); })).unwrap();
+    wait_for(cx, h, "the engine by its name", |_| crate::core::lsp::fake::log(&bin).iter().filter(|m| m["m"] == "initialize").count() == 2);
     cx.update(|cx| ws.update(cx, |w, _| { w.lsp.started_rt.lock().unwrap().insert(key.clone(), ("node".into(), None)); }));
     crate::core::runtimes::set_any(&root, "node", Some(&node.join("node").to_string_lossy())).unwrap();
     wait_for(cx, h, "the offer to restart", |cx| { clear_probes(); frame(cx, h); drawn("lh-restart") });
     let ask = cx.read(|cx| ws.read(cx).lang.rt_ask.first().map(|c| format!("Restart {} to use {}?", c.label, c.runtime)));
     assert_eq!(ask.as_deref(), Some("Restart Intelephense to use Node 22?"));
     click(cx, h, "lh-restart-go");
-    wait_for(cx, h, "started again", |_| crate::core::lsp::fake::log(&bin).iter().filter(|m| m["m"] == "initialize").count() == 2);
+    wait_for(cx, h, "started again", |_| crate::core::lsp::fake::log(&bin).iter().filter(|m| m["m"] == "initialize").count() == 3);
     clear_probes(); frame(cx, h);
     let still = drawn("lh-restart");
     crate::core::runtimes::set(&root, "node", None).unwrap();
@@ -10517,10 +10716,82 @@ fn enter_in_the_completion_list_only_chooses(cx: &mut TestAppContext) {
     gx_settle(cx, h);
     input(cx, h, "foro");
     for _ in 0..10 { cx.executor().advance_clock(std::time::Duration::from_millis(100)); cx.run_until_parked(); frame(cx, h); }
-    assert!(cx.read(|cx| ws.read(cx).editors.docs[&path].state.read(cx).completion_menu_state().open), "the list is open");
+    assert!(cx.read(|cx| ws.read(cx).sug.list.as_ref().is_some_and(|l| l.shown())), "the list is open");
     press(cx, h, "enter");
     gx_settle(cx, h);
     assert_eq!(ed(cx, &ws, &path), "for (const item of items) {\n    \n}", "the snippet, no extra line");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// (0.18.2) One press of an arrow is one row, in the suggestion list and in the quick-fix list: the toolkit's keys were
+/// registered twice, and a list lets its key go on, so the second registration moved it again.
+#[gpui_kit::test]
+fn an_arrow_moves_one_row_in_the_editors_lists(cx: &mut TestAppContext) {
+    let (h, ws, path, root) = gx_open(cx, "list-arrows", "app.ts", "", false);
+    list_snippets(cx, h, &ws, &[("aqa", "ONE"), ("aqb", "TWO"), ("aqc", "THREE"), ("aqd", "FOUR")]);
+    let labels = list_typed(cx, h, &ws, &path, "aq");
+    assert_eq!(labels, ["aqa", "aqb", "aqc", "aqd"]);
+    press(cx, h, "down"); press(cx, h, "enter"); gx_settle(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "TWO", "one press, one row");
+    input(cx, h, "\n"); list_typed(cx, h, &ws, &path, "aq");
+    for k in ["down", "down", "up", "down", "enter"] { press(cx, h, k); } gx_settle(cx, h);
+    assert!(ed(cx, &ws, &path).ends_with("THREE"), "down, down, up, down: the third: {:?}", ed(cx, &ws, &path));
+
+    // the quick-fix list
+    struct Fixes(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+    impl gpui_component::input::CodeActionProvider for Fixes {
+        fn id(&self) -> SharedString { "test-fixes".into() }
+        fn code_actions(&self, _: Entity<gpui_component::input::EditorState>, _: std::ops::Range<usize>, _: &mut gpui_kit::Window, _: &mut gpui_kit::App) -> gpui_kit::Task<anyhow::Result<Vec<lsp_types::CodeAction>>> {
+            gpui_kit::Task::ready(Ok(["one", "two", "three", "four"].map(|t| lsp_types::CodeAction { title: t.into(), ..Default::default() }).to_vec()))
+        }
+        fn perform_code_action(&self, _: Entity<gpui_component::input::EditorState>, a: lsp_types::CodeAction, _: bool, _: &mut gpui_kit::Window, _: &mut gpui_kit::App) -> gpui_kit::Task<anyhow::Result<()>> { self.0.borrow_mut().push(a.title); gpui_kit::Task::ready(Ok(())) }
+    }
+    let done = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let st = gx_state(cx, &ws, &path);
+    cx.update_window(h, |_, window, cx| { st.update(cx, |s, _| s.lsp_mut().code_action_providers = vec![std::rc::Rc::new(Fixes(done.clone()))]); window.dispatch_action(Box::new(gpui_component::input::ToggleCodeActions), cx); }).unwrap();
+    gx_settle(cx, h);
+    assert!(cx.read(|cx| st.read(cx).code_action_menu_state().open), "the quick fixes are open");
+    press(cx, h, "down"); press(cx, h, "enter"); gx_settle(cx, h);
+    assert_eq!(*done.borrow(), ["two"], "one press, one row");
+    let _ = std::fs::remove_dir_all(&root);
+}
+fn list_snippets(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, list: &[(&str, &str)]) {
+    let list: Vec<serde_json::Value> = list.iter().map(|(p, b)| json!({"lang": "typescript", "name": p, "prefix": p, "body": b})).collect();
+    cx.update(|cx| ws.update(cx, |w, _| { w.saved.settings.user_snippets = serde_json::from_value(json!(list)).unwrap(); w.snip_user_changed(); }));
+    frame(cx, h);
+}
+/// Type, wait for the suggestion list, and say what it offers.
+fn list_typed(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, path: &str, t: &str) -> Vec<String> {
+    input(cx, h, t); gx_settle(cx, h);
+    cx.read(|cx| { let _ = path; let l = ws.read(cx).sug.list.as_ref().expect("the list is open"); assert!(l.shown(), "the list is open"); l.labels() })
+}
+
+/// (0.18.2) Tab accepts a suggestion as Enter does. In a snippet, Tab goes to the next field only when the list is
+/// closed; a snippet's whole prefix and Tab still expands that snippet, unless another row was chosen.
+#[gpui_kit::test]
+fn tab_accepts_a_suggestion_and_then_goes_on_in_the_snippet(cx: &mut TestAppContext) {
+    let (h, ws, path, root) = gx_open(cx, "list-tab", "app.ts", "", false);
+    list_snippets(cx, h, &ws, &[("aqa", "ONE"), ("aqb", "TWO"), ("zcall", "f(${1:a}, ${2:b})$0"), ("zz", "SHORT"), ("zzlong", "LONG")]);
+    list_typed(cx, h, &ws, &path, "aq");
+    press(cx, h, "down"); press(cx, h, "tab"); gx_settle(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "TWO", "Tab took the chosen row, and typed nothing else");
+    let clear = |cx: &mut TestAppContext| { press(cx, h, "cmd-a"); press(cx, h, "backspace"); gx_settle(cx, h); };
+    // inside a snippet: the open list first, then the next field
+    clear(cx);
+    list_typed(cx, h, &ws, &path, "zcal"); press(cx, h, "tab"); gx_settle(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "f(a, b)");
+    list_typed(cx, h, &ws, &path, "aq"); press(cx, h, "tab"); gx_settle(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "f(ONE, b)", "the list's row");
+    assert_eq!(cx.read(|cx| ws.read(cx).gx.snip.session.as_ref().map(|s| s.cur)), Some(0), "still in the first field");
+    press(cx, h, "tab"); input(cx, h, "x"); gx_settle(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "f(ONE, x)", "the list is closed: the next field");
+    // a whole prefix: its snippet, as always; another row chosen: that one
+    clear(cx);
+    list_typed(cx, h, &ws, &path, "zz"); press(cx, h, "tab"); gx_settle(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "SHORT");
+    clear(cx);
+    list_typed(cx, h, &ws, &path, "zz"); press(cx, h, "down"); press(cx, h, "tab"); gx_settle(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "LONG", "the row that was chosen");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -10950,7 +11221,7 @@ fn settings_search_finds_an_option_in_any_section(cx: &mut TestAppContext) {
     assert!(rows.iter().any(|r| r.kind == "setting" && r.title.starts_with("Auto-save")), "{:?}", rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
 }
 
-/// (0.11.1) The menu bar of a Mac IDE: File for files and windows (New File…, New Window, Open Folder…), the web page's
+/// (0.11.1) The menu bar of a Mac IDE: File for files and windows (New File…, New Window, Open File…, Open Folder…), the web page's
 /// items in one Web menu, Window (Minimize, Zoom; macOS lists the windows) and Help (macOS adds its menu search).
 /// File → New File… starts a new file in the folder chosen in the tree.
 #[gpui_kit::test]
@@ -10960,7 +11231,7 @@ fn the_menu_bar_is_a_mac_ides(cx: &mut TestAppContext) {
     let items = |n: &str| menus.iter().find(|m| m.name == n).map(|m| m.items.iter().filter_map(|i| if let gpui_kit::MenuItem::Action { name, .. } = i { Some(name.to_string()) } else { None }).collect::<Vec<_>>()).unwrap_or_default();
     assert!(names.contains(&"Window".to_string()) && names.contains(&"Help".to_string()) && names.contains(&"Web".to_string()), "{names:?}");
     assert!(!names.contains(&"History".to_string()) && !names.contains(&"Bookmarks".to_string()), "{names:?}");
-    assert_eq!(&items("File")[..3], &["New File…".to_string(), "New Window".to_string(), "Open Folder…".to_string()]);
+    assert_eq!(items("File")[..4], ["New File…", "New Window", "Open File…", "Open Folder…"]);
     assert!(!items("File").contains(&"New Tab".to_string()), "web tabs are in Web");
     assert!(items("Window").contains(&"Minimize".to_string()) && items("Help").contains(&"Ask Claude about Tern…".to_string()));
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));

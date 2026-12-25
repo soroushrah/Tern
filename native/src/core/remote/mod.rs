@@ -47,7 +47,7 @@ pub fn dir() -> PathBuf {
     // tests never use this Mac's own remote ID key
     // (0.9.9) one per test process: tests run in processes of their own at the same time (cargo-nextest), and a shared
     // folder (this Tern's ID, its sessions, its tabs) let one test's clean-up end another's terminal
-    if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-remote-{}", std::process::id())).join(name) }
+    if cfg!(test) { return crate::core::fsx::test_dir("test-remote").join(name) }
     super::store::state_path().parent().map(|p| p.join(&name)).unwrap_or_else(|| PathBuf::from(name))
 }
 
@@ -85,14 +85,14 @@ use std::sync::{Arc, Mutex};
 pub enum RemoteUi {
     Dir { path: String, entries: Vec<crate::core::fsx::Entry> },
     Git { root: String, status: Vec<(String, String)>, branch: Option<String> },
-    File { path: String, text: Result<String, String> },
+    /** (0.18.2) a file larger than the editor takes: shown read only, the part in view */ Big { path: String }, File { path: String, text: Result<String, String> },
     /// a save's answer: `text` is what was sent. err None: written; "waiting": kept until the other machine is back;
     /// "conflict": refused, the file changed there since this Tern saw it (nothing written); else why it failed.
     Saved { path: String, err: Option<String>, text: String },
     State { id: String, state: LinkState },
     Host(HostEv),
     /// Review's diff for this key
-    Patch { key: String, text: String },
+    Patch { key: String, text: Result<String, String> },
     /// a Review action done on the other Mac
     ReviewDone(Result<String, String>),
     /// a terminal on the other Mac: output (None: it ended, with its exit code)
@@ -178,7 +178,12 @@ static ENGINE_TX: Mutex<Option<crate::core::engine::Tx>> = Mutex::new(None);
 pub fn set_ui(tx: futures::channel::mpsc::UnboundedSender<()>) { UI_TX.lock().unwrap().push(tx); }
 /// Everything that came since the last time.
 pub fn emit_db(tag: String, r: Result<serde_json::Value, String>) { emit(RemoteUi::Db { tag, r }); }
-pub fn take_ui() -> Vec<RemoteUi> { QUEUE.lock().unwrap().drain(..).collect() }
+pub fn take_ui() -> Vec<RemoteUi> {
+    // (one queue for the process: while a test has its turn, the windows of the tests beside it leave its events alone)
+    #[cfg(test)]
+    if testkit::LOCK.of_another() { return vec![] }
+    QUEUE.lock().unwrap().drain(..).collect()
+}
 pub fn set_engine_tx(tx: crate::core::engine::Tx) {
     let old = ENGINE_TX.lock().unwrap().replace(tx);
     // UI tests: an earlier test's window must not be woken from this test's thread (dropping its sender would)
@@ -359,26 +364,53 @@ pub fn browse(path: &str) {
 pub fn read_async(path: &str) {
     let p = path.to_string();
     // the base moves only when an editor takes this text (ui: remote::seen), never for a read nobody used
-    ask(path, |hp| Op::Read { path: hp.into() }, move |_, r| emit(RemoteUi::File { path: p, text: r.and_then(|v| v.as_str().map(str::to_string).ok_or_else(|| "not text".to_string())) }));
+    ask(path, |hp| Op::Read { path: hp.into() }, move |_, r| match r {
+        // (0.18.2) in pieces, or what is shown of it only
+        Err(e) if e.contains("larger than 5 MB") => { std::thread::spawn(move || big_read(p, e)); }
+        r => emit(RemoteUi::File { path: p, text: r.and_then(|v| v.as_str().map(str::to_string).ok_or_else(|| "not text".to_string())) }),
+    });
+}
+/// The files over 5 MB an editor shows, with the size and time each had there: with the same ones it is not read again.
+static BIG_SEEN: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+/// The hash of the large text that came last (hashing 20 MB takes longer than a frame: not on the window's thread).
+static HASHED: Mutex<Option<(String, usize, String)>> = Mutex::new(None);
+fn big_read(p: String, e: String) {
+    if !has_cap(&p, "big_files").unwrap_or(false) { emit(RemoteUi::File { path: p, text: Err(format!("{e}, and the Tern there is older: update it")) }); return }
+    match super::bigfile::fetch(&p) {
+        Ok((t, stamp)) => { *HASHED.lock().unwrap() = Some((p.clone(), t.len(), proto::text_hash(&t))); BIG_SEEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(p.clone(), stamp); emit(RemoteUi::File { path: p, text: Ok(t) }) }
+        Err(e) if e == super::bigfile::HUGE => { BIG_SEEN.lock().unwrap().as_mut().map(|m| m.remove(&p)); emit(RemoteUi::Big { path: p }) }
+        Err(e) => emit(RemoteUi::File { path: p, text: Err(e) }),
+    }
+}
+/// An open file again, in case it changed there; one over 5 MB only when it did.
+pub fn reread_async(path: &str) {
+    let Some(was) = BIG_SEEN.lock().unwrap().as_ref().and_then(|m| m.get(path).cloned()) else { read_async(path); return }; let p = path.to_string();
+    std::thread::spawn(move || if super::bigfile::look(&p).is_ok_and(|now| now.1 != was) && !saving(&p) { read_async(&p) });
 }
 /// The text each open file of another machine had there when this Tern last showed or wrote it (a write is refused
 /// when the file there changed since: Claude or someone else worked on it meanwhile).
 static BASES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 /// An editor shows this text of the file now (opened, reloaded, or the other machine's version chosen).
-pub fn seen(path: &str, text: &str) { seen_hash(path, proto::text_hash(text)); }
+pub fn seen(path: &str, text: &str) {
+    if text.len() as u64 <= super::fsx::MAX_FILE_BYTES && let Some(m) = BIG_SEEN.lock().unwrap().as_mut() { m.remove(path); }
+    let known = HASHED.lock().unwrap().as_ref().filter(|h| h.0 == path && h.1 == text.len()).map(|h| h.2.clone()); seen_hash(path, known.unwrap_or_else(|| proto::text_hash(text)));
+}
 fn seen_hash(path: &str, h: String) { if let Some(m) = UNANSWERED.lock().unwrap().as_mut() { m.remove(path); } BASES.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_string(), h); }
 /// A file was renamed or moved: its base and a waiting save follow it.
 pub fn moved(from: &str, to: &str) {
     if let Some(m) = BASES.lock().unwrap().as_mut() { if let Some(b) = m.remove(from) { m.insert(to.to_string(), b); } }
     if let Some(m) = PENDING.lock().unwrap().as_mut() { if let Some(w) = m.remove(from) { m.insert(to.to_string(), w); } }
+    if let Some(m) = BIG_SEEN.lock().unwrap().as_mut() { if let Some(s) = m.remove(from) { m.insert(to.to_string(), s); } }
 }
 /// The file's tab closed: its base is forgotten, unless a save of it is still on its way or waiting (it is checked
 /// against what the user saw when it was made).
 pub fn forget(path: &str) {
     if INFLIGHT.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(path)) || PENDING.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(path)) { return }
     if let Some(m) = BASES.lock().unwrap().as_mut() { m.remove(path); }
+    if let Some(m) = BIG_SEEN.lock().unwrap().as_mut() { m.remove(path); }
 }
-fn base_of(path: &str) -> Option<String> { BASES.lock().unwrap().as_ref().and_then(|m| m.get(path).cloned()) }
+/// What the file had there when its text was last seen here (its hash).
+pub fn base_of(path: &str) -> Option<String> { BASES.lock().unwrap().as_ref().and_then(|m| m.get(path).cloned()) }
 /// Write over whatever is there now (the user chose "Keep Mine" after a conflict).
 pub fn write_over(path: &str, text: &str) { write_ex(path, text, true) }
 /// A save that is waiting for the other machine: its text, whether it overwrites, and the base it was made on.
@@ -428,7 +460,22 @@ fn next_write(p: &str) -> Option<(String, bool)> {
 fn link_lost(e: &str) -> bool { e == "The connection to the other machine was lost" || e.starts_with("The other machine is not connected") || e == "not connected to the other machine" || e == "closed" || e.starts_with("Waiting for the other machine") || e.starts_with("Connecting to the other machine") }
 fn send_write(p: String, t: String, force: bool, base: Option<String>) {
     let path = p.clone(); let t2 = t.clone(); let b2 = base.clone();
-    ask(&path, move |hp| Op::Write { path: hp.into(), text: t, base }, move |id, r| {
+    if t.len() as u64 > super::fsx::MAX_FILE_BYTES {
+        // (0.18.2) in pieces: a terminal's keys go between two of them; the file there is written once all of them are there
+        std::thread::spawn(move || {
+            // (an older Tern there does not know pieces: all at once, as before)
+            if has_cap(&p, "big_files") == Ok(false) { ask(&path, move |hp| Op::Write { path: hp.into(), text: t, base }, move |id, r| wrote(id, r, p, t2, force, b2)); return }
+            let hash = proto::text_hash(&t); let id = super::store::uid().replace(|c: char| !c.is_ascii_alphanumeric(), ""); let mut at = 0;
+            let r = (|| { while at < t.len() { let mut to = (at + super::bigfile::PIECE).min(t.len()); while !t.is_char_boundary(to) { to -= 1; } call(&p, "big_save", serde_json::json!({"id": id, "at": at, "text": &t[at..to]}))?; at = to; } call(&p, "big_save", serde_json::json!({"id": id, "path": p, "base": base, "hash": hash})) })();
+            if let Ok(v) = &r { *HASHED.lock().unwrap() = Some((p.clone(), t.len(), hash)); if let Some(s) = v["stamp"].as_str() { BIG_SEEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(p.clone(), s.to_string()); } }
+            drop(t); if let Some((id, _)) = split(&p) { let id = id.to_string(); wrote(&id, r, p, t2, force, b2); }
+        });
+        return
+    }
+    ask(&path, move |hp| Op::Write { path: hp.into(), text: t, base }, move |id, r| wrote(id, r, p, t2, force, b2));
+}
+/// The answer of a save.
+fn wrote(id: &str, r: Result<serde_json::Value, String>, p: String, t2: String, force: bool, b2: Option<String>) {
         let away = link_state_of(id).is_none_or(|s| !s.online());
         let go_on = |p: String| { if let Some((t, f)) = next_write(&p) { let b = if f { None } else { base_of(&p) }; send_write(p, t, f, b); } };
         match r {
@@ -460,7 +507,6 @@ fn send_write(p: String, t: String, force: bool, base: Option<String>) {
             // the other machine could not write it: said, and a newer save of the file still goes
             Err(e) => { emit(RemoteUi::Saved { path: p.clone(), err: Some(e), text: t2 }); go_on(p); }
         }
-    });
 }
 fn link_state_of(id: &str) -> Option<LinkState> { SVC.lock().unwrap().clone()?.links.lock().unwrap().get(id).map(|l| l.state()) }
 /// Back online: write what was saved meanwhile (checked against what each file was when the save was made); a file
@@ -477,7 +523,7 @@ fn flush_pending(id: &str) {
 }
 /// Review's diff of a project on another Mac; it comes back as RemoteUi::Patch under `key`.
 pub fn patch_async(root: &str, a: Option<String>, b: Option<String>, key: String) {
-    ask(root, move |hp| Op::Patch { root: hp.into(), a, b }, move |_, r| emit(RemoteUi::Patch { key, text: r.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default() }));
+    ask(root, move |hp| Op::Patch { root: hp.into(), a, b }, move |_, r| emit(RemoteUi::Patch { key, text: r.and_then(|v| v.as_str().map(str::to_string).ok_or_else(|| "?".to_string())) }));
 }
 pub fn review_act(root: &str, act: &str, file: &str, a: usize, b: usize, modified: bool) {
     let (act, file) = (act.to_string(), file.to_string());
@@ -588,6 +634,14 @@ pub fn copy_setup(id: &str) -> Result<String, String> {
     };
     Ok(if skipped.is_empty() { said } else { format!("{said}. Not copied: {}", skipped.join("; ")) })
 }
+/// Whether the machine of a path has a capability (proto::CAPS); waits until it is connected, as `call` does.
+pub fn has_cap(path: &str, cap: &str) -> Result<bool, String> {
+    let l = link(split(path).ok_or("not a folder of another machine")?.0)?;
+    #[cfg(test)] if let Some(older) = TEST_OLDER.lock().unwrap().as_ref() { if path.contains(older.as_str()) { return Ok(false) } }
+    rt().block_on(async { l.online(std::time::Duration::from_secs(5)).await })?; Ok(l.has(cap))
+}
+/// Tests: the machine whose paths hold this is an older Tern.
+#[cfg(test)] pub static TEST_OLDER: Mutex<Option<String>> = Mutex::new(None);
 pub fn call(path: &str, f: &str, mut args: serde_json::Value) -> Result<serde_json::Value, String> {
     let (id, _) = split(path).ok_or("not a folder of another machine")?;
     if let Some(o) = args.as_object_mut() { for v in o.values_mut() { if let Some(s) = v.as_str() { if is_remote(s) { *v = serde_json::Value::String(host_path(s)); } } } }
@@ -746,7 +800,10 @@ pub fn pty_open(tid: &str, cwd: &str, cmd: Option<String>, rows: u16, cols: u16,
     Ok(())
 }
 // Programs with plain pipes on another Mac (language servers): input in order, output into a pipe read here.
-static PROCS: Mutex<Option<HashMap<String, (tokio::sync::mpsc::UnboundedSender<Option<Vec<u8>>>, std::io::PipeWriter)>>> = Mutex::new(None);
+static PROCS: Mutex<Option<HashMap<String, (tokio::sync::mpsc::UnboundedSender<Option<Vec<u8>>>, std::io::PipeWriter, Option<Errors>)>>> = Mutex::new(None);
+/// Who hears a program's lines of errors (the other machine sends only those that say something: `lsp_state::reads_line`).
+type Errors = Arc<dyn Fn(&str) + Send + Sync>;
+pub fn proc_errors(tid: &str, f: Box<dyn Fn(&str) + Send + Sync>) { if let Some(p) = PROCS.lock().unwrap().as_mut().and_then(|m| m.get_mut(tid)) { p.2 = Some(f.into()); } }
 /// Input to a program on another Mac, and how many bytes of it are not sent yet.
 pub struct ProcIn(String, Arc<std::sync::atomic::AtomicUsize>);
 impl std::io::Write for ProcIn {
@@ -757,7 +814,7 @@ impl std::io::Write for ProcIn {
         while self.1.load(Relaxed) > 4 << 20 && PROCS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&self.0)) { std::thread::sleep(std::time::Duration::from_millis(20)); }
         self.1.fetch_add(b.len(), Relaxed);
         let g = PROCS.lock().unwrap();
-        match g.as_ref().and_then(|m| m.get(&self.0)) { Some((tx, _)) => { let _ = tx.send(Some(b.to_vec())); Ok(b.len()) } None => Err(std::io::Error::other("ended")) }
+        match g.as_ref().and_then(|m| m.get(&self.0)) { Some((tx, ..)) => { let _ = tx.send(Some(b.to_vec())); Ok(b.len()) } None => Err(std::io::Error::other("ended")) }
     }
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
@@ -767,7 +824,7 @@ pub fn proc_open(tid: &str, cwd: &str, bin: &str, args: &[String]) -> Result<(Pr
     let l = link(id)?;
     let (r, w) = std::io::pipe().map_err(|e| e.to_string())?;
     let (ctx, mut crx) = tokio::sync::mpsc::unbounded_channel::<Option<Vec<u8>>>();
-    PROCS.lock().unwrap().get_or_insert_with(HashMap::new).insert(tid.to_string(), (ctx, w));
+    PROCS.lock().unwrap().get_or_insert_with(HashMap::new).insert(tid.to_string(), (ctx, w, None));
     let key = format!("proc:{tid}");
     let (bin, args, hp, tid2) = (bin.to_string(), args.to_vec(), hp.to_string(), tid.to_string()); let left = Arc::new(std::sync::atomic::AtomicUsize::new(0)); let l2 = left.clone();
     let started = rt().block_on(async { l.online(std::time::Duration::from_secs(5)).await?; l.inner.sess.lock().unwrap().entry(key.clone()).or_insert(0); l.call(Op::ProcOpen { tid: key.clone(), bin, args, cwd: hp }).await });
@@ -801,7 +858,7 @@ static PROC_LOST: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 pub fn proc_lost(tid: &str) -> u64 { PROC_LOST.lock().unwrap().as_ref().and_then(|m| m.get(tid).copied()).unwrap_or(0) }
 /// Tests: the next send to a program on another machine is lost (as when the connection drops).
 #[cfg(test)] pub static TEST_DROP_PROC_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub fn proc_kill(tid: &str) { if let Some((tx, _)) = PROCS.lock().unwrap().as_mut().and_then(|m| m.remove(tid)) { let _ = tx.send(None); } }
+pub fn proc_kill(tid: &str) { if let Some((tx, ..)) = PROCS.lock().unwrap().as_mut().and_then(|m| m.remove(tid)) { let _ = tx.send(None); } }
 pub fn pty_input(tid: &str, b: &[u8]) { if let Some(tx) = RPTY.lock().unwrap().as_ref().and_then(|m| m.get(tid)) { let _ = tx.send(PtyCmd::In(b.to_vec())); } }
 pub fn pty_resize(tid: &str, rows: u16, cols: u16) { if let Some(tx) = RPTY.lock().unwrap().as_ref().and_then(|m| m.get(tid)) { let _ = tx.send(PtyCmd::Resize(rows, cols)); } }
 pub fn pty_kill(tid: &str) { if let Some(tx) = RPTY.lock().unwrap().as_mut().and_then(|m| m.remove(tid)) { let _ = tx.send(PtyCmd::Kill); } }
@@ -835,9 +892,10 @@ fn deliver(sid: String, ev: SessEv) {
         use base64::Engine; use std::io::Write;
         match ev {
             SessEv::Bytes(b) => if let Ok(d) = base64::engine::general_purpose::STANDARD.decode(b) {
-                let w = PROCS.lock().unwrap().as_ref().and_then(|m| m.get(tid)).and_then(|(_, w)| w.try_clone().ok());
+                let w = PROCS.lock().unwrap().as_ref().and_then(|m| m.get(tid)).and_then(|(_, w, _)| w.try_clone().ok());
                 if let Some(mut w) = w { let _ = w.write_all(&d); } },
             SessEv::Exited(_) => { PROCS.lock().unwrap().as_mut().map(|m| m.remove(tid)); }
+            SessEv::Stderr(l) => { let f = PROCS.lock().unwrap().as_ref().and_then(|m| m.get(tid)).and_then(|p| p.2.clone()); if let Some(f) = f { f(&l); } }
             _ => {}
         }
         return
@@ -1495,14 +1553,18 @@ mod link_tests {
             s.write_all(&raw(serde_json::json!({"t": "Hologram", "x": 1}))).await.unwrap();
             let dir = p.hdir.join("w"); std::fs::create_dir_all(&dir).unwrap();
             write_msg(&mut s, &Msg::Req { id: 42, op: Op::ListDir { path: dir.to_string_lossy().into() } }).await.unwrap();
-            let (mut unknown, mut listed) = (None, false);
-            while unknown.is_none() || !listed {
+            // (0.18.2) its window has no install question: what is missing says how to get it, not a place that Tern does not have
+            write_msg(&mut s, &Msg::Req { id: 43, op: Op::Call { f: "lsp_install".into(), args: serde_json::json!({"group": "kt", "root": dir.to_string_lossy()}) } }).await.unwrap();
+            let (mut unknown, mut listed, mut kt) = (None, false, None);
+            while unknown.is_none() || !listed || kt.is_none() {
                 match tokio::time::timeout(Duration::from_secs(5), read_any(&mut r, MAX_MSG)).await.expect("the link stayed up").unwrap() {
                     Got::Msg(Msg::Resp { id: 41, err, .. }) => unknown = err,
                     Got::Msg(Msg::Resp { id: 42, ok, .. }) => listed = ok.is_some(),
+                    Got::Msg(Msg::Resp { id: 43, err, .. }) => kt = err,
                     _ => {}
                 }
             }
+            assert_eq!(kt.unwrap(), "Kotlin LSP is not installed on this machine. Update Tern on this device to install it");
             assert!(unknown.unwrap().contains("Teleport"), "answered with what it does not know");
             // a peer not let in yet: a huge first message is refused, and silence ends after the time limit
             let c2 = p.gep.connect(local(&p.hep), super::ALPN).await.unwrap();
@@ -2853,7 +2915,7 @@ while read l; do :; done
             assert!(args.contains("--permission-mode plan") && args.contains("--model opus") && args.contains("--effort high") && args.contains("--add-dir /srv/shared") && args.contains("stream-json"), "{args}");
             assert!(!args.contains("--OLD-STYLE"), "{args}");
             a.stop("ty1").await;
-            // Claude's browser on this machine (0.7.1): the next start gets Playwright's server in its one config
+            // the browser on the server (0.7.1): the next start gets Playwright's server in its one config
             crate::core::browser::TEST_ON.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = std::fs::remove_file(&log);
             a.start_typed("ty2", vec![], root.clone(), String::new(), Some(super::proto::StartSpec { db_tools: true, ..Default::default() })).await.unwrap();
@@ -2862,7 +2924,7 @@ while read l; do :; done
             crate::core::browser::TEST_ON.store(false, std::sync::atomic::Ordering::SeqCst);
             // (0.17.0) nothing chosen on the device: this machine's Claude Code settings say the mode (none: Manual), and the model
             assert!(args2.contains("--permission-mode manual") && !args2.contains("--model") && !args2.contains("--effort"), "{args2}");
-            assert!(args2.contains(&format!("@playwright/mcp@{}", crate::core::browser::MCP_VERSION)) && args2.contains("tern-db") && args2.matches("--mcp-config").count() == 1, "{args2}");
+            assert!(args2.contains("@playwright/mcp/cli.js") && !args2.contains("npx") && args2.contains("tern-db") && args2.matches("--mcp-config").count() == 1, "{args2}");
             a.stop("ty2").await;
             // its conversation, served by the machine from Claude's transcript there
             let ch = std::path::PathBuf::from(crate::backend::extras::claude_home());
@@ -3247,7 +3309,7 @@ while read l; do :; done
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
 
-    /// Live (re-check of 0.7.1): Claude's browser on a release Tern Server on Linux, this test as a device.
+    /// Live (re-check of 0.7.1): the browser on a release Tern Server on Linux, this test as a device.
     ///   TERN_LIVE_PAIRING=… TERN_LIVE_KEYS=/keys TERN_LIVE_DEVICE=a|b TERN_LIVE_PHASE=pair|start|machine|off|on \
     ///     cargo test --no-default-features recheck_071_live -- --ignored --nocapture
     #[test]
@@ -4878,6 +4940,8 @@ while read l; do
     *control_request*) :;;
     *SILENT*) echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":""}';;
     *STOPME*) sleep 1; edit "half way there"; echo '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools","result":""}';;
+    *READNOW*) sleep 1; edit "half way"; echo '{"type":"command_lifecycle","command_uuid":"u1","state":"queued"}'; echo '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools","result":""}'
+      echo '{"type":"command_lifecycle","command_uuid":"u1","state":"started"}'; sleep 2; edit "done with the correction"; ok;;
     *DIE*) exit 3;;
     *SLOW*) sleep 4; say "slow work done"; ok;;
     *SHELL*) echo changed > b.txt; echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"echo changed > b.txt"}},{"type":"text","text":"done by a shell command"}]}}'; ok;;
@@ -4968,6 +5032,20 @@ done
             assert_ne!(d1["status"], "done", "a stopped turn is finished work: {d1}");
             assert!(!titles.iter().any(|t| t.starts_with("Fix the checks")), "a fix round went to the worker the user stopped: {titles:?}");
             assert_eq!(d2["status"], "sent", "the next task started though the user stopped this worker: {d2}");
+        });
+    }
+
+    /// (0.18.2) A message read now (Send now, or Stop with a message waiting) interrupts the worker's turn, and Claude goes
+    /// on with it at once: the task goes on too, and its report is the last answer (it ended as stopped before).
+    #[test]
+    fn a_task_goes_on_when_its_turn_makes_way_for_a_message() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, _ev, root, bin) = rv65("rv182-now").await;
+            let t = rv65_send(&a, &root, "m1", "w1", "Corrected", "READNOW").await;
+            let d = rv65_task(&a, &root, &t, END, 15).await;
+            rv65_end(&p, &a, &bin);
+            assert_eq!(d["status"], "done", "{d}"); assert!(d["report"].as_str().unwrap_or("").contains("with the correction"), "{d}");
         });
     }
 
@@ -6757,10 +6835,34 @@ done
 pub mod testkit {
     use super::host::{Host, HostEv};
     use std::sync::{Arc, Mutex};
-    pub static LOCK: Mutex<()> = Mutex::new(());
+    /// One test at a time has the network's shared state; it knows whose turn it is.
+    pub struct Turn { one: Mutex<()>, whose: Mutex<Vec<std::thread::ThreadId>> }
+    pub struct TurnGuard { _one: std::sync::MutexGuard<'static, ()> }
+    impl Turn {
+        pub fn lock(&'static self) -> std::sync::LockResult<TurnGuard> {
+            let (one, hurt) = match self.one.lock() { Ok(g) => (g, false), Err(e) => (e.into_inner(), true) };
+            *self.whose.lock().unwrap() = vec![std::thread::current().id()];
+            let g = TurnGuard { _one: one }; if hurt { Err(std::sync::PoisonError::new(g)) } else { Ok(g) }
+        }
+        /// A thread of the test's own that plays the window joins its turn.
+        pub fn join(&self) { self.whose.lock().unwrap().push(std::thread::current().id()); }
+        pub fn of_another(&self) -> bool { let w = self.whose.lock().unwrap(); !w.is_empty() && !w.contains(&std::thread::current().id()) }
+    }
+    impl Drop for TurnGuard { fn drop(&mut self) { LOCK.whose.lock().unwrap().clear(); } }
+    pub static LOCK: Turn = Turn { one: Mutex::new(()), whose: Mutex::new(vec![]) };
     pub struct Home { pub host: Host, pub id: String, pub dir: std::path::PathBuf, pub evs: Arc<Mutex<Vec<HostEv>>> }
+    /// The Tern there is one from before `cap`.
+    pub fn without_cap(id: &str, cap: &str) { super::link(id).unwrap().forget_cap(cap); }
     /// A home Mac that lets every Mac in, with `claude` standing in for Claude.
     pub fn home(name: &str, claude: &str) -> Home { home_keyed(name, claude, None) }
+    /// What comes for the test that has its turn is never taken by the window of a test beside it.
+    #[test]
+    fn events_go_to_the_test_that_has_its_turn() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner()); let _ = super::take_ui();
+        super::emit_db("mine".into(), Ok(serde_json::json!(1)));
+        assert!(std::thread::spawn(|| super::take_ui().is_empty()).join().unwrap());
+        assert!(super::take_ui().iter().any(|e| matches!(e, super::RemoteUi::Db { tag, .. } if tag == "mine")));
+    }
     /// The same, with this key (a codespace's Tern Server: its key comes from the repository's seed and its name).
     pub fn home_keyed(name: &str, claude: &str, key: Option<[u8; 32]>) -> Home {
         unsafe { std::env::set_var("TERN_REMOTE_LOCAL", "1"); }
@@ -7124,8 +7226,9 @@ mod lsp_there_tests {
         let col = ctl.lines().nth(li as usize).unwrap().find("User()").unwrap() as u32 + 1;
         let defs = lsp_files::definitions_at(&root, &format!("{root}/app/Http/Home.php"), ctl, li, col, "User");
         assert_eq!(defs.iter().map(|x| (x.path.clone(), x.line)).collect::<Vec<_>>(), vec![(user.clone(), 4)]);
-        // Laravel LSP for this Laravel project, decided there; Settings' list from there
-        assert_eq!(super::call_as::<Vec<String>>(&root, "lsp_extras", serde_json::json!({"root": root, "path": format!("{root}/app/Http/Home.php")})).unwrap(), vec!["laravel"]);
+        // Laravel LSP for this Laravel project, decided there (PHPantom knows Laravel itself; Intelephense does not); Settings' list from there
+        let extras = || super::call_as::<Vec<String>>(&root, "lsp_extras", serde_json::json!({"root": root, "path": format!("{root}/app/Http/Home.php")})).unwrap();
+        assert!(extras().is_empty()); crate::core::lsp_recipes::set_in_use(&hp, "php", Some("intelephense")); assert_eq!(extras(), vec!["laravel"]);
         let rep = crate::core::lsp_recipes::report_any(&root, "");
         assert!(rep.as_array().is_some_and(|a| a.iter().any(|r| r["group"] == "laravel") && a.iter().any(|r| r["group"] == "go")), "{rep}");
         assert_eq!(super::call_as::<crate::core::lsp_recipes::InstallState>(&root, "lsp_install_state", serde_json::json!({"group": "go"})).unwrap().state, "none");
@@ -7165,6 +7268,10 @@ mod lsp_there_tests {
         let want = crate::core::lsp::uri_of(&format!("{hp}/src/Order.php"));
         crate::core::lsp::fake::wait(&bin, "the new file, from the other machine", |l| l.iter().any(|m| m["m"] == "workspace/didChangeWatchedFiles" && m["changes"].to_string().contains(&want)));
         super::proc_kill("lsp-php-t1");
+        // Python's writes in its log when it has read the project: that comes here, the rest of its log stays there
+        let (mut w, _r) = super::proc_open("lsp-py-t1", &root, &bin.to_string_lossy(), &[]).unwrap(); let (tx, rx) = std::sync::mpsc::channel(); super::proc_errors("lsp-py-t1", Box::new(move |l| { let _ = tx.send(l.to_string()); }));
+        for l in [" INFO Reading messages", " INFO Populating up to 50000 files in the workspace (\"/p\").", " INFO Validated open files", " INFO Populated all files in the workspace, prepare to recheck open files."] { w.write_all(&crate::core::lsp::frame(&serde_json::json!({"jsonrpc": "2.0", "method": "test/err", "params": {"line": l}}))).unwrap(); }
+        let got: Vec<_> = (0..2).map(|_| crate::core::lsp_state::reads_line(&rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap())).collect(); assert_eq!(got, [Some(true), Some(false)]); assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err()); super::proc_kill("lsp-py-t1");
         // definitions without a server: both classes of the name, as files of that machine
         let defs = lsp_files::definitions(&root, "User");
         assert_eq!(defs.len(), 2, "{defs:?}");
@@ -7196,6 +7303,22 @@ mod lsp_091_tests {
     /// range that changed (a letter typed sends a letter, not the file); Call Hierarchy goes through that server (its
     /// items name the files as this device does, and are sent back as that machine's paths); the runtime it started
     /// with comes from there (Settings → Runtimes there), and a change of it is seen from here.
+    /// (0.18.2) A project on another machine: its engine works in the folder of the nearest manifest there, its languages are
+    /// found there, and a helper's edit of texts and files is done there at once and undone at once.
+    #[test]
+    fn a_remote_projects_folders_and_file_edits_are_decided_there() {
+        let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = super::testkit::home("lspfolder", "/usr/bin/false"); let d = home.dir.join("mono");
+        for f in ["api/composer.json", "api/composer.lock", "api/app/User.php", "api/app/b.php"] { let p = d.join(f); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, "<?php class User {}\n").unwrap(); }
+        let root = super::join(&home.id, &d.to_string_lossy()); let f = |p: &str| format!("{root}/{p}");
+        use crate::core::{lsp_edit, lsp_project as pr};
+        assert_eq!(pr::folder("php", &root, &f("api/app/User.php")), None, "not waited for"); assert_eq!(pr::ask("php", &root, &f("api/app/User.php")), f("api")); assert_eq!(pr::folder("php", &root, &f("api/app/User.php")), Some(f("api")));
+        assert_eq!(pr::langs(&root), [("php".to_string(), f("api"))]);
+        let r = serde_json::json!({"start": {"line": 0, "character": 12}, "end": {"line": 0, "character": 16}}); let u = |p: &str| crate::core::lsp::uri_of(&f(p));
+        let e = serde_json::json!({"documentChanges": [{"textDocument": {"uri": u("api/app/User.php"), "version": null}, "edits": [{"range": r, "newText": "Person"}]}, {"textDocument": {"uri": u("api/app/b.php"), "version": null}, "edits": [{"range": r, "newText": "Person"}]}, {"kind": "rename", "oldUri": u("api/app/User.php"), "newUri": u("api/app/Person.php")}]});
+        let a = lsp_edit::apply(&root, &lsp_edit::plan(&e)).unwrap(); assert_eq!((a.places, a.moved.as_slice()), (2, &[(f("api/app/User.php"), f("api/app/Person.php"))][..])); assert_eq!(std::fs::read_to_string(d.join("api/app/Person.php")).unwrap(), "<?php class Person {}\n");
+        assert_eq!(lsp_edit::undo(&root, a.undo.unwrap()).unwrap(), (vec![(f("api/app/Person.php"), f("api/app/User.php"))], vec![])); assert_eq!(std::fs::read_to_string(d.join("api/app/User.php")).unwrap(), "<?php class User {}\n"); assert!(!d.join("api/app/Person.php").exists());
+    }
     #[test]
     fn a_remote_server_gets_edits_as_ranges_and_answers_call_hierarchy() {
         let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -7226,6 +7349,12 @@ mod lsp_091_tests {
         let ap: Vec<&serde_json::Value> = l.iter().filter(|m| m["m"] == "applied").collect();
         assert!(ap.iter().all(|m| m["ranged"] == true && m["sent"].as_u64().unwrap() <= 1), "only the edit went to the other machine: {ap:?}");
         assert_eq!(ap[1]["doc"].as_str(), Some(text.as_str()), "the server there has the device's text");
+        // (0.18.2) a rename's files are that machine's files here, also where the answer has them as names (`changes`): an open one is
+        // changed in its editor. As a path of this machine it was written there, at places counted in a text not saved
+        let said = futures::executor::block_on(srv.request("textDocument/rename", serde_json::json!({"textDocument": {"uri": lsp::uri_of(&file)}, "position": {"line": 1, "character": 3}, "newName": "aid"}))).unwrap().unwrap();
+        let plan = crate::core::lsp_edit::plan(&said); assert_eq!(plan.texts.iter().map(|x| (x.0.clone(), x.1.len())).collect::<Vec<_>>(), [(file.clone(), 2)]); assert!(lsp::edit_versions(&said)[0].1.is_some(), "and made for that text: {said}");
+        let here = crate::core::lsp_edit::Plan { texts: vec![(format!("{hp}/app.ts"), plan.texts[0].1.clone())], ..Default::default() };
+        assert!(crate::core::lsp_edit::apply(&root, &here).is_err() && std::fs::read_to_string(d.join("app.ts")).unwrap() == text, "a path that is not that machine's is never written there");
         // (0.9.1 review) an edit lost on the way (the connection dropped): the next sync sends the whole text again, so
         // the server's copy is never left wrong (rename, quick fixes and formatting would corrupt the file)
         let tid = srv.remote().unwrap().1.clone();
@@ -7444,12 +7573,12 @@ mod ask_tests {
         assert!(host::hosted("s-ask"), "Claude runs on the other Mac");
         // a stand-in for the window: answers Tern's tool questions with what it was asked
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false)); let s2 = stop.clone();
-        let win = std::thread::spawn(move || while !s2.load(std::sync::atomic::Ordering::Relaxed) {
+        let win = std::thread::spawn(move || { testkit::LOCK.join(); while !s2.load(std::sync::atomic::Ordering::Relaxed) {
             for ev in take_ui() { if let RemoteUi::Db { tag, r: Ok(v) } = ev { if let Some(n) = tag.strip_prefix("web\u{1}req\u{1}").and_then(|n| n.parse().ok()) {
                 crate::core::db::mcp::web_reply(n, Ok(format!("{} for {} ({})", v["tool"].as_str().unwrap_or(""), v["args"]["_cwd"].as_str().unwrap_or(""), v["args"]["topic"].as_str().unwrap_or(""))));
             } } }
             std::thread::sleep(std::time::Duration::from_millis(10));
-        });
+        } });
         let r = rt().block_on(host::ask_guest("s-ask", "tern_help", &serde_json::json!({"topic": "run"}), 10));
         stop.store(true, std::sync::atomic::Ordering::Relaxed); let _ = win.join();
         assert_eq!(r, Ok(format!("tern_help for {cwd} (run)")), "the window's answer came back to the other Mac");

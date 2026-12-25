@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// The largest message (a file is at most 5 MB; JSON escaping can grow it).
+/// The largest message (a text in one message is at most 5 MB, JSON escaping can grow it; a larger file goes in pieces).
 pub const MAX_MSG: u32 = 32 * 1024 * 1024;
 pub const VERSION: u32 = 1;
 /// The largest message from a peer not let in yet (its Hello: a name and a password proof).
@@ -23,7 +23,9 @@ pub const MAX_PRE: u32 = 16 * 1024;
 /// "mcp_connectors" (0.13.0): connectors are MCP servers (conn_add takes a pasted entry, conn_try lists its tools,
 /// conn_delete), "Tell me while I am away" is a webhook, an automation's "when" can be a session finishing. (0.13.0)
 /// "server_auto" is no longer said: the older automations of steps are gone.
-pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe", "auto_answers", "text_files", "server_team", "typed_start", "conversations", "machine_load", "agents2", "auto2_set_on", "mcp_connectors", "now_clear"];
+/// "asks_installs" (0.18.2): the machine brings the general helpers itself and any other tool only after a person's yes, and answers the call installs.
+/// "big_files" (0.18.2): files over 5 MB: `big` answers for the part in view, lines and searches, `big_save` takes a save in pieces.
+pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe", "auto_answers", "text_files", "server_team", "typed_start", "conversations", "machine_load", "agents2", "auto2_set_on", "mcp_connectors", "now_clear", "asks_installs", "big_files"];
 pub fn caps() -> Vec<String> { CAPS.iter().map(|c| c.to_string()).collect() }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -167,7 +169,8 @@ pub fn echo_line(by: &str, line: &str) -> Option<String> {
     if !matches!(j["type"].as_str(), Some("user" | "control_response")) { return None }
     Some(serde_json::json!({"type": "tern_echo", "by": by, "line": j}).to_string())
 }
-pub fn text_hash(t: &str) -> String { use sha2::Digest; let d = sha2::Sha256::digest(t.as_bytes()); format!("s1:{}", d.iter().map(|b| format!("{b:02x}")).collect::<String>()) }
+pub fn text_hash(t: &str) -> String { hash_of(t.as_bytes()) }
+pub fn hash_of(b: &[u8]) -> String { use sha2::Digest; let d = sha2::Sha256::digest(b); format!("s1:{}", d.iter().map(|b| format!("{b:02x}")).collect::<String>()) }
 
 #[cfg(test)]
 mod tests {

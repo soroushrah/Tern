@@ -54,7 +54,7 @@ pub fn file() -> PathBuf {
     if let Ok(f) = std::env::var("TERN_RUNTIMES_FILE") { return f.into() }
     // tests: one file of this test run (UI tests point TERN_NATIVE_STATE elsewhere while others run: the file must not
     // move under a test that writes a choice and reads it back), keyed by each test's own folders
-    if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-runtimes-{}.json", std::process::id())) }
+    if cfg!(test) { return crate::core::fsx::test_dir("test-runtimes.json") }
     if let Ok(s) = std::env::var("TERN_NATIVE_STATE") { let p = PathBuf::from(s); let stem = p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(); return p.with_file_name(format!("{stem}.runtimes.json")) }
     crate::core::store::state_path_for(1).with_file_name("runtimes.json")
 }
@@ -200,7 +200,16 @@ pub fn env_of(ch: &Choices, base_path: &str) -> Vec<(String, String)> {
     env
 }
 /// A PATH with a project's chosen runtimes first (language helpers: Node for npm-based ones).
-pub fn path_with(root: &str, base: &str) -> String { env_of(&real_choices(&chosen(root)), base).into_iter().find(|x| x.0 == "PATH").map(|x| x.1).unwrap_or_else(|| base.to_string()) }
+pub fn path_with(root: &str, base: &str) -> String { env_of(&real_choices(&chosen(root)), base).into_iter().find(|x| x.0 == "PATH").map(|x| x.1).unwrap_or_else(|| base.to_string()) + &terns_go() }
+/// (0.18.2) Tern's own Go, when the person had it set up: last, so any other Go comes first.
+fn terns_go() -> String { crate::core::lsp_recipes::go_bin().map(|d| format!(":{}", d.display())).unwrap_or_default() }
+/// (0.18.2) The same for a shell (terminals, Run tasks), only when none is found on `path`: TERN_PATH_LAST, which `shell_args` puts
+/// last once the person's own startup files ran, and only when they brought no Go either.
+fn go_for_shells(env: &mut Vec<(String, String)>, go: Option<PathBuf>, path: &str) {
+    if let Some(d) = go.filter(|_| on_path(path, "go").is_none()) { env.push(("TERN_PATH_LAST".into(), d.to_string_lossy().to_string())); }
+}
+/// What a shell does with it.
+const GO_LAST: &str = "command -v go >/dev/null 2>&1 || export PATH=\"$PATH:$TERN_PATH_LAST\"";
 
 /// The environment of a terminal tab, a Run task, a package command of a project folder (here): its chosen
 /// runtimes, and for builds (`build`: the JDK / Android SDK paths of Settings, or of an older Tern's project) the
@@ -229,7 +238,11 @@ pub fn term_env_with(ch: &Choices, root: &str, build: Option<(&str, &str)>) -> V
     if !real.contains_key("python") { if let Ok(v) = auto_venv_wt(root) { real.insert("python".into(), v); } }
     for (k, v) in env_of(&real, &base) { if let Some(e) = env.iter_mut().find(|x| x.0 == k) { e.1 = v; } else { env.push((k, v)); } }
     // the user's own shell finds the chosen ones first anyway: no startup folder of Tern's is needed for them
-    if let Some(login) = crate::core::lsp_recipes::login_path_if_known() { already_first(&real, &login, &mut env); }
+    let login = crate::core::lsp_recipes::login_path_if_known();
+    if let Some(login) = &login { already_first(&real, login, &mut env); }
+    // (an environment that changes nothing stays empty: what the shell itself says is asked in `shell_args`)
+    let path = env.iter().find(|x| x.0 == "PATH").map(|x| x.1.clone()).unwrap_or(base) + ":" + login.as_deref().unwrap_or("");
+    go_for_shells(&mut env, crate::core::lsp_recipes::go_bin(), &path);
     env
 }
 /// (0.9.1) The project's own virtualenv its terminals, Run tasks and tests use when no Python is chosen for it, or
@@ -249,7 +262,11 @@ pub fn session_env(dir: &str, base_path: &str) -> Vec<(String, String)> { sessio
 pub fn session_env_with(ch: &Choices, dir: &str, base_path: &str) -> Vec<(String, String)> {
     let mut real = real_choices(ch);
     if !real.contains_key("python") { if let Ok(v) = auto_venv_wt(dir) { real.insert("python".into(), v); } }
-    env_of(&real, base_path).into_iter().filter(|(k, _)| k != "TERN_PATH_FIRST").collect()
+    let mut env: Vec<(String, String)> = env_of(&real, base_path).into_iter().filter(|(k, _)| k != "TERN_PATH_FIRST").collect();
+    let path = env.iter().find(|x| x.0 == "PATH").map_or(base_path, |x| x.1.as_str()).to_string();
+    let login = crate::core::lsp_recipes::login_path_if_known().unwrap_or_default();
+    if let Some(d) = crate::core::lsp_recipes::go_bin().filter(|_| on_path(&path, "go").is_none() && on_path(&login, "go").is_none()) { env.retain(|x| x.0 != "PATH"); env.push(("PATH".into(), format!("{path}:{}", d.display()))); }
+    env
 }
 pub fn auto_venv_in(root: &str, var: &dyn Fn(&str) -> Option<String>, home: &str) -> Result<String, String> {
     if root.is_empty() { return Err(String::new()) }
@@ -279,14 +296,15 @@ fn already_first(ch: &Choices, login: &str, env: &mut Vec<(String, String)>) {
 /// The arguments of a terminal's shell (`-l`, and `-i -c <command>` for a command). When chosen runtimes go first on
 /// PATH, the user's startup files (brew shellenv, nvm) would put theirs in front again: zsh gets a startup folder of
 /// Tern's (ZDOTDIR) that reads the user's own files, then puts the project's
-/// first; another shell gets the same in front of its command. Without TERN_PATH_FIRST (nothing chosen, or what the
+/// first (and Tern's own Go last, TERN_PATH_LAST); another shell gets the same in front of its command. Without either (nothing chosen, or what the
 /// shell finds anyway) the shell starts exactly as it would without Tern.
 pub fn shell_args(shell: &str, cmd: Option<&str>, env: &mut Vec<(String, String)>) -> Vec<String> {
-    let first = env.iter().find(|x| x.0 == "TERN_PATH_FIRST").map(|x| x.1.clone());
+    let has = |env: &Vec<(String, String)>, k: &str| env.iter().any(|x| x.0 == k);
+    let (first, last) = (has(env, "TERN_PATH_FIRST"), has(env, "TERN_PATH_LAST"));
     let mut args = vec!["-l".to_string()];
-    let zsh = Path::new(shell).file_name().is_some_and(|n| n == "zsh");
+    let is = |s: &str| Path::new(shell).file_name().is_some_and(|n| n == s); let zsh = is("zsh");
     let mut cmd = cmd.map(str::to_string);
-    if first.is_some() {
+    if first || last {
         // (the environment given wins over this process's: a test's own home)
         let var = |k: &str| env.iter().find(|x| x.0 == k).map(|x| x.1.clone()).or_else(|| std::env::var(k).ok()).filter(|z| !z.is_empty());
         if zsh && let Some(d) = zsh_shim(var("HOME").as_deref()) {
@@ -296,7 +314,16 @@ pub fn shell_args(shell: &str, cmd: Option<&str>, env: &mut Vec<(String, String)
             env.push(("TERN_USER_ZDOTDIR".into(), user)); env.push(("ZDOTDIR".into(), d.to_string_lossy().to_string()));
             // the user had no ZDOTDIR of their own: none again once the startup files ran
             if own.is_none() { env.push(("TERN_ZDOTDIR_UNSET".into(), "1".into())); }
-        } else if let Some(c) = cmd.as_mut() { *c = format!("export PATH=\"$TERN_PATH_FIRST:$PATH\"; {c}"); }
+        } else if let Some(c) = cmd.as_mut() {
+            if last { *c = format!("{GO_LAST}; {c}"); }
+            if first { *c = format!("export PATH=\"$TERN_PATH_FIRST:$PATH\"; {c}"); }
+        } else if last && is("bash") && var("PROMPT_COMMAND").is_none() {
+            // (at its first prompt, when its startup files ran)
+            env.push(("PROMPT_COMMAND".into(), format!("{GO_LAST}; unset PROMPT_COMMAND")));
+        } else if last {
+            let dir = var("TERN_PATH_LAST").unwrap_or_default(); let path = env.iter().find(|x| x.0 == "PATH").map(|x| x.1.clone()).unwrap_or_else(crate::backend::extras::full_path);
+            env.retain(|x| x.0 != "PATH"); env.push(("PATH".into(), format!("{path}:{dir}")));
+        }
     }
     if let Some(c) = cmd { args.push("-i".into()); args.push("-c".into()); args.push(c); }
     args
@@ -306,11 +333,11 @@ pub fn shell_args(shell: &str, cmd: Option<&str>, env: &mut Vec<(String, String)
 /// reads the user's own (in their ZDOTDIR); the history stays the user's (macOS' /etc/zshrc sets
 /// HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history while ZDOTDIR is this folder: put back); the last file puts the project's runtimes first and gives zsh back the user's folder.
 fn zsh_shim(home: Option<&str>) -> Option<PathBuf> {
-    let d = if cfg!(test) { std::env::temp_dir().join(format!("tern-zsh-shim-test-{}", std::process::id())) } else { PathBuf::from(home.filter(|h| !h.is_empty())?).join(".tern/zsh-shim") };
+    let d = if cfg!(test) { crate::core::fsx::test_dir("zsh-shim-test") } else { PathBuf::from(home.filter(|h| !h.is_empty())?).join(".tern/zsh-shim") };
     let hist = "if [[ \"${HISTFILE:-}\" == \"$TERN_ZDOT/.zsh_history\" ]]; then HISTFILE=\"$TERN_USER_ZDOTDIR/.zsh_history\"; fi\n";
     let part = |f: &str| format!("TERN_ZDOT=\"${{TERN_ZDOT:-$ZDOTDIR}}\"\n{hist}if [[ -f \"$TERN_USER_ZDOTDIR/{f}\" ]]; then ZDOTDIR=\"$TERN_USER_ZDOTDIR\"; [[ \"$TERN_USER_ZDOTDIR\" != \"$TERN_ZDOT\" ]] && . \"$TERN_USER_ZDOTDIR/{f}\"; TERN_USER_ZDOTDIR=\"$ZDOTDIR\"; ZDOTDIR=\"$TERN_ZDOT\"; fi\n");
     let files = [(".zshenv", part(".zshenv")), (".zprofile", part(".zprofile")), (".zshrc", part(".zshrc")),
-        (".zlogin", format!("{}{hist}ZDOTDIR=\"$TERN_USER_ZDOTDIR\"; [[ -n \"$TERN_ZDOTDIR_UNSET\" ]] && unset ZDOTDIR; [[ -n \"$TERN_PATH_FIRST\" ]] && export PATH=\"$TERN_PATH_FIRST:$PATH\"; unset TERN_ZDOT TERN_ZDOTDIR_UNSET\n", part(".zlogin")))];
+        (".zlogin", format!("{}{hist}ZDOTDIR=\"$TERN_USER_ZDOTDIR\"; [[ -n \"$TERN_ZDOTDIR_UNSET\" ]] && unset ZDOTDIR; [[ -n \"$TERN_PATH_FIRST\" ]] && export PATH=\"$TERN_PATH_FIRST:$PATH\"; [[ -n \"$TERN_PATH_LAST\" ]] && {{ {GO_LAST}; }}; unset TERN_ZDOT TERN_ZDOTDIR_UNSET\n", part(".zlogin")))];
     if !private_dir(&d) { return None }
     for (f, body) in files {
         let p = d.join(f);
@@ -344,7 +371,7 @@ pub fn version_of(bin: &Path, args: &[&str]) -> Option<String> {
 }
 fn run_out(bin: &Path, args: &[&str], secs: u64) -> Option<String> {
     use std::process::{Command, Stdio};
-    let mut c = Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).env("PATH", crate::backend::extras::full_path()).spawn().ok()?;
+    let mut c = super::still::still(Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).env("PATH", crate::backend::extras::full_path())).spawn().ok()?;
     let t0 = std::time::Instant::now();
     loop { match c.try_wait() { Ok(Some(_)) => break, Ok(None) if t0.elapsed().as_secs() < secs => std::thread::sleep(std::time::Duration::from_millis(15)), _ => { let _ = c.kill(); let _ = c.wait(); return None } } }
     let o = c.wait_with_output().ok()?;
@@ -470,6 +497,7 @@ fn find(kind: &str, root: &Path, pl: &Places) -> Vec<Found> {
             for b in brew { for p in starting(b, "go") { cands.push((p.join("bin/go"), "Homebrew")); } }
             for p in starting(&h.join("sdk"), "go") { cands.push((p.join("bin/go"), "go.dev")); }
             for p in dirs(&h.join(".asdf/installs/golang")) { cands.push((p.join("go/bin/go"), "asdf")); }
+            if let Some(d) = crate::core::lsp_recipes::go_bin() { cands.push((d.join("go"), "Tern")); }
             for (b, from) in cands { if b.is_file() { let v = gover(&b).or_else(|| if pl.run_versions { version_of(&b, &["version"]) } else { None }); f.add(b, v, from, true); } }
         }
         "rust" => {
@@ -912,6 +940,37 @@ mod tests {
         assert_eq!(rest, h.to_string_lossy(), "zsh gets the user's own folder back");
     }
 
+    /// (0.18.2) Tern's own Go reaches a terminal only when the person has none: also one their startup files put at the end of PATH,
+    /// as Go's own instructions say.
+    #[test]
+    fn terns_go_is_a_terminals_only_when_there_is_none() {
+        let h = tmp("gohome"); let go = |d: &str| { let p = h.join(d).join("go"); exe(&p); fs::write(&p, format!("#!/bin/sh\necho {d}\n")).unwrap(); p.parent().unwrap().to_path_buf() };
+        let (terns, own) = (go("terns"), go("own"));
+        // (an empty folder, not /usr/bin: GitHub's Linux machines have a real Go there)
+        let bare = h.join("bare"); fs::create_dir_all(&bare).unwrap(); let bare = bare.to_string_lossy().to_string();
+        let mut env = vec![]; go_for_shells(&mut env, Some(terns.clone()), &format!("/nowhere:{}", own.display())); assert!(env.is_empty(), "theirs is known");
+        go_for_shells(&mut env, None, "/nowhere"); assert!(env.is_empty(), "never set up");
+        for sh in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
+            if !Path::new(sh).exists() { continue }
+            for (rc, want) in [("", "terns"), ("export PATH=\"$PATH:OWN\"\n", "own")] {
+                for f in [".zshrc", ".bash_profile", ".profile"] { fs::write(h.join(f), rc.replace("OWN", &own.to_string_lossy())).unwrap(); }
+                for cmd in [Some("go"), None] {
+                    // (sh with no command has no moment after its startup files: what is known of its PATH decides, above)
+                    if cmd.is_none() && sh == "/bin/sh" { continue }
+                    let home = h.to_string_lossy().to_string();
+                    let mut env = vec![("PATH".to_string(), bare.clone()), ("HOME".to_string(), home.clone()), ("ZDOTDIR".to_string(), home), ("PS1".to_string(), String::new())];
+                    go_for_shells(&mut env, Some(terns.clone()), &bare);
+                    let args = shell_args(sh, cmd, &mut env);
+                    let mut c = std::process::Command::new(sh); c.args(&args); if cmd.is_none() { c.arg("-i"); }
+                    let mut p = c.env_clear().envs(env).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                    { use std::io::Write; let mut i = p.stdin.take().unwrap(); if cmd.is_none() { let _ = i.write_all(b"go\nexit\n"); } }
+                    let out = String::from_utf8_lossy(&p.wait_with_output().unwrap().stdout).to_string();
+                    assert!(out.lines().any(|l| l.trim().ends_with(want)) && !out.contains(if want == "own" { "terns" } else { "own" }), "{sh} {cmd:?} {rc:?}: {out:?}");
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&h);
+    }
     /// A version a project file asks for reaches an install command only when it is digits and dots: package.json's
     /// volta.node, .tool-versions, .nvmrc and the others can say anything (they come with whoever made the project).
     #[test]

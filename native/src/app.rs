@@ -26,7 +26,7 @@ pub fn app_menu(cx: &mut App) {
     cx.bind_keys([gpui_kit::KeyBinding::new("cmd-m", ui::update::MinimizeWindow, None)]);
     cx.on_action(|_: &ui::update::ZoomWindow, cx| ui::shell::with_ws(cx, |_, window, _| window.zoom_window()));
     cx.on_action(|_: &ui::update::HelpAsk, cx| ui::shell::with_ws(cx, |w, window, cx| w.help_ask(window, cx)));
-    cx.on_action(|_: &ui::update::HelpNews, cx| { cx.open_url("https://github.com/tern-ide/Tern/releases"); });
+    cx.on_action(|_: &ui::update::HelpNews, cx| { crate::ui::opener::open_out("https://github.com/tern-ide/Tern/releases", cx); });
     // (0.13.0) File → Open Recent
     cx.on_action(|a: &ui::recentui::OpenRecent, cx| { let root = a.root.clone(); ui::shell::with_ws(cx, move |w, _, cx| w.open_project_asking(&root, cx)); });
     cx.on_action(|_: &ui::recentui::ClearRecent, cx| ui::shell::with_ws(cx, |w, _, cx| w.recent_clear(cx)));
@@ -58,7 +58,9 @@ pub fn app_menu(cx: &mut App) {
 /// of the preset in use: set again when the keys change), View, History, Bookmarks.
 pub fn menus() -> Vec<gpui_kit::Menu> {
     use gpui_kit::{Menu, MenuItem, SystemMenuType};
-    let run = |name: &str, id: &str| MenuItem::action(name.to_string(), ui::actions::RunAction { id: id.into() });
+    // (what the file's language engine cannot do is not available: ui/gotoui.rs)
+    let off = ui::gotoui::OFF.lock().map(|o| o.clone()).unwrap_or_default();
+    let run = |name: &str, id: &str| MenuItem::action(name.to_string(), ui::actions::RunAction { id: id.into() }).disabled(off.contains(&id));
     vec![Menu { name: "Tern".into(), disabled: false, items: vec![
         MenuItem::action("About Tern", ui::update::AboutTern),
         MenuItem::action("Check for Updates…", ui::update::CheckUpdates),
@@ -80,6 +82,7 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
     Menu { name: "File".into(), disabled: false, items: vec![
         run("New File…", "Tern.NewFile"),
         MenuItem::action("New Window", ui::update::NewWindow),
+        run("Open File…", "Tern.OpenFile"),
         run("Open Folder…", "Tern.OpenFolder"),
         // (0.13.0) the macOS standard: the last 10 projects (here and on machines), then Clear Menu
         MenuItem::submenu(Menu { name: "Open Recent".into(), disabled: false, items: {
@@ -140,11 +143,15 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         run("Go to Type Declaration", "GotoTypeDeclaration"),
         run("Find Usages", "FindUsages"),
         run("Call Hierarchy", "CallHierarchy"),
+        run("Type Hierarchy", "TypeHierarchy"),
+        run("Go to Super", "GotoSuperMethod"),
         run("Go to Test", "GotoTest"),
         MenuItem::separator(),
         run("Toggle Bookmark", "ToggleBookmark"),
         run("Show Bookmarks…", "ShowBookmarks"),
         MenuItem::separator(),
+        run("Next Method", "MethodDown"),
+        run("Previous Method", "MethodUp"),
         run("Next Problem", "GotoNextError"),
         run("Previous Problem", "GotoPreviousError"),
         MenuItem::separator(),
@@ -157,7 +164,20 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
     // Code: what changes the code
     Menu { name: "Code".into(), disabled: false, items: vec![
         run("Quick Fix…", "ShowIntentionActions"),
-        run("Rename…", "RenameElement"),
+        run("Generate…", "Generate"),
+        run("Implement Methods…", "ImplementMethods"),
+        run("Override Methods…", "OverrideMethods"),
+        MenuItem::submenu(Menu { name: "Refactor".into(), disabled: false, items: vec![
+            run("Rename…", "RenameElement"),
+            run("Move…", "Move"),
+            run("Safe Delete", "SafeDelete"),
+            MenuItem::separator(),
+            run("Extract Method…", "ExtractMethod"),
+            run("Extract Variable…", "IntroduceVariable"),
+            run("Inline…", "Inline"),
+        ] }),
+        run("Copy Reference", "CopyReference"),
+        MenuItem::separator(),
         run("Reformat Code", "ReformatCode"),
         run("Organize Imports", "OptimizeImports"),
         MenuItem::separator(),
@@ -168,6 +188,9 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         run("Move Line Up", "MoveLineUp"),
         run("Move Line Down", "MoveLineDown"),
         run("Join Lines", "EditorJoinLines"),
+        run("Complete Statement", "EditorCompleteStatement"),
+        run("Start New Line", "EditorStartNewLine"),
+        run("Start New Line Above", "EditorStartNewLineBefore"),
         MenuItem::separator(),
         run("Add Cursor Above", "AddCursorAbove"),
         run("Add Cursor Below", "AddCursorBelow"),
@@ -247,6 +270,7 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         MenuItem::separator(),
         run("Hide All Panels (zen)", "HideAllWindows"),
         run("Toggle Project Panel", "ActivateProjectToolWindow"),
+        run("Structure Panel", "ActivateStructureToolWindow"),
     ] },
     // (0.11.1) the web panel's page: one menu
     Menu { name: "Web".into(), disabled: false, items: vec![
@@ -279,6 +303,10 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
     ] }]
 }
 
+/// The toolkit, once: `gpui_kit::init` starts gpui-component too. (0.18.2: it was started again after it, so every key of
+/// its lists was registered twice and one arrow moved two rows.) The app, the UI tests and the tour all start it here.
+pub(crate) fn toolkit(cx: &mut App) { gpui_kit::init(cx); }
+
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     let waits = core::instance::init(&args);
@@ -296,8 +324,7 @@ pub fn run() {
         if let Some(ws) = ws { ws.read(cx).wins_reopen(); }
         if let Some(w) = main { let _ = w.update(cx, |_, window, _| window.activate_window()); } });
     app.run(move |cx: &mut App| {
-        gpui_kit::init(cx);
-        gpui_component::init(cx);
+        toolkit(cx);
         let Some(number) = waits else { return start(open, cx) };
         // (0.18.1) the Tern before this one is still saving: said in a small window until it is gone
         let shown = waiting_window(cx);

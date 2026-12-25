@@ -122,13 +122,15 @@ pub fn for_file<'a>(path: &str, project: &'a [Snippet], user: &'a [Snippet]) -> 
 
 /// Whether a character belongs to a word (a prefix after one is not a prefix: "elif" does not end with "if").
 fn wordy(c: char) -> bool { c.is_alphanumeric() || c == '_' }
+/// Whether what comes next is a member's name: after `x.`, `->`, `::` (not after `0..`, nor PHP's `'a'.`).
+fn member(rest: &str) -> bool { rest.ends_with("->") || rest.ends_with("::") || rest.strip_suffix('.').is_some_and(|r| r.ends_with(|c: char| wordy(c) || matches!(c, ')' | ']' | '}' | '?'))) }
 /// The snippet whose prefix the text before the cursor ends with (the longest), and that prefix's length in bytes.
 pub fn at_prefix<'a>(snips: &[&'a Snippet], before: &str) -> Option<(&'a Snippet, usize)> {
     let mut best: Option<(&Snippet, usize)> = None;
     for s in snips { for p in &s.prefix {
         if p.is_empty() || p.contains(char::is_whitespace) || !before.ends_with(p.as_str()) { continue }
         let rest = &before[..before.len() - p.len()];
-        if p.starts_with(wordy) && rest.chars().last().is_some_and(wordy) { continue }
+        if p.starts_with(wordy) && (rest.chars().last().is_some_and(wordy) || member(rest)) { continue }
         // (0.9.1 review) a prefix that starts with a sign ("!", "@if", ".") only at the start of a word: "a!" or
         // "foo.bar" never expands
         if !p.starts_with(wordy) && rest.chars().last().is_some_and(|c| !c.is_whitespace() && !"([{<>,;=".contains(c)) { continue }
@@ -458,6 +460,8 @@ mod tests {
         assert_eq!(at_prefix(&all, "x = iff").map(|x| x.0.name.as_str()), Some("mine"));
         assert!(at_prefix(&all, "elif").is_none(), "inside a word: no");
         assert!(at_prefix(&all, "if ").is_none());
+        // (0.18.2) a member's name is no prefix
+        for l in ["$x->if", "$x?->if", "A::if", "a.if", "a?.if"] { assert!(at_prefix(&all, l).is_none(), "{l}"); } for l in ["'a'.if", "'a' . if", "0..if", "x ? a :if"] { assert!(at_prefix(&all, l).is_some(), "{l}"); }
         assert_eq!(at_prefix(&for_file("/p/a.blade.php", &[], &[]), "  b:if").map(|x| x.1), Some(4));
         assert_eq!(typed_word("  $x = Route::g"), "Route::g"); assert_eq!(typed_word("foo "), "");
         // (0.9.1 review) "!" only as a word of its own, and the HTML set not in plain PHP files

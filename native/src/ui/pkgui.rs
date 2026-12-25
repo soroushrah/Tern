@@ -359,7 +359,7 @@ impl Workspace {
                     d.child(div().flex().flex_wrap().items_center().gap(px(8.)).text_size(px(12.5)).text_color(t.amber)
                         .child(if cmd.is_empty() { format!("{}: download it from {url}", f.label) } else { format!("Runs in a terminal tab{}: {cmd}", if remote { " on that machine" } else { "" }) })
                         .child(primary(t).id(SharedString::from(pid.clone())).relative().child(probe(pid)).flex().items_center().child(if cmd.is_empty() { format!("Download {}", x.name) } else { label.clone() })
-                            .on_click(cx.listener(move |w, _, _, cx| { if cmd.is_empty() { cx.open_url(&url); } else { w.overlay = None; w.pkg_run(&label, &cmd, cx); if let Some(r) = w.project().map(|p| p.root.clone()) { w.pkg.rt.remove(&r); } } })))) })
+                            .on_click(cx.listener(move |w, _, _, cx| { if cmd.is_empty() { crate::ui::opener::open_out(&url, cx); } else { w.overlay = None; w.pkg_run(&label, &cmd, cx); if let Some(r) = w.project().map(|p| p.root.clone()) { w.pkg.rt.remove(&r); } } })))) })
                 .into_any_element());
         }
         if !absent.is_empty() { out.push(div().py(px(8.)).text_size(px(12.5)).text_color(t.fa).child(format!("Not used by this project and not found {}: {}", if remote { "on that machine" } else { "here" }, absent.join(", "))).into_any_element()); }
@@ -378,24 +378,6 @@ impl Workspace {
     /// (a path box saves without a Context: the choice is made at the next frame)
     fn rt_set_later(&mut self, kind: &'static str, path: String) { self.pkg.later = Some((kind, Some(path).filter(|p| !p.is_empty()))); }
     pub fn rt_apply_later(&mut self, cx: &mut Context<Self>) { if let Some((k, p)) = self.pkg.later.take() { self.set_runtime(k, p, cx); } }
-
-    // ------------------------------------------------------------------------------------------- big helpers
-    /// "Set up C/C++ support? Downloads clangd (about 100 MB)": a helper whose set-up is big is never downloaded by
-    /// itself; this card asks (Not now: not again for that language until set up from Settings → Language servers).
-    pub fn helper_card(&self, t: &Theme, path: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let p = self.project()?;
-        let li = crate::core::lsp::lang_info(path)?;
-        let what = crate::core::lsp_recipes::big_download(li.group)?;
-        let st = self.lsp_status.get(&format!("{}::{}", p.root, li.group))?;
-        if !matches!(st.1, crate::core::lsp::Status::Missing(_)) || self.saved.settings.lsp_not_now.iter().any(|g| g == li.group) || self.saved.settings.lsp_off.iter().any(|g| g == li.group) { return None }
-        let lang = crate::core::lsp_recipes::recipe(li.group).map(|r| r.language).unwrap_or(li.label);
-        let (g1, g2) = (li.group.to_string(), li.group.to_string());
-        Some(div().id("lh-big").relative().child(probe("lh-big")).flex_none().flex().flex_wrap().items_center().gap(px(10.)).px(px(16.)).py(px(6.)).text_size(px(12.5)).border_b_1().border_color(t.bd).bg(t.clay.opacity(0.08))
-            .child(div().flex_1().min_w(px(160.)).text_color(t.tx).child(format!("Set up {lang} support? Downloads {what}{}", if crate::core::remote::is_remote(&p.root) { ", on the other machine" } else { "" })))
-            .child(primary(t).id("lh-big-setup").relative().child(probe("lh-big-setup")).flex().items_center().child("Set up").on_click(cx.listener(move |w, _, _, cx| w.install_helper(&g1, cx))))
-            .child(ghost(t).id("lh-big-notnow").relative().child(probe("lh-big-notnow")).flex().items_center().child("Not now").on_click(cx.listener(move |w, _, _, cx| { if !w.saved.settings.lsp_not_now.contains(&g2) { w.saved.settings.lsp_not_now.push(g2.clone()); } w.persist(); cx.notify(); })))
-            .into_any_element())
-    }
 }
 
 /// A project's own package.json or composer.json (the files Run tasks reads scripts from).

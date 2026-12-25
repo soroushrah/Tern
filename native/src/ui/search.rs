@@ -59,6 +59,8 @@ pub struct Sr {
     /// a number per query: an answer for an older one is dropped
     pub generation: u64,
     pub rows: Vec<Row>,
+    /// (0.18.2) what the project's language engines find for the words asked last, and that question
+    engine: (String, Vec<crate::core::lsp_ask::Symbol>), engine_ask: Option<gpui_kit::Task<()>>,
     /// the answer for what is typed has not come yet
     pub pending: bool,
     /// the project's list: "indexing", "ready" or "error"; the symbols: "none", "indexing", "ready"
@@ -82,6 +84,8 @@ pub struct Sr {
     pub hits: Vec<textfind::Hit>,
     pub searched: usize, pub nfiles: usize, pub done: bool, pub truncated: bool, pub searching: bool,
     pub ferr: Option<String>, pub note: Option<String>,
+    /// what the note's button does with the list (Safe Delete: "Delete Anyway")
+    pub ask: Option<(&'static str, std::rc::Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>)>,
     /// open files with unsaved edits: their matches come from the editor, not the disk
     pub dirty: HashSet<String>,
     /// Replace in Files: files and matches switched off
@@ -91,6 +95,18 @@ pub struct Sr {
     pub first_ms: Option<u64>,
 }
 
+impl Sr {
+    /// The engines' rows that are not there yet, after Tern's own and before the actions: (where, how many).
+    fn join_engines(&mut self, root: &str, tab: &str) -> (usize, usize) {
+        let at = self.rows.iter().position(|r| matches!(r.kind, "action" | "setting")).unwrap_or(self.rows.len()); if self.engine.1.is_empty() { return (at, 0) }
+        let there: HashSet<(&str, u32)> = self.rows.iter().filter(|r| r.kind == "sym").filter_map(|r| Some((r.path.as_deref()?, r.line?))).collect(); let pre = format!("{root}/");
+        let more: Vec<Row> = self.engine.1.iter().filter(|s| (tab == "all" || (tab == "classes") == matches!(s.kind, 5 | 10 | 11 | 23)) && !there.contains(&(s.at.path.as_str(), s.at.line + 1))).take(ROWS).map(|s| {
+            let kind = crate::ui::langui::sym_kind(s.kind); let inside = if s.inside.is_empty() { String::new() } else { format!(" in {}", s.inside) };
+            Row { kind: "sym", title: s.name.clone(), sub: format!("{kind}{inside} · {}:{}", s.at.path.strip_prefix(&pre).unwrap_or(&s.at.path), s.at.line + 1), path: Some(s.at.path.clone()), line: Some(s.at.line + 1), sk: kind.into(), hl: crate::core::suggest::hits(&s.name, &self.engine.0).unwrap_or_default().into_iter().map(|i| i as u32).collect(), ..Default::default() }
+        }).collect();
+        let n = more.len(); self.rows.splice(at..at, more); (at, n)
+    }
+}
 thread_local! {
     /// Find in Files' options, kept while Tern runs (Match Case, Words, Regex, the file mask)
     static OPTS: std::cell::RefCell<(bool, bool, bool, String)> = const { std::cell::RefCell::new((false, false, false, String::new())) };
@@ -177,6 +193,7 @@ impl Workspace {
         // Find Action: nothing to ask the project for
         if tab == "actions" { o.sr.rows = actions; o.sr.pending = false; o.sr.state = "ready".into(); self.redraw(OVER, cx); return }
         o.sr.pending = true; o.sr.err = None;
+        self.search_engines(&root, &tab, &q, cx);
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn({ let (root, ask) = (root.clone(), ask.clone()); async move { findex::rank_any(&root, scope, &ask) } }).await;
             let again = w.update(cx, |w, cx| w.search_answer(generation, &root, &tab, r, actions, cx)).unwrap_or(false);
@@ -186,6 +203,21 @@ impl Workspace {
                 let _ = w.update(cx, |w, cx| { if w.overlay.as_ref().is_some_and(|o| o.sr.generation == generation) { w.search_query(cx); } });
             }
         }).detach();
+    }
+    /// (0.18.2) The project's running language engines are asked too, once typing pauses: they know names Tern's own reading does
+    /// not (members, what is generated, other libraries). Their rows come after Tern's, each place once.
+    fn search_engines(&mut self, root: &str, tab: &str, q: &str, cx: &mut Context<Self>) {
+        // (the same words again, while Tern still reads the project: they are asked already)
+        let some = !self.lsp.running(root).is_empty(); let Some(o) = self.overlay.as_mut() else { return }; if o.sr.engine.0 == q { return }
+        o.sr.engine = Default::default(); o.sr.engine_ask = None; if !some || !matches!(tab, "all" | "classes" | "symbols") || q.chars().count() < 2 || q.contains(['/', ':', ' ']) { return }
+        o.sr.engine.0 = q.to_string();
+        let (hub, root, q) = (self.lsp.clone(), root.to_string(), q.to_string());
+        let ask = cx.spawn(async move |w, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(150)).await; let (r, q2) = (root.clone(), q.clone());
+            let got = cx.background_executor().spawn(async move { crate::core::lsp_ask::symbols(&hub, &r, &q2).await }).await; if got.is_empty() { return }
+            let _ = w.update(cx, |w, cx| { let Some(o) = w.overlay.as_mut().filter(|o| o.sr.engine.0 == q) else { return }; o.sr.engine.1 = got; let (tab, sel) = (o.tab.clone(), o.sel); let n = o.sr.join_engines(&root, &tab); if n.0 <= sel && o.sr.picked { o.sel += n.1; } w.redraw(OVER, cx); });
+        });
+        if let Some(o) = self.overlay.as_mut() { o.sr.engine_ask = Some(ask); }
     }
     /// An answer came: its rows (if it is still the query shown). True: ask again (the lists are still being read).
     fn search_answer(&mut self, generation: u64, root: &str, tab: &str, r: Result<serde_json::Value, String>, actions: Vec<Row>, cx: &mut Context<Self>) -> bool {
@@ -207,7 +239,7 @@ impl Workspace {
             _ => { rows.extend(list("recent").iter().map(|x| file_row(x, true))); rows.extend(list("classes").iter().map(sym_row)); rows.extend(list("files").iter().map(|x| file_row(x, false))); rows.extend(list("syms").iter().map(sym_row)); rows.extend(actions); }
         }
         let s = &mut o.sr;
-        s.rows = rows; s.err = v["error"].as_str().map(str::to_string);
+        s.rows = rows; if matches!(tab, "all" | "classes" | "symbols") { s.join_engines(root, tab); } s.err = v["error"].as_str().map(str::to_string);
         s.state = v["state"].as_str().unwrap_or("ready").into(); s.syms_state = v["syms_state"].as_str().unwrap_or("none").into();
         s.count = v["count"].as_u64().unwrap_or(0) as usize; s.capped = v["capped"] == true; s.syms_capped = v["syms_capped"] == true;
         s.goto = v["line"].as_u64().map(|l| (l as u32, v["col"].as_u64().map(|c| c as u32)));
@@ -224,8 +256,9 @@ impl Workspace {
         working
     }
     fn action_rows_only(&self, q: &str, n: usize) -> Vec<Row> {
-        let names: Vec<&str> = self.keymap.iter().map(|a| a.title).collect();
-        findex::rank_names(q, &names, n).into_iter().filter_map(|i| self.keymap.get(i)).map(|a| Row { kind: "action", title: a.title.into(), sub: String::new(), action: Some(a.id), keys: a.keys.first().map(|k| crate::core::keymap::label(k)).unwrap_or_default(), ..Default::default() }).collect()
+        // (what the engine of the file in front cannot do is not offered)
+        let path = self.active_editor().map(|x| x.0); let list: Vec<&crate::core::keymap::Action> = self.keymap.iter().filter(|a| path.as_ref().is_none_or(|p| self.offers(a.id, p))).collect(); let names: Vec<&str> = list.iter().map(|a| a.title).collect();
+        findex::rank_names(q, &names, n).into_iter().filter_map(|i| list.get(i)).map(|a| Row { kind: "action", title: a.title.into(), sub: String::new(), action: Some(a.id), keys: a.keys.first().map(|k| crate::core::keymap::label(k)).unwrap_or_default(), ..Default::default() }).collect()
     }
     /// The actions, then (0.11.1) the settings found: each opens its section.
     #[cfg(test)] pub fn action_rows_pub(&self, q: &str) -> Vec<Row> { self.action_rows(q, 1000) }
@@ -302,7 +335,7 @@ impl Workspace {
         o.sr.fgen += 1; let g = o.sr.fgen;
         // the older search stops (it can never answer over this one)
         if let Some((dir, id)) = o.sr.fid.take() { std::thread::spawn(move || textfind::cancel_any(&dir, id)); }
-        o.sr.hits.clear(); o.sr.rows.clear(); o.sr.off_hits.clear(); o.sr.off_files.clear(); o.sr.secret_seen.clear(); o.sr.done = false; o.sr.ferr = None; o.sr.note = None; o.sr.searched = 0; o.sr.nfiles = 0; o.sr.truncated = false; o.sr.first_ms = None; o.sel = 0;
+        o.sr.hits.clear(); o.sr.rows.clear(); o.sr.off_hits.clear(); o.sr.off_files.clear(); o.sr.secret_seen.clear(); o.sr.done = false; o.sr.ferr = None; o.sr.note = None; o.sr.ask = None; o.sr.searched = 0; o.sr.nfiles = 0; o.sr.truncated = false; o.sr.first_ms = None; o.sel = 0;
         if q.chars().count() < 2 && !q.is_empty() { o.sr.searching = false; o.sr.done = true; self.redraw(OVER, cx); return }
         if q.is_empty() { o.sr.searching = false; o.sr.done = true; self.redraw(OVER, cx); return }
         o.sr.searching = true;
@@ -475,7 +508,7 @@ impl Workspace {
             let r = cx.background_executor().spawn(async move { textfind::undo_any(&root, token) }).await;
             let _ = w.update_in(cx, |w, window, cx| {
                 match r { Ok(v) => { let ch = v["changed"].as_array().map(|a| a.len()).unwrap_or(0); w.flash(&format!("Put back {} file{}{}", v["restored"], if v["restored"] == 1 { "" } else { "s" }, if ch > 0 { format!(" ({ch} changed again since: left as they are)") } else { String::new() }), cx); } Err(e) => w.flash(&e, cx) }
-                w.editors.reload_clean(window, cx); w.refresh_git(); cx.notify();
+                w.editors.reload_clean(window, cx); w.big_instead(window, cx); w.refresh_git(); cx.notify();
             });
         }).detach();
     }
@@ -576,7 +609,7 @@ impl Workspace {
         } else if s.state == "indexing" { "Indexing…".into() }
         else if s.syms_state == "indexing" && tab != "files" && tab != "recent" && tab != "actions" { "Indexing symbols…".into() }
         else if s.capped { format!("over {} files: read from disk", crate::ui::files::fmt_n(s.count)) } else if s.syms_capped { format!("symbols: the first {} (the limit)", findex::MAX_SYMS) } else { String::new() };
-        let note = s.note.clone();
+        let note = s.note.clone(); let ask = s.ask.clone();
         div().w(fit_w(780.)).max_h(ov_max(640.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
             .when(is_text, |d| d.key_context("FindInFiles"))
             .on_action(cx.listener(|w, _: &FindCase, _, cx| w.find_toggle("case", cx))).on_action(cx.listener(|w, _: &FindWords, _, cx| w.find_toggle("word", cx))).on_action(cx.listener(|w, _: &FindRegex, _, cx| w.find_toggle("regex", cx))).on_action(cx.listener(|w, _: &FindPreserveCase, _, cx| { if w.overlay.as_ref().is_some_and(|o| o.sr.replacing) { w.find_toggle("preserve", cx); } }))
@@ -585,7 +618,8 @@ impl Workspace {
                 .child(div().flex_1().min_w_0().child(Input::new(&inp).appearance(false))))
             .child(div().flex().gap(px(4.)).px(px(10.)).py(px(6.)).border_b_1().border_color(t.bd).children(tabs))
             .children(find_bar)
-            .when_some(note, |d, nt| d.child(div().px(px(16.)).py(px(6.)).text_size(px(12.5)).text_color(t.amber).child(nt)))
+            .when_some(note, |d, nt| d.child(div().px(px(16.)).py(px(6.)).flex().items_center().gap(px(10.)).text_size(px(12.5)).text_color(t.amber).child(div().flex_1().min_w_0().relative().child(probe("sr-note")).child(nt))
+                .when_some(ask, |d, (label, f)| d.child(ghost(t).id("sr-ask").relative().child(probe("sr-ask")).flex_none().child(label).on_click(cx.listener(move |w, _, window, cx| { w.overlay = None; f(w, window, cx); cx.notify(); }))))))
             .child(match empty {
                 Some(e) => div().id("sr-empty").relative().child(probe("sr-empty")).p(px(14.)).min_h(px(48.)).flex().items_center().gap(px(8.)).text_color(if empty_err { t.red } else { t.mu })
                     .when(e.starts_with("Searching") || e.starts_with("Indexing"), |d| d.child(spin(13., t.mu)))

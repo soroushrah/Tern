@@ -139,6 +139,8 @@ fn release(gone: Vec<Entry>) { if !gone.is_empty() { std::thread::spawn(move || 
 fn release_watcher(w: notify::RecommendedWatcher) { std::thread::spawn(move || drop(w)); }
 /// Which watcher watches a folder now (a new number each time one starts: changes may have been missed in between).
 pub fn watch_id(root: &str) -> Option<u64> { HUB.lock().unwrap().as_ref().and_then(|h| h.get(root.trim_end_matches('/'))).map(|e| e.id) }
+/// The watched folder that has this one in it (else the folder itself): a folder of a project needs no watcher of its own.
+pub fn over(folder: &str) -> String { let f = folder.trim_end_matches('/'); HUB.lock().unwrap().as_ref().and_then(|h| h.keys().filter(|k| f == k.as_str() || f.starts_with(&format!("{k}/"))).min_by_key(|k| k.len()).cloned()).unwrap_or_else(|| f.to_string()) }
 pub fn watching(root: &str) -> bool { HUB.lock().unwrap().as_ref().is_some_and(|h| h.contains_key(root.trim_end_matches('/'))) }
 
 /// The changes after `after` (paths once each, in order); `all` when some were lost or the system asked for a rescan.

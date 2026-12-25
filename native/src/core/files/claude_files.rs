@@ -121,7 +121,7 @@ fn first_prompt(path: &std::path::Path) -> String {
         let t = match c { serde_json::Value::String(s) => s.clone(), serde_json::Value::Array(a) => a.iter().filter_map(|b| (b["type"] == "text").then(|| b["text"].as_str().unwrap_or("").to_string())).collect::<Vec<_>>().join(" "), _ => String::new() };
         let t = t.trim();
         if t.is_empty() || t.starts_with('<') { continue; }
-        return t.replace('\n', " ").chars().take(90).collect();
+        return crate::core::mention::words(t).trim().replace('\n', " ").chars().take(90).collect();
     }
     String::new()
 }
@@ -155,3 +155,16 @@ pub fn claude_transcript(root: String, id: String) -> Vec<String> {
     v
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_history_names_a_chat_by_its_words_not_by_its_files() {
+        let d = std::env::temp_dir().join(format!("tern-hist-{}-{}", std::process::id(), crate::core::store::uid())); std::fs::create_dir_all(&d).unwrap();
+        let title = |text: &str| { let f = d.join("a.jsonl"); std::fs::write(&f, serde_json::json!({ "type": "user", "message": { "content": text } }).to_string() + "\n").unwrap(); first_prompt(&f) };
+        assert_eq!(title("@\"/Users/x/my files/a.csv\" @\"/b.pdf\" sum these\nplease"), "sum these please");
+        assert_eq!(title("@\"/Users/x/my files/a.csv\" @\"/b.pdf\""), "a.csv, b.pdf"); assert_eq!(title("only words"), "only words");
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

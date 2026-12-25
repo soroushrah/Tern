@@ -206,14 +206,14 @@ fn has_ref(v: &str) -> bool { v.contains("{{") || v.contains("${") }
 pub fn lift_secrets(server: &str, entry: &Value) -> (Value, Vec<(String, String)>) {
     let mut e = entry.clone(); let mut moved: Vec<(String, String)> = vec![];
     let keep = |name: String, value: &str, moved: &mut Vec<(String, String)>| -> String { let mut n = name; let mut k = 2; while moved.iter().any(|(m, v)| m == &n && v != value) { n = format!("{n}_{k}"); k += 1; } if !moved.iter().any(|(m, _)| m == &n) { moved.push((n.clone(), value.to_string())); } n };
-    if let Some(env) = e["env"].as_object_mut() {
+    if let Some(env) = e.get_mut("env").and_then(Value::as_object_mut) {
         for (k, v) in env.iter_mut() {
             let Some(s) = v.as_str().map(String::from) else { continue };
             if s.trim().is_empty() || has_ref(&s) { continue }
             if super::vars::looks_secret(&k.to_uppercase()) || super::vars::looks_like_token(&s) { let n = keep(var_name(server, k), &s, &mut moved); *v = json!(format!("{{{{{n}}}}}")); }
         }
     }
-    if let Some(h) = e["headers"].as_object_mut() {
+    if let Some(h) = e.get_mut("headers").and_then(Value::as_object_mut) {
         for (k, v) in h.iter_mut() {
             let Some(s) = v.as_str().map(String::from) else { continue };
             if s.trim().is_empty() || has_ref(&s) { continue }
@@ -225,7 +225,7 @@ pub fn lift_secrets(server: &str, entry: &Value) -> (Value, Vec<(String, String)
             }
         }
     }
-    if let Some(a) = e["args"].as_array_mut() {
+    if let Some(a) = e.get_mut("args").and_then(Value::as_array_mut) {
         for v in a.iter_mut() {
             let Some(s) = v.as_str().map(String::from) else { continue };
             let (pre, tok) = match s.split_once('=') { Some((p, t)) if p.starts_with('-') => (format!("{p}="), t.to_string()), _ => (String::new(), s.clone()) };
@@ -378,6 +378,7 @@ mod tests {
         assert_eq!(h["headers"]["Authorization"], "Bearer {{SENTRY_TOKEN}}");
         assert_eq!(m, vec![("SENTRY_TOKEN".to_string(), "sntrys_123456789".to_string())]);
         assert_eq!(h["headers"]["X-Org"], "acme");
+        let bare = json!({ "command": "x" }); assert_eq!(lift_secrets("Bare", &bare), (bare.clone(), vec![]), "nothing is added to it");
         let (_, m) = lift_secrets("Claude", &json!({ "command": "x", "env": { "ANTHROPIC_API_KEY": "sk-ant-1" } }));
         assert_eq!(m[0].0, "MCP_API_KEY", "a reserved name gets another");
     }
