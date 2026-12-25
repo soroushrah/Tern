@@ -8,7 +8,7 @@
 use crate::core::suggest::{self, Batch, Item};
 use crate::core::{lsp, snippets};
 use crate::theme::{Theme, MONO};
-use crate::ui::edits::{moved, Act};
+use crate::ui::edits::{moved, Act, Sels};
 use crate::ui::kit::*;
 use crate::ui::parts::OVER;
 use crate::ui::shell::Workspace;
@@ -26,6 +26,8 @@ pub enum Src { File(String), Console(String) }
 const SNIPS: usize = 100;
 const ROW: f32 = 26.;
 const SHOWN: usize = 10;
+/// How long nothing was typed and no arrow pressed before the chosen row's text comes: a key costs what the rows cost.
+const PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// What an engine told later about a row (its text, its import).
 #[derive(Clone, Default)]
@@ -49,6 +51,8 @@ pub struct List {
     asked: HashMap<usize, (String, Task<()>)>,
     more: HashMap<(usize, String), More>, resolving: Option<((usize, String), Task<()>)>,
     names: Option<Task<()>>,
+    /// typing or moving through the rows rests: only then the chosen row's text is asked for and drawn (`PAUSE`)
+    rest: bool, pause: Option<Task<()>>,
     scroll: UniformListScrollHandle, _watch: Subscription,
 }
 #[derive(Default)]
@@ -63,16 +67,20 @@ pub struct SugUi {
     snips: Option<(String, u64, std::rc::Rc<Vec<snippets::Snippet>>)>,
 }
 
-/// The import of an accepted row, that its engine is asked for.
+/// What an accepted row's engine is asked for: a call's brackets and the import.
 struct Late {
-    id: u64, st: WeakEntity<EditorState>,
+    id: u64, st: WeakEntity<EditorState>, path: String,
+    /// the row, where it is in and the cursors it left (its brackets come while both are so), and whether its import is missing too
+    item: Item, word: Word, at: Vec<Range<usize>>, sels: Sels, import: bool,
     /// the text when the row was in, how much of it is above its line, and the name that went in
     base: Rope, top: usize, name: String,
     /// the other late imports put in since, and what is above the line with them
     since: Vec<Vec<(Range<usize>, String)>>, above: String,
     _task: Task<()>,
 }
-/// The most imports waited for.
+/// The line a row was chosen in, the place in it, and the text before that (at most 2000 bytes).
+struct Word { line: String, at: usize, above: String }
+/// The most answers waited for.
 const LATE: usize = 20;
 /// How often an engine that could not answer is asked again for one word.
 const TRIES: u8 = 2;
@@ -107,6 +115,14 @@ impl List {
     fn item(&self, r: (u16, u32)) -> &Item { &self.batches[r.0 as usize].items[r.1 as usize] }
     /// The row's name for what its engine tells later.
     fn key(&self, r: (u16, u32)) -> (usize, String) { let i = self.item(r); (self.batches[r.0 as usize].from, format!("{}\u{1}{}", i.label, i.detail)) }
+    /// What is known of the chosen row, as Markdown; nothing before typing rests.
+    fn about(&self) -> String {
+        let Some(r) = self.rows.get(self.sel.min(self.rows.len().saturating_sub(1))).copied().filter(|_| self.rest) else { return String::new() }; let item = self.item(r); let more = self.more.get(&self.key(r));
+        if item.snippet && self.batches[r.0 as usize].from == SNIPS { return format!("```\n{}\n```", snippets::preview(&item.text)) }
+        let full = more.map(|m| m.detail.clone()).filter(|d| !d.is_empty()).or_else(|| item.raw["detail"].as_str().map(str::to_string)).map(|d| d.trim().chars().take(600).collect::<String>()).filter(|d| *d != item.label && (*d != item.detail || d.len() > 36)).unwrap_or_default();
+        let d = more.map(|m| m.doc.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| item.doc.clone()); if full.is_empty() { return d }
+        format!("```{}\n{full}\n```\n{d}", match &self.src { Src::File(p) => ext_of(p), _ => "sql".into() })
+    }
     /// The rows that fit now. `typed`: the best one is chosen again (an answer that joins leaves the chosen one).
     fn order(&mut self, typed: bool) {
         let was = (!typed && self.picked).then(|| self.rows.get(self.sel).map(|r| self.key(*r))).flatten();
@@ -175,12 +191,12 @@ impl Workspace {
         let w = match &src { Src::File(p) => suggest::word_start(&before, &ext_of(p)), Src::Console(_) => before.len() };
         self.sug.next += 1; let id = self.sug.next;
         let watch = cx.observe(st, |w, _, cx| w.sug_sync(cx));
-        self.sug.list = Some(List { id, src: src.clone(), st: st.downgrade(), line, row, others: others(&sels, line, cur), failed: HashMap::new(), lead: before[..w].to_string(), len: text.len(), empty_ok: manual || w == before.len(), manual, before: before.clone(), batches: vec![], rows: vec![], sel: 0, picked: false, asked: HashMap::new(), more: HashMap::new(), resolving: None, names: None, scroll: UniformListScrollHandle::new(), _watch: watch });
+        self.sug.list = Some(List { id, src: src.clone(), st: st.downgrade(), line, row, others: others(&sels, line, cur), failed: HashMap::new(), lead: before[..w].to_string(), len: text.len(), empty_ok: manual || w == before.len(), manual, before: before.clone(), batches: vec![], rows: vec![], sel: 0, picked: false, asked: HashMap::new(), more: HashMap::new(), resolving: None, names: None, rest: false, pause: None, scroll: UniformListScrollHandle::new(), _watch: watch });
         match &src {
             Src::File(p) => { let b = self.sug_snip_rows(p, cur, &before); if let Some(l) = self.sug.list.as_mut() { l.put(SNIPS, Some(b)); l.order(true); } self.sug_ask(None, cx); }
             Src::Console(_) => self.sug_names(cx),
         }
-        self.sug_shown(cx);
+        self.sug_shown(true, cx);
     }
     /// The engines are asked (`only`: these), each on its own.
     fn sug_ask(&mut self, only: Option<Vec<usize>>, cx: &mut Context<Self>) {
@@ -224,7 +240,7 @@ impl Workspace {
         if again { self.sug_ask(Some(vec![from]), cx); }
         let Some(l) = self.sug.list.as_ref() else { return };
         if l.manual && l.asked.is_empty() && !l.shown() { self.sug.list = None; self.flash("No suggestions here", cx); return }
-        self.sug_shown(cx);
+        self.sug_shown(false, cx);
     }
     /// The database's names for the console, again while some are still being read.
     fn sug_names(&mut self, cx: &mut Context<Self>) {
@@ -241,7 +257,7 @@ impl Workspace {
             // what is missing is loading: looked at as it comes, at most 3 s
             while since.elapsed() < std::time::Duration::from_secs(3) {
                 cx.background_executor().timer(std::time::Duration::from_millis(40)).await;
-                let Ok(more) = w.update(cx, |w, cx| { if w.sug.list.as_ref().is_none_or(|l| l.id != id) { return false } let p = w.db_complete(&tab, &text, cur, cx).is_some_and(|x| x.2); if !p { w.sug_names(cx); w.sug_shown(cx); } p }) else { return }; if !more { return }
+                let Ok(more) = w.update(cx, |w, cx| { if w.sug.list.as_ref().is_none_or(|l| l.id != id) { return false } let p = w.db_complete(&tab, &text, cur, cx).is_some_and(|x| x.2); if !p { w.sug_names(cx); w.sug_shown(false, cx); } p }) else { return }; if !more { return }
             }
             let _ = w.update(cx, |w, cx| if w.sug.list.as_ref().is_some_and(|l| l.id == id && !l.shown()) { w.sug_close(cx); });
         }));
@@ -278,26 +294,34 @@ impl Workspace {
                 if !due.is_empty() { self.sug_ask(Some(due), cx); }
             }
         }
-        self.sug_shown(cx);
+        self.sug_shown(true, cx);
     }
-    /// The rows changed: drawn, and what the chosen one's engine keeps for later is asked for.
-    fn sug_shown(&mut self, cx: &mut Context<Self>) { self.redraw(OVER, cx); self.sug_resolve(cx); }
+    /// The rows changed: drawn. `moved`: by a key, so the chosen one's text waits until the keys rest (an answer that joins does not
+    /// make it wait again).
+    fn sug_shown(&mut self, moved: bool, cx: &mut Context<Self>) {
+        self.redraw(OVER, cx); let Some(l) = self.sug.list.as_mut() else { return };
+        if !moved { if l.rest { self.sug_resolve(cx); } return }
+        let id = l.id; l.rest = false;
+        l.pause = Some(cx.spawn(async move |w, cx| {
+            cx.background_executor().timer(PAUSE).await;
+            let _ = w.update(cx, |w, cx| { let Some(l) = w.sug.list.as_mut().filter(|l| l.id == id) else { return }; l.rest = true; if !l.about().is_empty() { w.redraw(OVER, cx); } w.sug_resolve(cx); });
+        }));
+    }
+    /// What the chosen row's engine keeps for later is asked for.
     fn sug_resolve(&mut self, cx: &mut Context<Self>) {
         let Some(l) = self.sug.list.as_ref() else { return }; let Some(r) = l.rows.get(l.sel).copied() else { return };
         let (key, id) = (l.key(r), l.id); if key.0 == SNIPS || l.more.contains_key(&key) || l.resolving.as_ref().is_some_and(|x| x.0 == key) { return }
-        let raw = l.item(r).raw.clone(); let Some(srv) = self.sug_engine(key.0) else { return };
-        let (k2, held) = (key.clone(), l.picked);
+        let Src::File(path) = &l.src else { return }; let raw = l.item(r).raw.clone(); let Some(srv) = self.sug_engine(path, key.0) else { return };
+        let k2 = key.clone();
         let task = cx.spawn(async move |w, cx| {
-            // (an arrow held down asks for the row it stops at)
-            if held { cx.background_executor().timer(std::time::Duration::from_millis(40)).await; }
             let got = cx.background_executor().spawn(async move { srv.request("completionItem/resolve", raw).await.ok()?.ok().map(|v| more_of(&v)) }).await;
-            let _ = w.update(cx, |w, cx| if let Some(l) = w.sug.list.as_mut().filter(|l| l.id == id) { if l.resolving.as_ref().is_some_and(|x| x.0 == k2) { l.resolving = None; } if l.more.len() > 500 { l.more.clear(); } l.more.insert(k2, got.unwrap_or_default()); w.redraw(OVER, cx); });
+            let _ = w.update(cx, |w, cx| if let Some(l) = w.sug.list.as_mut().filter(|l| l.id == id) { if l.resolving.as_ref().is_some_and(|x| x.0 == k2) { l.resolving = None; } if l.more.len() > 500 { l.more.clear(); } let was = l.about(); l.more.insert(k2, got.unwrap_or_default()); if l.about() != was { w.redraw(OVER, cx); } });
         });
         if let Some(l) = self.sug.list.as_mut() { l.resolving = Some((key, task)); }
     }
-    /// The engine a row came from, when it tells more about a row.
-    fn sug_engine(&self, from: usize) -> Option<std::sync::Arc<lsp::Server>> {
-        let Some(Src::File(path)) = self.sug.list.as_ref().map(|l| &l.src) else { return None }; let root = self.project()?.root.clone();
+    /// The engine a file's row came from, when it tells more about a row.
+    fn sug_engine(&self, path: &str, from: usize) -> Option<std::sync::Arc<lsp::Server>> {
+        let root = self.project()?.root.clone();
         let s = if from == 0 { self.lsp.server_of(path) } else { self.lsp.extras(&root, path, &self.lsp_tx).into_iter().nth(from - 1) }?;
         let has = s.caps.lock().unwrap()["completionProvider"]["resolveProvider"] == true; has.then_some(s)
     }
@@ -330,28 +354,24 @@ impl Workspace {
             "pageup" => l.sel = l.sel.saturating_sub(SHOWN - 1), "pagedown" => l.sel = (l.sel + SHOWN - 1).min(n - 1),
             _ => return false,
         }
-        l.picked = true; l.scroll.scroll_to_item(l.sel, ScrollStrategy::Nearest); self.sug_shown(cx); true
+        l.picked = true; l.scroll.scroll_to_item(l.sel, ScrollStrategy::Nearest); self.sug_shown(true, cx); true
     }
     /// The chosen row goes in. `rest`: in place of the whole word, also what stands after the cursor (Tab).
     pub fn sug_accept(&mut self, rest: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(l) = self.sug.list.take() else { return }; self.redraw(OVER, cx);
         let (Some(st), Some(r)) = (l.st.upgrade(), l.rows.get(l.sel).copied()) else { return };
-        let (batch, item, key) = (&l.batches[r.0 as usize], l.item(r).clone(), l.key(r)); let more = l.more.get(&key).cloned();
-        let mut item = item; if let Some((t, s)) = more.as_ref().and_then(|m| m.put.clone()).filter(|(t, _)| item.snippet || item.text.strip_suffix("()") != Some(t)) { item.text = t; item.snippet = s; }
+        let (batch, item, key) = (&l.batches[r.0 as usize], l.item(r).clone(), l.key(r)); let mut item = item; let more = l.more.get(&key).cloned();
         let (text, sels) = { let s = st.read(cx); (s.text().clone(), s.selections()) };
         let (path, ext) = match &l.src { Src::File(p) => (p.clone(), ext_of(p)), Src::Console(_) => (String::new(), "sql".to_string()) };
         let cursors: Vec<usize> = sels.iter().map(|(r, rev)| if *rev { r.start } else { r.end }).collect();
         let mut at: Vec<Range<usize>> = vec![];
         for r in suggest::ranges(batch, &item, &|o| { let (s, _, _, all) = line_of(&text, o); (s, all) }, &cursors, rest, &ext) { if at.iter().all(|x| r.end < x.start || x.end < r.start) { at.push(r); } }
         let Some(main) = at.first().cloned() else { return };
-        if let Some(call) = more.as_ref().and_then(|m| m.call.as_ref()).filter(|_| suggest::is_script(&ext)) { let (s, _, _, all) = line_of(&text, cursors[0]); let from = text.clip_offset(cursors[0].saturating_sub(2000), sum_tree::Bias::Right).min(cursors[0]); suggest::told_call(&mut item, call, &all, cursors[0] - s, &text.slice(from..cursors[0]).to_string()); }
-        // what goes in, and its places to fill in
-        let (_, row, _, all) = line_of(&text, main.start); let indent: String = all.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
-        let body = suggest::without_call(&item, text.char_at(main.end));
-        let e = if item.snippet && (body == item.text || body.contains(['$', '\\'])) {
-            let root = self.project().map(|p| p.root.clone()).unwrap_or_default(); let clip = if snippets::uses_clipboard(&body) { cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default() } else { String::new() };
-            snippets::expand(&body, &snippets::Ctx::new(&path, &root, "", &all, &text.slice(main.clone()).to_string(), row, &clip, &indent, &crate::ui::snippetsui::indent_unit(&text)))
-        } else { let t = suggest::indented(&body, &indent); snippets::Expansion { stops: vec![snippets::Stop { idx: 0, ranges: vec![t.len()..t.len()], choices: vec![] }], text: t } };
+        let word = { let (s, _, _, line) = line_of(&text, cursors[0]); let from = text.clip_offset(cursors[0].saturating_sub(2000), sum_tree::Bias::Right).min(cursors[0]); Word { line, at: cursors[0] - s, above: text.slice(from..cursors[0]).to_string() } };
+        if let Some(m) = &more { m.told(&mut item, &word, &ext); }
+        // (its text was not waited for: what its engine says now, for the text the row was chosen in, still goes in)
+        let late = if more.is_none() && key.0 != SNIPS && !path.is_empty() { self.sug_engine(&path, key.0).map(|s| s.request("completionItem/resolve", item.raw.clone())) } else { None };
+        let e = self.sug_text(&path, &item, &text, &main, cx); let row = text.offset_to_point(main.start).row;
         // its other changes, for the text of now: they were made for the question's (the same but for the word typed since)
         let extra = if item.extra.is_empty() { more.as_ref().map(|m| m.extra.clone()).unwrap_or_default() } else { item.extra.clone() };
         let since = cursors[0] as isize - batch.at as isize; let q = batch.at;
@@ -364,55 +384,76 @@ impl Workspace {
         let mut act = Act::start(&st, cx); act.put(&at, &e.text, window, cx); act.edits(&after, window, cx);
         // where each one's text begins now
         let starts: Vec<usize> = at.iter().map(|r| { let before = mains.iter().filter(|m| m.0.end <= r.start && m.0 != *r).map(|m| m.1.len() as isize - m.0.len() as isize).sum::<isize>(); moved((r.start as isize + before) as usize, &after) }).collect();
+        self.sug_places(&path, &st, &e, &starts, act, window, cx);
+        if path.is_empty() { return }
+        self.sug_after(&path, &st, key.0, &item, window, cx);
+        if let Some(ask) = late { let at = starts.iter().map(|s| *s..*s + e.text.len()).collect(); self.sug_late(&path, &st, ask, item, word, at, suggest::name_of(&e.text), window, cx); }
+        if key.0 != SNIPS { self.sug_called(&path, &st, &e, at.len() == 1, cx); }
+    }
+    /// What goes in for a row at `main`, and its places to fill in.
+    fn sug_text(&self, path: &str, item: &Item, text: &Rope, main: &Range<usize>, cx: &App) -> snippets::Expansion {
+        let (_, row, _, all) = line_of(text, main.start); let indent: String = all.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        let body = suggest::without_call(item, text.char_at(main.end));
+        if item.snippet && (body == item.text || body.contains(['$', '\\'])) {
+            let root = self.project().map(|p| p.root.clone()).unwrap_or_default(); let clip = if snippets::uses_clipboard(&body) { cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default() } else { String::new() };
+            snippets::expand(&body, &snippets::Ctx::new(path, &root, "", &all, &text.slice(main.clone()).to_string(), row, &clip, &indent, &crate::ui::snippetsui::indent_unit(text)))
+        } else { let t = suggest::indented(&body, &indent); snippets::Expansion { stops: vec![snippets::Stop { idx: 0, ranges: vec![t.len()..t.len()], choices: vec![] }], text: t } }
+    }
+    /// The text is in, beginning at `starts`: the cursors go to its places, and the act is done.
+    #[allow(clippy::too_many_arguments)]
+    fn sug_places(&mut self, path: &str, st: &Entity<EditorState>, e: &snippets::Expansion, starts: &[usize], act: Act, window: &mut Window, cx: &mut Context<Self>) {
         let stops: Vec<snippets::Stop> = e.stops.iter().map(|s| snippets::Stop { idx: s.idx, choices: s.choices.clone(), ranges: starts.iter().flat_map(|b| s.ranges.iter().map(move |r| b + r.start..b + r.end)).collect() }).collect();
-        if stops.len() == 1 || path.is_empty() { let to = stops.last().map(|s| s.ranges.iter().map(|r| (r.clone(), false)).collect()).unwrap_or_default(); st.update(cx, |s, cx| s.set_selections(to, cx)); } else { self.snip_start(&path, &st, stops, window, cx); }
+        if stops.len() == 1 || path.is_empty() { let to = stops.last().map(|s| s.ranges.iter().map(|r| (r.clone(), false)).collect()).unwrap_or_default(); st.update(cx, |s, cx| s.set_selections(to, cx)); } else { self.snip_start(path, st, stops, window, cx); }
         self.act_done(act, cx);
         // (a call with brackets of its own: typing `)` at its end steps over that one)
         self.sug.ends.retain(|x| x.0 == st.entity_id()); if self.sug.ends.len() > 20 { self.sug.ends.remove(0); }
-        if at.len() == 1 && e.text.ends_with(')') && (e.stops.len() > 1 || e.stops[0].ranges[0].end < e.text.len()) { let after = st.read(cx).text().len() - (starts[0] + e.text.len() - 1); self.sug.ends.push((st.entity_id(), after)); }
-        if path.is_empty() { return }
-        // an import its engine had not told yet
-        if item.extra.is_empty() && more.is_none() && key.0 != SNIPS { self.sug_late(&path, &st, key.0, item.raw.clone(), starts[0], suggest::name_of(&e.text), window, cx); }
-        self.sug_after(&path, &st, key.0, &item, window, cx);
-        // (a call: what it takes)
-        if key.0 == SNIPS { return }
+        if starts.len() == 1 && e.text.ends_with(')') && (e.stops.len() > 1 || e.stops[0].ranges[0].end < e.text.len()) { let after = st.read(cx).text().len() - (starts[0] + e.text.len() - 1); self.sug.ends.push((st.entity_id(), after)); }
+    }
+    /// A call that was put in: what it takes.
+    fn sug_called(&mut self, path: &str, st: &Entity<EditorState>, e: &snippets::Expansion, one: bool, cx: &mut Context<Self>) {
         // (its engine did not say whether it takes something, `new Collection()`: asked, and the cursor goes in when it does)
-        if at.len() == 1 && e.text.ends_with("()") && e.stops.len() == 1 && e.stops[0].ranges[0].start == e.text.len() { self.par_inside(&path, &st, cx); } else if e.text.contains('(') { self.par_after(&path, &st, cx); }
+        if one && e.text.ends_with("()") && e.stops.len() == 1 && e.stops[0].ranges[0].start == e.text.len() { self.par_inside(path, st, cx); } else if e.text.contains('(') { self.par_after(path, st, cx); }
     }
     /// The `)` before the cursor belongs to a call that was put in, and the cursor goes before it: typing `)` steps over it.
     pub(crate) fn sug_step_in(&mut self, st: &Entity<EditorState>, cx: &mut Context<Self>) {
         let (cur, len) = { let s = st.read(cx); (s.cursor(), s.text().len()) }; if cur == 0 { return }
         self.sug.ends.push((st.entity_id(), len - (cur - 1))); st.update(cx, |s, cx| s.set_selected_range(cur - 1..cur - 1, cx));
     }
-    /// The accepted row's import comes later: put in when what is above its line is still the same and its name still there (it was
-    /// not taken back). `at`: a place on its line in the text as it is now.
+    /// The accepted row's brackets and import come later. The brackets: while its text and the cursors are as it left them. The import:
+    /// when what is above its line is still the same and its name still there (it was not taken back). `at`: where the row is now.
     #[allow(clippy::too_many_arguments)]
-    fn sug_late(&mut self, path: &str, st: &Entity<EditorState>, from: usize, raw: Value, at: usize, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let Some(srv) = (if from == 0 { self.lsp.server_of(path) } else { self.lsp.extras(&root, path, &self.lsp_tx).into_iter().nth(from - 1) }) else { return };
-        if srv.caps.lock().unwrap()["completionProvider"]["resolveProvider"] != true { return }
-        let (base, ext) = (st.read(cx).text().clone(), ext_of(path)); let top = line_of(&base, at).0; self.sug.next += 1; let id = self.sug.next;
+    fn sug_late(&mut self, path: &str, st: &Entity<EditorState>, ask: lsp::Answer, item: Item, word: Word, at: Vec<Range<usize>>, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let (base, sels) = { let s = st.read(cx); (s.text().clone(), s.selections()) }; let top = line_of(&base, at[0].start).0; self.sug.next += 1; let id = self.sug.next;
         let task = cx.spawn_in(window, async move |w, cx| {
-            let got = cx.background_executor().spawn(async move { srv.request("completionItem/resolve", raw).await.ok()?.ok().map(|v| more_of(&v).extra) }).await;
-            let _ = w.update_in(cx, |w, window, cx| w.sug_late_got(id, &ext, got.unwrap_or_default(), window, cx));
+            let got = cx.background_executor().spawn(async move { ask.await.ok()?.ok().map(|v| more_of(&v)) }).await;
+            let _ = w.update_in(cx, |w, window, cx| w.sug_late_got(id, got.unwrap_or_default(), window, cx));
         });
         self.sug.late.retain(|l| l.st.upgrade().is_some()); if self.sug.late.len() >= LATE { self.sug.late.remove(0); }
-        self.sug.late.push(Late { id, st: st.downgrade(), above: base.slice(0..top).to_string(), base, top, name, since: vec![], _task: task });
+        self.sug.late.push(Late { id, st: st.downgrade(), path: path.to_string(), import: item.extra.is_empty(), item, word, at, sels, above: base.slice(0..top).to_string(), base, top, name, since: vec![], _task: task });
     }
-    fn sug_late_got(&mut self, id: u64, ext: &str, extra: Vec<lsp_types::TextEdit>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(l) = self.sug.late.iter().position(|l| l.id == id).map(|i| self.sug.late.remove(i)) else { return };
-        let Some(st) = l.st.upgrade().filter(|_| !extra.is_empty()) else { return }; let text = st.read(cx).text().clone();
-        if !l.stands(&text) { return }
+    fn sug_late_got(&mut self, id: u64, more: More, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut l) = self.sug.late.iter().position(|l| l.id == id).map(|i| self.sug.late.remove(i)) else { return };
+        let Some(st) = l.st.upgrade() else { return }; let (text, sels) = { let s = st.read(cx); (s.text().clone(), s.selections()) }; let ext = ext_of(&l.path);
+        // (nothing else was done since: part of the accepted row's own act)
+        let own = text.len() == l.base.len() && text == l.base;
+        let call = own && sels == l.sels && { let was = (l.item.text.clone(), l.item.snippet); more.told(&mut l.item, &l.word, &ext); was != (l.item.text.clone(), l.item.snippet) };
         // its places are of the text it was accepted in: through the imports that came since (one of them the same: it is there)
+        let extra = if l.import && l.stands(&text) { more.extra } else { vec![] };
         let list = crate::core::lsp_files::edit_order(extra.iter().map(|e| (crate::ui::lspui::lsp_offset(&l.base, &e.range.start), crate::ui::lspui::lsp_offset(&l.base, &e.range.end), e.new_text.as_str())).filter(|e| e.1 <= l.top).collect());
         let now = |o: usize| l.since.iter().fold(o, |o, e| moved(o, e));
-        let list: Vec<(Range<usize>, String)> = list.into_iter().map(|(a, b, t)| (now(a)..now(b), t)).map(|(r, t)| { let t = as_below(ext, &text, r.end, t); (r, t) }).filter(|(r, t)| !l.since.iter().flatten().any(|x| x.1 == *t && r.end >= t.len() && text.is_char_boundary(r.end - t.len()) && text.slice(r.end - t.len()..r.end) == t.as_str())).collect();
-        if list.is_empty() { return }
+        let list: Vec<(Range<usize>, String)> = list.into_iter().map(|(a, b, t)| (now(a)..now(b), t)).map(|(r, t)| { let t = as_below(&ext, &text, r.end, t); (r, t) }).filter(|(r, t)| !l.since.iter().flatten().any(|x| x.1 == *t && r.end >= t.len() && text.is_char_boundary(r.end - t.len()) && text.slice(r.end - t.len()..r.end) == t.as_str())).collect();
+        if list.is_empty() && !call { return }
         let mut others: Vec<usize> = (0..self.sug.late.len()).filter(|i| { let o = &self.sug.late[*i]; o.st == l.st && o.stands(&text) }).collect();
-        let sels = st.read(cx).selections().into_iter().map(|(r, x)| (moved(r.start, &list)..moved(r.end, &list), x)).collect();
-        // (part of the accepted row's own act while nothing else was done since)
-        let own = text.len() == l.base.len() && text == l.base; let mut act = if own { self.act_again(&st, cx) } else { Act::start(&st, cx) };
-        act.edits(&list, window, cx); st.update(cx, |s, cx| s.set_selections(sels, cx)); self.act_done(act, cx);
+        let mut act = if own { self.act_again(&st, cx) } else { Act::start(&st, cx) };
+        let put = call.then(|| { let e = self.sug_text(&l.path, &l.item, &text, &l.at[0], cx); self.snip_leave(&l.path, l.at[0].start, cx); act.put(&l.at, &e.text, window, cx); e });
+        act.edits(&list, window, cx);
+        match &put {
+            Some(e) => {
+                let starts: Vec<usize> = l.at.iter().map(|r| { let more = l.at.iter().filter(|x| x.start < r.start).count() as isize * (e.text.len() as isize - r.len() as isize); moved((r.start as isize + more) as usize, &list) }).collect();
+                self.sug_places(&l.path, &st, e, &starts, act, window, cx); self.sug_called(&l.path, &st, e, starts.len() == 1, cx);
+            }
+            None => { let sels = sels.into_iter().map(|(r, x)| (moved(r.start, &list)..moved(r.end, &list), x)).collect(); st.update(cx, |s, cx| s.set_selections(sels, cx)); self.act_done(act, cx); }
+        }
         let text = st.read(cx).text().clone(); for i in others.drain(..) { let o = &mut self.sug.late[i]; o.above = text.slice(0..moved(o.above.len(), &list)).to_string(); o.since.push(list.clone()); }
     }
     /// What the row asks for once it is in: more suggestions, or a command of its engine.
@@ -445,9 +486,7 @@ impl Workspace {
         let (below, _) = l.under(view, place);
         // what is known of the chosen row: beside the list, or in it when there is no room beside, else on the other side of the
         // line (where the parameter box may be); always inside the window
-        let r = l.rows[l.sel.min(l.rows.len() - 1)]; let item = l.item(r); let more = l.more.get(&l.key(r));
-        let full = more.map(|m| m.detail.clone()).filter(|d| !d.is_empty()).or_else(|| item.raw["detail"].as_str().map(str::to_string)).map(|d| d.trim().chars().take(600).collect::<String>()).filter(|d| *d != item.label && (*d != item.detail || d.len() > 36)).unwrap_or_default();
-        let doc = if item.snippet && l.batches[r.0 as usize].from == SNIPS { format!("```\n{}\n```", snippets::preview(&item.text)) } else { let d = more.map(|m| m.doc.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| item.doc.clone()); if full.is_empty() { d } else { format!("```{}\n{full}\n```\n{d}", match &l.src { Src::File(p) => ext_of(p), _ => "sql".into() }) } };
+        let doc = l.about(); let name = l.item(l.rows[l.sel.min(l.rows.len() - 1)]).label.clone();
         let dw = px(340.); let (right, before) = (view.width - left - w - gap, left - gap); let side = if right >= dw { Some(left + w + px(4.)) } else if before >= dw { Some(left - dw - px(4.)) } else { None };
         let (here, there) = { let (under, over) = (view.height - place.bottom() - px(2.) - gap, place.top() - px(2.) - gap); if below { (under, over) } else { (over, under) } };
         let (at, high) = match side {
@@ -463,11 +502,20 @@ impl Workspace {
         })).track_scroll(&scroll).h(px(rows as f32 * ROW)).w_full();
         let card = |t: &Theme| div().occlude().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).bg(t.modal).border_1().border_color(t.bd2).rounded(px(10.)).shadow_lg().overflow_hidden();
         let text = (at != Doc::Off && !doc.trim().is_empty()).then(|| div().id("sg-doc").relative().child(probe("sg-doc")).px(px(12.)).py(px(8.)).max_h(high).overflow_y_scroll().text_size(px(12.5)).text_color(t.mu)
-            .child(crate::ui::chat::rows::markdown(gpui_kit::ElementId::Name(SharedString::from(format!("sg-doc-{}", item.label))), &doc, t, 12.5, cx)));
+            .child(crate::ui::chat::rows::markdown(gpui_kit::ElementId::Name(SharedString::from(format!("sg-doc-{name}"))), &doc, t, 12.5, cx)));
         let (inside, beside) = if at == Doc::Inside { (text, None) } else { (None, text) };
-        let main = card(t).absolute().left(left).w(w).p(px(3.)).child(div().child(probe("sg-list"))).child(list).when_some(inside, |d, x| d.child(div().border_t_1().border_color(t.bd).child(x)));
+        let main = card(t).absolute().left(left).w(w).p(px(3.)).child(div().child(probe("sg-list")));
+        // (at the end away from the line: the rows stay where they are when it comes)
+        let main = match inside { Some(x) if below => main.child(list).child(div().border_t_1().border_color(t.bd).child(x)), Some(x) => main.child(div().border_b_1().border_color(t.bd).child(x)).child(list), None => main.child(list) };
         let y = |d: gpui_kit::Div, under: bool| if under { d.top(place.bottom() + px(2.)) } else { d.bottom(view.height - place.top() + px(2.)) };
         Some(div().absolute().inset_0().child(follow).child(y(main, below)).when_some(beside, |d, x| d.child(if at == Doc::Over { y(card(t).absolute().left(left).w(w.max(dw).min(view.width - left - gap)).child(x), !below) } else { y(card(t).absolute().left(side.unwrap_or_default()).w(dw).child(x), below) })).into_any_element())
+    }
+}
+impl More {
+    /// The row as its engine told it: its text with a call's brackets.
+    fn told(&self, item: &mut Item, w: &Word, ext: &str) {
+        if let Some((t, s)) = self.put.as_ref().filter(|(t, _)| item.snippet || item.text.strip_suffix("()") != Some(t)) { item.text = t.clone(); item.snippet = *s; }
+        if let Some(call) = self.call.as_ref().filter(|_| suggest::is_script(ext)) { suggest::told_call(item, call, &w.line, w.at, &w.above); }
     }
 }
 /// Where the chosen row's text is.

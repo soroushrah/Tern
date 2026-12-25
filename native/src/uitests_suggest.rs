@@ -61,6 +61,8 @@ impl Ed {
     fn cursors(&self, cx: &mut TestAppContext) -> Vec<std::ops::Range<usize>> { cx.read(|cx| self.ws.read(cx).editors.docs[&self.path].state.read(cx).selections().into_iter().map(|x| x.0).collect()) }
     fn put_cursors(&self, cx: &mut TestAppContext, at: &[usize]) { let at: Vec<_> = at.iter().map(|o| (*o..*o, false)).collect(); let st = cx.read(|cx| self.ws.read(cx).editors.docs[&self.path].state.clone()); cx.update_window(self.h, |_, _, cx| st.update(cx, |s, cx| s.set_selections(at, cx))).unwrap(); frame(cx, self.h); }
     fn asked_n(&self) -> usize { self.log(&format!("ask:{COMP}")) }
+    /// The keys rest for so long (of the app's clock), and what follows from it is drawn.
+    fn rest(&self, cx: &mut TestAppContext, ms: u64) { cx.executor().advance_clock(std::time::Duration::from_millis(ms)); cx.run_until_parked(); frame(cx, self.h); }
     fn idle(&self, cx: &mut TestAppContext, ms: u64) { let t = std::time::Instant::now(); while t.elapsed().as_millis() < ms as u128 { std::thread::sleep(std::time::Duration::from_millis(10)); cx.executor().advance_clock(std::time::Duration::from_millis(20)); cx.run_until_parked(); } frame(cx, self.h); }
 }
 fn import() -> Value { json!([edit_at(0, 0, "from os import path\n")]) }
@@ -112,6 +114,53 @@ fn a_late_import_goes_in_with_its_suggestion(cx: &mut TestAppContext) {
     e.press(cx, "cmd-a"); e.typed(cx, "p"); e.wait(cx, "its text", |_, _| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("sg-doc")));
     e.press(cx, "enter"); assert_eq!(e.text(cx), "from os import path\npath", "known by now: at once");
     assert!(e.asked("ask:completionItem/resolve").iter().all(|x| x["params"]["data"] == 5), "its own item goes back to it");
+}
+/// (0.18.2) The chosen row's text is asked for and drawn once the keys rest, not with each one: typing, taking a letter back and a held
+/// arrow cost only the rows; and those stay where they are when it comes, also when it is drawn in the list, over the line too.
+#[gpui_kit::test]
+fn a_suggestions_text_waits_until_typing_rests(cx: &mut TestAppContext) {
+    let doc = |m: &str| json!({"label": m, "documentation": {"kind": "markdown", "value": format!("What **{m}** does.")}});
+    let e = ed_with(cx, "rests", "a.py", &"\n".repeat(80), caps(), json!({COMP: [{"label": "path", "detail": "a detail of its own that the list gives at once"}, doc("patch"), {"label": "pathlib"}], "completionItem/resolve": doc("path")}));
+    let asked = |e: &Ed| e.log("ask:completionItem/resolve"); let at = |n: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(n).copied());
+    let shown = |e: &Ed, cx: &mut TestAppContext| { clear_probes(); frame(cx, e.h); at("sg-doc").is_some() };
+    e.typed(cx, "p"); e.wait(cx, "the list", |e, cx| e.ready(cx)); e.press(cx, "escape"); e.press(cx, "backspace"); e.idle(cx, 150); let had = asked(&e);
+    e.typed(cx, "\np");
+    for (i, k) in ["a", "t", "backspace", "t", "down", "down", "up", "up"].into_iter().enumerate() { e.rest(cx, 150); assert!(!shown(&e, cx) && asked(&e) == had, "nothing of it before {k}"); if i > 0 { assert!(e.open(cx)); } if k.len() == 1 { e.typed(cx, k); } else { e.press(cx, k); } }
+    e.rest(cx, 150); assert_eq!((shown(&e, cx), asked(&e) - had, e.ready(cx), e.open(cx)), (false, 0, true, true));
+    e.rest(cx, 60); assert!(shown(&e, cx), "the keys rest"); e.wait(cx, "asked for", |e, _| asked(e) == had + 1);
+    e.press(cx, "down"); assert!(!shown(&e, cx), "another row: it waits again"); e.press(cx, "escape");
+    // beside it, in it and over the line: the rows stay
+    let mut ways = std::collections::HashSet::new();
+    for (w, hgt) in [(1440., 900.), (640., 700.), (640., 420.)] {
+        cx.simulate_window_resize(e.h, gpui_kit::size(gpui_kit::px(w), gpui_kit::px(hgt))); frame(cx, e.h); e.press(cx, "cmd-up");
+        for _ in 0..12 {
+            e.typed(cx, "\np"); e.wait(cx, "the list", |e, cx| e.ready(cx)); assert!(!shown(&e, cx)); let was: Vec<_> = (0..3).map(|i| at(&format!("sg-{i}")).unwrap()).collect(); e.rest(cx, 200); assert!(shown(&e, cx) || w < 1000., "{w}x{hgt}");
+            let now: Vec<_> = (0..3).map(|i| at(&format!("sg-{i}")).unwrap()).collect(); assert_eq!(was, now, "{w}x{hgt}: the rows stay");
+            if let Some(d) = at("sg-doc") { ways.insert((d.left() > now[0].right() || d.right() < now[0].left(), d.top() > now[0].top())); }
+            e.press(cx, "escape"); e.press(cx, "backspace"); for _ in 0..2 { e.press(cx, "down"); }
+        }
+    }
+    assert!(ways.len() >= 3, "beside, under the rows and over them: {ways:?}");
+}
+/// (0.18.2) Enter before the row's text was asked for: the name is in at once, and the call's brackets and its import a moment later, in
+/// the same act; not when something else was done meanwhile.
+#[gpui_kit::test]
+fn enter_before_the_rows_text_still_brings_brackets_and_import(cx: &mut TestAppContext) {
+    let put = json!({"label": "join_all", "insertText": "join_all(${1:a}, ${2:b})$0", "insertTextFormat": 2, "additionalTextEdits": import()});
+    let e = ed_with(cx, "early", "a.py", "x = 1\n", caps(), json!({COMP: [{"label": "join_all", "kind": 3}], "completionItem/resolve": {"wait": 0.3, "value": put}}));
+    let whole = "from os import path\nx = 1\njoin_all(a, b)"; let go = |e: &Ed, cx: &mut TestAppContext| { let had = e.log("ask:completionItem/resolve"); e.typed(cx, "jo"); e.wait(cx, "the list", |e, cx| e.ready(cx)); cx.update_window(e.h, |_, _, cx| e.ws.update(cx, |w, _| w.sug.list.as_mut().unwrap().forget())).unwrap(); let n = e.log("ask:completionItem/resolve"); e.press(cx, "enter"); assert_eq!((e.text(cx).lines().last().unwrap(), n), ("join_all", had), "the name at once"); };
+    go(&e, cx); e.wait(cx, "all of it", |e, cx| e.text(cx) == whole); let at = whole.find("a, b").unwrap(); assert_eq!(e.cursors(cx), [at..at + 1], "its first place"); e.idle(cx, 100);
+    e.press(cx, "cmd-z"); assert_eq!((e.text(cx).as_str(), e.cursors(cx)), ("x = 1\njo", vec![8..8]), "one act"); e.press(cx, "cmd-shift-z"); assert_eq!(e.text(cx), whole); e.press(cx, "cmd-z"); for _ in 0..2 { e.press(cx, "backspace"); }
+    // typed on, or gone elsewhere: no brackets in what is there now
+    go(&e, cx); e.typed(cx, " "); e.idle(cx, 600); assert_eq!(e.text(cx), "from os import path\nx = 1\njoin_all "); for _ in 0..9 { e.press(cx, "backspace"); }
+    go(&e, cx); e.press(cx, "home"); e.idle(cx, 600); assert!(e.text(cx).ends_with("x = 1\njoin_all"), "{:?}", e.text(cx)); for _ in 0..8 { e.press(cx, "delete"); }
+    // several cursors, and brackets that are there
+    let n = e.text(cx).len(); e.typed(cx, "\n"); e.put_cursors(cx, &[n, n + 1]); e.typed(cx, "jo"); e.wait(cx, "the list", |e, cx| e.ready(cx)); cx.update_window(e.h, |_, _, cx| e.ws.update(cx, |w, _| w.sug.list.as_mut().unwrap().forget())).unwrap(); e.press(cx, "enter");
+    e.wait(cx, "both", |e, cx| e.text(cx).ends_with("\njoin_all(a, b)\njoin_all(a, b)"));
+    // TypeScript's: the row's detail says that it is a function
+    let e = ed_with(cx, "early2", "a.tsx", "\n", caps(), json!({COMP: [{"label": "addAll", "kind": 6}], "completionItem/resolve": {"wait": 0.2, "value": {"label": "addAll", "kind": 6, "detail": "(alias) const addAll: (a: number, b?: number) => number\nimport addAll"}}}));
+    let mut line = |cx: &mut TestAppContext, t: &str| { let had = e.text(cx).len(); e.typed(cx, t); e.wait(cx, "the list", |e, cx| e.ready(cx)); cx.update_window(e.h, |_, _, cx| e.ws.update(cx, |w, _| w.sug.list.as_mut().unwrap().forget())).unwrap(); e.press(cx, "enter"); e.idle(cx, 500); let got = e.text(cx)[had..].to_string(); e.press(cx, "cmd-down"); e.typed(cx, "\n"); got };
+    assert_eq!(line(cx, "add"), "addAll(a)"); assert_eq!(line(cx, "typeof add"), "typeof addAll"); assert_eq!(line(cx, "x = <add"), "x = <addAll");
 }
 /// (0.18.2) Imports that come later: each accepted row gets its own, a row that was taken back gets none, and text that changed above
 /// them (also in the middle of what was a character's place) leaves them out.
@@ -204,7 +253,7 @@ fn a_suggestions_text_stays_inside_the_window(cx: &mut TestAppContext) {
         cx.simulate_window_resize(e.h, gpui_kit::size(gpui_kit::px(w), gpui_kit::px(hgt))); frame(cx, e.h);
         e.press(cx, "cmd-up");
         for _ in 0..12 {
-            e.typed(cx, "p"); e.wait(cx, "the list", |e, cx| e.ready(cx)); clear_probes(); frame(cx, e.h);
+            e.typed(cx, "p"); e.wait(cx, "the list", |e, cx| e.ready(cx)); e.rest(cx, 200); clear_probes(); frame(cx, e.h);
             let list = at("sg-list").expect("the list"); let line = cx.update_window(e.h, |_, _, cx| { let st = e.ws.read(cx).editors.docs.values().next().unwrap().state.clone(); let c = st.read(cx).cursor(); st.read(cx).range_to_bounds(&(c..c)).unwrap() }).unwrap();
             for b in [Some(list), at("sg-doc")].into_iter().flatten() {
                 assert!(b.left() >= gpui_kit::px(0.) && b.right() <= gpui_kit::px(w) && b.top() >= gpui_kit::px(0.) && b.bottom() <= gpui_kit::px(hgt), "{w}x{hgt}: {b:?}");
@@ -391,6 +440,19 @@ fn a_click_waits_while_the_project_is_read(cx: &mut TestAppContext) {
     e.wait(cx, "there, by itself", |e, cx| e.row(cx) == 3); assert_eq!(e.toast(cx), "");
     // read, and the engine knows nothing: the same name, said to be only that
     std::fs::write(e.dir.join("answers.json"), json!({DEF: null}).to_string()).unwrap(); e.cmd_click(cx, 1); e.wait(cx, "by name", |e, cx| e.row(cx) == 3); assert_eq!(e.toast(cx), "Found by its name only");
+}
+/// (0.18.2) What the menu bar offers is looked at when something changed, not every second; and a helper that stops, or can do more later, is seen.
+#[gpui_kit::test]
+fn the_menus_are_looked_at_only_after_a_change(cx: &mut TestAppContext) {
+    let e = ed_with(cx, "looks", "a.py", "x = 1\n", json!({"implementationProvider": false}), json!({}));
+    let off = || crate::ui::gotoui::OFF.lock().unwrap().contains(&"GotoImplementation"); let looks = |cx: &mut TestAppContext| cx.read(|cx| e.ws.read(cx).go.looks);
+    let secs = |cx: &mut TestAppContext, n: usize| for _ in 0..n { std::thread::sleep(std::time::Duration::from_millis(20)); cx.executor().advance_clock(std::time::Duration::from_secs(1)); cx.run_until_parked(); };
+    e.wait(cx, "not offered", |_, _| off()); e.wait(cx, "it is read", |e, cx| cx.read(|cx| e.ws.read(cx).lsp.reading(&e.root, &e.path).is_none())); secs(cx, 5); let n = looks(cx); assert!(n > 0); secs(cx, 30); assert_eq!(looks(cx), n, "nothing changed: not looked at");
+    // it can do it from now on
+    e.engine(cx).notify("test/send", json!({"id": 77, "method": "client/registerCapability", "params": {"registrations": [{"id": "1", "method": "textDocument/implementation", "registerOptions": {}}]}})); e.wait(cx, "offered", |_, _| !off());
+    secs(cx, 5); let n = looks(cx); secs(cx, 10); assert_eq!(looks(cx), n);
+    // it is stopped from the window
+    cx.update_window(e.h, |_, _, cx| e.ws.update(cx, |w, _| w.lsp.stop_root(None))).unwrap(); secs(cx, 1); assert!(looks(cx) > n, "a helper went");
 }
 /// What the file's engine cannot do is not in the menus and not in Find Action; an engine that is not up yet hides nothing.
 #[gpui_kit::test]
