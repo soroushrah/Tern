@@ -86,7 +86,7 @@ later ones are members (`tern-server devices` lists them; `tern-server role <dev
 | `Patch` | `root`, `a`, `b` | a unified diff (`a` against `b`, or HEAD against the files). (0.18.2) A very large change of one file is cut: its last `@@` line then ends in `Too large to show whole: +N −M`, the real numbers |
 | `Review` | `root`, `act` (revert, reject, stage), `file`, `a`, `b`, `modified` | a sentence saying what was done |
 | `PtyOpen` | `tid`, `cwd`, `cmd`, `rows`, `cols`, `task_env`, … | a terminal; its output comes as `Ev` with `sid` = `tid`, `Bytes` |
-| `ProcOpen` | `tid`, `bin`, `args`, `cwd` | a program with pipes (a language server), same output |
+| `ProcOpen` | `tid`, `bin`, `args`, `cwd` | a program with pipes (a language server), same output; of Python's (`lsp-py-…`) also, as `Stderr`, the lines of its log that say how far it has read the project |
 | `PtyIn` / `PtyResize` | `tid`, `data` / `rows`, `cols` | ok |
 | `Start` | `sid`, `cwd`, `opts` (what the session wants: `mode`, `model`, `effort`, `resume`, `fork`, `add_dirs`, `db_tools`, `chrome`, `suggest`, and what it belongs to: `project`, `title`, `role`); `args` and `model` only for machines before 0.7.0 | starts Claude Code (stream-json): `{"started": true, "epoch": n}`, or attaches to it if running: `{"attached": true, "next": seq, "epoch": n}` |
 | `Send` | `sid`, `line` | a stream-json line to that Claude |

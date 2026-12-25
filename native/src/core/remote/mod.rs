@@ -799,7 +799,10 @@ pub fn pty_open(tid: &str, cwd: &str, cmd: Option<String>, rows: u16, cols: u16,
     Ok(())
 }
 // Programs with plain pipes on another Mac (language servers): input in order, output into a pipe read here.
-static PROCS: Mutex<Option<HashMap<String, (tokio::sync::mpsc::UnboundedSender<Option<Vec<u8>>>, std::io::PipeWriter)>>> = Mutex::new(None);
+static PROCS: Mutex<Option<HashMap<String, (tokio::sync::mpsc::UnboundedSender<Option<Vec<u8>>>, std::io::PipeWriter, Option<Errors>)>>> = Mutex::new(None);
+/// Who hears a program's lines of errors (the other machine sends only those that say something: `lsp_state::reads_line`).
+type Errors = Arc<dyn Fn(&str) + Send + Sync>;
+pub fn proc_errors(tid: &str, f: Box<dyn Fn(&str) + Send + Sync>) { if let Some(p) = PROCS.lock().unwrap().as_mut().and_then(|m| m.get_mut(tid)) { p.2 = Some(f.into()); } }
 /// Input to a program on another Mac, and how many bytes of it are not sent yet.
 pub struct ProcIn(String, Arc<std::sync::atomic::AtomicUsize>);
 impl std::io::Write for ProcIn {
@@ -810,7 +813,7 @@ impl std::io::Write for ProcIn {
         while self.1.load(Relaxed) > 4 << 20 && PROCS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&self.0)) { std::thread::sleep(std::time::Duration::from_millis(20)); }
         self.1.fetch_add(b.len(), Relaxed);
         let g = PROCS.lock().unwrap();
-        match g.as_ref().and_then(|m| m.get(&self.0)) { Some((tx, _)) => { let _ = tx.send(Some(b.to_vec())); Ok(b.len()) } None => Err(std::io::Error::other("ended")) }
+        match g.as_ref().and_then(|m| m.get(&self.0)) { Some((tx, ..)) => { let _ = tx.send(Some(b.to_vec())); Ok(b.len()) } None => Err(std::io::Error::other("ended")) }
     }
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
@@ -820,7 +823,7 @@ pub fn proc_open(tid: &str, cwd: &str, bin: &str, args: &[String]) -> Result<(Pr
     let l = link(id)?;
     let (r, w) = std::io::pipe().map_err(|e| e.to_string())?;
     let (ctx, mut crx) = tokio::sync::mpsc::unbounded_channel::<Option<Vec<u8>>>();
-    PROCS.lock().unwrap().get_or_insert_with(HashMap::new).insert(tid.to_string(), (ctx, w));
+    PROCS.lock().unwrap().get_or_insert_with(HashMap::new).insert(tid.to_string(), (ctx, w, None));
     let key = format!("proc:{tid}");
     let (bin, args, hp, tid2) = (bin.to_string(), args.to_vec(), hp.to_string(), tid.to_string()); let left = Arc::new(std::sync::atomic::AtomicUsize::new(0)); let l2 = left.clone();
     let started = rt().block_on(async { l.online(std::time::Duration::from_secs(5)).await?; l.inner.sess.lock().unwrap().entry(key.clone()).or_insert(0); l.call(Op::ProcOpen { tid: key.clone(), bin, args, cwd: hp }).await });
@@ -854,7 +857,7 @@ static PROC_LOST: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 pub fn proc_lost(tid: &str) -> u64 { PROC_LOST.lock().unwrap().as_ref().and_then(|m| m.get(tid).copied()).unwrap_or(0) }
 /// Tests: the next send to a program on another machine is lost (as when the connection drops).
 #[cfg(test)] pub static TEST_DROP_PROC_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub fn proc_kill(tid: &str) { if let Some((tx, _)) = PROCS.lock().unwrap().as_mut().and_then(|m| m.remove(tid)) { let _ = tx.send(None); } }
+pub fn proc_kill(tid: &str) { if let Some((tx, ..)) = PROCS.lock().unwrap().as_mut().and_then(|m| m.remove(tid)) { let _ = tx.send(None); } }
 pub fn pty_input(tid: &str, b: &[u8]) { if let Some(tx) = RPTY.lock().unwrap().as_ref().and_then(|m| m.get(tid)) { let _ = tx.send(PtyCmd::In(b.to_vec())); } }
 pub fn pty_resize(tid: &str, rows: u16, cols: u16) { if let Some(tx) = RPTY.lock().unwrap().as_ref().and_then(|m| m.get(tid)) { let _ = tx.send(PtyCmd::Resize(rows, cols)); } }
 pub fn pty_kill(tid: &str) { if let Some(tx) = RPTY.lock().unwrap().as_mut().and_then(|m| m.remove(tid)) { let _ = tx.send(PtyCmd::Kill); } }
@@ -888,9 +891,10 @@ fn deliver(sid: String, ev: SessEv) {
         use base64::Engine; use std::io::Write;
         match ev {
             SessEv::Bytes(b) => if let Ok(d) = base64::engine::general_purpose::STANDARD.decode(b) {
-                let w = PROCS.lock().unwrap().as_ref().and_then(|m| m.get(tid)).and_then(|(_, w)| w.try_clone().ok());
+                let w = PROCS.lock().unwrap().as_ref().and_then(|m| m.get(tid)).and_then(|(_, w, _)| w.try_clone().ok());
                 if let Some(mut w) = w { let _ = w.write_all(&d); } },
             SessEv::Exited(_) => { PROCS.lock().unwrap().as_mut().map(|m| m.remove(tid)); }
+            SessEv::Stderr(l) => { let f = PROCS.lock().unwrap().as_ref().and_then(|m| m.get(tid)).and_then(|p| p.2.clone()); if let Some(f) = f { f(&l); } }
             _ => {}
         }
         return
@@ -7263,6 +7267,10 @@ mod lsp_there_tests {
         let want = crate::core::lsp::uri_of(&format!("{hp}/src/Order.php"));
         crate::core::lsp::fake::wait(&bin, "the new file, from the other machine", |l| l.iter().any(|m| m["m"] == "workspace/didChangeWatchedFiles" && m["changes"].to_string().contains(&want)));
         super::proc_kill("lsp-php-t1");
+        // Python's writes in its log when it has read the project: that comes here, the rest of its log stays there
+        let (mut w, _r) = super::proc_open("lsp-py-t1", &root, &bin.to_string_lossy(), &[]).unwrap(); let (tx, rx) = std::sync::mpsc::channel(); super::proc_errors("lsp-py-t1", Box::new(move |l| { let _ = tx.send(l.to_string()); }));
+        for l in [" INFO Reading messages", " INFO Populating up to 50000 files in the workspace (\"/p\").", " INFO Validated open files", " INFO Populated all files in the workspace, prepare to recheck open files."] { w.write_all(&crate::core::lsp::frame(&serde_json::json!({"jsonrpc": "2.0", "method": "test/err", "params": {"line": l}}))).unwrap(); }
+        let got: Vec<_> = (0..2).map(|_| crate::core::lsp_state::reads_line(&rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap())).collect(); assert_eq!(got, [Some(true), Some(false)]); assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err()); super::proc_kill("lsp-py-t1");
         // definitions without a server: both classes of the name, as files of that machine
         let defs = lsp_files::definitions(&root, "User");
         assert_eq!(defs.len(), 2, "{defs:?}");

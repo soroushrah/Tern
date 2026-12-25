@@ -15,7 +15,10 @@ impl Reading {
     pub fn words(&self) -> Option<String> { match self { Reading::Ready => None, Reading::Starting => Some("Starting…".into()), Reading::Project { percent: Some(p), .. } => Some(format!("Reading project… {p} %")), _ => Some("Reading project…".into()) } }
 }
 /// The engines that say when they read the project: until they said it is done, they are not taken for ready.
-fn tells(group: &str) -> bool { matches!(group, "php" | "go" | "rs" | "java" | "kt") }
+fn tells(group: &str, label: &str) -> bool { matches!(group, "php" | "go" | "rs" | "java" | "kt") || label == "Pyrefly" }
+/// Pyrefly says it only in what it writes as errors, and answers meanwhile with the files it has so far (a rename of 740 places gave 7):
+/// whether this line begins (true) or ends its reading.
+pub fn reads_line(line: &str) -> Option<bool> { if line.contains(" Populating up to ") { Some(true) } else if line.contains(" Populated all files in the workspace") { Some(false) } else { None } }
 /// An engine that tells, and says nothing this long after its start, is taken for ready.
 #[cfg(not(test))] const SILENT: Duration = Duration::from_secs(10);
 #[cfg(test)] const SILENT: Duration = Duration::from_millis(300);
@@ -24,14 +27,15 @@ const LOST: Duration = Duration::from_secs(900);
 struct Token { what: String, percent: Option<u32>, begun: bool, at: Instant }
 #[derive(Default)]
 pub struct Progress { on: HashMap<String, Token>, waits: Option<Instant>, once: bool, said_at: Option<Instant>, last: Option<Reading> }
-/// Whether a progress is the project being read (not a check, a test run, a command).
+/// Whether a progress is the project being read (not a check, a test run, a command; gopls keeps "Error loading workspace" up as long as
+/// the error is there).
 fn reads_project(token: &str, title: &str) -> bool {
     let t = format!("{token} {title}").to_lowercase();
-    !["flycheck", "to analyze", "test", "diagnos"].iter().any(|w| t.contains(w)) && ["index", "load", "scan", "workspace", "import", "initializ", "fetch", "build", "read", "roots", "sync", "resolv", "crategraph", "cacheprim", "metadata"].iter().any(|w| t.contains(w))
+    !["flycheck", "to analyze", "test", "diagnos", "error"].iter().any(|w| t.contains(w)) && ["index", "load", "scan", "workspace", "import", "initializ", "fetch", "build", "read", "roots", "sync", "resolv", "crategraph", "cacheprim", "metadata"].iter().any(|w| t.contains(w))
 }
 impl Progress {
     /// It answered `initialize`.
-    pub fn started(&mut self, group: &str) { if tells(group) && !self.once { self.waits = Some(Instant::now()); } }
+    pub fn started(&mut self, group: &str, label: &str) { if tells(group, label) && !self.once { self.waits = Some(Instant::now()); } }
     /// A progress was announced: before the first reading ended, that is what it will be.
     pub fn announced(&mut self, token: &Value) { if !self.once && self.on.len() < 64 { self.on.insert(token.to_string(), Token { what: String::new(), percent: None, begun: false, at: Instant::now() }); } }
     /// `$/progress`.
@@ -47,7 +51,7 @@ impl Progress {
             _ => { if self.on.remove(&key).is_some_and(|t| t.begun) && !self.on.values().any(|t| t.begun) { self.once = true; self.waits = None; } }
         }
     }
-    /// An engine with words of its own for it (Intelephense, rust-analyzer, Eclipse JDT LS).
+    /// An engine with words of its own for it (Intelephense, rust-analyzer, Eclipse JDT LS, Pyrefly).
     pub fn own(&mut self, name: &str, reading: bool) { self.told(&json!(name), &if reading { json!({"kind": "begin", "title": "Indexing"}) } else { json!({"kind": "end"}) }); if !reading { self.once = true; self.waits = None; } }
     pub fn state(&mut self) -> Reading {
         let once = self.once; self.on.retain(|_, t| if t.begun { t.at.elapsed() < LOST } else { !once && t.at.elapsed() < SILENT });
@@ -218,16 +222,22 @@ mod tests {
     #[test]
     fn reading_is_what_the_engine_says() {
         let v = |k: &str, t: &str, p: u32| json!({"kind": k, "title": t, "percentage": p});
-        let mut p = Progress::default(); p.started("php"); assert!(matches!(p.state(), Reading::Project { .. }), "it tells, and said nothing yet");
+        let mut p = Progress::default(); p.started("php", "PHPantom"); assert!(matches!(p.state(), Reading::Project { .. }), "it tells, and said nothing yet");
         p.announced(&json!("phpantom/indexing/0")); p.told(&json!("phpantom/indexing/0"), &v("begin", "PHPantom: Indexing", 0)); assert!(p.news());
         p.told(&json!("phpantom/indexing/0"), &json!({"kind": "report", "message": "Scanning vendor packages (1470/8392 files)", "percentage": 38}));
         assert_eq!(p.state().words().as_deref(), Some("Reading project… 38 %")); assert!(!p.news(), "not at every report");
         p.told(&json!("phpantom/indexing/0"), &json!({"kind": "end"})); p.told(&json!("phpantom/full-index/1"), &v("begin", "PHPantom: Full index", 0)); assert_ne!(p.state(), Reading::Ready);
         p.told(&json!("phpantom/full-index/1"), &json!({"kind": "end"})); assert_eq!(p.state(), Reading::Ready); assert!(p.news());
-        let mut g = Progress::default(); g.started("go"); g.told(&json!("35"), &v("begin", "Setting up workspace", 0)); assert_ne!(g.state(), Reading::Ready); g.told(&json!("35"), &json!({"kind": "end"})); assert_eq!(g.state(), Reading::Ready);
+        let mut g = Progress::default(); g.started("go", "gopls"); g.told(&json!("35"), &v("begin", "Setting up workspace", 0)); assert_ne!(g.state(), Reading::Ready); g.told(&json!("35"), &json!({"kind": "end"})); assert_eq!(g.state(), Reading::Ready);
         g.told(&json!("rustAnalyzer/flycheck/0"), &v("begin", "cargo check", 0)); assert_eq!(g.state(), Reading::Ready, "a check is no reading"); g.told(&json!("36"), &v("begin", "Setting up workspace", 0)); assert_ne!(g.state(), Reading::Ready, "it reads again");
+        g.told(&json!("36"), &json!({"kind": "end"})); g.told(&json!("37"), &v("begin", "Error loading workspace", 0)); assert_eq!(g.state(), Reading::Ready, "an error that stays is no reading");
+        // Pyrefly 1.5.3 says it in its log, its two steps in any order: only the second brings every file
+        let mut y = Progress::default(); y.started("py", "Pyrefly"); assert_ne!(y.state(), Reading::Ready); let mut line = |l: &str| { if let Some(on) = reads_line(l) { y.own("own", on); } y.state() == Reading::Ready };
+        for (l, ready) in [(" INFO Populating all files in the config (PythonToolMarker(\"/p/pyproject.toml\")).", false), (" INFO Populated all files in the project path, prepare to recheck open files.", false), (" INFO Populating up to 50000 files in the workspace (\"/p\").", false), (" INFO Validated open files and committed transaction.", false), (" INFO Populated all files in the workspace, prepare to recheck open files.", true), (" INFO Populating all files in the config (PythonToolMarker(\"/p/b/pyproject.toml\")).", true)] { assert_eq!(line(l), ready, "{l}"); }
+        // (another engine for Python tells nothing)
+        let mut b = Progress::default(); b.started("py", "basedpyright"); assert_eq!(b.state(), Reading::Ready);
         // one that never tells is ready when it runs
-        let mut t = Progress::default(); t.started("ty"); assert_eq!(t.state(), Reading::Ready);
+        let mut t = Progress::default(); t.started("ty", "ty"); assert_eq!(t.state(), Reading::Ready);
     }
     #[test]
     fn what_is_registered_later_counts() {

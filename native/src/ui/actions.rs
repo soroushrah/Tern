@@ -412,12 +412,14 @@ impl Workspace {
         let Some((path, line, ch)) = self.rename_at.take() else { return };
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let Some(info) = crate::core::lsp::lang_info(&path) else { return };
-        let engines = self.lsp.renamers(&root, &path, &self.lsp_tx); if engines.is_empty() { let t = self.lsp_missing_text(&root, &path); self.flash(t, cx); return }
+        let Some(main) = self.lsp.server(&root, &path, &self.lsp_tx) else { let t = self.lsp_missing_text(&root, &path); self.flash(t, cx); return };
         // the server knows every open file's text as shown (it computes positions on it)
-        let open: Vec<(String, String)> = self.editors.docs.iter().filter(|(p, _)| crate::core::lsp::lang_info(p).is_some_and(|i| i.group == info.group)).map(|(p, d)| (p.clone(), d.state.read(cx).text().to_string())).collect();
-        for (p, t) in &open { if let Some(i) = crate::core::lsp::lang_info(p) { for s in &engines { s.sync(p, i.lang_id, t); } } }
+        let open: Vec<_> = self.editors.docs.iter().filter_map(|(p, d)| crate::core::lsp::lang_info(p).filter(|i| i.group == info.group).map(|i| (p.clone(), i.lang_id, crate::ui::lspui::text_now(d.state.read(cx).text())))).collect();
+        // (it waits until they have read the project: half a rename breaks the code)
+        if let Some(t) = main.reading().words() { self.flash(&t, cx); }
+        let (hub, tx) = (self.lsp.clone(), self.lsp_tx.clone());
         cx.spawn_in(window, async move |w, cx| {
-            let r = crate::core::lsp_ask::rename(engines, &path, line, ch, &new_name).await;
+            let r = cx.background_executor().spawn(async move { crate::core::lsp_ask::rename(&hub, &root, &path, line, ch, &new_name, &open, &tx).await }).await;
             let _ = w.update_in(cx, |w, window, cx| {
                 let v = match r { Ok(v) => v, Err(e) => { w.flash(&e, cx); return } };
                 // open files in their editors, the others (and the files it renames) where the project is: one Undo for all

@@ -531,6 +531,8 @@ impl Server {
     pub fn can(&self, cap: &str) -> bool { let c = self.caps.lock().unwrap(); !c[cap].is_null() && c[cap] != false }
     /// (0.18.2) How far it is with the project.
     pub fn reading(&self) -> Reading { if self.held.lock().unwrap().is_some() { return Reading::Starting } self.progress.lock().unwrap().state() }
+    /// Whether it ended.
+    pub fn over(&self) -> bool { self.out.over() }
     /// A server on another machine: (its machine's ID, Tern's process id for it there).
     pub fn remote(&self) -> Option<&(String, String)> { self.remote.as_ref() }
     pub fn stop(&self) {
@@ -589,7 +591,7 @@ pub struct Hub { /** (0.18.2) who waits for a remote project's folder to be know
     /// tests: this program stands in for every language's server (also with `off`)
     #[cfg(test)] pub test_bin: Mutex<Option<PathBuf>>,
     /// tests: so many bytes waiting for a server mean that it hangs (0: as shipped)
-    #[cfg(test)] pub test_most: std::sync::atomic::AtomicUsize, #[cfg(test)] test_pause: std::sync::atomic::AtomicUsize,
+    #[cfg(test)] pub test_most: std::sync::atomic::AtomicUsize, #[cfg(test)] pub test_pause: std::sync::atomic::AtomicUsize,
     /// tests: helpers are looked for and set up in this folder, with this PATH (never the real ones)
     #[cfg(test)] pub test_install: Mutex<Option<(PathBuf, String)>>,
     /// (0.9.1) why a copy of a server was passed over (too old on PATH: Tern uses its own), per server
@@ -737,10 +739,19 @@ impl Hub {
     }
     /// The other servers a file is given, running (started on first use): Laravel LSP for a Laravel project's PHP.
     pub fn extras(self: &Arc<Self>, root: &str, path: &str, tx: &UnboundedSender<Event>) -> Vec<Arc<Server>> {
+        self.extras_soon(root, path, tx).into_iter().filter_map(|(_, s)| match s { Soon::Now(s) => Some(s), Soon::Later(_) => None }).collect()
+    }
+    /// The same, with those that start right now (each with its group).
+    pub fn extras_soon(self: &Arc<Self>, root: &str, path: &str, tx: &UnboundedSender<Event>) -> Vec<(&'static str, Soon)> {
         // (they work in the folder of the file's own engine)
         let Some(folder) = lang_info(path).and_then(|i| self.folder(root, i.group, path)) else { return vec![] };
         let list = if super::remote::is_remote(root) { self.remote_extras(&folder, path) } else { extra_info(&folder, path) };
-        list.into_iter().filter_map(|i| self.start(root, &folder, i, tx, false)).collect()
+        list.into_iter().filter_map(|i| Some((i.group, self.start(root, &folder, i, tx, false).map(Soon::Now).or_else(|| self.waited(&super::lsp_project::name(root, &folder, i.group)))?))).collect()
+    }
+    /// Whether the other machine has said which servers its files get (here: always known). Asks it.
+    pub fn extras_known(self: &Arc<Self>, root: &str, path: &str) -> bool {
+        let Some((g, folder)) = lang_info(path).and_then(|i| Some((i.group, self.folder(root, i.group, path)?))).filter(|(g, f)| super::remote::is_remote(f) && matches!(*g, "php" | "py")) else { return true };
+        let _ = self.remote_extras(&folder, path); THERE.lock().unwrap().as_ref().and_then(|m| m.get(&format!("{folder}::{g}"))).is_some_and(|v| v.is_some())
     }
     /// A project on another machine: which other servers its files get is asked there once (in the background).
     fn remote_extras(self: &Arc<Self>, root: &str, path: &str) -> Vec<Lang> {
@@ -866,9 +877,9 @@ impl Hub {
             // stopped (the project closed) while it was being looked for: not started after all
             if !still() { let _ = child.kill(); let _ = child.wait(); give_up(); return }
             // (0.18.2) what it writes as errors is kept with its log (the reason of a crash)
-            if let Some(e) = child.stderr.take() { let (me, key, tx) = (Arc::downgrade(&me), key.clone(), tx.clone()); std::thread::spawn(move || {
+            if let Some(e) = child.stderr.take() { let (me, key, tx, pid) = (Arc::downgrade(&me), key.clone(), tx.clone(), child.id()); std::thread::spawn(move || {
                 let mut r = BufReader::new(e); let mut l = vec![];
-                loop { l.clear(); match (&mut r).take(64 << 10).read_until(b'\n', &mut l) { Ok(n) if n > 0 => {} _ => return } if let Some(me) = me.upgrade() { me.heard(&key, label, 4, &String::from_utf8_lossy(&l), vec![], None, &tx); } }
+                loop { l.clear(); match (&mut r).take(64 << 10).read_until(b'\n', &mut l) { Ok(n) if n > 0 => {} _ => return } if let Some(me) = me.upgrade() { let l = String::from_utf8_lossy(&l); me.heard(&key, label, 4, &l, vec![], None, &tx); let s = super::lsp_state::reads_line(&l).and_then(|_| me.servers.lock().unwrap().get(&key).filter(|s| s.pid == Some(pid)).cloned()); if let Some(s) = s { me.wrote(&s, &l, &tx); } } }
             }); }
             #[cfg(test)] std::thread::sleep(std::time::Duration::from_millis(me.test_pause.load(Ordering::Relaxed) as u64));
             if me.launch(key.clone(), turn, info, Box::new(stdin), Box::new(stdout), Some(child), None, &folder, start.init, start.settings, &tx).is_none() { give_up(); return }
@@ -1011,12 +1022,15 @@ impl Hub {
         if let Some(s) = self.server(root, path, tx) { return Some(Soon::Now(s)) }
         let info = lang_info(path)?;
         let Some(folder) = self.folder(root, info.group, path) else { let (stx, srx) = oneshot::channel(); self.folder_soon(root, info, path, tx, Some(stx)); return Some(Soon::Later(srx)) };
-        let key = super::lsp_project::name(root, &folder, info.group);
+        self.waited(&super::lsp_project::name(root, &folder, info.group))
+    }
+    /// A server by its key when it runs by now, or as soon as the start that is on its way has it running.
+    fn waited(&self, key: &str) -> Option<Soon> {
         // (in this order with launch and the failures: a server that runs or fails meanwhile is never missed)
         let mut w = self.waiting.lock().unwrap();
-        if let Some(s) = self.servers.lock().unwrap().get(&key) { return Some(Soon::Now(s.clone())) }
-        if !matches!(self.status.lock().unwrap().get(&key).map(|x| x.1.clone()), Some(Status::Starting)) { return None }
-        let (stx, srx) = oneshot::channel(); w.entry(key).or_default().push(stx);
+        if let Some(s) = self.servers.lock().unwrap().get(key) { return Some(Soon::Now(s.clone())) }
+        if !matches!(self.status.lock().unwrap().get(key).map(|x| x.1.clone()), Some(Status::Starting)) { return None }
+        let (stx, srx) = oneshot::channel(); w.entry(key.to_string()).or_default().push(stx);
         Some(Soon::Later(srx))
     }
     /// A start failed: the requests waiting for it hear it (after its status is set).
@@ -1049,6 +1063,7 @@ impl Hub {
         }); })); }
         // (kept before anything is asked of it or heard from it: who closes the project finds it here, or takes its turn away first)
         { let starts = self.starts.lock().unwrap(); if starts.get(&key) != Some(&turn) { drop(starts); srv.stop(); srv.let_go(); return None } self.servers.lock().unwrap().insert(key.clone(), srv.clone()); }
+        if let Some((_, tid)) = &srv.remote { let (me, s, tx) = (Arc::downgrade(self), Arc::downgrade(&srv), tx.clone()); super::remote::proc_errors(tid, Box::new(move |l| if let (Some(me), Some(s)) = (me.upgrade(), s.upgrade()) { me.wrote(&s, l, &tx); })); }
         // read the server's messages
         let (s2, tx2, key2, me, asked) = (Arc::downgrade(&srv), tx.clone(), key.clone(), self.clone(), srv.asked.clone());
         std::thread::spawn(move || {
@@ -1086,7 +1101,7 @@ impl Hub {
                 Ok(Ok(v)) => { let Some(s) = s3.upgrade() else { return };
                     *s.caps.lock().unwrap() = v["capabilities"].clone();
                     if s.can("diagnosticProvider") { me.pull(&s, &key3, &tx3); }
-                    s.progress.lock().unwrap().started(group); s.begin(true);
+                    s.progress.lock().unwrap().started(group, s.label); s.begin(true);
                     // a server here hears about changes on this disk; one on another machine from that machine (host.rs)
                     if s.remote.is_none() { let (a, b) = (s3.clone(), s3.clone()); super::lsp_files::watch_for_server(root3, group, move || a.upgrade().is_some_and(|s| !s.stopping.load(Ordering::Relaxed)), move |p| { if let Some(s) = b.upgrade() { s.notify("workspace/didChangeWatchedFiles", p); } }); }
                     let _ = tx3.unbounded_send(Event::Status(key3.clone(), label, Status::Running));
@@ -1119,6 +1134,8 @@ impl Hub {
         }
         drop(g); self.told_reading(s, tx);
     }
+    /// A line of what a server writes as errors: one says there how far it is with the project.
+    fn wrote(&self, s: &Server, line: &str, tx: &UnboundedSender<Event>) { if let Some(on) = super::lsp_state::reads_line(line) { s.progress.lock().unwrap().own("own", on); self.told_reading(s, tx); } }
     fn told_reading(&self, s: &Server, tx: &UnboundedSender<Event>) { let news = s.progress.lock().unwrap().news(); if news { let _ = tx.unbounded_send(Event::Reading); } }
     /// (0.18.2) A server's question to the editor. One Tern does not know gets the protocol's error, never an empty answer.
     fn asked(self: &Arc<Self>, s: &Arc<Server>, key: &str, method: &str, m: &Value, tx: &UnboundedSender<Event>) {
@@ -1367,6 +1384,7 @@ while True:
     log({'m': meth, 'uri': td.get('uri'), 'changes': p.get('changes') if meth == 'workspace/didChangeWatchedFiles' else None, 'text': td.get('text'), 'id': m.get('id') if meth else None, 'cancel': p.get('id') if meth == '$/cancelRequest' else None, 'reply': None if meth else m, 'root': path(p['rootUri']) if meth == 'initialize' else None})
     if meth is None: continue
     if meth == 'test/send': send(p); continue
+    if meth == 'test/err': sys.stderr.write(p['line'] + '\n'); sys.stderr.flush(); continue
     if meth == 'test/never': continue
     # what a test says it answers (answers.json next to it): {method: value}; {'in': [..]} one after another, 'wait': seconds first, 'later': the same while it answers others, 'fail': an error
     AF = os.path.join(os.path.dirname(LOG), 'answers.json'); A = json.load(open(AF)) if os.path.exists(AF) else {}
@@ -1715,7 +1733,7 @@ mod tests {
         says(json!({"fail": "no", "code": -32603})); assert_eq!(ask("textDocument/hover"), Err("no".into())); assert_eq!(asked("textDocument/hover"), 1, "a real error is said at once");
         says(dropped.clone()); assert_eq!(ask("textDocument/hover"), Err(BUSY.into())); assert_eq!(asked("textDocument/hover"), 4, "not for ever");
         // both engines, one of them never answers: nothing is renamed, never a half
-        assert_eq!(futures::executor::block_on(super::super::lsp_ask::rename(vec![srv.clone()], &a, 0, 7, "two")), Err(BUSY.into()));
+        assert_eq!(futures::executor::block_on(super::super::lsp_ask::rename_by(vec![srv.clone()], &a, 0, 7, "two")), Err(BUSY.into()));
         // the file changed since: the question was about another text
         says(json!({"in": [null, null, null, null, {"wait": 0.4, "value": {"fail": "x", "code": -32801}}, 1]})); let r = srv.request("textDocument/hover", json!({"textDocument": {"uri": uri}})); std::thread::sleep(std::time::Duration::from_millis(100)); srv.sync(&a, "php", "<?php three\n"); assert!(futures::executor::block_on(r).unwrap().is_err()); assert!(srv.pending.lock().unwrap().is_empty());
     }

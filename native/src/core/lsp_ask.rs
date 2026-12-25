@@ -70,20 +70,21 @@ pub async fn symbols(hub: &Hub, root: &str, query: &str) -> Vec<Symbol> {
 
 /// A question about a place of a file: made on the window's thread (engines that do not run yet are started, nothing is waited
 /// for), asked off it.
-pub struct Ask { root: String, path: String, lang_id: &'static str, soon: Vec<Soon>, what: What, any: bool }
+pub struct Ask { root: String, path: String, lang_id: &'static str, soon: Vec<Soon>, what: What, any: bool, /** the other machine did not say yet which engines there are besides */ more: Option<(Arc<Hub>, futures::channel::mpsc::UnboundedSender<Event>)> }
 impl Ask {
     pub fn new(hub: &Arc<Hub>, root: &str, path: &str, what: What, tx: &futures::channel::mpsc::UnboundedSender<Event>) -> Self {
         let info = lsp::lang_info(path); let mut soon: Vec<Soon> = vec![]; let mut any = false;
         if let Some(i) = info {
-            let main = hub.server_soon(root, path, tx); let more = hub.extras(root, path, tx); let first = better(i.group, what.method()); any = main.is_some();
+            let main = hub.server_soon(root, path, tx); let more = hub.extras_soon(root, path, tx); let first = better(i.group, what.method()); any = main.is_some();
             // the better one first, then the main one, then the others (Laravel's: a view's name to its Blade file)
-            let (a, b): (Vec<_>, Vec<_>) = more.into_iter().partition(|s| Some(s.group) == first);
-            soon.extend(a.into_iter().map(Soon::Now)); soon.extend(main); soon.extend(b.into_iter().map(Soon::Now));
+            let (a, b): (Vec<_>, Vec<_>) = more.into_iter().partition(|(g, _)| Some(*g) == first);
+            soon.extend(a.into_iter().map(|x| x.1)); soon.extend(main); soon.extend(b.into_iter().map(|x| x.1));
         }
-        Self { root: root.into(), path: path.into(), lang_id: info.map_or("", |i| i.lang_id), soon, what, any }
+        Self { root: root.into(), path: path.into(), lang_id: info.map_or("", |i| i.lang_id), soon, what, any, more: (what == What::Usages && !hub.extras_known(root, path)).then(|| (hub.clone(), tx.clone())) }
     }
     /// `line`, `col`: 0-based, UTF-16; `word`: the name there ("": none). Waits (off the window's thread).
-    pub async fn places(self, text: &Text, line: u32, col: u32, word: &str) -> Result<Found, String> {
+    pub async fn places(mut self, text: &Text, line: u32, col: u32, word: &str) -> Result<Found, String> {
+        if let Some((hub, tx)) = self.more.take() { hub.know_extras(&self.root, &self.path).await; self.soon.extend(hub.extras_soon(&self.root, &self.path, &tx).into_iter().map(|x| x.1)); }
         let mut p = json!({"textDocument": {"uri": lsp::uri_of(&self.path)}, "position": {"line": line, "character": col}}); if self.what == What::Usages { p["context"] = json!({"includeDeclaration": true}); }
         let mut reading: Option<String> = None; let mut err = None; let mut knew = false;
         // (usages: every engine's together. Each of Python's two misses some: ty those through Django's managers, Pyrefly others; a
@@ -95,7 +96,9 @@ impl Ask {
             if s.reading() != Reading::Starting && !s.can(self.what.cap()) { continue }
             if !s.sync(&self.path, self.lang_id, text) { return Err(lsp::STALE_ASK.into()) }
             knew = true;
-            let (r, words) = answer(&s, s.request(self.what.method(), p.clone())).await;
+            let was = s.reading(); let (mut r, mut words) = answer(&s, s.request(self.what.method(), p.clone())).await;
+            // (it had read all only while it answered: what it said may be the half of it)
+            if self.what == What::Usages && was != Reading::Ready && words.is_none() && !s.over() { (r, words) = answer(&s, s.request(self.what.method(), p.clone())).await; }
             if let Some(w) = words { reading.get_or_insert(w); }
             match r { Some(Ok(v)) => { let list = places_of(&v); if self.what == What::Usages { all.extend(list.into_iter().filter(|p| had.insert(p.clone()))); } else if !list.is_empty() { return Ok(Found::Places { list: lsp_files::in_code(&self.root, list), by: By::Engine, part: false }) } } Some(Err(e)) => { err.get_or_insert(e); } None => {} }
         }
@@ -181,11 +184,45 @@ pub fn both_edits(a: Value, b: Value) -> Value {
         dc.extend(more); dc.extend(o.remove("documentChanges").and_then(|d| d.as_array().cloned()).unwrap_or_default()); o.insert("documentChanges".into(), json!(dc)); }
     a
 }
-/// A rename at a place whose texts the engines were told: every engine of the language that can, together.
-pub async fn rename(engines: Vec<Arc<Server>>, path: &str, line: u32, col: u32, name: &str) -> Result<Value, String> {
-    let asked: Vec<Answer> = engines.iter().map(|s| s.request("textDocument/rename", json!({"textDocument": {"uri": lsp::uri_of(path)}, "position": {"line": line, "character": col}, "newName": name}))).collect();
+/// How long a rename waits for an engine that still starts or reads the project.
+#[cfg(not(test))] const READS: Duration = Duration::from_secs(60);
+#[cfg(test)] const READS: Duration = Duration::from_secs(2);
+/// An engine's answer when it has read the project: before, one may answer with the files it has so far. `Err`: there is none, and a rename
+/// without it would be half of one.
+async fn whole(s: Arc<Server>, method: &str, path: &str, p: Value) -> Result<Result<Value, String>, String> {
+    let (at, end) = (s.version_of(path), std::time::Instant::now() + READS);
+    loop {
+        while let Some(w) = s.reading().words() { if s.over() { break } if std::time::Instant::now() >= end { return Err(w) } after(Duration::from_millis(50)).await.ok(); }
+        if s.version_of(path) != at { return Err(lsp::STALE_ASK.into()) }
+        let r = s.request(method, p.clone()).await.map_err(|_| "The language helper stopped".to_string())?;
+        if matches!(&r, Err(e) if e == lsp::BUSY) { return Err(lsp::BUSY.into()) }
+        if s.reading() == Reading::Ready { return Ok(r) }
+    }
+}
+/// A rename at a place of a file, as the open editors have the texts (path, language, text): every engine of the language that can,
+/// together, also one that only starts now.
+#[allow(clippy::too_many_arguments)]
+pub async fn rename(hub: &Arc<Hub>, root: &str, path: &str, line: u32, col: u32, name: &str, open: &[(String, &'static str, Text)], tx: &futures::channel::mpsc::UnboundedSender<Event>) -> Result<Value, String> {
+    let m = "textDocument/rename"; let end = std::time::Instant::now() + READS; let Some(g) = lsp::lang_info(path).map(|i| i.group) else { return Err("No language helper runs for this file".into()) };
+    let Some(main) = (match hub.server_soon(root, path, tx) { Some(s) => s.get().await, None => None }) else { return Err("No language helper runs for this file".into()) };
+    hub.know_extras(root, path).await;
+    // (the better one first, then the file's own)
+    let (first, more): (Vec<_>, Vec<_>) = hub.extras_soon(root, path, tx).into_iter().filter(|(g, _)| helps(g, m)).partition(|(x, _)| Some(*x) == better(g, m));
+    let mut engines = vec![];
+    for s in first.into_iter().map(|x| x.1).chain([Soon::Now(main)]).chain(more.into_iter().map(|x| x.1)) {
+        let Some(s) = s.get().await else { continue };
+        while s.reading() == Reading::Starting && !s.over() && std::time::Instant::now() < end { after(Duration::from_millis(50)).await.ok(); }
+        if !s.can("renameProvider") { continue }
+        for (p, id, t) in open { if !s.sync(p, id, t) { return Err(lsp::STALE_ASK.into()) } }
+        engines.push(s);
+    }
+    rename_by(engines, path, line, col, name).await
+}
+/// A rename by these engines, which were told the texts.
+pub(super) async fn rename_by(engines: Vec<Arc<Server>>, path: &str, line: u32, col: u32, name: &str) -> Result<Value, String> {
+    let asked = engines.iter().map(|s| whole(s.clone(), "textDocument/rename", path, json!({"textDocument": {"uri": lsp::uri_of(path)}, "position": {"line": line, "character": col}, "newName": name})));
     let (mut out, mut err) = (Value::Null, None);
-    for r in futures::future::join_all(asked).await { match r { Ok(Ok(v)) => out = if out.is_null() { v } else { both_edits(out, v) }, Ok(Err(e)) if e == lsp::BUSY => return Err(e), Err(_) => return Err("The language helper stopped".into()), Ok(Err(e)) => { err.get_or_insert(e); } } }
+    for r in futures::future::join_all(asked).await { match r? { Ok(v) => out = if out.is_null() { v } else { both_edits(out, v) }, Err(e) => { err.get_or_insert(e); } } }
     // (one that says it renames and gives nothing: never "Renamed (0 places)")
     if !super::lsp_edit::plan(&out).is_empty() { return Ok(out) }
     Err(err.unwrap_or_else(|| format!("{} cannot rename this", engines.first().map_or("The language helper", |s| s.label))))
@@ -229,15 +266,12 @@ impl Hub {
     pub fn workers(self: &Arc<Self>, root: &str, path: &str, tx: &futures::channel::mpsc::UnboundedSender<Event>) -> Vec<Arc<Server>> {
         self.server(root, path, tx).into_iter().chain(self.extras(root, path, tx).into_iter().filter(|s| helps(s.group, "textDocument/formatting"))).collect()
     }
-    /// The engines of a file that rename, the better one first (none is started for it but the file's own).
-    pub fn renamers(self: &Arc<Self>, root: &str, path: &str, tx: &futures::channel::mpsc::UnboundedSender<Event>) -> Vec<Arc<Server>> {
-        let Some(g) = lsp::lang_info(path).map(|i| i.group) else { return vec![] }; let m = "textDocument/rename"; let Some(Soon::Now(main)) = self.server_soon(root, path, tx) else { return vec![] };
-        let (mut a, b): (Vec<_>, Vec<_>) = self.extras(root, path, tx).into_iter().filter(|s| helps(s.group, m) && s.can("renameProvider")).partition(|s| Some(s.group) == better(g, m)); a.push(main); a.extend(b); a
-    }
+    /// Waits until the other machine said which engines its files get (at most 5 s).
+    async fn know_extras(self: &Arc<Self>, root: &str, path: &str) { for _ in 0..100 { if self.extras_known(root, path) { return } after(Duration::from_millis(50)).await.ok(); } }
     /// The engine to ask for something of a file that only one can answer (a rename, callers): the better one when it runs.
     pub fn soon_for(self: &Arc<Self>, root: &str, path: &str, method: &str, tx: &futures::channel::mpsc::UnboundedSender<Event>) -> Option<Soon> {
         let main = self.server_soon(root, path, tx); let Some(g) = lsp::lang_info(path).and_then(|i| better(i.group, method)) else { return main };
-        self.extras(root, path, tx).into_iter().find(|s| s.group == g).map(Soon::Now).or(main)
+        self.extras_soon(root, path, tx).into_iter().find(|x| x.0 == g).map(|x| x.1).or(main)
     }
     /// How far the engine of a file is with its project (None: none runs, or it is ready).
     pub fn reading(&self, root: &str, path: &str) -> Option<Reading> { let g = lsp::lang_info(path)?.group; let s = self.servers.lock().unwrap().get(&self.key_of(root, g, path)).cloned()?; Some(s.reading()).filter(|r| *r != Reading::Ready) }
@@ -289,6 +323,53 @@ mod tests {
         say("end"); till(&|r| *r == Reading::Ready); assert!(matches!(ask(What::Definition), Ok(Found::Places { by: By::Name, .. })), "it is ready and does not know: the names, said so");
         drop(s); hub.stop_root(None); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
+    /// An engine that answers from what it has read so far (Pyrefly) is asked for a rename when it has read all, its usages are never told
+    /// as all of them, and one that does not get ready renames nothing.
+    #[test]
+    fn a_rename_waits_until_the_project_is_read() {
+        use std::sync::atomic::Ordering;
+        let bin = lsp::fake::server("half"); let dir = std::fs::canonicalize(bin.parent().unwrap()).unwrap().join("proj"); std::fs::create_dir_all(&dir).unwrap(); let root = dir.to_string_lossy().to_string(); let a = format!("{root}/a.php"); let t = "<?php\nfar();\n"; std::fs::write(&a, t).unwrap();
+        let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(bin.clone()); let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let s = (0..500).find_map(|_| { std::thread::sleep(Duration::from_millis(10)); hub.server(&root, &a, &tx) }).unwrap(); s.sync(&a, "php", t);
+        let till = |f: &dyn Fn(&Reading) -> bool| assert!((0..500).any(|_| { std::thread::sleep(Duration::from_millis(10)); f(&s.reading()) }), "{:?}", s.reading()); let asked = |m: &str| lsp::fake::log(&bin).iter().filter(|l| l["m"] == format!("ask:{m}")).count();
+        let say = |k: &str| s.notify("test/send", json!({"method": "$/progress", "params": {"token": "t", "value": {"kind": k, "title": "Indexing"}}})); let reads = || { say("begin"); till(&|r| matches!(r, Reading::Project { what, .. } if !what.is_empty())); };
+        let u = lsp::uri_of(&a); let r = json!({"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3}}); let all = json!({"changes": {(u.clone()): [{"range": r, "newText": "near"}]}});
+        std::fs::write(bin.with_file_name("answers.json"), json!({"textDocument/rename": all, "textDocument/references": {"in": [{"wait": 0.4, "value": [{"uri": u, "range": r}]}, [{"uri": u, "range": r}, {"uri": format!("{u}x.php"), "range": r}]]}}).to_string()).unwrap();
+        let go = || rename_by(vec![s.clone()], &a, 1, 0, "near");
+        reads(); let s2 = s.clone(); std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); s2.notify("test/send", json!({"method": "$/progress", "params": {"token": "t", "value": {"kind": "end"}}})); });
+        let t0 = std::time::Instant::now(); assert!(futures::executor::block_on(go()).is_ok()); assert!(t0.elapsed() >= Duration::from_millis(350), "asked while it read"); assert_eq!(asked("textDocument/rename"), 1);
+        // its usages: the reading ends while it answers
+        reads(); say("end"); let used = futures::executor::block_on(Ask::new(&hub, &root, &a, What::Usages, &tx).places(&Text::new(t.into()), 1, 1, "far")); assert!(matches!(&used, Ok(Found::Places { list, part: false, .. }) if list.len() == 2), "{used:?}");
+        // it never gets ready: said, nothing renamed; the text changed while it waited: the place is not the same any more
+        reads(); assert_eq!(futures::executor::block_on(go()), Err("Reading project…".into())); assert_eq!(asked("textDocument/rename"), 1);
+        let s2 = s.clone(); let (a2, h) = (a.clone(), go()); std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); s2.sync(&a2, "php", "<?php\n\nfar();\n"); s2.notify("test/send", json!({"method": "$/progress", "params": {"token": "t", "value": {"kind": "end"}}})); });
+        assert_eq!(futures::executor::block_on(h), Err(lsp::STALE_ASK.into()));
+        // Pyrefly says it in its log: from its start on it is not taken for ready until then
+        let y = format!("{root}/a.py"); let p = (0..500).find_map(|_| { std::thread::sleep(Duration::from_millis(10)); hub.server(&root, &y, &tx) }).unwrap(); assert_eq!(p.label, "Pyrefly");
+        let line = |l: &str| p.notify("test/err", json!({"line": l})); let till = |f: &dyn Fn(&Reading) -> bool| assert!((0..500).any(|_| { std::thread::sleep(Duration::from_millis(10)); f(&p.reading()) }), "{:?}", p.reading());
+        line(" INFO Populating up to 50000 files in the workspace (\"/p\")."); till(&|r| matches!(r, Reading::Project { what, .. } if !what.is_empty())); line(" INFO Populated all files in the workspace, prepare to recheck open files."); till(&|r| *r == Reading::Ready);
+        drop(p); drop(s); hub.stop_root(None); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+    /// The second engine of a language (Python's ty) that only starts while a rename or usages are asked for is waited for: without it
+    /// both would be told as whole with its places missing.
+    #[test]
+    fn an_engine_that_starts_is_not_left_out() {
+        use std::sync::atomic::Ordering;
+        let bin = lsp::fake::server("late"); let dir = std::fs::canonicalize(bin.parent().unwrap()).unwrap().join("proj"); std::fs::create_dir_all(&dir).unwrap(); let root = dir.to_string_lossy().to_string(); let a = format!("{root}/a.py"); let t = "far()\n"; std::fs::write(&a, t).unwrap();
+        super::super::lsp_recipes::set_in_use(&root, "py", Some("pyrefly")); super::super::lsp_recipes::set_in_use(&root, "ty", Some("ty"));
+        let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(bin.clone()); let (tx, _rx) = futures::channel::mpsc::unbounded();
+        for what in ["rename", "usages"] {
+            hub.stop_root(None); hub.test_pause.store(0, Ordering::Relaxed); let _ = std::fs::remove_file(bin.with_file_name("log"));
+            let s = (0..500).find_map(|_| { std::thread::sleep(Duration::from_millis(10)); hub.server(&root, &a, &tx) }).unwrap(); assert_eq!(s.group, "py"); s.sync(&a, "py", t); s.notify("test/err", json!({"line": " INFO Populated all files in the workspace"}));
+            assert!((0..500).any(|_| { std::thread::sleep(Duration::from_millis(10)); s.reading() == Reading::Ready })); hub.stop_key(&super::super::lsp_project::name(&root, &root, "ty")); hub.test_pause.store(400, Ordering::Relaxed);
+            let asked = |m: &str| lsp::fake::log(&bin).iter().filter(|l| l["m"] == m).count(); let words = Text::new(t.into());
+            match what {
+                "rename" => { assert!(futures::executor::block_on(rename(&hub, &root, &a, 0, 1, "near", &[(a.clone(), "python", words)], &tx)).is_ok()); assert_eq!(asked("textDocument/rename"), 2, "both engines"); }
+                _ => { assert!(futures::executor::block_on(Ask::new(&hub, &root, &a, What::Usages, &tx).places(&words, 0, 1, "far")).is_ok()); assert_eq!(asked("textDocument/references"), 3, "both engines, the one that started again when it was ready"); }
+            }
+        }
+        hub.stop_root(None); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
     /// The real engines through Tern's own client (by hand: `TERN_REAL_ASK=questions.json TERN_SERVERS_DIR=… cargo test real_engines -- --ignored`):
     /// {root, ready: {…}, ask: [{id, what | method, path, text?, line, col, word, params?}]} → the answers in `<file>.out`.
     #[test] #[ignore = "needs the real engines and projects"]
@@ -320,7 +401,7 @@ mod tests {
                         if let Some(r) = a.get("range") { p.insert("range".into(), r.clone()); }
                         if m.ends_with("codeAction") && a["raw"] != true { let (x, y) = (a["range"]["start"]["line"].as_u64().unwrap() as u32, a["range"]["end"]["line"].as_u64().unwrap() as u32); let mut c = a["context"].clone(); if !c.is_object() { c = json!({}); } c["triggerKind"] = json!(1); c["diagnostics"] = json!(found.iter().filter(|d| d.range.start.line <= y && d.range.end.line >= x).collect::<Vec<_>>()); p.insert("context".into(), c); }
                         // (a rename as the window does it: every engine of the language)
-                        let mut r = if m == "textDocument/rename" { let l = hub.renamers(&root, path, &tx); for s in &l { s.sync(path, id, &text); } futures::executor::block_on(rename(l, path, line, col, a["params"]["newName"].as_str().unwrap_or("renamed_xyz"))) } else { ask(m, Value::Object(p)) };
+                        let mut r = if m == "textDocument/rename" { futures::executor::block_on(rename(&hub, &root, path, line, col, a["params"]["newName"].as_str().unwrap_or("renamed_xyz"), &[(path.to_string(), id, text.clone())], &tx)) } else { ask(m, Value::Object(p)) };
                         // `then`: the next question about the first of the answer, or about the one whose name has `pick` in it
                         let all = r.as_ref().ok().cloned(); for n in a["then"].as_array().into_iter().flatten() { let l = r.as_ref().ok().cloned().unwrap_or_default(); let l = l.as_array().or(l["items"].as_array()).cloned().unwrap_or_else(|| vec![l]);
                             let Some(i) = l.into_iter().find(|i| n["pick"].as_str().is_none_or(|w| ["title", "label", "name"].iter().any(|k| i[*k].as_str().is_some_and(|t| t.to_lowercase().contains(&w.to_lowercase()))))).filter(|i| !i.is_null()) else { r = Err("not in the answer".into()); break };

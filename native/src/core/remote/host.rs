@@ -2230,7 +2230,9 @@ fn spawn_proc(inner: &Arc<Inner>, key: &str, tid: &str, bin: &str, args: &[Strin
     // (a language server: the login shell's PATH, so a Node-script server finds node from nvm or brew)
     // (0.8.5: with the project's chosen runtimes first, Node for npm-based helpers)
     let path_env = if tid.starts_with("proc:lsp-") { crate::core::runtimes::path_with(cwd, &crate::core::lsp_recipes::login_path()) } else { crate::backend::extras::full_path() };
-    let mut child = Command::new(bin).args(args).current_dir(cwd).env("PATH", path_env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    // (Python's says in what it writes as errors when it has read the project: only those lines go to the guest)
+    let tells = tid.starts_with("proc:lsp-py-");
+    let mut child = Command::new(bin).args(args).current_dir(cwd).env("PATH", path_env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if tells { Stdio::piped() } else { Stdio::null() }).spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
     let mut out = child.stdout.take().ok_or("no output")?;
     // a language server of the guest's project (`proc:lsp-<group>-…`): told about changes on this disk here, once
@@ -2255,6 +2257,9 @@ fn spawn_proc(inner: &Arc<Inner>, key: &str, tid: &str, bin: &str, args: &[Strin
         fan_out(s, &tid2, seq, &ev, None);
         keep(s, seq, ev);
     };
+    let push = Arc::new(push);
+    if let Some(e) = child.stderr.take() { let push = push.clone(); std::thread::spawn(move || { use std::io::BufRead; let mut r = std::io::BufReader::new(e); let mut l = vec![];
+        loop { l.clear(); match (&mut r).take(64 << 10).read_until(b'\n', &mut l) { Ok(n) if n > 0 => {} _ => return } let l = String::from_utf8_lossy(&l); if crate::core::lsp_state::reads_line(&l).is_some() { push(SessEv::Stderr(l.trim_end().to_string())); } } }); }
     std::thread::spawn(move || {
         use base64::Engine;
         let mut buf = [0u8; 32768];
