@@ -205,7 +205,7 @@ pub fn active(root: &str) -> Option<String> {
 // breakpoints and watches are kept on this machine (not in the project)
 fn store_file() -> PathBuf {
     if let Ok(d) = std::env::var("TERN_DEBUG_DIR") { return PathBuf::from(d).join("debug.json") }
-    if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-debug-{}", std::process::id())).join("debug.json") }
+    if cfg!(test) { return crate::core::fsx::test_dir("test-debug").join("debug.json") }
     PathBuf::from(crate::core::lsp_recipes::home()).join(".tern/debug/debug.json")
 }
 static STORE_LOCK: Mutex<()> = Mutex::new(());

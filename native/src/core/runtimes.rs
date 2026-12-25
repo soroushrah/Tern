@@ -54,7 +54,7 @@ pub fn file() -> PathBuf {
     if let Ok(f) = std::env::var("TERN_RUNTIMES_FILE") { return f.into() }
     // tests: one file of this test run (UI tests point TERN_NATIVE_STATE elsewhere while others run: the file must not
     // move under a test that writes a choice and reads it back), keyed by each test's own folders
-    if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-runtimes-{}.json", std::process::id())) }
+    if cfg!(test) { return crate::core::fsx::test_dir("test-runtimes.json") }
     if let Ok(s) = std::env::var("TERN_NATIVE_STATE") { let p = PathBuf::from(s); let stem = p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(); return p.with_file_name(format!("{stem}.runtimes.json")) }
     crate::core::store::state_path_for(1).with_file_name("runtimes.json")
 }
@@ -333,7 +333,7 @@ pub fn shell_args(shell: &str, cmd: Option<&str>, env: &mut Vec<(String, String)
 /// reads the user's own (in their ZDOTDIR); the history stays the user's (macOS' /etc/zshrc sets
 /// HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history while ZDOTDIR is this folder: put back); the last file puts the project's runtimes first and gives zsh back the user's folder.
 fn zsh_shim(home: Option<&str>) -> Option<PathBuf> {
-    let d = if cfg!(test) { std::env::temp_dir().join(format!("tern-zsh-shim-test-{}", std::process::id())) } else { PathBuf::from(home.filter(|h| !h.is_empty())?).join(".tern/zsh-shim") };
+    let d = if cfg!(test) { crate::core::fsx::test_dir("zsh-shim-test") } else { PathBuf::from(home.filter(|h| !h.is_empty())?).join(".tern/zsh-shim") };
     let hist = "if [[ \"${HISTFILE:-}\" == \"$TERN_ZDOT/.zsh_history\" ]]; then HISTFILE=\"$TERN_USER_ZDOTDIR/.zsh_history\"; fi\n";
     let part = |f: &str| format!("TERN_ZDOT=\"${{TERN_ZDOT:-$ZDOTDIR}}\"\n{hist}if [[ -f \"$TERN_USER_ZDOTDIR/{f}\" ]]; then ZDOTDIR=\"$TERN_USER_ZDOTDIR\"; [[ \"$TERN_USER_ZDOTDIR\" != \"$TERN_ZDOT\" ]] && . \"$TERN_USER_ZDOTDIR/{f}\"; TERN_USER_ZDOTDIR=\"$ZDOTDIR\"; ZDOTDIR=\"$TERN_ZDOT\"; fi\n");
     let files = [(".zshenv", part(".zshenv")), (".zprofile", part(".zprofile")), (".zshrc", part(".zshrc")),

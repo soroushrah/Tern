@@ -55,7 +55,7 @@ impl Entry { pub fn id(&self) -> String { format!("{}-{}", self.time, &self.hash
 /// Where Tern keeps the copies on this machine (next to its saved state; tests: their own folder).
 pub fn base_dir() -> PathBuf {
     if let Ok(d) = std::env::var("TERN_HISTORY_DIR") { return d.into() }
-    if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-history-{}", std::process::id())) }
+    if cfg!(test) { return crate::core::fsx::test_dir("test-history") }
     super::store::state_path().parent().map(|p| p.join("history")).unwrap_or_else(|| PathBuf::from("history"))
 }
 

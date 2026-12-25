@@ -120,7 +120,7 @@ fn add_to(list: &mut Vec<String>, root: &str) { list.retain(|r| r != root); list
 pub fn file() -> PathBuf {
     if let Some(p) = std::env::var_os("TERN_INSTALLS_FILE").filter(|p| !p.is_empty()) { return p.into() }
     // (tests: a file of their run, never the person's)
-    if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-installs-{}", std::process::id())).join("installs.json") }
+    if cfg!(test) { return crate::core::fsx::test_dir("test-installs").join("installs.json") }
     PathBuf::from(lsp_recipes::home()).join(".tern/installs.json")
 }
 pub fn book() -> Book { std::fs::read(file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }

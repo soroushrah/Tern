@@ -47,7 +47,7 @@ pub fn dir() -> PathBuf {
     // tests never use this Mac's own remote ID key
     // (0.9.9) one per test process: tests run in processes of their own at the same time (cargo-nextest), and a shared
     // folder (this Tern's ID, its sessions, its tabs) let one test's clean-up end another's terminal
-    if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-remote-{}", std::process::id())).join(name) }
+    if cfg!(test) { return crate::core::fsx::test_dir("test-remote").join(name) }
     super::store::state_path().parent().map(|p| p.join(&name)).unwrap_or_else(|| PathBuf::from(name))
 }
 

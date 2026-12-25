@@ -67,7 +67,7 @@ pub fn adapter_for_type(ty: &str) -> Option<&'static Adapter> { ADAPTERS.iter().
 /// Tern's folder for debuggers (tests: their own, through TERN_DEBUGGERS_DIR).
 pub fn dir() -> PathBuf {
     if let Ok(d) = std::env::var("TERN_DEBUGGERS_DIR") { return d.into() }
-    if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-debuggers-{}", std::process::id())) }
+    if cfg!(test) { return crate::core::fsx::test_dir("test-debuggers") }
     PathBuf::from(lsp_recipes::home()).join(".tern/debuggers")
 }
 /// (0.9.1) Where "build and debug" puts the programs it builds (`${ternOut}`): in Tern's own folder of this user
@@ -78,7 +78,7 @@ pub fn builds_dir(root: &str) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new(); root.trim_end_matches('/').hash(&mut h);
     let base = if let Ok(d) = std::env::var("TERN_DEBUG_DIR") { PathBuf::from(d).join("builds") }
-        else if cfg!(test) { std::env::temp_dir().join(format!("tern-test-debug-builds-{}", std::process::id())) }
+        else if cfg!(test) { crate::core::fsx::test_dir("test-debug-builds") }
         else { PathBuf::from(lsp_recipes::home()).join(".tern/debug/builds") };
     base.join(format!("{:016x}", h.finish()))
 }

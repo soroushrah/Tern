@@ -85,7 +85,7 @@ fn nanos() -> u128 {
 }
 /// Where worktrees are made (~/.tern/worktrees; tests: a folder of their own, never the user's).
 pub fn wt_dir() -> PathBuf {
-    if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-worktrees-{}", std::process::id())) }
+    if cfg!(test) { return crate::core::fsx::test_dir("test-worktrees") }
     home().join(".tern/worktrees")
 }
 fn home() -> PathBuf {

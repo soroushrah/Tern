@@ -261,7 +261,7 @@ pub fn home() -> String { std::env::var("HOME").unwrap_or_default() }
 pub fn servers_dir() -> PathBuf {
     if let Ok(d) = std::env::var("TERN_SERVERS_DIR") { return d.into() }
     // (tests set up and remove helpers: never the person's)
-    if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-servers-{}", std::process::id())) }
+    if cfg!(test) { return crate::core::fsx::test_dir("test-servers") }
     PathBuf::from(home()).join(".tern/servers")
 }
 /// The login shell's PATH, read once (an app started from the Dock or a service has a bare one: node from nvm, brew,

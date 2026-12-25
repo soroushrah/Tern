@@ -164,9 +164,24 @@ pub fn badge(kind: &str) -> (&'static str, u32) {
     }
 }
 
+/// (tests only) A place of this test program's own, empty when it is first asked for: the system gives a process number again, and an
+/// earlier program with it left its files there.
+pub fn test_dir(name: &str) -> std::path::PathBuf {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let p = std::env::temp_dir().join(format!("tern-{name}-{}", std::process::id())); let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.iter().any(|x| x == name) { seen.push(name.to_string()); let _ = std::fs::remove_dir_all(&p); let _ = std::fs::remove_file(&p); }
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// What an earlier test program with this process number left is not taken for this one's (a breakpoint was there already).
+    #[test]
+    fn a_tests_own_place_begins_empty() {
+        let p = std::env::temp_dir().join(format!("tern-test-place-{}", std::process::id())); std::fs::create_dir_all(&p).unwrap(); let f = p.join("left.json"); std::fs::write(&f, "{}").unwrap();
+        assert_eq!(test_dir("test-place"), p); assert!(!f.exists()); std::fs::create_dir_all(&p).unwrap(); std::fs::write(&f, "{}").unwrap(); assert!(test_dir("test-place").join("left.json").exists()); let _ = std::fs::remove_dir_all(&p);
+    }
     /// (0.18.1) A save that fails on a full disk had emptied the file.
     #[test]
     fn a_save_that_fails_leaves_the_file_as_it_was() {
