@@ -183,3 +183,17 @@ fn a_servers_browser_is_turned_on_with_no_question(cx: &mut TestAppContext) {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Remove, and the person has a copy of the same helper: that one runs at once, not the removed one until the project closes.
+#[gpui_kit::test]
+fn a_removed_helper_makes_way_for_the_persons_own(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let (st, root) = lsp_proj("inst-own", &[("x.yaml", "a: 1\n")]); let d = std::env::temp_dir().join(format!("tern-inst-own-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); let (servers, own) = (d.join("servers"), d.join("own")); let set_up = servers.join("node_modules/.bin");
+    for p in [&set_up, &own] { std::fs::create_dir_all(p).unwrap(); let f = p.join("yaml-language-server"); std::fs::write(&f, crate::core::lsp::fake::SCRIPT).unwrap(); std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    let starts = |p: &std::path::Path| std::fs::read_to_string(p.join("log")).unwrap_or_default().lines().filter(|l| l.contains("\"m\": \"initialize\"")).count();
+    let (h, ws) = open(cx, st); cx.executor().allow_parking(); let f = format!("{root}/x.yaml"); let gone = set_up.join("yaml-language-server");
+    cx.update(|cx| ws.update(cx, |w, _| { w.lsp.off.store(false, std::sync::atomic::Ordering::Relaxed); *w.lsp.test_install.lock().unwrap() = Some((servers.clone(), format!("{}:/usr/bin:/bin", own.display()))); w.inst.ask = Arc::new(move |_, what, a| { assert_eq!((what, a["id"].as_str()), ("remove", Some("yaml-ls"))); std::fs::remove_file(&gone).unwrap(); Ok(json!(true)) }); }));
+    wait_for(cx, h, "the one set up", |cx| { cx.update(|cx| ws.update(cx, |w, _| { let _ = w.lsp.server(&root, &f, &w.lsp_tx); })); starts(&set_up) == 1 }); wait_for(cx, h, "it runs", |cx| cx.read(|cx| ws.read(cx).lsp.running(&root).len() == 1)); assert_eq!(starts(&own), 0);
+    cx.update(|cx| ws.update(cx, |w, cx| w.inst_do(&root, "remove", json!({"id": "yaml-ls"}), cx))); wait_for(cx, h, "the person's own", |_| starts(&own) == 1);
+    cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(None))); for p in [d.to_string_lossy().to_string(), root] { let _ = std::fs::remove_dir_all(p); }
+}

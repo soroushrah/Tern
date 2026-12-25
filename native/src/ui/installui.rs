@@ -282,11 +282,13 @@ impl Workspace {
     /// The list is out of date (a helper started or stopped, an answer elsewhere).
     pub fn inst_list_old(&mut self) { self.inst.list = None; }
     /// What a row's menu or button does, where the project is, then the helpers follow.
-    fn inst_do(&mut self, root: &str, what: &'static str, args: Value, cx: &mut Context<Self>) {
+    pub(crate) fn inst_do(&mut self, root: &str, what: &'static str, args: Value, cx: &mut Context<Self>) {
         let (ask, r) = (self.inst.ask.clone(), root.to_string()); let r2 = r.clone();
+        // (removed: the one that runs is that one, also when the person has a copy of the same)
+        let gone = args["id"].as_str().filter(|_| what == "remove").map(str::to_string);
         cx.spawn(async move |w, cx| {
             let got = cx.background_executor().spawn(async move { ask(&r2, what, args) }).await;
-            let _ = w.update(cx, |w, cx| { w.inst.list = None; match got { Ok(_) => w.lsp.tools_changed(&r, &[], &w.lsp_tx), Err(e) => w.flash(&e, cx) } w.redraw(OVER.and(STATUS), cx); });
+            let _ = w.update(cx, |w, cx| { w.inst.list = None; match got { Ok(_) => w.lsp.tools_changed(&r, &gone.iter().map(String::as_str).collect::<Vec<_>>(), &w.lsp_tx), Err(e) => w.flash(&e, cx) } w.redraw(OVER.and(STATUS), cx); });
         }).detach();
     }
     /// Settings → Languages & Tools.
