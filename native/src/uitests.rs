@@ -8844,7 +8844,10 @@ fn redraws_do_not_copy_tabs_or_look_for_servers(cx: &mut TestAppContext) {
     assert_eq!(crate::core::lsp_recipes::LOOKED.with(|c| c.get()), n0, "General looks for no language server");
     click(cx, h, "set-tab-lsp");
     for _ in 0..10 { frame(cx, h); }
-    assert!(crate::core::lsp_recipes::LOOKED.with(|c| c.get()) - n0 <= 4, "once per language, not per redraw");
+    let n1 = crate::core::lsp_recipes::LOOKED.with(|c| c.get()); let groups = crate::core::lsp_recipes::RECIPES.iter().map(|r| r.group).collect::<std::collections::HashSet<_>>().len() as i64;
+    assert!(n1 > n0 && n1 - n0 <= groups, "the page's list: once per language, {} of {groups}", n1 - n0);
+    for _ in 0..10 { frame(cx, h); }
+    assert_eq!(crate::core::lsp_recipes::LOOKED.with(|c| c.get()), n1, "drawn again: nothing is looked for");
 }
 
 // ---------------------------------------------------------------------- 0.8.2: Search Everywhere, Find / Replace in Files
