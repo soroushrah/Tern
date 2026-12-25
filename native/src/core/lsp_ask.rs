@@ -334,12 +334,13 @@ mod tests {
         let till = |f: &dyn Fn(&Reading) -> bool| assert!((0..500).any(|_| { std::thread::sleep(Duration::from_millis(10)); f(&s.reading()) }), "{:?}", s.reading()); let asked = |m: &str| lsp::fake::log(&bin).iter().filter(|l| l["m"] == format!("ask:{m}")).count();
         let say = |k: &str| s.notify("test/send", json!({"method": "$/progress", "params": {"token": "t", "value": {"kind": k, "title": "Indexing"}}})); let reads = || { say("begin"); till(&|r| matches!(r, Reading::Project { what, .. } if !what.is_empty())); };
         let u = lsp::uri_of(&a); let r = json!({"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3}}); let all = json!({"changes": {(u.clone()): [{"range": r, "newText": "near"}]}});
-        std::fs::write(bin.with_file_name("answers.json"), json!({"textDocument/rename": all, "textDocument/references": {"in": [{"wait": 0.4, "value": [{"uri": u, "range": r}]}, [{"uri": u, "range": r}, {"uri": format!("{u}x.php"), "range": r}]]}}).to_string()).unwrap();
+        std::fs::write(bin.with_file_name("answers.json"), json!({"textDocument/rename": all, "textDocument/references": {"in": [{"later": 1.5, "value": [{"uri": u, "range": r}]}, [{"uri": u, "range": r}, {"uri": format!("{u}x.php"), "range": r}]]}}).to_string()).unwrap();
         let go = || rename_by(vec![s.clone()], &a, 1, 0, "near");
         reads(); let s2 = s.clone(); std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); s2.notify("test/send", json!({"method": "$/progress", "params": {"token": "t", "value": {"kind": "end"}}})); });
         let t0 = std::time::Instant::now(); assert!(futures::executor::block_on(go()).is_ok()); assert!(t0.elapsed() >= Duration::from_millis(350), "asked while it read"); assert_eq!(asked("textDocument/rename"), 1);
-        // its usages: the reading ends while it answers
-        reads(); say("end"); let used = futures::executor::block_on(Ask::new(&hub, &root, &a, What::Usages, &tx).places(&Text::new(t.into()), 1, 1, "far")); assert!(matches!(&used, Ok(Found::Places { list, part: false, .. }) if list.len() == 2), "{used:?}");
+        // its usages: the reading ends after it was asked and before it answers
+        reads(); let (s2, b2) = (s.clone(), bin.clone()); std::thread::spawn(move || { lsp::fake::wait(&b2, "the question", |l| l.iter().any(|m| m["m"] == "ask:textDocument/references")); s2.notify("test/send", json!({"method": "$/progress", "params": {"token": "t", "value": {"kind": "end"}}})); });
+        let used = futures::executor::block_on(Ask::new(&hub, &root, &a, What::Usages, &tx).places(&Text::new(t.into()), 1, 1, "far")); assert!(matches!(&used, Ok(Found::Places { list, part: false, .. }) if list.len() == 2), "{used:?}");
         // it never gets ready: said, nothing renamed; the text changed while it waited: the place is not the same any more
         reads(); assert_eq!(futures::executor::block_on(go()), Err("Reading project…".into())); assert_eq!(asked("textDocument/rename"), 1);
         let s2 = s.clone(); let (a2, h) = (a.clone(), go()); std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); s2.sync(&a2, "php", "<?php\n\nfar();\n"); s2.notify("test/send", json!({"method": "$/progress", "params": {"token": "t", "value": {"kind": "end"}}})); });
