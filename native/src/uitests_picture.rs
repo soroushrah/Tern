@@ -86,7 +86,11 @@ fn folder(n: &str) -> std::path::PathBuf { let d = std::env::temp_dir().join(for
 fn save(p: &std::path::Path, w: u32, h: u32) -> String { image::DynamicImage::new_rgb8(w, h).save(p).unwrap(); p.to_string_lossy().to_string() }
 fn here(p: &str) -> bool { pics::is_here(&Key::File(p.into())) }
 fn apics() -> Vec<(String, Bounds<Pixels>)> { let mut v: Vec<(String, Bounds<Pixels>)> = crate::ui::kit::PROBES.with(|p| p.borrow().iter().filter(|(n, _)| n.starts_with("apic:")).map(|(n, b)| (n.to_string(), *b)).collect()); v.sort_by(|a, b| a.1.top().partial_cmp(&b.1.top()).unwrap()); v }
-fn rounds(cx: &mut TestAppContext, h: AnyWindowHandle, n: usize) { for _ in 0..n { cx.run_until_parked(); again(cx, h); std::thread::sleep(std::time::Duration::from_millis(20)); } }
+/// Drawn so many times, and on until nothing is read any more (on a thread of its own: how long that takes is the computer's affair).
+fn rounds(cx: &mut TestAppContext, h: AnyWindowHandle, n: usize) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60); let mut still = 0;
+    while still < n { let busy = pics::BUSY.load(std::sync::atomic::Ordering::SeqCst) > 0; assert!(!busy || std::time::Instant::now() < until, "the pictures are never read"); still = if busy { still.min(n.saturating_sub(3)) } else { still + 1 }; cx.run_until_parked(); again(cx, h); std::thread::sleep(std::time::Duration::from_millis(20)); }
+}
 
 /// A very tall picture in an answer has a largest height, as a drawing has: a file, one written into the answer, one in a
 /// line of text or in a list; code that names a picture stays code.
@@ -134,7 +138,8 @@ fn pictures_out_of_view_are_let_go(cx: &mut TestAppContext) {
     for i in 0..60 { m.push(json!({"kind": "text", "text": format!("line {i}\n\nand more\n\nand more")})); }
     let (h, ws) = open(cx, state(json!(m), json!({}))); let to = |cx: &mut TestAppContext, top: bool| { cx.update(|cx| ws.update(cx, |w, cx| { let s = &w.panes_ui["s"].scroller; s.update(cx, |s, cx| if top { s.scroll_to_item(0, cx) } else { s.scroll_to_end(cx) }); cx.notify(); })); };
     to(cx, true); rounds(cx, h, 15); let (n, b) = pics::held(); assert!(n >= 1 && b > 100_000, "{n} pictures, {b} bytes"); let was = at("pic-0-0");
-    cx.update(|_| pics::let_go_over(0)); assert_eq!(pics::held(), (n, b), "in view: they stay");
+    // (some that passed the view on the way there may go)
+    cx.update(|_| pics::let_go_over(0)); let now = (pics::held(), pics::read()); assert!(now.0.0 >= 1); rounds(cx, h, 6); assert_eq!((pics::held(), pics::read()), now, "in view: they stay, none is read again");
     to(cx, false); rounds(cx, h, 6); cx.update(|_| pics::let_go_over(0)); assert_eq!(pics::held(), (0, 0), "out of view: they go");
     to(cx, true); rounds(cx, h, 15); assert!(pics::held().0 >= 1); assert_eq!(at("pic-0-0"), was);
 }

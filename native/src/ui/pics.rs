@@ -98,7 +98,8 @@ fn later(f: impl FnOnce() -> Got + Send + 'static) {
     let to = TO.get_or_init(|| { let (tx, rx) = std::sync::mpsc::channel::<Job>(); std::thread::spawn(move || for f in rx { f(); }); tx });
     // (a test says itself when: `test_pump`; the last sender let go by this thread would wake a test that is over)
     let told = if cfg!(test) { None } else { super::chat::rows::RICH_READY.with(|r| r.borrow().clone()) };
-    let to_here = GOT.with(|g| g.clone()); let _ = to.send(Box::new(move || came(f(), &to_here, told)));
+    let to_here = GOT.with(|g| g.clone()); #[cfg(test)] BUSY.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _ = to.send(Box::new(move || { came(f(), &to_here, told); #[cfg(test)] BUSY.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); }));
 }
 fn came(g: Got, to: &Inbox, told: Option<futures::channel::mpsc::UnboundedSender<()>>) {
     let new = g.new.is_some(); to.lock().unwrap_or_else(|e| e.into_inner()).push(g);
@@ -252,6 +253,8 @@ fn url_id(url: &str) -> u64 {
     b[..1024].hash(&mut h); b[n - 1024..].hash(&mut h); for i in 1..64 { let at = n / 64 * i; b[at..(at + 32).min(n)].hash(&mut h); }
     h.finish()
 }
+/// Tests: how many are being read or wait for it.
+#[cfg(test)] pub static BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// (tests, measuring) How many are decoded, and their bytes.
 #[cfg(any(test, feature = "measure"))]
 pub fn held() -> (usize, usize) { SHELF.with(|s| { let mut s = s.borrow_mut(); s.take(); let v: Vec<usize> = s.kept.values().chain(s.drawings.values()).map(|k| k.bytes).filter(|b| *b > 0).collect(); (v.len(), v.iter().sum()) }) }
