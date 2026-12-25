@@ -241,7 +241,7 @@ fn a_save_that_waits_for_its_machine_is_named(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&f, cx)));
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.on_remote(remote::RemoteUi::Saved { path: f.clone(), err: Some("No space left on device".into()), text: "full\n".into() }, window, cx))).unwrap();
     wait_for(cx, h, "its text", |cx| { pump(cx); cx.read(|cx| ws.read(cx).editors.docs.get(&f).is_some_and(|d| d.state.read(cx).value() == "full\n")) });
-    clear_probes(); frame(cx, h); assert!(drawn("save-again")); cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&f, cx))); assert_eq!(tabs(cx, &ws), ["a.txt"]); assert!(said(cx, &ws).contains("No space left"));
+    clear_probes(); frame(cx, h); assert!(drawn("save-again")); cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&f, cx))); assert_eq!(tabs(cx, &ws), ["a.txt"]); assert!(said(cx, &ws).contains("No space left"), "{}", said(cx, &ws));
     click(cx, h, "save-again"); wait_for(cx, h, "written there", |cx| { pump(cx); std::fs::read_to_string(&there).unwrap() == "full\n" && cx.read(|cx| ws.read(cx).remote_unsaved(cx) == 0) });
     // an update right after typing waits for the machine's answer; with the machine away it counts the file
     let answered = |cx: &mut TestAppContext| { let n = std::rc::Rc::new(std::cell::Cell::new(None)); let n2 = n.clone(); let t = cx.update(|cx| ws.update(cx, |w, cx| w.saves_answered(cx))); cx.update(|cx| cx.spawn(async move |_| n2.set(Some(t.await))).detach());

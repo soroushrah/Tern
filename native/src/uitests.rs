@@ -4178,6 +4178,7 @@ fn agents_state(name: &str) -> (serde_json::Value, String) {
 /// A worker's turn ends with this answer (what Claude would have written).
 fn finish_turn(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, sid: &str, answer: &str) {
     let (sid, answer) = (sid.to_string(), answer.to_string());
+    cx.run_until_parked(); // (the message that began the turn is written before the turn can end)
     cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| {
         if let Some(s) = w.sess_mut(&sid) { s.convo.msgs.push(crate::core::claude::Msg::Text { text: answer.clone(), streaming: false, open: false }); s.convo.status = crate::core::session::Status::Done; }
         w.team_turn_end(&sid, false, cx);
@@ -4490,7 +4491,7 @@ fn every_turn_end_finishes_its_task(cx: &mut TestAppContext) {
     assert!(mgr_msgs(cx).iter().any(|m| m.contains("Two") && m.contains("stopped")), "the manager hears it");
     // Stop, then a correction: the same task goes on (steering), and ends normally
     let t4 = cx.update(|cx| ws.update(cx, |w, cx| { w.team_deliver("s-w1", cx); w.project().unwrap().team.iter().find(|t| t.id == t3.id).cloned().unwrap() }));
-    assert_eq!(t4.status, "working");
+    assert_eq!(t4.status, "working"); cx.run_until_parked();
     cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s-w1") { s.convo.status = crate::core::session::Status::Done; } w.team_turn_end_ex("s-w1", false, true, cx); w.send("Do it in c.txt instead".into(), Some("s-w1".into()), vec![], cx); w.auto_tick(cx); w.auto_tick(cx); }));
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t3.id).unwrap().status.clone()), "working", "steered: still its task");
     finish_turn(cx, h, &ws, "s-w1", "Used c.txt.");

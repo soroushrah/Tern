@@ -851,7 +851,7 @@ impl Workspace {
                 let jump = self.remote.goto.remove(&path);
                 if self.remote.opening.remove(&path) {
                     match text {
-                        Ok(t) => { let was = remote::base_of(&path); remote::seen(&path, &t); /* (its text is not the one the waiting edits were made on) */ let other = was != remote::base_of(&path); self.editors.views.remove(&path); self.editors.big.remove(&path); let carried = self.editors.carry.remove(&path); self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); w.redraw(CENTER, cx); });
+                        Ok(t) => { let was = remote::base_of(&path); remote::seen(&path, &t); /* (its text is not the one the waiting edits were made on) */ let other = was.is_some() && was != remote::base_of(&path); self.editors.views.remove(&path); self.editors.big.remove(&path); let carried = self.editors.carry.remove(&path); self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); w.redraw(CENTER, cx); });
                             // a refused save of this file: the user's text comes back as unsaved edits, with the question
                             if let Some(mine) = self.remote.refused.remove(&path) { self.editors.set_unsaved(&path, mine, window, cx); self.editors.changed.insert(path.clone()); }
                             else if let Some(mine) = carried { self.editors.set_unsaved(&path, mine, window, cx); if other && self.editors.is_dirty(&path, cx) { self.editors.changed.insert(path.clone()); } }
