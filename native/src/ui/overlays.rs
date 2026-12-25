@@ -45,6 +45,9 @@ pub enum SwRow { Open(usize), Recent(crate::core::recent::RecentProject), OpenFo
 pub struct Overlay { pub kind: String, pub input: Option<Entity<InputState>>, pub tab: String, pub sel: usize, pub hits: Vec<Value>, pub sr: crate::ui::search::Sr, pub include: bool, pub focus: gpui_kit::FocusHandle, pub fixed: bool, pub scope: Option<String>, pub inputs: std::collections::HashMap<String, Entity<InputState>>, pub _subs: Vec<Subscription> }
 
 impl Workspace {
+    /// Before a box over the window takes the keyboard for a field of its own: what has it now has it again when the box goes (`popups`).
+    /// One opened from a menu or from another box: what had it before those.
+    pub fn kb_keep(&mut self, window: &Window, cx: &gpui_kit::App) { if self.kb_before.is_none() || !self.layers_cover { self.kb_before = window.focused(cx).map(|f| f.downgrade()); } }
     pub fn open_overlay(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
         // (0.11.1) Settings opens on what was asked for, never on a search left from before
         if kind == "settings" { if let Some((i, _)) = self.set_search.as_ref() { let i = i.clone(); i.update(cx, |s, cx| s.set_value("", window, cx)); } }
@@ -52,7 +55,7 @@ impl Workspace {
         let (kind, tab) = match kind { "classes" | "files" | "symbols" | "text" | "actions" | "recent" => ("search", kind), k => (k, "all") };
         // (what had the keyboard: Find Action's Edit commands go there)
         if kind == "search" { self.focus_before = window.focused(cx); }
-        if self.overlay.is_none() { self.kb_before = window.focused(cx).map(|f| f.downgrade()); }
+        self.kb_keep(window, cx);
         if kind == "run" { self.task_gone = None; self.load_run_info(cx); }
         // (0.13.0) Switch Project lists Recent too: folders gone are looked for (in the background)
         if kind == "switcher" { self.recent_check_gone(cx); }

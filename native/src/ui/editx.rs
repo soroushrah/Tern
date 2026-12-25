@@ -158,7 +158,7 @@ impl Workspace {
 
     // -------------------------------------------------------------------------------------------- the list popup
     pub(crate) fn open_pick(&mut self, kind: &'static str, title: String, rows: Vec<PickRow>, sel: usize, held: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = cx.focus_handle(); window.focus(&focus, cx);
+        self.kb_keep(window, cx); let focus = cx.focus_handle(); window.focus(&focus, cx);
         let sel = sel.min(rows.len().saturating_sub(1));
         self.editx.pick = Some(Pick { kind, title, rows, sel, held, focus }); self.redraw(OVER, cx);
     }

@@ -1590,13 +1590,14 @@ impl Workspace {
         // Esc must reach it: when what had the keyboard is gone (a closed form, a page), the window has it (looked at
         // once this frame is drawn: a popup with a box of its own has the keyboard by then)
         if self.layers_cover && !was {
+            if self.kb_before.is_none() { self.kb_before = window.focused(cx).map(|f| f.downgrade()); }
             cx.spawn_in(window, async move |w, cx| { let _ = w.update_in(cx, |w, window, cx| if w.layers_cover && let Some(f) = w.wins.root_focus.clone() && !f.contains_focused(window, cx) { window.focus(&f, cx); }); }).detach();
         }
-        // it went and took the keyboard with it: back to what had it before, else to the open file
+        // it went and took the keyboard with it: back to what had it before, else no file has it (a key meant for something else would change it)
         if was && !self.layers_cover {
             cx.spawn_in(window, async move |w, cx| { let _ = w.update_in(cx, |w, window, cx| {
                 let before = w.kb_before.take().and_then(|f| f.upgrade()); if w.layers_cover || w.overlay.is_some() || w.wins.root_focus.as_ref().is_some_and(|f| f.contains_focused(window, cx)) { return }
-                match before { Some(f) => window.focus(&f, cx), None => w.focus_active(window, cx) }
+                if let Some(f) = before.or_else(|| w.wins.root_focus.clone()) { window.focus(&f, cx) }
             }); }).detach();
         }
         v.extend(self.sug_view(&t, window, cx));

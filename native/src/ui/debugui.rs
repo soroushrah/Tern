@@ -546,7 +546,7 @@ impl Workspace {
         let hit = mk("Hit count, e.g. 3 or >= 5", &b.hit, window, cx);
         let log = mk("Log message, e.g. x is {x} (logs instead of stopping)", &b.log, window, cx);
         let f = match focus { "log" => log.clone(), "hit" => hit.clone(), _ => cond.clone() };
-        f.update(cx, |s, cx| s.focus(window, cx));
+        self.kb_keep(window, cx); f.update(cx, |s, cx| s.focus(window, cx));
         for i in [&cond, &hit, &log] { self.dbg.subs.push(cx.subscribe(i, |w: &mut Workspace, _, ev: &InputEvent, cx| if let InputEvent::PressEnter { .. } = ev { w.debug_edit_save(cx); })); }
         self.dbg.edit = Some(BpEdit { path: path.to_string(), line, at, cond, hit, log });
         self.dbg.menu = None; self.redraw(DEBUG.and(CENTER).and(BARS), cx);

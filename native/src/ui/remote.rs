@@ -168,11 +168,10 @@ impl Workspace {
     pub fn open_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = cx.new(|cx| InputState::new(window, cx).placeholder("An ID, or a server's pairing string (tern-pair:…)"));
         let pw = cx.new(|cx| InputState::new(window, cx).placeholder("Password or pairing code (only if needed)").masked(true));
-        id.update(cx, |s, cx| s.focus(window, cx));
-        let ssh = cx.new(|cx| InputState::new(window, cx).placeholder("user@server (or a name from your ~/.ssh/config)"));
+        let first = id.clone(); let ssh = cx.new(|cx| InputState::new(window, cx).placeholder("user@server (or a name from your ~/.ssh/config)"));
         let ssh_pw = cx.new(|cx| InputState::new(window, cx).placeholder("Its SSH password (used once, never kept)").masked(true));
         self.remote.dlg = Some(Dlg { id, pw, target: None, browse: None, err: None, ssh, ssh_pw, ssh_open: false, ssh_busy: false, ssh_need_pw: false, ssh_lines: vec![], cs: None, note: None, pick: false });
-        self.open_overlay("remote", window, cx);
+        self.open_overlay("remote", window, cx); first.update(cx, |s, cx| s.focus(window, cx));
     }
     pub fn remote_connect(&mut self, cx: &mut Context<Self>) {
         let Some(d) = self.remote.dlg.as_ref() else { return };

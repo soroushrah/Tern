@@ -110,6 +110,21 @@ fn the_structure_panel_follows_the_cursor(cx: &mut TestAppContext) {
     // a file without a structure; hidden again
     let t = format!("{}/b.txt", m.root); cx.update_window(m.h, |_, window, cx| m.ws.update(cx, |w, cx| w.open_file(&t, window, cx))).unwrap(); frame(cx, m.h); assert!(!drawn(cx, m.h, "st-row-0") && drawn(cx, m.h, "structure-panel")); click(cx, m.h, "st-close"); assert!(!drawn(cx, m.h, "structure-panel"));
 }
+/// A box opened from the tree gives the keyboard back to the tree, never to the open code file (⌘⌫ would delete a line there); with
+/// nothing to go back to, no file has it.
+#[gpui_kit::test]
+fn a_box_gives_the_keyboard_back_to_what_had_it(cx: &mut TestAppContext) {
+    let _q = turn(); let m = made(cx, "treeback", "jetbrains", false, &[("a.txt", "x\n"), ("b.txt", "y\n")]); let b = format!("{}/b.txt", m.root); let text = m.text(cx);
+    let tree = |cx: &mut TestAppContext| { cx.update_window(m.h, |_, window, cx| { let f = m.ws.read(cx).tree_focus.clone(); window.focus(&f, cx); m.ws.update(cx, |w, _| w.files.sel = vec![b.clone()]); }).unwrap(); frame(cx, m.h); };
+    let has = |cx: &mut TestAppContext| cx.update_window(m.h, |_, window, cx| m.ws.read(cx).tree_focus.is_focused(window)).unwrap(); let shut = |cx: &mut TestAppContext| { frame(cx, m.h); press(cx, m.h, "escape"); frame(cx, m.h); cx.run_until_parked(); frame(cx, m.h); };
+    let boxes: [(&str, fn(&mut crate::ui::shell::Workspace, &str, &mut gpui_kit::Window, &mut gpui_kit::Context<crate::ui::shell::Workspace>)); 5] = [("Move to…", |w, b, window, cx| w.files_open_mover(vec![b.into()], window, cx)), ("New file with Claude", |w, _, window, cx| { let r = w.root(); w.files_ai_new(&r, window, cx) }), ("Find Action", |w, _, window, cx| w.open_overlay("actions", window, cx)), ("Connect", |w, _, window, cx| w.open_remote(window, cx)), ("Model", |w, _, window, cx| w.open_choice("model", "s", window, cx))];
+    for (name, open) in boxes.iter().take(4) { tree(cx); cx.update_window(m.h, |_, window, cx| m.ws.update(cx, |w, cx| open(w, &b, window, cx))).unwrap(); assert!(!has(cx), "{name}"); shut(cx); assert!(has(cx), "{name}: the tree has it again"); }
+    // from a menu of the tree
+    tree(cx); cx.update(|cx| m.ws.update(cx, |w, cx| { w.files.menu = Some((vec![b.clone()], gpui_kit::point(gpui_kit::px(60.), gpui_kit::px(60.)))); cx.notify(); })); frame(cx, m.h); cx.run_until_parked(); cx.update_window(m.h, |_, window, cx| m.ws.update(cx, |w, cx| w.files_open_mover(vec![b.clone()], window, cx))).unwrap(); shut(cx); assert!(has(cx), "from its menu");
+    // what had it is gone meanwhile
+    cx.update_window(m.h, |_, window, cx| { let f = cx.focus_handle(); window.focus(&f, cx); m.ws.update(cx, |w, cx| w.files_open_mover(vec![b.clone()], window, cx)); }).unwrap(); shut(cx); input(cx, m.h, "z"); press(cx, m.h, "cmd-backspace"); assert_eq!(m.text(cx), text);
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "y\n");
+}
 /// The file tree: the same keys act on files (⌘N a new one, F6 move, ⌘⌫ the Trash) in every set.
 #[gpui_kit::test]
 fn the_keys_on_code_act_on_files_in_the_tree(cx: &mut TestAppContext) {

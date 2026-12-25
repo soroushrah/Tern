@@ -36,7 +36,7 @@ impl Workspace {
     pub fn open_choice(&mut self, kind: &'static str, sid: &str, window: &mut Window, cx: &mut Context<Self>) {
         let ph = match kind { "model" => "Choose a model…", "effort" => "How hard should Claude think?", _ => "Resume a conversation…" };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
-        input.update(cx, |s, cx| s.focus(window, cx));
+        self.kb_keep(window, cx); input.update(cx, |s, cx| s.focus(window, cx));
         let sub = cx.subscribe(&input, |w: &mut Workspace, _, ev: &InputEvent, cx| { if let InputEvent::Change = ev { if let Some(c) = w.choice.as_mut() { c.sel = 0; } w.redraw(OVER, cx); } });
         let s = self.sess(sid).cloned();
         let cur_model = s.as_ref().and_then(|s| s.model_pref.clone()).unwrap_or(self.saved.settings.model.clone());

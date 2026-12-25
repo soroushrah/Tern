@@ -348,7 +348,7 @@ impl Workspace {
     pub fn files_open_mover(&mut self, paths: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.root();
         let dirs: Vec<String> = xfer::op(&root, json!({"op": "dirs", "root": root})).ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Move to which folder? Type to filter"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Move to which folder? Type to filter")); self.kb_keep(window, cx);
         input.update(cx, |s, cx| s.focus(window, cx));
         self.files.mover = Some((paths, input, dirs)); self.files.menu = None; self.redraw(OVER, cx);
     }
@@ -418,8 +418,8 @@ impl Workspace {
         let refs: Vec<String> = paths.iter().map(|p| format!("@{}", p.strip_prefix(&format!("{root}/")).unwrap_or(p))).collect();
         self.ask_claude(format!("{} — ", refs.join(" ")), window, cx);
     }
-    fn files_ai_new(&mut self, dir: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("What should the new file do? Claude picks the name and follows the project's style"));
+    pub(crate) fn files_ai_new(&mut self, dir: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("What should the new file do? Claude picks the name and follows the project's style")); self.kb_keep(window, cx);
         input.update(cx, |s, cx| s.focus(window, cx));
         self.files.ai_new = Some((dir.to_string(), input)); self.files.menu = None; self.redraw(OVER, cx);
     }
