@@ -8702,6 +8702,27 @@ fn rename_changes_the_editor_text_and_never_crashes_on_accents(cx: &mut TestAppC
     assert!(dirty, "the editor's change is unsaved, like any edit");
 }
 
+/// A rename that waits until the project is read says so all the while; Esc, Cancel or another rename drops it; and what it changes is
+/// in its own project, also when another one is in front by then.
+#[gpui_kit::test]
+fn a_rename_that_waits_shows_it_and_can_be_dropped(cx: &mut TestAppContext) {
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut st, root) = lsp_proj("rename-waits", &[("a.php", "<?php\nfunction total() {}\n"), ("b.php", "<?php\necho total();\n")]); let (a, b) = (format!("{root}/a.php"), format!("{root}/b.php")); let (o, other) = lsp_proj("rename-other", &[("x.txt", "x\n")]); let mut o = o["projects"][0].clone(); o["id"] = json!("other"); o["sessions"] = json!([]); st["projects"].as_array_mut().unwrap().push(o);
+    let (h, ws) = open(cx, st); let bin = with_fake_lsp(cx, &ws, "rename-waits"); cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&a, window, cx))).unwrap(); frame(cx, h); frame(cx, h);
+    wait_for(cx, h, "the open file in the server", |_| crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/didOpen"));
+    let srv = cx.read(|cx| ws.read(cx).lsp.running(&root).into_iter().next().unwrap().1); let say = |k: &str, p: u32| srv.notify("test/send", json!({"method": "$/progress", "params": {"token": "t", "value": {"kind": k, "title": "Indexing", "percentage": p}}})); let words = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).toast.as_ref().map(|t| t.to_string())).unwrap_or_default();
+    let read = |cx: &mut TestAppContext, p: u32| { say(if p < 100 { "begin" } else { "end" }, p); wait_for(cx, h, "heard", |_| srv.reading().words() == (p < 100).then(|| format!("Reading project… {p} %"))); };
+    let go = |cx: &mut TestAppContext, name: &str| { caret_to(cx, h, &ws, &a, 18); press(cx, h, "shift-f6"); let n = name.to_string(); cx.update_window(h, |_, window, cx| { let i = ws.read(cx).overlay.as_ref().and_then(|o| o.input.clone()).unwrap(); i.update(cx, |s, cx| s.set_value(n, window, cx)); }).unwrap(); click(cx, h, "ov-ok"); };
+    let kept = |cx: &mut TestAppContext| { for _ in 0..10 { std::thread::sleep(std::time::Duration::from_millis(20)); cx.executor().advance_clock(std::time::Duration::from_secs(1)); cx.run_until_parked(); frame(cx, h); } ed(cx, &ws, &a).contains("total") && std::fs::read_to_string(&b).unwrap().contains("total") };
+    for by in ["escape", "cancel"] {
+        read(cx, 12); go(cx, "sum"); assert_eq!(words(cx), "Rename waits: Reading project… 12 %"); cx.executor().advance_clock(std::time::Duration::from_secs(20)); cx.run_until_parked(); assert_eq!(words(cx), "Rename waits: Reading project… 12 %", "it stays");
+        if by == "escape" { press(cx, h, "escape"); } else { clear_probes(); frame(cx, h); click(cx, h, "toast-undo"); } assert_eq!(words(cx), "", "{by}"); read(cx, 100); assert!(kept(cx), "{by}"); assert_eq!(words(cx), "", "{by}");
+    }
+    // another one instead, and the other project comes to the front before the first is read
+    read(cx, 12); go(cx, "first"); go(cx, "second"); cx.update(|cx| ws.update(cx, |w, cx| { w.saved.active_id = Some("other".into()); assert_eq!(w.root(), other); cx.notify(); })); read(cx, 100);
+    wait_for(cx, h, "renamed", |_| std::fs::read_to_string(&b).unwrap() == "<?php\necho second();\n"); wait_for(cx, h, "its words", |cx| words(cx).starts_with("Renamed (")); let of = cx.read(|cx| match &ws.read(cx).toast_undo { Some(crate::ui::shell::Undo::Edit { root, .. }) => root.clone(), x => format!("{x:?}") }); assert_eq!(of, root);
+    assert!(ed(cx, &ws, &a).contains("function second()")); drop(srv); for r in [root.as_str(), other.as_str()] { let _ = std::fs::remove_dir_all(r); } let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}
 /// (0.18.2) A project that comes to the front starts the helpers of its languages, in the folders their manifests are in: before a
 /// file is opened, and once.
 #[gpui_kit::test]

@@ -41,6 +41,8 @@ pub struct LangUi {
     mem_pending: bool,
     /// edits a language server asked for (`workspace/applyEdit`), made at the next frame (the editors need the window)
     pub edits: Vec<HelperEdit>,
+    /// (0.18.2) the rename under way (`do_rename`), and how many there were
+    pub renaming: Option<u64>, pub renames: u64,
     /// (0.18.2) the project whose helpers were started when it was opened (`engines_tick`)
     pub opened: String,
     /// (0.18.2) pages and files a helper asks to show
@@ -495,7 +497,10 @@ impl Workspace {
     pub fn edit_project(&mut self, edit: &Value, said: &str, window: &mut Window, cx: &mut Context<Self>, done: impl FnOnce(Result<usize, String>, &mut Self, &mut Context<Self>) + 'static) -> usize {
         // (0.9.1 review) edits made for an older text than the editor's would corrupt the file: none is applied
         if !self.lsp_edit_fits(edit, cx) { self.flash(lsp::STALE_EDIT, cx); done(Err(lsp::STALE_EDIT.into()), self, cx); return 0 }
-        let plan = lsp_edit::plan(edit).there(&|f| self.editors.docs.contains_key(f)); let root = self.root();
+        let plan = lsp_edit::plan(edit).there(&|f| self.editors.docs.contains_key(f));
+        // (another project may be in front by now: the one that has all these files)
+        let root = { let all: Vec<&str> = plan.texts.iter().map(|x| &x.0).chain(plan.paths()).map(String::as_str).collect(); let has = |r: &String| { let pre = format!("{}/", r.trim_end_matches('/')); all.iter().all(|f| f.starts_with(&pre)) }; let front = self.root();
+            if has(&front) { front } else { self.saved.projects.iter().map(|p| &p.root).filter(|r| has(r)).max_by_key(|r| r.len()).cloned().unwrap_or(front) } };
         let (open, far): (Vec<_>, Vec<_>) = plan.texts.into_iter().partition(|(f, _)| self.editors.docs.contains_key(f));
         let mut n = 0; let mut mine: Vec<(String, String, String)> = vec![]; let text = |w: &Self, f: &str, cx: &Context<Self>| w.editors.docs.get(f).map(|d| d.state.read(cx).text().to_string()).unwrap_or_default();
         for (f, e) in open { let was = text(self, &f, cx); n += self.edit_buffer(&f, &e, window, cx); let now = text(self, &f, cx); mine.push((f, was, now)); }

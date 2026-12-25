@@ -417,15 +417,33 @@ impl Workspace {
         // the server knows every open file's text as shown (it computes positions on it)
         let open: Vec<_> = self.editors.docs.iter().filter_map(|(p, d)| crate::core::lsp::lang_info(p).filter(|i| i.group == info.group).map(|i| (p.clone(), i.lang_id, crate::ui::lspui::text_now(d.state.read(cx).text())))).collect();
         // (it waits until they have read the project: half a rename breaks the code)
-        if let Some(t) = main.reading().words() { self.flash(&t, cx); }
+        self.lang.renames += 1; let id = self.lang.renames; self.lang.renaming = Some(id); self.rename_waits(id, main, cx);
         let (hub, tx) = (self.lsp.clone(), self.lsp_tx.clone());
         cx.spawn_in(window, async move |w, cx| {
             let r = cx.background_executor().spawn(async move { crate::core::lsp_ask::rename(&hub, &root, &path, line, ch, &new_name, &open, &tx).await }).await;
             let _ = w.update_in(cx, |w, window, cx| {
+                if w.lang.renaming != Some(id) { return } w.rename_drop(cx);
                 let v = match r { Ok(v) => v, Err(e) => { w.flash(&e, cx); return } };
                 // open files in their editors, the others (and the files it renames) where the project is: one Undo for all
                 w.edit_project(&v, "Renamed", window, cx, |_, _, _| {});
             });
         }).detach();
+    }
+    /// The message of a rename under way, as long as it waits (one that takes a moment only has none).
+    fn rename_waits(&mut self, id: u64, main: std::sync::Arc<crate::core::lsp::Server>, cx: &mut Context<Self>) {
+        let mut now = main.reading().words().is_some();
+        cx.spawn(async move |w, cx| loop {
+            if now { let Ok(true) = w.update(cx, |w, cx| {
+                if w.lang.renaming != Some(id) { return false }
+                let t = main.reading().words().map_or("Renaming…".to_string(), |x| format!("Rename waits: {x}")); let ours = w.toast_undo == Some(crate::ui::shell::Undo::Renaming);
+                if w.toast.is_none() || ours && w.toast.as_ref().is_some_and(|x| x.as_ref() != t) { w.flash_for(&t, 120, cx); w.toast_undo = Some(crate::ui::shell::Undo::Renaming); } true
+            }) else { return }; }
+            now = true; cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
+        }).detach();
+    }
+    /// A rename that waits is dropped, with its message (Esc, Cancel, another one; or it is done). Whether there was one.
+    pub(crate) fn rename_drop(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.lang.renaming.take().is_none() { return false }
+        if self.toast_undo == Some(crate::ui::shell::Undo::Renaming) { self.toast = None; self.toast_undo = None; cx.notify(); } true
     }
 }

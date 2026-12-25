@@ -212,6 +212,8 @@ pub async fn rename(hub: &Arc<Hub>, root: &str, path: &str, line: u32, col: u32,
     for s in first.into_iter().map(|x| x.1).chain([Soon::Now(main)]).chain(more.into_iter().map(|x| x.1)) {
         let Some(s) = s.get().await else { continue };
         while s.reading() == Reading::Starting && !s.over() && std::time::Instant::now() < end { after(Duration::from_millis(50)).await.ok(); }
+        // (without what it knows the others would rename a part)
+        if s.reading() == Reading::Starting && !s.over() { return Err(format!("{}: Starting…", s.label)) }
         if !s.can("renameProvider") { continue }
         for (p, id, t) in open { if !s.sync(p, id, t) { return Err(lsp::STALE_ASK.into()) } }
         engines.push(s);
@@ -353,6 +355,17 @@ mod tests {
     }
     /// The second engine of a language (Python's ty) that only starts while a rename or usages are asked for is waited for: without it
     /// both would be told as whole with its places missing.
+    #[test]
+    fn a_rename_without_an_engine_that_still_starts_is_none() {
+        use std::sync::atomic::Ordering;
+        let bin = lsp::fake::server("slow"); let dir = std::fs::canonicalize(bin.parent().unwrap()).unwrap().join("proj"); std::fs::create_dir_all(&dir).unwrap(); let root = dir.to_string_lossy().to_string(); let a = format!("{root}/a.py"); let t = "far()\n"; std::fs::write(&a, t).unwrap();
+        super::super::lsp_recipes::set_in_use(&root, "py", Some("pyrefly")); super::super::lsp_recipes::set_in_use(&root, "ty", Some("ty"));
+        let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(bin.clone()); let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let s = (0..500).find_map(|_| { std::thread::sleep(Duration::from_millis(10)); hub.server(&root, &a, &tx) }).unwrap(); s.sync(&a, "py", t); s.notify("test/err", json!({"line": " INFO Populated all files in the workspace"}));
+        assert!((0..500).any(|_| { std::thread::sleep(Duration::from_millis(10)); s.reading() == Reading::Ready })); hub.stop_key(&super::super::lsp_project::name(&root, &root, "ty")); hub.test_pause.store(4000, Ordering::Relaxed);
+        let r = futures::executor::block_on(rename(&hub, &root, &a, 0, 1, "near", &[(a.clone(), "python", Text::new(t.into()))], &tx)); assert_eq!(r, Err("ty: Starting…".into())); assert!(!lsp::fake::log(&bin).iter().any(|l| l["m"] == "textDocument/rename"));
+        hub.stop_root(None); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
     #[test]
     fn an_engine_that_starts_is_not_left_out() {
         use std::sync::atomic::Ordering;

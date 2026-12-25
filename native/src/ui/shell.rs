@@ -28,7 +28,9 @@ impl gpui_kit::Global for WsHandle {}
 /// (Replace: a Replace in Files where the project is: its folder and the token to put the files back)
 pub enum Undo { Trash, /** (0.18.2) a helper's changes in several files (`edit_project`): what is undone where the project is, and the open editors' texts (path, before, after) */ Edit { root: String, token: Option<u64>, open: Vec<(String, String, String)> }, /** (Review's revert: the file, its text before, and what the revert left, which is all that is put back over) */ Restore(String, String, String), Draft(String, String), Replace(String, u64),
     /// (0.9.1) a download is there (this file or folder): the message offers Show in Finder and Open instead of Undo
-    Downloaded(String) }
+    Downloaded(String),
+    /// (0.18.2) a rename waits until the project is read: Cancel
+    Renaming }
 pub fn ws_of(cx: &App) -> Option<gpui_kit::Entity<Workspace>> { cx.try_global::<WsHandle>().and_then(|h| h.0.upgrade()) }
 pub fn with_ws(cx: &mut App, f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) {
     // deferred: a menu action can arrive while the window is being updated (it cannot be updated again from inside)
@@ -1005,13 +1007,14 @@ impl Workspace {
             .when_some(lang, |d, l| d.child(format!("Ln {line}, Col {col}")).child("UTF-8").child(l))
             .when_some(self.toast.clone().filter(|_| self.wins.layer == crate::ui::wins::MAIN || self.wins.get(self.wins.layer).is_none()), |d, x| d.child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.green).child(x)))
             .when(self.toast.is_some(), |d| d.children(match &self.toast_undo { Some(Undo::Downloaded(p)) => self.download_toast_buttons(t, p, cx), _ => vec![] }))
-            .when(self.toast.is_some() && self.toast_undo.as_ref().is_some_and(|u| !matches!(u, Undo::Downloaded(_))), |d| d.child(div().id("toast-undo").relative().child(probe("toast-undo")).cursor_pointer().px(px(8.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(12.)).child("Undo")
+            .when(self.toast.is_some() && self.toast_undo.as_ref().is_some_and(|u| !matches!(u, Undo::Downloaded(_))), |d| d.child(div().id("toast-undo").relative().child(probe("toast-undo")).cursor_pointer().px(px(8.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(12.)).child(if self.toast_undo == Some(Undo::Renaming) { "Cancel" } else { "Undo" })
                 .on_click(cx.listener(|w, _, window, cx| { w.toast = None; match w.toast_undo.take() {
                     Some(Undo::Trash) => w.files_undo(cx),
                     Some(Undo::Restore(path, text, left)) => { match if std::fs::read_to_string(&path).is_ok_and(|t| t == left) { crate::core::fsx::write_file(&path, &text) } else { Err("The file changed since: not put back".into()) } { Ok(()) => { w.refresh_git(); w.reload_clean(cx); w.review_nonce += 1; w.flash("Put back", cx); } Err(e) => w.flash(&e, cx) } }
                     Some(Undo::Draft(sid, text)) => { w.set_text(&sid, &text, window, cx); }
                     Some(Undo::Replace(root, token)) => w.find_undo(root, token, window, cx),
                     Some(Undo::Edit { root, token, open }) => w.edit_undo(root, token, open, window, cx),
+                    Some(Undo::Renaming) => { w.rename_drop(cx); }
                     Some(Undo::Downloaded(_)) | None => {}
                 } }))))
             .into_any_element()
@@ -1482,7 +1485,7 @@ impl Workspace {
             .on_modifiers_changed(cx.listener(|w, e: &gpui_kit::ModifiersChangedEvent, window, cx| { w.keys_modifiers(&e.modifiers); w.term_link_keys(e.modifiers.platform, window, cx); w.shift_tap(&e.modifiers, window, cx) }))
             .capture_key_down(cx.listener(|w, _: &gpui_kit::KeyDownEvent, _, _| w.shift_typed()))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ChatFind, window, cx| { w.act_in(window, cx); { if let Some(s) = w.project().and_then(|p| p.active_session.clone()) { w.open_find(&s, window, cx); } }; }))
-            .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, window, cx| { w.act_in(window, cx); { if w.dd.take().is_some() { cx.notify(); } else if w.overlay.is_some() && w.db.confirm.is_some() { w.db_confirm_cancel(); cx.notify(); } else if w.chat.sess_menu.take().is_some() | w.proj_menu.take().is_some() | w.wins.tab_menu.take().is_some() | w.opener.pop.take().is_some() { cx.notify(); } else if let Some(s) = w.proj_rename.as_ref().map(|x| x.0.clone()) { w.finish_proj_rename(&s, None, cx); } else if let Some(s) = w.term_rename.as_ref().map(|x| x.0.clone()) { w.finish_term_rename(&s, None, cx); } else if let Some(s) = w.chat.sess_rename.as_ref().map(|x| x.0.clone()) { w.finish_rename(&s, None, cx); } else if w.popup.is_some() { w.popup = None; cx.notify(); } else if w.overlay.is_some() { w.overlay = None; cx.notify(); } else if w.ask_pop.take().is_some() { cx.notify(); } else if !w.editx_escape(cx) { cx.propagate(); } }; }))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, window, cx| { w.act_in(window, cx); { if w.dd.take().is_some() { cx.notify(); } else if w.overlay.is_some() && w.db.confirm.is_some() { w.db_confirm_cancel(); cx.notify(); } else if w.chat.sess_menu.take().is_some() | w.proj_menu.take().is_some() | w.wins.tab_menu.take().is_some() | w.opener.pop.take().is_some() { cx.notify(); } else if let Some(s) = w.proj_rename.as_ref().map(|x| x.0.clone()) { w.finish_proj_rename(&s, None, cx); } else if let Some(s) = w.term_rename.as_ref().map(|x| x.0.clone()) { w.finish_term_rename(&s, None, cx); } else if let Some(s) = w.chat.sess_rename.as_ref().map(|x| x.0.clone()) { w.finish_rename(&s, None, cx); } else if w.popup.is_some() { w.popup = None; cx.notify(); } else if w.overlay.is_some() { w.overlay = None; cx.notify(); } else if w.ask_pop.take().is_some() { cx.notify(); } else if !w.rename_drop(cx) && !w.editx_escape(cx) { cx.propagate(); } }; }))
     }
     /// (0.12.0) The popups, cards and menus over a window (drawn by the window in use).
     pub fn layers(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {

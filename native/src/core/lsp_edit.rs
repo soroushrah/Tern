@@ -53,7 +53,7 @@ impl Plan {
         self.files = new; for f in old { if let FileOp::Create { path, edits, .. } = f { if !edits.is_empty() { match self.texts.iter_mut().find(|x| x.0 == path) { Some(x) => x.1.extend(edits), None => self.texts.push((path, edits)) } } } }
         self
     }
-    fn paths(&self) -> Vec<&String> { self.files.iter().flat_map(|f| match f { FileOp::Create { path, .. } | FileOp::Delete { path, .. } => vec![path], FileOp::Rename { from, to, .. } => vec![from, to] }).collect() }
+    pub fn paths(&self) -> Vec<&String> { self.files.iter().flat_map(|f| match f { FileOp::Create { path, .. } | FileOp::Delete { path, .. } => vec![path], FileOp::Rename { from, to, .. } => vec![from, to] }).collect() }
     /// The same with every path changed.
     fn map(&self, f: &dyn Fn(&str) -> String) -> Plan {
         Plan { texts: self.texts.iter().map(|(p, e)| (f(p), e.clone())).collect(), files: self.files.iter().map(|x| match x { FileOp::Create { path, text, over, skip, edits } => FileOp::Create { path: f(path), text: text.clone(), over: *over, skip: *skip, edits: edits.clone() }, FileOp::Rename { from, to, over, skip } => FileOp::Rename { from: f(from), to: f(to), over: *over, skip: *skip }, FileOp::Delete { path, all, skip } => FileOp::Delete { path: f(path), all: *all, skip: *skip } }).collect() }
