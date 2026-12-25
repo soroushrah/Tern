@@ -27,7 +27,11 @@ pub enum Goes { Link(String), Found(Found) }
 pub enum Then { Go, Peek, /** Go to Super: asked for in its own way */ Super, /** Safe Delete, with its usages */ Delete, /** Copy Reference: the name of what is there */ Name }
 struct Now { id: u64, path: String, st: WeakEntity<EditorState>, /** the name, the cursor, the text's length: anything else calls it off */ at: usize, cur: Range<usize>, len: usize, say: String, shown: bool, _task: Task<()>, _late: Task<()>, _watch: Subscription }
 #[derive(Default)]
-pub struct GoUi { now: Option<Now>, next: u64, pub seen: Arc<Mutex<Option<Seen>>> }
+pub struct GoUi { now: Option<Now>, next: u64, pub seen: Arc<Mutex<Option<Seen>>>,
+    /// how many more seconds `offers_tick` looks, and what it looked at: the file in front, the helpers there are, what is known of them
+    pub look: u8, looked: (Option<String>, usize, usize), #[cfg(test)] pub looks: usize }
+/// For how many seconds after a helper said something its commands are looked at (it hears of the open file a moment later).
+pub const LOOK: u8 = 3;
 /// The card comes after this long (most answers are there before), and the engine is asked again this often while it reads.
 const CARD: Duration = Duration::from_millis(250);
 const AGAIN: Duration = Duration::from_millis(400);
@@ -160,9 +164,13 @@ impl Workspace {
         if up.iter().any(|s| s.reading() == crate::core::lsp::Reading::Starting || s.can(cap)) { return true }
         up.is_empty() && !matches!(self.lsp_status.get(&self.lsp.key_of(&root, info.group, path)).map(|x| &x.1), Some(lsp::Status::Missing(_) | lsp::Status::Off | lsp::Status::Error(_)))
     }
-    /// The commands of the menu bar that do nothing in the file in front (looked at once a second): shown as not available.
-    pub(crate) fn offers_tick(&self, cx: &mut Context<Self>) {
-        let path = self.active_editor().map(|x| x.0); let off: Vec<&'static str> = ASKED.iter().copied().filter(|id| path.as_ref().is_some_and(|p| !self.offers(id, p))).collect();
+    /// The commands of the menu bar that do nothing in the file in front: shown as not available. Asked for once a second, and looked at
+    /// only when another file is in front, or a helper came, went or said something (`on_lsp`).
+    pub(crate) fn offers_tick(&mut self, cx: &mut Context<Self>) {
+        let front = self.project().and_then(|p| p.active.as_deref()).filter(|p| self.editors.docs.contains_key(*p) && !self.editors.views.contains_key(*p)); let (here, known) = (self.lsp.servers.lock().unwrap().len(), self.lsp_status.len());
+        if front != self.go.looked.0.as_deref() || (here, known) != (self.go.looked.1, self.go.looked.2) { self.go.looked = (front.map(str::to_string), here, known); self.go.look = LOOK; }
+        if self.go.look == 0 { return } self.go.look -= 1; #[cfg(test)] { self.go.looks += 1; }
+        let path = self.go.looked.0.clone(); let off: Vec<&'static str> = ASKED.iter().copied().filter(|id| path.as_ref().is_some_and(|p| !self.offers(id, p))).collect();
         let mut now = OFF.lock().unwrap(); if *now != off { *now = off; drop(now); cx.set_menus(crate::app::menus()); }
     }
 }

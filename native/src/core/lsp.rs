@@ -77,7 +77,7 @@ pub enum Status { Starting, Running, Missing(String), Error(String), Stopped,
 pub enum Event { Diagnostics(String, Vec<lsp_types::Diagnostic>), Status(String, String, Status), ApplyEdit(Value, Reply),
     /// (0.18.2) a page or a file a server asks to show (`window/showDocument`'s params)
     Show(Value, Reply),
-    /// how far it is with the project changed (`Hub::reading`)
+    /// how far it is with the project (`Hub::reading`), or what it can do, changed
     Reading,
     /// it said something (`Hub::message`)
     Said(u64),
@@ -1148,7 +1148,7 @@ impl Hub {
             "window/showDocument" => { let _ = tx.unbounded_send(Event::Show(p.clone(), reply(json!({"success": false})))); return }
             "window/showMessageRequest" => { let c: Vec<String> = p["actions"].as_array().into_iter().flatten().filter_map(|a| a["title"].as_str().map(str::to_string)).take(8).collect(); return self.heard(key, s.label, p["type"].as_u64().unwrap_or(3).clamp(1, 3) as u8, p["message"].as_str().unwrap_or(""), c, Some(reply(Value::Null)), tx) }
             "window/workDoneProgress/create" => { s.progress.lock().unwrap().announced(&p["token"]); Value::Null }
-            "client/registerCapability" | "client/unregisterCapability" => { super::lsp_state::registered(&mut s.caps.lock().unwrap(), p, method == "client/registerCapability"); if s.can("diagnosticProvider") { self.pull(s, key, tx); } Value::Null }
+            "client/registerCapability" | "client/unregisterCapability" => { super::lsp_state::registered(&mut s.caps.lock().unwrap(), p, method == "client/registerCapability"); if s.can("diagnosticProvider") { self.pull(s, key, tx); } let _ = tx.unbounded_send(Event::Reading); Value::Null }
             "workspace/workspaceFolders" => { let u = format!("file://{}", enc(&s.folder)); json!([{"uri": u, "name": s.folder.rsplit('/').next().unwrap_or("")}]) }
             "workspace/diagnostic/refresh" => { let d: Vec<String> = s.docs.lock().unwrap().keys().cloned().collect(); for u in d { s.pull.due(&u); } Value::Null }
             "workspace/inlayHint/refresh" | "workspace/semanticTokens/refresh" => { let _ = tx.unbounded_send(Event::Refresh(key.to_string(), method.split('/').nth(1).unwrap_or("").to_string())); Value::Null }

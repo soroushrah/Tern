@@ -212,8 +212,8 @@ impl Workspace {
     /// (0.18.2) Another project is in front (opened, or come back to): its languages' helpers start now, not with the first question.
     /// Looked at once a second, after the window is up; all of it runs in the background.
     pub(crate) fn engines_tick(&mut self) {
-        let root = self.project().map(|p| p.root.clone()).unwrap_or_default(); if root == self.lang.opened { return }
-        self.lang.opened = root.clone(); if root.is_empty() { return } self.lang_setup(); self.lsp.open_project(&root, &self.lsp_tx);
+        let root = self.project().map_or("", |p| p.root.as_str()); if root == self.lang.opened { return }
+        let root = root.to_string(); self.lang.opened = root.clone(); if root.is_empty() { return } self.lang_setup(); self.lsp.open_project(&root, &self.lsp_tx);
     }
     /// Attach a newly opened file to its language server (started on first use); without one, ⌘-click uses the symbol reader.
     pub fn attach_lsp(&mut self, path: &str, state: &Entity<EditorState>, cx: &mut Context<Self>) {
@@ -323,6 +323,7 @@ impl Workspace {
         for s in all { if s.incremental() { s.sync(path, info.lang_id, &text); } else { let (p, t) = (path.to_string(), text.clone()); cx.background_executor().spawn(async move { s.sync(&p, info.lang_id, &t); }).detach(); } }
     }
     pub fn on_lsp(&mut self, ev: Event, cx: &mut Context<Self>) {
+        if matches!(ev, Event::Status(..) | Event::Reading) { self.go.look = crate::ui::gotoui::LOOK; }
         match ev {
             Event::Diagnostics(uri, diags) => {
                 let path = lsp::path_of(&uri);
