@@ -362,8 +362,8 @@ fn live_stream_send_now() {
     l.idle(60); l.dump(); l.report();
 }
 
-/// Send now by the interrupt alone (Claude Code 2.1.358 on): a command that runs, just begun or not, goes on in the background and the
-/// messages are read at once, without anything else asked.
+/// Send now by the interrupt alone, just after a command began and later (printed): the messages are read at once, but the command is
+/// ended ("stopped", Claude Code 2.1.358) and not moved to the background. So `Workspace::read_now` asks for the background first.
 #[test]
 #[ignore]
 fn live_stream_send_now_alone() {

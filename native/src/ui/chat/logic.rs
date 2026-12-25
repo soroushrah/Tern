@@ -104,6 +104,8 @@ pub struct Live {
     /// chats whose first message waits for its checkpoint (they count as busy): what is written after it meanwhile, in order (null: Esc
     /// was pressed there), and whether that is to be read at once. Only the message's own writing takes it out, once
     pub first: HashMap<String, (Vec<Value>, bool)>,
+    /// the pictures of messages that wait to be sent again (chat, its text): the queue itself has the words only, which is what is saved
+    pub queue_pics: HashMap<(String, String), Vec<String>>,
     /// Send now under way: the messages it is for, and whether the turn was asked to make way
     pub now: HashMap<String, (HashSet<String>, bool)>,
     /// files for a chat that is not drawn yet
@@ -237,7 +239,7 @@ impl Workspace {
     }
     pub fn close_session(&mut self, sid: &str, cx: &mut Context<Self>) {
         // its open tasks fail: whoever handed them hears it, automation runs waiting on it end
-        self.team_cancel(sid, None, "Its session was closed", cx);
+        self.team_cancel(sid, None, "Its session was closed", cx); self.chat.queue_pics.retain(|k, _| k.0 != sid);
         // a session on another machine: closed there too (other devices no longer get it)
         let cwd = self.cwd_for(sid);
         let left = self.sess(sid).and_then(|s| s.wt.clone()).filter(|w| !w.merged);
@@ -366,7 +368,9 @@ impl Workspace {
         if crate::core::remote::is_remote(&cwd) { let s2 = sid.to_string(); std::thread::spawn(move || { let _ = crate::core::remote::call(&cwd, "sess_note", json!({ "sid": s2, "title": t })); }); }
     }
     pub fn set_color(&mut self, sid: &str, c: &str) { if let Some(s) = self.sess_mut(sid) { s.color = Some(c.to_string()); } }
-    pub fn unqueue(&mut self, sid: &str, i: usize) { if let Some(s) = self.sess_mut(sid) { if i < s.queue.len() { s.queue.remove(i); } } }
+    pub fn unqueue(&mut self, sid: &str, i: usize) { if let Some(s) = self.sess_mut(sid) { if i < s.queue.len() { let t = s.queue.remove(i); self.chat.queue_pics.remove(&(sid.to_string(), t)); } } }
+    /// A message Claude did not read waits to be sent again, with its pictures.
+    fn queue_again(&mut self, sid: &str, text: String, images: Vec<String>) { if !images.is_empty() { self.chat.queue_pics.insert((sid.to_string(), text.clone()), images); } if let Some(s) = self.sess_mut(sid) { s.queue.push(text); } }
 
     // ---------------------------------------------------------------- processes
     pub fn kill(&mut self, sid: &str) {
@@ -437,7 +441,7 @@ impl Workspace {
             let r = match self.chat.first.get_mut(&sid) { Some(f) => { f.0.push(line); Ok(()) } None => self.write_line(&sid, &line) };
             match r {
                 Ok(()) => if let Some(s) = self.sess_mut(&sid) { s.convo.queued.push(session::Queued { text, images, uuid }); },
-                Err(e) => { if let Some(s) = self.sess_mut(&sid) { s.queue.push(text); } self.flash(&e.chars().take(120).collect::<String>(), cx); }
+                Err(e) => { self.queue_again(&sid, text, images); self.flash(&e.chars().take(120).collect::<String>(), cx); }
             }
             cx.notify(); return;
         }
@@ -464,7 +468,7 @@ impl Workspace {
                 // (the turn before was only over now, or its Claude ended: this one begins)
                 if let Some(s) = w.sess_mut(&sid).filter(|s| !is_busy(s)) { s.convo.status = Status::Working; }
                 let r = w.write_line(&sid, &line).and_then(|_| after.iter().try_for_each(|l| if l.is_null() { w.stop(&sid, cx); Ok(()) } else { w.write_line(&sid, l) }));
-                if let Err(e) = r { if let Some(s) = w.sess_mut(&sid) { s.convo.status = Status::Error; for q in std::mem::take(&mut s.convo.queued) { s.queue.push(q.text); } s.convo.msgs.push(Msg::Error { text: e }); } w.check_claude_health(cx); }
+                if let Err(e) = r { for q in w.sess_mut(&sid).map(|s| std::mem::take(&mut s.convo.queued)).unwrap_or_default() { w.queue_again(&sid, q.text, q.images); } if let Some(s) = w.sess_mut(&sid) { s.convo.status = Status::Error; s.convo.msgs.push(Msg::Error { text: e }); } w.check_claude_health(cx); }
                 else if now { w.read_now(&sid, cx); }
                 cx.notify();
             });
@@ -944,10 +948,11 @@ impl Workspace {
                 let planned = self.chat.intentional_stop.remove(&id);
                 // (a message on its way, and what waits behind it, was not given to this Claude: the next one gets it)
                 let first: Option<HashSet<String>> = self.chat.first.get(&id).map(|f| f.0.iter().filter_map(|l| l["uuid"].as_str().map(String::from)).collect());
+                // messages Claude had not taken in yet: kept, to be sent again
+                let mine = |q: &session::Queued| first.as_ref().is_some_and(|f| f.contains(&q.uuid)); let (keep, again): (Vec<_>, Vec<_>) = self.sess_mut(&id).map(|s| std::mem::take(&mut s.convo.queued)).unwrap_or_default().into_iter().partition(mine);
+                for q in again { self.queue_again(&id, q.text, q.images); }
                 if let Some(s) = self.sess_mut(&id) {
-                    s.convo.last_total = 0.0; s.convo.waits.clear();
-                    // messages Claude had not taken in yet: kept, to be sent again
-                    for q in std::mem::take(&mut s.convo.queued) { if first.as_ref().is_some_and(|f| f.contains(&q.uuid)) { s.convo.queued.push(q); } else { s.queue.push(q.text); } }
+                    s.convo.last_total = 0.0; s.convo.waits.clear(); s.convo.queued = keep;
                     if is_busy(s) && !planned && first.is_none() { crashed = true; s.convo.status = Status::Error; s.convo.msgs.push(Msg::Error { text: "Claude stopped unexpectedly. Send another message to resume the conversation.".into() }); }
                 }
                 if crashed { self.team_task_died(&id, "Its Claude stopped unexpectedly (the process ended). Send the task again to redo it.", cx); }
@@ -1088,8 +1093,8 @@ impl Workspace {
         }
         if let Some(next) = s.queue.first().cloned() {
             if let Some(x) = self.sess_mut(sid) { x.queue.remove(0); }
-            let sid = sid.to_string();
-            cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(50)).await; let _ = w.update(cx, |w, cx| w.send(next, Some(sid), vec![], cx)); }).detach();
+            let sid = sid.to_string(); let pics = self.chat.queue_pics.remove(&(sid.clone(), next.clone())).unwrap_or_default();
+            cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(50)).await; let _ = w.update(cx, |w, cx| w.send(next, Some(sid), pics, cx)); }).detach();
         } else { self.maybe_suggest(sid, cx); }
     }
     /// When Claude ends by asking something, offer the likely answer as grey text in the box (→ to use it), like the CLI.

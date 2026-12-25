@@ -1869,18 +1869,23 @@ fn messages_behind_a_checkpoint_go_once_and_in_order(cx: &mut TestAppContext) {
     for way in ["", "exited", "esc", "result"] {
         let (h, ws) = open(cx, state(json!([]), json!({}))); frame(cx, h);
         cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| {
-            w.chat.live.insert("s".into()); w.send("A".into(), Some("s".into()), vec![], cx); w.send("B".into(), Some("s".into()), vec![], cx);
+            w.chat.live.insert("s".into()); w.send("A".into(), Some("s".into()), vec![], cx); w.send("B".into(), Some("s".into()), vec!["data:image/png;base64,iVBORw0KGgo=".into()], cx);
             match way { "exited" => w.on_engine("s".into(), EngineEv::Exited(1), window, cx), "esc" => w.stop("s", cx), "result" => w.on_engine("s".into(), EngineEv::Line(json!({"type":"result","subtype":"success","result":""}).to_string()), window, cx), _ => {} }
             w.send("C".into(), Some("s".into()), vec![], cx); w.send("D".into(), Some("s".into()), vec![], cx);
         })).unwrap();
         wait_for(cx, h, "written", |cx| { cx.executor().advance_clock(std::time::Duration::from_millis(100)); sent(cx, &ws).iter().filter(|v| v["type"] == "user").count() >= 4 });
-        let read = |cx: &mut TestAppContext| -> Vec<String> { sent(cx, &ws).iter().filter(|v| v["type"] == "user").map(|v| v["message"]["content"][0]["text"].as_str().or(v["message"]["content"].as_str()).unwrap_or("").to_string()).collect() };
+        let read = |cx: &mut TestAppContext| -> Vec<String> { sent(cx, &ws).iter().filter(|v| v["type"] == "user").map(|v| v["message"]["content"][0]["text"].as_str().or(v["message"]["content"][1]["text"].as_str()).or(v["message"]["content"].as_str()).unwrap_or("").to_string()).collect() };
         cx.executor().advance_clock(std::time::Duration::from_secs(1)); cx.run_until_parked(); assert_eq!(read(cx), ["A", "B", "C", "D"], "{way}");
         cx.read(|cx| { let w = ws.read(cx); let s = w.sess("s").unwrap(); assert_eq!((s.convo.queued.len(), s.queue.len(), w.chat.first.len()), (3, 0, 0), "{way}"); assert!(way == "result" || matches!(s.convo.msgs.last(), Some(crate::core::claude::Msg::User { text, .. }) if text == "A"), "{way}: no error"); assert!(crate::ui::chat::logic::is_busy(s), "{way}"); });
         // (Esc still counts: a Claude that does not answer it is ended)
         if way == "esc" { cx.executor().advance_clock(std::time::Duration::from_secs(4)); cx.run_until_parked(); assert!(cx.read(|cx| !crate::ui::chat::logic::is_busy(ws.read(cx).sess("s").unwrap()))); }
         // Claude ends now, with none of them read: each is kept once, to be sent again
         cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.on_engine("s".into(), EngineEv::Exited(1), window, cx))).unwrap(); cx.read(|cx| assert_eq!(ws.read(cx).sess("s").unwrap().queue, ["B", "C", "D"], "{way}"));
+        // (with its picture)
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.chat.test_sent.clear(); w.send("E".into(), Some("s".into()), vec![], cx); w.on_engine("s".into(), EngineEv::Line(json!({"type":"result","subtype":"success","result":""}).to_string()), window, cx); })).unwrap();
+        wait_for(cx, h, "sent again", |cx| { cx.executor().advance_clock(std::time::Duration::from_millis(100)); sent(cx, &ws).iter().any(|v| v["type"] == "user" && v.to_string().contains("\"B\"")) }); assert!(sent(cx, &ws).iter().any(|v| v.to_string().contains("\"B\"") && v.to_string().contains("iVBORw0KGgo=")), "{way}"); assert!(cx.read(|cx| ws.read(cx).chat.queue_pics.is_empty()));
+        // (the next round has the same conversation: one window of it at a time)
+        cx.update_window(h, |_, window, _| window.remove_window()).unwrap(); cx.run_until_parked();
     }
 }
 /// Claude ended with a message queued: the next one's turn ends as a turn does (its checkpoint, its task).
