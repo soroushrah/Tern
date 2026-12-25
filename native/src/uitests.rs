@@ -1861,6 +1861,28 @@ fn a_quick_second_message_comes_second(cx: &mut TestAppContext) {
     let q = cx.update(|cx| ws.update(cx, |w, cx| { for t in ["first", "second", "third"] { w.send(t.into(), Some("s".into()), vec![], cx); } w.read_now("s", cx); assert!(w.chat.test_sent.iter().all(|l| !l.contains("second"))); let q = w.sess("s").unwrap().convo.queued[1].uuid.clone(); w.take_back("s", Some(q.clone()), true, cx); q })); wait_for(cx, h, "written", |cx| sent(cx, &ws).iter().any(|v| v["request"]["send_now"] == true));
     let v: Vec<String> = sent(cx, &ws).iter().filter(|v| v["type"] == "user" || v["request"]["send_now"] == true).map(|v| if v["type"] == "user" { v["message"]["content"][0]["text"].as_str().or(v["message"]["content"].as_str()).unwrap_or("").to_string() } else { "now".into() }).collect(); assert_eq!(v, ["first", "second", "now"]); assert!(!sent(cx, &ws).iter().any(|v| v["uuid"] == q.as_str())); assert_eq!(draft(cx, &ws), "third");
 }
+/// What is sent while the checkpoint before a message is made is read after it, each once and in order, also when the Claude from before
+/// ends meanwhile, Esc is pressed, or the turn before is only now over.
+#[gpui_kit::test]
+fn messages_behind_a_checkpoint_go_once_and_in_order(cx: &mut TestAppContext) {
+    use crate::core::engine::EngineEv;
+    for way in ["", "exited", "esc", "result"] {
+        let (h, ws) = open(cx, state(json!([]), json!({}))); frame(cx, h);
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| {
+            w.chat.live.insert("s".into()); w.send("A".into(), Some("s".into()), vec![], cx); w.send("B".into(), Some("s".into()), vec![], cx);
+            match way { "exited" => w.on_engine("s".into(), EngineEv::Exited(1), window, cx), "esc" => w.stop("s", cx), "result" => w.on_engine("s".into(), EngineEv::Line(json!({"type":"result","subtype":"success","result":""}).to_string()), window, cx), _ => {} }
+            w.send("C".into(), Some("s".into()), vec![], cx); w.send("D".into(), Some("s".into()), vec![], cx);
+        })).unwrap();
+        wait_for(cx, h, "written", |cx| { cx.executor().advance_clock(std::time::Duration::from_millis(100)); sent(cx, &ws).iter().filter(|v| v["type"] == "user").count() >= 4 });
+        let read = |cx: &mut TestAppContext| -> Vec<String> { sent(cx, &ws).iter().filter(|v| v["type"] == "user").map(|v| v["message"]["content"][0]["text"].as_str().or(v["message"]["content"].as_str()).unwrap_or("").to_string()).collect() };
+        cx.executor().advance_clock(std::time::Duration::from_secs(1)); cx.run_until_parked(); assert_eq!(read(cx), ["A", "B", "C", "D"], "{way}");
+        cx.read(|cx| { let w = ws.read(cx); let s = w.sess("s").unwrap(); assert_eq!((s.convo.queued.len(), s.queue.len(), w.chat.first.len()), (3, 0, 0), "{way}"); assert!(way == "result" || matches!(s.convo.msgs.last(), Some(crate::core::claude::Msg::User { text, .. }) if text == "A"), "{way}: no error"); assert!(crate::ui::chat::logic::is_busy(s), "{way}"); });
+        // (Esc still counts: a Claude that does not answer it is ended)
+        if way == "esc" { cx.executor().advance_clock(std::time::Duration::from_secs(4)); cx.run_until_parked(); assert!(cx.read(|cx| !crate::ui::chat::logic::is_busy(ws.read(cx).sess("s").unwrap()))); }
+        // Claude ends now, with none of them read: each is kept once, to be sent again
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.on_engine("s".into(), EngineEv::Exited(1), window, cx))).unwrap(); cx.read(|cx| assert_eq!(ws.read(cx).sess("s").unwrap().queue, ["B", "C", "D"], "{way}"));
+    }
+}
 /// Claude ended with a message queued: the next one's turn ends as a turn does (its checkpoint, its task).
 #[gpui_kit::test]
 fn a_claude_that_ended_leaves_nothing_waiting(cx: &mut TestAppContext) {

@@ -261,6 +261,18 @@ fn send_now_waits_for_its_files_and_is_still_now(cx: &mut TestAppContext) {
     wait_for(cx, h, "interrupted for it", |cx| read(cx, ws, |w| w.chat.test_sent.iter().any(|l| l.contains("\"send_now\":true")))); let v = sent(cx, ws); assert_eq!(v.len(), 1); assert!(v[0].0.ends_with("look"));
 }
 
+/// Send now, then the words are changed or the file is taken away: a plain Enter after it only queues.
+#[gpui_kit::test]
+fn send_now_is_over_when_the_message_did_not_go(cx: &mut TestAppContext) {
+    let d = desk(cx, "drop-later", |st, _| st["projects"][0]["sessions"][0]["status"] = json!("working")); let (h, ws, out) = (d.h, &d.ws, &d.out); let g = format!("{out}/data.csv");
+    for typed in [true, false] {
+        change(cx, h, ws, |w, window, cx| { w.chat.test_sent.clear(); w.attach("s", vec![g.clone()], cx); w.set_text("s", "look", window, cx); w.send_now("s", window, cx); assert!(w.panes_ui["s"].hold);
+            if typed { let i = w.panes_ui["s"].input.clone(); i.update(cx, |i, cx| i.set_value("look here", window, cx)); w.panes_ui.get_mut("s").unwrap().hold = false; } else { let id = w.panes_ui["s"].files[0].id; w.detach_file("s", id, cx); w.attach("s", vec![g.clone()], cx); }
+            w.submit("s", window, cx); assert!(w.panes_ui["s"].hold); });
+        wait_for(cx, h, "sent", |cx| !sent(cx, ws).is_empty()); cx.run_until_parked(); assert!(!read(cx, ws, |w| w.chat.test_sent.iter().any(|l| l.contains("send_now")))); assert!(read(cx, ws, |w| w.chat.now.is_empty()));
+        change(cx, h, ws, |w, _, _| w.sess_mut("s").unwrap().convo.queued.clear());
+    }
+}
 /// A web page: what it does not take itself opens in Tern, and only right after it was dropped there.
 #[gpui_kit::test]
 fn a_file_a_web_page_does_not_take_opens(cx: &mut TestAppContext) {

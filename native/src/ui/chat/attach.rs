@@ -122,7 +122,7 @@ impl Workspace {
     pub fn send_box(&mut self, sid: &str, text: String, cx: &mut Context<Self>) -> bool {
         let Some(u) = self.panes_ui.get_mut(sid) else { return false };
         if let Some((n, e)) = u.files.iter().find_map(|f| match &f.st { State::Failed(e) => Some((f.name.clone(), e.clone())), _ => None }) { self.flash(&format!("{n} is not attached: {e}"), cx); return false }
-        if u.files.iter().any(|f| matches!(f.st, State::Busy(_))) { u.hold = true; self.redraw(self.chat_parts(), cx); return false }
+        if u.files.iter().any(|f| matches!(f.st, State::Busy(_))) { u.hold = true; /* (Send now says so after this) */ u.hold_now = false; self.redraw(self.chat_parts(), cx); return false }
         let files: Vec<String> = u.files.drain(..).filter_map(|f| match f.st { State::Ready(p) => Some(p), _ => None }).collect();
         let imgs = std::mem::take(&mut u.imgs); u.hold = false; if !files.is_empty() { self.chat.typed.insert(sid.to_string()); }
         self.mode_used(sid);
