@@ -946,6 +946,8 @@ mod tests {
     fn terns_go_is_a_terminals_only_when_there_is_none() {
         let h = tmp("gohome"); let go = |d: &str| { let p = h.join(d).join("go"); exe(&p); fs::write(&p, format!("#!/bin/sh\necho {d}\n")).unwrap(); p.parent().unwrap().to_path_buf() };
         let (terns, own) = (go("terns"), go("own"));
+        // (an empty folder, not /usr/bin: GitHub's Linux machines have a real Go there)
+        let bare = h.join("bare"); fs::create_dir_all(&bare).unwrap(); let bare = bare.to_string_lossy().to_string();
         let mut env = vec![]; go_for_shells(&mut env, Some(terns.clone()), &format!("/nowhere:{}", own.display())); assert!(env.is_empty(), "theirs is known");
         go_for_shells(&mut env, None, "/nowhere"); assert!(env.is_empty(), "never set up");
         for sh in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
@@ -956,8 +958,8 @@ mod tests {
                     // (sh with no command has no moment after its startup files: what is known of its PATH decides, above)
                     if cmd.is_none() && sh == "/bin/sh" { continue }
                     let home = h.to_string_lossy().to_string();
-                    let mut env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string()), ("HOME".to_string(), home.clone()), ("ZDOTDIR".to_string(), home), ("PS1".to_string(), String::new())];
-                    go_for_shells(&mut env, Some(terns.clone()), "/usr/bin:/bin");
+                    let mut env = vec![("PATH".to_string(), bare.clone()), ("HOME".to_string(), home.clone()), ("ZDOTDIR".to_string(), home), ("PS1".to_string(), String::new())];
+                    go_for_shells(&mut env, Some(terns.clone()), &bare);
                     let args = shell_args(sh, cmd, &mut env);
                     let mut c = std::process::Command::new(sh); c.args(&args); if cmd.is_none() { c.arg("-i"); }
                     let mut p = c.env_clear().envs(env).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().unwrap();
