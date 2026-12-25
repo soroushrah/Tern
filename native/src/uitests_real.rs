@@ -1,14 +1,29 @@
 //! (0.18.2) By hand: Tern's window (off the screen) with the real engines on a real project. `TERN_REAL_WINDOW=steps.json
 //! TERN_SERVERS_DIR=… <test binary> real_engines_in_the_window --ignored`; what each step showed is in `steps.json.out`.
-//! `{root, settings?, steps: [{open: "a.php"} | {at: "text|more"} | {sel: "te|xt mo|re"} | {act: "ExtractMethod"} | {type: "x"} | {press: "enter"} | {list: "label"} | {accept: "label"} | {params: true} |
-//! {run: "GotoDeclaration"} | {rename: "new"} | {problems: true} | {hits: true} | {save: true} | {choose: ["py", "basedpyright"]} | {engines: true} | {wait: ms} | {line: true} | {text: true} | {sh: "cmd"}]}`
+//! `server: {bin, dir, home, servers}`: the project is another machine's: a Tern Server (`cargo build --no-default-features`) with its own home, over the loopback.
+//! `{root, server?, settings?, steps: [{open: "a.php"} | {at: "text|more"} | {sel: "te|xt mo|re"} | {act: "ExtractMethod"} | {type: "x"} | {press: "enter"} | {list: "label"} | {accept: "label"} | {params: true} |
+//! {run: "GotoDeclaration"} | {rename: "new"} | {problems: true} | {hits: true} | {save: true} | {choose: ["py", "basedpyright"]} | {engines: true} | {wait: ms} | {line: true} | {set_up: "golangci-lint"} | {text: true} | {sh: "cmd"}]}`
 use crate::ui::shell::Workspace;
 use crate::uitests::*;
 use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-struct W { h: AnyWindowHandle, ws: Entity<Workspace>, root: String }
+struct W { h: AnyWindowHandle, ws: Entity<Workspace>, root: String, here: String }
+/// A Tern Server of its own, only on 127.0.0.1, that knows this test as its owner's device; it ends with it.
+struct Far { id: String, run: std::process::Child }
+impl Far {
+    fn start(v: &Value) -> Far {
+        use crate::core::remote; unsafe { std::env::set_var("TERN_REMOTE_LOCAL", "1"); }
+        let s = |k: &str| v[k].as_str().unwrap().to_string(); let d = std::path::PathBuf::from(s("dir")); let rd = d.join("remote"); std::fs::create_dir_all(&rd).unwrap(); let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        std::fs::write(d.join("server.json"), json!({"port": port, "hook_port": port, "relays": false, "lan": false, "auto_update": false, "name": "Far"}).to_string()).unwrap();
+        let (id, me) = (remote::auth::secret_key_in(&rd).public().to_string(), remote::my_id()); remote::auth::HostCfg::edit_in(&rd, |c| { c.trust(&me, "Test", 1); for t in c.trusted.iter_mut() { t.role = "owner".into(); } c.enabled = true; c.server = true; });
+        let run = std::process::Command::new(s("bin")).args([crate::core::server::FLAG, "run"]).env_remove("TERN_NATIVE_STATE").env_remove("TERN_NO_ENGINE").env("TERN_SERVER_DIR", &d).env(remote::localengine::ENV, "1").env("HOME", s("home")).env("TERN_SERVERS_DIR", s("servers")).env("TERN_INSTALLS_FILE", d.join("installs.json")).env("TERN_CLAUDE_BIN", "/usr/bin/false")
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::fs::File::create(d.join("err")).unwrap()).spawn().unwrap();
+        remote::set_addr(&id, &format!("127.0.0.1:{port}")); let t = Instant::now(); while !d.join("server.pid").exists() && t.elapsed().as_secs() < 20 { std::thread::sleep(Duration::from_millis(50)); } Far { id, run }
+    }
+}
+impl Drop for Far { fn drop(&mut self) { crate::core::server::stop(self.run.id()); let t = Instant::now(); while t.elapsed().as_secs() < 8 && self.run.try_wait().is_ok_and(|x| x.is_none()) { std::thread::sleep(Duration::from_millis(50)); } let _ = self.run.kill(); let _ = self.run.wait(); } }
 impl W {
     fn path(&self, cx: &mut TestAppContext) -> String { cx.read(|cx| self.ws.read(cx).project().and_then(|p| p.active.clone()).unwrap_or_default()) }
     fn tick(&self, cx: &mut TestAppContext) {
@@ -52,8 +67,9 @@ impl W {
             "engines" => { cx.read(|cx| { let w = self.ws.read(cx); let r = w.lsp.running(&self.root); let kb = crate::core::lsp::memory_of(&r.iter().map(|x| x.1.clone()).collect::<Vec<_>>()); json!({"runs": r.iter().zip(kb).map(|((k, s), m)| json!([k.replace(&self.root, ""), s.label, m.unwrap_or(0) / 1024, s.reading().words()])).collect::<Vec<_>>(), "status": w.lsp_status.iter().map(|(k, v)| json!([k.replace(&self.root, ""), v.0, format!("{:?}", v.1)])).collect::<Vec<_>>()}) }) }
             "running" => { json!({"ms": self.until(cx, secs, |cx| cx.read(|cx| self.ws.read(cx).lsp.running(&self.root).iter().any(|(_, s)| s.label == word && s.reading() != crate::core::lsp::Reading::Starting)))}) }
             "wait" => { let end = Instant::now() + Duration::from_millis(v.as_u64().unwrap_or(0)); while Instant::now() < end { self.tick(cx); } json!(true) }
+            "set_up" => { let r = self.root.clone(); let ask = |v: Value| crate::core::installs::ask(&r, v["do"].as_str().unwrap(), v.clone()); let t = Instant::now(); let _ = ask(json!({"do": "allow", "id": word})); let mut s = ask(json!({"do": "start", "id": word})); while t.elapsed().as_secs() < secs.max(120) && s.as_ref().is_ok_and(|v| v["state"] == "running") { std::thread::sleep(Duration::from_millis(200)); s = ask(json!({"do": "state", "id": word})); } cx.update(|cx| self.ws.update(cx, |w, _| { let tx = w.lsp_tx.clone(); w.lsp.tools_changed(&self.root, &[word], &tx); })); json!({"ms": t.elapsed().as_millis() as u64, "state": format!("{s:?}").chars().take(300).collect::<String>()}) }
             "line" => self.place(cx), "text" => json!(self.text(cx)), "hits" => json!(self.hits(cx)),
-            "sh" => { let o = std::process::Command::new("/bin/sh").args(["-c", word]).current_dir(&self.root).output().unwrap(); json!(String::from_utf8_lossy(&o.stdout).chars().take(3000).collect::<String>()) }
+            "sh" => { let o = std::process::Command::new("/bin/sh").args(["-c", word]).current_dir(&self.here).output().unwrap(); json!(String::from_utf8_lossy(&o.stdout).chars().take(3000).collect::<String>()) }
             x => json!(format!("no such step: {x}")),
         }
     }
@@ -61,9 +77,10 @@ impl W {
 #[gpui_kit::test]
 #[ignore = "by hand: needs real engines and a real project"]
 fn real_engines_in_the_window(cx: &mut TestAppContext) {
-    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner()); let f = std::env::var("TERN_REAL_WINDOW").unwrap(); let q: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap(); let root = std::fs::canonicalize(q["root"].as_str().unwrap()).unwrap().to_string_lossy().to_string();
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner()); let f = std::env::var("TERN_REAL_WINDOW").unwrap(); let q: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap(); let here = std::fs::canonicalize(q["root"].as_str().unwrap()).unwrap().to_string_lossy().to_string();
+    let far = q["server"].is_object().then(|| Far::start(&q["server"])); let root = far.as_ref().map_or(here.clone(), |f| crate::core::remote::join(&f.id, &here));
     let mut st = state(json!([]), json!({})); st["projects"][0]["root"] = json!(root); st["settings"]["autoSave"] = json!(false); if let Some(o) = q["settings"].as_object() { for (k, v) in o { st["settings"][k] = v.clone(); } }
-    let (h, ws) = open(cx, st); cx.executor().allow_parking(); cx.update(|cx| ws.update(cx, |w, _| w.lsp.off.store(false, std::sync::atomic::Ordering::Relaxed))); let w = W { h, ws, root }; let t = Instant::now(); let mut out = vec![];
+    let (h, ws) = open(cx, st); cx.executor().allow_parking(); cx.update(|cx| ws.update(cx, |w, _| w.lsp.off.store(false, std::sync::atomic::Ordering::Relaxed))); let w = W { h, ws, root, here }; let t = Instant::now(); let mut out = vec![];
     for s in q["steps"].as_array().unwrap() { let v = w.step(cx, s); out.push(json!([t.elapsed().as_millis() as u64, s, v])); std::fs::write(format!("{f}.out"), serde_json::to_vec_pretty(&out).unwrap()).unwrap(); }
     cx.update(|cx| w.ws.update(cx, |w, _| w.lsp.stop_root(None))); std::thread::sleep(Duration::from_millis(500));
 }

@@ -7340,6 +7340,12 @@ mod lsp_091_tests {
         let ap: Vec<&serde_json::Value> = l.iter().filter(|m| m["m"] == "applied").collect();
         assert!(ap.iter().all(|m| m["ranged"] == true && m["sent"].as_u64().unwrap() <= 1), "only the edit went to the other machine: {ap:?}");
         assert_eq!(ap[1]["doc"].as_str(), Some(text.as_str()), "the server there has the device's text");
+        // (0.18.2) a rename's files are that machine's files here, also where the answer has them as names (`changes`): an open one is
+        // changed in its editor. As a path of this machine it was written there, at places counted in a text not saved
+        let said = futures::executor::block_on(srv.request("textDocument/rename", serde_json::json!({"textDocument": {"uri": lsp::uri_of(&file)}, "position": {"line": 1, "character": 3}, "newName": "aid"}))).unwrap().unwrap();
+        let plan = crate::core::lsp_edit::plan(&said); assert_eq!(plan.texts.iter().map(|x| (x.0.clone(), x.1.len())).collect::<Vec<_>>(), [(file.clone(), 2)]); assert!(lsp::edit_versions(&said)[0].1.is_some(), "and made for that text: {said}");
+        let here = crate::core::lsp_edit::Plan { texts: vec![(format!("{hp}/app.ts"), plan.texts[0].1.clone())], ..Default::default() };
+        assert!(crate::core::lsp_edit::apply(&root, &here).is_err() && std::fs::read_to_string(d.join("app.ts")).unwrap() == text, "a path that is not that machine's is never written there");
         // (0.9.1 review) an edit lost on the way (the connection dropped): the next sync sends the whole text again, so
         // the server's copy is never left wrong (rename, quick fixes and formatting would corrupt the file)
         let tid = srv.remote().unwrap().1.clone();

@@ -111,7 +111,7 @@ impl Told for Text { fn told(&self) -> (Src<'_>, u64) { (Src::Rope(&self.s.rope)
 
 /// (0.18.2) An answer on its way. Dropped before it came (the next key, a closed box), the server is told that nobody waits
 /// (`$/cancelRequest`), or never asked when the question had not gone out yet.
-pub struct Answer { rx: oneshot::Receiver<Result<Value, String>>, srv: std::sync::Weak<Server>, id: i64 }
+pub struct Answer { rx: oneshot::Receiver<Result<Value, String>>, srv: std::sync::Weak<Server>, id: Arc<AtomicI64> }
 impl Answer {
     /// The answer if it is there (None: not yet).
     pub fn try_recv(&mut self) -> Result<Option<Result<Value, String>>, oneshot::Canceled> { self.rx.try_recv() }
@@ -122,7 +122,7 @@ impl std::future::Future for Answer {
     type Output = Result<Result<Value, String>, oneshot::Canceled>;
     fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> { std::pin::Pin::new(&mut self.rx).poll(cx) }
 }
-impl Drop for Answer { fn drop(&mut self) { if let Some(s) = self.srv.upgrade() { s.cancel(self.id); } } }
+impl Drop for Answer { fn drop(&mut self) { if let Some(s) = self.srv.upgrade() { s.cancel(self.id.load(Ordering::Relaxed)); } } }
 
 pub struct Server {
     /// what goes to it, in order: a thread of its own writes it (0.18.1). A server that does not read yet (starting, or
@@ -136,6 +136,8 @@ pub struct Server {
     remote: Option<(String, String)>,
     next: AtomicI64,
     pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>,
+    /// (0.18.2) the questions on their way, to ask one again that the server dropped (`answered`)
+    again: Mutex<HashMap<i64, Again>>,
     /// what the server was last told about each open file (its version and text then): (0.9.1) an edit goes to it as
     /// the range that changed when it can take that (TextDocumentSyncKind.Incremental), the whole text otherwise
     docs: Mutex<HashMap<String, Doc>>,
@@ -217,13 +219,17 @@ impl Queue {
     /// Nothing can be written any more: nothing is kept.
     fn stop(&self) { *self.list.lock().unwrap() = Queued { ended: true, ..Default::default() }; self.more.notify_one(); }
 }
-impl Drop for Server { fn drop(&mut self) { self.out.end(); self.pull.end(); } }
-/// Change every value that is a file URI (a whole string), wherever it is in a message.
+impl Drop for Server { fn drop(&mut self) {
+    self.out.end(); self.pull.end();
+    // (its end is asked for: an ended program stays in the system's list until then)
+    if let Some(mut c) = self.child.get_mut().unwrap_or_else(|e| e.into_inner()).take() { let _ = c.kill(); std::thread::spawn(move || { let _ = c.wait(); }); }
+} }
+/// Change every file URI (a whole string), wherever it is in a message: also a name in an object (a rename's `changes`).
 fn map_uris(v: Value, f: &dyn Fn(&str) -> Option<String>) -> Value {
     match v {
         Value::String(s) => match f(&s) { Some(n) => Value::String(n), None => Value::String(s) },
         Value::Array(a) => Value::Array(a.into_iter().map(|x| map_uris(x, f)).collect()),
-        Value::Object(o) => Value::Object(o.into_iter().map(|(k, x)| (k, map_uris(x, f))).collect()),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, x)| (f(&k).unwrap_or(k), map_uris(x, f))).collect()),
         x => x,
     }
 }
@@ -351,8 +357,12 @@ pub fn edit_versions(edit: &Value) -> Vec<(String, Option<i64>)> {
     out
 }
 
+/// What an engine says that dropped a question again and again, because the project changes all the time.
+pub const BUSY: &str = "The language helper is busy with changes: try again";
 /// A file, its version and what was asked about it (see `answered`).
 type Asked = (String, i32, &'static str);
+/// A question to ask again: the message, its file's version, how often still, and its number (for who waits).
+struct Again { msg: Value, v: Option<i32>, left: u8, id: Arc<AtomicI64> }
 /// Who waits for an answer.
 type Waiting = Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>;
 // The locks of a server, in the order they are taken: `docs`, `held`, its queue, `pending`, `asked`. Never one while a later one
@@ -388,7 +398,10 @@ impl Server {
         for m in waited { self.send(m); }
     }
     pub fn notify(&self, method: &str, params: Value) { self.say(json!({"jsonrpc": "2.0", "method": method, "params": params})); }
-    pub fn request(&self, method: &str, params: Value) -> Answer { let (id, rx) = self.put(method, params); Answer { rx, srv: self.me.clone(), id } }
+    pub fn request(&self, method: &str, params: Value) -> Answer {
+        let v = self.version_in(&params); let (id, rx) = self.put(method, params, v); Answer { rx, srv: self.me.clone(), id }
+    }
+    fn version_in(&self, params: &Value) -> Option<i32> { params["textDocument"]["uri"].as_str().and_then(|u| self.docs.lock().unwrap().get(u).map(|d| d.version)) }
     /// Ask about a file as it was when `text` was read: the server is told that text first. A newer one is with it already: the
     /// answer would be for another text, nothing is asked.
     pub async fn ask(&self, path: &str, lang_id: &str, text: &Text, method: &str, params: Value) -> Result<Value, String> {
@@ -397,39 +410,48 @@ impl Server {
     }
     /// Nobody waits for this answer any more.
     fn cancel(&self, id: i64) {
-        let w = self.pending.lock().unwrap().remove(&id); if w.is_none() { return } drop(w); self.asked.lock().unwrap().remove(&id);
+        let w = self.pending.lock().unwrap().remove(&id); if w.is_none() { return } drop(w); self.asked.lock().unwrap().remove(&id); self.again.lock().unwrap().remove(&id);
         let unsent = { let mut h = self.held.lock().unwrap(); h.as_mut().is_some_and(|v| { let n = v.len(); v.retain(|m| m["id"].as_i64() != Some(id)); v.len() != n }) };
         if !unsent && !self.out.take_back(id) { self.notify("$/cancelRequest", json!({"id": id})); }
     }
-    fn put(&self, method: &str, params: Value) -> (i64, oneshot::Receiver<Result<Value, String>>) {
-        let id = self.next.fetch_add(1, Ordering::Relaxed); let (tx, rx) = oneshot::channel();
+    fn put(&self, method: &str, params: Value, v: Option<i32>) -> (Arc<AtomicI64>, oneshot::Receiver<Result<Value, String>>) {
+        let id = self.next.fetch_add(1, Ordering::Relaxed); let (tx, rx) = oneshot::channel(); let num = Arc::new(AtomicI64::new(id));
         if let (Some(m), Some(u)) = (EDIT_REQUESTS.iter().find(|m| **m == method), params["textDocument"]["uri"].as_str()) {
-            let v = self.docs.lock().unwrap().get(u).map(|d| d.version);
             if let Some(v) = v { self.asked.lock().unwrap().insert(id, (u.to_string(), v, m)); }
         }
         { let mut p = self.pending.lock().unwrap();
           // (0.18.1) a server that does not answer: the questions nobody waits for any more are forgotten
-          if p.len() >= 256 { p.retain(|_, w| !w.is_canceled()); self.asked.lock().unwrap().retain(|i, _| *i == id || p.contains_key(i)); }
+          if p.len() >= 256 { p.retain(|_, w| !w.is_canceled()); self.asked.lock().unwrap().retain(|i, _| *i == id || p.contains_key(i)); self.again.lock().unwrap().retain(|i, _| p.contains_key(i)); }
           p.insert(id, tx); }
         let m = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        // (a command may have done something already; diagnostics are asked for again where they are read)
+        if !matches!(method, "initialize" | "shutdown" | "workspace/executeCommand" | "textDocument/diagnostic") { self.again.lock().unwrap().insert(id, Again { msg: m.clone(), v, left: 2, id: num.clone() }); }
         if method == "initialize" { self.send(m); } else { self.say(m); }
         // (0.18.1) it ended or was stopped: who asks hears it now (looked at after it waits: an end meanwhile clears it)
         if self.out.over() || self.stopping.load(Ordering::Relaxed) { self.forget(id); }
-        (id, rx)
+        (num, rx)
     }
-    fn forget(&self, id: i64) { let w = self.pending.lock().unwrap().remove(&id); drop(w); self.asked.lock().unwrap().remove(&id); }
+    fn forget(&self, id: i64) { let w = self.pending.lock().unwrap().remove(&id); drop(w); self.asked.lock().unwrap().remove(&id); self.again.lock().unwrap().remove(&id); }
     /// (0.18.1) It ended: nothing waits for it any more, and what was to be sent goes.
     fn let_go(&self) {
         self.pull.end(); self.out.stop(); if let Some(v) = self.held.lock().unwrap().as_mut() { v.clear(); }
         self.nobody_waits();
     }
-    fn nobody_waits(&self) { let w = std::mem::take(&mut *self.pending.lock().unwrap()); drop(w); self.asked.lock().unwrap().clear(); }
+    fn nobody_waits(&self) { let w = std::mem::take(&mut *self.pending.lock().unwrap()); drop(w); self.asked.lock().unwrap().clear(); self.again.lock().unwrap().clear(); }
     /// Its answer to request `id`, for who waits. (0.9.1 review) Edits made for an older text than the editor's are never applied.
     fn answered(srv: &std::sync::Weak<Server>, pending: &Waiting, asked: &Mutex<HashMap<i64, Asked>>, id: i64, m: &Value) {
-        let ctx = asked.lock().unwrap().remove(&id); let w = pending.lock().unwrap().remove(&id); let Some(w) = w else { return };
+        let ctx = asked.lock().unwrap().remove(&id); let w = pending.lock().unwrap().remove(&id); let s = srv.upgrade(); let again = s.as_ref().and_then(|s| s.again.lock().unwrap().remove(&id)); let Some(w) = w else { return };
+        // (dropped because something changed: cancelled, content modified, cancelled by the server. About the same text: asked again)
+        let dropped = matches!(m["error"]["code"].as_i64(), Some(-32802..=-32800));
+        if dropped && let (Some(s), Some(mut a)) = (&s, again) && !w.is_canceled() && !s.stopping.load(Ordering::Relaxed) && a.v == s.version_in(&a.msg["params"]) {
+            if a.left == 0 { let _ = w.send(Err(BUSY.into())); return }
+            let new = s.next.fetch_add(1, Ordering::Relaxed); a.left -= 1; a.msg["id"] = json!(new); a.id.store(new, Ordering::Relaxed); let msg = a.msg.clone();
+            if let Some(c) = ctx { asked.lock().unwrap().insert(new, c); } pending.lock().unwrap().insert(new, w); s.again.lock().unwrap().insert(new, a); s.say(msg);
+            if s.out.over() || s.stopping.load(Ordering::Relaxed) { s.forget(new); } return
+        }
         let r = if m.get("error").is_some() { Err(m["error"]["message"].as_str().unwrap_or("error").to_string()) } else {
             let mut r = m["result"].clone();
-            match ctx { Some((uri, v, method)) => { let now = srv.upgrade().and_then(|s| s.docs.lock().unwrap().get(&uri).map(|d| d.version)); answer_for_version(method, &mut r, &uri, v, now) } None => Ok(r) }
+            match ctx { Some((uri, v, method)) => { let now = s.and_then(|s| s.docs.lock().unwrap().get(&uri).map(|d| d.version)); answer_for_version(method, &mut r, &uri, v, now) } None => Ok(r) }
         };
         let _ = w.send(r);
     }
@@ -513,7 +535,7 @@ impl Server {
     pub fn remote(&self) -> Option<&(String, String)> { self.remote.as_ref() }
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::Relaxed);
-        self.pull.end(); let _ = self.put("shutdown", Value::Null); self.notify("exit", Value::Null);
+        self.pull.end(); let _ = self.put("shutdown", Value::Null, None); self.notify("exit", Value::Null);
         self.kill();
         // (0.18.1) a program behind a script goes on when it hangs, and its output stays open: its end may never come. What is in
         // the queue still goes out (`shutdown`, `exit`)
@@ -567,7 +589,7 @@ pub struct Hub { /** (0.18.2) who waits for a remote project's folder to be know
     /// tests: this program stands in for every language's server (also with `off`)
     #[cfg(test)] pub test_bin: Mutex<Option<PathBuf>>,
     /// tests: so many bytes waiting for a server mean that it hangs (0: as shipped)
-    #[cfg(test)] pub test_most: std::sync::atomic::AtomicUsize,
+    #[cfg(test)] pub test_most: std::sync::atomic::AtomicUsize, #[cfg(test)] test_pause: std::sync::atomic::AtomicUsize,
     /// tests: helpers are looked for and set up in this folder, with this PATH (never the real ones)
     #[cfg(test)] pub test_install: Mutex<Option<(PathBuf, String)>>,
     /// (0.9.1) why a copy of a server was passed over (too old on PATH: Tern uses its own), per server
@@ -832,7 +854,7 @@ impl Hub {
                 let args: Vec<String> = start.args.clone();
                 match super::remote::proc_open(&tid, &folder, &start.bin.to_string_lossy(), &args) {
                     Ok((w, r)) => { let (id, _) = super::remote::split(&root).unwrap(); let host_root = super::remote::host_path(&folder);
-                        me.launch(key.clone(), info, Box::new(w), Box::new(r), None, Some((id.to_string(), tid)), &host_root, start.init, start.settings, &tx); me.start_next_to(&root, &folder, info.group, &tx); }
+                        if me.launch(key.clone(), turn, info, Box::new(w), Box::new(r), None, Some((id.to_string(), tid)), &host_root, start.init, start.settings, &tx).is_none() { give_up(); return } me.start_next_to(&root, &folder, info.group, &tx); }
                     Err(e) => st(Status::Error(e)),
                 }
                 return
@@ -848,7 +870,8 @@ impl Hub {
                 let mut r = BufReader::new(e); let mut l = vec![];
                 loop { l.clear(); match (&mut r).take(64 << 10).read_until(b'\n', &mut l) { Ok(n) if n > 0 => {} _ => return } if let Some(me) = me.upgrade() { me.heard(&key, label, 4, &String::from_utf8_lossy(&l), vec![], None, &tx); } }
             }); }
-            me.launch(key.clone(), info, Box::new(stdin), Box::new(stdout), Some(child), None, &folder, start.init, start.settings, &tx);
+            #[cfg(test)] std::thread::sleep(std::time::Duration::from_millis(me.test_pause.load(Ordering::Relaxed) as u64));
+            if me.launch(key.clone(), turn, info, Box::new(stdin), Box::new(stdout), Some(child), None, &folder, start.init, start.settings, &tx).is_none() { give_up(); return }
             me.start_next_to(&root, &folder, info.group, &tx);
         });
         None
@@ -1004,9 +1027,10 @@ impl Hub {
         let key = self.key_of(root, info.group, path);
         !self.servers.lock().unwrap().contains_key(&key) && matches!(self.status.lock().unwrap().get(&key).map(|x| x.1.clone()), Some(Status::Starting | Status::Installing(_)))
     }
-    /// Talk to a started server: read its messages, initialize it, and keep it.
+    /// Talk to a started server: keep it, read its messages and initialize it. None: its project was closed, or it was started again, while
+    /// it started (`turn`: which start this is): it is ended.
     #[allow(clippy::too_many_arguments)]
-    fn launch(self: &Arc<Self>, key: String, info: Lang, stdin: Box<dyn Write + Send>, stdout: Box<dyn Read + Send>, child: Option<Child>, remote: Option<(String, String)>, root: &str, init: Option<Value>, settings: Value, tx: &UnboundedSender<Event>) -> Arc<Server> {
+    fn launch(self: &Arc<Self>, key: String, turn: u64, info: Lang, stdin: Box<dyn Write + Send>, stdout: Box<dyn Read + Send>, child: Option<Child>, remote: Option<(String, String)>, root: &str, init: Option<Value>, settings: Value, tx: &UnboundedSender<Event>) -> Option<Arc<Server>> {
         let pending: Arc<Waiting> = Default::default();
         let rid = remote.as_ref().map(|r| r.0.clone());
         let pid = child.as_ref().map(|c| c.id());
@@ -1014,7 +1038,7 @@ impl Hub {
         #[cfg(not(test))] let most = 0;
         let out = Queue::new(if most > 0 { most } else { QUEUE_MOST }); Server::writer(out.clone(), stdin, rid.clone());
         let folder = root.trim_end_matches('/').to_string();
-        let srv = Arc::new_cyclic(|me| Server { me: me.clone(), progress: Default::default(), folder, pull: Default::default(), out: out.clone(), held: Mutex::new(Some(vec![])), child: Mutex::new(child), remote, next: AtomicI64::new(1), pending: pending.clone(), docs: Default::default(), lost_seen: Default::default(), asked: Default::default(), label: info.label, stopping: Default::default(), group: info.group, pid, caps: Mutex::new(Value::Null), settings });
+        let srv = Arc::new_cyclic(|me| Server { me: me.clone(), again: Default::default(), progress: Default::default(), folder, pull: Default::default(), out: out.clone(), held: Mutex::new(Some(vec![])), child: Mutex::new(child), remote, next: AtomicI64::new(1), pending: pending.clone(), docs: Default::default(), lost_seen: Default::default(), asked: Default::default(), label: info.label, stopping: Default::default(), group: info.group, pid, caps: Mutex::new(Value::Null), settings });
         // its end is taken in once: its output closed, or it hung (then not on the thread that found out: it holds locks)
         let end: Arc<dyn Fn() + Send + Sync> = { let (me, s, key, tx, once) = (Arc::downgrade(self), Arc::downgrade(&srv), key.clone(), tx.clone(), std::sync::atomic::AtomicBool::new(false)); let label = info.label;
             // (forgotten first: who hears that it ended and asks again gets another one)
@@ -1023,6 +1047,8 @@ impl Hub {
             if let Some(s) = s.upgrade() { s.kill(); }
             end();
         }); })); }
+        // (kept before anything is asked of it or heard from it: who closes the project finds it here, or takes its turn away first)
+        { let starts = self.starts.lock().unwrap(); if starts.get(&key) != Some(&turn) { drop(starts); srv.stop(); srv.let_go(); return None } self.servers.lock().unwrap().insert(key.clone(), srv.clone()); }
         // read the server's messages
         let (s2, tx2, key2, me, asked) = (Arc::downgrade(&srv), tx.clone(), key.clone(), self.clone(), srv.asked.clone());
         std::thread::spawn(move || {
@@ -1072,10 +1098,9 @@ impl Hub {
                 Err(_) => {}
             }
         });
-        self.servers.lock().unwrap().insert(key.clone(), srv.clone());
         // the requests that waited for it
         for w in self.waiting.lock().unwrap().remove(&key).unwrap_or_default() { let _ = w.send(srv.clone()); }
-        srv
+        Some(srv)
     }
     /// Ask for a server's problems from now on (it does not send them by itself).
     fn pull(self: &Arc<Self>, s: &Arc<Server>, key: &str, tx: &UnboundedSender<Event>) { let open = s.docs.lock().unwrap().keys().cloned().collect(); s.pull.start(Arc::downgrade(s), Arc::downgrade(self), asked_key(key), tx.clone(), open); }
@@ -1245,17 +1270,18 @@ impl Hub {
     }
     /// Stop one server (Stop in the status bar's menu): it starts again when a file of its language asks.
     pub fn stop_key(&self, key: &str) {
-        let s = self.servers.lock().unwrap().remove(key);
+        // (one that is being started loses its turn first: it is never kept after this)
+        self.starts.lock().unwrap().remove(key); let s = self.servers.lock().unwrap().remove(key);
         if let Some(s) = s { s.stop(); }
-        self.starts.lock().unwrap().remove(key); self.status.lock().unwrap().remove(key); self.forget_diags(key);
+        self.status.lock().unwrap().remove(key); self.forget_diags(key);
     }
     /// Stop a project's servers (when it closes or sleeps), or all.
     pub fn stop_root(&self, root: Option<&str>) {
         self.forget_lint(root);
-        let gone: Vec<(String, Arc<Server>)> = self.servers.lock().unwrap().extract_if(|k, _| root.is_none_or(|r| k.starts_with(&format!("{r}::")))).collect();
-        for (k, s) in gone { s.stop(); self.status.lock().unwrap().remove(&k); self.forget_diags(&k); }
         // being started or set up: not any more (the start sees it and does not go on)
         self.starts.lock().unwrap().retain(|k, _| !root.is_none_or(|r| k.starts_with(&format!("{r}::"))));
+        let gone: Vec<(String, Arc<Server>)> = self.servers.lock().unwrap().extract_if(|k, _| root.is_none_or(|r| k.starts_with(&format!("{r}::")))).collect();
+        for (k, s) in gone { s.stop(); self.status.lock().unwrap().remove(&k); self.forget_diags(&k); }
         self.status.lock().unwrap().retain(|k, v| !(root.is_none_or(|r| k.starts_with(&format!("{r}::"))) && matches!(v.1, Status::Starting | Status::Installing(_))));
         let mut w = self.waiting.lock().unwrap(); w.retain(|k, _| !root.is_none_or(|r| k.starts_with(&format!("{r}::"))));
     }
@@ -1348,7 +1374,7 @@ while True:
         v = A[meth]; log({'m': 'ask:' + meth, 'params': p, 'doc': docs.get(td.get('uri'))}); ASKED[meth] = ASKED.get(meth, 0) + 1
         if isinstance(v, dict) and 'in' in v: v = v['in'][min(ASKED[meth], len(v['in'])) - 1]
         if isinstance(v, dict) and 'wait' in v: time.sleep(v['wait']); v = v['value']
-        if isinstance(v, dict) and 'fail' in v: send({'jsonrpc': '2.0', 'id': m['id'], 'error': {'code': -32603, 'message': v['fail']}}); continue
+        if isinstance(v, dict) and 'fail' in v: send({'jsonrpc': '2.0', 'id': m['id'], 'error': {'code': v.get('code', -32603), 'message': v['fail']}}); continue
         if isinstance(v, dict) and 'later' in v: threading.Timer(v['later'], send, [{'jsonrpc': '2.0', 'id': m['id'], 'result': v['value']}]).start(); continue
         send({'jsonrpc': '2.0', 'id': m['id'], 'result': v}); continue
     if meth == 'initialize':
@@ -1677,12 +1703,28 @@ mod tests {
     }
     /// The next event that is this one (the others are passed over).
     fn event(rx: &mut futures::channel::mpsc::UnboundedReceiver<Event>, f: impl Fn(&Event) -> bool) -> Option<Event> { for _ in 0..500 { while let Ok(Some(e)) = rx.try_next() { if f(&e) { return Some(e) } } std::thread::sleep(std::time::Duration::from_millis(10)); } None }
+    /// (0.18.2) An engine that dropped a question because something changed meanwhile (Pyrefly at every change on the disk) is asked it again:
+    /// a rename with only the other engine's half was "Renamed". Not when the file itself changed, not for ever, and not after a real error.
+    #[test]
+    fn a_question_the_engine_dropped_is_asked_again() {
+        let (bin, _root, a, _hub, srv, _rx) = stand_in("again", false); srv.sync(&a, "php", "<?php one\n"); let uri = uri_of(&a);
+        let says = |v: Value| std::fs::write(bin.with_file_name("answers.json"), json!({"textDocument/rename": v, "textDocument/hover": v}).to_string()).unwrap(); let dropped = json!({"fail": "Request is canceled due to a change", "code": -32800});
+        let good = json!({"changes": {(uri.clone()): [{"range": {"start": {"line": 0, "character": 6}, "end": {"line": 0, "character": 9}}, "newText": "two"}]}});
+        let ask = |m: &str| futures::executor::block_on(srv.request(m, json!({"textDocument": {"uri": uri}, "position": {"line": 0, "character": 7}, "newName": "two"}))).unwrap(); let asked = |m: &str| fake::log(&bin).iter().filter(|l| l["m"] == format!("ask:{m}")).count();
+        says(json!({"in": [dropped, good]})); let r = ask("textDocument/rename").unwrap(); assert_eq!(edit_versions(&r), [(a.clone(), srv.version_of(&a).map(|v| v as i64))]); assert_eq!(asked("textDocument/rename"), 2);
+        says(json!({"fail": "no", "code": -32603})); assert_eq!(ask("textDocument/hover"), Err("no".into())); assert_eq!(asked("textDocument/hover"), 1, "a real error is said at once");
+        says(dropped.clone()); assert_eq!(ask("textDocument/hover"), Err(BUSY.into())); assert_eq!(asked("textDocument/hover"), 4, "not for ever");
+        // both engines, one of them never answers: nothing is renamed, never a half
+        assert_eq!(futures::executor::block_on(super::super::lsp_ask::rename(vec![srv.clone()], &a, 0, 7, "two")), Err(BUSY.into()));
+        // the file changed since: the question was about another text
+        says(json!({"in": [null, null, null, null, {"wait": 0.4, "value": {"fail": "x", "code": -32801}}, 1]})); let r = srv.request("textDocument/hover", json!({"textDocument": {"uri": uri}})); std::thread::sleep(std::time::Duration::from_millis(100)); srv.sync(&a, "php", "<?php three\n"); assert!(futures::executor::block_on(r).unwrap().is_err()); assert!(srv.pending.lock().unwrap().is_empty());
+    }
     /// (0.18.2) Nobody waits for an answer any more (the next key): the server is told, or never asked when the question had not
     /// gone out. And an older text, sent late by another thread, never takes the place of a newer one.
     #[test]
     fn what_nobody_waits_for_is_cancelled_and_an_older_text_is_not_sent() {
         let (bin, _root, a, hub, srv, _rx) = stand_in("cancel", false);
-        let ask = srv.request("test/never", json!({})); fake::wait(&bin, "the question", |l| l.iter().any(|m| m["m"] == "test/never")); let id = ask.id; drop(ask);
+        let ask = srv.request("test/never", json!({})); fake::wait(&bin, "the question", |l| l.iter().any(|m| m["m"] == "test/never")); let id = ask.id.load(Ordering::Relaxed); drop(ask);
         fake::wait(&bin, "that nobody waits", |l| l.iter().any(|m| m["m"] == "$/cancelRequest" && m["cancel"] == id)); assert!(srv.pending.lock().unwrap().is_empty());
         let old = Text::new("<?php old\n".into()); assert!(srv.sync(&a, "php", "<?php new\n")); let v = srv.version_of(&a);
         assert_eq!(futures::executor::block_on(srv.ask(&a, "php", &old, "textDocument/hover", json!({}))), Err(STALE_ASK.to_string())); assert_eq!(srv.version_of(&a), v, "the newer text stays");
@@ -1983,11 +2025,28 @@ mod changed {
     /// (0.18.2) Many asked for an engine at the same moment: one is started. Stopped and started again while it was looked for: one too.
     #[test]
     fn one_start_of_an_engine_at_a_time() {
-        let bin = fake::server("once"); let dir = std::fs::canonicalize(bin.parent().unwrap()).unwrap(); let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(bin.clone()); let (tx, _rx) = futures::channel::mpsc::unbounded(); let n = 12;
-        for i in 0..n { let r = dir.join(format!("p{i}")); std::fs::create_dir_all(&r).unwrap(); let (root, bar) = (r.to_string_lossy().to_string(), std::sync::Barrier::new(16));
-            std::thread::scope(|s| for k in 0..16 { let (hub, root, bar, tx) = (&hub, &root, &bar, &tx); s.spawn(move || { bar.wait(); if i % 2 == 1 && k == 0 { hub.stop_root(Some(root)); } hub.server(root, &format!("{root}/a.php"), tx); }); }); started(&hub, &root, &format!("{root}/a.php"), &tx).unwrap(); }
-        until("all run", || starts(&dir) >= n); std::thread::sleep(std::time::Duration::from_millis(900)); assert_eq!(starts(&dir), n, "engines started for {n} projects");
-        hub.stop_root(None); let _ = std::fs::remove_dir_all(&dir);
+        for closed in [false, true] {
+            let bin = fake::server(&format!("once-{closed}")); let dir = std::fs::canonicalize(bin.parent().unwrap()).unwrap(); let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(bin.clone()); let (tx, _rx) = futures::channel::mpsc::unbounded(); let n = 8;
+            // (the programs that run, by their name in the list of all)
+            let name = format!("{}/fake-lsp", bin.parent().unwrap().file_name().unwrap().to_string_lossy()); let alive = || String::from_utf8_lossy(&Command::new("/bin/ps").args(["-Ao", "command"]).output().unwrap().stdout).lines().filter(|l| l.contains(&name)).count();
+            for i in 0..n { let r = dir.join(format!("p{i}")); std::fs::create_dir_all(&r).unwrap(); let (root, bar) = (r.to_string_lossy().to_string(), std::sync::Barrier::new(16));
+                std::thread::scope(|s| for k in 0..16 { let (hub, root, bar, tx) = (&hub, &root, &bar, &tx); s.spawn(move || { bar.wait(); if closed && k == 0 { std::thread::sleep(std::time::Duration::from_micros(i as u64 * 1500)); hub.stop_root(Some(root)); } hub.server(root, &format!("{root}/a.php"), tx); }); }); started(&hub, &root, &format!("{root}/a.php"), &tx).unwrap(); }
+            until("all run", || starts(&dir) >= n); std::thread::sleep(std::time::Duration::from_millis(900));
+            // (one that ran already when its project was closed is ended, and another started: that one runs alone)
+            if !closed { assert_eq!(starts(&dir), n, "engines started for {n} projects"); } until("one runs for each project", || alive() == n);
+            hub.stop_root(None); until("none after they are closed", || alive() == 0); let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    /// (0.18.2) A project closed in the moment its engine is started: none is left, and the one started after that is the only one.
+    #[test]
+    fn a_project_closed_during_a_start_leaves_no_engine() {
+        let bin = fake::server("left"); let dir = std::fs::canonicalize(bin.parent().unwrap()).unwrap(); let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(bin.clone()); hub.test_pause.store(700, Ordering::Relaxed); let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let (root, file) = (dir.to_string_lossy().to_string(), format!("{}/a.php", dir.display())); let name = format!("{}/fake-lsp", bin.parent().unwrap().file_name().unwrap().to_string_lossy()); let alive = || String::from_utf8_lossy(&Command::new("/bin/ps").args(["-Ao", "stat,command"]).output().unwrap().stdout).lines().filter(|l| l.contains(&name) && !l.starts_with('Z')).count();
+        hub.server(&root, &file, &tx); until("it is started", || alive() == 1); hub.stop_root(Some(&root)); std::thread::sleep(std::time::Duration::from_millis(1200)); assert!(hub.servers.lock().unwrap().is_empty() && alive() == 0, "closed: none");
+        hub.server(&root, &file, &tx); until("started again", || alive() == 1); hub.stop_root(Some(&root)); hub.test_pause.store(0, Ordering::Relaxed); let now = started(&hub, &root, &file, &tx).unwrap(); std::thread::sleep(std::time::Duration::from_millis(1200));
+        assert!(hub.server(&root, &file, &tx).is_some_and(|s| Arc::ptr_eq(&s, &now)) && alive() == 1, "the newer one, alone"); drop(now); hub.stop_root(None);
+        // (an ended program that nobody asked about stays in the system's list as long as Tern runs)
+        let me = std::process::id().to_string(); until("no ended one is left in the list", || !String::from_utf8_lossy(&Command::new("/bin/ps").args(["-Ao", "ppid,stat"]).output().unwrap().stdout).lines().any(|l| { let mut w = l.split_whitespace(); w.next() == Some(&me) && w.next().is_some_and(|s| s.starts_with('Z')) })); let _ = std::fs::remove_dir_all(&dir);
     }
     /// (0.18.2) A project closed while its helper is set up gets no engine when it is done.
     #[test]

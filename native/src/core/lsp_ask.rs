@@ -185,7 +185,7 @@ pub fn both_edits(a: Value, b: Value) -> Value {
 pub async fn rename(engines: Vec<Arc<Server>>, path: &str, line: u32, col: u32, name: &str) -> Result<Value, String> {
     let asked: Vec<Answer> = engines.iter().map(|s| s.request("textDocument/rename", json!({"textDocument": {"uri": lsp::uri_of(path)}, "position": {"line": line, "character": col}, "newName": name}))).collect();
     let (mut out, mut err) = (Value::Null, None);
-    for r in futures::future::join_all(asked).await { match r { Ok(Ok(v)) => out = if out.is_null() { v } else { both_edits(out, v) }, Ok(Err(e)) => { err.get_or_insert(e); } Err(_) => {} } }
+    for r in futures::future::join_all(asked).await { match r { Ok(Ok(v)) => out = if out.is_null() { v } else { both_edits(out, v) }, Ok(Err(e)) if e == lsp::BUSY => return Err(e), Err(_) => return Err("The language helper stopped".into()), Ok(Err(e)) => { err.get_or_insert(e); } } }
     // (one that says it renames and gives nothing: never "Renamed (0 places)")
     if !super::lsp_edit::plan(&out).is_empty() { return Ok(out) }
     Err(err.unwrap_or_else(|| format!("{} cannot rename this", engines.first().map_or("The language helper", |s| s.label))))

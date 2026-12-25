@@ -128,6 +128,8 @@ pub const OLDER: &str = "The other machine runs an older Tern: update Tern there
 /// Where the project is. An older Tern on its machine changes texts (without undo), and no files.
 pub fn apply(root: &str, plan: &Plan) -> Result<Applied, String> {
     let Some((id, _)) = super::remote::split(root) else { return apply_here(root, plan, "") };
+    // (a path of this machine is not one there)
+    if let Some(p) = plan.texts.iter().map(|x| &x.0).chain(plan.paths()).find(|p| super::remote::split(p).is_none_or(|x| x.0 != id)) { return Err(format!("{} is not on the project's machine: nothing was changed", super::xfer::base(p))) }
     let there = plan.map(&|p| super::remote::host_path(p));
     match super::remote::call_as::<Applied>(root, "lsp_apply", json!({"root": super::remote::host_path(root), "plan": there})) {
         Ok(a) => { let far = |p: &String| super::remote::join(id, p); Ok(Applied { made: a.made.iter().map(far).collect(), moved: a.moved.iter().map(|(x, y)| (far(x), far(y))).collect(), gone: a.gone.iter().map(far).collect(), ..a }) }

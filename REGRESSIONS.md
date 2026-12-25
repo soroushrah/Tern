@@ -96,5 +96,5 @@ Only bugs a new feature can bring back, one short line each. A bug that its own 
 65. While a helper reads the project, go to and usages say so: never equal names shown as the answer.
 66. A project in a subfolder gets its own helper there, with its own packages and environment. Try helpers and debuggers with the real ones too, not only fakes.
 67. The helper someone has stays, and is never written over, until they choose another; an updated one runs at once.
-68. A rename, quick fix, extract or file move changes all its files or none, with one Undo; one that changes nothing says so. A suggestion that is taken back brings no import later.
+68. A rename, quick fix, extract or file move changes all its files or none, with one Undo, also on another machine and in a file with unsaved text; one that changes nothing says so. A suggestion that is taken back brings no import later.
 69. A closed box gives the keyboard back to where it was. ⌘S saves the text you are in: the tab, a database console's query, the file beside Review; ⌘⏎ runs the query in every key set.
