@@ -28,6 +28,13 @@ const STAYS: std::time::Duration = std::time::Duration::from_secs(20);
 /// This many wait at most: more is an engine that is broken (they are all in the menu).
 const MOST: usize = 20;
 
+/// Problems found in an older text, at the same words of the text of now; the ones where it changed are left out (the next save has them).
+fn to_text_of_now(l: &mut Vec<lsp_types::Diagnostic>, was: &gpui_component::input::Rope, now: &gpui_component::input::Rope) {
+    use crate::ui::lspui::lsp_pos;
+    let Some((a, b, c)) = crate::core::lsp::rope_change(was, now) else { return }; let (a, b, c) = (lsp_pos(was, a), lsp_pos(was, b), lsp_pos(now, c));
+    let to = |p: &mut lsp_types::Position| { if p.line == b.line { p.character = c.character + (p.character - b.character); } p.line = c.line + (p.line - b.line); };
+    l.retain_mut(|d| { let r = &mut d.range; if r.end <= a && (r.end < a || a != b) { return true } if r.start < b { return false } to(&mut r.start); to(&mut r.end); true });
+}
 impl Workspace {
     pub fn helper_said(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(m) = self.lsp.message(id) else { return };
@@ -79,6 +86,9 @@ impl Workspace {
         use crate::core::golint;
         if !path.ends_with(".go") || self.saved.settings.lsp_off.iter().any(|g| g == golint::GROUP) { return }
         let (r, p) = (root.to_string(), path.to_string());
+        // (it reads the files as they are now: what is typed until it answers moves its problems)
+        let folder = |p: &str| p.rsplit_once('/').map(|x| x.0.to_string()); let here = folder(path);
+        let read: HashMap<String, gpui_component::input::Rope> = self.editors.docs.iter().filter(|(p, _)| folder(p) == here).map(|(p, d)| (p.clone(), d.saved.clone())).collect();
         cx.spawn(async move |w, cx| {
             let (r2, p2) = (r.clone(), p.clone());
             let got = cx.background_executor().spawn(async move { golint::lint(&r2, &p2) }).await;
@@ -87,7 +97,9 @@ impl Workspace {
                     w.says.lint_err.remove(&r);
                     // (turned off, or the project closed, while it ran)
                     if w.saved.settings.lsp_off.iter().any(|g| g == golint::GROUP) || !w.saved.projects.iter().any(|x| x.root == r) { return }
-                    for f in w.lsp.set_lint(&r, dir, serde_json::from_value(v["problems"].clone()).unwrap_or_default()) { w.show_problems(&f, cx); } }
+                    let mut l: Vec<(String, Vec<lsp_types::Diagnostic>)> = serde_json::from_value(v["problems"].clone()).unwrap_or_default();
+                    for (f, l) in &mut l { if let (Some(was), Some(d)) = (read.get(f), w.editors.docs.get(f)) { to_text_of_now(l, was, d.state.read(cx).text()); } }
+                    for f in w.lsp.set_lint(&r, dir, l) { w.show_problems(&f, cx); } }
                 Err(e) => if w.says.lint_err.insert(r, e.clone()).as_ref() != Some(&e) { w.flash_for(&e, 8, cx); }
             });
         }).detach();

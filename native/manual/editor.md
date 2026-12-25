@@ -306,7 +306,8 @@ A ▶ beside runnable code:
   first time takes some seconds and up to 3.9 GB for a short time; after that it is kept on disk.
 - (0.18.2) golangci-lint after a save: when the Go project has its config (`.golangci.yml`, `.yaml`, `.toml` or `.json`) and
   golangci-lint is there (yours, or Tern's: 15 MB, version 2), a saved Go file's package is checked and what it
-  finds stands with the other problems, named golangci-lint. One check at a time; a newer save ends the older. Without the
+  finds stands with the other problems, named golangci-lint. One check at a time; a newer save of the package ends its older check, other packages wait for their turn. What
+  you type meanwhile moves its marks; the lines you changed are checked at the next save. Without the
   config nothing runs. "Turn off here" / "Turn off everywhere" is at its row in Settings → Languages & Tools.
 - (0.18.2) Python: usages and "Rename" ask both helpers (ty and Pyrefly) and put what they find together, so a Django model's
   field is found in views, forms and tests. PHP: a WordPress theme or plugin opened by itself, inside a WordPress, knows

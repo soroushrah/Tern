@@ -330,6 +330,14 @@ impl Host {
     pub fn disconnect_all(&self) { for (_, (_, _, conn)) in self.inner.guests.lock().unwrap().iter() { conn.close(2u32.into(), b"off"); } }
 }
 
+/// What a request is answered with. (0.18.2) A tool that is missing here is offered by a Tern that asks before it installs
+/// (`installs::wanted`); an older one there has no such question, and no such place in its Settings.
+fn answer(inner: &Inner, no: u64, id: u64, r: Result<serde_json::Value, String>) -> Msg {
+    let e = match r { Ok(v) => return Msg::Resp { id, ok: Some(v), err: None }, Err(e) => e };
+    let asks = || inner.peer_caps.lock().unwrap().get(&no).is_some_and(|c| c.iter().any(|c| c == "asks_installs"));
+    let e = match crate::core::installs::wanted(&e) { Some(p) if !asks() => format!("{} is not installed on this machine. Update Tern on this device to install it", p.label), _ => e };
+    Msg::Resp { id, ok: None, err: Some(e) }
+}
 async fn serve(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
     let guest = conn.remote_id().to_string();
     // a peer that opens no stream (or says nothing) is closed after the hello time
@@ -366,14 +374,12 @@ async fn serve(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
         // a session's start, stop, messages and attach are done in the order they came (a stop and the start that
         // follows it must not swap); they are quick. Everything else runs on its own.
         if matches!(op, Op::Start { .. } | Op::Stop { .. } | Op::Send { .. } | Op::Attach { .. }) {
-            let r = handle(&inner, &guest, no, &tx, op).await;
-            let _ = tx.send(match r { Ok(v) => Msg::Resp { id, ok: Some(v), err: None }, Err(e) => Msg::Resp { id, ok: None, err: Some(e) } });
+            let _ = tx.send(answer(&inner, no, id, handle(&inner, &guest, no, &tx, op).await));
             continue
         }
         let (inner, tx, guest) = (inner.clone(), tx.clone(), guest.clone());
         tokio::spawn(async move {
-            let r = handle(&inner, &guest, no, &tx, op).await;
-            let _ = tx.send(match r { Ok(v) => Msg::Resp { id, ok: Some(v), err: None }, Err(e) => Msg::Resp { id, ok: None, err: Some(e) } });
+            let _ = tx.send(answer(&inner, no, id, handle(&inner, &guest, no, &tx, op).await));
         });
     }
     // gone: its sessions keep running, their output is kept for when it comes back
@@ -2156,7 +2162,7 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         // whether the project has a formatter of its own here (else Reformat Code uses the language helper)
         // (0.9.1) what a ▶ of the editor's gutter runs here (a test, a program): its command and debug configuration
         "runnable_spec" => crate::core::runnables::host_call(a)?,
-        "go_lint" => crate::core::golint::lint_here(&s("root"), &s("path"))?,
+        "go_lint" => crate::core::golint::host_call(a)?,
         "formatter_here" => json!(files::formatters::formatter_for(std::path::Path::new(&s("root")), std::path::Path::new(&s("path"))).map(|x| x.0)),
         "lsp_install" => json!(crate::core::lsp_recipes::install_start(&s("group"), &s("root"))?),
         // (0.18.2) the tools of this machine: what is here, the question, the person's answer (core/installs.rs)

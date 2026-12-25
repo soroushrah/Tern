@@ -340,6 +340,8 @@ impl Workspace {
                             if lsp::lang_info(p).is_some_and(|i| i.group == group) { d.state.update(cx, |s, cx| s.refresh(cx)); } } }
                     }
                 }
+                // (its helper is here by now: set up from another device or project)
+                if st == Status::Running { if let Some((root, _, g)) = crate::core::lsp_project::parts(&key) { if let Some(l) = crate::ui::installui::lang_of_group(g) { if self.inst.qs.iter().any(|q| q.root == root && q.lang == l) { self.inst_answered(&root.to_string(), l, cx); } } } }
                 let runs = st == Status::Running; if matches!(st, Status::Missing(_)) { self.inst_missing(&key, cx); } if !matches!(st, Status::Running | Status::Starting) { self.says_ended(&key); } if st == Status::Stopped { self.lsp_status.remove(&key); } else { self.lsp_status.insert(key, (label, st)); }
                 // Settings' list shows the change
                 self.inst_list_old();

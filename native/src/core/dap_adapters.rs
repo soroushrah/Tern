@@ -154,7 +154,7 @@ pub fn install_start(id: &str, root: &str) -> Result<lsp_recipes::InstallState, 
 #[cfg(test)]
 pub fn install_start_in(id: &str, dir: PathBuf, path_env: String) -> Result<lsp_recipes::InstallState, String> {
     let a = adapter(id).ok_or_else(|| format!("Tern has no debugger \"{id}\""))?;
-    installs::start_with(a.recipe.id, Box::new(move |p, cancel, step| { let bin = lsp_recipes::install(p, &a.recipe, &dir, &path_env, cancel, step)?; after_install(a.recipe.id, &dir, &bin) }))
+    installs::start_with(a.recipe.id, Box::new(move |cancel, step| { let bin = lsp_recipes::install(&a.recipe, &dir, &path_env, cancel, step)?; after_install(a.recipe.id, &dir, &bin) }))
 }
 pub fn install_cancel(id: &str) { if let Some(a) = adapter(id) { installs::cancel(a.recipe.id, true); } }
 /// What a tool just set up from a recipe still needs before it counts.
@@ -737,11 +737,11 @@ mod tests {
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let mk = |sha: &'static str| Recipe { id: "js-debug", group: "js-debug", language: "Node", label: "js-debug", bins: &[], install: Install::Download(Box::leak(vec![Asset { os: "", arch: "", url, sha256: sha, pack: Pack::TarGz, bin: "js-debug/src/dapDebugServer.js" }].into_boxed_slice())), runtime: Some(NODE), note: "" };
         let dir = d.join("debuggers");
-        let bad = lsp_recipes::install(&installs::Permit::test(), &mk("00"), &dir, &path_env, &cancel, &|_| {}).unwrap_err();
+        let bad = lsp_recipes::install(&mk("00"), &dir, &path_env, &cancel, &|_| {}).unwrap_err();
         assert!(bad.contains("checksum"), "{bad}");
         assert!(lsp_recipes::tern_copy(&mk("00"), &dir).is_none(), "a file that does not match is not installed");
         let sum: &'static str = Box::leak(sum.into_boxed_str());
-        let got = lsp_recipes::install(&installs::Permit::test(), &mk(sum), &dir, &path_env, &cancel, &|_| {}).unwrap();
+        let got = lsp_recipes::install(&mk(sum), &dir, &path_env, &cancel, &|_| {}).unwrap();
         assert!(got.ends_with("js-debug/js-debug/src/dapDebugServer.js"), "{got:?}");
         // found as the debugger: node runs the server, over TCP with a port of Tern's
         let l = find_in("js", &dir, &path_env).unwrap();

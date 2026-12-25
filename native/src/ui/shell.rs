@@ -722,15 +722,17 @@ impl Workspace {
         match self.editors.save(path, cx) { Ok(()) => { self.saved_file(path, false, cx); self.refresh_git(); } Err(e) => self.flash(&not_saved(path, &e), cx) }
         self.redraw(CENTER, cx);
     }
+    /// A file has its new text on its machine (one of another machine: when that machine said so): the engines that read it there are told.
+    pub fn file_written(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(root) = self.saved.projects.iter().map(|p| &p.root).filter(|r| path.starts_with(&format!("{}/", r.trim_end_matches('/')))).max_by_key(|r| r.len()).cloned().or_else(|| self.project().map(|p| p.root.clone())) else { return };
+        // (the engine of the file's own folder, and the ones beside it)
+        if crate::core::lsp::lang_info(path).is_none() { return } for s in self.lsp.having(&root, path) { s.saved(path); }
+        self.go_lint(&root, path, cx);
+    }
     /// After a file is written: tell its language server, and reformat it when "Reformat on save" is on (an explicit ⌘S).
     pub fn saved_file(&mut self, path: &str, explicit: bool, cx: &mut Context<Self>) {
         // (Review reads the changes again; a file of another machine: when it is written there)
-        if !crate::core::remote::is_remote(path) { self.review_nonce += 1; }
-        if let (Some(root), Some(info)) = (self.project().map(|p| p.root.clone()), crate::core::lsp::lang_info(path)) { 
-            // (the engine of the file's own folder, and the ones beside it)
-            let _ = info; for s in self.lsp.having(&root, path) { s.saved(path); }
-            self.go_lint(&root, path, cx);
-        }
+        if !crate::core::remote::is_remote(path) { self.review_nonce += 1; self.file_written(path, cx); }
         // (0.9.1) imports organized first when Settings → Editor says so (then reformatted: ui/runui.rs)
         // and a file Tern has no formatter for (Go, C, Java…) is formatted by its language helper and saved again
         if self.editors.is_large(path) { self.web_on_save(cx); return } // (its text is only text: no formatter reads it at every save)

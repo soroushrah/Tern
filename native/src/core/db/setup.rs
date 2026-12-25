@@ -62,7 +62,7 @@ mod tests {
         assert_eq!(installs::state("oracle").state, "none", "nothing was started");
         // said yes to: it is set up, its steps said; a failure is said once, the next ask starts it again
         installs::allow(&["oracle"]).unwrap();
-        installs::start_with("oracle", Box::new(|_, _, step| { step("Downloading… 1 of 48 MB"); std::thread::sleep(std::time::Duration::from_millis(300)); Err("Could not download it: no network".into()) })).unwrap();
+        installs::start_with("oracle", Box::new(|_, step| { step("Downloading… 1 of 48 MB"); std::thread::sleep(std::time::Duration::from_millis(300)); Err("Could not download it: no network".into()) })).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert_eq!(progress_with(w).unwrap().unwrap().step, "Downloading… 1 of 48 MB");
         assert_eq!(wait_with(w, std::time::Duration::from_secs(10)).unwrap_err(), "Could not download it: no network");

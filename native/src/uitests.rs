@@ -8839,12 +8839,12 @@ fn redraws_do_not_copy_tabs_or_look_for_servers(cx: &mut TestAppContext) {
     assert!(took < std::time::Duration::from_millis(60), "300 looks at a 2 MB tab took {took:?}");
     // Settings, General: drawn again and again, no server looked for; Languages & Tools: once each
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
-    let n0 = crate::core::lsp::LOOKED.with(|c| c.get());
+    let n0 = crate::core::lsp_recipes::LOOKED.with(|c| c.get());
     for _ in 0..10 { frame(cx, h); }
-    assert_eq!(crate::core::lsp::LOOKED.with(|c| c.get()), n0, "General looks for no language server");
+    assert_eq!(crate::core::lsp_recipes::LOOKED.with(|c| c.get()), n0, "General looks for no language server");
     click(cx, h, "set-tab-lsp");
     for _ in 0..10 { frame(cx, h); }
-    assert!(crate::core::lsp::LOOKED.with(|c| c.get()) - n0 <= 4, "once per language, not per redraw");
+    assert!(crate::core::lsp_recipes::LOOKED.with(|c| c.get()) - n0 <= 4, "once per language, not per redraw");
 }
 
 // ---------------------------------------------------------------------- 0.8.2: Search Everywhere, Find / Replace in Files

@@ -1,12 +1,12 @@
 //! (0.18.2) golangci-lint after a save, for Go projects that have its config file, when the person has it (on PATH) or let Tern set it
 //! up: what gopls does not say itself. It runs where the project is, on the saved file's package only, with half the machine's
-//! processors, one run for a project at a time: a new save ends the one before.
+//! processors, one run for a project at a time: a new save of a package ends its run before, other packages wait for their turn.
 use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The tool's name here, and its problems' in `Hub` (`<project>::golangci`).
@@ -26,9 +26,11 @@ pub fn wanted(root: &str) -> bool { let r = Path::new(root); CONFIGS.iter().any(
 /// The program: the person's own, else Tern's.
 pub fn program(path: &str) -> Option<PathBuf> { super::lsp_recipes::on_path(path, ID).or_else(|| super::lsp_recipes::recipe_id(ID).and_then(|r| super::lsp_recipes::tern_copy(r, &super::lsp_recipes::servers_dir()))) }
 
-/// The newest run of each project: an older one ends itself.
-static RUNS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
-fn newest(root: &str, next: bool) -> u64 { let mut m = RUNS.lock().unwrap_or_else(|e| e.into_inner()); let n = m.get_or_insert_with(HashMap::new).entry(root.into()).or_insert(0); if next { *n += 1; } *n }
+/// The newest run of each package's folder: an older one ends itself.
+static RUNS: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
+fn newest(dir: &Path, next: bool) -> u64 { let mut m = RUNS.lock().unwrap_or_else(|e| e.into_inner()); let n = m.get_or_insert_with(HashMap::new).entry(dir.into()).or_insert(0); if next { *n += 1; } *n }
+/// A project's packages are looked at one after the other.
+fn turn_of(root: &str) -> Arc<Mutex<()>> { static TURNS: Mutex<Option<HashMap<String, Arc<Mutex<()>>>>> = Mutex::new(None); TURNS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry(root.into()).or_default().clone() }
 
 /// The problems of a saved file's package, asked where the project is. `{"dir": its folder, "problems": [[file, [problem…]]…]}`;
 /// null: nothing to say (no config, not installed, turned off, a newer save came). Waits: not for the window's thread.
@@ -36,11 +38,35 @@ pub fn lint(root: &str, path: &str) -> Result<Value, String> {
     if !super::remote::is_remote(root) { return lint_here(root, path) }
     // (an older Tern does not know it)
     if !super::remote::has_cap(root, "asks_installs")? { return Ok(Value::Null) }
+    // (a first run may take minutes, longer than an answer is waited for: asked again until it is over)
     let mut v = super::remote::call(root, "go_lint", json!({"root": root, "path": path}))?;
+    while let Some(n) = v["job"].as_u64() { v = super::remote::call(root, "go_lint", json!({"job": n}))?; }
     let Some((id, _)) = super::remote::split(root) else { return Ok(v) };
     if let Some(d) = v["dir"].as_str() { v["dir"] = json!(super::remote::join(id, d)); }
     for p in v["problems"].as_array_mut().into_iter().flatten() { if let Some(f) = p[0].as_str() { p[0] = json!(super::remote::join(id, f)); } }
     Ok(v)
+}
+/// How long a device waits for one answer of this machine.
+const ANSWER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
+/// The runs asked for by other devices, until their answer is fetched (dropped when nobody does).
+type Job = (Instant, Option<Result<Value, String>>);
+static JOBS: Mutex<Option<HashMap<u64, Job>>> = Mutex::new(None);
+/// The host's side of `lint`: the answer, or `{"job": n}` to ask again with while it runs.
+pub fn host_call(a: &Value) -> Result<Value, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    fn jobs<T>(f: impl FnOnce(&mut HashMap<u64, Job>) -> T) -> T { f(JOBS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new)) }
+    let n = match a["job"].as_u64() { Some(n) => n, None => {
+        let (root, path) = (a["root"].as_str().unwrap_or("").to_string(), a["path"].as_str().unwrap_or("").to_string());
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        jobs(|m| { m.retain(|_, j| j.1.is_none() || j.0.elapsed() < LONGEST); m.insert(n, (Instant::now(), None)); });
+        std::thread::spawn(move || { let r = lint_here(&root, &path); jobs(|m| m.insert(n, (Instant::now(), Some(r)))) }); n
+    } };
+    let t0 = Instant::now(); let mut nap = Duration::from_millis(5);
+    loop {
+        match jobs(|m| match m.get(&n) { Some((_, Some(_))) => m.remove(&n).map(|j| j.1), Some(_) => Some(None), None => None }) { Some(Some(r)) => return r, None => return Ok(Value::Null), _ => {} }
+        if t0.elapsed() > ANSWER { return Ok(json!({"job": n})) }
+        std::thread::sleep(nap); nap = (nap * 2).min(Duration::from_millis(100));
+    }
 }
 pub fn lint_here(root: &str, path: &str) -> Result<Value, String> {
     let file = Path::new(path); let Some(dir) = file.parent().filter(|d| d.starts_with(root)) else { return Ok(Value::Null) };
@@ -57,7 +83,9 @@ fn lint_with(bin: &Path, path_env: &str, root: &str, dir: &Path, config: &Path) 
     let old = super::runtimes::version_of(bin, &["version"]).is_some_and(|v| v.starts_with("1."));
     let form: &[&str] = if old { &["--out-format=json"] } else { &["--output.json.path=stdout", "--show-stats=false"] };
     let half = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
-    let me = newest(root, true);
+    let me = newest(dir, true);
+    let turn = turn_of(root); let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+    if newest(dir, false) != me { return Ok(Value::Null) }
     let mut c = Command::new(bin);
     c.arg("run").args(form).args(["--issues-exit-code=0", "--allow-parallel-runners"]).arg(format!("--concurrency={half}")).arg(&package)
         .current_dir(module).env("PATH", path_env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -68,11 +96,11 @@ fn lint_with(bin: &Path, path_env: &str, root: &str, dir: &Path, config: &Path) 
     let t0 = Instant::now(); let mut nap = Duration::from_millis(10);
     let ended = loop {
         match child.try_wait() { Ok(Some(_)) => break true, Ok(None) => {} Err(_) => break false }
-        if newest(root, false) != me || t0.elapsed() > LONGEST { unsafe { libc::killpg(child.id() as i32, libc::SIGKILL); } let _ = child.wait(); break false }
+        if newest(dir, false) != me || t0.elapsed() > LONGEST { unsafe { libc::killpg(child.id() as i32, libc::SIGKILL); } let _ = child.wait(); break false }
         std::thread::sleep(nap); nap = (nap * 2).min(Duration::from_millis(100));
     };
     let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
-    if newest(root, false) != me { return Ok(Value::Null) }
+    if newest(dir, false) != me { return Ok(Value::Null) }
     if !ended { return Err(format!("golangci-lint took longer than {} minutes and was ended", LONGEST.as_secs() / 60)) }
     let Some(v) = out.lines().filter(|l| l.starts_with('{')).find_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v.get("Issues").is_some()) else { return Err(format!("golangci-lint: {}", why(&err))) };
     let problems = problems(&v, &[module, config.parent().unwrap_or(module), dir], dir);
@@ -146,8 +174,26 @@ mod tests {
         let (d, bin, root) = project("again"); let dir = Path::new(&root).join("svc/api"); let conf = config_of(&root, &dir).unwrap(); let pid = d.join("pid");
         let slow = program_in(&bin, &format!("[ \"$1\" = version ] && exit\nsleep 60 & echo $! > '{0}.new'; mv '{0}.new' '{0}'; wait\n", pid.display())); let (r2, d2, c2) = (root.clone(), dir.clone(), conf.clone());
         let t = std::thread::spawn(move || lint_with(&slow, "/usr/bin:/bin", &r2, &d2, &c2)); let t0 = Instant::now(); while !pid.is_file() { assert!(t0.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(10)); }
-        newest(&root, true); assert_eq!(t.join().unwrap(), Ok(Value::Null)); assert!(t0.elapsed() < Duration::from_secs(20));
+        newest(&dir, true); assert_eq!(t.join().unwrap(), Ok(Value::Null)); assert!(t0.elapsed() < Duration::from_secs(20));
         let child: i32 = std::fs::read_to_string(&pid).unwrap().trim().parse().unwrap(); assert!((0..200).any(|_| { std::thread::sleep(Duration::from_millis(10)); unsafe { libc::kill(child, 0) != 0 } }), "what it started ended too");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// (0.18.2) Another device asks: a run longer than it waits for one answer is asked for again, its problems come once.
+    #[test]
+    fn a_long_run_is_asked_for_again() {
+        let (d, bin, root) = project("job"); program_in(&bin, "[ \"$1\" = version ] && exit\nsleep 2.5; echo '{\"Issues\":[]}'\n"); std::fs::write(bin.join("go"), "").unwrap(); crate::core::runtimes::set(&root, "go", Some(&bin.join("go").to_string_lossy())).unwrap();
+        let t0 = Instant::now(); let mut v = host_call(&json!({"root": root, "path": format!("{root}/svc/api/a.go")})).unwrap(); let mut asked = 1; assert!(t0.elapsed() < Duration::from_secs(4));
+        let job = v["job"].clone(); assert!(job.is_u64(), "{v}"); while v["job"].is_u64() { v = host_call(&json!({"job": v["job"]})).unwrap(); asked += 1; } assert!(asked > 2 && v["dir"].as_str().unwrap().ends_with("svc/api") && v["problems"] == json!([]), "{v}");
+        assert_eq!(host_call(&json!({"job": job})), Ok(Value::Null)); let _ = crate::core::runtimes::set(&root, "go", None); let _ = std::fs::remove_dir_all(&d);
+    }
+    /// (0.18.2) Two packages saved one after the other are both looked at, one run at a time.
+    #[test]
+    fn two_saved_packages_are_both_checked() {
+        let (d, bin, root) = project("both"); let (a, b) = (Path::new(&root).join("svc/api"), Path::new(&root).join("svc/db")); std::fs::create_dir_all(&b).unwrap(); let conf = config_of(&root, &a).unwrap(); let log = d.join("log");
+        let slow = program_in(&bin, &format!("[ \"$1\" = version ] && exit\necho start >> '{0}'; sleep 0.5; echo end >> '{0}'; echo '{{\"Issues\":[]}}'\n", log.display()));
+        let run = |dir: &Path| { let (s, r, d, c) = (slow.clone(), root.clone(), dir.to_path_buf(), conf.clone()); std::thread::spawn(move || lint_with(&s, "/usr/bin:/bin", &r, &d, &c).unwrap()["dir"].as_str().map(str::to_string)) };
+        let one = run(&a); let t0 = Instant::now(); while !log.is_file() { assert!(t0.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(5)); } let two = run(&b);
+        assert_eq!((one.join().unwrap(), two.join().unwrap()), (Some(a.to_string_lossy().into()), Some(b.to_string_lossy().into()))); assert_eq!(std::fs::read_to_string(&log).unwrap(), "start\nend\nstart\nend\n", "one at a time");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

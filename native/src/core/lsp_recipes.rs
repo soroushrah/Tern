@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
-use super::installs::{self, Permit};
+use super::installs;
 
 /// How a server is set up.
 #[derive(Clone, Copy, Debug)]
@@ -29,9 +29,6 @@ pub enum Install {
     Rustup(&'static str, &'static [Asset]),
     /// a release file for this system, checked against its SHA-256 and unpacked into Tern's folder
     Download(&'static [Asset]),
-    /// Tern cannot set it up: what to do (none since 0.9.1, when Kotlin LSP became a download)
-    #[allow(dead_code)]
-    Manual(&'static str),
 }
 /// One release file: for which system (`macos` / `linux`, `aarch64` / `x86_64`, "" for any), where, its SHA-256,
 /// how it is packed, and where the program is inside.
@@ -224,16 +221,16 @@ pub fn extra_groups(root: &str, path: &str) -> Vec<&'static str> {
     let apart = path.ends_with(".php") && !path.ends_with(".blade.php") && in_use(root, "php").is_some_and(|i| i != "phpantom");
     if apart && Path::new(root).join("artisan").is_file() { vec!["laravel"] } else { vec![] }
 }
-/// The same where the engine may not have been looked for yet (another device asks this machine). Waits.
+/// The same as it is here now (another device asks this machine, once and after a tool changed). Waits.
 pub fn extra_groups_here(root: &str, path: &str) -> Vec<&'static str> {
-    if let Some(g) = lang_of(path).map(|l| l.1).filter(|g| has_choice(g)) { if in_use(root, g).is_none() { if let Ok(s) = find(g, root, "") { found_engine(root, g, &s.bin, || find("ty", root, "").is_ok()); } } }
+    if let Some(g) = lang_of(path).map(|l| l.1).filter(|g| has_choice(g)) { if let Ok(s) = find(g, root, "") { found_engine(root, g, &s.bin, || find("ty", root, "").is_ok()); } }
     extra_groups(root, path)
 }
 /// An engine was found for a folder: kept, with whether ty is there to work next to it. (true: another one than before)
 pub fn found_engine(folder: &str, group: &str, bin: &Path, ty: impl FnOnce() -> bool) -> bool {
     let Some(r) = product_of(group, bin).filter(|r| has_choice(r.group)) else { return false };
-    if r.id == "pyrefly" { set_in_use(folder, "ty", ty().then_some("ty")); }
-    set_in_use(folder, r.group, Some(r.id))
+    let beside = r.id == "pyrefly" && set_in_use(folder, "ty", ty().then_some("ty"));
+    set_in_use(folder, r.group, Some(r.id)) || beside
 }
 /// (0.9.1) Whether a Python project gets Ruff next to its type checker by itself: it configures Ruff (pyproject's
 /// [tool.ruff], ruff.toml, .ruff.toml). Any other project only when the user turned Ruff on (Settings → Language
@@ -286,7 +283,7 @@ pub fn login_path() -> String {
 pub(in crate::core) fn on_path(path_env: &str, bin: &str) -> Option<PathBuf> { path_env.split(':').map(|d| Path::new(d).join(bin)).find(|p| p.is_file()) }
 /// Where Tern's own install of a recipe puts each of its programs: the package managers' folders, and for a download
 /// its folder `<dir>/<group>/` with the program where the release file has it (clangd: `clangd_<ver>/bin/clangd`).
-fn tern_bins(r: &Recipe, dir: &Path) -> Vec<PathBuf> {
+pub(in crate::core) fn tern_bins(r: &Recipe, dir: &Path) -> Vec<PathBuf> {
     let mut v = vec![];
     for (b, _) in r.bins {
         v.push(dir.join("node_modules/.bin").join(b));
@@ -364,6 +361,7 @@ pub fn version_fits(bin: &Path, out: Option<&str>) -> Result<(), String> {
 /// Err: `not-installed:<label>`, or what is wrong in plain words.
 pub fn find(group: &str, root: &str, java_home: &str) -> Result<Start, String> { find_in(group, root, java_home, &servers_dir()) }
 pub fn find_in(group: &str, root: &str, java_home: &str, dir: &Path) -> Result<Start, String> { find_with(group, root, java_home, dir, &login_path()) }
+#[cfg(test)] thread_local! { /** how often this thread looked for a server (tests) */ pub static LOOKED: std::cell::Cell<i64> = const { std::cell::Cell::new(0) }; }
 /// The same with this PATH to look on (tests: their own). (0.9.1) With the runtime it uses, as the project's choice
 /// stood (Settings → Runtimes): when that choice changes, the window offers to restart it.
 pub fn find_with(group: &str, root: &str, java_home: &str, dir: &Path, base_path: &str) -> Result<Start, String> {
@@ -372,6 +370,7 @@ pub fn find_with(group: &str, root: &str, java_home: &str, dir: &Path, base_path
 /// (0.18.2) The same for an engine that works in a folder of the project (core/lsp_project.rs): its packages and its environment
 /// are that folder's, else those of a folder above it, up to the project's own.
 pub fn find_under(group: &str, top: &str, folder: &str, java_home: &str, dir: &Path, base_path: &str) -> Result<Start, String> {
+    #[cfg(test)] LOOKED.with(|c| c.set(c.get() + 1));
     find_inner(group, top, folder, java_home, dir, base_path).map(|mut s| { s.rt = product_of(group_of_lang(group), &s.bin).and_then(runtime_of).and_then(|k| runtime_now(folder, k)); s })
 }
 /// A folder and those above it, up to the project's.
@@ -398,6 +397,7 @@ pub fn runtime_label(kind: &str, value: Option<&str>) -> String {
         None => format!("{name} at {path}"),
     }
 }
+const OFF_HERE: &str = "not-needed: turned off in this project";
 fn find_inner(group: &str, top: &str, root: &str, java_home: &str, dir: &Path, base_path: &str) -> Result<Start, String> {
     let group = group_of_lang(group);
     let suggested = recipe(group).ok_or_else(|| format!("no language server for {group}"))?;
@@ -406,16 +406,17 @@ fn find_inner(group: &str, top: &str, root: &str, java_home: &str, dir: &Path, b
     // (Node for the npm-based helpers), its JDK for jdtls, its virtualenv for basedpyright
     let chosen = super::runtimes::chosen(root);
     let dir = dir.to_path_buf(); let path_env = super::runtimes::path_with(root, base_path);
-    if group == "java" { return jdtls(root, &dir, chosen.get("jdk").map(String::as_str).unwrap_or(java_home)) }
+    if group == "java" { if installs::is_off(suggested.id, top) { return Err(OFF_HERE.into()) } return jdtls(root, &dir, chosen.get("jdk").map(String::as_str).unwrap_or(java_home)) }
     // (0.18.2) the engine the person chose; without a choice one that is here already (an older Tern set it up, or it is theirs) goes on
     // being used, before the suggested one: nothing is switched by itself
     let list: Vec<&'static Recipe> = match chosen_engine(group) { Some(r) => vec![r], None => RECIPES.iter().rev().filter(|r| r.group == group).collect() };
     let mut passed: Vec<String> = vec![];
     let last = list.last().copied().unwrap_or(suggested);
     let Some((r, bin, args)) = list.into_iter().find_map(|r| program_of(r, top, root, &dir, &path_env, &mut passed).map(|(b, a)| (r, b, a))) else {
+        if installs::is_off(last.id, top) { return Err(OFF_HERE.into()) }
         return Err(format!("not-installed:{}{}", last.label, passed.first().map(|p| format!(" — Tern uses its own {}: {p}", last.label)).unwrap_or_default()))
     };
-    if installs::is_off(r.id, top) { return Err("not-needed: turned off in this project".into()) }
+    if installs::is_off(r.id, top) { return Err(OFF_HERE.into()) }
     let note = passed.first().map(|p| format!("Tern uses its own {}: {p}", r.label));
     let name = bin.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let mut s = Start { bin, args: args.iter().map(|a| a.to_string()).collect(), note, ..Default::default() };
@@ -425,11 +426,6 @@ fn find_inner(group: &str, top: &str, root: &str, java_home: &str, dir: &Path, b
         "ts" if name == "typescript-language-server" && !Path::new(root).join("node_modules/typescript/lib/tsserver.js").is_file() => {
             let p = dir.join("node_modules/typescript/lib/tsserver.js");
             if p.is_file() { s.init = Some(json!({"tsserver": {"path": p.to_string_lossy()}})); }
-        }
-        "vue" => {
-            let own = Path::new(root).join("node_modules/typescript/lib");
-            let tsdk = if own.is_dir() { own } else { dir.join("node_modules/typescript/lib") };
-            s.init = Some(json!({"typescript": {"tsdk": tsdk.to_string_lossy()}, "vue": {"hybridMode": false}}));
         }
         // the project's virtualenv: imports resolve into its packages
         "py" | "ty" => {
@@ -466,7 +462,12 @@ fn find_inner(group: &str, top: &str, root: &str, java_home: &str, dir: &Path, b
             // (a move is asked about before it is done, `Hub::will_rename`: no second time after it)
             // (one program that knows the project: the second, quick one answers from a single file while it is read: "(loading...) any", an import instead of the place)
             let one = json!({"inlayHints": hints, "updateImportsOnFileMove": {"enabled": "never"}, "suggest": {"completeFunctionCalls": true}, "tsserver": {"useSyntaxServer": "never"}});
-            let mut one = one; if r.group == "vue" { one["suggest"] = json!({}); } // (it would say them only when asked about one row: `suggest::with_brackets`)
+            let mut one = one;
+            if r.group == "vue" {
+                one["suggest"] = json!({}); // (it would say them only when asked about one row: `suggest::with_brackets`)
+                let own = Path::new(root).join("node_modules/typescript/lib"); let tsdk = if own.is_dir() { own } else { dir.join("node_modules/typescript/lib") };
+                s.init = Some(json!({"typescript": {"tsdk": tsdk.to_string_lossy()}, "vue": {"hybridMode": false}}));
+            }
             s.settings = json!({"typescript": one.clone(), "javascript": one, "completions": {"completeFunctionCalls": true}});
             if name == "typescript-language-server" { let prefs = json!({"preferences": {"includeInlayParameterNameHints": "literals", "includeInlayEnumMemberValueHints": true}}); match s.init.as_mut() { Some(i) => { for (k, v) in prefs.as_object().into_iter().flatten() { i[k] = v.clone(); } } None => s.init = Some(prefs) } }
         }
@@ -635,7 +636,7 @@ pub fn install_start(group: &str, root: &str) -> Result<InstallState, String> {
 /// (into this folder, with these programs: tests)
 pub(crate) fn install_start_in(group: &str, dir: PathBuf, path_env: String) -> Result<InstallState, String> {
     let r = recipe_here(group)?;
-    installs::start_with(r.id, Box::new(move |p, cancel, step| install(p, r, &dir, &path_env, cancel, step).map(|_| ())))
+    installs::start_with(r.id, Box::new(move |cancel, step| install(r, &dir, &path_env, cancel, step).map(|_| ())))
 }
 fn recipe_here(group: &str) -> Result<&'static Recipe, String> { let g = group_of_lang(group); engine_here(g).ok_or_else(|| format!("no language server for {g}")) }
 pub fn install_state(group: &str) -> InstallState {
@@ -673,6 +674,8 @@ pub fn go_for(rt: &Runtime, label: &str, path_env: &str) -> Result<PathBuf, Stri
     for d in path_env.split(':').filter(|d| !d.is_empty()) { let b = Path::new(d).join(rt.cmd); if !b.is_file() { continue } match super::runtimes::version_of(&b, &["version"]).as_deref().and_then(xy) { Some(v) if v >= rt.min => return Ok(b), v => { old = old.or(v); } } }
     Err(format!("{} {}.{} or newer is needed for {label}{} — Install {} ({})", rt.name, rt.min.0, rt.min.1, old.map(|v| format!(" (this machine has {}.{})", v.0, v.1)).unwrap_or_default(), rt.name, rt.url))
 }
+/// Whether "Turn off" does something for a tool: a language's helper (`find` reads it), golangci-lint; not what one only reads or runs.
+pub fn can_be_off(id: &str) -> bool { id == super::golint::ID || RECIPES.iter().any(|r| r.id == id) }
 /// What Tern's copy says its version is (one that can: `VERSIONS`).
 pub fn version_of_copy(r: &Recipe, dir: &Path) -> Option<String> { let b = tern_copy(r, dir)?; let n = b.file_name()?.to_string_lossy().to_string(); let v = VERSIONS.iter().find(|v| v.0 == n)?; super::runtimes::version_of(&b, v.1).map(|s| version_in(&s)).filter(|s| !s.is_empty()) }
 /// The first version (`x.y.z`, a date) in a release file's address.
@@ -684,20 +687,30 @@ pub fn version_in(url: &str) -> String {
 fn npm_name(p: &str) -> &str { p.rfind('@').filter(|i| *i > 0).map_or(p, |i| &p[..i]) }
 /// Take Tern's copy of a recipe away: only what Tern put there, never the person's own; a package another helper of
 /// Tern's still needs stays (CSS, HTML and JSON come in one; TypeScript's is vtsls's and Vue's).
-pub fn uninstall(r: &Recipe, dir: &Path) -> Result<(), String> {
-    let lock = folder_lock(&folder_of(r, dir)); let _one = lock.lock().unwrap_or_else(|e| e.into_inner());
+pub fn uninstall(r: &Recipe, dir: &Path, path_env: &str) -> Result<(), String> {
+    if !dir.is_dir() { return Ok(()) }
+    let no = std::sync::atomic::AtomicBool::new(false); let env = [("PATH", path_env.to_string())];
+    let _one = alone_in(r, dir, &no, &|| {})?;
     let bins = |sub: &str| -> Result<(), String> { for (b, _) in r.bins { installs::remove_folder(&dir.join(sub).join(b))?; } Ok(()) };
     match r.install {
         Install::Npm(pkgs) => {
             bins("node_modules/.bin")?;
             let left: Vec<&str> = RECIPES.iter().chain(PARTS).chain(super::files::formatters::RECIPES).filter(|o| o.id != r.id && tern_copy(o, dir).is_some()).filter_map(|o| match o.install { Install::Npm(p) => Some(p), _ => None }).flatten().map(|p| npm_name(p)).collect();
-            for p in pkgs.iter().map(|p| npm_name(p)).filter(|p| !left.contains(p)) { installs::remove_folder(&dir.join("node_modules").join(p))?; }
+            let gone: Vec<&str> = pkgs.iter().map(|p| npm_name(p)).filter(|p| !left.contains(p)).collect();
+            // (npm takes away what came with it too, and forgets it; else the next helper brings it back)
+            let list = dir.join("package.json");
+            if let Some(npm) = on_path(path_env, "npm").filter(|_| list.is_file() && !gone.is_empty()) { let d = dir.to_string_lossy(); let mut a = vec!["uninstall", "--prefix", &d, "--no-audit", "--no-fund", "--loglevel=error"]; a.extend(&gone); let _ = run(&npm.to_string_lossy(), &a, dir, &env, &no); }
+            if let Some(mut v) = std::fs::read(&list).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) { let mut had = false; if let Some(m) = v["dependencies"].as_object_mut() { for p in &gone { had |= m.remove(*p).is_some(); } } if had { std::fs::write(&list, v.to_string()).map_err(|e| format!("{}: {e}", list.display()))?; } }
+            for p in gone { installs::remove_folder(&dir.join("node_modules").join(p))?; }
         }
         Install::Pip(_) => installs::remove_folder(&dir.join("py").join(r.group))?,
         Install::Go(_) => bins("go/bin")?,
-        Install::Composer(p) => { bins("composer/vendor/bin")?; installs::remove_folder(&dir.join("composer/vendor").join(p.split(':').next().unwrap_or(p)))?; }
+        Install::Composer(p) => {
+            let (p, home) = (p.split(':').next().unwrap_or(p), dir.join("composer"));
+            if let Some(c) = on_path(path_env, "composer").filter(|_| home.join("composer.json").is_file()) { let _ = run(&c.to_string_lossy(), &["global", "remove", "--no-interaction", "--no-progress", p], dir, &[env[0].clone(), ("COMPOSER_HOME", home.to_string_lossy().to_string())], &no); }
+            bins("composer/vendor/bin")?; installs::remove_folder(&home.join("vendor").join(p))?;
+        }
         Install::Rustup(..) | Install::Download(_) => installs::remove_folder(&dir.join(own_folder(r)))?,
-        Install::Manual(_) => {}
     }
     Ok(())
 }
@@ -707,9 +720,18 @@ pub fn uninstall(r: &Recipe, dir: &Path) -> Result<(), String> {
 fn folder_of(r: &Recipe, dir: &Path) -> PathBuf {
     match r.install { Install::Npm(_) => dir.to_path_buf(), Install::Pip(_) => dir.join("py").join(r.group), Install::Go(_) => dir.join("go"), Install::Composer(_) => dir.join("composer"), _ => dir.join(own_folder(r)) }
 }
-fn folder_lock(folder: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: Mutex<Option<HashMap<PathBuf, Arc<Mutex<()>>>>> = Mutex::new(None);
-    LOCKS.lock().unwrap().get_or_insert_with(HashMap::new).entry(folder.to_path_buf()).or_default().clone()
+/// Alone in a recipe's folder until this is dropped: no other set-up there, of this Tern or another one on this machine (a second
+/// window, its background engine, a Tern Server). Its file is beside the folder: a download takes the whole folder's place.
+fn alone_in(r: &Recipe, dir: &Path, cancel: &std::sync::atomic::AtomicBool, waits: &dyn Fn()) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let name = folder_of(r, dir).strip_prefix(dir).map(|p| p.to_string_lossy().replace('/', "-")).unwrap_or_default();
+    let f = dir.join(if name.is_empty() { ".lock".to_string() } else { format!(".{name}.lock") }); let err = |e: std::io::Error| format!("{}: {e}", f.display());
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&f).map_err(err)?;
+    loop {
+        match file.try_lock() { Ok(()) => return Ok(file), Err(std::fs::TryLockError::WouldBlock) => {} Err(std::fs::TryLockError::Error(e)) => return Err(err(e)) }
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("Cancelled".into()) }
+        waits(); std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 /// A command's run, its output kept for the error; stopped when cancelled.
@@ -719,13 +741,14 @@ pub(in crate::core) fn run(cmd: &str, args: &[&str], cwd: &Path, env: &[(&str, S
     // (in the background: never in the way of the window or of the person's own work)
     unsafe { std::os::unix::process::CommandExt::pre_exec(&mut c, || { libc::setpriority(libc::PRIO_PROCESS, 0, 10); Ok(()) }); }
     let mut child = c.spawn().map_err(|e| format!("{cmd}: {e}"))?;
-    let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
-    let t = std::thread::spawn(move || { let mut s = String::new(); let mut e = String::new(); if let Some(o) = out.as_mut() { let _ = std::io::Read::read_to_string(o, &mut s); } if let Some(x) = err.as_mut() { let _ = std::io::Read::read_to_string(x, &mut e); } (s, e) });
+    // (both at once: a tool waits when nobody takes what it writes)
+    fn read(r: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<String> { std::thread::spawn(move || { let mut b = vec![]; if let Some(mut r) = r { let _ = r.read_to_end(&mut b); } String::from_utf8_lossy(&b).into_owned() }) }
+    let (out, err) = (read(child.stdout.take()), read(child.stderr.take()));
     let status = loop {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) { let _ = child.kill(); let _ = child.wait(); return Err("Cancelled".into()) }
         match child.try_wait() { Ok(Some(s)) => break s, Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)), Err(e) => return Err(e.to_string()) }
     };
-    let (o, e) = t.join().unwrap_or_default();
+    let (o, e) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
     if status.success() { Ok(o) } else {
         // (the program and what it was to do, then its last whole lines)
         let all = format!("{o}\n{e}"); let all: Vec<&str> = all.lines().filter(|l| !l.contains("A complete log of this run")).map(|l| l.trim_start_matches("npm error").trim()).filter(|l| !l.is_empty()).collect();
@@ -738,16 +761,13 @@ fn tail(s: &str, n: usize) -> String { let t = s.trim(); let k = t.char_indices(
 pub fn system() -> (&'static str, &'static str) { (if cfg!(target_os = "macos") { "macos" } else { "linux" }, if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" }) }
 
 /// Set up a recipe's server in `dir` (Tern's folder), with `path_env` as PATH. The program set up.
-/// (0.18.2) Only when it may be set up (`permit`).
-pub fn install(permit: &Permit, r: &Recipe, dir: &Path, path_env: &str, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<PathBuf, String> {
+/// (Called by core/installs.rs, which asks for the person's yes.)
+pub fn install(r: &Recipe, dir: &Path, path_env: &str, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<PathBuf, String> {
     if let Some(rt) = &r.runtime { if r.group != "java" && !matches!(r.install, Install::Go(_)) { runtime_ok(rt, r.label, path_env)?; } }
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     // another set-up into the same folder runs: this one waits for it (npm's helpers share one folder)
-    let lock = folder_lock(&folder_of(r, dir));
-    let _one = match lock.try_lock() { Ok(g) => g, Err(_) => { step(&format!("Waiting for another helper's set-up to finish before {}…", r.label)); lock.lock().unwrap_or_else(|e| e.into_inner()) } };
-    // (also one of another Tern on this machine: a second window, its background engine, a Tern Server)
-    let theirs = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".lock")).map_err(|e| format!("{}: {e}", dir.display()))?;
-    while let Err(std::fs::TryLockError::WouldBlock) = theirs.try_lock() { if cancel.load(std::sync::atomic::Ordering::Relaxed) { break } step(&format!("Waiting for another set-up to finish before {}…", r.label)); std::thread::sleep(std::time::Duration::from_millis(300)); }
+    let _one = alone_in(r, dir, cancel, &|| step(&format!("Waiting for another set-up to finish before {}…", r.label)))?;
+    // (npm and Composer make everything they know of again: a helper that was removed does not come back with this one)
+    let not_here: Vec<&Recipe> = RECIPES.iter().chain(PARTS).chain(super::files::formatters::RECIPES).filter(|o| o.id != r.id && matches!(o.install, Install::Npm(_) | Install::Composer(_)) && folder_of(o, dir) == folder_of(r, dir) && tern_copy(o, dir).is_none()).collect();
     if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("Cancelled".into()) }
     let env = [("PATH", path_env.to_string())];
     let found = |dir: &Path| tern_copy(r, dir);
@@ -789,12 +809,12 @@ pub fn install(permit: &Permit, r: &Recipe, dir: &Path, path_env: &str, cancel: 
         Install::Rustup(component, assets) => {
             match on_path(path_env, "rustup") {
                 Some(rustup) => { step(&format!("Adding {component} to your Rust toolchain…")); run(&rustup.to_string_lossy(), &["component", "add", component], dir, &env, cancel)?; return Ok(rustup) }
-                None => { download(permit, r, assets, dir, cancel, step)?; }
+                None => { download(r, assets, dir, cancel, step)?; }
             }
         }
-        Install::Download(assets) => { download(permit, r, assets, dir, cancel, step)?; }
-        Install::Manual(what) => return Err(what.to_string()),
+        Install::Download(assets) => { download(r, assets, dir, cancel, step)?; }
     }
+    for (o, (b, _)) in not_here.iter().flat_map(|o| o.bins.iter().map(move |b| (o, b))) { installs::remove_folder(&folder_of(o, dir).join(if matches!(o.install, Install::Npm(_)) { "node_modules/.bin" } else { "vendor/bin" }).join(b))?; }
     if r.group == "java" { return if dir.join("java").join(COMPLETE).is_file() { Ok(dir.join("java/plugins")) } else { Err(format!("{} was not set up completely: Install tries again", r.label)) } }
     found(dir).ok_or_else(|| format!("{} was installed, but its program ({}) is not where it should be", r.label, r.bins.first().map(|b| b.0).unwrap_or("")))
 }
@@ -802,16 +822,16 @@ pub fn install(permit: &Permit, r: &Recipe, dir: &Path, path_env: &str, cancel: 
 /// next to Tern's (`<dir>/.<group>-new`), its program checked and made runnable, marked complete, and only then put in
 /// place of the old one (`<dir>/<group>/`, removed after). A file that does not match is deleted, never run; a
 /// cancelled or failed set-up leaves the old install as it was and never counts as installed.
-fn download(permit: &Permit, r: &Recipe, assets: &[Asset], dir: &Path, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
+fn download(r: &Recipe, assets: &[Asset], dir: &Path, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
     let (os, arch) = system();
     let a = assets.iter().find(|a| (a.os.is_empty() || a.os == os) && (a.arch.is_empty() || a.arch == arch)).ok_or_else(|| format!("{} has no release for this system ({os} {arch}): install it yourself and Tern uses it", r.label))?;
     let tmp = dir.join(format!(".{}-download", own_folder(r)));
     // (0.9.8) Tern's own HTTPS (no curl program), tried 3 times; (0.9.1) checked and unpacked from the file, never
     // read whole into memory (Kotlin LSP is about 360 MB); (0.15.0) its progress said
-    crate::core::http::download_checked(permit, r.label, a.url, a.sha256, &tmp, cancel, step)?;
+    crate::core::http::download_checked(r.label, a.url, a.sha256, &tmp, cancel, step)?;
     step(&format!("Unpacking {}…", r.label));
     let new = dir.join(format!(".{}-new", own_folder(r)));
-    let res = unpack_into(r, a, &tmp, &new, dir, cancel);
+    let res = unpack_into(r, a, &tmp, &new, cancel);
     let _ = std::fs::remove_file(&tmp);
     if let Err(e) = res { let _ = std::fs::remove_dir_all(&new); return Err(e) }
     put_in_place(&new, &dir.join(own_folder(r)))
@@ -820,8 +840,7 @@ fn download(permit: &Permit, r: &Recipe, assets: &[Asset], dir: &Path, cancel: &
 #[cfg(test)]
 fn sha256_of(f: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<String, String> { crate::core::http::sha256_file(f, cancel) }
 /// Unpacks a checked release file into `new` (emptied first): its program must be there; then it is marked complete.
-fn unpack_into(r: &Recipe, a: &Asset, file: &Path, new: &Path, dir: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
-    let _ = dir;
+fn unpack_into(r: &Recipe, a: &Asset, file: &Path, new: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(new); std::fs::create_dir_all(new).map_err(|e| e.to_string())?;
     match a.pack {
         Pack::Gz => { let mut d = flate2::read::GzDecoder::new(std::fs::File::open(file).map_err(|e| e.to_string())?); let p = new.join(a.bin); if let Some(pd) = p.parent() { let _ = std::fs::create_dir_all(pd); } let mut w = std::fs::File::create(&p).map_err(|e| e.to_string())?; std::io::copy(&mut d, &mut w).map_err(|e| e.to_string())?; }
@@ -1067,8 +1086,8 @@ mod tests {
         let d = std::env::temp_dir().join(format!("tern-recipes-go-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); let dir = d.join("servers");
         let go = |at: PathBuf, v: &str| put(at, &format!("#!/bin/sh\nif [ \"$1\" = version ]; then echo 'go version go{v} darwin/arm64'; else mkdir -p \"$GOBIN\" \"$GOPATH/mod\"; echo \"$GOTOOLCHAIN $GOPATH $2\" > \"$GOBIN/gopls\"; chmod +x \"$GOBIN/gopls\"; fi\n"));
         go(d.join("old/go"), "1.24.2"); let own = go(dir.join("go-sdk/go/bin/go"), "1.27.5"); let path = format!("{}:/usr/bin:/bin", d.join("old").display()); let no = std::sync::atomic::AtomicBool::new(false);
-        let r = recipe("go").unwrap(); let e = install(&Permit::test(), r, &dir, &path, &no, &|_| {}).unwrap_err(); assert_eq!(e, "Go 1.27 or newer is needed for gopls (this machine has 1.24) — Install Go (https://go.dev/dl/)");
-        let b = install(&Permit::test(), r, &dir, &format!("{path}:{}", own.parent().unwrap().display()), &no, &|_| {}).unwrap();
+        let r = recipe("go").unwrap(); let e = install(r, &dir, &path, &no, &|_| {}).unwrap_err(); assert_eq!(e, "Go 1.27 or newer is needed for gopls (this machine has 1.24) — Install Go (https://go.dev/dl/)");
+        let b = install(r, &dir, &format!("{path}:{}", own.parent().unwrap().display()), &no, &|_| {}).unwrap();
         assert_eq!(std::fs::read_to_string(b).unwrap(), format!("local {} golang.org/x/tools/gopls@v0.25.0\n", dir.join(".go-build/path").display())); assert!(!dir.join(".go-build").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1120,7 +1139,7 @@ mod tests {
         let no = std::sync::atomic::AtomicBool::new(false);
         let steps = Mutex::new(vec![]);
         let r = recipe("yaml").unwrap();
-        let got = install(&Permit::test(), r, &dir, &path_env, &no, &|s| steps.lock().unwrap().push(s.to_string())).unwrap();
+        let got = install(r, &dir, &path_env, &no, &|s| steps.lock().unwrap().push(s.to_string())).unwrap();
         assert_eq!(got, dir.join("node_modules/.bin/yaml-language-server"));
         let args = std::fs::read_to_string(dir.join("npm-args")).unwrap();
         assert!(args.starts_with(&format!("install --prefix {}", dir.to_string_lossy())) && args.contains("yaml-language-server@1.25.0") && !args.contains("-g"), "{args}");
@@ -1133,18 +1152,18 @@ mod tests {
         let sum: &'static str = Box::leak(hex::encode(sha2::Sha256::digest(&gz)).into_boxed_str());
         let assets: &'static [Asset] = Box::leak(vec![Asset { os: "", arch: "", url, sha256: sum, pack: Pack::Gz, bin: "fake-ra" }].into_boxed_slice());
         let fake = Recipe { id: "fakera", group: "fakera", language: "Fake", label: "Fake RA", bins: &[("fake-ra", &[])], install: Install::Download(assets), runtime: None, note: "" };
-        let p = install(&Permit::test(), &fake, &dir, &path_env, &no, &|_| {}).unwrap();
+        let p = install(&fake, &dir, &path_env, &no, &|_| {}).unwrap();
         assert_eq!(p, dir.join("fakera/fake-ra"));
         assert_eq!(std::fs::read(&p).unwrap(), payload);
         assert!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o111 != 0, "runnable");
         let bad: &'static [Asset] = Box::leak(vec![Asset { sha256: "0000000000000000000000000000000000000000000000000000000000000000", ..assets[0] }].into_boxed_slice());
         let _ = std::fs::remove_dir_all(dir.join("fakera"));
-        let e = install(&Permit::test(), &Recipe { install: Install::Download(bad), ..fake }, &dir, &path_env, &no, &|_| {}).unwrap_err();
+        let e = install(&Recipe { install: Install::Download(bad), ..fake }, &dir, &path_env, &no, &|_| {}).unwrap_err();
         assert!(e.contains("did not match its checksum"), "{e}");
         assert!(!dir.join("fakera/fake-ra").exists() && !dir.join(".fakera-download").exists(), "nothing kept");
         // too old a runtime: stopped before anything runs, said plainly
         script("node", "echo v14.0.0");
-        let e = install(&Permit::test(), recipe_id("intelephense").unwrap(), &dir, &path_env, &no, &|_| {}).unwrap_err();
+        let e = install(recipe_id("intelephense").unwrap(), &dir, &path_env, &no, &|_| {}).unwrap_err();
         assert!(e.starts_with("Node 18 or newer is needed for Intelephense"), "{e}");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1171,7 +1190,7 @@ mod tests {
         let good = zip_of(&[("clangd_9.9.9/bin/clangd", b"#!/bin/sh\necho clangd\n"), ("clangd_9.9.9/lib/clang/x.h", b"")]);
         let assets = leak_asset(&d.join("good.zip"), &good, Pack::Zip, "clangd_9.9.9/bin/clangd");
         let fake = Recipe { id: "fakec", group: "fakec", language: "Fake C", label: "Fake clangd", bins: &[("clangd", &[])], install: Install::Download(assets), runtime: None, note: "" };
-        let p = install(&Permit::test(), &fake, &dir, "/usr/bin:/bin", &no, &|_| {}).unwrap();
+        let p = install(&fake, &dir, "/usr/bin:/bin", &no, &|_| {}).unwrap();
         assert_eq!(p, dir.join("fakec/clangd_9.9.9/bin/clangd"));
         use std::os::unix::fs::PermissionsExt;
         assert!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o111 != 0, "runnable");
@@ -1182,17 +1201,17 @@ mod tests {
         // a new download without the program: not installed, the old one stays as it was
         let broken = zip_of(&[("README", b"nothing here")]);
         let bad = leak_asset(&d.join("broken.zip"), &broken, Pack::Zip, "clangd_9.9.9/bin/clangd");
-        let e = install(&Permit::test(), &Recipe { install: Install::Download(bad), ..fake }, &dir, "/usr/bin:/bin", &no, &|_| {}).unwrap_err();
+        let e = install(&Recipe { install: Install::Download(bad), ..fake }, &dir, "/usr/bin:/bin", &no, &|_| {}).unwrap_err();
         assert!(e.contains("does not have"), "{e}");
         assert_eq!(tern_copy(&fake, &dir), Some(p.clone()), "the old install still works");
         // cancelled: nothing changes
         let yes = std::sync::atomic::AtomicBool::new(true);
-        assert_eq!(install(&Permit::test(), &fake, &dir, "/usr/bin:/bin", &yes, &|_| {}).unwrap_err(), "Cancelled");
+        assert_eq!(install(&fake, &dir, "/usr/bin:/bin", &yes, &|_| {}).unwrap_err(), "Cancelled");
         assert_eq!(tern_copy(&fake, &dir), Some(p.clone()));
         // a folder left without its completion mark (a crash mid-way before 0.9.0's way) is not an install: Install repairs it
         std::fs::remove_file(dir.join("fakec").join(COMPLETE)).unwrap();
         assert_eq!(tern_copy(&fake, &dir), None, "an incomplete folder never counts as installed");
-        assert_eq!(install(&Permit::test(), &fake, &dir, "/usr/bin:/bin", &no, &|_| {}).unwrap(), p, "Install sets it up again");
+        assert_eq!(install(&fake, &dir, "/usr/bin:/bin", &no, &|_| {}).unwrap(), p, "Install sets it up again");
         let _ = std::fs::remove_dir_all(&d);
     }
     /// Every npm-based helper installs into the same folder: one npm at a time there (two at once broke node_modules).
@@ -1205,11 +1224,56 @@ mod tests {
         script("node", "echo v20.0.0");
         script("npm", "echo start >> \"$3/log\"; sleep 0.4; mkdir -p \"$3/node_modules/.bin\"; for b in yaml-language-server bash-language-server; do printf '#!/bin/sh\\n' > \"$3/node_modules/.bin/$b\"; chmod +x \"$3/node_modules/.bin/$b\"; done; echo end >> \"$3/log\"");
         let path_env = format!("{}:/usr/bin:/bin", bin.to_string_lossy());
-        let hs: Vec<_> = ["yaml", "sh"].into_iter().map(|g| { let (dir, path_env) = (dir.clone(), path_env.clone()); std::thread::spawn(move || install(&Permit::test(), recipe(g).unwrap(), &dir, &path_env, &std::sync::atomic::AtomicBool::new(false), &|_| {})) }).collect();
+        let hs: Vec<_> = ["yaml", "sh"].into_iter().map(|g| { let (dir, path_env) = (dir.clone(), path_env.clone()); std::thread::spawn(move || install(recipe(g).unwrap(), &dir, &path_env, &std::sync::atomic::AtomicBool::new(false), &|_| {})) }).collect();
         for h in hs { assert!(h.join().unwrap().is_ok()); }
         assert_eq!(std::fs::read_to_string(dir.join("log")).unwrap(), "start\nend\nstart\nend\n", "never two npm runs at once in one folder");
         assert_eq!(folder_of(recipe_id("intelephense").unwrap(), &dir), folder_of(recipe("css").unwrap(), &dir));
         assert_ne!(folder_of(recipe_id("basedpyright").unwrap(), &dir), folder_of(recipe_id("intelephense").unwrap(), &dir), "other folders: side by side");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// (0.18.2) A helper that was removed stays away: npm and Composer bring back everything they know of with the next helper, and
+    /// Tern used it again.
+    #[test]
+    fn a_removed_helper_does_not_come_back_with_the_next_one() {
+        let d = std::env::temp_dir().join(format!("tern-recipes-gone-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); let (bin, dir) = (d.join("bin"), d.join("servers")); let no = std::sync::atomic::AtomicBool::new(false);
+        put(bin.join("node"), "#!/bin/sh\necho v20.0.0\n");
+        // as npm does it: all of package.json is made, whatever was asked for; without a connection it removes nothing
+        put(bin.join("npm"), r#"#!/bin/sh
+echo "$@" >> "$3/log"; [ "$1" = uninstall ] && exit 1; [ "$1" = install ] || exit 0
+[ -f "$3/package.json" ] || printf '{"dependencies": {\n}}\n' > "$3/package.json"
+for p in "$@"; do case "$p" in *@*.*) n="${p%@*}"; { printf '{"dependencies": {\n"%s": "^1",\n' "$n"; grep '^"' "$3/package.json" | grep -v "^\"$n\"" ; } | sed '$s/,$//' > "$3/new"; echo '}}' >> "$3/new"; mv "$3/new" "$3/package.json";; esac; done
+mkdir -p "$3/node_modules/.bin"; for n in $(sed -n 's/^"\([^"]*\)".*/\1/p' "$3/package.json"); do mkdir -p "$3/node_modules/$n"; case "$n" in vscode-langservers-extracted) l="vscode-css-language-server vscode-html-language-server vscode-json-language-server";; *) l="$n";; esac; for b in $l; do echo x > "$3/node_modules/.bin/$b"; done; done
+"#);
+        let path = format!("{}:/usr/bin:/bin", bin.display()); let up = |g: &str| install(recipe(g).unwrap(), &dir, &path, &no, &|_| {}).unwrap(); let here = |g: &str| tern_copy(recipe(g).unwrap(), &dir).is_some();
+        up("yaml"); up("css"); up("html"); assert!(here("yaml") && here("css") && here("html"));
+        uninstall(recipe("yaml").unwrap(), &dir, &path).unwrap(); uninstall(recipe("html").unwrap(), &dir, &path).unwrap(); assert!(!here("yaml") && !here("html") && here("css"));
+        assert!(std::fs::read_to_string(dir.join("log")).unwrap().contains(&format!("uninstall --prefix {}", dir.display())), "npm takes away what came with it too");
+        up("sh"); assert!(here("sh") && here("css") && !here("yaml") && !here("html"), "back again: {:?}", (here("yaml"), here("html"))); assert!(!dir.join("node_modules/yaml-language-server").exists());
+        up("html"); up("yaml"); assert!(here("yaml") && here("html"), "Install brings it");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// (0.18.2) A set-up waits only for one into the same folder, not for every other on the machine.
+    #[test]
+    fn helpers_with_folders_of_their_own_install_side_by_side() {
+        let d = std::env::temp_dir().join(format!("tern-recipes-side-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); let (bin, dir) = (d.join("bin"), d.join("servers"));
+        put(bin.join("node"), "#!/bin/sh\necho v20.0.0\n"); put(bin.join("npm"), "#!/bin/sh\n[ $1 = install ] || exit 0\nmkdir -p \"$3/node_modules/.bin\"; echo x > \"$3/started\"; while [ ! -f \"$3/go-on\" ]; do sleep 0.05; done; echo x > \"$3/node_modules/.bin/yaml-language-server\"\n"); let path = format!("{}:/usr/bin:/bin", bin.display());
+        let (d2, p2) = (dir.clone(), path.clone()); let t = std::thread::spawn(move || install(recipe("yaml").unwrap(), &d2, &p2, &std::sync::atomic::AtomicBool::new(false), &|_| {}).is_ok());
+        let t0 = std::time::Instant::now(); while !dir.join("started").exists() { assert!(t0.elapsed().as_secs() < 20); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        let fake = Recipe { id: "fakes", group: "fakes", language: "Fake", label: "Fake", bins: &[("s", &[])], install: Install::Download(leak_asset(&d.join("s.zip"), &zip_of(&[("s", b"x")]), Pack::Zip, "s")), runtime: None, note: "" };
+        let stop = std::sync::atomic::AtomicBool::new(false); let got = std::thread::scope(|s| { let h = s.spawn(|| install(&fake, &dir, &path, &stop, &|_| {})); for _ in 0..500 { if h.is_finished() { break } std::thread::sleep(std::time::Duration::from_millis(10)); } stop.store(true, std::sync::atomic::Ordering::Relaxed); h.join().unwrap() });
+        std::fs::write(dir.join("go-on"), "").unwrap(); assert!(t.join().unwrap()); assert!(got.is_ok(), "it waited for the other one: {got:?}"); let _ = std::fs::remove_dir_all(&d);
+    }
+    /// (0.18.2) A tool that writes much to its errors goes on: both of its outputs are read at once.
+    #[test]
+    fn a_setup_that_writes_many_errors_does_not_hang() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)); let s2 = stop.clone(); std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(8)); s2.store(true, std::sync::atomic::Ordering::Relaxed); });
+        assert_eq!(run("/bin/sh", &["-c", "head -c 400000 /dev/zero | tr '\\0' x >&2; echo done"], &std::env::temp_dir(), &[("PATH", "/usr/bin:/bin".into())], &stop).as_deref(), Ok("done\n"));
+    }
+    /// (0.18.2) "Turn off here" is for every helper, Java's too.
+    #[test]
+    fn a_helper_turned_off_in_a_project_is_not_used_there() {
+        let d = std::env::temp_dir().join(format!("tern-recipes-offhere-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); let (a, b) = (d.join("a"), d.join("b")); for x in [&a, &b] { std::fs::create_dir_all(x).unwrap(); std::fs::write(x.join("artisan"), "").unwrap(); } let s = |p: &PathBuf| p.to_string_lossy().to_string(); let look = |g: &str, p: &PathBuf| find_with(g, &s(p), "", &d.join("servers"), "/usr/bin:/bin").map_or_else(|e| e, |_| "found".into());
+        for g in groups() { let id = engine_here(g).unwrap().id; let was = look(g, &a); assert!(!was.contains("turned off in this project"), "{g}: {was}"); installs::set_off(id, &s(&a), true).unwrap(); assert_eq!(look(g, &a), "not-needed: turned off in this project", "{g}"); assert_eq!(look(g, &b), was.replace(&s(&a), &s(&b)), "{g}: only there"); installs::set_off(id, &s(&a), false).unwrap(); }
         let _ = std::fs::remove_dir_all(&d);
     }
     /// A set-up two projects (or two members of a remote one) wait for stops only when the last of them stops waiting.
@@ -1240,7 +1304,6 @@ mod tests {
     #[test]
     fn kotlin_lsp_is_set_up_by_tern() {
         let r = recipe("kt").unwrap();
-        assert!(crate::core::lsp::installable("kt"), "no longer a manual install");
         let Install::Download(assets) = r.install else { panic!("a download") };
         for (os, arch) in [("macos", "aarch64"), ("macos", "x86_64"), ("linux", "x86_64"), ("linux", "aarch64")] {
             let a = assets.iter().find(|a| a.os == os && a.arch == arch).unwrap_or_else(|| panic!("{os} {arch}"));
@@ -1276,7 +1339,7 @@ mod tests {
         std::fs::write(dir.join("node_modules/.bin/vue-language-server"), "").unwrap();
         let st = find_with("vue", &proj.to_string_lossy(), "", &dir, "/usr/bin:/bin").unwrap();
         let init = st.init.unwrap();
-        assert_eq!(init["vue"]["hybridMode"], false);
+        assert_eq!(init["vue"]["hybridMode"], false); assert_eq!(st.settings["typescript"]["updateImportsOnFileMove"]["enabled"], "never", "a move is asked about once"); assert_eq!(st.settings["typescript"]["inlayHints"]["parameterNames"]["enabled"], "literals");
         assert!(init["typescript"]["tsdk"].as_str().is_some_and(|t| t.ends_with("node_modules/typescript/lib")));
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1355,7 +1418,7 @@ mod tests {
         let jar = b"PK fake jar";
         let assets = leak_asset(&d.join("plugin.jar"), jar, Pack::File, "com.microsoft.java.debug.plugin-9.9.9.jar");
         let fake = Recipe { id: "fakejd", group: "fakejd", language: "Java", label: "java-debug", bins: &[], install: Install::Download(assets), runtime: None, note: "" };
-        let p = install(&Permit::test(), &fake, &dir, "/usr/bin:/bin", &std::sync::atomic::AtomicBool::new(false), &|_| {}).unwrap();
+        let p = install(&fake, &dir, "/usr/bin:/bin", &std::sync::atomic::AtomicBool::new(false), &|_| {}).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), jar);
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o111, 0, "a jar is not made runnable");

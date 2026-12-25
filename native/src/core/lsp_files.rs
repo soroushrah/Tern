@@ -146,21 +146,6 @@ pub fn text_usages(root: &str, word: &str, max: usize) -> Result<Vec<super::text
     Ok(hits)
 }
 
-/// A workspace edit (a rename, a quick fix, `workspace/applyEdit`) as each file's edits: `changes` and the text
-/// edits of `documentChanges` (creating, renaming and deleting files are left out), file paths decoded.
-pub fn edit_files(edit: &Value) -> Vec<(String, Vec<lsp_types::TextEdit>)> {
-    let mut files: Vec<(String, Vec<lsp_types::TextEdit>)> = vec![];
-    let mut add = |uri: &str, e: Vec<lsp_types::TextEdit>| { let p = super::lsp::path_of(uri); match files.iter_mut().find(|x| x.0 == p) { Some(x) => x.1.extend(e), None => files.push((p, e)) } };
-    if let Some(ch) = edit["changes"].as_object() { for (u, e) in ch { add(u, serde_json::from_value::<Vec<lsp_types::TextEdit>>(e.clone()).unwrap_or_default()); } }
-    for d in edit["documentChanges"].as_array().into_iter().flatten() {
-        let Some(u) = d["textDocument"]["uri"].as_str() else { continue };
-        // (an annotated edit is a text edit with a label)
-        let edits: Vec<lsp_types::TextEdit> = d["edits"].as_array().into_iter().flatten().filter_map(|e| serde_json::from_value::<lsp_types::TextEdit>(json!({"range": e["range"], "newText": e["newText"]})).ok()).collect();
-        add(u, edits);
-    }
-    files
-}
-
 // ---------------------------------------------------------------------------------------------------- changes on disk
 /// Whether a server of this language group cares about a changed file (its languages and their project files).
 pub fn watched(group: &str, path: &str) -> bool {
@@ -333,23 +318,6 @@ mod tests {
         let ix = crate::core::findex::get(&root, false);
         assert!(std::sync::Arc::ptr_eq(&ix, &crate::core::findex::get(&root, false)));
         crate::core::findex::forget(&root); let _ = std::fs::remove_dir_all(&dir);
-    }
-    /// A quick fix's (or a rename's) workspace edit, in both forms servers send (`changes`, `documentChanges` with
-    /// versions and annotated edits), as each file's edits; applied where they belong.
-    #[test]
-    fn a_workspace_edit_becomes_each_files_edits() {
-        let r = |l: u32, a: u32, b: u32| json!({"start": {"line": l, "character": a}, "end": {"line": l, "character": b}});
-        let edit = json!({
-            "changes": {"file:///w/a.ts": [{"range": r(0, 4, 8), "newText": "fixed"}]},
-            "documentChanges": [
-                {"textDocument": {"uri": "file:///w/%5Bid%5D/b.ts", "version": 3}, "edits": [{"range": r(1, 0, 0), "newText": "import x;\n", "annotationId": "a1"}]},
-                {"kind": "create", "uri": "file:///w/new.ts"},
-                {"textDocument": {"uri": "file:///w/a.ts", "version": null}, "edits": [{"range": r(1, 0, 3), "newText": "let"}]},
-            ]});
-        let files = edit_files(&edit);
-        assert_eq!(files.iter().map(|f| (f.0.as_str(), f.1.len())).collect::<Vec<_>>(), vec![("/w/a.ts", 2), ("/w/[id]/b.ts", 1)]);
-        let (out, n) = apply_edits("var oops = 1;\nvar b = 2;\n", &files[0].1);
-        assert_eq!((out.as_str(), n), ("var fixed = 1;\nlet b = 2;\n", 2));
     }
     /// Review 0.8.2 #14: several edits at one place (an import and a use added at the same line) came out in the
     /// reverse order; the LSP rule is the order of the array.

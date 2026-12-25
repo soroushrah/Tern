@@ -92,12 +92,19 @@ impl Workspace {
                         for x in w.inst.runs.iter().filter(|x| x.q.root == r) { q.without(&x.q.pick); } if q.pick.is_empty() { return }
                         w.inst.qs.retain(|x| (&x.root, &x.lang) != (&r, &l)); w.inst.qs.insert(0, q);
                     }
-                    // (it came here meanwhile: with brew, or from another window)
-                    None => { if again { w.lsp.tools_changed(&r, &w.lsp_tx); w.inst.list = None; w.flash("Nothing is missing here", cx); } return }
+                    // (it came here meanwhile: with brew, or from another window; or it was answered for every project)
+                    None => { if again { w.lsp.tools_changed(&r, &[], &w.lsp_tx); w.inst.list = None; w.flash("Nothing is missing here", cx); return } w.inst.qs.retain(|x| (&x.root, &x.lang) != (&r, &l)); }
                 },
             }
             w.redraw(CENTER.and(OVER).and(STATUS), cx);
         }); }).detach();
+    }
+    /// Something was answered or set up on a project's machine: the questions that wait for a language there are asked again, and go
+    /// when nothing is missing any more.
+    pub fn inst_answered(&mut self, root: &str, lang: &str, cx: &mut Context<Self>) {
+        let machine = |r: &str| crate::core::remote::split(r).map(|x| x.0.to_string()); let there = machine(root);
+        let l: Vec<String> = self.inst.qs.iter().filter(|q| q.lang == lang && machine(&q.root) == there).map(|q| q.root.clone()).collect();
+        for r in l { self.inst_ask(&r, lang, None, false, None, cx); }
     }
     /// An error that says a tool is missing (`installs::wanted`) is a question instead: true. `then` goes on with what was asked for.
     /// `soft`: nobody asked for it just now (a save that formats): not asked again after "Not now".
@@ -111,7 +118,7 @@ impl Workspace {
         let (ask, r, l) = (self.inst.ask.clone(), root.to_string(), lang.to_string()); let r2 = r.clone();
         let got = cx.background_executor().spawn(async move { ask(&r2, "question", json!({"lang": l, "again": true})) });
         cx.spawn(async move |w, cx| { let got = got.await; let _ = w.update(cx, |w, cx| match got.map(|v| Q::read(&v, &r, None, true, None)) {
-            Ok(Some(q)) => w.inst_go(q, cx), Ok(None) => { w.lsp.tools_changed(&r, &w.lsp_tx); w.flash("Nothing is missing here", cx); } Err(e) => w.flash(&e, cx) }); }).detach();
+            Ok(Some(q)) => w.inst_go(q, cx), Ok(None) => { w.lsp.tools_changed(&r, &[], &w.lsp_tx); w.flash("Nothing is missing here", cx); } Err(e) => w.flash(&e, cx) }); }).detach();
     }
     /// Install these tools of a project (Settings' and a dialog's Install, each next to its size): the person's yes.
     pub fn inst_tools(&mut self, root: &str, ids: &[&str], then: Option<Then>, cx: &mut Context<Self>) {
@@ -160,7 +167,7 @@ impl Workspace {
             Some(e) if e == "Cancelled" => self.flash("Cancelled", cx),
             Some(e) => { q.error = Some(e); if q.card { self.inst.dlg = Some(q); } else { self.inst.qs.insert(0, q); } }
             None => {
-                self.lsp.tools_changed(&q.root, &self.lsp_tx);
+                self.lsp.tools_changed(&q.root, &q.pick.iter().map(String::as_str).collect::<Vec<_>>(), &self.lsp_tx); self.inst_answered(&q.root, &q.lang, cx);
                 self.flash(&format!("{} installed", q.chosen().map(|p| text(p, "label")).collect::<Vec<_>>().join(", ")), cx);
                 if let Some(then) = q.then { crate::ui::shell::with_ws(cx, then); }
             }
@@ -187,7 +194,10 @@ impl Workspace {
         let q = if tool { match self.inst.dlg.take() { Some(q) => q, None => return } } else if i < self.inst.qs.len() { self.inst.qs.remove(i) } else { return };
         let ask = self.inst.ask.clone();
         // (a tool asked for just now: closing its card is no answer for the next time)
-        if q.keep { cx.background_executor().spawn(async move { let _ = ask(&q.root, "answer", json!({"lang": q.lang, "answer": answer})); }).detach(); }
+        if q.keep {
+            let (r, l) = (q.root.clone(), q.lang.clone()); let done = cx.background_executor().spawn(async move { let _ = ask(&q.root, "answer", json!({"lang": q.lang, "answer": answer})); });
+            cx.spawn(async move |w, cx| { done.await; if answer == "never" { let _ = w.update(cx, |w, cx| w.inst_answered(&r, &l, cx)); } }).detach();
+        }
         self.redraw(CENTER.and(OVER).and(STATUS), cx);
     }
     /// The question that shows now: the one of the open file's language first.
@@ -276,7 +286,7 @@ impl Workspace {
         let (ask, r) = (self.inst.ask.clone(), root.to_string()); let r2 = r.clone();
         cx.spawn(async move |w, cx| {
             let got = cx.background_executor().spawn(async move { ask(&r2, what, args) }).await;
-            let _ = w.update(cx, |w, cx| { w.inst.list = None; match got { Ok(_) => w.lsp.tools_changed(&r, &w.lsp_tx), Err(e) => w.flash(&e, cx) } w.redraw(OVER.and(STATUS), cx); });
+            let _ = w.update(cx, |w, cx| { w.inst.list = None; match got { Ok(_) => w.lsp.tools_changed(&r, &[], &w.lsp_tx), Err(e) => w.flash(&e, cx) } w.redraw(OVER.and(STATUS), cx); });
         }).detach();
     }
     /// Settings → Languages & Tools.
@@ -323,7 +333,7 @@ impl Workspace {
         if !busy {
             if choice && there && r["used"] != true && !older { menu.push(item("use", "Use this one")); }
             // (only what works by itself can be turned off: a debugger or a formatter runs when it is asked for)
-            if !group.is_empty() && !off_all { if !off_here && !older { menu.push(item("off", "Turn off here")); } menu.push(item("off-all", "Turn off everywhere")); }
+            if !group.is_empty() && !off_all && crate::core::lsp_recipes::can_be_off(&id) { if !off_here && !older { menu.push(item("off", "Turn off here")); } menu.push(item("off-all", "Turn off everywhere")); }
             if group == "ruff" && r["no_need"] == true { menu.push(item("on-all", "Turn on everywhere")); }
             if here.is_some() { menu.push(item("remove", "Remove")); }
         }

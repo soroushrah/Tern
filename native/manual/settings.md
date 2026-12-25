@@ -112,11 +112,11 @@ Editing:
 
 Then the tools by category (the languages of the open files first): Languages (each language's helper, and Go itself), Debuggers, Formatters, linters (Prettier, Laravel Pint, rustfmt, golangci-lint), Databases (DuckDB, Oracle Instant Client). A row says what it is, its state, its version, size, source and licence, and what a helper takes in memory:
 - "Not installed", with "Install" (the size is on the row; the press is the yes). While it comes the row and the status bar say how far it is, with "Cancel". A failure says why, with "Try again".
-- "Installed 1.1.0"; "Installed 0.20.0 · 0.25.0 is out" with "Update". "Your own: /opt/homebrew/bin/gopls": a copy you installed; Tern uses it and never changes or removes it. "· in use" where a language has two engines.
+- "Installed 1.1.0"; "Installed 0.20.0 · 0.25.0 is out" with "Update". "Your own: /opt/homebrew/bin/gopls": a copy you installed; Tern uses it and never changes or removes it (a formatter: what Reformat Code runs in this project). An update runs at once, in every open project of that machine. "· in use" where a language has two engines.
 - "Off in this project" / "Off", with "Turn on". "Not needed in this project": Laravel's helper without an `artisan` file, Ruff in a project that does not configure it.
-- "⋯" has the rest: "Use this one", "Turn off here" (this project), "Turn off everywhere" (this device's setting, saved as `lspOff`), "Turn on everywhere" (Ruff, in every Python project: `lspOn`), "Remove" (Tern's copy goes from that machine and does not come back by itself).
+- "⋯" has the rest: "Use this one", "Turn off here" (this project), "Turn off everywhere" (this device's setting, saved as `lspOff`), "Turn on everywhere" (Ruff, in every Python project: `lspOn`) (Go itself and Django's types are only used by others: nothing to turn off), "Remove" (Tern's copy goes from that machine and does not come back by itself).
 
-A machine with an older Tern shows its language helpers only; to install there, update its Tern (what that Tern would install by itself is offered here first).
+A machine with an older Tern shows its language helpers only; to install there, update its Tern (what that Tern would install by itself is offered here first). A device with an older Tern cannot install tools on this one: it says "Update Tern on this device to install it".
 
 ## Shortcuts
 

@@ -67,7 +67,7 @@ Only bugs a new feature can bring back, one short line each. A bug that its own 
 45. Nothing a project's files say runs as a command; an unknown `${name}` stops the task.
 46. A read by Claude never changes data or commits; prod waits for a Commit.
 47. What Claude can change is Off, Ask or Auto, and an ask is never a silent yes.
-48. The general helpers (CSS, HTML, JSON, YAML, Shell, Prettier) come with no question, removed ones stay away; a language's tools, debuggers and database clients are offered, one question at a time; a look for a tool downloads nothing.
+48. The general helpers (CSS, HTML, JSON, YAML, Shell, Prettier) come with no question, removed ones stay away, also after the next install; a language's tools, debuggers and database clients are offered, one question at a time; a look for a tool downloads nothing.
 49. Tern writes only into a project's `.tern/`, and pictures of pages never reach git.
 50. A page opens another app only after a question; a bad certificate asks, never a white page.
 51. One person never sees, stops or undoes another's work on a shared server.
@@ -95,6 +95,6 @@ Only bugs a new feature can bring back, one short line each. A bug that its own 
 
 65. While a helper reads the project, go to and usages say so: never equal names shown as the answer.
 66. A project in a subfolder gets its own helper there, with its own packages and environment. Try helpers and debuggers with the real ones too, not only fakes.
-67. The helper someone has stays, and is never written over, until they choose another.
+67. The helper someone has stays, and is never written over, until they choose another; an updated one runs at once.
 68. A rename, quick fix, extract or file move changes all its files or none, with one Undo; one that changes nothing says so.
 69. A closed box gives the keyboard back to where it was. ⌘S saves the text you are in: the tab, a database console's query, the file beside Review; ⌘⏎ runs the query in every key set.

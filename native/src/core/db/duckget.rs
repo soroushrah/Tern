@@ -6,7 +6,7 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use crate::core::installs::{remove_folder, Permit};
+use crate::core::installs::remove_folder;
 
 /// The DuckDB release Tern uses: one version, pinned with its files' checksums. To move to a newer one, take each
 /// file's `digest` from GitHub's API (`gh api repos/duckdb/duckdb/releases/tags/v<version>`), and run the tests with
@@ -62,18 +62,18 @@ pub fn remove() -> Result<(), String> { remove_folder(home_dir().parent().ok_or(
 fn complete_in(dir: &Path, a: &Asset) -> bool { dir.join(COMPLETE).is_file() && dir.join(a.lib).is_file() }
 
 /// Download, check and unpack DuckDB's engine for this system into `~/.tern/duckdb/<version>/`.
-pub fn install(permit: &Permit, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
-    install_into(permit, &home_dir(), asset()?, cancel, step)
+pub fn install(cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
+    install_into(&home_dir(), asset()?, cancel, step)
 }
 /// The same into `dir`, from `a`: the archive is fetched and checked beside `dir`, its library unpacked into a new
 /// folder beside it, marked complete, and only then put in place of `dir`; anything that fails leaves nothing behind
 /// (and an install already there as it was).
-pub(crate) fn install_into(permit: &Permit, dir: &Path, a: &Asset, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
+pub(crate) fn install_into(dir: &Path, a: &Asset, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
     let parent = dir.parent().ok_or("no folder for DuckDB")?;
     std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     let name = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
     let tmp = parent.join(format!(".{name}-download"));
-    crate::core::http::download_checked(permit, "DuckDB", a.url, a.sha256, &tmp, cancel, step)?;
+    crate::core::http::download_checked("DuckDB", a.url, a.sha256, &tmp, cancel, step)?;
     step("Unpacking DuckDB…");
     let new = parent.join(format!(".{name}-new"));
     let res = unpack(&tmp, a, &new, cancel);
@@ -233,7 +233,7 @@ mod tests {
         let good = targz(&[("libduckdb.so", b"\x7fELF not really"), ("duckdb.h", b"/* header */")]);
         let a = Asset { os: "", arch: "", url: Box::leak(serve(good.clone(), None, 1).into_boxed_str()), sha256: sum(&good), lib: "libduckdb.so" };
         let steps = std::sync::Mutex::new(Vec::<String>::new());
-        install_into(&Permit::test(), &dir, &a, &no, &|s| steps.lock().unwrap().push(s.to_string())).unwrap();
+        install_into(&dir, &a, &no, &|s| steps.lock().unwrap().push(s.to_string())).unwrap();
         assert!(complete_in(&dir, &a), "the library and its completion mark");
         assert_eq!(std::fs::read(dir.join("libduckdb.so")).unwrap(), b"\x7fELF not really");
         assert!(!dir.join("duckdb.h").exists(), "only the library is taken out of the archive");
@@ -243,20 +243,20 @@ mod tests {
         // a wrong checksum: refused, never kept; the install already there stays as it was
         let other = targz(&[("libduckdb.so", b"something else")]);
         let bad = Asset { url: Box::leak(serve(other.clone(), None, 3).into_boxed_str()), sha256: sum(b"not this"), ..a };
-        let e = install_into(&Permit::test(), &dir, &bad, &no, &|_| {}).unwrap_err();
+        let e = install_into(&dir, &bad, &no, &|_| {}).unwrap_err();
         assert!(e.contains("did not match its checksum"), "{e}");
         assert_eq!(std::fs::read(dir.join("libduckdb.so")).unwrap(), b"\x7fELF not really", "the old one untouched");
         assert!(leftovers(&d.join("duckdb")).is_empty(), "the wrong download is gone: {:?}", leftovers(&d.join("duckdb")));
         // a fresh folder and a download cut off on its way (3 tries): nothing half-installed
         let dir2 = d.join("fresh").join(VERSION);
         let cut = Asset { url: Box::leak(serve(good.clone(), Some(good.len() / 2), 3).into_boxed_str()), ..a };
-        let e = install_into(&Permit::test(), &dir2, &cut, &no, &|_| {}).unwrap_err();
+        let e = install_into(&dir2, &cut, &no, &|_| {}).unwrap_err();
         assert!(e.starts_with("Could not download DuckDB"), "{e}");
         assert!(!dir2.exists() && leftovers(&d.join("fresh")).is_empty(), "nothing there: {:?}", leftovers(&d.join("fresh")));
         // an archive without the library: refused, nothing kept
         let empty = targz(&[("README", b"no library")]);
         let none = Asset { url: Box::leak(serve(empty.clone(), None, 1).into_boxed_str()), sha256: sum(&empty), ..a };
-        let e = install_into(&Permit::test(), &dir2, &none, &no, &|_| {}).unwrap_err();
+        let e = install_into(&dir2, &none, &no, &|_| {}).unwrap_err();
         assert!(e.contains("does not have libduckdb.so"), "{e}");
         assert!(!dir2.exists() && leftovers(&d.join("fresh")).is_empty());
         // a folder without its completion mark is not an install

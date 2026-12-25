@@ -236,7 +236,7 @@ impl Workspace {
         // (0.18.2) being installed: its own item says how far it is
         if lang.is_some_and(|l| self.inst_runs(&root, l)) { return None }
         // "PHP: not installed": a tap asks again, Install takes what the question suggests
-        if let (Some(Status::Missing(_)), Some(lang)) = (&st, lang.filter(|l| lsp::installable(li.group) && !crate::core::installs::GENERAL.contains(l))) {
+        if let (Some(Status::Missing(_)), Some(lang)) = (&st, lang.filter(|l| !crate::core::installs::GENERAL.contains(l))) {
             let r2 = root.clone();
             return Some(div().flex().items_center().gap(px(8.)).child(div().id("st-lsp").relative().child(probe("st-lsp")).cursor_pointer().flex().items_center().gap(px(8.)).hover(|s| s.text_color(t.tx)).child(div().size(px(7.)).rounded(px(4.)).bg(t.fa)).child(format!("{}: not installed", crate::core::installs::lang_name(lang)))
                     .on_click(cx.listener(move |w, _, _, cx| w.inst_ask(&root, lang, None, true, None, cx))))
@@ -269,7 +269,7 @@ impl Workspace {
     /// The helpers' menu: Install asks (what, how big, from whom); Try again is for one that may be set up already.
     fn helper_again(&mut self, group: &str, failed: bool, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return }; let Some(r) = crate::core::lsp_recipes::recipe(group) else { return };
-        if failed { self.lsp.tools_changed(&root, &self.lsp_tx); return }
+        if failed { self.lsp.tools_changed(&root, &[], &self.lsp_tx); return }
         if let Some(l) = crate::ui::installui::lang_of_group(r.group) { self.overlay = None; self.inst_ask(&root, l, None, true, None, cx); }
     }
     /// (0.9.1) Cancel a helper's set-up (the status bar, the helpers' menu, Settings), where the project is.
@@ -395,12 +395,11 @@ impl Workspace {
                 Some(Status::Running) => ("running".into(), None),
                 Some(Status::Starting) => ("starting…".into(), None),
                 Some(Status::Installing(step)) => (step.clone(), Some(("lh-cancel", "Cancel"))),
-                Some(Status::Missing(_)) => ("not installed".into(), if lsp::installable(l.group) { Some(("lh-install", "Install")) } else { None }),
-                Some(Status::Error(e)) => (e.clone(), if lsp::installable(l.group) { Some(("lh-install", "Try again")) } else { None }),
+                Some(Status::Missing(_)) => ("not installed".into(), Some(("lh-install", "Install"))),
+                Some(Status::Error(e)) => (e.clone(), Some(("lh-install", "Try again"))),
                 Some(Status::Off) => ("off".into(), Some(("lh-on", "Turn on"))),
                 _ => ("starts when a file of its language is opened".into(), None),
             };
-            let manual = crate::core::lsp_recipes::recipe(l.group).and_then(|r| if let crate::core::lsp_recipes::Install::Manual(m) = r.install { Some(m) } else { None });
             let note = self.lsp.notes.lock().unwrap().get(&self.lsp.key_of(&root, l.group, active.as_deref().unwrap_or(""))).cloned();
             // a runtime's page from the message ("— Install Node (https://nodejs.org)")
             let url = txt.rsplit_once('(').and_then(|(_, u)| u.strip_suffix(')')).filter(|u| u.starts_with("https://")).map(str::to_string);
@@ -410,7 +409,6 @@ impl Workspace {
                     .child(div().relative().child(probe("lh-state")).flex_1().min_w_0().text_size(px(13.)).text_color(if matches!(st, Some(Status::Error(_)) | Some(Status::Missing(_))) { t.red } else { t.mu }).child(txt.clone()))
                     .when_some(btn, |d, (id, label)| { let g2 = g.clone(); let failed = label == "Try again"; let on = id == "lh-on"; let cancel = id == "lh-cancel"; d.child(if cancel { ghost(t) } else { primary(t) }.id(id).relative().child(probe(id)).flex().items_center().child(label).on_click(cx.listener(move |w, _, _, cx| { if cancel { w.cancel_helper_setup(&g2, cx); } else if on { w.set_helper_off(&g2, false, cx); } else { w.helper_again(&g2, failed, cx); } cx.notify(); }))) })
                     .when_some(url, |d, u| d.child(ghost(t).id("lh-runtime").flex().items_center().child("Get it").on_click(move |_, _, cx| crate::ui::opener::open_out(&u, cx)))))
-                .when_some(manual.filter(|_| matches!(st, Some(Status::Missing(_)))), |d, m| d.child(div().text_size(px(12.5)).text_color(t.mu).child(m.to_string())))
                 // (0.9.1) a copy passed over for its version: why Tern uses its own
                 .when_some(note, |d, n| d.child(div().relative().child(probe("lh-note")).text_size(px(12.5)).text_color(t.mu).child(n)))
                 .into_any_element());

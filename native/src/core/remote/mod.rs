@@ -1548,14 +1548,18 @@ mod link_tests {
             s.write_all(&raw(serde_json::json!({"t": "Hologram", "x": 1}))).await.unwrap();
             let dir = p.hdir.join("w"); std::fs::create_dir_all(&dir).unwrap();
             write_msg(&mut s, &Msg::Req { id: 42, op: Op::ListDir { path: dir.to_string_lossy().into() } }).await.unwrap();
-            let (mut unknown, mut listed) = (None, false);
-            while unknown.is_none() || !listed {
+            // (0.18.2) its window has no install question: what is missing says how to get it, not a place that Tern does not have
+            write_msg(&mut s, &Msg::Req { id: 43, op: Op::Call { f: "lsp_install".into(), args: serde_json::json!({"group": "kt", "root": dir.to_string_lossy()}) } }).await.unwrap();
+            let (mut unknown, mut listed, mut kt) = (None, false, None);
+            while unknown.is_none() || !listed || kt.is_none() {
                 match tokio::time::timeout(Duration::from_secs(5), read_any(&mut r, MAX_MSG)).await.expect("the link stayed up").unwrap() {
                     Got::Msg(Msg::Resp { id: 41, err, .. }) => unknown = err,
                     Got::Msg(Msg::Resp { id: 42, ok, .. }) => listed = ok.is_some(),
+                    Got::Msg(Msg::Resp { id: 43, err, .. }) => kt = err,
                     _ => {}
                 }
             }
+            assert_eq!(kt.unwrap(), "Kotlin LSP is not installed on this machine. Update Tern on this device to install it");
             assert!(unknown.unwrap().contains("Teleport"), "answered with what it does not know");
             // a peer not let in yet: a huge first message is refused, and silence ends after the time limit
             let c2 = p.gep.connect(local(&p.hep), super::ALPN).await.unwrap();

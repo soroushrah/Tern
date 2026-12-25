@@ -54,6 +54,20 @@ fn a_language_is_asked_about_before_anything_is_installed(cx: &mut TestAppContex
     wait_for(cx, h, "done", |cx| { cx.executor().advance_clock(std::time::Duration::from_millis(100)); cx.read(|cx| ws.read(cx).inst.runs.is_empty()) });
     assert_eq!(toast(cx, &ws), "Intelephense, PHP Debug installed"); let _ = std::fs::remove_dir_all(&root);
 }
+/// (0.18.2) What another project asks for on the same machine came with this one's yes: its question goes. So does one whose helper
+/// runs by now (set up from another device).
+#[gpui_kit::test]
+fn a_question_that_was_answered_elsewhere_goes(cx: &mut TestAppContext) {
+    let (h, ws, f, root) = php_project(cx, "stale", 1440., Book { question: php(), ..Default::default() }); soon(cx, h, "inst-bar"); let asks = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).inst.qs.iter().map(|q| q.root.clone()).collect::<Vec<_>>());
+    let other = |cx: &mut TestAppContext| { cx.update(|cx| ws.update(cx, |w, cx| w.inst_ask("/another/project", "php", None, false, None, cx))); wait_for(cx, h, "both ask", |cx| asks(cx).len() == 2); };
+    other(cx); clear_probes(); frame(cx, h); click(cx, h, "inst-go"); f.lock().unwrap().question = Value::Null; f.lock().unwrap().states.insert("phpantom".into(), json!({"state": "done"}));
+    wait_for(cx, h, "both are answered", |cx| { cx.executor().advance_clock(std::time::Duration::from_millis(100)); asks(cx).is_empty() });
+    f.lock().unwrap().question = php(); cx.update(|cx| ws.update(cx, |w, cx| w.inst_ask(&root, "php", None, false, None, cx))); wait_for(cx, h, "asked again", |cx| asks(cx).len() == 1);
+    f.lock().unwrap().question = Value::Null; cx.update(|cx| ws.update(cx, |w, cx| w.on_lsp(Event::Status(format!("{root}::php"), "PHPantom".into(), Status::Running), cx))); wait_for(cx, h, "it runs", |cx| asks(cx).is_empty());
+    // "Don't ask again" is for every project of the machine
+    f.lock().unwrap().question = php(); cx.update(|cx| ws.update(cx, |w, cx| w.inst_ask(&root, "php", None, false, None, cx))); other(cx); f.lock().unwrap().question = Value::Null; clear_probes(); frame(cx, h); click(cx, h, "inst-never"); wait_for(cx, h, "never", |cx| asks(cx).is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
 /// Every language and every kind of tool: one question on the screen, never two. A card hides the bar; the card of the
 /// language itself takes its place, a tool's gives it back; what is being installed is not asked about again.
 #[gpui_kit::test]
@@ -131,7 +145,7 @@ fn a_database_offers_what_it_needs(cx: &mut TestAppContext) {
 fn settings_has_every_tool_and_what_can_be_done_with_it(cx: &mut TestAppContext) {
     let row = |id: &str, more: Value| { let mut v = part(id, false); for (k, x) in more.as_object().unwrap() { v[k] = x.clone(); } v };
     let list = json!([row("phpantom", json!({"here": "1.1.0", "used": true, "chosen": true})), row("intelephense", json!({"yours": "/opt/homebrew/bin/intelephense"})), row("laravel-lsp", json!({"no_need": true})), row("gopls", json!({"here": "0.20.0", "update": true, "used": true})),
-        row("codelldb", json!({})), row("prettier", json!({"job": {"state": "failed", "error": "No Node"}})), row("duckdb", json!({"here": "1.0.0"}))]);
+        row("codelldb", json!({})), row("prettier", json!({"job": {"state": "failed", "error": "No Node"}})), row("duckdb", json!({"here": "1.0.0"})), row("go-sdk", json!({"here": "1.27.1"})), row("django-stubs", json!({"here": "5.2.0"})), row("golangci-lint", json!({"here": "2.16.0"}))]);
     for width in [1440., 800.] {
         let (h, ws, f, root) = php_project(cx, &format!("set{width}"), width, Book { list: list.clone(), ..Default::default() });
         cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "lsp".into(); } })).unwrap();
@@ -148,6 +162,8 @@ fn settings_has_every_tool_and_what_can_be_done_with_it(cx: &mut TestAppContext)
         soon(cx, h, "tool-more-phpantom"); click(cx, h, "tool-more-phpantom"); clear_probes(); frame(cx, h); click(cx, h, "tool-more-phpantom:off-all"); assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.lsp_off.clone()), ["php"]);
         soon(cx, h, "tool-go-phpantom"); click(cx, h, "tool-go-phpantom"); assert!(cx.read(|cx| ws.read(cx).saved.settings.lsp_off.is_empty()), "Turn on");
         soon(cx, h, "tool-more-phpantom"); click(cx, h, "tool-more-phpantom"); clear_probes(); frame(cx, h); click(cx, h, "tool-more-phpantom:remove"); assert_eq!(asked(&f, "remove")[0]["id"], "phpantom");
+        // (only what Tern turns off can be turned off)
+        for (id, off) in [("go-sdk", false), ("django-stubs", false), ("golangci-lint", true)] { press(cx, h, "cmd-a"); input(cx, h, id); let m = format!("tool-more-{id}"); soon(cx, h, &m); click(cx, h, &m); clear_probes(); frame(cx, h); assert_eq!((drawn(&format!("{m}:off")), drawn(&format!("{m}:remove"))), (off, true), "{id}"); click(cx, h, &m); clear_probes(); frame(cx, h); click(cx, h, "tools-search"); }
         press(cx, h, "cmd-a"); input(cx, h, "gopls"); soon(cx, h, "tool-go-gopls"); wait_for(cx, h, "only it", |cx| !seen(cx, h, "tool-phpantom")); click(cx, h, "tool-go-gopls"); assert_eq!(asked(&f, "answer")[0]["ids"], json!(["gopls"]));
         press(cx, h, "cmd-a"); input(cx, h, "vadimcn"); soon(cx, h, "tool-codelldb"); assert!(!drawn("tool-phpantom") && !drawn("set-ctl:Inlay hints")); input(cx, h, "zzz"); assert!(!seen(cx, h, "tool-codelldb")); soon(cx, h, "tools-none"); let _ = std::fs::remove_dir_all(&root);
     }

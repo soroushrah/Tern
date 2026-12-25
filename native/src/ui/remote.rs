@@ -898,7 +898,7 @@ impl Workspace {
                     Some((now, _)) => self.editors.confirm(&path, now),
                     None => {}
                 }
-                self.remote.homeless.remove(&path);
+                self.remote.homeless.remove(&path); self.file_written(&path, cx);
                 self.refresh_git(); cx.notify();
             }
             // the other machine is away: kept and written when it is back; the editor stays unsaved until then

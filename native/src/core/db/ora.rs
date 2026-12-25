@@ -39,14 +39,14 @@ pub fn remove() -> Result<(), String> { crate::core::installs::remove_folder(&cl
 
 /// Download and unpack Instant Client (after the person's yes, through core/db/setup.rs: its steps shown on the connection), then check
 /// Oracle's signature. (0.15.0) Tern's own HTTPS, never the curl program.
-pub fn install(permit: &crate::core::installs::Permit, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
+pub fn install(cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
     let dir = client_dir();
     let tmp = dir.with_file_name(format!("download-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp); std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     let dmg = tmp.join("ic.dmg");
     let mb = |n: u64| (n + 500_000) / 1_000_000;
     step("Downloading Oracle Instant Client…");
-    let got = crate::core::http::download_with(permit, url(), &dmg, Some(cancel), &|got, size| step(&match size { Some(s) if s > 0 => format!("Downloading Oracle Instant Client… {} of {} MB", mb(got), mb(s)), _ => format!("Downloading Oracle Instant Client… {} MB", mb(got)) }));
+    let got = crate::core::http::download_with(url(), &dmg, Some(cancel), &|got, size| step(&match size { Some(s) if s > 0 => format!("Downloading Oracle Instant Client… {} of {} MB", mb(got), mb(s)), _ => format!("Downloading Oracle Instant Client… {} MB", mb(got)) }));
     if let Err(e) = got { let _ = std::fs::remove_dir_all(&tmp); return Err(format!("Could not download Oracle Instant Client from oracle.com: {e}")) }
     step("Checking Oracle Instant Client…");
     let mnt = tmp.join("mnt");

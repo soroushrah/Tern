@@ -61,6 +61,22 @@ fn a_saved_go_file_gets_golangcis_problems(cx: &mut TestAppContext) {
     cx.update(|cx| e.ws.update(cx, |w, cx| w.set_helper_off(crate::core::golint::GROUP, true, cx))); assert_eq!(count(&e, cx), 0); let _ = crate::core::runtimes::set(&e.root, "go", None);
     e.end(cx);
 }
+/// golangci-lint looks at the saved file: what is typed while it runs moves its problems, and one in the typed text waits for the
+/// next save.
+#[gpui_kit::test]
+fn problems_of_a_slow_run_are_at_the_text_of_now(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let e = ed_with(cx, "lintslow", "a.go", "package a\n\nfunc one() {}\nfunc two() {}\n", json!({}), json!({})); let bin = std::path::Path::new(&e.root).join(".fakebin"); std::fs::create_dir_all(&bin).unwrap(); std::fs::write(format!("{}/.golangci.yml", e.root), "version: \"2\"\n").unwrap(); std::fs::write(format!("{}/go.mod", e.root), "module a\n").unwrap();
+    let put = |n: &str, t: &str| { std::fs::write(bin.join(n), format!("#!/bin/sh\n{t}")).unwrap(); std::fs::set_permissions(bin.join(n), std::fs::Permissions::from_mode(0o755)).unwrap(); };
+    let issue = |t: &str, l: u32| json!({"FromLinter": "revive", "Text": t, "Pos": {"Filename": "a.go", "Line": l, "Column": 6}}); let said = std::path::Path::new(&e.dir).join("lint.json"); std::fs::write(&said, json!({"Issues": [issue("one", 3), issue("two", 4)]}).to_string()).unwrap();
+    put("go", ""); put("golangci-lint", &format!("[ \"$1\" = version ] && echo 2.16.0 || cat '{}'\n", said.display())); crate::core::runtimes::set(&e.root, "go", Some(&bin.join("go").to_string_lossy())).unwrap();
+    // (typed before its answer is taken in)
+    let run = |cx: &mut TestAppContext, was: &str, new: &str| { let (from, new) = (e.text(cx).find(was).unwrap(), new.to_string()); let to = from + was.len(); cx.update_window(e.h, |_, window, cx| { e.ws.update(cx, |w, cx| w.go_lint(&e.root, &e.path, cx)); let st = e.ws.read(cx).editors.docs[&e.path].state.clone(); st.update(cx, |s, cx| { s.set_selected_range(from..to, cx); s.replace(new, window, cx); }); }).unwrap(); };
+    let marked = |e: &Ed, cx: &mut TestAppContext| cx.read(|cx| { let w = e.ws.read(cx); let t = w.editors.docs[&e.path].state.read(cx).text().clone(); w.lsp.file_diags(&e.path).iter().filter(|d| d.source.as_deref() == Some("revive")).map(|d| (d.message.clone(), t.to_string().lines().nth(d.range.start.line as usize).unwrap()[d.range.start.character as usize..d.range.end.character as usize].to_string())).collect::<Vec<_>>() });
+    let pair = |s: &str| (s.to_string(), s.to_string()); run(cx, "package a\n", "package a\n\n// more\n"); e.wait(cx, "moved", |e, cx| !marked(e, cx).is_empty()); assert_eq!(marked(&e, cx), [pair("one"), pair("two")]);
+    std::fs::write(&said, json!({"Issues": [issue("one", 5), issue("two", 6)]}).to_string()).unwrap(); e.press(cx, "cmd-s"); run(cx, "one", "once"); e.wait(cx, "only the other", |e, cx| marked(e, cx) == [pair("two")]); let _ = crate::core::runtimes::set(&e.root, "go", None);
+    e.end(cx);
+}
 /// The marks under a problem stay at their words while the file is typed in, also when the engine is slow; the same answer again
 /// draws nothing, and a new one draws the editor and the status bar, not the window.
 #[gpui_kit::test]

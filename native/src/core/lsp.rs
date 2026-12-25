@@ -29,24 +29,6 @@ pub fn extra_info(root: &str, path: &str) -> Vec<Lang> {
 }
 /// The groups whose servers run (Settings → Languages & Tools): every recipe's.
 pub fn groups() -> impl Iterator<Item = &'static str> { super::lsp_recipes::groups() }
-/// (program, args) or Err("not-installed:<label>")
-#[allow(dead_code)]
-pub fn server_for(lang: &str, root: &str) -> Result<(PathBuf, Vec<String>), String> {
-    #[cfg(test)] LOOKED.with(|c| c.set(c.get() + 1));
-    super::lsp_recipes::find(lang, root, "").map(|s| (s.bin, s.args))
-}
-/// For Settings → Languages & Tools: what is missing for a language (None: installed), remembered for a few seconds
-/// (looking runs programs for their versions: never on every redraw).
-#[allow(dead_code)]
-pub fn missing_cached(lang: &str, root: &str) -> Option<String> {
-    static SEEN: Mutex<Option<HashMap<(String, String), (std::time::Instant, Option<String>)>>> = Mutex::new(None);
-    let k = (lang.to_string(), root.to_string());
-    if let Some((t, v)) = SEEN.lock().unwrap().as_ref().and_then(|m| m.get(&k).cloned()) { if t.elapsed() < std::time::Duration::from_secs(10) { return v } }
-    let v = server_for(lang, root).err();
-    SEEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(k, (std::time::Instant::now(), v.clone()));
-    v
-}
-#[cfg(test)] thread_local! { /** how often this thread looked for a server (tests) */ pub static LOOKED: std::cell::Cell<i64> = const { std::cell::Cell::new(0) }; }
 /// The value of a dotted section (`basedpyright.analysis`) of a server's settings (null when it has none).
 pub fn section(settings: &Value, sec: Option<&str>) -> Value {
     let Some(sec) = sec.filter(|s| !s.is_empty()) else { return settings.clone() };
@@ -577,6 +559,9 @@ pub struct Hub { /** (0.18.2) who waits for a remote project's folder to be know
     since: Mutex<HashMap<String, std::time::Instant>>,
     /// when each server ended by itself lately (a crash): started again, unless it keeps crashing
     crashes: Mutex<HashMap<String, Vec<std::time::Instant>>>,
+    /// the newest start of each engine: an older one (stopped, and asked for again meanwhile) goes no further. Held while a start
+    /// looks whether one runs or starts already
+    starts: Mutex<HashMap<String, u64>>,
     /// requests waiting for a server being started (they get it when it runs; dropped when it fails)
     waiting: Mutex<HashMap<String, Vec<oneshot::Sender<Arc<Server>>>>>,
     /// tests: this program stands in for every language's server (also with `off`)
@@ -627,8 +612,6 @@ pub enum Soon { Now(Arc<Server>), Later(oneshot::Receiver<Arc<Server>>) }
 impl Soon {
     pub async fn get(self) -> Option<Arc<Server>> { match self { Soon::Now(s) => Some(s), Soon::Later(rx) => rx.await.ok() } }
 }
-/// Whether Tern can set a group's server up (else the user installs it: Kotlin).
-pub fn installable(group: &str) -> bool { super::lsp_recipes::recipe(group).is_some_and(|r| !matches!(r.install, super::lsp_recipes::Install::Manual(_))) }
 /// How long "not installed" is believed before the server is looked for again.
 const MISSING_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long a server that failed to start (or kept crashing) is left alone.
@@ -765,6 +748,8 @@ impl Hub {
         let key = super::lsp_project::name(root, folder, info.group);
         // (setting it up is for the whole project)
         let ikey = format!("{root}::{}", info.group);
+        // (many ask at the same moment: one start)
+        let mut starts = self.starts.lock().unwrap();
         if let Some(s) = self.servers.lock().unwrap().get(&key) { return Some(s.clone()) }
         #[cfg(test)] let test_bin = self.test_bin.lock().unwrap().clone();
         #[cfg(not(test))] let test_bin: Option<PathBuf> = None;
@@ -787,15 +772,19 @@ impl Hub {
         if matches!(self.status.lock().unwrap().get(&key).map(|x| x.1.clone()), Some(Status::Starting | Status::Installing(_))) { return None }
         let set = |st: Status| { if matches!(st, Status::Missing(_) | Status::Error(_) | Status::Off) { self.since.lock().unwrap().insert(key.clone(), std::time::Instant::now()); } self.status.lock().unwrap().insert(key.clone(), (info.label.to_string(), st.clone())); let _ = tx.unbounded_send(Event::Status(key.clone(), info.label.to_string(), st)); };
         set(Status::Starting);
+        static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1); let turn = TURN.fetch_add(1, Ordering::Relaxed); starts.insert(key.clone(), turn); drop(starts);
         // looked for, set up when missing, and started in the background (looking runs programs for their versions, ~45
         // ms; starting spawns a process; setting up downloads): never on the window's thread, which asks at every
         // hover and completion; the open files are given to it when it runs (Status::Running)
         let (me, root, folder, tx, label) = (self.clone(), root.to_string(), folder.to_string(), tx.clone(), info.label);
         let remote = super::remote::is_remote(&root);
         std::thread::spawn(move || {
-            let st = |s: Status| { if matches!(s, Status::Missing(_) | Status::Error(_) | Status::Off) { me.since.lock().unwrap().insert(key.clone(), std::time::Instant::now()); } me.status.lock().unwrap().insert(key.clone(), (label.to_string(), s.clone())); me.fail_waiters(&key); let _ = tx.unbounded_send(Event::Status(key.clone(), label.to_string(), s)); };
+            let mine = || me.starts.lock().unwrap().get(&key) == Some(&turn);
+            // (who waits for a newer start goes on waiting)
+            let give_up = || if me.starts.lock().unwrap().get(&key).is_none_or(|t| *t == turn) { me.fail_waiters(&key) };
+            let st = |s: Status| { if !mine() { return } if matches!(s, Status::Missing(_) | Status::Error(_) | Status::Off) { me.since.lock().unwrap().insert(key.clone(), std::time::Instant::now()); } me.status.lock().unwrap().insert(key.clone(), (label.to_string(), s.clone())); me.fail_waiters(&key); let _ = tx.unbounded_send(Event::Status(key.clone(), label.to_string(), s)); };
             // (stopped meanwhile: the project closed)
-            let still = || matches!(me.status.lock().unwrap().get(&key).map(|x| x.1.clone()), Some(Status::Starting | Status::Installing(_)));
+            let still = || mine() && matches!(me.status.lock().unwrap().get(&key).map(|x| x.1.clone()), Some(Status::Starting | Status::Installing(_)));
             let look = || me.look(&root, &folder, info);
             let mut found = look();
             // (0.9.1) a copy passed over for its version: said (the helpers' menu, Settings)
@@ -806,7 +795,7 @@ impl Hub {
                 // (0.18.2) offered: when the person said yes on that machine; one that comes with Tern: waited for while it comes
                 let auto = me.auto_install.load(Ordering::Relaxed) && me.may_set_up(&root, info.group);
                 let cancelled = me.cancelled.lock().unwrap().contains(&ikey);
-                if e.starts_with("not-installed") && installable(info.group) && (force || (auto && !cancelled && may_auto_install(&mut me.installs.lock().unwrap(), &ikey, INSTALL_RETRY))) {
+                if e.starts_with("not-installed") && (force || (auto && !cancelled && may_auto_install(&mut me.installs.lock().unwrap(), &ikey, INSTALL_RETRY))) {
                     if force { me.installs.lock().unwrap().insert(ikey.clone(), None); me.cancelled.lock().unwrap().remove(&ikey); me.say_yes(&root, info.group); }
                     match me.install_and_look(&root, info.group, &st, &still) {
                         Ok(()) => found = look(),
@@ -832,7 +821,7 @@ impl Hub {
                 Err(e) if remote && e.starts_with("no language server for") => { st(Status::Error(format!("The other machine runs an older Tern: update Tern there for {}", info.label))); return }
                 Err(e) => { st(if e.contains("not-installed") { Status::Missing(e.split("not-installed:").nth(1).unwrap_or(&e).trim().to_string()) } else { Status::Error(e) }); return }
             };
-            if !still() { me.fail_waiters(&key); return }
+            if !still() { give_up(); return }
             if info.group == "rs" && me.rust_clippy.load(Ordering::Relaxed) { rust_clippy_on(&mut start); }
             if info.group == "go" { go_settings(&mut start, me.go_hints.load(Ordering::Relaxed), me.go_tags.lock().unwrap().get(&root).map_or("", String::as_str)); }
             if info.group == "py" && me.py_all.load(Ordering::Relaxed) { py_all(&mut start); }
@@ -853,7 +842,7 @@ impl Hub {
             let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => { st(Status::Error(e.to_string())); return } };
             let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { let _ = child.kill(); st(Status::Error("no pipes to the server".into())); return };
             // stopped (the project closed) while it was being looked for: not started after all
-            if !still() { let _ = child.kill(); me.fail_waiters(&key); return }
+            if !still() { let _ = child.kill(); let _ = child.wait(); give_up(); return }
             // (0.18.2) what it writes as errors is kept with its log (the reason of a crash)
             if let Some(e) = child.stderr.take() { let (me, key, tx) = (Arc::downgrade(&me), key.clone(), tx.clone()); std::thread::spawn(move || {
                 let mut r = BufReader::new(e); let mut l = vec![];
@@ -883,26 +872,32 @@ impl Hub {
             note: v.get(4).and_then(|n| n.as_str()).map(str::to_string), rt: v.get(5).and_then(|r| serde_json::from_value(r.clone()).ok()) })
     }
     /// (0.18.2) A tool was set up, removed, turned on or off, or another engine chosen: what runs and is no longer the one to use
-    /// stops, what is here and does not run starts. In the background.
-    pub fn tools_changed(self: &Arc<Self>, root: &str, tx: &UnboundedSender<Event>) {
+    /// stops, and what uses a tool that was just set up (`ids`); what is here and does not run starts. For every open project of that
+    /// machine: its tools are theirs all. In the background.
+    pub fn tools_changed(self: &Arc<Self>, root: &str, ids: &[&str], tx: &UnboundedSender<Event>) {
         if super::installs::is_off(super::golint::ID, root) { self.forget_lint(Some(root)); }
-        let (me, root, tx) = (self.clone(), root.to_string(), tx.clone());
+        let (me, opened, tx, ids) = (self.clone(), root.to_string(), tx.clone(), ids.iter().map(|i| i.to_string()).collect::<Vec<_>>());
         std::thread::spawn(move || {
-            let mut keys: Vec<String> = me.status.lock().unwrap().keys().chain(me.servers.lock().unwrap().keys()).filter(|k| super::lsp_project::parts(k).is_some_and(|p| p.0 == root)).cloned().collect(); keys.sort(); keys.dedup();
+            let machine = |r: &str| super::remote::split(r).map(|x| x.0.to_string()); let there = machine(&opened); let new = |id: &str| ids.iter().any(|i| i == id);
+            // (which helpers a file gets there is asked again)
+            if there.is_some() { if let Some(m) = THERE.lock().unwrap().as_mut() { m.retain(|k, _| machine(k) != there); } }
+            let mut keys: Vec<String> = me.status.lock().unwrap().keys().chain(me.servers.lock().unwrap().keys()).filter(|k| super::lsp_project::parts(k).is_some_and(|p| machine(p.0) == there)).cloned().collect(); keys.sort(); keys.dedup();
             for key in keys {
-                let Some((_, rel, g)) = super::lsp_project::parts(&key) else { continue }; let Some(r) = super::lsp_recipes::recipe(g) else { continue };
+                let Some((root, rel, g)) = super::lsp_project::parts(&key) else { continue }; let root = root.to_string(); let Some(r) = super::lsp_recipes::recipe(g) else { continue };
                 let folder = if rel.is_empty() { root.clone() } else { format!("{root}/{rel}") }; let info = Lang { lang: r.group, lang_id: "", group: r.group, label: r.label };
                 // (what only works next to another engine goes with it: ty next to Pyrefly, the Laravel helper next to Intelephense)
                 let engine = |g: &'static str| me.look(&root, &folder, Lang { lang: g, lang_id: "", group: g, label: "" }).ok().and_then(|s| super::lsp_recipes::product_of(g, &s.bin)).map_or("", |r| r.id);
                 let alone = match g { "ty" => engine("py") != "pyrefly", "laravel" => engine("php") == "phpantom", _ => false };
                 let now = Some(()).filter(|_| !alone).and_then(|_| me.look(&root, &folder, info).ok()).and_then(|s| super::lsp_recipes::product_of(g, &s.bin).map(|r| (r, s.bin)));
                 let runs = me.servers.lock().unwrap().get(&key).cloned();
-                match (&runs, &now) { (Some(s), Some((r, _))) if s.label == r.label => continue, _ => {} }
+                // (what an engine reads or runs besides itself: Django's types, Go)
+                let uses = |id: &str| new(id) || g == "go" && new("go-sdk") || matches!(g, "py" | "ty") && new("django-stubs");
+                if let (Some(s), Some((r, bin))) = (&runs, &now) { if s.label == r.label && !uses(r.id) { me.found(&root, &folder, r.group, bin); me.start_next_to(&root, &folder, g, &tx); continue } }
                 if now.is_none() { super::lsp_recipes::set_in_use(&folder, r.group, None); }
                 me.stop_key(&key); me.since.lock().unwrap().remove(&key); let _ = tx.unbounded_send(Event::Status(key.clone(), String::new(), Status::Stopped));
                 if now.is_some() { let _ = me.start(&root, &folder, info, &tx, false); }
             }
-            me.open_project(&root, &tx);
+            me.open_project(&opened, &tx);
         });
     }
     /// (0.18.2) An engine was found for a folder: what works next to it starts too, and a file is given to the right one from now on.
@@ -1252,18 +1247,16 @@ impl Hub {
     pub fn stop_key(&self, key: &str) {
         let s = self.servers.lock().unwrap().remove(key);
         if let Some(s) = s { s.stop(); }
-        self.status.lock().unwrap().remove(key); self.forget_diags(key);
+        self.starts.lock().unwrap().remove(key); self.status.lock().unwrap().remove(key); self.forget_diags(key);
     }
     /// Stop a project's servers (when it closes or sleeps), or all.
     pub fn stop_root(&self, root: Option<&str>) {
         self.forget_lint(root);
         let gone: Vec<(String, Arc<Server>)> = self.servers.lock().unwrap().extract_if(|k, _| root.is_none_or(|r| k.starts_with(&format!("{r}::")))).collect();
         for (k, s) in gone { s.stop(); self.status.lock().unwrap().remove(&k); self.forget_diags(&k); }
-        // being started: not any more (the start sees it and does not go on)
-        let mut st = self.status.lock().unwrap();
-        let starting: Vec<String> = st.iter().filter(|(k, v)| root.is_none_or(|r| k.starts_with(&format!("{r}::"))) && v.1 == Status::Starting).map(|(k, _)| k.clone()).collect();
-        for k in starting { st.remove(&k); }
-        drop(st);
+        // being started or set up: not any more (the start sees it and does not go on)
+        self.starts.lock().unwrap().retain(|k, _| !root.is_none_or(|r| k.starts_with(&format!("{r}::"))));
+        self.status.lock().unwrap().retain(|k, v| !(root.is_none_or(|r| k.starts_with(&format!("{r}::"))) && matches!(v.1, Status::Starting | Status::Installing(_))));
         let mut w = self.waiting.lock().unwrap(); w.retain(|k, _| !root.is_none_or(|r| k.starts_with(&format!("{r}::"))));
     }
 }
@@ -1570,10 +1563,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tern-lsp-bg-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
         let root = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string(); let f = format!("{root}/a.py");
         let hub = Arc::new(Hub::default()); let (tx, _rx) = futures::channel::mpsc::unbounded();
-        let n0 = LOOKED.with(|c| c.get());
+        let n0 = super::super::lsp_recipes::LOOKED.with(|c| c.get());
         let t0 = std::time::Instant::now();
         for _ in 0..50 { let _ = hub.server(&root, &f, &tx); }
-        assert_eq!(LOOKED.with(|c| c.get()), n0, "never looked for on the caller's thread");
+        assert_eq!(super::super::lsp_recipes::LOOKED.with(|c| c.get()), n0, "never looked for on the caller's thread");
         assert!(t0.elapsed() < std::time::Duration::from_millis(50), "{:?}", t0.elapsed());
         // let the background look end (pyright may be installed here: then it starts, and is stopped)
         for _ in 0..1000 { if !hub.starting(&root, &f) { break } std::thread::sleep(std::time::Duration::from_millis(10)); }
@@ -1960,13 +1953,49 @@ mod tests {
         assert!(!hub.cancelled.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
-    /// Audit 3.K: Settings looked for every server (rustup for Rust, ~45 ms) at every redraw.
+}
+
+#[cfg(test)]
+mod changed {
+    use super::*;
+    use super::tests::started;
+    fn exe(p: &std::path::Path, t: &str) { use std::os::unix::fs::PermissionsExt; std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, t).unwrap(); std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    fn starts(dir: &std::path::Path) -> usize { std::fs::read_to_string(dir.join("log")).unwrap_or_default().lines().filter(|l| l.contains("\"m\": \"initialize\"")).count() }
+    fn until(what: &str, f: impl Fn() -> bool) { let t0 = std::time::Instant::now(); while !f() { assert!(t0.elapsed().as_secs() < 20, "{what}"); std::thread::sleep(std::time::Duration::from_millis(20)); } }
+    /// (0.18.2) Settings' Update puts another program in the engine's place: it runs from then on, in every project of that machine, not
+    /// after a restart. What was set up beside it leaves the others alone. ty that comes while Pyrefly runs starts too.
     #[test]
-    fn settings_looks_for_servers_once_in_a_while() {
-        let root = std::env::temp_dir().join(format!("tern-lsp-look-{}", std::process::id())).to_string_lossy().to_string();
-        let n0 = LOOKED.with(|c| c.get());
-        for _ in 0..30 { for l in ["php", "ts", "py", "rs"] { let _ = missing_cached(l, &root); } }
-        assert_eq!(LOOKED.with(|c| c.get()) - n0, 4, "once per language, not once per redraw");
+    fn an_updated_engine_is_used_at_once() {
+        let d = std::env::temp_dir().join(format!("tern-lsp-updated-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); let servers = d.join("servers"); let bin = servers.join("node_modules/.bin"); exe(&bin.join("yaml-language-server"), fake::SCRIPT); exe(&bin.join("bash-language-server"), "#!/bin/sh\n");
+        let root = |n: &str| { let p = d.join(n); std::fs::create_dir_all(&p).unwrap(); std::fs::canonicalize(&p).unwrap().to_string_lossy().to_string() }; let (a, b, py) = (root("a"), root("b"), root("py")); for r in [&a, &b] { std::fs::write(format!("{r}/x.yaml"), "a: 1\n").unwrap(); } std::fs::write(format!("{py}/x.py"), "a = 1\n").unwrap();
+        let hub = Arc::new(Hub::default()); *hub.test_install.lock().unwrap() = Some((servers.clone(), "/usr/bin:/bin".into())); let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let one = started(&hub, &a, &format!("{a}/x.yaml"), &tx).unwrap(); let two = started(&hub, &b, &format!("{b}/x.yaml"), &tx).unwrap(); until("both run", || starts(&bin) == 2);
+        hub.tools_changed(&a, &["bash-ls"], &tx); std::thread::sleep(std::time::Duration::from_millis(700)); assert_eq!(starts(&bin), 2, "nothing of theirs changed");
+        hub.tools_changed(&a, &["yaml-ls"], &tx); until("both run the new one", || starts(&bin) == 4); assert!(one.stopping.load(Ordering::Relaxed) && two.stopping.load(Ordering::Relaxed));
+        // ty next to Pyrefly
+        let put = |id: &str| { let r = crate::core::lsp_recipes::recipe_id(id).unwrap(); let f = servers.join(crate::core::lsp_recipes::own_folder(r)); let crate::core::lsp_recipes::Install::Download(l) = r.install else { panic!() }; let me = crate::core::lsp_recipes::system(); let x = l.iter().find(|x| (x.os, x.arch) == me).unwrap(); exe(&f.join(x.bin), fake::SCRIPT); std::fs::write(f.join(crate::core::lsp_recipes::COMPLETE), "").unwrap(); f.join(x.bin).parent().unwrap().to_path_buf() };
+        put("pyrefly"); started(&hub, &py, &format!("{py}/x.py"), &tx).unwrap(); let runs = |g: &str| hub.running(&py).iter().any(|(k, _)| k.ends_with(&format!("::{g}"))); until("Pyrefly", || runs("py")); assert!(!runs("ty"));
+        let ty = put("ty"); hub.tools_changed(&py, &["ty"], &tx); until("ty runs next to it", || runs("ty")); assert!(runs("py")); until("it is asked", || starts(&ty) == 1);
+        hub.stop_root(None); let _ = std::fs::remove_dir_all(&d);
+    }
+    /// (0.18.2) Many asked for an engine at the same moment: one is started. Stopped and started again while it was looked for: one too.
+    #[test]
+    fn one_start_of_an_engine_at_a_time() {
+        let bin = fake::server("once"); let dir = std::fs::canonicalize(bin.parent().unwrap()).unwrap(); let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(bin.clone()); let (tx, _rx) = futures::channel::mpsc::unbounded(); let n = 12;
+        for i in 0..n { let r = dir.join(format!("p{i}")); std::fs::create_dir_all(&r).unwrap(); let (root, bar) = (r.to_string_lossy().to_string(), std::sync::Barrier::new(16));
+            std::thread::scope(|s| for k in 0..16 { let (hub, root, bar, tx) = (&hub, &root, &bar, &tx); s.spawn(move || { bar.wait(); if i % 2 == 1 && k == 0 { hub.stop_root(Some(root)); } hub.server(root, &format!("{root}/a.php"), tx); }); }); started(&hub, &root, &format!("{root}/a.php"), &tx).unwrap(); }
+        until("all run", || starts(&dir) >= n); std::thread::sleep(std::time::Duration::from_millis(900)); assert_eq!(starts(&dir), n, "engines started for {n} projects");
+        hub.stop_root(None); let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// (0.18.2) A project closed while its helper is set up gets no engine when it is done.
+    #[test]
+    fn a_project_closed_during_a_setup_gets_no_engine() {
+        let d = std::env::temp_dir().join(format!("tern-lsp-closed-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); let (bin, servers, proj) = (d.join("bin"), d.join("servers"), d.join("proj")); std::fs::create_dir_all(&proj).unwrap();
+        exe(&bin.join("node"), "#!/bin/sh\necho v20.0.0\n"); exe(&d.join("script"), fake::SCRIPT); exe(&bin.join("npm"), &format!("#!/bin/sh\n[ $1 = install ] || exit 0\nmkdir -p \"$3/node_modules/.bin\"; sleep 1; cp '{}' \"$3/node_modules/.bin/yaml-language-server\"\n", d.join("script").display()));
+        crate::core::installs::allow(&["yaml-ls"]).unwrap(); let root = std::fs::canonicalize(&proj).unwrap().to_string_lossy().to_string(); let key = format!("{root}::yaml"); let hub = Arc::new(Hub::default()); *hub.test_install.lock().unwrap() = Some((servers.clone(), format!("{}:/usr/bin:/bin", bin.display()))); let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let state = || hub.status.lock().unwrap().get(&key).map(|x| x.1.clone()); hub.install_now(&root, Lang { lang: "yaml", lang_id: "", group: "yaml", label: "YAML language server" }, &tx); until("set up", || matches!(state(), Some(Status::Installing(_))));
+        hub.stop_root(Some(&root)); std::thread::sleep(std::time::Duration::from_millis(2500)); assert_eq!((hub.running(&root).len(), state()), (0, None)); assert_eq!(starts(&servers.join("node_modules/.bin")), 0);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -1978,7 +2007,7 @@ mod live {
     fn pyright_answers_like_in_the_editor() {
         let root = std::env::temp_dir().join(format!("tern-lsp-{}", std::process::id())); let _ = std::fs::remove_dir_all(&root); std::fs::create_dir_all(&root).unwrap();
         let r = root.to_string_lossy().to_string();
-        if server_for("py", &r).is_err() { eprintln!("pyright not installed here"); return }
+        if super::super::lsp_recipes::find("py", &r, "").is_err() { eprintln!("pyright not installed here"); return }
         let f = root.join("a.py"); let text = "def greet(name: str) -> str:\n    return 'hi ' + name\n\nx = greet('a')\ny: int = 'oops'\nx.upp\n";
         std::fs::write(&f, text).unwrap(); let path = f.to_string_lossy().to_string();
         let hub = Arc::new(Hub::default()); let (tx, mut rx) = futures::channel::mpsc::unbounded();
