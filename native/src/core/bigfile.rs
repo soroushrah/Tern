@@ -57,7 +57,8 @@ fn next_id() -> u64 { let n = IDS.fetch_add(1, std::sync::atomic::Ordering::Rela
 #[cfg(unix)] fn ino(m: &std::fs::Metadata) -> u64 { std::os::unix::fs::MetadataExt::ino(m) }
 #[cfg(not(unix))] fn ino(_: &std::fs::Metadata) -> u64 { 0 }
 fn mtime(m: &std::fs::Metadata) -> u128 { m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos()) }
-fn read_at(f: &mut File, at: u64, len: usize) -> std::io::Result<Vec<u8>> { f.seek(SeekFrom::Start(at))?; let mut b = Vec::with_capacity(len); f.take(len as u64).read_to_end(&mut b)?; Ok(b) }
+#[cfg(test)] thread_local! { /** bytes read from such files (a test's own thread) */ pub static READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+fn read_at(f: &mut File, at: u64, len: usize) -> std::io::Result<Vec<u8>> { #[cfg(test)] READ.with(|n| n.set(n.get() + len as u64)); f.seek(SeekFrom::Start(at))?; let mut b = Vec::with_capacity(len); f.take(len as u64).read_to_end(&mut b)?; Ok(b) }
 
 /// The index of the file as it is now; what is not counted yet is counted on a thread of its own.
 fn index(path: &str, f: &mut File) -> Result<Arc<Mutex<Index>>, String> {

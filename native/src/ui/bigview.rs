@@ -312,11 +312,11 @@ impl Workspace {
     }
     /// The next match from `from` on (`back`: the one before it) is chosen and shown; all of them are counted after it.
     fn big_find(&mut self, b: &BigRef, from: u64, back: bool, cx: &mut Context<Self>) {
-        let (path, who, q, seq) = { let mut s = b.borrow_mut(); let (path, who) = (s.path.clone(), s.who.clone()); let Some(f) = s.find.as_mut() else { return }; let q = f.input.read(cx).value().to_string(); f.seq += 1; if f.q != q { f.hits = None; } f.q = q.clone(); f.busy = !q.is_empty(); (path, who, q, f.seq) };
+        let (path, who, q, seq, (id, size)) = { let mut s = b.borrow_mut(); let (path, who) = (s.path.clone(), s.who.clone()); let Some(f) = s.find.as_mut() else { return }; let q = f.input.read(cx).value().to_string(); f.seq += 1; if f.q != q { f.hits = None; } f.q = q.clone(); f.busy = !q.is_empty(); let seq = f.seq; (path, who, q, seq, (s.id.clone(), s.size())) };
         if q.is_empty() { big::stop(&who); self.redraw(CENTER, cx); return } let b = b.clone();
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn(async move { big::find(&path, &q, from, back, &who) }).await;
-            { let mut s = b.borrow_mut(); let Some(f) = s.find.as_mut().filter(|f| f.seq == seq) else { return }; f.busy = false; if let Ok(Some((at, len))) = r { s.show((at, at + len), Place::Third); let v = s.win.covers(at) && s.rows.iter().any(|r| r.at <= at && at < r.next); if v { s.goal = Some((at, Place::Near)); } } }
+            { let mut s = b.borrow_mut(); let same = s.id == id; let Some(f) = s.find.as_mut().filter(|f| f.seq == seq) else { return }; f.busy = false; /* (none in the whole file: counted too) */ if same && let Ok(None) = r { f.hits = Some(big::All { size, ..Default::default() }); } if let Ok(Some((at, len))) = r { s.show((at, at + len), Place::Third); let v = s.win.covers(at) && s.rows.iter().any(|r| r.at <= at && at < r.next); if v { s.goal = Some((at, Place::Near)); } } }
             let _ = w.update(cx, |w, cx| { if let Err(e) = &r && e != "stopped" { w.flash(e, cx); } w.redraw(CENTER.and(STATUS), cx) }); count_hits(&b, &w, cx);
         }).detach();
         self.redraw(CENTER, cx);

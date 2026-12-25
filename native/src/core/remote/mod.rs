@@ -409,7 +409,8 @@ pub fn forget(path: &str) {
     if let Some(m) = BASES.lock().unwrap().as_mut() { m.remove(path); }
     if let Some(m) = BIG_SEEN.lock().unwrap().as_mut() { m.remove(path); }
 }
-fn base_of(path: &str) -> Option<String> { BASES.lock().unwrap().as_ref().and_then(|m| m.get(path).cloned()) }
+/// What the file had there when its text was last seen here (its hash).
+pub fn base_of(path: &str) -> Option<String> { BASES.lock().unwrap().as_ref().and_then(|m| m.get(path).cloned()) }
 /// Write over whatever is there now (the user chose "Keep Mine" after a conflict).
 pub fn write_over(path: &str, text: &str) { write_ex(path, text, true) }
 /// A save that is waiting for the other machine: its text, whether it overwrites, and the base it was made on.

@@ -269,10 +269,11 @@ impl Workspace {
         // (tests: a formatter looked for, set up or run on this device)
         #[cfg(test)] LOCAL_FORMATS.with(|n| n.set(n.get() + 1));
         if crate::core::files::formatters::formatter_for(std::path::Path::new(&root), std::path::Path::new(&path)).is_none() { self.flash("Formatting…", cx); }
-        let (p2, r2) = (path.clone(), root.clone()); let (p3, r3) = (path, root);
+        let (p2, r2) = (path.clone(), root.clone()); let (p3, r3) = (path, root); let saved = self.editors.docs.get(&p2).map(|d| d.saved.clone());
         cx.spawn(async move |w, cx| {
-            let r = cx.background_executor().spawn(async move { futures::executor::block_on(crate::core::files::formatters::format_file(r2, p2)) }).await;
-            let _ = w.update(cx, |w, cx| { match r { Ok(tool) => { /* (typed meanwhile: the formatter's text is what the file has, the edits stay on top) */ if w.editors.is_dirty(&p3, cx) && !w.editors.changed.contains(&p3) { w.editors.keep_mine(&p3); } w.reload_clean(cx); w.inst.saves.remove(&p3); w.flash(&format!("Formatted with {tool}"), cx); } Err(e) => w.not_formatted(&r3, &p3, &e, cx) } w.refresh_git(); });
+            // (what the formatter made of the text saved here: of another program's text it is not that)
+            let (r, made) = cx.background_executor().spawn(async move { let read = || crate::core::bigfile::read_text(&p2).ok(); let ours = read().is_some_and(|t| saved.is_none_or(|s| s == t.as_str())); let r = futures::executor::block_on(crate::core::files::formatters::format_file(r2, p2.clone())); (r, read().filter(|_| ours)) }).await;
+            let _ = w.update(cx, |w, cx| { match r { Ok(tool) => { /* (typed meanwhile: the formatter's text is what the file has, the edits stay on top) */ if w.editors.is_dirty(&p3, cx) && !w.editors.changed.contains(&p3) { w.editors.formatted(&p3, made.as_deref()); } w.reload_clean(cx); w.inst.saves.remove(&p3); w.flash(&format!("Formatted with {tool}"), cx); } Err(e) => w.not_formatted(&r3, &p3, &e, cx) } w.refresh_git(); });
         }).detach();
     }
 

@@ -89,6 +89,15 @@ fn problems_stay_at_their_words_while_typing(cx: &mut TestAppContext) {
     e.press(cx, "cmd-z"); assert_eq!(marked(&e, cx).len(), 1); assert_eq!(cx.read(|cx| e.ws.read(cx).lsp.problem_counts(&e.root)), (1, 0));
     e.end(cx);
 }
+/// Lines removed on disk above a problem: it moves with its words when the file is shown again.
+#[gpui_kit::test]
+fn problems_stay_at_their_words_after_a_reload(cx: &mut TestAppContext) {
+    let e = ed_with(cx, "marks-disk", "a.py", "a = 1\nb = 2\nc = 3\nwrong\nthe_rest = 1234567890\n", json!({}), json!({}));
+    let marked = |e: &Ed, cx: &mut TestAppContext| cx.read(|cx| { let w = e.ws.read(cx); let t = w.editors.docs[&e.path].state.read(cx).text().to_string(); w.lsp.file_diags(&e.path).iter().map(|d| t.lines().nth(d.range.start.line as usize).unwrap_or("").to_string()).collect::<Vec<_>>() });
+    e.says(cx, json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": crate::core::lsp::uri_of(&e.path), "diagnostics": [{"range": {"start": {"line": 3, "character": 0}, "end": {"line": 3, "character": 5}}, "message": "bad"}]}})); e.wait(cx, "the mark", |e, cx| marked(e, cx) == ["wrong"]);
+    for t in ["a = 1\nwrong\nthe_rest = 1234567890\n", "x = 1\ny = 2\na = 1\nwrong\nthe_rest = 1234567890\n"] { std::thread::sleep(std::time::Duration::from_millis(5)); std::fs::write(&e.path, t).unwrap(); cx.update(|cx| e.ws.update(cx, |w, cx| w.reload_clean(cx))); frame(cx, e.h); assert_eq!(e.text(cx), t); assert_eq!(marked(&e, cx), ["wrong"]); }
+    e.end(cx);
+}
 /// What an engine changes in a file, a few places or a whole reformat, is one ⌘Z, and the cursor stays on its text.
 #[gpui_kit::test]
 fn one_undo_takes_back_an_engines_edits(cx: &mut TestAppContext) {

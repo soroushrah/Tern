@@ -219,9 +219,10 @@ impl Workspace {
         // the file as it was, so the message's Undo puts the change back
         let full = format!("{}/{file}", root.trim_end_matches('/'));
         let before = std::fs::read_to_string(&full).ok();
-        match revert_lines(&root, file, a, b, true) {
+        let done = revert_lines(&root, file, a, b, true); let left = std::fs::read_to_string(&full).ok();
+        match done {
             Ok(n) => { self.refresh_git(); self.reload_clean(cx); self.review_nonce += 1; let msg = format!("Reverted {n} change{}", if n == 1 { "" } else { "s" });
-                match before { Some(t) => self.flash_with_undo(&msg, crate::ui::shell::Undo::Restore(full, t), cx), None => self.flash(&msg, cx) } }
+                match before.zip(left) { Some((t, l)) => self.flash_with_undo(&msg, crate::ui::shell::Undo::Restore(full, t, l), cx), None => self.flash(&msg, cx) } }
             Err(e) => self.flash(&e, cx),
         }
     }

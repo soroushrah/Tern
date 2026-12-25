@@ -69,8 +69,9 @@ impl Doc {
     /// (0.18.2) The file's text is this now, and the editor shows it: only what differs is put in, so the cursor, the selection and
     /// the place the person reads stay; at the end of a growing log the view stays at the end.
     fn take<V: 'static>(&mut self, path: &str, text: &str, window: &mut Window, cx: &mut Context<V>) {
-        self.held += put(&self.state, text, self.held, window, cx); if self.held > HELD { self.held = 0; }
-        *self.last.borrow_mut() = self.state.read(cx).text().clone(); self.saved = shared(self.state.read(cx).text(), text); self.dirty.replace(None);
+        self.held += put(&self.state, text, self.held, window, cx);
+        // (put in whole: there is no edit to follow. Else `edits_of` hears of it in a moment, and needs the text before it)
+        if self.held > HELD { self.held = 0; *self.last.borrow_mut() = self.state.read(cx).text().clone(); } self.saved = shared(self.state.read(cx).text(), text); self.dirty.replace(None);
         let large = bigfile::is_large(text); if large != self.large { self.large = large; let lang = if large { "text" } else { language_for(path) }; self.state.update(cx, |s, cx| s.set_highlighter(lang, cx)); }
     }
 }
@@ -166,9 +167,13 @@ impl Editors {
     /// The only way a file is saved, but for the person's own word (`write_over`): a text of the disk that this editor never showed is asked
     /// about first, whoever saves (Auto-save, ⌘S, Reformat, Try Again, a tool of Claude's).
     pub fn save(&mut self, path: &str, cx: &App) -> Result<(), String> {
+        // (without edits there is nothing to write: what is on disk is shown when it is read again)
+        if self.nothing_to_save(path, cx) { self.unsaved.remove(path); return Ok(()) }
         if !crate::core::remote::is_remote(path) && self.asks(path) { return Err(ASKED.into()) }
         self.write_over(path, cx)
     }
+    /// A file of this device that is on disk and has no edits here.
+    pub fn nothing_to_save(&self, path: &str, cx: &App) -> bool { !crate::core::remote::is_remote(path) && self.docs.contains_key(path) && !self.is_dirty(path, cx) && std::path::Path::new(path).is_file() }
     /// Saved, whatever its file has now: the person was asked, and saves (⌘S while the bar is open).
     pub fn write_over(&mut self, path: &str, cx: &App) -> Result<(), String> {
         let Some(d) = self.docs.get_mut(path) else { return Ok(()) };
@@ -183,8 +188,9 @@ impl Editors {
         d.saved = text; d.dirty.replace(None); self.changed.remove(path); self.gone.remove(path); self.unsaved.remove(path); Ok(())
     }
     pub fn close(&mut self, path: &str) { if self.docs.remove(path).is_some() { if let Some(h) = &self.lsp { h.closed(path); } } self.changed.remove(path); self.gone.remove(path); self.views.remove(path); self.big.remove(path); self.failed.remove(path); self.sent.remove(path); self.looked.remove(path); self.unsaved.remove(path); if crate::core::remote::is_remote(path) { crate::core::remote::forget(path); } }
-    /// What the file has now counts as seen: the edits here stay, to be saved over it.
-    pub fn keep_mine(&mut self, path: &str) { let n = crate::ui::viewer::stamp(path); if let (Ok(t), Some(d)) = (bigfile::read_text(path), self.docs.get_mut(path)) { d.saved = Rope::from_str(&t); d.dirty.replace(None); if let Some(n) = n { self.looked.insert(path.to_string(), n); } } }
+    /// A formatter wrote this text while the person typed: it counts as seen, and the edits here stay, to be saved over it. Anything else
+    /// that is on disk by now is asked about.
+    pub fn formatted(&mut self, path: &str, text: Option<&str>) { let n = crate::ui::viewer::stamp(path); if let (Ok(t), Some(d)) = (bigfile::read_text(path), self.docs.get_mut(path)) && text == Some(t.as_str()) { d.saved = Rope::from_str(&t); d.dirty.replace(None); if let Some(n) = n { self.looked.insert(path.to_string(), n); } } }
     /// The bar's choice for a file changed on disk while it had unsaved edits: the disk's text, or keep the edits
     /// (the next save writes them over the disk's). Err: the disk's text cannot be shown; the question stays.
     pub fn take_disk<V: 'static>(&mut self, path: &str, disk: bool, window: &mut Window, cx: &mut Context<V>) -> Result<(), String> {
